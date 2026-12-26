@@ -401,10 +401,27 @@ fn cbuf_direct_index(va: u64, read_usize: usize) -> usize {
     usize::try_from(h & (CBUF_DIRECT_MASK as u64)).unwrap_or(0)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CbufCacheDiag {
+    pub slow_l1_miss_epoch_hit: u64,
+    pub slow_unarmed_eq: u64,
+    pub slow_unarmed_chg: u64,
+    pub slow_armed_inval: u64,
+    pub slow_new: u64,
+    pub slow_dirty_ssbo: u64,
+    pub evictions: u64,
+    pub arm_ok: u64,
+    pub arm_declined: u64,
+    pub unarmed_eq_bytes: u64,
+}
+
+const CBUF_SLAB_CAPACITY: usize = 16_384;
+
 pub(crate) struct CbufReadCache {
     /// Reads past the range of a uniform descriptor give zero (`robustBufferAccess2`).
     pub(super) zero_past_range: bool,
     pub(super) slab: Vec<CbufCacheEntry>,
+    pub(super) free_slots: Vec<usize>,
     pub(super) key_to_slot: FxHashMap<(u64, usize, usize), usize>,
     pub(super) direct_cache: Box<[CbufDirectSlot]>,
     pub(super) clear_gen: u32,
@@ -427,6 +444,7 @@ pub(crate) struct CbufReadCache {
     pub(super) shared_arc_pool: Option<CbufArcPool>,
     pub(super) local_arc_pool: FxHashMap<usize, Vec<Arc<[u8]>>>,
     pub(super) local_arc_count: usize,
+    pub(super) diag: CbufCacheDiag,
 }
 
 impl Default for CbufReadCache {
@@ -434,6 +452,7 @@ impl Default for CbufReadCache {
         Self {
             zero_past_range: false,
             slab: Vec::new(),
+            free_slots: Vec::new(),
             key_to_slot: FxHashMap::default(),
             direct_cache: vec![CbufDirectSlot::default(); CBUF_DIRECT_SLOTS].into_boxed_slice(),
             clear_gen: 1,
@@ -449,11 +468,14 @@ impl Default for CbufReadCache {
             shared_arc_pool: None,
             local_arc_pool: FxHashMap::default(),
             local_arc_count: 0,
+            diag: CbufCacheDiag::default(),
         }
     }
 }
 
 pub(super) struct CbufCacheEntry {
+    key: (u64, usize, usize),
+    alive: bool,
     bytes: CbufData,
     cbuf_id: u64,
     zeroed_any: bool,
@@ -548,6 +570,8 @@ impl CbufCacheEntry {
 
 #[derive(Clone, Copy)]
 struct CbufEpochSnapshot {
+    raw_gmmu: Option<u64>,
+    raw_host: Option<u64>,
     gmmu: Option<u64>,
     host: Option<u64>,
     /// [`GpuMemoryBus::settled_write_epoch`] from before the others.
@@ -573,6 +597,8 @@ impl CbufEpochSnapshot {
             (u64::MAX, 0)
         };
         Self {
+            raw_gmmu: ep.gmmu_raw,
+            raw_host: ep.host_raw,
             gmmu: ep.gmmu_eff,
             host: ep.host_eff,
             settled: ep.settled,
@@ -606,6 +632,88 @@ impl CbufEpochSnapshot {
 }
 
 impl CbufReadCache {
+    pub(crate) const fn diag(&self) -> CbufCacheDiag {
+        self.diag
+    }
+
+    fn evict_slot(&mut self, idx: usize) {
+        let Some(entry) = self.slab.get_mut(idx) else {
+            return;
+        };
+        if !entry.alive {
+            return;
+        }
+        entry.alive = false;
+        entry.page_stamps = None;
+        self.key_to_slot.remove(&entry.key);
+        let prev = std::mem::replace(
+            &mut entry.bytes,
+            CbufData::Inline {
+                len: 0,
+                data: [0; INLINE_CBUF_CAP],
+            },
+        );
+        if let CbufData::Shared(arc) = prev {
+            self.recycle_local_arc(arc);
+        }
+        self.free_slots.push(idx);
+    }
+
+    /// Evicts stale unarmed entries first, preserving RO-armed constant buffers across capacity
+    /// pressure instead of wiping the entire 16,384-entry slab.
+    fn evict_for_capacity(&mut self, cur_submit_seq: u64) {
+        let stale_cutoff = cur_submit_seq.saturating_sub(16);
+        let mut stale_unarmed: Vec<usize> = Vec::new();
+        for (idx, entry) in self.slab.iter().enumerate() {
+            if entry.alive && entry.page_stamps.is_none() && entry.submit_seq < stale_cutoff {
+                stale_unarmed.push(idx);
+            }
+        }
+        let mut freed = 0_usize;
+        for idx in stale_unarmed {
+            self.evict_slot(idx);
+            freed = freed.saturating_add(1);
+        }
+        if freed < 4_096 {
+            let mut unarmed: Vec<(u64, usize)> = self
+                .slab
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.alive && e.page_stamps.is_none())
+                .map(|(i, e)| (e.submit_seq, i))
+                .collect();
+            unarmed.sort_unstable_by_key(|&(seq, _)| seq);
+            let drop_n = unarmed.len() / 2;
+            for &(_, idx) in unarmed.iter().take(drop_n) {
+                self.evict_slot(idx);
+                freed = freed.saturating_add(1);
+            }
+        }
+        if freed < 2_048 {
+            let mut armed: Vec<(u64, usize)> = self
+                .slab
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.alive && e.page_stamps.is_some())
+                .map(|(i, e)| (e.submit_seq, i))
+                .collect();
+            armed.sort_unstable_by_key(|&(seq, _)| seq);
+            let drop_n = (armed.len() / 4).max(1);
+            for &(_, idx) in armed.iter().take(drop_n) {
+                self.evict_slot(idx);
+                freed = freed.saturating_add(1);
+            }
+        }
+        if freed > 0 {
+            self.diag.evictions = self.diag.evictions.saturating_add(freed as u64);
+            self.clear_gen = self.clear_gen.wrapping_add(1);
+            if self.clear_gen == 0 {
+                self.direct_cache.fill(CbufDirectSlot::default());
+                self.clear_gen = 1;
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn on_submit_boundary(&mut self) {
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
@@ -763,11 +871,13 @@ impl CbufReadCache {
         {
             let slot_idx = ds.slab_idx as usize;
             l1_slot = Some(slot_idx);
-            if let Some(entry) = self.slab.get_mut(slot_idx) {
+            if let Some(entry) = self.slab.get_mut(slot_idx)
+                && entry.alive
+            {
                 let cur_submit_seq = self.submit_seq;
                 let map_ok = if entry.zeroed_any {
-                    bus.gmmu_mapping_generation() == Some(entry.gmmu_mapping_gen)
-                        && bus.host_mapping_epoch() == entry.host_mapping_epoch
+                    epochs.raw_gmmu == Some(entry.gmmu_mapping_gen)
+                        && epochs.raw_host == entry.host_mapping_epoch
                 } else {
                     entry.gmmu_mapping_gen == inval_gmmu && entry.host_mapping_epoch == epochs.host
                 };
@@ -943,12 +1053,9 @@ impl CbufReadCache {
         if let (Some(inval_gmmu), Some(global_ep), Some(slot_idx)) =
             (cur_gmmu, cur_global, existing_slot)
             && let Some(entry) = self.slab.get_mut(slot_idx)
+            && entry.alive
         {
-            let (raw_gmmu_opt, raw_host_opt) = if entry.zeroed_any {
-                (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
-            } else {
-                (None, None)
-            };
+            let (raw_gmmu_opt, raw_host_opt) = (epochs.raw_gmmu, epochs.raw_host);
             let map_ok = if entry.zeroed_any {
                 raw_gmmu_opt == Some(entry.gmmu_mapping_gen)
                     && raw_host_opt == entry.host_mapping_epoch
@@ -973,6 +1080,8 @@ impl CbufReadCache {
                 entry.inline_page_seq = cur_inline_seq;
                 entry.submit_seq = cur_submit_seq;
                 entry.consecutive_misses = 0;
+                self.diag.slow_l1_miss_epoch_hit =
+                    self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                 return Ok((entry.bytes.clone(), entry.cbuf_id, true, true, false));
             }
             if map_ok && can_trust_epochs {
@@ -981,6 +1090,8 @@ impl CbufReadCache {
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
+                    self.diag.slow_l1_miss_epoch_hit =
+                        self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                     return Ok((
                         entry.bytes.clone(),
                         entry.cbuf_id,
@@ -997,6 +1108,8 @@ impl CbufReadCache {
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
+                    self.diag.slow_l1_miss_epoch_hit =
+                        self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                     return Ok((
                         entry.bytes.clone(),
                         entry.cbuf_id,
@@ -1016,6 +1129,8 @@ impl CbufReadCache {
                     entry.inline_page_seq = cur_inline_seq;
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
+                    self.diag.slow_l1_miss_epoch_hit =
+                        self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                     return Ok((
                         entry.bytes.clone(),
                         entry.cbuf_id,
@@ -1038,6 +1153,8 @@ impl CbufReadCache {
                     entry.armed_invalidation_epoch = cur_armed;
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
+                    self.diag.slow_l1_miss_epoch_hit =
+                        self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                     return Ok((
                         entry.bytes.clone(),
                         entry.cbuf_id,
@@ -1068,6 +1185,8 @@ impl CbufReadCache {
                             entry.armed_region_epoch = armed_region_epoch;
                         }
                         entry.consecutive_misses = 0;
+                        self.diag.slow_l1_miss_epoch_hit =
+                            self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                         return Ok((
                             entry.bytes.clone(),
                             entry.cbuf_id,
@@ -1092,6 +1211,8 @@ impl CbufReadCache {
                         entry.submit_seq = cur_submit_seq;
                         entry.region_write_epoch = region_write_epoch;
                         entry.consecutive_misses = 0;
+                        self.diag.slow_l1_miss_epoch_hit =
+                            self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
                         return Ok((
                             entry.bytes.clone(),
                             entry.cbuf_id,
@@ -1133,9 +1254,11 @@ impl CbufReadCache {
                     .and_then(|r| bus.physical_region_armed_invalidation_epoch(r));
                 match bus.arm_ro_gpu_range(address, ByteLen::new(read_usize as u64)) {
                     Ok(Some(stamps)) if !stamps.is_empty() => {
+                        self.diag.arm_ok = self.diag.arm_ok.saturating_add(1);
                         newly_armed = Some((Arc::from(stamps), pre_arm_armed, pre_arm_reg_armed));
                     }
                     Ok(_) => {
+                        self.diag.arm_declined = self.diag.arm_declined.saturating_add(1);
                         entry.arm_strikes = u8::MAX;
                         entry.last_arm_inval_frame = cur_frame;
                     }
@@ -1200,6 +1323,7 @@ impl CbufReadCache {
                         entry.armed_invalidation_epoch = pre_arm_armed;
                         entry.armed_region_epoch = pre_arm_reg_armed;
                     } else if is_armed {
+                        self.diag.slow_armed_inval = self.diag.slow_armed_inval.saturating_add(1);
                         entry.page_stamps = None;
                         entry.armed_invalidation_epoch = None;
                         entry.armed_region_epoch = None;
@@ -1208,6 +1332,12 @@ impl CbufReadCache {
                             entry.arm_strikes = entry.arm_strikes.saturating_add(1).min(3);
                         }
                         entry.last_arm_inval_frame = cur_frame;
+                    } else {
+                        self.diag.slow_unarmed_eq = self.diag.slow_unarmed_eq.saturating_add(1);
+                        self.diag.unarmed_eq_bytes = self
+                            .diag
+                            .unarmed_eq_bytes
+                            .saturating_add(entry.phys_len as u64);
                     }
                     entry.global_write_epoch = global_ep;
                     entry.non_inline_write_epoch = cur_non_inline;
@@ -1238,11 +1368,7 @@ impl CbufReadCache {
                 }
             }
             // What is mapped over a page that reads zero comes after these, too.
-            let (raw_gmmu, raw_host) = if entry.zeroed_any {
-                (raw_gmmu_opt, raw_host_opt)
-            } else {
-                (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
-            };
+            let (raw_gmmu, raw_host) = (raw_gmmu_opt, raw_host_opt);
             // Existing entry missed epoch/submit validation: read directly into `read_scratch` and
             // update the entry in place with zero extra HashMap probes.
             let (fresh_slice, zeroed_any) = if direct_phys_changed {
@@ -1292,6 +1418,7 @@ impl CbufReadCache {
                         entry.armed_invalidation_epoch = pre_arm_armed;
                         entry.armed_region_epoch = pre_arm_reg_armed;
                     } else if is_armed {
+                        self.diag.slow_armed_inval = self.diag.slow_armed_inval.saturating_add(1);
                         // Armed pages were invalidated/disarmed even though bytes ended up equal:
                         // count a strike toward the 3-strike cooldown instead of permanent block.
                         entry.page_stamps = None;
@@ -1302,6 +1429,12 @@ impl CbufReadCache {
                             entry.arm_strikes = entry.arm_strikes.saturating_add(1).min(3);
                         }
                         entry.last_arm_inval_frame = cur_frame;
+                    } else {
+                        self.diag.slow_unarmed_eq = self.diag.slow_unarmed_eq.saturating_add(1);
+                        self.diag.unarmed_eq_bytes = self
+                            .diag
+                            .unarmed_eq_bytes
+                            .saturating_add(fresh_slice.len() as u64);
                     }
                     entry.global_write_epoch = global_ep;
                     entry.non_inline_write_epoch = cur_non_inline;
@@ -1365,10 +1498,13 @@ impl CbufReadCache {
                 entry.consecutive_misses = next_miss;
                 Self::reset_clean_observations(entry);
                 if is_armed {
+                    self.diag.slow_armed_inval = self.diag.slow_armed_inval.saturating_add(1);
                     if entry.arm_strikes < 3 {
                         entry.arm_strikes = entry.arm_strikes.saturating_add(1).min(3);
                     }
                     entry.last_arm_inval_frame = cur_frame;
+                } else {
+                    self.diag.slow_unarmed_chg = self.diag.slow_unarmed_chg.saturating_add(1);
                 }
                 return Ok((data, cid, zeroed_any, false, false));
             }
@@ -1382,7 +1518,12 @@ impl CbufReadCache {
         }
 
         // From before the bytes are read, like all that the next checks compare with.
-        let (raw_gmmu, raw_host) = (bus.gmmu_mapping_generation(), bus.host_mapping_epoch());
+        if overlaps_dirty_ssbo {
+            self.diag.slow_dirty_ssbo = self.diag.slow_dirty_ssbo.saturating_add(1);
+        } else {
+            self.diag.slow_new = self.diag.slow_new.saturating_add(1);
+        }
+        let (raw_gmmu, raw_host) = (epochs.raw_gmmu, epochs.raw_host);
         let cur_inline_seq = self.inline_page_epochs.seq();
         let (fresh_slice, zeroed_any) =
             read_into_scratch(&mut self.read_scratch, bus, address, read_usize, len_usize)?;
@@ -1418,6 +1559,8 @@ impl CbufReadCache {
                 phys_region_idx.and_then(|region| epochs.region_that_they_tell_of(region, bus))
             };
             let new_entry = CbufCacheEntry {
+                key,
+                alive: true,
                 bytes: data.clone(),
                 cbuf_id: cid,
                 zeroed_any,
@@ -1454,22 +1597,26 @@ impl CbufReadCache {
                 }
                 existing_idx
             } else {
-                if self.slab.len() >= 16_384 {
-                    self.key_to_slot.clear();
-                    let drained = std::mem::take(&mut self.slab);
-                    for entry in drained {
-                        if let CbufData::Shared(arc) = entry.bytes {
-                            self.recycle_local_arc(arc);
+                let idx = if let Some(free_idx) = self.free_slots.pop() {
+                    if let Some(slot) = self.slab.get_mut(free_idx) {
+                        *slot = new_entry;
+                    }
+                    free_idx
+                } else {
+                    if self.slab.len() >= CBUF_SLAB_CAPACITY {
+                        self.evict_for_capacity(cur_submit_seq);
+                    }
+                    if let Some(free_idx) = self.free_slots.pop() {
+                        if let Some(slot) = self.slab.get_mut(free_idx) {
+                            *slot = new_entry;
                         }
+                        free_idx
+                    } else {
+                        let idx = self.slab.len();
+                        self.slab.push(new_entry);
+                        idx
                     }
-                    self.clear_gen = self.clear_gen.wrapping_add(1);
-                    if self.clear_gen == 0 {
-                        self.direct_cache.fill(CbufDirectSlot::default());
-                        self.clear_gen = 1;
-                    }
-                }
-                let idx = self.slab.len();
-                self.slab.push(new_entry);
+                };
                 self.key_to_slot.insert(key, idx);
                 idx
             };
@@ -3784,6 +3931,126 @@ mod inline_coherence_tests {
             .unwrap();
         assert_eq!(parsed.get(0..8), Some(&ptr[..]));
         assert_eq!(parsed.get(8..16), Some(&sz[..]));
+    }
+
+    #[test]
+    fn cbuf_eviction_preserves_ro_armed_entries_and_reuses_free_slots() {
+        let mut cache = CbufReadCache::default();
+        let armed_key = (0x10_0000_u64, 64, 64);
+        let unarmed_stale_key = (0x20_0000_u64, 64, 64);
+        let make_entry = |key: (u64, usize, usize), submit_seq: u64, armed: bool| CbufCacheEntry {
+            key,
+            alive: true,
+            bytes: CbufData::from_slice(&[0u8; 64]),
+            cbuf_id: 1,
+            zeroed_any: false,
+            global_write_epoch: 1,
+            non_inline_write_epoch: 1,
+            inline_page_seq: 0,
+            phys_addr: Some(key.0),
+            phys_len: 64,
+            phys_start_pg: key.0 >> 12,
+            phys_page_count: 1,
+            phys_start_line: key.0 >> 8,
+            phys_line_count: 1,
+            phys_region_idx: None,
+            region_write_epoch: None,
+            armed_invalidation_epoch: armed.then_some(1),
+            armed_region_epoch: None,
+            page_stamps: armed.then(|| Arc::from([(PageIndex::new(1), ContentEpoch::new(1))])),
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            submit_seq,
+            consecutive_misses: 0,
+            clean_submits: 0,
+            last_clean_frame: 0,
+            clean_frames: 0,
+            arm_strikes: 0,
+            last_arm_inval_frame: 0,
+        };
+        cache.slab.push(make_entry(armed_key, 1, true));
+        cache.key_to_slot.insert(armed_key, 0);
+        cache.slab.push(make_entry(unarmed_stale_key, 1, false));
+        cache.key_to_slot.insert(unarmed_stale_key, 1);
+        for i in 2..CBUF_SLAB_CAPACITY {
+            let k = (0x100_0000_u64 + (i as u64) * 64, 64, 64);
+            cache.slab.push(make_entry(k, 1, false));
+            cache.key_to_slot.insert(k, i);
+        }
+        cache.evict_for_capacity(100);
+        assert!(cache.key_to_slot.contains_key(&armed_key));
+        assert!(!cache.key_to_slot.contains_key(&unarmed_stale_key));
+        assert_eq!(cache.free_slots.len(), CBUF_SLAB_CAPACITY - 1);
+        assert_eq!(cache.diag.evictions, (CBUF_SLAB_CAPACITY - 1) as u64);
+    }
+
+    #[test]
+    fn cbuf_epoch_snapshot_raw_mapping_change_invalidates_zeroed_entry() {
+        struct ZeroMapBus {
+            raw_gmmu: u64,
+            raw_host: u64,
+            reads: u64,
+        }
+        impl GpuMemoryReader for ZeroMapBus {
+            fn read_gpu(&mut self, _va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.reads += 1;
+                Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: _va,
+                    len: ByteLen::new(_dst.len() as u64),
+                })
+            }
+        }
+        impl GpuMemoryBus for ZeroMapBus {
+            fn write_gpu(&mut self, _va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(self.raw_gmmu)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(self.raw_host)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn resolve_single_span_phys_mapped_prefix(
+                &self,
+                _va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Option<(u64, usize)> {
+                Some((0, 0))
+            }
+        }
+        let mut bus = ZeroMapBus {
+            raw_gmmu: 5,
+            raw_host: 9,
+            reads: 0,
+        };
+        let mut cache = CbufReadCache::default();
+        let addr = GpuVAddr::new(0x5000_0000);
+        let ep1 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let _ = cache
+            .read_cached_with_epochs(addr, 16, 16, ep1, Some(false), &mut bus)
+            .unwrap();
+        let reads_after_first = bus.reads;
+        // Same raw mapping epochs hit L1 with zero additional reads.
+        let _ = cache
+            .read_cached_with_epochs(addr, 16, 16, ep1, Some(false), &mut bus)
+            .unwrap();
+        assert_eq!(bus.reads, reads_after_first);
+        // Raw GMMU epoch bump invalidates the cached zeroed entry via `CbufEpochSnapshot`.
+        bus.raw_gmmu = 6;
+        let ep2 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let _ = cache
+            .read_cached_with_epochs(addr, 16, 16, ep2, Some(false), &mut bus)
+            .unwrap();
+        assert!(bus.reads > reads_after_first);
     }
 
 }

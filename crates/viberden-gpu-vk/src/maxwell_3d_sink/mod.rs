@@ -109,6 +109,7 @@ use exact_draw::RtAliasValidKey;
 pub(crate) use exact_draw::span_to_gpu_range;
 use geometry::GeomBufferCache;
 use handles::QueuedFrames;
+pub use cbufs::CbufCacheDiag;
 pub use handles::{
     CPU_READ, EarlySsboBatchLandCallback, EarlySsboLandCallback, EarlySsboLandItem, LandedSsbo,
     LandedSsbos, QueuedFrame, ResidentLandCommitFn, ResidentRearmFn, VkMaxwell3dLandHandle,
@@ -930,6 +931,12 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub fn zpass_narrowed(&self) -> u64 {
         self.dirty_ssbos.zpass_narrowed()
+    }
+
+    /// Snapshot of `CbufReadCache` slow-path, arming, and eviction counters.
+    #[must_use]
+    pub fn cbuf_diag(&self) -> cbufs::CbufCacheDiag {
+        self.cbuf_read_cache.diag()
     }
 
     /// The waits for buffers that programs wrote which took longest together: who read them, how

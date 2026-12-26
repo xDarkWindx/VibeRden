@@ -4817,6 +4817,7 @@ struct CliGpuExecDiagnostics {
     image_landings: Vec<(String, u64)>,
     rblit_shapes: Vec<(String, u64)>,
     zpass_narrowed: u64,
+    cbuf_diag: viberden_gpu_vk::CbufCacheDiag,
     /// Waits for buffers that programs wrote, those that took longest first.
     buffer_landings: Vec<(String, u64, Duration)>,
     /// Copies of images made for the CPU, and its reads that they answered.
@@ -4953,6 +4954,7 @@ impl CliGpuExecDiagnostics {
         self.image_landings = sink_3d.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
         self.rblit_shapes = sink_3d.rblit_shapes(8);
         self.zpass_narrowed = sink_3d.zpass_narrowed();
+        self.cbuf_diag = sink_3d.cbuf_diag();
         self.buffer_landings = sink_3d.buffer_landings(MAX_IMAGE_LANDINGS_IN_LOG);
     }
 
@@ -19196,6 +19198,22 @@ fn finish_run_session_artifacts(
                 summary.gpu_exec_diag.zpass_narrowed,
                 vk_perf.zpass_sub_whole,
                 vk_perf.zpass_sub_exact,
+            ))?;
+        }
+        let cd = summary.gpu_exec_diag.cbuf_diag;
+        if cd != viberden_gpu_vk::CbufCacheDiag::default() {
+            writer.write_config_line(&format!(
+                "[Stop] cbuf_diag: slow_hit={} unarm_eq={} unarm_eq_b={} unarm_chg={} arm_inval={} new={} dirty_ssbo={} evict={} arm_ok={} arm_decl={}",
+                cd.slow_l1_miss_epoch_hit,
+                cd.slow_unarmed_eq,
+                cd.unarmed_eq_bytes,
+                cd.slow_unarmed_chg,
+                cd.slow_armed_inval,
+                cd.slow_new,
+                cd.slow_dirty_ssbo,
+                cd.evictions,
+                cd.arm_ok,
+                cd.arm_declined,
             ))?;
         }
         let lc_total = vk_perf

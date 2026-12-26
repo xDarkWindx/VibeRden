@@ -226,7 +226,7 @@ pub(super) struct DirtySsboIndex {
     in_flight: Arc<LandsInFlight>,
     /// Start, buffer, and landed 2 MiB physical regions (empty = full reset) of windows whose
     /// writes came to memory.
-    pending_host_syncs: Mutex<Vec<(u64, u64, Vec<usize>)>>,
+    pending_host_syncs: Mutex<Vec<(u64, u64, Vec<usize>, Vec<viberden_types::PageIndex>)>>,
     /// By the number of the piece (`PIECE_BYTES`), in the memory of the GPU.
     read_history_leases: Mutex<FxHashMap<u64, ReadHistoryLease>>,
 }
@@ -830,7 +830,7 @@ impl DirtySsboIndex {
         part: &[(u64, u64)],
         landed: bool,
     ) {
-        let mut landed_sync: Option<(u64, Vec<usize>)> = None;
+        let mut landed_sync: Option<(u64, Vec<usize>, Vec<viberden_types::PageIndex>)> = None;
         {
             let mut guard = self.records();
             guard.set_lands_early(content_id, false);
@@ -839,16 +839,17 @@ impl DirtySsboIndex {
             {
                 if let Some(taken) = guard.take_part(content_id, part) {
                     let regions = regions_from_segments(taken.phys_segments());
-                    landed_sync = Some((taken.entry_base, regions));
+                    let pages = pages_from_segments(taken.phys_segments());
+                    landed_sync = Some((taken.entry_base, regions, pages));
                 }
                 self.publish(&guard);
             }
         }
         // A page of reports has no storage buffer of its own, only maybe one at the same address.
-        if let Some((entry_base, regions)) = landed_sync
+        if let Some((entry_base, regions, pages)) = landed_sync
             && !is_report_page_id(content_id)
         {
-            self.push_host_sync_regions(entry_base, content_id, regions);
+            self.push_host_sync_regions(entry_base, content_id, regions, pages);
         }
     }
 
@@ -1218,7 +1219,7 @@ impl DirtySsboIndex {
     }
 
     pub(super) fn push_host_sync(&self, entry_base: u64, content_id: u64) {
-        self.push_host_sync_regions(entry_base, content_id, Vec::new());
+        self.push_host_sync_regions(entry_base, content_id, Vec::new(), Vec::new());
     }
 
     pub(super) fn push_host_sync_regions(
@@ -1226,16 +1227,19 @@ impl DirtySsboIndex {
         entry_base: u64,
         content_id: u64,
         regions: Vec<usize>,
+        pages: Vec<viberden_types::PageIndex>,
     ) {
         let mut guard = self
             .pending_host_syncs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.push((entry_base, content_id, regions));
+        guard.push((entry_base, content_id, regions, pages));
         self.has_pending_syncs.store(true, Ordering::Release);
     }
 
-    pub(super) fn take_host_syncs(&self) -> Vec<(u64, u64, Vec<usize>)> {
+    pub(super) fn take_host_syncs(
+        &self,
+    ) -> Vec<(u64, u64, Vec<usize>, Vec<viberden_types::PageIndex>)> {
         if !self.has_pending_syncs.load(Ordering::Acquire) {
             return Vec::new();
         }
@@ -1246,6 +1250,33 @@ impl DirtySsboIndex {
         self.has_pending_syncs.store(false, Ordering::Release);
         std::mem::take(&mut *guard)
     }
+}
+
+const MAX_HOST_SYNC_PAGES: usize = 256;
+
+fn pages_from_segments(segments: &[(u64, u64, u64)]) -> Vec<viberden_types::PageIndex> {
+    let mut pages = Vec::new();
+    for &(_, pa, len) in segments {
+        if len == 0 {
+            continue;
+        }
+        let first = pa >> 12;
+        let last = pa.saturating_add(len).saturating_sub(1) >> 12;
+        let span = last.saturating_sub(first).saturating_add(1);
+        if span > MAX_HOST_SYNC_PAGES as u64 {
+            return Vec::new();
+        }
+        for idx in first..=last {
+            if pages.len() >= MAX_HOST_SYNC_PAGES {
+                return Vec::new();
+            }
+            let pg = viberden_types::PageIndex::new(idx);
+            if !pages.contains(&pg) {
+                pages.push(pg);
+            }
+        }
+    }
+    pages
 }
 
 fn regions_from_segments(segments: &[(u64, u64, u64)]) -> Vec<usize> {

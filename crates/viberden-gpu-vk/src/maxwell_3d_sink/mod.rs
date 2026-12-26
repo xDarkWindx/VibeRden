@@ -364,6 +364,7 @@ pub struct VkMaxwell3dSink {
     has_optimistic_snapshots: bool,
     mirror: SurfaceMirror,
     cached_mirror_epoch: u64,
+    last_pre_land_mirror_epoch: u64,
     last_pre_land_topology_epoch: u64,
     last_pre_land_land_epoch: u64,
     pre_land_under_budget: bool,
@@ -639,6 +640,7 @@ impl VkMaxwell3dSink {
             has_optimistic_snapshots: false,
             mirror: SurfaceMirror::default(),
             cached_mirror_epoch: 0,
+            last_pre_land_mirror_epoch: 0,
             last_pre_land_topology_epoch: 0,
             last_pre_land_land_epoch: 0,
             pre_land_under_budget: false,
@@ -909,6 +911,12 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub fn perf_snapshot(&self) -> Vk3dPerfSnapshot {
         self.perf.snapshot()
+    }
+
+    /// The most frequent 2D resident blit shapes observed via `try_resident_blit_2d`.
+    #[must_use]
+    pub fn rblit_shapes(&self, count: usize) -> Vec<(String, u64)> {
+        self.perf.top_rblit_shapes(count)
     }
 
     /// The most frequent reasons to send drawn images through guest memory: what asked for it, the
@@ -1400,6 +1408,7 @@ impl VkMaxwell3dSink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.cached_mirror_epoch = 0;
+        self.last_pre_land_mirror_epoch = 0;
         self.last_pre_land_topology_epoch = 0;
         self.last_pre_land_land_epoch = 0;
         self.pre_land_under_budget = false;
@@ -1907,6 +1916,7 @@ impl VkMaxwell3dSink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.cached_mirror_epoch = 0;
+        self.last_pre_land_mirror_epoch = 0;
         self.last_pre_land_topology_epoch = 0;
         self.last_pre_land_land_epoch = 0;
         self.pre_land_under_budget = false;

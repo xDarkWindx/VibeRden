@@ -157,6 +157,34 @@ impl VkMaxwell3dSink {
         );
         let mut snapshots = self.query_resident_surfaces(&target)?;
         let is_verify_blit = self.config.residency_mode == GpuResidencyMode::Verify;
+        self.perf.record_rblit_shape(|| {
+            let fmt_layout = |l: Fermi2dSurfaceLayout| match l {
+                Fermi2dSurfaceLayout::Linear { pitch } => format!("lin({pitch})"),
+                Fermi2dSurfaceLayout::BlockLinear {
+                    block_height_log2,
+                    block_depth_log2,
+                } => format!("bl({block_height_log2},{block_depth_log2})"),
+            };
+            format!(
+                "{} {}x{}({},{}-{},{}){:?}->{} {}x{}({},{}-{},{}){:?}",
+                fmt_layout(op.src.layout),
+                op.src.width,
+                op.src.height,
+                src_offsets[0].x,
+                src_offsets[0].y,
+                src_offsets[1].x,
+                src_offsets[1].y,
+                src_vk_format,
+                fmt_layout(op.dst.layout),
+                op.dst.width,
+                op.dst.height,
+                dst_offsets[0].x,
+                dst_offsets[0].y,
+                dst_offsets[1].x,
+                dst_offsets[1].y,
+                dst_vk_format,
+            )
+        });
         if !is_verify_blit
             && let Some((src_va, dst_va, copy_bytes)) = linear_2d_buffer_copy_spec(
                 &op.src,

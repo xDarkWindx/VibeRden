@@ -69,6 +69,8 @@ impl VkMaxwell3dSink {
     ) -> Result<PreLanded, GpuExecError> {
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
         let mut cur_mirror_epoch = self.effective_mirror_epoch();
+        let mirror_unchanged =
+            cur_mirror_epoch != 0 && cur_mirror_epoch == self.last_pre_land_mirror_epoch;
         let mut cache_base_valid = !is_verify
             && cur_mirror_epoch != 0
             && self.mirror.surfaces(snapshots).are_current()
@@ -79,7 +81,9 @@ impl VkMaxwell3dSink {
             && target_keys.iter().all(|next| {
                 self.pre_land_clean_keys
                     .get(next.key)
-                    .is_some_and(|&(seen, bounds)| !self.mirror.changes().any_since(seen, bounds))
+                    .is_some_and(|&(seen, bounds)| {
+                        mirror_unchanged || !self.mirror.changes().any_since(seen, bounds)
+                    })
             })
         {
             return Ok(PreLanded::default());
@@ -100,7 +104,9 @@ impl VkMaxwell3dSink {
                 && self
                     .pre_land_clean_keys
                     .get(key)
-                    .is_some_and(|&(seen, bounds)| !self.mirror.changes().any_since(seen, bounds))
+                    .is_some_and(|&(seen, bounds)| {
+                        mirror_unchanged || !self.mirror.changes().any_since(seen, bounds)
+                    })
             {
                 continue;
             }
@@ -221,6 +227,7 @@ impl VkMaxwell3dSink {
             }
         }
         if landed_any {
+            self.last_pre_land_mirror_epoch = 0;
             self.last_pre_land_topology_epoch = 0;
             self.last_pre_land_land_epoch = 0;
             self.pre_land_under_budget = false;
@@ -231,6 +238,7 @@ impl VkMaxwell3dSink {
             && cur_mirror_epoch == self.effective_mirror_epoch()
             && self.mirror.surfaces(snapshots).are_current()
         {
+            self.last_pre_land_mirror_epoch = cur_mirror_epoch;
             if self.last_pre_land_topology_epoch != self.listed.topology
                 || self.last_pre_land_land_epoch != self.listed.land
             {
@@ -250,6 +258,7 @@ impl VkMaxwell3dSink {
                 }
             }
         } else {
+            self.last_pre_land_mirror_epoch = 0;
             self.last_pre_land_topology_epoch = 0;
             self.last_pre_land_land_epoch = 0;
             self.pre_land_under_budget = false;
@@ -335,6 +344,7 @@ impl VkMaxwell3dSink {
         self.mirror.update(added, removed_ids);
         self.local_mirror_bumps = self.local_mirror_bumps.wrapping_add(1);
         self.listed.mirror = self.listed.mirror.wrapping_add(1);
+        self.last_pre_land_mirror_epoch = 0;
         if topology_changed {
             self.topology_epoch.fetch_add(1, Ordering::Release);
             self.listed.topology = self.listed.topology.wrapping_add(1);

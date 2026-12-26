@@ -226,9 +226,28 @@ pub(super) struct DescPageStrikeState {
     pub(super) last_frame: u64,
 }
 
+fn desc_pages_cooldown_ready_frame(
+    desc_words: &[WatchedDescWord],
+    desc_page_strikes: &FxHashMap<u64, DescPageStrikeState>,
+) -> Option<u64> {
+    let mut ready = 0_u64;
+    for &(va, _, _) in desc_words {
+        let page_va = va.get() & !0xFFF;
+        if let Some(state) = desc_page_strikes.get(&page_va) {
+            if state.strikes == u8::MAX {
+                return None;
+            }
+            if state.strikes >= 4 {
+                ready = ready.max(state.last_frame.saturating_add(60));
+            }
+        }
+    }
+    Some(ready)
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "attempts cooled-down descriptor page re-arming with retry backoff"
+    reason = "attempts cooled-down descriptor page re-arming with exact retry frame"
 )]
 fn try_recover_volatile_desc_pages(
     desc_words: &[WatchedDescWord],
@@ -244,9 +263,16 @@ fn try_recover_volatile_desc_pages(
     if *desc_arm_blocked || cur_armed_tex.is_none() || cur_frame < *desc_rearm_retry_frame {
         return None;
     }
-    if !desc_pages_cooled_down(desc_words, cur_frame, desc_page_strikes) {
-        *desc_rearm_retry_frame = cur_frame.saturating_add(60);
-        return None;
+    match desc_pages_cooldown_ready_frame(desc_words, desc_page_strikes) {
+        None => {
+            *desc_rearm_retry_frame = u64::MAX;
+            return None;
+        }
+        Some(ready) if cur_frame < ready => {
+            *desc_rearm_retry_frame = ready;
+            return None;
+        }
+        Some(_) => {}
     }
     let outcome = try_rearm_desc_pages(
         desc_words,
@@ -261,13 +287,15 @@ fn try_recover_volatile_desc_pages(
     match &outcome {
         DescRearmOutcome::Rearmed { .. } => *desc_rearm_retry_frame = 0,
         DescRearmOutcome::FallbackVolatile => {
-            *desc_rearm_retry_frame = cur_frame.saturating_add(60);
+            *desc_rearm_retry_frame =
+                desc_pages_cooldown_ready_frame(desc_words, desc_page_strikes).unwrap_or(u64::MAX);
         }
         DescRearmOutcome::Raced => {}
     }
     Some(outcome)
 }
 
+#[cfg(test)]
 fn desc_pages_cooled_down(
     desc_words: &[WatchedDescWord],
     cur_frame: u64,
@@ -4736,7 +4764,7 @@ mod desc_rearm_tests {
         let mut blocked = false;
         let mut retry_frame = 0_u64;
 
-        // Before cooldown (frame 110 < 160), retry is deferred by 60 frames to 170.
+        // Before cooldown (frame 110 < 160), retry is scheduled at exact cooldown frame 160.
         assert!(
             try_recover_volatile_desc_pages(
                 &desc,
@@ -4751,17 +4779,17 @@ mod desc_rearm_tests {
             )
             .is_none()
         );
-        assert_eq!(retry_frame, 170);
+        assert_eq!(retry_frame, 160);
         assert_eq!(bus.arm_calls, 0);
 
-        // Even at frame 165 (cooled down vs last_frame=100), retry_frame=170 skips lookup.
+        // Before frame 160 (e.g. 159), retry_frame=160 skips lookup without pushing it later.
         assert!(
             try_recover_volatile_desc_pages(
                 &desc,
                 &tex_stamps,
                 true,
                 Some(77),
-                165,
+                159,
                 &mut blocked,
                 &mut retry_frame,
                 &mut strikes,
@@ -4769,17 +4797,17 @@ mod desc_rearm_tests {
             )
             .is_none()
         );
-        assert_eq!(retry_frame, 170);
+        assert_eq!(retry_frame, 160);
         assert_eq!(bus.arm_calls, 0);
 
-        // At frame 170, retries, succeeds, and resets retry_frame to 0.
+        // At exact frame 160, retries, succeeds, and resets retry_frame to 0.
         assert!(matches!(
             try_recover_volatile_desc_pages(
                 &desc,
                 &tex_stamps,
                 true,
                 Some(77),
-                170,
+                160,
                 &mut blocked,
                 &mut retry_frame,
                 &mut strikes,
@@ -4789,5 +4817,30 @@ mod desc_rearm_tests {
         ));
         assert_eq!(retry_frame, 0);
         assert_eq!(bus.arm_calls, 1);
+
+        // Permanently blocked page sets retry_frame to u64::MAX.
+        strikes.insert(
+            page_va,
+            DescPageStrikeState {
+                strikes: u8::MAX,
+                last_epoch: ContentEpoch::new(5),
+                last_frame: 160,
+            },
+        );
+        assert!(
+            try_recover_volatile_desc_pages(
+                &desc,
+                &tex_stamps,
+                true,
+                Some(77),
+                200,
+                &mut blocked,
+                &mut retry_frame,
+                &mut strikes,
+                &mut bus,
+            )
+            .is_none()
+        );
+        assert_eq!(retry_frame, u64::MAX);
     }
 }

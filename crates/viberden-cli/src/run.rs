@@ -4837,6 +4837,7 @@ struct CliGpuExecDiagnostics {
     first_2d_cpu_fallback: Option<String>,
     /// Drawn images that had to go through guest memory to be sampled, the most frequent first.
     image_landings: Vec<(String, u64)>,
+    rblit_shapes: Vec<(String, u64)>,
     /// Waits for buffers that programs wrote, those that took longest first.
     buffer_landings: Vec<(String, u64, Duration)>,
     /// Copies of images made for the CPU, and its reads that they answered.
@@ -4971,6 +4972,7 @@ impl CliGpuExecDiagnostics {
         self.last_failed_shader_dump_error =
             sink_3d.last_failed_shader_dump_error().map(str::to_owned);
         self.image_landings = sink_3d.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
+        self.rblit_shapes = sink_3d.rblit_shapes(8);
         self.buffer_landings = sink_3d.buffer_landings(MAX_IMAGE_LANDINGS_IN_LOG);
     }
 
@@ -19239,6 +19241,9 @@ fn finish_run_session_artifacts(
                 vk_perf.rblit_linear_ssbo_reject_probe,
                 vk_perf.rblit_image_path,
             ))?;
+        }
+        for (shape, count) in &summary.gpu_exec_diag.rblit_shapes {
+            writer.write_config_line(&format!("[Stop] rblit_shapes: count={count} {shape}"))?;
         }
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Perf,

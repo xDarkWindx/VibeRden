@@ -1,10 +1,12 @@
 //! Session performance counters.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use super::texel_buffers::TexelBufferCounts;
 use crate::maxwell_3d_sink::{BufferLandings, ImageLandings};
+use crate::resident_surfaces::FxHashMap;
 
 /// Trigger reason for a Vulkan `vkQueueSubmit` on `Maxwell3dVkSession`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +193,7 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) rblit_linear_ssbo_reject_overlap: AtomicU64,
     pub(crate) rblit_linear_ssbo_reject_probe: AtomicU64,
     pub(crate) rblit_image_path: AtomicU64,
+    pub(crate) rblit_shapes: Mutex<FxHashMap<String, u64>>,
 }
 
 impl Vk3dPerfAtomics {
@@ -220,6 +223,32 @@ impl Vk3dPerfAtomics {
     pub(crate) fn add_ns(counter: &AtomicU64, started: Instant) {
         let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         counter.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_rblit_shape(&self, label: impl FnOnce() -> String) {
+        let mut map = self
+            .rblit_shapes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = label();
+        if let Some(count) = map.get_mut(&key) {
+            *count = count.saturating_add(1);
+        } else if map.len() < 32 {
+            map.insert(key, 1);
+        }
+    }
+
+    pub(crate) fn top_rblit_shapes(&self, max: usize) -> Vec<(String, u64)> {
+        let mut items: Vec<(String, u64)> = self
+            .rblit_shapes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items.truncate(max);
+        items
     }
 
     pub(crate) fn snapshot(&self) -> Vk3dPerfSnapshot {

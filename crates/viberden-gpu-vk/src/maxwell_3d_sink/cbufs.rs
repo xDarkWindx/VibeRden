@@ -86,6 +86,72 @@ fn read_into_scratch<'a>(
     Ok((bytes, unmapped))
 }
 
+fn take_unique_pooled_arc(
+    shared_arc_pool: Option<&CbufArcPool>,
+    local_arc_pool: &mut FxHashMap<usize, Vec<Arc<[u8]>>>,
+    local_arc_count: &mut usize,
+    len: usize,
+) -> Option<Arc<[u8]>> {
+    if len <= INLINE_CBUF_CAP || len > MAX_RECYCLED_CBUF_LEN {
+        return None;
+    }
+    let popped = local_arc_pool.get_mut(&len).and_then(Vec::pop).or_else(|| {
+        if let Some(pool) = shared_arc_pool
+            && let Ok(mut guard) = pool.try_lock()
+        {
+            for mut arc in guard.drain(..) {
+                let alen = arc.len();
+                if alen <= INLINE_CBUF_CAP
+                    || alen > MAX_RECYCLED_CBUF_LEN
+                    || *local_arc_count >= MAX_LOCAL_CBUF_ARCS_TOTAL
+                    || Arc::get_mut(&mut arc).is_none()
+                {
+                    continue;
+                }
+                if !local_arc_pool.contains_key(&alen) && local_arc_pool.len() >= 64 {
+                    continue;
+                }
+                let bucket = local_arc_pool.entry(alen).or_default();
+                if bucket.len() < MAX_LOCAL_CBUF_ARCS_PER_LEN {
+                    bucket.push(arc);
+                    *local_arc_count = local_arc_count.saturating_add(1);
+                }
+            }
+        }
+        local_arc_pool.get_mut(&len).and_then(Vec::pop)
+    });
+    let mut arc = popped?;
+    *local_arc_count = local_arc_count.saturating_sub(1);
+    if Arc::get_mut(&mut arc).is_some() && arc.len() == len {
+        Some(arc)
+    } else {
+        None
+    }
+}
+
+fn return_unique_local_arc(
+    local_arc_pool: &mut FxHashMap<usize, Vec<Arc<[u8]>>>,
+    local_arc_count: &mut usize,
+    mut arc: Arc<[u8]>,
+) {
+    let len = arc.len();
+    if len <= INLINE_CBUF_CAP
+        || len > MAX_RECYCLED_CBUF_LEN
+        || *local_arc_count >= MAX_LOCAL_CBUF_ARCS_TOTAL
+        || Arc::get_mut(&mut arc).is_none()
+    {
+        return;
+    }
+    if !local_arc_pool.contains_key(&len) && local_arc_pool.len() >= 64 {
+        return;
+    }
+    let bucket = local_arc_pool.entry(len).or_default();
+    if bucket.len() < MAX_LOCAL_CBUF_ARCS_PER_LEN {
+        bucket.push(arc);
+        *local_arc_count = local_arc_count.saturating_add(1);
+    }
+}
+
 #[inline(never)]
 fn alloc_shared_cbuf_arc_cold(
     shared_arc_pool: Option<&CbufArcPool>,
@@ -94,41 +160,13 @@ fn alloc_shared_cbuf_arc_cold(
     slice: &[u8],
 ) -> CbufData {
     let len = slice.len();
-    if len <= MAX_RECYCLED_CBUF_LEN {
-        let popped = local_arc_pool.get_mut(&len).and_then(Vec::pop).or_else(|| {
-            if let Some(pool) = shared_arc_pool
-                && let Ok(mut guard) = pool.try_lock()
-            {
-                for mut arc in guard.drain(..) {
-                    let alen = arc.len();
-                    if alen <= INLINE_CBUF_CAP
-                        || alen > MAX_RECYCLED_CBUF_LEN
-                        || *local_arc_count >= MAX_LOCAL_CBUF_ARCS_TOTAL
-                        || Arc::get_mut(&mut arc).is_none()
-                    {
-                        continue;
-                    }
-                    if !local_arc_pool.contains_key(&alen) && local_arc_pool.len() >= 64 {
-                        continue;
-                    }
-                    let bucket = local_arc_pool.entry(alen).or_default();
-                    if bucket.len() < MAX_LOCAL_CBUF_ARCS_PER_LEN {
-                        bucket.push(arc);
-                        *local_arc_count = local_arc_count.saturating_add(1);
-                    }
-                }
-            }
-            local_arc_pool.get_mut(&len).and_then(Vec::pop)
-        });
-        if let Some(mut arc) = popped {
-            *local_arc_count = local_arc_count.saturating_sub(1);
-            if let Some(dst) = Arc::get_mut(&mut arc)
-                && dst.len() == len
-            {
-                dst.copy_from_slice(slice);
-                return CbufData::Shared(arc);
-            }
-        }
+    if let Some(mut arc) =
+        take_unique_pooled_arc(shared_arc_pool, local_arc_pool, local_arc_count, len)
+        && let Some(dst) = Arc::get_mut(&mut arc)
+        && dst.len() == len
+    {
+        dst.copy_from_slice(slice);
+        return CbufData::Shared(arc);
     }
     CbufData::Shared(Arc::from(slice))
 }
@@ -1401,6 +1439,7 @@ impl CbufReadCache {
             // `read_into_scratch` if overlapping a dirty GPU producer or unsupported by the bus.
             let mut direct_phys_changed = false;
             let mut direct_phys_zeroed = false;
+            let mut direct_data: Option<CbufData> = None;
             let mapped_len = entry.phys_map.mapped_len();
             if map_ok
                 && mapped_len > 0
@@ -1410,86 +1449,244 @@ impl CbufReadCache {
                 let data_len = mapped_len.min(len_usize);
                 match &entry.phys_map {
                     CbufPhysMapping::Single { phys, .. } => {
-                        if self.read_scratch.len() < len_usize {
-                            self.read_scratch.resize(len_usize, 0);
-                        }
-                        if let Some(buf) = self.read_scratch.get_mut(..len_usize) {
-                            let (data_part, tail_part) = buf.split_at_mut(data_len);
-                            if entry.consecutive_misses >= 1 {
-                                tail_part.fill(0);
-                                if bus.read_physical_bytes(*phys, data_part) {
-                                    if data_part == cached_head {
-                                        direct_eq = Some(true);
-                                    } else {
-                                        direct_phys_changed = true;
-                                        direct_phys_zeroed = entry.zeroed_any;
-                                        direct_eq = Some(false);
-                                    }
-                                }
-                            } else if data_len == cached_head.len() {
-                                match bus.read_physical_if_changed(*phys, cached_head, data_part) {
-                                    Some(false) => direct_eq = Some(true),
-                                    Some(true) => {
-                                        tail_part.fill(0);
-                                        direct_phys_changed = true;
-                                        direct_phys_zeroed = entry.zeroed_any;
-                                        direct_eq = Some(false);
-                                    }
-                                    None => {
-                                        direct_eq = bus.bytes_equal_physical(*phys, cached_head);
-                                        if direct_eq == Some(false) {
-                                            tail_part.fill(0);
-                                            if bus.read_physical_bytes(*phys, data_part) {
-                                                direct_phys_changed = true;
-                                                direct_phys_zeroed = entry.zeroed_any;
-                                            }
+                        if entry.consecutive_misses >= 1 {
+                            if len_usize <= INLINE_CBUF_CAP {
+                                let mut inline_buf = [0u8; INLINE_CBUF_CAP];
+                                if let Some(buf) = inline_buf.get_mut(..len_usize) {
+                                    let (data_part, tail_part) = buf.split_at_mut(data_len);
+                                    tail_part.fill(0);
+                                    if bus.read_physical_bytes(*phys, data_part) {
+                                        if data_part == cached_head {
+                                            direct_eq = Some(true);
+                                        } else {
+                                            direct_phys_changed = true;
+                                            direct_phys_zeroed = entry.zeroed_any;
+                                            direct_data = u16::try_from(len_usize).ok().map(|len| {
+                                                CbufData::Inline {
+                                                    len,
+                                                    data: inline_buf,
+                                                }
+                                            });
+                                            direct_eq = Some(false);
                                         }
                                     }
                                 }
-                            } else {
-                                direct_eq = bus.bytes_equal_physical(*phys, cached_head);
-                                if direct_eq == Some(false) {
+                            } else if let Some(mut cand) = take_unique_pooled_arc(
+                                self.shared_arc_pool.as_ref(),
+                                &mut self.local_arc_pool,
+                                &mut self.local_arc_count,
+                                len_usize,
+                            ) {
+                                let mut read_result = None;
+                                if let Some(dst) = Arc::get_mut(&mut cand)
+                                    && let Some(buf) = dst.get_mut(..len_usize)
+                                {
+                                    let (data_part, tail_part) = buf.split_at_mut(data_len);
                                     tail_part.fill(0);
                                     if bus.read_physical_bytes(*phys, data_part) {
+                                        read_result = Some(data_part == cached_head);
+                                    }
+                                }
+                                match read_result {
+                                    Some(true) => {
+                                        return_unique_local_arc(
+                                            &mut self.local_arc_pool,
+                                            &mut self.local_arc_count,
+                                            cand,
+                                        );
+                                        direct_eq = Some(true);
+                                    }
+                                    Some(false) => {
                                         direct_phys_changed = true;
                                         direct_phys_zeroed = entry.zeroed_any;
+                                        direct_data = Some(CbufData::Shared(cand));
+                                        direct_eq = Some(false);
+                                    }
+                                    None => {
+                                        return_unique_local_arc(
+                                            &mut self.local_arc_pool,
+                                            &mut self.local_arc_count,
+                                            cand,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if direct_eq.is_none() {
+                            if self.read_scratch.len() < len_usize {
+                                self.read_scratch.resize(len_usize, 0);
+                            }
+                            if let Some(buf) = self.read_scratch.get_mut(..len_usize) {
+                                let (data_part, tail_part) = buf.split_at_mut(data_len);
+                                if entry.consecutive_misses >= 1 {
+                                    tail_part.fill(0);
+                                    if bus.read_physical_bytes(*phys, data_part) {
+                                        if data_part == cached_head {
+                                            direct_eq = Some(true);
+                                        } else {
+                                            direct_phys_changed = true;
+                                            direct_phys_zeroed = entry.zeroed_any;
+                                            direct_eq = Some(false);
+                                        }
+                                    }
+                                } else if data_len == cached_head.len() {
+                                    match bus.read_physical_if_changed(*phys, cached_head, data_part)
+                                    {
+                                        Some(false) => direct_eq = Some(true),
+                                        Some(true) => {
+                                            tail_part.fill(0);
+                                            direct_phys_changed = true;
+                                            direct_phys_zeroed = entry.zeroed_any;
+                                            direct_eq = Some(false);
+                                        }
+                                        None => {
+                                            direct_eq = bus.bytes_equal_physical(*phys, cached_head);
+                                            if direct_eq == Some(false) {
+                                                tail_part.fill(0);
+                                                if bus.read_physical_bytes(*phys, data_part) {
+                                                    direct_phys_changed = true;
+                                                    direct_phys_zeroed = entry.zeroed_any;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    direct_eq = bus.bytes_equal_physical(*phys, cached_head);
+                                    if direct_eq == Some(false) {
+                                        tail_part.fill(0);
+                                        if bus.read_physical_bytes(*phys, data_part) {
+                                            direct_phys_changed = true;
+                                            direct_phys_zeroed = entry.zeroed_any;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                     CbufPhysMapping::Multi { spans, .. } => {
-                        if self.read_scratch.len() < len_usize {
-                            self.read_scratch.resize(len_usize, 0);
-                        }
-                        if let Some(buf) = self.read_scratch.get_mut(..len_usize) {
-                            let (data_part, tail_part) = buf.split_at_mut(data_len);
-                            if entry.consecutive_misses >= 1 {
-                                let mut off = 0usize;
-                                let mut all_ok = true;
-                                for &(pa, slen) in spans.iter() {
-                                    let end = off.saturating_add(slen);
-                                    let Some(dst_s) = data_part.get_mut(off..end) else {
-                                        all_ok = false;
-                                        break;
-                                    };
-                                    if !bus.read_physical_bytes(pa, dst_s) {
-                                        all_ok = false;
-                                        break;
+                        if entry.consecutive_misses >= 1 {
+                            if len_usize <= INLINE_CBUF_CAP {
+                                let mut inline_buf = [0u8; INLINE_CBUF_CAP];
+                                if let Some(buf) = inline_buf.get_mut(..len_usize) {
+                                    let (data_part, tail_part) = buf.split_at_mut(data_len);
+                                    let mut off = 0usize;
+                                    let mut all_ok = true;
+                                    for &(pa, slen) in spans.iter() {
+                                        let end = off.saturating_add(slen);
+                                        let Some(dst_s) = data_part.get_mut(off..end) else {
+                                            all_ok = false;
+                                            break;
+                                        };
+                                        if !bus.read_physical_bytes(pa, dst_s) {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                        off = end;
                                     }
-                                    off = end;
+                                    if all_ok {
+                                        if data_part == cached_head {
+                                            direct_eq = Some(true);
+                                        } else {
+                                            tail_part.fill(0);
+                                            direct_phys_changed = true;
+                                            direct_phys_zeroed = entry.zeroed_any;
+                                            direct_data = u16::try_from(len_usize).ok().map(|len| {
+                                                CbufData::Inline {
+                                                    len,
+                                                    data: inline_buf,
+                                                }
+                                            });
+                                            direct_eq = Some(false);
+                                        }
+                                    }
                                 }
-                                if all_ok {
-                                    if data_part == cached_head {
-                                        direct_eq = Some(true);
-                                    } else {
+                            } else if let Some(mut cand) = take_unique_pooled_arc(
+                                self.shared_arc_pool.as_ref(),
+                                &mut self.local_arc_pool,
+                                &mut self.local_arc_count,
+                                len_usize,
+                            ) {
+                                let mut read_result = None;
+                                if let Some(dst) = Arc::get_mut(&mut cand)
+                                    && let Some(buf) = dst.get_mut(..len_usize)
+                                {
+                                    let (data_part, tail_part) = buf.split_at_mut(data_len);
+                                    let mut off = 0usize;
+                                    let mut all_ok = true;
+                                    for &(pa, slen) in spans.iter() {
+                                        let end = off.saturating_add(slen);
+                                        let Some(dst_s) = data_part.get_mut(off..end) else {
+                                            all_ok = false;
+                                            break;
+                                        };
+                                        if !bus.read_physical_bytes(pa, dst_s) {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                        off = end;
+                                    }
+                                    if all_ok {
                                         tail_part.fill(0);
+                                        read_result = Some(data_part == cached_head);
+                                    }
+                                }
+                                match read_result {
+                                    Some(true) => {
+                                        return_unique_local_arc(
+                                            &mut self.local_arc_pool,
+                                            &mut self.local_arc_count,
+                                            cand,
+                                        );
+                                        direct_eq = Some(true);
+                                    }
+                                    Some(false) => {
                                         direct_phys_changed = true;
                                         direct_phys_zeroed = entry.zeroed_any;
+                                        direct_data = Some(CbufData::Shared(cand));
                                         direct_eq = Some(false);
                                     }
+                                    None => {
+                                        return_unique_local_arc(
+                                            &mut self.local_arc_pool,
+                                            &mut self.local_arc_count,
+                                            cand,
+                                        );
+                                    }
                                 }
-                            } else if data_len == cached_head.len() {
+                            }
+                        }
+                        if direct_eq.is_none() {
+                            if self.read_scratch.len() < len_usize {
+                                self.read_scratch.resize(len_usize, 0);
+                            }
+                            if let Some(buf) = self.read_scratch.get_mut(..len_usize) {
+                                let (data_part, tail_part) = buf.split_at_mut(data_len);
+                                if entry.consecutive_misses >= 1 {
+                                    let mut off = 0usize;
+                                    let mut all_ok = true;
+                                    for &(pa, slen) in spans.iter() {
+                                        let end = off.saturating_add(slen);
+                                        let Some(dst_s) = data_part.get_mut(off..end) else {
+                                            all_ok = false;
+                                            break;
+                                        };
+                                        if !bus.read_physical_bytes(pa, dst_s) {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                        off = end;
+                                    }
+                                    if all_ok {
+                                        if data_part == cached_head {
+                                            direct_eq = Some(true);
+                                        } else {
+                                            tail_part.fill(0);
+                                            direct_phys_changed = true;
+                                            direct_phys_zeroed = entry.zeroed_any;
+                                            direct_eq = Some(false);
+                                        }
+                                    }
+                                } else if data_len == cached_head.len() {
                                 let mut off = 0usize;
                                 let mut diff_idx: Option<usize> = None;
                                 let mut all_ok = true;
@@ -1551,6 +1748,7 @@ impl CbufReadCache {
                                     } else {
                                         direct_eq = Some(true);
                                     }
+                                }
                                 }
                             }
                         }
@@ -1620,10 +1818,14 @@ impl CbufReadCache {
             // Existing entry missed epoch/submit validation: read directly into `read_scratch` and
             // update the entry in place with zero extra HashMap probes.
             let (fresh_slice, zeroed_any) = if direct_phys_changed {
-                (
-                    self.read_scratch.get(..len_usize).unwrap_or(&[]),
-                    direct_phys_zeroed,
-                )
+                if direct_data.is_some() {
+                    (&[][..], direct_phys_zeroed)
+                } else {
+                    (
+                        self.read_scratch.get(..len_usize).unwrap_or(&[]),
+                        direct_phys_zeroed,
+                    )
+                }
             } else {
                 read_into_scratch(&mut self.read_scratch, bus, address, read_usize, len_usize)?
             };
@@ -1655,6 +1857,7 @@ impl CbufReadCache {
                 if entry.gmmu_mapping_gen == gmmu
                     && entry.host_mapping_epoch == store_host
                     && entry.zeroed_any == zeroed_any
+                    && !direct_phys_changed
                     && entry.bytes.as_slice() == fresh_slice
                 {
                     Self::record_clean_observation(entry, same_submit, cur_frame);
@@ -1719,29 +1922,34 @@ impl CbufReadCache {
                 // Reuse the existing `Arc<[u8]>` backing in place when the worker has already
                 // dropped the previous ref, or pull a recycled exact-size `Arc<[u8]>` returned by
                 // the worker to eliminate Windows backend-heap alloc/free churn.
-                let mut reused: Option<CbufData> = None;
-                if let CbufData::Shared(arc) = &mut entry.bytes
-                    && arc.len() == fresh_slice.len()
-                    && let Some(dst) = Arc::get_mut(arc)
-                {
-                    dst.copy_from_slice(fresh_slice);
-                    reused = Some(entry.bytes.clone());
-                }
-                let data = if let Some(r) = reused {
-                    r
+                let data = if let Some(direct) = direct_data.take() {
+                    entry.bytes = direct.clone();
+                    direct
                 } else {
-                    let fresh = if len_usize <= INLINE_CBUF_CAP {
-                        CbufData::from_slice(fresh_slice)
+                    let mut reused: Option<CbufData> = None;
+                    if let CbufData::Shared(arc) = &mut entry.bytes
+                        && arc.len() == fresh_slice.len()
+                        && let Some(dst) = Arc::get_mut(arc)
+                    {
+                        dst.copy_from_slice(fresh_slice);
+                        reused = Some(entry.bytes.clone());
+                    }
+                    if let Some(r) = reused {
+                        r
                     } else {
-                        alloc_shared_cbuf_arc_cold(
-                            self.shared_arc_pool.as_ref(),
-                            &mut self.local_arc_pool,
-                            &mut self.local_arc_count,
-                            fresh_slice,
-                        )
-                    };
-                    entry.bytes = fresh.clone();
-                    fresh
+                        let fresh = if len_usize <= INLINE_CBUF_CAP {
+                            CbufData::from_slice(fresh_slice)
+                        } else {
+                            alloc_shared_cbuf_arc_cold(
+                                self.shared_arc_pool.as_ref(),
+                                &mut self.local_arc_pool,
+                                &mut self.local_arc_count,
+                                fresh_slice,
+                            )
+                        };
+                        entry.bytes = fresh.clone();
+                        fresh
+                    }
                 };
                 self.next_cbuf_id = self.next_cbuf_id.wrapping_add(1);
                 if self.next_cbuf_id == 0 {
@@ -1774,7 +1982,7 @@ impl CbufReadCache {
                 return Ok((data, cid, zeroed_any, false, false));
             }
             return Ok((
-                CbufData::from_slice(fresh_slice),
+                direct_data.unwrap_or_else(|| CbufData::from_slice(fresh_slice)),
                 0,
                 zeroed_any,
                 false,
@@ -4547,6 +4755,126 @@ mod inline_coherence_tests {
             .read_cached_with_epochs(addr, len, len, ep2, Some(false), &mut bus)
             .unwrap();
         assert_eq!(bus.resolve_calls.get(), 1);
+    }
+
+    #[test]
+    fn dynamic_cbuf_direct_read_swaps_pooled_arc_safely_and_recycles_on_equal() {
+        use std::cell::RefCell;
+        struct DynBus {
+            ram: RefCell<Vec<u8>>,
+            global_ep: u64,
+        }
+        impl GpuMemoryReader for DynBus {
+            fn read_gpu(&mut self, _addr: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                dst.copy_from_slice(&self.ram.borrow()[..dst.len()]);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for DynBus {
+            fn write_gpu(&mut self, _addr: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn resolve_single_span_phys(&self, _va: GpuVAddr, _len: ByteLen) -> Option<u64> {
+                Some(0x10_0000)
+            }
+            fn read_physical_bytes(&self, _paddr: u64, dst: &mut [u8]) -> bool {
+                dst.copy_from_slice(&self.ram.borrow()[..dst.len()]);
+                true
+            }
+            fn bytes_equal_physical(&self, _paddr: u64, expected: &[u8]) -> Option<bool> {
+                Some(&self.ram.borrow()[..expected.len()] == expected)
+            }
+        }
+        let len = 256usize;
+        let mut bus = DynBus {
+            ram: RefCell::new(vec![0x11u8; len]),
+            global_ep: 1,
+        };
+        let mut cache = CbufReadCache::default();
+        let addr = GpuVAddr::new(0x8000_0000);
+        let ep1 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (first_data, id1, ..) = cache
+            .read_cached_with_epochs(addr, len, len, ep1, Some(false), &mut bus)
+            .unwrap();
+        // Hold an external clone of the first Arc so `entry.bytes` is NOT uniquely owned.
+        let external_first = first_data.clone();
+
+        // First change bumps `consecutive_misses` to 1.
+        bus.ram.borrow_mut().fill(0x22u8);
+        bus.global_ep = 2;
+        let ep2 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (second_data, id2, ..) = cache
+            .read_cached_with_epochs(addr, len, len, ep2, Some(false), &mut bus)
+            .unwrap();
+        assert_ne!(id1, id2);
+        assert_eq!(external_first.as_slice()[0], 0x11u8);
+        assert_eq!(second_data.as_slice()[0], 0x22u8);
+        let external_second = second_data.clone();
+
+        // Seed pool with a uniquely-owned 256-byte Arc; next change must consume it directly.
+        cache.recycle_local_arc(Arc::from(vec![0x00u8; len]));
+        assert_eq!(cache.local_arc_count, 1);
+        bus.ram.borrow_mut().fill(0x33u8);
+        bus.global_ep = 3;
+        let ep3 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (third_data, id3, ..) = cache
+            .read_cached_with_epochs(addr, len, len, ep3, Some(false), &mut bus)
+            .unwrap();
+        assert_ne!(id2, id3);
+        assert_eq!(external_second.as_slice()[0], 0x22u8);
+        assert_eq!(third_data.as_slice()[0], 0x33u8);
+        assert_eq!(cache.local_arc_count, 0);
+
+        // Seed pool again; unchanged bytes must preserve `id3` and return the Arc to pool.
+        cache.recycle_local_arc(Arc::from(vec![0x99u8; len]));
+        assert_eq!(cache.local_arc_count, 1);
+        bus.global_ep = 4;
+        let ep4 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (fourth_data, id4, ..) = cache
+            .read_cached_with_epochs(addr, len, len, ep4, Some(false), &mut bus)
+            .unwrap();
+        assert_eq!(id3, id4);
+        assert_eq!(fourth_data.as_slice()[0], 0x33u8);
+        assert_eq!(cache.local_arc_count, 1);
+
+        // Inline dynamic cbuf (<= INLINE_CBUF_CAP) changes directly on stack.
+        let ilen = 64usize;
+        let iaddr = GpuVAddr::new(0x8001_0000);
+        let (i1, iid1, ..) = cache
+            .read_cached_with_epochs(iaddr, ilen, ilen, ep4, Some(false), &mut bus)
+            .unwrap();
+        assert_eq!(i1.as_slice()[0], 0x33u8);
+        bus.ram.borrow_mut()[..ilen].fill(0x44u8);
+        bus.global_ep = 5;
+        let ep5 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (i2, iid2, ..) = cache
+            .read_cached_with_epochs(iaddr, ilen, ilen, ep5, Some(false), &mut bus)
+            .unwrap();
+        assert_ne!(iid1, iid2);
+        assert_eq!(i2.as_slice()[0], 0x44u8);
+        bus.ram.borrow_mut()[..ilen].fill(0x55u8);
+        bus.global_ep = 6;
+        let ep6 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (i3, iid3, ..) = cache
+            .read_cached_with_epochs(iaddr, ilen, ilen, ep6, Some(false), &mut bus)
+            .unwrap();
+        assert_ne!(iid2, iid3);
+        assert_eq!(i3.as_slice()[0], 0x55u8);
     }
 
 }

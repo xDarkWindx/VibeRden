@@ -706,6 +706,7 @@ impl VkMaxwell3dSink {
             (Vec::new(), Vec::new(), Vec::new())
         };
 
+        let op_seq = self.next_op_seq();
         // 3. Fetch sampled textures (matching live resident VRAM surfaces directly when possible)
         //    and retranslate if integer texture masks are non-zero.
         let (sampled_textures, sampled_tex_ranges) = if need_tex {
@@ -717,8 +718,9 @@ impl VkMaxwell3dSink {
             let mut textures = DispatchTextures {
                 lookup: ResidentTexLookupCtx {
                     written: Some(WrittenBuffers {
-                        cache: &mut self.ssbo_content_cache,
+                        dirty_ssbos: &self.dirty_ssbos,
                         dirty_surfaces: &self.dirty_surfaces,
+                        op_seq,
                         texel_align: compute_limits.texel_buffer_offset_align,
                     }),
                     surfaces: self.mirror.surfaces(&snapshots),
@@ -1057,7 +1059,7 @@ impl VkMaxwell3dSink {
             }
         }
         let t_wb_pre = (can_async && timers_enabled).then(Instant::now);
-        self.register_written_ssbos(&dirty_rw_targets, &mut req.early_copies, bus)?;
+        self.register_written_ssbos(&dirty_rw_targets, &mut req.early_copies, op_seq, bus)?;
         if can_async && req.early_copies.iter().any(EarlyCopy::has_bytes) {
             self.eager_ssbo_written_in_submit = true;
         }

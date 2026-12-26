@@ -855,12 +855,14 @@ impl VkMaxwell3dSink {
         if can_preload_heap && self.worker.is_none() {
             let _ = self.ensure_worker();
         }
+        let op_seq = self.next_op_seq();
         let land_handle = &self.cached_land_handle;
         let surfaces = self.mirror.surfaces(&snapshots);
         let mut res_tex_ctx = ResidentTexLookupCtx {
             written: Some(WrittenBuffers {
-                cache: &mut self.ssbo_content_cache,
+                dirty_ssbos: &self.dirty_ssbos,
                 dirty_surfaces: &self.dirty_surfaces,
+                op_seq,
                 texel_align: (self.cached_compute_limits.unwrap_or_default())
                     .texel_buffer_offset_align,
             }),
@@ -3721,7 +3723,7 @@ impl VkMaxwell3dSink {
         let written_ssbos: Vec<(u64, u64, u64)> = if written.is_empty() {
             Vec::new()
         } else {
-            self.register_written_ssbos(&written, &mut early_copies, bus)?;
+            self.register_written_ssbos(&written, &mut early_copies, op_seq, bus)?;
             self.eager_ssbo_written_in_submit |= early_copies.iter().any(EarlyCopy::has_bytes);
             written
                 .iter()

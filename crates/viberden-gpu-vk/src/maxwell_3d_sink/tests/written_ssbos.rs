@@ -364,7 +364,8 @@ fn what_came_back_before_a_write_does_not_count_as_that_write() {
         end: start + 4,
         write_bounded: true,
     }];
-    sink.register_written_ssbos(&written, &mut Vec::new(), &mut bus)
+    let op_seq = sink.next_op_seq();
+    sink.register_written_ssbos(&written, &mut Vec::new(), op_seq, &mut bus)
         .unwrap();
     sink.ssbo_content_cache.sync_landed_ssbos(&mut bus);
     assert_eq!(entry(&sink), (entry_base, content_id, true));
@@ -457,7 +458,8 @@ fn a_window_that_no_write_was_registered_for_owes_nothing() {
             end: start + 4,
             write_bounded: true,
         }];
-        sink.register_written_ssbos(&written, &mut Vec::new(), bus)
+        let op_seq = sink.next_op_seq();
+        sink.register_written_ssbos(&written, &mut Vec::new(), op_seq, bus)
             .unwrap();
         sink.ssbo_content_cache.entries[&entry_base].gpu_dirty
     };
@@ -650,7 +652,8 @@ fn a_write_without_usual_readers_tells_its_number_and_asks_for_no_copy() {
         write_bounded: true,
     }];
     let mut copies = Vec::new();
-    sink.register_written_ssbos(&written, &mut copies, &mut bus)
+    let op_seq = sink.next_op_seq();
+    sink.register_written_ssbos(&written, &mut copies, op_seq, &mut bus)
         .unwrap();
     let last = (sink.dirty_ssbos.records())
         .get(written[0].content_id)
@@ -719,7 +722,8 @@ fn a_write_while_an_early_copy_lands_gives_each_byte_its_number_once() {
         end: start + PAGE + 4,
         write_bounded: true,
     }];
-    sink.register_written_ssbos(&written, &mut Vec::new(), &mut bus)
+    let op_seq = sink.next_op_seq();
+    sink.register_written_ssbos(&written, &mut Vec::new(), op_seq, &mut bus)
         .unwrap();
     assert!(number(&bus) > second);
     assert!(marked(&bus, 0) && marked(&bus, 0x800) && marked(&bus, PAGE));
@@ -830,7 +834,8 @@ fn reading_one_piece_of_a_buffer_leaves_the_others_on_the_gpu() {
         write_bounded: true,
     }];
     let mut copies = Vec::new();
-    sink.register_written_ssbos(&written, &mut copies, &mut bus)
+    let op_seq = sink.next_op_seq();
+    sink.register_written_ssbos(&written, &mut copies, op_seq, &mut bus)
         .unwrap();
     assert_eq!(copies.len(), 1);
     assert_eq!(copies[0].part.spans, [(start, start + PIECE_BYTES)]);

@@ -7,10 +7,41 @@ use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use viberden_types::{ContentEpoch, PageIndex};
+
 use super::dirty_ssbo::{DirtySsboSpanList, DirtySsboSpanPair, clip_segments_to_spans};
+use super::left_out::LeftOutPages;
 use crate::by_address::ByAddress;
 use crate::resident_surfaces::{FxHashMap, normalize_phys_ranges};
 use crate::spans;
+
+/// Read-only metadata published by `DataStage` on [`DirtySsboRecord`] so `ImageStage`
+/// (`WrittenBuffers`) can validate 1D buffer texture bindings without touching `SsboContentCache`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct WrittenBufferMeta {
+    pub(super) meta_rev: u64,
+    pub(super) entry_len: u64,
+    pub(super) gmmu_gen: u64,
+    pub(super) host_epoch: Option<u64>,
+    pub(super) cap_hit: bool,
+    pub(super) armed_invalidation_epoch: Option<u64>,
+    pub(super) has_hot_pages: bool,
+    pub(super) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    pub(super) left_out: LeftOutPages,
+}
+
+impl WrittenBufferMeta {
+    #[inline]
+    pub(super) fn matches_header(&self, other: &Self) -> bool {
+        self.meta_rev == other.meta_rev
+            && self.entry_len == other.entry_len
+            && self.gmmu_gen == other.gmmu_gen
+            && self.host_epoch == other.host_epoch
+            && self.cap_hit == other.cap_hit
+            && self.armed_invalidation_epoch == other.armed_invalidation_epoch
+            && self.has_hot_pages == other.has_hot_pages
+    }
+}
 
 /// Offset in the window, physical address and length.
 pub(super) type Segment = (u64, u64, u64);
@@ -63,6 +94,16 @@ impl OverlayRuns {
             }
         }
         kept
+    }
+
+    #[inline]
+    pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
+        if start >= end || self.runs.is_empty() {
+            return false;
+        }
+        self.runs.iter().any(|&(off, _, len)| {
+            len > 0 && off < end && start < off.saturating_add(u64::from(len))
+        })
     }
 
     #[inline]
@@ -245,6 +286,17 @@ pub(super) struct DirtySsboRecord {
     pub(super) whole_page_registered: bool,
     /// `true` while every registered write overlapping this record had a proven bounded extent.
     pub(super) write_bounded: bool,
+    /// Earliest command stream position (`op_seq`) that registered a GPU write on this record.
+    pub(super) first_op_seq: u64,
+    /// Latest command stream position (`op_seq`) that registered a GPU write on this record.
+    pub(super) last_op_seq: u64,
+    /// Stream position (`op_seq`) at which `written_meta.page_stamps` was last published.
+    pub(super) clean_stamps_op_seq: u64,
+    /// Sorted disjoint `(start, end, first_written_op)` intervals recording the earliest `op_seq`
+    /// that made each sub-span GPU-dirty, for read-only `WrittenBuffers` lookup at position `P`.
+    dirty_span_ops: Vec<(u64, u64, u64)>,
+    /// Read-only `SsboContentCache` metadata snapshot for `WrittenBuffers` lookup.
+    pub(super) written_meta: Option<WrittenBufferMeta>,
 }
 
 /// The parts of `segments` on `spans` of the window.
@@ -283,9 +335,87 @@ impl DirtySsboRecord {
             parts_taken: 0,
             whole_page_registered: false,
             write_bounded: true,
+            first_op_seq: 0,
+            last_op_seq: 0,
+            clean_stamps_op_seq: 0,
+            dirty_span_ops: Vec::new(),
+            written_meta: None,
         };
         record.extend(spans, exact_spans, segments);
         record
+    }
+
+    /// Stamps `(first_op_seq, last_op_seq)` and records `first_written_op` for any newly covered
+    /// bytes in `exact_spans`, preserving earlier `first_written_op` values for existing bytes.
+    pub(super) fn note_write_op(
+        &mut self,
+        op_seq: u64,
+        exact_spans: &[(u64, u64)],
+        written_meta: Option<WrittenBufferMeta>,
+    ) {
+        if self.first_op_seq == 0 || (op_seq != 0 && op_seq < self.first_op_seq) {
+            self.first_op_seq = op_seq;
+        }
+        if op_seq > self.last_op_seq {
+            self.last_op_seq = op_seq;
+        }
+        if !exact_spans.is_empty() {
+            let existing: Vec<(u64, u64)> =
+                self.dirty_span_ops.iter().map(|&(s, e, _)| (s, e)).collect();
+            let added = spans::without(exact_spans, &existing);
+            if !added.is_empty() {
+                for (s, e) in added {
+                    if s < e {
+                        self.dirty_span_ops.push((s, e, op_seq));
+                    }
+                }
+                self.dirty_span_ops.sort_unstable_by_key(|&(s, _, _)| s);
+                self.dirty_span_ops.dedup_by(|next, last| {
+                    if next.2 == last.2 && next.0 <= last.1 {
+                        last.1 = last.1.max(next.1);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+        if let Some(meta) = written_meta {
+            self.update_written_meta(meta, op_seq);
+        }
+    }
+
+    pub(super) fn update_written_meta(&mut self, meta: WrittenBufferMeta, op_seq: u64) {
+        let unchanged = self
+            .written_meta
+            .as_ref()
+            .is_some_and(|cur| cur.matches_header(&meta));
+        if !unchanged {
+            self.written_meta = Some(meta);
+            self.clean_stamps_op_seq = op_seq;
+        }
+    }
+
+    /// Returns `true` when every byte of `[start, end)` is covered by GPU-written spans whose
+    /// `first_written_op < op_seq`.
+    pub(super) fn covers_dirty_before(&self, start: u64, end: u64, op_seq: u64) -> bool {
+        if start >= end || self.dirty_span_ops.is_empty() {
+            return false;
+        }
+        let mut covered = start;
+        for &(s, e, first_op) in &self.dirty_span_ops {
+            if first_op >= op_seq || e <= covered {
+                continue;
+            }
+            if s > covered {
+                return false;
+            }
+            covered = e.min(end);
+            if covered >= end {
+                return true;
+            }
+        }
+        covered >= end
     }
 
     /// What it holds on `spans` of the window.
@@ -299,6 +429,17 @@ impl DirtySsboRecord {
         part.block_overlays = self.block_overlays;
         part.parts_taken = self.parts_taken;
         part.write_bounded = self.write_bounded;
+        part.first_op_seq = self.first_op_seq;
+        part.last_op_seq = self.last_op_seq;
+        part.clean_stamps_op_seq = self.clean_stamps_op_seq;
+        part.written_meta = self.written_meta.clone();
+        for &(s, e, op) in &self.dirty_span_ops {
+            for (cs, ce) in spans::within(&[(s, e)], spans) {
+                if cs < ce {
+                    part.dirty_span_ops.push((cs, ce, op));
+                }
+            }
+        }
         part.pending_overlays = self.pending_overlays.on_spans(spans);
         for (seq, runs) in &self.in_flight_overlays {
             let clipped = runs.on_spans(spans);
@@ -313,6 +454,16 @@ impl DirtySsboRecord {
     #[inline]
     pub(super) fn has_undelivered_overlays(&self) -> bool {
         !self.pending_overlays.is_empty() || !self.in_flight_overlays.is_empty()
+    }
+
+    /// Returns `true` when any un-taken or in-flight CPU overlay overlaps `[start, end)`.
+    #[inline]
+    pub(super) fn has_undelivered_overlay_overlapping(&self, start: u64, end: u64) -> bool {
+        self.pending_overlays.overlaps(start, end)
+            || self
+                .in_flight_overlays
+                .iter()
+                .any(|(_, runs)| runs.overlaps(start, end))
     }
 
     #[inline]

@@ -3,12 +3,17 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::dirty_records::{AddedReportPhys, DirtyRecords, DirtySsboRecord, OverlayRuns, Segment};
+use super::dirty_records::{
+    AddedReportPhys, DirtyRecords, DirtySsboRecord, OverlayRuns, Segment, WrittenBufferMeta,
+};
 use super::landings::WrittenBytes;
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
-use crate::maxwell_3d::{SsboPart, is_report_page_id};
-use crate::resident_surfaces::{ChunkBloom, FxHashMap, normalize_phys_ranges};
+use super::ranges::effective_mapping_epochs;
+use crate::maxwell_3d::{SsboPart, TexelWindow, is_report_page_id};
+use crate::resident_surfaces::{ChunkBloom, DirtySurfaceIndex, FxHashMap, normalize_phys_ranges};
 use crate::spans;
+use viberden_gpu_core::maxwell::GpuMemoryBus;
+use viberden_types::{ByteLen, GpuVAddr};
 
 /// Cache entry and physical segments an SSBO is landed into.
 type EarlyLandTarget = (u64, Arc<[Segment]>);
@@ -1006,14 +1011,14 @@ impl DirtySsboIndex {
             .map_or_else(Default::default, DirtySsboRecord::held)
     }
 
-    /// Adds bytes on `pages`, which the record holds already. Returns `None` when they landed. The
-    /// caller tells the number of the write.
-    pub(super) fn add_exact_dirty_span_bounded(
+    pub(super) fn add_exact_dirty_span_with_op(
         &self,
         content_id: u64,
         pages: (u64, u64),
         exact_span: (u64, u64),
         write_bounded: bool,
+        op_seq: u64,
+        written_meta: Option<WrittenBufferMeta>,
     ) -> Option<AddedSpans> {
         let mut guard = self.records();
         let rec = guard.get_mut(content_id)?;
@@ -1021,7 +1026,21 @@ impl DirtySsboIndex {
             return None;
         }
         rec.write_bounded &= write_bounded;
+        rec.note_write_op(op_seq, &[exact_span], written_meta);
         self.add_to_record(&mut guard, content_id, &[], &[exact_span], &[])
+    }
+
+    /// Adds bytes on `pages`, which the record holds already. Returns `None` when they landed. The
+    /// caller tells the number of the write.
+    #[cfg(test)]
+    pub(super) fn add_exact_dirty_span_bounded(
+        &self,
+        content_id: u64,
+        pages: (u64, u64),
+        exact_span: (u64, u64),
+        write_bounded: bool,
+    ) -> Option<AddedSpans> {
+        self.add_exact_dirty_span_with_op(content_id, pages, exact_span, write_bounded, 0, None)
     }
 
     #[cfg(test)]
@@ -1097,11 +1116,14 @@ impl DirtySsboIndex {
     ///
     /// Returns `None` when `pages`, which the write is on, are not in the record any more: the part
     /// of it with them landed.
-    pub(super) fn set_write_seq_if_early_landing(
+    pub(super) fn set_write_seq_if_early_landing_with_op(
         &self,
         content_id: u64,
         pages: (u64, u64),
+        exact_span: (u64, u64),
         write_seq: u64,
+        op_seq: u64,
+        written_meta: Option<WrittenBufferMeta>,
     ) -> Option<EarlyLandWriteSeqStatus> {
         let mut guard = self.records();
         let rec = guard.get_mut(content_id)?;
@@ -1109,6 +1131,7 @@ impl DirtySsboIndex {
             return None;
         }
         rec.written_again(write_seq);
+        rec.note_write_op(op_seq, &[exact_span], written_meta);
         if rec.lands_early() {
             Some(EarlyLandWriteSeqStatus::EarlyLandingActive(Arc::clone(
                 rec.exact_phys_ranges(),
@@ -1116,6 +1139,162 @@ impl DirtySsboIndex {
         } else {
             Some(EarlyLandWriteSeqStatus::Updated)
         }
+    }
+
+    pub(super) fn note_already_registered_write_op(
+        &self,
+        content_id: u64,
+        exact_span: (u64, u64),
+        op_seq: u64,
+        written_meta: Option<WrittenBufferMeta>,
+    ) {
+        if op_seq == 0 && written_meta.is_none() {
+            return;
+        }
+        let mut guard = self.records();
+        if let Some(rec) = guard.get_mut(content_id) {
+            rec.note_write_op(op_seq, &[exact_span], written_meta);
+        }
+    }
+
+    pub(super) fn update_written_meta(
+        &self,
+        content_id: u64,
+        meta: WrittenBufferMeta,
+        op_seq: u64,
+    ) {
+        let mut guard = self.records();
+        if let Some(rec) = guard.get_mut(content_id) {
+            rec.update_written_meta(meta, op_seq);
+        }
+    }
+
+    /// Read-only `WrittenBuffers` lookup (`docs/architecture.md` §5.4 Rule 4): binds a resident
+    /// `TexelWindow` for a 1D buffer texture at command stream position `op_seq` without mutating
+    /// `SsboContentCache`, flushing overlays, or emitting `pending_updates`.
+    pub(super) fn lookup_written_buffer_window(
+        &self,
+        address: u64,
+        len: u64,
+        texel_align: u64,
+        op_seq: u64,
+        dirty_surfaces: &DirtySurfaceIndex,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<TexelWindow> {
+        if len == 0 || self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let end_va = address.checked_add(len)?;
+        let align = texel_align.max(1);
+        let ep = bus.bus_epoch_snapshot(false);
+        let mut eff_epochs: Option<(Option<u64>, Option<u64>)> = None;
+
+        enum Candidate {
+            Direct(TexelWindow),
+            VerifyClean {
+                window: TexelWindow,
+                armed: Option<u64>,
+                has_hot: bool,
+                page_stamps: Arc<[(viberden_types::PageIndex, viberden_types::ContentEpoch)]>,
+            },
+        }
+
+        let candidate = {
+            let guard = self.records();
+            let mut found = None;
+            for rec in guard.iter() {
+                if is_report_page_id(rec.content_id) || rec.first_op_seq >= op_seq {
+                    continue;
+                }
+                let Some(meta) = rec.written_meta.as_ref() else {
+                    continue;
+                };
+                if address < rec.entry_base {
+                    continue;
+                }
+                let entry_end = rec.entry_base.saturating_add(meta.entry_len);
+                if end_va > entry_end {
+                    continue;
+                }
+                let rel_off = address.saturating_sub(rec.entry_base);
+                if !rel_off.is_multiple_of(align) {
+                    continue;
+                }
+                let (cur_gmmu, cur_host) = if meta.cap_hit {
+                    *eff_epochs.get_or_insert_with(|| effective_mapping_epochs(bus))
+                } else {
+                    (ep.gmmu_raw, ep.host_raw)
+                };
+                if cur_gmmu != Some(meta.gmmu_gen) || cur_host != meta.host_epoch {
+                    continue;
+                }
+                let rel_end = rel_off.saturating_add(len);
+                if rec.has_undelivered_overlay_overlapping(rel_off, rel_end) {
+                    continue;
+                }
+                let window = TexelWindow {
+                    content_id: rec.content_id,
+                    offset: rel_off,
+                    len,
+                };
+                if rec.covers_dirty_before(rel_off, rel_end, op_seq) {
+                    found = Some(Candidate::Direct(window));
+                    break;
+                }
+                if rec.clean_stamps_op_seq >= op_seq {
+                    continue;
+                }
+                let (Ok(off_u), Ok(end_u)) = (usize::try_from(rel_off), usize::try_from(rel_end))
+                else {
+                    continue;
+                };
+                if meta.left_out.overlaps(&(off_u..end_u)) || meta.page_stamps.is_empty() {
+                    continue;
+                }
+                found = Some(Candidate::VerifyClean {
+                    window,
+                    armed: meta.armed_invalidation_epoch,
+                    has_hot: meta.has_hot_pages,
+                    page_stamps: Arc::clone(&meta.page_stamps),
+                });
+                break;
+            }
+            found
+        }?;
+
+        match candidate {
+            Candidate::Direct(window) => Some(window),
+            Candidate::VerifyClean {
+                window,
+                armed,
+                has_hot,
+                page_stamps,
+            } => {
+                if dirty_surfaces.count() > 0 {
+                    let mut phys = Vec::new();
+                    if bus
+                        .resolve_gpu_physical_ranges(GpuVAddr::new(address), ByteLen::new(len), &mut phys)
+                        .is_err()
+                        || dirty_surfaces.overlaps(&phys)
+                    {
+                        return None;
+                    }
+                }
+                let stamps_ok = (!has_hot && ep.armed.is_some() && armed == ep.armed)
+                    || bus.validate_gpu_page_epochs(&page_stamps);
+                stamps_ok.then_some(window)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_write_seq_if_early_landing(
+        &self,
+        content_id: u64,
+        pages: (u64, u64),
+        write_seq: u64,
+    ) -> Option<EarlyLandWriteSeqStatus> {
+        self.set_write_seq_if_early_landing_with_op(content_id, pages, (0, 0), write_seq, 0, None)
     }
 
     /// Where the pages on `part` of a window go, if no write came after the one of that number.
@@ -1251,9 +1430,9 @@ impl DirtySsboIndex {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "records dirty page spans, exact byte spans, segments, and whether write extent was proven bounded"
+        reason = "records dirty page spans, exact byte spans, segments, op_seq, written_meta, and boundedness"
     )]
-    pub(super) fn insert_dirty_spans_bounded(
+    pub(super) fn insert_dirty_spans_with_op(
         &self,
         entry_base: u64,
         content_id: u64,
@@ -1262,6 +1441,8 @@ impl DirtySsboIndex {
         add_exact_spans: &[(u64, u64)],
         add_segments: &[(u64, u64, u64)],
         write_bounded: bool,
+        op_seq: u64,
+        written_meta: Option<WrittenBufferMeta>,
     ) -> AddedSpans {
         let mut guard = self.records();
         for &(s, e) in add_spans {
@@ -1283,6 +1464,7 @@ impl DirtySsboIndex {
         if let Some(rec) = guard.get_mut(content_id) {
             rec.written_again(write_seq);
             rec.write_bounded &= write_bounded;
+            rec.note_write_op(op_seq, add_exact_spans, written_meta.clone());
         }
         if let Some(added) = self.add_to_record(
             &mut guard,
@@ -1296,6 +1478,7 @@ impl DirtySsboIndex {
         let buffer = (entry_base, content_id, write_seq);
         let mut record = DirtySsboRecord::new(buffer, add_spans, add_exact_spans, add_segments);
         record.write_bounded = write_bounded;
+        record.note_write_op(op_seq, add_exact_spans, written_meta);
         let held = record.held();
         let new_phys = Arc::clone(record.exact_phys_ranges());
         guard.insert(record);
@@ -1310,6 +1493,33 @@ impl DirtySsboIndex {
             index_gens: (before, self.next_mutation_gen()),
             inval_gen,
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records dirty page spans, exact byte spans, segments, and whether write extent was proven bounded"
+    )]
+    pub(super) fn insert_dirty_spans_bounded(
+        &self,
+        entry_base: u64,
+        content_id: u64,
+        write_seq: u64,
+        add_spans: &[(u64, u64)],
+        add_exact_spans: &[(u64, u64)],
+        add_segments: &[(u64, u64, u64)],
+        write_bounded: bool,
+    ) -> AddedSpans {
+        self.insert_dirty_spans_with_op(
+            entry_base,
+            content_id,
+            write_seq,
+            add_spans,
+            add_exact_spans,
+            add_segments,
+            write_bounded,
+            0,
+            None,
+        )
     }
 
     fn next_mutation_gen(&self) -> u64 {
@@ -1803,7 +2013,11 @@ fn regions_from_segments(segments: &[(u64, u64, u64)]) -> Vec<usize> {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{DirtySsboIndex, EarlyLandWriteSeqStatus, REPORT_PAGE_BYTES, ZPassNarrowReason};
+    use super::{
+        ByteLen, DirtySsboIndex, DirtySurfaceIndex, EarlyLandWriteSeqStatus, FxHashMap,
+        GpuMemoryBus, GpuVAddr, REPORT_PAGE_BYTES, TexelWindow, WrittenBufferMeta,
+        ZPassNarrowReason,
+    };
     use crate::maxwell_3d::report_page_id;
 
     #[test]
@@ -3081,5 +3295,309 @@ mod tests {
         assert!(idx.try_record_overlays(&[(0x55_0010, &[1, 2, 3, 4])]));
         assert!(idx.overlaps_va_with_pending_overlays(0x4_0000_0000, 0x1000));
         assert!(!idx.overlaps_va_with_pending_overlays(0x4_0001_0000, 0x1000));
+    }
+
+    struct StubWrittenBus {
+        gmmu_gen: u64,
+        host_epoch: Option<u64>,
+        armed_epoch: Option<u64>,
+        page_epochs: FxHashMap<viberden_types::PageIndex, viberden_types::ContentEpoch>,
+        pa_base: u64,
+        va_base: u64,
+    }
+
+    impl viberden_gpu_core::maxwell::GpuMemoryReader for StubWrittenBus {
+        fn read_gpu(
+            &mut self,
+            _addr: GpuVAddr,
+            dst: &mut [u8],
+        ) -> Result<(), viberden_gpu_core::maxwell::GpuExecError> {
+            dst.fill(0);
+            Ok(())
+        }
+    }
+
+    impl GpuMemoryBus for StubWrittenBus {
+        fn write_gpu(
+            &mut self,
+            _addr: GpuVAddr,
+            _src: &[u8],
+        ) -> Result<(), viberden_gpu_core::maxwell::GpuExecError> {
+            Ok(())
+        }
+
+        fn increment_syncpoint(
+            &mut self,
+            _id: u32,
+        ) -> Result<(), viberden_gpu_core::maxwell::GpuExecError> {
+            Ok(())
+        }
+
+        fn gpu_ticks(&self) -> u64 {
+            0
+        }
+
+        fn resolve_gpu_physical_ranges(
+            &self,
+            addr: GpuVAddr,
+            len: ByteLen,
+            out: &mut Vec<(u64, u64)>,
+        ) -> Result<(), viberden_gpu_core::maxwell::GpuExecError> {
+            out.clear();
+            let off = addr.get().saturating_sub(self.va_base);
+            out.push((self.pa_base.saturating_add(off), len.get()));
+            Ok(())
+        }
+
+        fn gmmu_mapping_generation(&self) -> Option<u64> {
+            Some(self.gmmu_gen)
+        }
+
+        fn host_mapping_epoch(&self) -> Option<u64> {
+            self.host_epoch
+        }
+
+        fn armed_invalidation_epoch(&self) -> Option<u64> {
+            self.armed_epoch
+        }
+
+        fn validate_gpu_page_epochs(
+            &self,
+            stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+        ) -> bool {
+            stamps
+                .iter()
+                .all(|&(pg, ep)| self.page_epochs.get(&pg).copied() == Some(ep))
+        }
+    }
+
+    fn make_written_meta(
+        entry_len: u64,
+        gmmu_gen: u64,
+        host_epoch: Option<u64>,
+        armed_invalidation_epoch: Option<u64>,
+        page_stamps: &[(u64, u64)],
+        left_out: super::super::left_out::LeftOutPages,
+    ) -> WrittenBufferMeta {
+        WrittenBufferMeta {
+            meta_rev: 1,
+            entry_len,
+            gmmu_gen,
+            host_epoch,
+            cap_hit: false,
+            armed_invalidation_epoch,
+            has_hot_pages: false,
+            page_stamps: page_stamps
+                .iter()
+                .map(|&(p, e)| (viberden_types::PageIndex::new(p), viberden_types::ContentEpoch::new(e)))
+                .collect(),
+            left_out,
+        }
+    }
+
+    #[test]
+    fn written_buffers_lookup_binds_when_written_before_p_and_rejects_unaligned_or_at_or_after_p() {
+        const VA: u64 = 0x5_0000_0000;
+        const PA: u64 = 0x60_0000;
+        let idx = DirtySsboIndex::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let mut bus = StubWrittenBus {
+            gmmu_gen: 7,
+            host_epoch: Some(3),
+            armed_epoch: Some(11),
+            page_epochs: FxHashMap::default(),
+            pa_base: PA,
+            va_base: VA,
+        };
+        let meta = make_written_meta(
+            0x2000,
+            7,
+            Some(3),
+            Some(11),
+            &[(PA >> 12, 1), ((PA >> 12) + 1, 1)],
+            super::super::left_out::LeftOutPages::default(),
+        );
+        idx.insert_dirty_spans_with_op(
+            VA,
+            55,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x100)],
+            &[(0, PA, 0x1000)],
+            true,
+            10,
+            Some(meta),
+        );
+
+        // Read at op_seq <= 10 must be rejected (`first_op_seq < P` required).
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x20, 0x40, 16, 10, &surfaces, &mut bus),
+            None
+        );
+        // Read at op_seq > 10 with aligned offset binds directly.
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x20, 0x40, 16, 11, &surfaces, &mut bus),
+            Some(TexelWindow {
+                content_id: 55,
+                offset: 0x20,
+                len: 0x40,
+            })
+        );
+        // Misaligned offset falls back to None.
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x20, 0x40, 64, 11, &surfaces, &mut bus),
+            None
+        );
+        // Mapping epoch mismatch (Rule 6) falls back to None.
+        bus.gmmu_gen = 8;
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x20, 0x40, 16, 11, &surfaces, &mut bus),
+            None
+        );
+    }
+
+    #[test]
+    fn written_buffers_lookup_falls_back_when_pending_or_in_flight_overlay_intersects_range() {
+        const VA: u64 = 0x5_1000_0000;
+        const PA: u64 = 0x70_0000;
+        let idx = DirtySsboIndex::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let mut bus = StubWrittenBus {
+            gmmu_gen: 1,
+            host_epoch: Some(1),
+            armed_epoch: Some(1),
+            page_epochs: FxHashMap::default(),
+            pa_base: PA,
+            va_base: VA,
+        };
+        let meta = make_written_meta(
+            0x1000,
+            1,
+            Some(1),
+            Some(1),
+            &[(PA >> 12, 1)],
+            super::super::left_out::LeftOutPages::default(),
+        );
+        idx.insert_dirty_spans_with_op(
+            VA,
+            66,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x200)],
+            &[(0, PA, 0x1000)],
+            true,
+            5,
+            Some(meta),
+        );
+
+        // Pending CPU overlay at [0x40..0x48) blocks overlapping slice, allows disjoint slice.
+        assert!(idx.try_record_overlays(&[(PA + 0x40, &[0xAA; 8])]));
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x30, 0x20, 16, 6, &surfaces, &mut bus),
+            None
+        );
+        assert!(
+            idx.lookup_written_buffer_window(VA + 0x100, 0x20, 16, 6, &surfaces, &mut bus)
+                .is_some()
+        );
+
+        // Taken into in_flight_overlays (not yet acked by VulkanWorker) still blocks overlap.
+        let (seq, _) = idx.take_overlays_for(66).expect("overlay expected");
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x30, 0x20, 16, 6, &surfaces, &mut bus),
+            None
+        );
+
+        // Once VulkanWorker acks Patch delivery, lookup binds again.
+        idx.ack_overlay_patches_delivered(&[(66, seq)]);
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x30, 0x20, 16, 6, &surfaces, &mut bus),
+            Some(TexelWindow {
+                content_id: 66,
+                offset: 0x30,
+                len: 0x20,
+            })
+        );
+    }
+
+    #[test]
+    fn written_buffers_lookup_clean_pages_validates_stamps_and_left_out() {
+        const VA: u64 = 0x5_2000_0000;
+        const PA: u64 = 0x80_0000;
+        let idx = DirtySsboIndex::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let mut page_epochs = FxHashMap::default();
+        page_epochs.insert(viberden_types::PageIndex::new(PA >> 12), viberden_types::ContentEpoch::new(4));
+        page_epochs.insert(
+            viberden_types::PageIndex::new((PA >> 12) + 1),
+            viberden_types::ContentEpoch::new(4),
+        );
+        let mut bus = StubWrittenBus {
+            gmmu_gen: 2,
+            host_epoch: Some(9),
+            armed_epoch: Some(50),
+            page_epochs,
+            pa_base: PA,
+            va_base: VA,
+        };
+        let mut left_out = super::super::left_out::LeftOutPages::default();
+        left_out.add(
+            &[viberden_types::PageIndex::new((PA >> 12) + 1)],
+            &[(PA, 0x2000, 0)],
+        );
+        let meta = make_written_meta(
+            0x2000,
+            2,
+            Some(9),
+            Some(50),
+            &[(PA >> 12, 4), ((PA >> 12) + 1, 4)],
+            left_out,
+        );
+        // Only [0..0x40) is GPU-written; [0x100..0x140) is clean on page 0; [0x1000..0x1040) is left_out on page 1.
+        idx.insert_dirty_spans_with_op(
+            VA,
+            88,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x40)],
+            &[(0, PA, 0x1000)],
+            true,
+            10,
+            Some(meta),
+        );
+
+        // Clean slice on page 0 binds when stamps match.
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x100, 0x40, 16, 11, &surfaces, &mut bus),
+            Some(TexelWindow {
+                content_id: 88,
+                offset: 0x100,
+                len: 0x40,
+            })
+        );
+        // Slice on left_out page 1 falls back to None.
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x1000, 0x40, 16, 11, &surfaces, &mut bus),
+            None
+        );
+        // When armed_epoch advances and page epoch mutates, clean slice falls back to None while
+        // GPU-written slice [0..0x40) still binds directly.
+        bus.armed_epoch = Some(51);
+        bus.page_epochs.insert(
+            viberden_types::PageIndex::new(PA >> 12),
+            viberden_types::ContentEpoch::new(5),
+        );
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA + 0x100, 0x40, 16, 11, &surfaces, &mut bus),
+            None
+        );
+        assert_eq!(
+            idx.lookup_written_buffer_window(VA, 0x40, 16, 11, &surfaces, &mut bus),
+            Some(TexelWindow {
+                content_id: 88,
+                offset: 0,
+                len: 0x40,
+            })
+        );
     }
 }

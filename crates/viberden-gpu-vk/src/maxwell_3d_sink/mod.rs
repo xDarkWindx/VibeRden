@@ -335,6 +335,7 @@ pub struct VkMaxwell3dSink {
     shader_dump: Option<ShaderDumpTarget>,
     failed_shader_dump_errors: u64,
     last_failed_shader_dump_error: Option<String>,
+    op_seq: u64,
     work_seq: WorkSeq,
     worker_tx_shared: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
     pending_async: Arc<PendingAsyncMsgs>,
@@ -617,6 +618,7 @@ impl VkMaxwell3dSink {
             shader_dump: None,
             failed_shader_dump_errors: 0,
             last_failed_shader_dump_error: None,
+            op_seq: 0,
             work_seq: WorkSeq::new(0),
             worker_tx_shared,
             pending_async,
@@ -1109,6 +1111,7 @@ impl VkMaxwell3dSink {
                 let entry_base = aligned_base.saturating_sub(bytes.offset as u64);
                 let dst_offset = dst_va.get().saturating_sub(entry_base);
                 let mut early_copies = Vec::new();
+                let op_seq = self.next_op_seq();
                 self.register_written_ssbos(
                     &[written_ssbos::WrittenRange {
                         entry_base,
@@ -1118,6 +1121,7 @@ impl VkMaxwell3dSink {
                         write_bounded: true,
                     }],
                     &mut early_copies,
+                    op_seq,
                     bus,
                 )?;
                 self.eager_ssbo_written_in_submit |= early_copies
@@ -2046,6 +2050,11 @@ fn vk_err_to_exec_err(err: &VkBackendError) -> GpuExecError {
 }
 
 impl VkMaxwell3dSink {
+    fn next_op_seq(&mut self) -> u64 {
+        self.op_seq = self.op_seq.wrapping_add(1).max(1);
+        self.op_seq
+    }
+
     fn next_work_seq(&mut self) -> WorkSeq {
         let next = self.work_seq.get().wrapping_add(1).max(1);
         self.work_seq = WorkSeq::new(next);

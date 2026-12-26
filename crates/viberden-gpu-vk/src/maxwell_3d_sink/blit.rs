@@ -994,6 +994,7 @@ impl VkMaxwell3dSink {
                 .flush_pending_cpu_overlays_for(dst_entry_base, dst_cid);
         }
         let mut early_copies = Vec::new();
+        let op_seq = self.next_op_seq();
         self.register_written_ssbos(
             &[WrittenRange {
                 entry_base: dst_entry_base,
@@ -1003,6 +1004,7 @@ impl VkMaxwell3dSink {
                 write_bounded: true,
             }],
             &mut early_copies,
+            op_seq,
             bus,
         )?;
         let ssbo_updates = self.ssbo_content_cache.take_pending_updates();

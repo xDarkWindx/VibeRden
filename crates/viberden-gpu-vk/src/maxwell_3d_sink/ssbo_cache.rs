@@ -363,10 +363,41 @@ pub(super) struct SsboContentEntry {
     /// Per-submit fast validation stamp:
     /// `(submit_seq, gmmu, host, armed, non_inline_or_global, dirty_ssbo_land_gen, hot_inline_hit_gen)`.
     last_validated_fast: (u64, Option<u64>, Option<u64>, Option<u64>, Option<u64>, u64, u64),
+    /// Incremented whenever `page_stamps`, `left_out`, or hot-page membership changes so
+    /// `DirtySsboRecord::written_meta` only refreshes on actual metadata changes.
+    meta_rev: u64,
+    /// Cached `Arc` view of `page_stamps` for O(1) publishing into `DirtySsboRecord::written_meta`.
+    page_stamps_arc: Option<Arc<[(PageIndex, ContentEpoch)]>>,
     last_used: u64,
 }
 
 impl SsboContentEntry {
+    #[inline]
+    fn bump_meta_rev(&mut self) {
+        self.meta_rev = self.meta_rev.wrapping_add(1).max(1);
+        self.page_stamps_arc = None;
+    }
+
+    fn written_buffer_meta(&mut self) -> super::dirty_records::WrittenBufferMeta {
+        let stamps = if let Some(ref arc) = self.page_stamps_arc {
+            Arc::clone(arc)
+        } else {
+            let arc: Arc<[(PageIndex, ContentEpoch)]> = Arc::from(self.page_stamps.as_slice());
+            self.page_stamps_arc = Some(Arc::clone(&arc));
+            arc
+        };
+        super::dirty_records::WrittenBufferMeta {
+            meta_rev: self.meta_rev,
+            entry_len: u64::try_from(self.byte_len).unwrap_or(0),
+            gmmu_gen: self.gmmu_mapping_gen,
+            host_epoch: self.host_mapping_epoch,
+            cap_hit: self.cap_hit,
+            armed_invalidation_epoch: self.armed_invalidation_epoch,
+            has_hot_pages: !self.hot_pages.is_empty(),
+            page_stamps: stamps,
+            left_out: self.left_out.clone(),
+        }
+    }
     /// Whether nothing can have written the hot pages since this submission looked at them.
     /// `global_write_epoch` and `non_inline_write_epoch` were read before: a write while this
     /// looks must not pass for seen.
@@ -738,6 +769,7 @@ impl SsboContentCache {
                 stamp.1 = ContentEpoch::ZERO;
             }
         }
+        entry.bump_meta_rev();
         let _ = capture_hot_page_region_epochs(&entry.hot_pages, bus, &mut entry.hot_region_epochs);
         self.rebuild_hot_pages_bloom();
     }
@@ -1139,6 +1171,7 @@ impl SsboContentCache {
                         *slot = (page, epoch);
                     }
                 }
+                entry.bump_meta_rev();
                 entry.armed_invalidation_epoch = None;
                 if let Ok(reg) = usize::try_from(hot.page.get() >> 9) {
                     entry.region_epochs.invalidate_regions(&[reg]);
@@ -1366,6 +1399,16 @@ impl SsboContentCache {
         (entry.content_id == content_id)
             .then(|| u64::try_from(entry.byte_len).ok())
             .flatten()
+    }
+
+    /// Publishes a read-only metadata snapshot for `WrittenBuffers` (`DirtySsboRecord::written_meta`).
+    pub(super) fn written_buffer_meta(
+        &mut self,
+        entry_base: u64,
+        content_id: u64,
+    ) -> Option<super::dirty_records::WrittenBufferMeta> {
+        self.window_of(entry_base, content_id)
+            .map(SsboContentEntry::written_buffer_meta)
     }
 
     /// The card has bytes of the window that memory lacks. They are registered by now: only their
@@ -1774,6 +1817,7 @@ impl SsboContentCache {
             entry
                 .left_out
                 .forget(&self.scratch_dirty_pages, &entry.phys_runs_by_pa);
+            entry.bump_meta_rev();
             entry.patch_host_bytes(&patches);
             // From before the search, too.
             entry.armed_invalidation_epoch = cur_armed;
@@ -2847,6 +2891,7 @@ impl SsboContentCache {
                                         }
                                     }
                                     entry.left_out.forget(&dirty_pages, &entry.phys_runs_by_pa);
+                                    entry.bump_meta_rev();
                                     entry.patch_host_bytes(&patches);
                                     // From before the search, too.
                                     if cur_armed.is_some() && !entry.page_stamps.is_empty() {
@@ -2932,6 +2977,7 @@ impl SsboContentCache {
                         if bus.read_gpu(base, &mut full_buf).is_ok() {
                             entry.clear_hot_pages();
                             entry.page_stamps = new_stamps;
+                            entry.bump_meta_rev();
                             entry.region_epochs = pre_bulk_regions;
                             entry.armed_invalidation_epoch = pre_bulk_armed;
                             if entry.region_epochs.is_empty()
@@ -3197,6 +3243,8 @@ impl SsboContentCache {
                 recently_landed_pages: Vec::new(),
                 gpu_written_pages: FxHashSet::default(),
                 last_validated_fast: (0, None, None, None, None, 0, 0),
+                meta_rev: 1,
+                page_stamps_arc: None,
                 last_used: seq,
             },
         );
@@ -3415,6 +3463,8 @@ mod ssbo_fastpath_tests {
             recently_landed_pages: Vec::new(),
             gpu_written_pages: FxHashSet::default(),
             last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);
@@ -3526,6 +3576,8 @@ mod ssbo_fastpath_tests {
             recently_landed_pages: Vec::new(),
             gpu_written_pages: FxHashSet::default(),
             last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(p_pg);
@@ -3660,6 +3712,8 @@ mod ssbo_fastpath_tests {
             recently_landed_pages: Vec::new(),
             gpu_written_pages: FxHashSet::default(),
             last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(p_pg);
@@ -3761,6 +3815,8 @@ mod ssbo_fastpath_tests {
             recently_landed_pages: Vec::new(),
             gpu_written_pages: FxHashSet::default(),
             last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);
@@ -3854,6 +3910,8 @@ mod ssbo_fastpath_tests {
             recently_landed_pages: Vec::new(),
             gpu_written_pages: FxHashSet::default(),
             last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);
@@ -3974,6 +4032,8 @@ mod ssbo_fastpath_tests {
             recently_landed_pages: Vec::new(),
             gpu_written_pages: FxHashSet::default(),
             last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);
@@ -6592,6 +6652,8 @@ mod hot_page_tests {
             recently_landed_pages: Vec::new(),
             gpu_written_pages: FxHashSet::default(),
             last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
             last_used: 1,
         };
         cache.entries.insert(base, entry);
@@ -6766,6 +6828,8 @@ mod hot_page_tests {
             recently_landed_pages: Vec::new(),
             gpu_written_pages: FxHashSet::default(),
             last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);

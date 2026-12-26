@@ -818,8 +818,9 @@ fn a_view_of_written_texels_starts_where_the_device_can_start_one() {
     assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
     let mut texels = |header: [u32; 8], texel_align| {
         let mut written = WrittenBuffers {
-            cache: &mut sink.ssbo_content_cache,
+            dirty_ssbos: &sink.dirty_ssbos,
             dirty_surfaces: &sink.dirty_surfaces,
+            op_seq: u64::MAX,
             texel_align,
         };
         let window = written.texels(&TicDescriptor::decode(header).unwrap(), bus);

@@ -10,7 +10,7 @@ use viberden_shader::ir::{StorageImageBinding, StorageImageDim, read_handle};
 use viberden_shader::{MAX_SSBO_BIND_RANGE, ShaderStage};
 
 use super::compute_ssbos::BufferTexels;
-use super::ssbo_cache::SsboContentCache;
+use super::dirty_ssbo::DirtySsboIndex;
 use super::tic::tic_format_info;
 use crate::kepler_compute_sink::{
     ComputeDeviceLimits, FetchedComputeSsbos, read_pool_descriptor_words, read_u32_from_cbufs,
@@ -102,8 +102,10 @@ pub(super) fn kept_bindings(
 
 /// The buffers that the GPU wrote and guest memory does not have yet.
 pub(super) struct WrittenBuffers<'a> {
-    pub(super) cache: &'a mut SsboContentCache,
+    pub(super) dirty_ssbos: &'a DirtySsboIndex,
     pub(super) dirty_surfaces: &'a DirtySurfaceIndex,
+    /// Command stream position `P` (`first_op_seq < op_seq` is required to bind).
+    pub(super) op_seq: u64,
     /// What the offset of a view of texels is a multiple of.
     pub(super) texel_align: u64,
 }
@@ -117,18 +119,14 @@ impl WrittenBuffers<'_> {
     ) -> Option<TexelWindow> {
         let format = tic_format_info(tic.format).filter(|format| !format.is_compressed)?;
         let (address, len) = memory_of(tic, format.bytes_per_block)?;
-        let (content_id, offset) = self.cache.try_get_dirty_resident_ubo_slice(
+        self.dirty_ssbos.lookup_written_buffer_window(
             address,
             len,
-            Some(self.dirty_surfaces),
+            self.texel_align,
+            self.op_seq,
+            self.dirty_surfaces,
             bus,
-        )?;
-        let is_aligned = offset.is_multiple_of(self.texel_align.max(1));
-        is_aligned.then_some(TexelWindow {
-            content_id,
-            offset,
-            len,
-        })
+        )
     }
 }
 

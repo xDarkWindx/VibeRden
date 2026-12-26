@@ -254,6 +254,10 @@ impl VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         bus.mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)?;
+        if self.dirty_ssbos.count() > 0 && self.dirty_ssbos.overlaps_phys(phys_ranges) {
+            self.dirty_ssbo_surface_overlap_gen =
+                self.dirty_ssbo_surface_overlap_gen.wrapping_add(1);
+        }
         self.note_written(image_id, phys_ranges, work_seq);
         Ok(())
     }

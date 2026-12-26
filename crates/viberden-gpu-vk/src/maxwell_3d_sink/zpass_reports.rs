@@ -15,7 +15,6 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 use super::VkMaxwell3dSink;
 use super::dirty_ssbo::ssbo_producer_id;
 use super::worker::{WorkerMsg, ZPassMsg};
-use super::written_ssbos::others;
 use crate::maxwell_3d::{ZPassReportTarget, report_page_id};
 use crate::resident_surfaces::FxHashMap;
 
@@ -28,12 +27,33 @@ const MAX_REPORT_PAGES: usize = 1 << 16;
 pub(super) struct ZPassReports {
     selected: Option<ChannelHandle>,
     page_ids: FxHashMap<(u64, u64), u64>,
+    page_overlap_gens: FxHashMap<u64, u64>,
 }
 
 impl ZPassReports {
     /// A new worker counts for nobody.
     pub(super) fn on_worker_reset(&mut self) {
         self.selected = None;
+        self.page_overlap_gens.clear();
+    }
+
+    fn should_advance_work_seq(
+        &mut self,
+        page: u64,
+        is_new_record: bool,
+        has_landing: bool,
+        surface_overlap_gen: u64,
+    ) -> bool {
+        if is_new_record {
+            self.page_overlap_gens.insert(page, surface_overlap_gen);
+            return false;
+        }
+        let last_gen = self.page_overlap_gens.get(&page).copied().unwrap_or(0);
+        let overlap_changed = last_gen != surface_overlap_gen;
+        if overlap_changed {
+            self.page_overlap_gens.insert(page, surface_overlap_gen);
+        }
+        has_landing || overlap_changed
     }
 
     fn known_page_id(&self, page: (u64, u64)) -> Option<u64> {
@@ -151,18 +171,53 @@ impl VkMaxwell3dSink {
             return Ok(false);
         };
         let producer = ssbo_producer_id(page);
-        // Whoever read these bytes from their page must look again.
-        if !added.new_phys.is_empty() {
+        if added.is_new_record {
+            // Register the full 4 KiB report page once in `HostMemory`; subsequent sub-reports
+            // on the same page stay lock-free unless early landing or surface overlap occurred.
             bus.mark_gpu_image_producer_ranges(producer, &added.new_phys, work_seq)?;
-        }
-        if let Some(all) = &added.landing {
-            // The reports from before this one may be on their way to memory.
-            let others = others(all, &added.new_phys);
-            bus.advance_gpu_image_producer_work_seq(producer, &others, work_seq)?;
+            let _ = self.zpass_reports.should_advance_work_seq(
+                page,
+                true,
+                false,
+                self.dirty_ssbo_surface_overlap_gen,
+            );
+        } else if self.zpass_reports.should_advance_work_seq(
+            page,
+            false,
+            added.landing.is_some(),
+            self.dirty_ssbo_surface_overlap_gen,
+        ) {
+            let fallback = [(frame, PAGE_BYTES)];
+            let ranges = added.landing.as_deref().unwrap_or(&fallback);
+            bus.advance_gpu_image_producer_work_seq(producer, ranges, work_seq)?;
         }
         // The worker may bring it to memory at once, which must know by then whose bytes these are.
         // Whoever finds the page and asks for it waits until these commands are over.
         self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(report.value, target)))?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zpass_report_registers_once_and_advances_only_on_early_land_or_overlap() {
+        let mut reports = ZPassReports::default();
+        let page = reports.page_id((0x10_0000, 0x20_0000)).unwrap();
+
+        // Initial registration records overlap gen and skips advance.
+        assert!(!reports.should_advance_work_seq(page, true, false, 3));
+        // Repeated sub-reports on the same page with no early landing and same overlap gen skip.
+        assert!(!reports.should_advance_work_seq(page, false, false, 3));
+        // Active early landing triggers advance even when overlap gen is unchanged.
+        assert!(reports.should_advance_work_seq(page, false, true, 3));
+        // Surface overlap gen bump triggers advance once, then resumes skipping.
+        assert!(reports.should_advance_work_seq(page, false, false, 4));
+        assert!(!reports.should_advance_work_seq(page, false, false, 4));
+        // Worker reset clears tracked overlap gens.
+        reports.on_worker_reset();
+        assert!(reports.should_advance_work_seq(page, false, false, 4));
     }
 }

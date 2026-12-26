@@ -452,6 +452,32 @@ impl DirtyRecords {
         })
     }
 
+    /// Fast path for adding a sub-report byte span to an already-registered ZPass report page.
+    /// Skips `pages`, `pages_va`, and segment merging since the full 4 KiB page is already tracked.
+    /// Returns `Some(true)` if new exact bytes were added, `Some(false)` if already covered.
+    pub(super) fn extend_report_exact_span(
+        &mut self,
+        content_id: u64,
+        span: (u64, u64),
+    ) -> Option<bool> {
+        let place = self.place_of(content_id)?;
+        let record = self.list.get_mut(place)?;
+        if span.0 >= span.1 || spans::covers(&record.exact_dirty_spans, span) {
+            return Some(false);
+        }
+        let new_bytes = spans::without(&[span], &record.exact_dirty_spans);
+        if new_bytes.is_empty() {
+            return Some(false);
+        }
+        spans::merge(&mut record.exact_dirty_spans, &new_bytes);
+        record.exact_phys_ranges = OnceCell::new();
+        let new_phys = clip_segments_to_spans(&record.phys_segments, &new_bytes);
+        let placed_bytes = record.placed(&new_bytes);
+        self.bytes.add(content_id, &new_phys);
+        self.bytes_va.add(content_id, &placed_bytes);
+        Some(true)
+    }
+
     /// The only record with the byte at `address` on its pages, with the offset of that byte in its
     /// window and how many follow in one piece.
     pub(super) fn sole_at(&self, address: u64) -> Option<(&DirtySsboRecord, u64, u64)> {

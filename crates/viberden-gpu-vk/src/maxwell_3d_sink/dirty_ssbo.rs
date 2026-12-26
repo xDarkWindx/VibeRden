@@ -33,6 +33,8 @@ pub(super) struct AddedSpans {
 
 /// What a report added to the record of its page.
 pub(super) struct AddedReport {
+    /// Whether this call created the page record (requiring initial `HostMemory` registration).
+    pub(super) is_new_record: bool,
     /// [`AddedSpans::new_phys`].
     pub(super) new_phys: Arc<[(u64, u64)]>,
     /// [`AddedSpans::landing`].
@@ -765,6 +767,7 @@ impl DirtySsboIndex {
         };
         self.drop_overlays_of_others(records, content_id, &grown.new_phys);
         let added = AddedReport {
+            is_new_record: false,
             new_phys: grown.new_phys,
             landing,
         };
@@ -936,11 +939,20 @@ impl DirtySsboIndex {
                 cleared_overlay = rec.pending_overlays.is_empty();
             }
             rec.written_again(write_seq);
+            let early_landing = rec.lands_early();
             if cleared_overlay {
                 self.publish_overlays(&guard);
             }
-            let (added, _) = self.grow(&mut guard, content_id, &[], &[span], &[])?;
-            return Some(added);
+            let grew = guard.extend_report_exact_span(content_id, span)?;
+            if grew {
+                let _ = self.next_mutation_gen();
+            }
+            let landing = early_landing.then(|| Arc::from([(frame, REPORT_PAGE_BYTES)]));
+            return Some(AddedReport {
+                is_new_record: false,
+                new_phys: Arc::from([]),
+                landing,
+            });
         }
         if require_existing {
             return None;
@@ -958,7 +970,8 @@ impl DirtySsboIndex {
             &[(0, frame, REPORT_PAGE_BYTES)],
         );
         Some(AddedReport {
-            new_phys: added.new_phys,
+            is_new_record: true,
+            new_phys: Arc::from([(frame, REPORT_PAGE_BYTES)]),
             landing: added.landing,
         })
     }
@@ -1332,8 +1345,12 @@ mod tests {
         assert_eq!(begin(1), None, "older than the last report");
         assert_eq!(begin(2), there);
         let during = report((0x10, 0x14), 3);
+        assert!(!during.is_new_record);
         assert!(during.new_phys.is_empty(), "{:?}", during.new_phys);
-        assert_eq!(during.landing.as_deref(), Some(&[(FRAME + 0x10, 0x10)][..]));
+        assert_eq!(
+            during.landing.as_deref(),
+            Some(&[(FRAME, REPORT_PAGE_BYTES)][..])
+        );
         index.finish_early_land(id, 2, &whole, true);
         assert!(
             index.records().get(id).is_some(),
@@ -1934,7 +1951,9 @@ mod tests {
         let first = idx
             .try_insert_report(20, (VA_PAGE, PA_PAGE), (0x10, 0x20), 1, false)
             .expect("new report page should insert");
-        assert_eq!(first.new_phys.as_ref(), &[(PA_PAGE + 0x10, 0x10)]);
+        assert!(first.is_new_record);
+        assert_eq!(first.new_phys.as_ref(), &[(PA_PAGE, REPORT_PAGE_BYTES)]);
+        let gen_after_first = idx.mutation_gen();
 
         // Another content_id owning the same physical page is rejected.
         assert!(
@@ -1949,8 +1968,23 @@ mod tests {
         let second = idx
             .try_insert_report(20, (VA_PAGE, PA_PAGE), (0x40, 0x48), 3, true)
             .expect("existing report page should grow");
-        assert_eq!(second.new_phys.as_ref(), &[(PA_PAGE + 0x40, 0x08)]);
+        assert!(!second.is_new_record);
+        assert!(second.new_phys.is_empty());
+        assert!(idx.mutation_gen() > gen_after_first);
+        assert!(idx.overlaps_exact_va(VA_PAGE + 0x40, 8));
+        assert!(idx.overlaps_exact_phys(&[(PA_PAGE + 0x40, 8)]));
+        assert!(!idx.overlaps_exact_va(VA_PAGE + 0x100, 8));
+        assert!(!idx.overlaps_exact_phys(&[(PA_PAGE + 0x100, 8)]));
         assert!(!idx.has_pending_overlays_for(20));
         assert!(!idx.has_pending_overlays());
+
+        // Re-inserting an already-covered span does not bump `mutation_gen`.
+        let gen_before_dup = idx.mutation_gen();
+        let dup = idx
+            .try_insert_report(20, (VA_PAGE, PA_PAGE), (0x40, 0x48), 4, true)
+            .expect("covered report span should still succeed");
+        assert!(!dup.is_new_record);
+        assert!(dup.new_phys.is_empty());
+        assert_eq!(idx.mutation_gen(), gen_before_dup);
     }
 }

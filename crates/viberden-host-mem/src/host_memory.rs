@@ -11,8 +11,9 @@ use viberden_memory_model::{
     ArmRoPagesOutcome, CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite,
     CpuWriteAction, CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DisarmOutcome,
     DrainStats, EmulatorWriteKind, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr,
-    HostPageAccess, KernelZeroKind, PageLedger, PageLedgerError, PageProtectionState, PageSnapshot,
-    ProducerDiscardReason, ProducerOwner, ReadTrapMode, ReadbackError, ReadbackLandingResult,
+    HostPageAccess, KernelZeroKind, PAGE_STAMP_EPOCH_MASK, PAGE_STAMP_GPU_DIRTY_BIT, PageLedger,
+    PageLedgerError, PageProtectionState, PageSnapshot, ProducerDiscardReason, ProducerOwner,
+    ReadTrapMode, ReadbackError, ReadbackLandingResult,
     ReadbackTicket, WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with,
     decide_cpu_read, decide_cpu_write,
 };
@@ -1254,6 +1255,58 @@ pub struct HostMemory<T, L> {
     /// Per-2 MiB physical DRAM region armed-invalidation mirror of
     /// [`PageLedger::region_armed_invalidation_epoch`].
     region_armed_invalidation_epochs: Box<[AtomicU64]>,
+    /// Lock-free per-4 KiB guest page mirror of [`PageLedger::packed_page_stamp`]: bits `0..63`
+    /// hold `ContentEpoch` and bit 63 (`PAGE_STAMP_GPU_DIRTY_BIT`) flags active GPU ownership
+    /// without a `stamped_beside_producer` exemption. Updated with `Release` before epoch bumps
+    /// and on [`GateGuard`] drop.
+    page_stamp_mirror: Box<[AtomicU64]>,
+}
+
+/// RAII wrapper around the `SessionCoherenceGate` guard guaranteeing that any dirty
+/// [`PageLedger::packed_page_stamp`] ranges are flushed to `page_stamp_mirror` before releasing
+/// the lock, even on early returns.
+struct GateGuard<'a> {
+    guard: MutexGuard<'a, CoherenceState>,
+    page_stamp_mirror: &'a [AtomicU64],
+}
+
+impl std::ops::Deref for GateGuard<'_> {
+    type Target = CoherenceState;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for GateGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for GateGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        sync_page_stamp_mirror_slice(&mut self.guard.ledger, self.page_stamp_mirror);
+        debug_assert!(!self.guard.ledger.has_dirty_stamp_ranges());
+    }
+}
+
+#[inline]
+fn sync_page_stamp_mirror_slice(ledger: &mut PageLedger, mirror: &[AtomicU64]) {
+    if !ledger.has_dirty_stamp_ranges() {
+        return;
+    }
+    ledger.flush_dirty_page_stamps(|page, packed| {
+        if let Ok(idx) = usize::try_from(page.get())
+            && let Some(slot) = mirror.get(idx)
+        {
+            slot.store(packed, Ordering::Release);
+            debug_assert_eq!(slot.load(Ordering::Relaxed), packed);
+        }
+    });
 }
 
 impl<T, L> HostMemory<T, L> {
@@ -1369,11 +1422,18 @@ impl<T, L> HostMemory<T, L> {
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let ledger = PageLedger::new(
-            device_memory.total_guest_pages(),
-            config.host_page_size,
-            config.rewatch,
-        )?;
+        let total_guest_pages = device_memory.total_guest_pages();
+        let page_stamp_count = usize::try_from(total_guest_pages).map_err(|_| {
+            HostMemoryError::PhysicalRangeOverflow {
+                paddr: GuestPAddr::new(0),
+                len: device_memory.len(),
+            }
+        })?;
+        let page_stamp_mirror = (0..page_stamp_count)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let ledger = PageLedger::new(total_guest_pages, config.host_page_size, config.rewatch)?;
         let write_log = CpuWriteLogBank::new(
             config.write_log_max_writers,
             config.write_log_capacity_per_writer,
@@ -1429,6 +1489,7 @@ impl<T, L> HostMemory<T, L> {
             armed_invalidation_epoch: AtomicU64::new(0),
             region_write_epochs,
             region_armed_invalidation_epochs,
+            page_stamp_mirror,
         })
     }
 
@@ -1729,6 +1790,7 @@ impl<T, L> HostMemory<T, L> {
 
     #[inline]
     fn sync_armed_invalidation_epoch(&self, ledger: &mut PageLedger) {
+        sync_page_stamp_mirror_slice(ledger, &self.page_stamp_mirror);
         let next = ledger.armed_invalidation_epoch();
         if self.armed_invalidation_epoch.load(Ordering::Relaxed) != next {
             (self.begun_armed_invalidation_epoch).store(next, Ordering::Release);
@@ -1879,7 +1941,13 @@ impl<T, L> HostMemory<T, L> {
         hash
     }
 
-    fn bump_region_write_epochs(&self, paddr: GuestPAddr, len: ByteLen) {
+    fn bump_region_write_epochs(
+        &self,
+        ledger: &mut PageLedger,
+        paddr: GuestPAddr,
+        len: ByteLen,
+    ) {
+        sync_page_stamp_mirror_slice(ledger, &self.page_stamp_mirror);
         if len.get() == 0 || self.region_write_epochs.is_empty() {
             return;
         }
@@ -1901,35 +1969,48 @@ impl<T, L> HostMemory<T, L> {
         }
     }
 
-    /// Validates under `SessionCoherenceGate` that every `(PageIndex, ContentEpoch)` in `stamps`
-    /// still matches the current `PageLedger` epoch and has no active GPU producer (`Lote 3B`,
-    /// `#381 [B1]`).
+    /// Lock-free validation against `page_stamp_mirror` that every `(PageIndex, ContentEpoch)`
+    /// in `stamps` still matches the current `PageLedger` epoch and has no active GPU producer
+    /// (unless exempted by `stamped_beside_producer`).
     #[must_use]
     pub fn validate_physical_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
-        let Ok(state) = self.lock_gate() else {
-            return false;
-        };
-        state.ledger.all_page_epochs_clean(stamps)
+        let mirror = &self.page_stamp_mirror;
+        for &(page, expected) in stamps {
+            let Ok(idx) = usize::try_from(page.get()) else {
+                return false;
+            };
+            let Some(slot) = mirror.get(idx) else {
+                return false;
+            };
+            if slot.load(Ordering::Acquire) != expected.get() {
+                return false;
+            }
+        }
+        true
     }
 
-    /// Appends every `(page, expected_epoch)` in `stamps` whose current epoch or producer state
-    /// no longer matches into `out_dirty_pages`. Returns `false` if the gate is poisoned.
+    /// Lock-free scan appending every `(page, expected_epoch)` in `stamps` whose current epoch
+    /// or producer state no longer matches `page_stamp_mirror` into `out_dirty_pages`.
     pub fn find_dirty_physical_pages(
         &self,
         stamps: &[(PageIndex, ContentEpoch)],
         out_dirty_pages: &mut Vec<PageIndex>,
     ) -> bool {
-        let Ok(state) = self.lock_gate() else {
-            return false;
-        };
-        state
-            .ledger
-            .collect_dirty_page_epochs(stamps, out_dirty_pages);
+        let mirror = &self.page_stamp_mirror;
+        for &(page, expected) in stamps {
+            let clean = usize::try_from(page.get())
+                .ok()
+                .and_then(|idx| mirror.get(idx))
+                .is_some_and(|slot| slot.load(Ordering::Acquire) == expected.get());
+            if !clean {
+                out_dirty_pages.push(page);
+            }
+        }
         true
     }
 
-    /// Scans all `(page, expected_epoch)` sub-slices of `stamps` falling within `regions` under a
-    /// single coherence gate lock, appending changed pages into `out_dirty_pages`.
+    /// Lock-free scan over all `(page, expected_epoch)` sub-slices of `stamps` falling within
+    /// `regions`, appending changed pages into `out_dirty_pages`.
     pub fn find_dirty_physical_pages_in_regions(
         &self,
         stamps: &[(PageIndex, ContentEpoch)],
@@ -1939,39 +2020,52 @@ impl<T, L> HostMemory<T, L> {
         if regions.is_empty() || stamps.is_empty() {
             return true;
         }
-        let Ok(state) = self.lock_gate() else {
-            return false;
-        };
+        let mirror = &self.page_stamp_mirror;
         for &region in regions {
             let first_page = (region as u64) << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
             let end_page = (region as u64).saturating_add(1)
                 << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
             let lo = stamps.partition_point(|&(p, _)| p.get() < first_page);
             let hi = stamps.partition_point(|&(p, _)| p.get() < end_page);
-            if let Some(tracked) = stamps.get(lo..hi)
-                && !tracked.is_empty()
-            {
-                state
-                    .ledger
-                    .collect_dirty_page_epochs(tracked, out_dirty_pages);
+            if let Some(tracked) = stamps.get(lo..hi) {
+                for &(page, expected) in tracked {
+                    let clean = usize::try_from(page.get())
+                        .ok()
+                        .and_then(|idx| mirror.get(idx))
+                        .is_some_and(|slot| slot.load(Ordering::Acquire) == expected.get());
+                    if !clean {
+                        out_dirty_pages.push(page);
+                    }
+                }
             }
         }
         true
     }
 
-    /// Updates changed `(PageIndex, ContentEpoch)` entries in `stamps` in place and appends
-    /// their indices to `out_dirty_indices`.
+    /// Lock-free refresh updating changed `(PageIndex, ContentEpoch)` entries in `stamps` in
+    /// place and appending their indices to `out_dirty_indices`.
     pub fn refresh_dirty_physical_page_epochs(
         &self,
         stamps: &mut [(PageIndex, ContentEpoch)],
         out_dirty_indices: &mut Vec<usize>,
     ) -> bool {
-        let Ok(state) = self.lock_gate() else {
-            return false;
-        };
-        state
-            .ledger
-            .refresh_dirty_page_epochs(stamps, out_dirty_indices);
+        let mirror = &self.page_stamp_mirror;
+        for (idx, (page, expected)) in stamps.iter_mut().enumerate() {
+            let Some(slot) = usize::try_from(page.get())
+                .ok()
+                .and_then(|p_idx| mirror.get(p_idx))
+            else {
+                out_dirty_indices.push(idx);
+                continue;
+            };
+            let packed = slot.load(Ordering::Acquire);
+            if packed != expected.get() {
+                if (packed & PAGE_STAMP_GPU_DIRTY_BIT) == 0 {
+                    *expected = ContentEpoch::new(packed & PAGE_STAMP_EPOCH_MASK);
+                }
+                out_dirty_indices.push(idx);
+            }
+        }
         true
     }
 
@@ -2350,6 +2444,7 @@ impl<T, L> HostMemory<T, L> {
         let frame_id = state.current_frame_id;
         let dram_len = usize::try_from(self.device_memory.len().get()).unwrap_or(usize::MAX);
         let mut cleared_pages: Vec<PageIndex> = Vec::new();
+        let mut written_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
         let result = complete_readback_landing_with(
             ticket,
             completed_fence_seq,
@@ -2390,7 +2485,7 @@ impl<T, L> HostMemory<T, L> {
                                 guest_ram_len: dram_len,
                             }
                         })?;
-                        self.bump_region_write_epochs(paddr, copy_len);
+                        written_ranges.push((paddr, copy_len));
                         let invalidated = self
                             .exclusive_monitor
                             .invalidate_physical_range_returning_cleared(paddr, copy_len);
@@ -2404,6 +2499,9 @@ impl<T, L> HostMemory<T, L> {
                 Ok(())
             },
         )?;
+        for (paddr, copy_len) in written_ranges {
+            self.bump_region_write_epochs(&mut state.ledger, paddr, copy_len);
+        }
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         self.sync_armed_invalidation_epoch(&mut state.ledger);
         self.bump_all_write_epochs();
@@ -2527,6 +2625,7 @@ impl<T, L> HostMemory<T, L> {
         if !changed_pages.is_empty()
             && let Some(binding) = &self.fastmem
         {
+            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             changed_pages.sort_unstable();
             changed_pages.dedup();
             let reserved_pages = self.trapped_reservation_pages();
@@ -2545,6 +2644,7 @@ impl<T, L> HostMemory<T, L> {
         if bump_epochs_if_unchanged || stamps_ended || !changed_pages.is_empty() {
             for &(start, end) in merged {
                 self.bump_region_write_epochs(
+                    &mut state.ledger,
                     GuestPAddr::new(start),
                     ByteLen::new(end.saturating_sub(start)),
                 );
@@ -2659,6 +2759,7 @@ impl<T, L> HostMemory<T, L> {
         if !changed_pages.is_empty()
             && let Some(binding) = &self.fastmem
         {
+            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             changed_pages.sort_unstable();
             changed_pages.dedup();
             let reserved_pages = self.trapped_reservation_pages();
@@ -2681,6 +2782,7 @@ impl<T, L> HostMemory<T, L> {
                 if *needs_bump {
                     for &(start, end) in merged {
                         self.bump_region_write_epochs(
+                            &mut state.ledger,
                             GuestPAddr::new(start),
                             ByteLen::new(end.saturating_sub(start)),
                         );
@@ -2749,6 +2851,7 @@ impl<T, L> HostMemory<T, L> {
         if !changed_pages.is_empty()
             && let Some(binding) = &self.fastmem
         {
+            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             changed_pages.sort_unstable();
             changed_pages.dedup();
             let reserved_pages = self.trapped_reservation_pages();
@@ -2764,9 +2867,13 @@ impl<T, L> HostMemory<T, L> {
         }
         let _ = stamps_before;
         if whole_page {
-            self.bump_region_write_epochs(page_paddr, ByteLen::new(GUEST_PAGE_SIZE));
+            self.bump_region_write_epochs(
+                &mut state.ledger,
+                page_paddr,
+                ByteLen::new(GUEST_PAGE_SIZE),
+            );
         } else {
-            self.bump_region_write_epochs(exact_paddr, exact_len);
+            self.bump_region_write_epochs(&mut state.ledger, exact_paddr, exact_len);
         }
         self.sync_armed_invalidation_epoch(&mut state.ledger);
         self.bump_all_write_epochs();
@@ -2825,6 +2932,7 @@ impl<T, L> HostMemory<T, L> {
                     affected_pages.push(PageIndex::new(idx));
                 }
             }
+            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             let reserved_pages = self.trapped_reservation_pages();
             sync_shared_fastmem_for_physical_pages(
                 binding,
@@ -2873,6 +2981,7 @@ impl<T, L> HostMemory<T, L> {
         {
             affected_pages.sort_unstable();
             affected_pages.dedup();
+            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             let reserved_pages = self.trapped_reservation_pages();
             sync_shared_fastmem_for_physical_pages(
                 binding,
@@ -2953,10 +3062,11 @@ impl<T, L> HostMemory<T, L> {
         let owner = ProducerOwner::Image(image_handle);
         let max_write_pos = WritePos::submit_end(WorkSeq::new(u64::MAX));
         let mut cleared_pages: Vec<PageIndex> = Vec::new();
+        let mut bumped_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::with_capacity(validated.len());
 
         for (paddr, byte_len, bytes) in validated {
             self.device_memory.write_physical(paddr, bytes)?;
-            self.bump_region_write_epochs(paddr, byte_len);
+            bumped_ranges.push((paddr, byte_len));
             let invalidated = self
                 .exclusive_monitor
                 .invalidate_physical_range_returning_cleared(paddr, byte_len);
@@ -3003,6 +3113,7 @@ impl<T, L> HostMemory<T, L> {
         affected_pages.sort_unstable();
         affected_pages.dedup();
         if let Some(binding) = &self.fastmem {
+            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             let reserved_pages = self.trapped_reservation_pages();
             sync_shared_fastmem_for_physical_pages(
                 binding,
@@ -3013,6 +3124,9 @@ impl<T, L> HostMemory<T, L> {
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
             )?;
+        }
+        for (paddr, byte_len) in bumped_ranges {
+            self.bump_region_write_epochs(&mut state.ledger, paddr, byte_len);
         }
         self.sync_armed_invalidation_epoch(&mut state.ledger);
         self.bump_all_write_epochs();
@@ -3066,6 +3180,7 @@ impl<T, L> HostMemory<T, L> {
         let mut results = Vec::with_capacity(items.len());
         let mut affected_pages: Vec<PageIndex> = Vec::new();
         let mut cleared_pages: Vec<PageIndex> = Vec::new();
+        let mut bumped_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
         let mut any_landed = false;
         let mut any_bytes_written = false;
 
@@ -3201,7 +3316,7 @@ impl<T, L> HostMemory<T, L> {
                     break;
                 };
                 affected_pages.extend((start_page..end_page).map(PageIndex::new));
-                self.bump_region_write_epochs(paddr, byte_len);
+                bumped_ranges.push((paddr, byte_len));
                 let invalidated = self
                     .exclusive_monitor
                     .invalidate_physical_range_returning_cleared(paddr, byte_len);
@@ -3289,6 +3404,7 @@ impl<T, L> HostMemory<T, L> {
             if !affected_pages.is_empty()
                 && let Some(binding) = &self.fastmem
             {
+                sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
                 let reserved_pages = self.trapped_reservation_pages();
                 finalize_res = sync_shared_fastmem_for_physical_pages(
                     binding,
@@ -3299,6 +3415,9 @@ impl<T, L> HostMemory<T, L> {
                     &self.fastmem_vm_failures,
                     &self.fastmem_protection_updates,
                 );
+            }
+            for (paddr, byte_len) in bumped_ranges {
+                self.bump_region_write_epochs(&mut state.ledger, paddr, byte_len);
             }
             self.sync_armed_invalidation_epoch(&mut state.ledger);
             if any_bytes_written {
@@ -3442,6 +3561,7 @@ impl<T, L> HostMemory<T, L> {
                 _ => written.push((paddr, byte_len)),
             }
         }
+        let mut bumped_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::with_capacity(written.len());
         for (paddr, byte_len) in written {
             let (start_page, end_page) = page_span_for_range(paddr, byte_len).ok_or(
                 HostMemoryError::PhysicalRangeOverflow {
@@ -3450,7 +3570,7 @@ impl<T, L> HostMemory<T, L> {
                 },
             )?;
             affected_pages.extend((start_page..end_page).map(PageIndex::new));
-            self.bump_region_write_epochs(paddr, byte_len);
+            bumped_ranges.push((paddr, byte_len));
             let invalidated = self
                 .exclusive_monitor
                 .invalidate_physical_range_returning_cleared(paddr, byte_len);
@@ -3500,6 +3620,7 @@ impl<T, L> HostMemory<T, L> {
         affected_pages.sort_unstable();
         affected_pages.dedup();
         if let Some(binding) = &self.fastmem {
+            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             let reserved_pages = self.trapped_reservation_pages();
             sync_shared_fastmem_for_physical_pages(
                 binding,
@@ -3510,6 +3631,9 @@ impl<T, L> HostMemory<T, L> {
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
             )?;
+        }
+        for (paddr, byte_len) in bumped_ranges {
+            self.bump_region_write_epochs(&mut state.ledger, paddr, byte_len);
         }
         self.sync_armed_invalidation_epoch(&mut state.ledger);
         if non_empty_u64 > 0 {
@@ -3662,6 +3786,7 @@ impl<T, L> HostMemory<T, L> {
         if !protection_batch.is_empty()
             && let Some(binding) = &self.fastmem
         {
+            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             let reserved_pages = self.trapped_reservation_pages();
             sync_shared_fastmem_for_physical_range(
                 binding,
@@ -3677,7 +3802,7 @@ impl<T, L> HostMemory<T, L> {
         if !cleared_pages.is_empty() {
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         }
-        self.bump_region_write_epochs(paddr, len);
+        self.bump_region_write_epochs(&mut state.ledger, paddr, len);
         self.sync_armed_invalidation_epoch(&mut state.ledger);
         if bump_non_inline {
             self.bump_all_write_epochs();
@@ -3863,6 +3988,9 @@ impl<T, L> HostMemory<T, L> {
 
         let write_kind = emulator_write_kind_for_writer(origin);
         let frame_id = state.current_frame_id;
+        let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
+        let mut changed_pages: Vec<PageIndex> = Vec::new();
+        let mut last_single_reg: Option<usize> = None;
         for (dirty_pos, &(paddr, len, start_page, end_page, idx)) in dirty_slice.iter().enumerate()
         {
             let Some(&(_, src)) = writes.get(idx) else {
@@ -3886,25 +4014,38 @@ impl<T, L> HostMemory<T, L> {
             else {
                 return Ok(None);
             };
-            if !protection_batch.is_empty()
-                && let Some(binding) = &self.fastmem
-            {
-                let reserved_pages = self.trapped_reservation_pages();
-                sync_shared_fastmem_for_physical_range(
-                    binding,
-                    &self.device_memory,
-                    &state.ledger,
-                    &reserved_pages,
-                    paddr,
-                    len,
-                    &self.fastmem_vm_failures,
-                    &self.fastmem_protection_updates,
-                );
+            if !protection_batch.is_empty() && self.fastmem.is_some() {
+                for tr in protection_batch.transitions() {
+                    let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
+                    let count = tr.host_page_count.saturating_mul(guest_per_host);
+                    for p in p0..p0.saturating_add(count) {
+                        changed_pages.push(PageIndex::new(p));
+                    }
+                }
             }
             if !cleared_pages.is_empty() {
                 self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             }
-            self.bump_region_write_epochs(paddr, len);
+            let r_start = usize::try_from(paddr.get() >> REGION_WRITE_EPOCH_SHIFT).ok();
+            let r_end = usize::try_from(
+                paddr
+                    .get()
+                    .saturating_add(len.get())
+                    .saturating_sub(1)
+                    >> REGION_WRITE_EPOCH_SHIFT,
+            )
+            .ok();
+            if let (Some(rs), Some(re)) = (r_start, r_end)
+                && rs == re
+            {
+                if last_single_reg != Some(rs) {
+                    self.bump_region_write_epochs(&mut state.ledger, paddr, len);
+                    last_single_reg = Some(rs);
+                }
+            } else {
+                self.bump_region_write_epochs(&mut state.ledger, paddr, len);
+                last_single_reg = None;
+            }
             if !discard_log {
                 let _ = state
                     .write_log
@@ -3916,6 +4057,23 @@ impl<T, L> HostMemory<T, L> {
                 *slot = idx;
             }
         }
+        if !changed_pages.is_empty()
+            && let Some(binding) = &self.fastmem
+        {
+            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
+            changed_pages.sort_unstable();
+            changed_pages.dedup();
+            let reserved_pages = self.trapped_reservation_pages();
+            let _ = sync_shared_fastmem_for_physical_pages(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                &changed_pages,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            );
+        }
         self.sync_armed_invalidation_epoch(&mut state.ledger);
         if bump_non_inline {
             self.bump_all_write_epochs();
@@ -3925,9 +4083,13 @@ impl<T, L> HostMemory<T, L> {
         Ok(Some(dirty_count))
     }
 
-    fn lock_gate(&self) -> Result<std::sync::MutexGuard<'_, CoherenceState>, HostMemoryError> {
-        self.gate.lock_state().inspect_err(|_| {
+    fn lock_gate(&self) -> Result<GateGuard<'_>, HostMemoryError> {
+        let guard = self.gate.lock_state().inspect_err(|_| {
             self.gate_poison_errors.fetch_add(1, Ordering::Relaxed);
+        })?;
+        Ok(GateGuard {
+            guard,
+            page_stamp_mirror: &self.page_stamp_mirror,
         })
     }
 
@@ -4082,6 +4244,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             if !changed_pages.is_empty()
                 && let Some(binding) = &self.fastmem
             {
+                sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
                 let reserved_pages = self.trapped_reservation_pages();
                 sync_shared_fastmem_for_physical_pages(
                     binding,
@@ -4170,7 +4333,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 ));
             };
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
-            self.bump_region_write_epochs(paddr, len);
+            self.bump_region_write_epochs(&mut state.ledger, paddr, len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
             self.bump_all_write_epochs();
             if !discard_log {
@@ -4263,7 +4426,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 ));
             };
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
-            self.bump_region_write_epochs(paddr, len);
+            self.bump_region_write_epochs(&mut state.ledger, paddr, len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
             self.bump_all_write_epochs();
             if !discard_log {
@@ -4577,6 +4740,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 }
                 let _ = state.ledger.note_producers_in_ram(page)?;
                 if let Some(binding) = &self.fastmem {
+                    sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
                     sync_shared_fastmem_for_physical_pages(
                         binding,
                         &self.device_memory,
@@ -4677,7 +4841,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         require_write_perm: bool,
         overlay_bytes: Option<&[u8]>,
         segments: &mut Vec<GuestMappedSegment>,
-    ) -> Result<(std::sync::MutexGuard<'a, CoherenceState>, bool), GuestAccessError> {
+    ) -> Result<(GateGuard<'a>, bool), GuestAccessError> {
         let mut budget = self.retry_budget(guest_page_count(addr, len));
         let overlay_enabled =
             overlay_bytes.is_some() && self.producer_cpu_write_overlay.load(Ordering::Acquire);
@@ -5014,6 +5178,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         if !protection_batch.is_empty()
             && let Some(binding) = &self.fastmem
         {
+            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             let reserved_pages = self.trapped_reservation_pages();
             sync_shared_fastmem_for_physical_range(
                 binding,
@@ -5027,7 +5192,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             );
         }
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
-        self.bump_region_write_epochs(seg.paddr, seg.len);
+        self.bump_region_write_epochs(&mut state.ledger, seg.paddr, seg.len);
         self.sync_armed_invalidation_epoch(&mut state.ledger);
         self.bump_all_write_epochs();
         if !self.write_log_discard.load(Ordering::Relaxed) {
@@ -5152,6 +5317,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             if !protection_batch.is_empty()
                 && let Some(binding) = &self.fastmem
             {
+                sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
                 let reserved_pages = self.trapped_reservation_pages();
                 sync_shared_fastmem_for_physical_range(
                     binding,
@@ -5165,7 +5331,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 );
             }
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
-            self.bump_region_write_epochs(seg.paddr, seg.len);
+            self.bump_region_write_epochs(&mut state.ledger, seg.paddr, seg.len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
             self.bump_all_write_epochs();
             if !self.write_log_discard.load(Ordering::Relaxed) {
@@ -5308,6 +5474,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             if !protection_batch.is_empty()
                 && let Some(binding) = &self.fastmem
             {
+                sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
                 let reserved_pages = self.trapped_reservation_pages();
                 sync_shared_fastmem_for_physical_range(
                     binding,
@@ -5320,7 +5487,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     &self.fastmem_protection_updates,
                 );
             }
-            self.bump_region_write_epochs(seg.paddr, seg.len);
+            self.bump_region_write_epochs(&mut state.ledger, seg.paddr, seg.len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
             self.bump_all_write_epochs();
             if !self.write_log_discard.load(Ordering::Relaxed) {
@@ -6491,5 +6658,182 @@ mod tests {
         assert_eq!(host.global_write_epoch(), ep1.wrapping_add(1));
 
         host.discard_image_producers_batch(&[h0, h1]).unwrap();
+    }
+
+    #[test]
+    fn page_stamp_mirror_matches_ledger_across_lock_free_queries() {
+        let hp = viberden_types::HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let dram = ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(8));
+        let cfg = HostMemoryConfig {
+            dram_bytes: dram,
+            host_page_size: hp,
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::default(),
+            write_log_max_writers: 2,
+            write_log_capacity_per_writer: 8,
+            max_land_revalidation_retries: 2,
+        };
+        let dev_mem = DeviceMemory::new_aligned(dram, hp).unwrap();
+        let host =
+            HostMemory::with_device_memory(dev_mem, cfg, FlatGuestMap::new(), NoopProducerLander)
+                .unwrap();
+
+        let p0 = PageIndex::new(0);
+        let p1 = PageIndex::new(1);
+        let mut stamps = [(p0, ContentEpoch::ZERO), (p1, ContentEpoch::ZERO)];
+        assert!(host.validate_physical_page_epochs(&stamps));
+
+        // Direct physical write on page 0 invalidates stamp in lock-free mirror.
+        host.register_writer(WriterId::HleService(0)).unwrap();
+        let mut out_dirty = [0_usize; 4];
+        let written = host
+            .try_write_physical_gpu_inline_cbuf_batch(
+                &[(GuestPAddr::new(0), &[1, 2, 3, 4])],
+                WriterId::HleService(0),
+                false,
+                &mut out_dirty,
+                || true,
+            )
+            .unwrap();
+        assert_eq!(written, Some(1));
+        assert!(!host.validate_physical_page_epochs(&stamps));
+        let mut dirty_pages = Vec::new();
+        assert!(host.find_dirty_physical_pages(&stamps, &mut dirty_pages));
+        assert_eq!(dirty_pages, vec![p0]);
+        dirty_pages.clear();
+        assert!(host.find_dirty_physical_pages_in_regions(&stamps, &[0], &mut dirty_pages));
+        assert_eq!(dirty_pages, vec![p0]);
+
+        let mut dirty_indices = Vec::new();
+        assert!(host.refresh_dirty_physical_page_epochs(&mut stamps, &mut dirty_indices));
+        assert_eq!(dirty_indices, vec![0]);
+        assert!(host.validate_physical_page_epochs(&stamps));
+
+        // Partial GPU producer on page 2 sets GPU-dirty bit in mirror.
+        let p2 = PageIndex::new(2);
+        let h_part = ImageHandle::from_raw_parts(8, 1).unwrap();
+        host.mark_image_producer_physical_ranges(
+            h_part,
+            &[(GuestPAddr::new(2 * GUEST_PAGE_SIZE), ByteLen::new(0x100))],
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+        assert_ne!(
+            host.page_stamp_mirror[2].load(Ordering::Acquire) & PAGE_STAMP_GPU_DIRTY_BIT,
+            0
+        );
+        assert_eq!(
+            host.page_stamp_mirror[2].load(Ordering::Acquire),
+            host.lock_gate().unwrap().ledger.packed_page_stamp(p2)
+        );
+
+        // Arming beside producer on page 2 clears GPU-dirty bit in mirror.
+        let ArmRoPagesOutcome::Armed {
+            stamps: beside_stamps,
+            ..
+        } = host
+            .with_ledger_mut(|ledger| {
+                ledger.arm_ro_and_snapshot_pages(
+                    &[p2],
+                    &[(
+                        GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x200),
+                        ByteLen::new(0x10),
+                    )],
+                )
+            })
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Armed outcome beside producer");
+        };
+        assert_eq!(
+            host.page_stamp_mirror[2].load(Ordering::Acquire) & PAGE_STAMP_GPU_DIRTY_BIT,
+            0
+        );
+        assert_eq!(
+            host.page_stamp_mirror[2].load(Ordering::Acquire),
+            host.lock_gate().unwrap().ledger.packed_page_stamp(p2)
+        );
+        assert!(host.validate_physical_page_epochs(&beside_stamps));
+
+        // GPU write overlapping beside-producer bytes restores GPU-dirty bit in mirror.
+        host.mark_image_producer_physical_ranges(
+            h_part,
+            &[(
+                GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x200),
+                ByteLen::new(0x10),
+            )],
+            GpuFenceSeq::new(2),
+            WorkSeq::new(2),
+        )
+        .unwrap();
+        assert_ne!(
+            host.page_stamp_mirror[2].load(Ordering::Acquire) & PAGE_STAMP_GPU_DIRTY_BIT,
+            0
+        );
+        assert!(!host.validate_physical_page_epochs(&beside_stamps));
+
+        // Readback landing begin + commit keeps mirror equal to ledger.
+        let owner = ProducerOwner::Image(h_part);
+        let _ = host
+            .with_ledger_mut(|ledger| ledger.begin_landing(owner, &[p2], GpuFenceSeq::new(3)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            host.page_stamp_mirror[2].load(Ordering::Acquire),
+            host.lock_gate().unwrap().ledger.packed_page_stamp(p2)
+        );
+        assert!(
+            host.commit_image_producer_landing_bytes(
+                h_part,
+                &[(GuestPAddr::new(2 * GUEST_PAGE_SIZE), &[0u8; 0x210])],
+                GpuFenceSeq::new(3),
+                || true,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            host.page_stamp_mirror[2].load(Ordering::Acquire),
+            host.lock_gate().unwrap().ledger.packed_page_stamp(p2)
+        );
+
+        // Unwatch on page 2 keeps mirror equal to ledger.
+        let ro_owner = viberden_memory_model::ResourceOwner::Buffer(
+            viberden_types::BufferHandle::from_raw_parts(3, 1).unwrap(),
+        );
+        host.with_ledger_mut(|ledger| {
+            let _ = ledger.watch_write(ro_owner, GuestPAddr::new(2 * GUEST_PAGE_SIZE), ByteLen::new(GUEST_PAGE_SIZE));
+            let _ = ledger.unwatch_write(ro_owner);
+        })
+        .unwrap();
+        assert_eq!(
+            host.page_stamp_mirror[2].load(Ordering::Acquire),
+            host.lock_gate().unwrap().ledger.packed_page_stamp(p2)
+        );
+
+        // Marking page 1 as GPU producer sets GPU-dirty bit in mirror and keeps epoch unchanged on refresh.
+        let h = ImageHandle::from_raw_parts(7, 1).unwrap();
+        host.mark_image_producer_physical_ranges(
+            h,
+            &[(GuestPAddr::new(GUEST_PAGE_SIZE), ByteLen::new(GUEST_PAGE_SIZE))],
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+        assert!(!host.validate_physical_page_epochs(&stamps));
+        dirty_indices.clear();
+        let prev_p1_ep = stamps[1].1;
+        assert!(host.refresh_dirty_physical_page_epochs(&mut stamps, &mut dirty_indices));
+        assert_eq!(dirty_indices, vec![1]);
+        assert_eq!(stamps[1].1, prev_p1_ep);
+
+        // Discarding producer clears GPU-dirty bit so validation succeeds again.
+        host.discard_image_producers_batch(&[h]).unwrap();
+        assert!(host.validate_physical_page_epochs(&stamps));
+        assert_eq!(
+            host.page_stamp_mirror[1].load(Ordering::Acquire),
+            host.lock_gate().unwrap().ledger.packed_page_stamp(p1)
+        );
     }
 }

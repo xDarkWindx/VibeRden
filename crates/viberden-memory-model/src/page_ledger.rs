@@ -42,6 +42,15 @@ const CHUNK_PAGES_U64: u64 = PAGE_LEDGER_CHUNK_PAGES as u64;
 ///
 /// Shared across [`PageLedger`] and CPU/HLE write loggers so writes stamped outside the ledger
 /// remain ordered on the exact same monotonic timeline as `PageLedger` guest RAM writes.
+/// Reserved high bit in [`PageLedger::packed_page_stamp`] indicating that the page has an
+/// active GPU producer or in-flight readback landing covering bytes not exempted by
+/// `stamped_beside_producer`.
+pub const PAGE_STAMP_GPU_DIRTY_BIT: u64 = 1_u64 << 63;
+
+/// Mask extracting the monotonic [`ContentEpoch`] from [`PageLedger::packed_page_stamp`].
+pub const PAGE_STAMP_EPOCH_MASK: u64 = !PAGE_STAMP_GPU_DIRTY_BIT;
+
+/// Shared monotonic session clock generating strictly increasing [`ContentEpoch`] values.
 #[derive(Debug, Clone)]
 pub struct ContentEpochClock(Arc<AtomicU64>);
 
@@ -64,12 +73,14 @@ impl ContentEpochClock {
         ContentEpoch::new(self.0.load(Ordering::Acquire))
     }
 
-    /// Advances the shared clock by 1, returning `EpochExhausted` without wrapping at `u64::MAX`.
+    /// Advances the shared clock by 1, returning `EpochExhausted` before colliding with
+    /// [`PAGE_STAMP_GPU_DIRTY_BIT`].
     pub fn advance(&self) -> Result<ContentEpoch, PageLedgerError> {
         let prev = self
             .0
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                cur.checked_add(1)
+                let next = cur.checked_add(1)?;
+                (next < PAGE_STAMP_GPU_DIRTY_BIT).then_some(next)
             })
             .map_err(|_| PageLedgerError::EpochExhausted)?;
         Ok(ContentEpoch::new(prev.saturating_add(1)))
@@ -1109,6 +1120,13 @@ pub struct PageLedger {
     /// GPU-dirty for one of them and plain guest RAM for another; `NoAccess` already traps every
     /// CPU write the stamp has to notice.
     stamped_beside_producer: BTreeSet<PageIndex>,
+    /// Inclusive minimum page index in `stamped_beside_producer` (`u64::MAX` when empty).
+    stamped_beside_min: u64,
+    /// Inclusive maximum page index in `stamped_beside_producer` (`0` when empty).
+    stamped_beside_max: u64,
+    /// Coalesced half-open `[start_page, end_page)` ranges whose [`Self::packed_page_stamp`]
+    /// value changed since the last [`Self::take_dirty_stamp_ranges`] mirror flush.
+    dirty_stamp_ranges: Vec<(u64, u64)>,
     /// Monotonic counter bumped whenever any `PageProtectionState::Armed` page has its
     /// `ContentEpoch` advanced or transitions out of `Armed` (write-watch disarm, producer mark,
     /// or unwatch), enabling O(1) validation of RO-armed texture/descriptor pools.
@@ -1188,10 +1206,121 @@ impl PageLedger {
             recovery_discards: Vec::new(),
             volatile_pages: BTreeSet::new(),
             stamped_beside_producer: BTreeSet::new(),
+            stamped_beside_min: u64::MAX,
+            stamped_beside_max: 0,
+            dirty_stamp_ranges: Vec::new(),
             armed_invalidation_epoch: 0,
             region_armed_invalidation_epochs: vec![0u64; region_count].into_boxed_slice(),
             dirty_armed_regions: Vec::new(),
         })
+    }
+
+    /// Returns the packed lock-free stamp for `page`: bits `0..63` hold `ContentEpoch` and bit
+    /// 63 ([`PAGE_STAMP_GPU_DIRTY_BIT`]) is set iff a GPU producer or in-flight landing owns the
+    /// page without a `stamped_beside_producer` exemption.
+    #[must_use]
+    pub fn packed_page_stamp(&self, page: PageIndex) -> u64 {
+        let Some(rec) = self.read_record_ref(page) else {
+            return 0;
+        };
+        let ep = rec.content_epoch.get() & PAGE_STAMP_EPOCH_MASK;
+        if rec.is_gpu_dirty() && !self.is_stamped_beside(page) {
+            ep | PAGE_STAMP_GPU_DIRTY_BIT
+        } else {
+            ep
+        }
+    }
+
+    /// Returns `true` when one or more pages have un-synced packed stamp changes.
+    #[must_use]
+    pub fn has_dirty_stamp_ranges(&self) -> bool {
+        !self.dirty_stamp_ranges.is_empty()
+    }
+
+    /// Invokes `f(page, packed_stamp)` for every page whose packed stamp changed since the last
+    /// flush, retaining internal scratch capacity with zero heap allocations.
+    pub fn flush_dirty_page_stamps(&mut self, mut f: impl FnMut(PageIndex, u64)) {
+        if self.dirty_stamp_ranges.is_empty() {
+            return;
+        }
+        for i in 0..self.dirty_stamp_ranges.len() {
+            let Some(&(start_page, end_page)) = self.dirty_stamp_ranges.get(i) else {
+                break;
+            };
+            for p in start_page..end_page {
+                let page = PageIndex::new(p);
+                f(page, self.packed_page_stamp(page));
+            }
+        }
+        self.dirty_stamp_ranges.clear();
+    }
+
+    #[inline]
+    fn mark_stamp_mirror_dirty_range(&mut self, start_page: u64, end_page: u64) {
+        if start_page >= end_page {
+            return;
+        }
+        if let Some(last) = self.dirty_stamp_ranges.last_mut()
+            && start_page <= last.1
+            && end_page >= last.0
+        {
+            last.0 = last.0.min(start_page);
+            last.1 = last.1.max(end_page);
+            return;
+        }
+        self.dirty_stamp_ranges.push((start_page, end_page));
+    }
+
+    #[inline]
+    fn is_stamped_beside(&self, page: PageIndex) -> bool {
+        if self.stamped_beside_producer.is_empty() {
+            return false;
+        }
+        let p = page.get();
+        p >= self.stamped_beside_min
+            && p <= self.stamped_beside_max
+            && self.stamped_beside_producer.contains(&page)
+    }
+
+    #[inline]
+    fn insert_stamped_beside(&mut self, page: PageIndex) {
+        if self.stamped_beside_producer.insert(page) {
+            let p = page.get();
+            self.stamped_beside_min = self.stamped_beside_min.min(p);
+            self.stamped_beside_max = self.stamped_beside_max.max(p);
+            self.mark_stamp_mirror_dirty_range(p, p.saturating_add(1));
+        }
+    }
+
+    #[inline]
+    fn remove_stamped_beside(&mut self, page: PageIndex) {
+        if self.stamped_beside_producer.is_empty() {
+            return;
+        }
+        let p = page.get();
+        if p < self.stamped_beside_min || p > self.stamped_beside_max {
+            return;
+        }
+        if self.stamped_beside_producer.remove(&page) {
+            if self.stamped_beside_producer.is_empty() {
+                self.stamped_beside_min = u64::MAX;
+                self.stamped_beside_max = 0;
+            } else {
+                if p == self.stamped_beside_min {
+                    self.stamped_beside_min = self
+                        .stamped_beside_producer
+                        .first()
+                        .map_or(u64::MAX, |first| first.get());
+                }
+                if p == self.stamped_beside_max {
+                    self.stamped_beside_max = self
+                        .stamped_beside_producer
+                        .last()
+                        .map_or(0, |last| last.get());
+                }
+            }
+            self.mark_stamp_mirror_dirty_range(p, p.saturating_add(1));
+        }
     }
 
     /// Returns the monotonic epoch bumped whenever any [`PageProtectionState::Armed`] page is
@@ -1382,9 +1511,7 @@ impl PageLedger {
                 let in_chunk = usize::try_from(p % CHUNK_PAGES_U64).unwrap_or(usize::MAX);
                 chunk.get(in_chunk).is_some_and(|rec| {
                     rec.content_epoch == expected_epoch
-                        && (!rec.is_gpu_dirty()
-                            || (!self.stamped_beside_producer.is_empty()
-                                && self.stamped_beside_producer.contains(&page)))
+                        && (!rec.is_gpu_dirty() || self.is_stamped_beside(page))
                 })
             } else {
                 expected_epoch == ContentEpoch::ZERO
@@ -1423,9 +1550,7 @@ impl PageLedger {
                 let in_chunk = usize::try_from(p % CHUNK_PAGES_U64).unwrap_or(usize::MAX);
                 chunk.get(in_chunk).is_some_and(|rec| {
                     rec.content_epoch == expected_epoch
-                        && (!rec.is_gpu_dirty()
-                            || (!self.stamped_beside_producer.is_empty()
-                                && self.stamped_beside_producer.contains(&page)))
+                        && (!rec.is_gpu_dirty() || self.is_stamped_beside(page))
                 })
             } else {
                 expected_epoch == ContentEpoch::ZERO
@@ -1470,7 +1595,7 @@ impl PageLedger {
                 (ContentEpoch::ZERO, false)
             };
             let clean = cur_epoch == *expected_epoch
-                && (!producer_blocked || self.stamped_beside_producer.contains(page));
+                && (!producer_blocked || self.is_stamped_beside(*page));
             if !clean {
                 // A new epoch beside a producer says nothing about whose bytes it covers.
                 if !producer_blocked {
@@ -1874,13 +1999,14 @@ impl PageLedger {
         let mut stamps = Vec::with_capacity(pages.len());
         for &page in pages {
             let state = self.read_record_or_default(page).protection_state;
-            if state.is_producer_or_landing() && !self.stamped_beside_producer.contains(&page) {
+            if state.is_producer_or_landing() && !self.is_stamped_beside(page) {
                 // Older stamps of this page never proved which bytes the producer holds.
                 let epoch = self.content_epoch_clock.advance()?;
                 if let Some(rec) = self.ensure_record_mut(page) {
                     rec.content_epoch = epoch;
                 }
-                let _ = self.stamped_beside_producer.insert(page);
+                self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
+                self.insert_stamped_beside(page);
             }
             let Some(rec) = self.ensure_record_mut(page) else {
                 continue;
@@ -1912,12 +2038,18 @@ impl PageLedger {
 
     /// Ends the stamps handed out beside a producer on `[start_page, end_page)`, which was written.
     fn end_stamps_beside_producer(&mut self, start_page: PageIndex, end_page: PageIndex) {
+        if self.stamped_beside_producer.is_empty()
+            || end_page.get() <= self.stamped_beside_min
+            || start_page.get() > self.stamped_beside_max
+        {
+            return;
+        }
         while let Some(&page) = self
             .stamped_beside_producer
             .range(start_page..end_page)
             .next()
         {
-            let _ = self.stamped_beside_producer.remove(&page);
+            self.remove_stamped_beside(page);
             self.bump_armed_invalidation_for_page(page);
         }
     }
@@ -1932,7 +2064,10 @@ impl PageLedger {
         range_start: u64,
         range_end: u64,
     ) {
-        if self.stamped_beside_producer.is_empty() {
+        if self.stamped_beside_producer.is_empty()
+            || end_page.get() <= self.stamped_beside_min
+            || start_page.get() > self.stamped_beside_max
+        {
             return;
         }
         let held = self
@@ -1953,7 +2088,7 @@ impl PageLedger {
             })
             .collect();
         for page in reached {
-            let _ = self.stamped_beside_producer.remove(&page);
+            self.remove_stamped_beside(page);
             self.bump_armed_invalidation_for_page(page);
         }
     }
@@ -2168,7 +2303,7 @@ impl PageLedger {
         let rec = self.read_record_or_default(page);
         let has_other_owner = self.page_producers.of(page).iter().any(|&o| o != owner);
         let unwatched = !rec.has_any_watch()
-            && !self.stamped_beside_producer.contains(&page)
+            && !self.is_stamped_beside(page)
             && !has_other_owner;
         if unwatched {
             let batch = self.mark_gpu_producer_batch_only(
@@ -3503,6 +3638,7 @@ impl PageLedger {
         if invalidated_armed {
             self.armed_invalidation_epoch = self.armed_invalidation_epoch.wrapping_add(1);
         }
+        self.mark_stamp_mirror_dirty_range(start_page.get(), end_page.get());
 
         let protection_batch = if any_prot_changed {
             self.recompute_host_page_range(start_page, end_page)
@@ -3569,6 +3705,7 @@ impl PageLedger {
         if invalidated_armed {
             self.armed_invalidation_epoch = self.armed_invalidation_epoch.wrapping_add(1);
         }
+        self.mark_stamp_mirror_dirty_range(start_page.get(), end_page.get());
         let protection_batch = if any_prot_changed {
             self.recompute_host_page_range(start_page, end_page)
         } else {
@@ -3990,6 +4127,7 @@ impl PageLedger {
         if left_volatile {
             let _ = self.volatile_pages.remove(&page);
         }
+        self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
         if invalidated_armed {
             self.bump_armed_invalidation_for_page(page);
         }
@@ -4023,6 +4161,7 @@ impl PageLedger {
         slot.latest_fence_seq = slot.latest_fence_seq.max(added.latest_fence_seq);
         rec.producers_in_ram = false;
         rec.visibility = VisibilityState::DeviceDirty;
+        self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
         Some(stayed_noaccess)
     }
 
@@ -4060,13 +4199,14 @@ impl PageLedger {
         rec.reset_volatile_streaks();
         rec.producers_in_ram = false;
         rec.visibility = VisibilityState::DeviceDirty;
+        self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
         Some(stayed_noaccess)
     }
 
     #[inline]
     fn clear_producer_state_on_empty_page(&mut self, page: PageIndex) {
         // Its stamps live on: the page settles as `Armed` under the watch they registered.
-        let _ = self.stamped_beside_producer.remove(&page);
+        self.remove_stamped_beside(page);
         let mut invalidated_armed = false;
         let mut left_volatile = false;
         if let Some(rec) = self.ensure_record_mut(page) {
@@ -4087,6 +4227,7 @@ impl PageLedger {
         if left_volatile {
             let _ = self.volatile_pages.remove(&page);
         }
+        self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
         if invalidated_armed {
             self.bump_armed_invalidation_for_page(page);
         }
@@ -4262,13 +4403,12 @@ impl PageLedger {
             self.bump_armed_invalidation_for_page(page);
         }
         if clear_landings {
-            if !self.stamped_beside_producer.is_empty() {
-                let _ = self.stamped_beside_producer.remove(&page);
-            }
+            self.remove_stamped_beside(page);
             if check_landings {
                 let _ = self.page_landings.remove(&page);
             }
         }
+        self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
         stayed_noaccess
     }
 
@@ -9713,5 +9853,104 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn packed_page_stamp_and_beside_producer_bounds_track_all_transitions() {
+        use super::PAGE_STAMP_GPU_DIRTY_BIT;
+
+        let hp = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let mut ledger = PageLedger::new(8, hp, PageRewatchConfig::Always).unwrap();
+        let owner = ProducerOwner::Image(ImageHandle::from_raw_parts(11, 1).unwrap());
+        let p2 = PageIndex::new(2);
+        let p4 = PageIndex::new(4);
+
+        // Initially zero, empty beside-producer bounds.
+        assert_eq!(ledger.packed_page_stamp(p2), 0);
+        assert_eq!(ledger.stamped_beside_min, u64::MAX);
+        assert_eq!(ledger.stamped_beside_max, 0);
+
+        // Epoch clock refuses colliding with PAGE_STAMP_GPU_DIRTY_BIT.
+        ledger
+            .content_epoch_clock()
+            .set_for_test(ContentEpoch::new(PAGE_STAMP_GPU_DIRTY_BIT - 1));
+        assert!(matches!(
+            ledger.content_epoch_clock().advance(),
+            Err(PageLedgerError::EpochExhausted)
+        ));
+        ledger
+            .content_epoch_clock()
+            .set_for_test(ContentEpoch::new(1));
+
+        // Partial producer on page 2 sets GPU-dirty bit.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner,
+                GuestPAddr::new(2 * GUEST_PAGE_SIZE),
+                ByteLen::new(0x100),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        assert_ne!(ledger.packed_page_stamp(p2) & PAGE_STAMP_GPU_DIRTY_BIT, 0);
+        assert!(ledger.has_dirty_stamp_ranges());
+        let mut dirty_count = 0_usize;
+        ledger.flush_dirty_page_stamps(|_, _| dirty_count = dirty_count.saturating_add(1));
+        assert!(dirty_count > 0);
+
+        // Arming beside producer on page 2 and page 4 clears dirty bit for stamped-beside pages
+        // and maintains exact min/max bounds.
+        let _ = ledger
+            .arm_ro_and_snapshot_pages(
+                &[p2],
+                &[(GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))],
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner,
+                GuestPAddr::new(4 * GUEST_PAGE_SIZE),
+                ByteLen::new(0x100),
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let _ = ledger
+            .arm_ro_and_snapshot_pages(
+                &[p4],
+                &[(GuestPAddr::new(4 * GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))],
+            )
+            .unwrap();
+        assert_eq!(ledger.packed_page_stamp(p2) & PAGE_STAMP_GPU_DIRTY_BIT, 0);
+        assert_eq!(ledger.stamped_beside_min, 2);
+        assert_eq!(ledger.stamped_beside_max, 4);
+
+        // Removing min (page 2) via end_stamps_beside_producer updates min to 4 and restores bit 63.
+        ledger.end_stamps_beside_producer(p2, PageIndex::new(3));
+        assert_eq!(ledger.stamped_beside_min, 4);
+        assert_eq!(ledger.stamped_beside_max, 4);
+        assert_ne!(ledger.packed_page_stamp(p2) & PAGE_STAMP_GPU_DIRTY_BIT, 0);
+
+        // Removing max (page 4) resets bounds to empty.
+        ledger.end_stamps_beside_producer(p4, PageIndex::new(5));
+        assert_eq!(ledger.stamped_beside_min, u64::MAX);
+        assert_eq!(ledger.stamped_beside_max, 0);
+        assert_ne!(ledger.packed_page_stamp(p4) & PAGE_STAMP_GPU_DIRTY_BIT, 0);
+
+        // Guest write advances epoch and dirties stamp mirror ranges.
+        let mut d2 = Vec::new();
+        ledger.flush_dirty_page_stamps(|pg, _| d2.push(pg.get()));
+        d2.clear();
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(0),
+                ByteLen::new(GUEST_PAGE_SIZE),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        ledger.flush_dirty_page_stamps(|pg, _| d2.push(pg.get()));
+        assert_eq!(d2, vec![0]);
+        assert!(ledger.packed_page_stamp(PageIndex::new(0)) > 0);
     }
 }

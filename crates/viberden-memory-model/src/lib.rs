@@ -39,7 +39,8 @@ pub use guest_access::{
 pub use page_ledger::{
     ArmRoPagesOutcome, ContentEpochClock, CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind,
     HostMappingEligibility, HostPageAccess, MAX_RECOVERY_DISCARD_RECORDS, PAGE_LEDGER_CHUNK_PAGES,
-    PageLedger, PageLedgerCounters, PageLedgerError, PageProtectionState, PageRewatchConfig,
+    PAGE_STAMP_EPOCH_MASK, PAGE_STAMP_GPU_DIRTY_BIT, PageLedger, PageLedgerCounters,
+    PageLedgerError, PageProtectionState, PageRewatchConfig,
     PageSnapshot, ProducerArmToken, ProducerDiscardOutcome, ProducerDiscardReason,
     ProducerDiscardRecord, ProducerDomain, ProducerExtent, ProducerOwner, ProducerSlotSnapshot,
     ProtectionBatch, ProtectionTransition, ResourceDomain, ResourceOwner, WritePos,

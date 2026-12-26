@@ -226,6 +226,21 @@ pub(super) struct DescPageStrikeState {
     pub(super) last_frame: u64,
 }
 
+fn desc_pages_cooled_down(
+    desc_words: &[WatchedDescWord],
+    cur_frame: u64,
+    desc_page_strikes: &FxHashMap<u64, DescPageStrikeState>,
+) -> bool {
+    desc_words.iter().all(|&(va, _, _)| {
+        let page_va = va.get() & !0xFFF;
+        match desc_page_strikes.get(&page_va) {
+            None => true,
+            Some(state) if state.strikes < 4 => true,
+            Some(state) => state.strikes < u8::MAX && cur_frame.saturating_sub(state.last_frame) >= 60,
+        }
+    })
+}
+
 fn try_rearm_desc_pages(
     desc_words: &[WatchedDescWord],
     tex_page_stamps: &[(PageIndex, ContentEpoch)],
@@ -1226,11 +1241,52 @@ impl VkMaxwell3dSink {
                                     true
                                 }));
                         if tex_ok && desc_ok {
-                            m.global_write_epoch = cg;
-                            m.non_inline_write_epoch = cur_non_inline_tex;
-                            m.inline_page_seq = cur_inline_seq_tex;
-                            m.submit_seq = self.submit_seq;
-                            true
+                            let cur_frame = self.dirty_ssbos.frame_seq();
+                            let recovered_ok = if !m.desc_arm_blocked
+                                && cur_armed_tex.is_some()
+                                && desc_pages_cooled_down(
+                                    &m.desc_words,
+                                    cur_frame,
+                                    &self.desc_page_strikes,
+                                ) {
+                                match try_rearm_desc_pages(
+                                    &m.desc_words,
+                                    &m.tex_page_stamps,
+                                    m.all_static_tex_armed,
+                                    cur_armed_tex,
+                                    cur_frame,
+                                    &mut m.desc_arm_blocked,
+                                    &mut self.desc_page_strikes,
+                                    bus,
+                                ) {
+                                    DescRearmOutcome::Rearmed {
+                                        armed_epoch,
+                                        writes_seen: rearm_writes,
+                                        watched_page_stamps,
+                                    } => {
+                                        m.watched_page_stamps = watched_page_stamps;
+                                        m.watched_armed_region_epochs =
+                                            ArmedRegionEpochs::capture(bus, &m.watched_page_stamps)
+                                                .read_since(rearm_writes, bus);
+                                        m.watched_region_epochs.follow(rearm_writes, bus);
+                                        m.desc_region_epochs.follow(rearm_writes, bus);
+                                        m.armed_invalidation_epoch = armed_epoch;
+                                        m.desc_pages_volatile = false;
+                                        true
+                                    }
+                                    DescRearmOutcome::Raced => false,
+                                    DescRearmOutcome::FallbackVolatile => true,
+                                }
+                            } else {
+                                true
+                            };
+                            if recovered_ok {
+                                m.global_write_epoch = cg;
+                                m.non_inline_write_epoch = cur_non_inline_tex;
+                                m.inline_page_seq = cur_inline_seq_tex;
+                                m.submit_seq = self.submit_seq;
+                            }
+                            recovered_ok
                         } else {
                             false
                         }
@@ -4503,7 +4559,9 @@ mod desc_rearm_tests {
         ));
         assert_eq!(bus.arm_calls, arm_calls_at_cap);
 
-        // 6. Advancing >= 60 frames resets strike cooldown and allows re-arming again.
+        // 6. Advancing >= 60 frames marks fallen memo cooled down and recovers via re-arm.
+        assert!(!desc_pages_cooled_down(&desc, 72, &strikes));
+        assert!(desc_pages_cooled_down(&desc, 73, &strikes));
         bus.arm_result = Some(vec![(PageIndex::new(16), ContentEpoch::new(11))]);
         assert!(matches!(
             try_rearm_desc_pages(
@@ -4539,6 +4597,7 @@ mod desc_rearm_tests {
         ));
         assert!(blocked2);
         assert_eq!(strikes2.get(&page_va).map(|s| s.strikes), Some(u8::MAX));
+        assert!(!desc_pages_cooled_down(&desc, 200, &strikes2));
         let mut blocked3 = false;
         let arm_calls_declined = bus.arm_calls;
         assert!(matches!(

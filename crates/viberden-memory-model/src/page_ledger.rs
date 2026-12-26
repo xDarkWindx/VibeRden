@@ -1310,15 +1310,14 @@ impl PageLedger {
         self.dirty_stamp_ranges.clear();
     }
 
-    /// Flushes dirty packed page stamps directly into `mirror` chunk-by-chunk using relaxed stores
-    /// followed by a single `Release` fence when any range was dirty.
+    /// Flushes dirty packed page stamps directly into `mirror` chunk-by-chunk using `Release`
+    /// stores so lock-free `Acquire` readers never observe a fresh stamp before preceding bytes.
     pub fn flush_dirty_page_stamps_into_mirror(&mut self, mirror: &[AtomicU64]) {
         if self.dirty_stamp_ranges.is_empty() {
             return;
         }
         let has_beside = !self.stamped_beside_producer.is_empty();
         let (bmin, bmax) = (self.stamped_beside_min, self.stamped_beside_max);
-        let mut wrote_any = false;
         for i in 0..self.dirty_stamp_ranges.len() {
             let Some(&(start_page, end_page)) = self.dirty_stamp_ranges.get(i) else {
                 break;
@@ -1362,7 +1361,7 @@ impl PageLedger {
                                 } else {
                                     ep
                                 };
-                                slot.store(packed, Ordering::Relaxed);
+                                slot.store(packed, Ordering::Release);
                             }
                         } else {
                             for (rec, slot) in recs.iter().zip(m_slice.iter()) {
@@ -1372,30 +1371,25 @@ impl PageLedger {
                                 } else {
                                     ep
                                 };
-                                slot.store(packed, Ordering::Relaxed);
+                                slot.store(packed, Ordering::Release);
                             }
                         }
                     } else {
                         for slot in m_slice {
-                            slot.store(0, Ordering::Relaxed);
+                            slot.store(0, Ordering::Release);
                         }
                     }
-                    wrote_any = true;
                 } else {
                     for p in cur..chunk_end {
                         if let Ok(idx) = usize::try_from(p)
                             && let Some(slot) = mirror.get(idx)
                         {
-                            slot.store(self.packed_page_stamp(PageIndex::new(p)), Ordering::Relaxed);
-                            wrote_any = true;
+                            slot.store(self.packed_page_stamp(PageIndex::new(p)), Ordering::Release);
                         }
                     }
                 }
                 cur = chunk_end;
             }
-        }
-        if wrote_any {
-            std::sync::atomic::fence(Ordering::Release);
         }
         self.dirty_stamp_ranges.clear();
     }

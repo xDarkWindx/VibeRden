@@ -4,6 +4,8 @@
 //! Such a draw goes to one image with every layer: a volume for a 3D target, an array otherwise.
 //! All other draws reach the first layer only, which is a surface of its own.
 
+use std::borrow::Cow;
+
 use viberden_gpu_core::Maxwell3dZetaTarget;
 use viberden_gpu_core::maxwell::MaxwellFrontError;
 use viberden_gpu_core::maxwell::{
@@ -255,7 +257,7 @@ pub(super) fn read_zeta_layers(
 }
 
 /// The bytes of one layer and the runs of physical memory where they go.
-type LayerBytes<'a> = (Vec<u8>, &'a [(u64, u64)]);
+type LayerBytes<'a> = (Cow<'a, [u8]>, &'a [(u64, u64)]);
 
 /// A surface as guest memory has it.
 pub(super) struct PackedSurface<'a>(Vec<LayerBytes<'a>>);
@@ -268,6 +270,7 @@ impl<'a> PackedSurface<'a> {
         Ok(Self(match pack_layers(readback, turing_gob_swap)? {
             Some((layers, places)) => layers
                 .into_iter()
+                .map(Cow::Owned)
                 .zip(places.iter().map(Vec::as_slice))
                 .collect(),
             None => vec![(
@@ -281,7 +284,7 @@ impl<'a> PackedSurface<'a> {
     pub(super) fn writes(&self) -> Vec<(u64, &[u8])> {
         let mut writes = Vec::new();
         for (bytes, runs) in &self.0 {
-            let mut left = bytes.as_slice();
+            let mut left: &[u8] = bytes.as_ref();
             for &(start, len) in *runs {
                 let len = usize::try_from(len).unwrap_or(usize::MAX).min(left.len());
                 let (run, rest) = left.split_at_checked(len).unwrap_or((left, &[]));
@@ -339,7 +342,7 @@ fn pack_layers(
                     },
                     origin: readback.origin,
                 };
-                packed.push(pack_dirty_surface_for_guest(&one, turing_gob_swap)?);
+                packed.push(pack_dirty_surface_for_guest(&one, turing_gob_swap)?.into_owned());
             }
             Ok(Some((packed, layer_phys_ranges)))
         }

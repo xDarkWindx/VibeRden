@@ -1,5 +1,7 @@
 //! Render target and depth surfaces read from and written to guest memory.
 
+use std::borrow::Cow;
+
 use viberden_gpu_core::maxwell::{
     BlockLinearRuns, BlockLinearSubrect, BlockLinearSurfaceDesc, Fermi2dSurfaceLayout,
     GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceClip,
@@ -965,10 +967,10 @@ const PACKED_BLOCK_DEPTH_LOG2: u8 = 0;
     clippy::too_many_lines,
     reason = "packs Color RT, Depth/Stencil ZETA, and Fermi2d surfaces back to guest layout"
 )]
-pub(super) fn pack_dirty_surface_for_guest(
-    rb: &DirtySurfaceReadback,
+pub(super) fn pack_dirty_surface_for_guest<'a>(
+    rb: &'a DirtySurfaceReadback,
     turing_gob_swap: bool,
-) -> Result<Vec<u8>, GpuExecError> {
+) -> Result<Cow<'a, [u8]>, GpuExecError> {
     match &rb.packing_meta {
         ResidentSurfacePackingMeta::Color { rt, .. } => {
             let (pixel_width, format) = rt_pixel_width_and_format(rt)?;
@@ -982,7 +984,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                     let row_usize = usize::try_from(row_bytes)
                         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
                     if pitch_usize == row_usize {
-                        Ok(rb.color_or_depth_bytes.clone())
+                        Ok(Cow::Borrowed(rb.color_or_depth_bytes.as_slice()))
                     } else {
                         let total = pitch_usize
                             .checked_mul(usize::try_from(rt.height).unwrap_or(0))
@@ -1001,7 +1003,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                                 dst.copy_from_slice(src);
                             }
                         }
-                        Ok(out)
+                        Ok(Cow::Owned(out))
                     }
                 }
                 Maxwell3dSurfaceLayout::BlockLinear {
@@ -1040,7 +1042,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                         rect,
                         turing_gob_swap,
                     )?;
-                    Ok(swizzled)
+                    Ok(Cow::Owned(swizzled))
                 }
             }
         }
@@ -1054,7 +1056,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                 rb.stencil_bytes.as_deref(),
             )?;
             match zeta.layout {
-                Maxwell3dSurfaceLayout::Linear => Ok(raw_zeta),
+                Maxwell3dSurfaceLayout::Linear => Ok(Cow::Owned(raw_zeta)),
                 Maxwell3dSurfaceLayout::BlockLinear {
                     block_height_log2,
                     block_depth_log2: _,
@@ -1087,7 +1089,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                         reverse_linear_rows: false,
                     };
                     swizzle_subrect_with_gob_swap(&mut swizzled, &raw_zeta, rect, turing_gob_swap)?;
-                    Ok(swizzled)
+                    Ok(Cow::Owned(swizzled))
                 }
             }
         }
@@ -1105,7 +1107,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                     let pitch_usize = usize::try_from(pitch)
                         .map_err(|_| GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
                     if pitch_usize == row_usize {
-                        Ok(rb.color_or_depth_bytes.clone())
+                        Ok(Cow::Borrowed(rb.color_or_depth_bytes.as_slice()))
                     } else {
                         let total = pitch_usize
                             .checked_mul(h_usize)
@@ -1125,7 +1127,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                                 dst.copy_from_slice(src);
                             }
                         }
-                        Ok(out)
+                        Ok(Cow::Owned(out))
                     }
                 }
                 Fermi2dSurfaceLayout::BlockLinear {
@@ -1164,7 +1166,7 @@ pub(super) fn pack_dirty_surface_for_guest(
                         rect,
                         turing_gob_swap,
                     )?;
-                    Ok(swizzled)
+                    Ok(Cow::Owned(swizzled))
                 }
             }
         }

@@ -190,6 +190,8 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) ssbo_ptr_overlaps: Mutex<FxHashMap<(u64, u64, bool), u64>>,
     pub(crate) written_ssbo_empty_early_calls: AtomicU64,
     pub(crate) written_ssbo_empty_early_ns: AtomicU64,
+    pub(crate) img_dep_draws: AtomicU64,
+    pub(crate) img_dep_crossings: AtomicU64,
     _pad_worker: CacheLinePad,
     // --- vk-worker-written counters ---
     pub(crate) vk_submit_wait_ns: AtomicU64,
@@ -501,6 +503,8 @@ impl Vk3dPerfAtomics {
                 .written_ssbo_empty_early_calls
                 .load(Ordering::Relaxed),
             written_ssbo_empty_early_ns: self.written_ssbo_empty_early_ns.load(Ordering::Relaxed),
+            img_dep_draws: self.img_dep_draws.load(Ordering::Relaxed),
+            img_dep_crossings: self.img_dep_crossings.load(Ordering::Relaxed),
         }
     }
 }
@@ -666,6 +670,8 @@ pub struct Vk3dPerfSnapshot {
     pub first_pa_draw_fd200: u64,
     pub written_ssbo_empty_early_calls: u64,
     pub written_ssbo_empty_early_ns: u64,
+    pub img_dep_draws: u64,
+    pub img_dep_crossings: u64,
 }
 
 impl Vk3dPerfSnapshot {

@@ -4135,6 +4135,16 @@ impl VkMaxwell3dSink {
                 bus,
             )?;
         }
+        self.perf.img_dep_draws.fetch_add(1, Ordering::Relaxed);
+        if !req.resident_textures.is_empty()
+            || !req.resident_storage_images.is_empty()
+            || req
+                .heap
+                .as_ref()
+                .is_some_and(|h| !h.resident.is_empty())
+        {
+            self.perf.img_dep_crossings.fetch_add(1, Ordering::Relaxed);
+        }
         let can_try_async_draw = !is_verify
             && fetched_ssbos.writebacks.is_empty()
             && storage_img_writebacks.is_empty()

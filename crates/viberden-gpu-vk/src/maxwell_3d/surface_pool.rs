@@ -164,6 +164,7 @@ mod tests {
             },
             footprint_bytes: bytes,
             last_used_seq: 0,
+            origin: crate::resident_surfaces::SurfaceOrigin::Unknown,
         }
     }
 

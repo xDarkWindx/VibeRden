@@ -103,6 +103,35 @@ pub(crate) const RESIDENT_SURFACE_MAX_BYTES: usize = 1024 * 1024 * 1024;
 /// Maximum number of resident surfaces tracked simultaneously.
 pub(crate) const RESIDENT_SURFACE_MAX_ENTRIES: usize = 2048;
 
+/// Which pipeline path first created a resident surface (diagnostic only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SurfaceOrigin {
+    #[default]
+    Unknown,
+    DrawRt,
+    Clear,
+    Blit2d,
+    ComputeStorage,
+    DrawStorage,
+    HandOver,
+    Zeta,
+}
+
+impl SurfaceOrigin {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::DrawRt => "draw_rt",
+            Self::Clear => "clear",
+            Self::Blit2d => "blit2d",
+            Self::ComputeStorage => "cp_simg",
+            Self::DrawStorage => "dr_simg",
+            Self::HandOver => "hand_over",
+            Self::Zeta => "zeta",
+        }
+    }
+}
+
 /// Guest memory layout metadata for a resident surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ResidentSurfaceLayout {
@@ -791,6 +820,7 @@ pub(crate) struct ResidentSurfaceEntry {
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
     pub(crate) footprint_bytes: usize,
     pub(crate) last_used_seq: u64,
+    pub(crate) origin: SurfaceOrigin,
 }
 
 impl ResidentSurfaceEntry {
@@ -1524,6 +1554,7 @@ pub(crate) mod tests {
             },
             footprint_bytes,
             last_used_seq: 0,
+            origin: SurfaceOrigin::Unknown,
         }
     }
 

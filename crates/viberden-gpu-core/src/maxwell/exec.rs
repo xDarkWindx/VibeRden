@@ -502,6 +502,9 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         self.armed_invalidation_epoch()
     }
 
+    /// Records the active `BackOp` tag for diagnostic landing attribution (no-op by default).
+    fn note_exec_op_tag(&mut self, _tag: &'static str) {}
+
     /// Fast O(1) lookup returning the physical start address when `[gpu_va, gpu_va + len)` is
     /// covered by a single readable contiguous physical span, or `None` otherwise.
     fn resolve_single_span_phys(&self, _gpu_va: GpuVAddr, _len: ByteLen) -> Option<u64> {
@@ -4280,9 +4283,11 @@ impl MaxwellBackExecutor {
         sink_2d: Option<&mut dyn Fermi2dBlitSink>,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
+        bus.note_exec_op_tag("");
         match op {
             BackOp::InlineCbufBatch(batch) => {
                 self.last_op_tag = "3d_cbuf_update";
+                bus.note_exec_op_tag("cbuf");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res = flush_cbuf_batch_to_bus(&batch, bus, sink_3d);
                 if let Some(t0) = t {
@@ -4299,6 +4304,7 @@ impl MaxwellBackExecutor {
                     BackDrawKind::Arrays { .. } => "3d_draw_arrays",
                     BackDrawKind::Indexed { .. } => "3d_draw_indexed",
                 };
+                bus.note_exec_op_tag("draw");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 stats.draw_bases = stats.draw_bases.saturating_add(1);
                 let build_res = match base.kind {
@@ -4373,6 +4379,7 @@ impl MaxwellBackExecutor {
                     BackDrawKind::Arrays { .. } => "3d_draw_arrays",
                     BackDrawKind::Indexed { .. } => "3d_draw_indexed",
                 };
+                bus.note_exec_op_tag("draw");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 let Some(ref mut cached) = self.cached_draw_snap else {
                     self.recycle_draw_delta_box(delta);
@@ -4483,6 +4490,7 @@ impl MaxwellBackExecutor {
 
             BackOp::RenderCondition { addr, test } => {
                 self.last_op_tag = "3d_render_condition";
+                bus.note_exec_op_tag("rc");
                 let t_rc = self.timing_enabled.then(std::time::Instant::now);
                 let mut reports = [0_u8; RENDER_REPORT_BYTES];
                 if let Some(read) = reports.get_mut(..test.byte_len()) {
@@ -4500,6 +4508,7 @@ impl MaxwellBackExecutor {
 
             BackOp::ClearSurface { clear, conditional } => {
                 self.last_op_tag = "3d_clear";
+                bus.note_exec_op_tag("clear");
                 if conditional && !self.render_condition {
                     stats.draws_culled = stats.draws_culled.saturating_add(1);
                     return Ok(());
@@ -4540,6 +4549,7 @@ impl MaxwellBackExecutor {
                 byte_len,
             } => {
                 self.last_op_tag = "puller_semaphore_release";
+                bus.note_exec_op_tag("sem_rel");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res =
                     self.release_semaphore(bus, addr, payload, ByteLen::new(u64::from(byte_len)));
@@ -4559,6 +4569,7 @@ impl MaxwellBackExecutor {
                 byte_len,
             } => {
                 self.last_op_tag = "3d_semaphore_report";
+                bus.note_exec_op_tag("sem_rel");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 let report = Maxwell3dReportWrite {
                     value: Maxwell3dReportValue::Known(payload),
@@ -4594,6 +4605,7 @@ impl MaxwellBackExecutor {
                 byte_len,
             } => {
                 self.last_op_tag = "3d_counter_report";
+                bus.note_exec_op_tag("report");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 let value = match counter {
                     Maxwell3dCounter::ZPassPixelCount => Maxwell3dReportValue::ZPass(channel),
@@ -4621,6 +4633,7 @@ impl MaxwellBackExecutor {
 
             BackOp::SemaphoreReportAcquire { addr, payload } => {
                 self.last_op_tag = "3d_semaphore_report";
+                bus.note_exec_op_tag("sem_acq");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
                 let res = evaluate_semaphore_acquire(bus, addr, payload, SemaphoreAcquireOp::Equal)
@@ -4652,6 +4665,7 @@ impl MaxwellBackExecutor {
                 turing_gob_swap,
             } => {
                 self.last_op_tag = "puller_i2m_upload";
+                bus.note_exec_op_tag("dma");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res = execute_i2m_upload_on_bus(
                     &upload,
@@ -4674,6 +4688,7 @@ impl MaxwellBackExecutor {
                 turing_gob_swap,
             } => {
                 self.last_op_tag = "dma_copy";
+                bus.note_exec_op_tag("dma");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res = self.execute_dma_copy(&copy, turing_gob_swap, bus, stats);
                 if let Some(t0) = t {
@@ -4691,6 +4706,7 @@ impl MaxwellBackExecutor {
                 turing_gob_swap,
             } => {
                 self.last_op_tag = "dma_clear";
+                bus.note_exec_op_tag("dma");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res = self.execute_dma_clear(&clear, turing_gob_swap, bus, stats);
                 if let Some(t0) = t {
@@ -4705,6 +4721,7 @@ impl MaxwellBackExecutor {
 
             BackOp::DmaQueryReport(report) => {
                 self.last_op_tag = "dma_query_report";
+                bus.note_exec_op_tag("report");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res = self.release_semaphore(bus, report.addr, report.payload, report.byte_len);
                 if let Some(t0) = t {
@@ -4723,6 +4740,7 @@ impl MaxwellBackExecutor {
                 dispatch,
                 turing_gob_swap,
             } => {
+                bus.note_exec_op_tag("2d");
                 if let Some(blit) = self.fermi_2d.call_method(pos, channel, dispatch)? {
                     let t_2d = self.timing_enabled.then(std::time::Instant::now);
                     if let Some(sink_2d) = sink_2d {
@@ -4765,6 +4783,7 @@ impl MaxwellBackExecutor {
                 turing_gob_swap,
             } => {
                 self.last_op_tag = "compute_method";
+                bus.note_exec_op_tag("compute");
                 if let Some(upload) = self
                     .maxwell_compute
                     .call_upload_method(dispatch, DEFAULT_MAX_INLINE_UPLOAD_BYTES)?
@@ -4843,6 +4862,7 @@ impl MaxwellBackExecutor {
                 gpu_va,
             } => {
                 self.last_op_tag = "list_snapshot";
+                bus.note_exec_op_tag("list");
                 if let Some(ref table) = self.list_slots {
                     table.set_draw_words(u32::from(slot), draw_words);
                 }
@@ -4864,6 +4884,7 @@ impl MaxwellBackExecutor {
                 count,
             } => {
                 self.last_op_tag = "list_land_words";
+                bus.note_exec_op_tag("list");
                 sink_3d.land_list_words(dst_va, u32::from(slot), first_word, count, bus)
             }
 

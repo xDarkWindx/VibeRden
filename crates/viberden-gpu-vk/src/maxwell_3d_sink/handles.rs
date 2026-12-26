@@ -879,9 +879,11 @@ impl VkMaxwell3dLandHandle {
             .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
             .map_err(|e| vk_err_to_exec_err(&e))?;
         if let Some(ranges) = guest_access.filter(|_| !readbacks.is_empty()) {
-            self.perf
-                .image_landings
-                .record_access(by, readbacks.iter().map(|rb| &rb.key), &ranges);
+            self.perf.image_landings.record_access(
+                by,
+                readbacks.iter().map(|rb| (&rb.key, rb.origin)),
+                &ranges,
+            );
             if by == CPU_READ {
                 for rb in &readbacks {
                     self.cpu_copies.want(&rb.key);

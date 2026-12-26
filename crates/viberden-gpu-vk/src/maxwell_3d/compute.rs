@@ -340,6 +340,7 @@ impl Maxwell3dVkSession {
                 promo.initial_pixels.is_some(),
                 &protected,
                 promo.image_id,
+                crate::resident_surfaces::SurfaceOrigin::ComputeStorage,
             )?;
             protected.extend(made);
             if let Some(ref pixels) = promo.initial_pixels {

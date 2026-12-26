@@ -337,6 +337,7 @@ fn pack_layers(
                         Some(bytes) => Some(part(bytes, layer)?),
                         None => None,
                     },
+                    origin: readback.origin,
                 };
                 packed.push(pack_dirty_surface_for_guest(&one, turing_gob_swap)?);
             }

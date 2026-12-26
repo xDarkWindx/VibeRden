@@ -241,6 +241,7 @@ impl Maxwell3dVkSession {
                     packing_meta: copy.packing_meta,
                     color_or_depth_bytes: bytes,
                     stencil_bytes: None,
+                    origin: crate::resident_surfaces::SurfaceOrigin::Unknown,
                 };
                 (copy.written, readback)
             })

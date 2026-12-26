@@ -809,6 +809,7 @@ impl Maxwell3dVkSession {
                 rsi.initial_pixels.is_some(),
                 protected_handles,
                 None,
+                crate::resident_surfaces::SurfaceOrigin::DrawStorage,
             )?;
             let h = h_opt.ok_or_else(finished_err)?;
             rsi_handles.push(h);

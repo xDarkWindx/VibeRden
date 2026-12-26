@@ -137,6 +137,7 @@ impl Maxwell3dVkSession {
             discard_covered_dirty,
             protected_handles,
             None,
+            crate::resident_surfaces::SurfaceOrigin::DrawRt,
         )
     }
 
@@ -154,6 +155,7 @@ impl Maxwell3dVkSession {
         discard_covered_dirty: bool,
         protected_handles: &[ImageHandle],
         pre_assigned_image_id: Option<u64>,
+        origin: crate::resident_surfaces::SurfaceOrigin,
     ) -> Res<Option<ImageHandle>> {
         let existing_h = self.resident_surfaces.find(key, handle);
         if let Some(h) = existing_h {
@@ -194,6 +196,7 @@ impl Maxwell3dVkSession {
             packing_meta,
             footprint_bytes,
             last_used_seq: 0,
+            origin,
         };
         let (new_handle, retired) = self
             .resident_surfaces
@@ -218,6 +221,7 @@ impl Maxwell3dVkSession {
         clear_coherence: bool,
         protected_handles: &[ImageHandle],
         image_id: Option<u64>,
+        origin: crate::resident_surfaces::SurfaceOrigin,
     ) -> Res<Option<ImageHandle>> {
         let existing_h = self.resident_surfaces.find(key, handle);
         if let Some(h) = existing_h {
@@ -258,6 +262,7 @@ impl Maxwell3dVkSession {
             packing_meta,
             footprint_bytes,
             last_used_seq: 0,
+            origin,
         };
         let (new_handle, retired) = self
             .resident_surfaces
@@ -387,6 +392,7 @@ impl Maxwell3dVkSession {
             packing_meta,
             footprint_bytes,
             last_used_seq: 0,
+            origin: crate::resident_surfaces::SurfaceOrigin::Zeta,
         };
         let (new_handle, retired) = self
             .resident_surfaces
@@ -431,6 +437,7 @@ impl Maxwell3dVkSession {
                 c.clear_rect.is_none(),
                 &protected_handles,
                 c.pre_assigned_image_id,
+                crate::resident_surfaces::SurfaceOrigin::Clear,
             )?;
             let vk_cc = clear_color_to_vk(c.clear_color, c.rt_format)?;
             let staging_buf = if let Some(pixels) = c.initial_pixels {
@@ -1138,10 +1145,17 @@ impl Maxwell3dVkSession {
         let keys = self.resident_surfaces.find_dirty_keys(phys_ranges);
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            let Some((image_id, producer_gen, packing_meta)) = self
+            let Some((image_id, producer_gen, packing_meta, origin)) = self
                 .resident_surfaces
                 .get(&key)
-                .map(|e| (e.image_id, e.content.producer_gen(), e.packing_meta.clone()))
+                .map(|e| {
+                    (
+                        e.image_id,
+                        e.content.producer_gen(),
+                        e.packing_meta.clone(),
+                        e.origin,
+                    )
+                })
             else {
                 continue;
             };
@@ -1155,6 +1169,7 @@ impl Maxwell3dVkSession {
                     packing_meta,
                     color_or_depth_bytes,
                     stencil_bytes,
+                    origin,
                 });
             }
         }

@@ -9,7 +9,7 @@ use ash::vk;
 use viberden_hw_spec::maxwell::{TicDescriptor, TicHeaderVersion};
 
 use super::surface_mirror::Surfaces;
-use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfaceLayout};
+use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfaceLayout, SurfaceOrigin};
 
 /// Kinds of landing told apart; the ones past it count together.
 const MAX_KINDS: usize = 256;
@@ -45,10 +45,10 @@ impl ImageLandings {
         why: &'static str,
     ) {
         let mut kind = format!("target ({why}) ");
-        describe_surface(&mut kind, target, None);
+        describe_surface(&mut kind, target, None, SurfaceOrigin::Unknown);
         self.record(
             kind,
-            drawn_on(surfaces, &target.phys_ranges).filter(|(key, _)| *key != target),
+            drawn_on(surfaces, &target.phys_ranges).filter(|(key, _, _)| *key != target),
             &target.phys_ranges,
         );
     }
@@ -57,7 +57,7 @@ impl ImageLandings {
     pub(super) fn record_access<'a>(
         &self,
         by: &'static str,
-        surfaces: impl IntoIterator<Item = &'a ResidentSurfaceKey>,
+        surfaces: impl IntoIterator<Item = (&'a ResidentSurfaceKey, SurfaceOrigin)>,
         phys_ranges: &[(u64, u64)],
     ) {
         let len = phys_ranges
@@ -65,7 +65,7 @@ impl ImageLandings {
             .fold(0_u64, |sum, &(_, len)| sum.saturating_add(len));
         self.record(
             format!("{by} of 0x{len:x}"),
-            surfaces.into_iter().map(|key| (key, None)),
+            surfaces.into_iter().map(|(key, origin)| (key, None, origin)),
             phys_ranges,
         );
     }
@@ -73,16 +73,16 @@ impl ImageLandings {
     fn record<'a>(
         &self,
         mut kind: String,
-        surfaces: impl Iterator<Item = (&'a ResidentSurfaceKey, Option<vk::Format>)>,
+        surfaces: impl Iterator<Item = (&'a ResidentSurfaceKey, Option<vk::Format>, SurfaceOrigin)>,
         phys_ranges: &[(u64, u64)],
     ) {
-        for (index, (key, format)) in surfaces.enumerate() {
+        for (index, (key, format, origin)) in surfaces.enumerate() {
             if index == MAX_SURFACES {
                 kind.push_str(" ...");
                 break;
             }
             kind.push_str(" <- ");
-            describe_surface(&mut kind, key, format);
+            describe_surface(&mut kind, key, format, origin);
             let start = |ranges: &[(u64, u64)]| ranges.first().map_or(0, |&(start, _)| start);
             let (asked, surface) = (start(phys_ranges), start(&key.phys_ranges));
             let _ = if surface >= asked {
@@ -171,10 +171,10 @@ impl BufferLandings {
 fn drawn_on<'a>(
     surfaces: Surfaces<'a, '_>,
     phys_ranges: &[(u64, u64)],
-) -> impl Iterator<Item = (&'a ResidentSurfaceKey, Option<vk::Format>)> + use<'a> {
+) -> impl Iterator<Item = (&'a ResidentSurfaceKey, Option<vk::Format>, SurfaceOrigin)> + use<'a> {
     surfaces
         .drawn_on(phys_ranges)
-        .map(|s| (&s.key, Some(s.base_format)))
+        .map(|s| (&s.key, Some(s.base_format), SurfaceOrigin::Unknown))
 }
 
 fn describe_texture(text: &mut String, tic: &TicDescriptor) {
@@ -197,7 +197,12 @@ fn describe_texture(text: &mut String, tic: &TicDescriptor) {
     };
 }
 
-fn describe_surface(text: &mut String, key: &ResidentSurfaceKey, format: Option<vk::Format>) {
+fn describe_surface(
+    text: &mut String,
+    key: &ResidentSurfaceKey,
+    format: Option<vk::Format>,
+    origin: SurfaceOrigin,
+) {
     let _ = write!(
         text,
         "{}x{}x{} layers={} texel={}",
@@ -215,6 +220,9 @@ fn describe_surface(text: &mut String, key: &ResidentSurfaceKey, format: Option<
             block_depth_log2,
         } => write!(text, " block=[{block_height_log2}, {block_depth_log2}]"),
     };
+    if origin != SurfaceOrigin::Unknown {
+        let _ = write!(text, " src={}", origin.as_str());
+    }
 }
 
 #[cfg(test)]
@@ -244,9 +252,17 @@ mod tests {
     #[test]
     fn the_most_frequent_landings_come_first_with_what_was_there() {
         let landings = ImageLandings::default();
-        landings.record_access("cpu access", [&surface(0x1000, 7)], &[(0x1040, 4)]);
+        landings.record_access(
+            "cpu access",
+            [(&surface(0x1000, 7), SurfaceOrigin::Unknown)],
+            &[(0x1040, 4)],
+        );
         for _ in 0..2 {
-            landings.record_access("cpu access", [&surface(0x1000, 9)], &[(0xF00, 0x200)]);
+            landings.record_access(
+                "cpu access",
+                [(&surface(0x1000, 9), SurfaceOrigin::Unknown)],
+                &[(0xF00, 0x200)],
+            );
         }
         let surface = |width| format!("{width}x1x1 layers=1 texel=4 pitch=256");
         assert_eq!(
@@ -298,7 +314,11 @@ mod tests {
     fn a_session_with_too_many_kinds_counts_the_rest_together() {
         let landings = ImageLandings::default();
         for width in 0..300 {
-            landings.record_access("cpu access", [&surface(0, width)], &[(0, 4)]);
+            landings.record_access(
+                "cpu access",
+                [(&surface(0, width), SurfaceOrigin::Unknown)],
+                &[(0, 4)],
+            );
         }
         let kinds = landings.most_frequent(usize::MAX);
         assert_eq!(kinds.len(), MAX_KINDS + 1);

@@ -2180,6 +2180,7 @@ struct CliBusScratch {
     epoch_ranges: Vec<(GuestPAddr, ByteLen)>,
     tlb: [CliBusTlbEntry; CLI_BUS_TLB_ENTRIES],
     span: CliBusSpanTlbState,
+    exec_op_tag: &'static str,
 }
 
 impl Default for CliBusScratch {
@@ -2190,6 +2191,7 @@ impl Default for CliBusScratch {
             epoch_ranges: Vec::new(),
             tlb: [CliBusTlbEntry::default(); CLI_BUS_TLB_ENTRIES],
             span: CliBusSpanTlbState::default(),
+            exec_op_tag: "",
         }
     }
 }
@@ -2647,7 +2649,25 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     }
                 }
             }
-            let by = if is_write { "gpu write" } else { "gpu read" };
+            let op_tag = self.scratch.get_mut().exec_op_tag;
+            let by = if is_write {
+                "gpu write"
+            } else {
+                match op_tag {
+                    "rc" => "gpu read(rc)",
+                    "draw" => "gpu read(draw)",
+                    "compute" => "gpu read(compute)",
+                    "dma" => "gpu read(dma)",
+                    "2d" => "gpu read(2d)",
+                    "clear" => "gpu read(clear)",
+                    "cbuf" => "gpu read(cbuf)",
+                    "sem_acq" => "gpu read(sem_acq)",
+                    "sem_rel" => "gpu read(sem_rel)",
+                    "report" => "gpu read(report)",
+                    "list" => "gpu read(list)",
+                    _ => "gpu read",
+                }
+            };
             if self.guards.is_empty() {
                 if land_surfaces {
                     let landed = handle.land_overlapping_phys_ranges(&phys_ranges, self)?;
@@ -3630,6 +3650,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             epoch_ranges,
             tlb,
             span,
+            exec_op_tag: _,
         } = &mut *scratch;
         phys_ranges.clear();
         resolve_backing_ranges_cached(
@@ -3719,6 +3740,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 epoch_ranges,
                 tlb,
                 span,
+                exec_op_tag: _,
             } = &mut *scratch;
             // Zero-alloc single-span TLB fast path covering contiguous GPU buffers directly on stack.
             if let Some((phys_start, _, _, _)) =
@@ -3777,6 +3799,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             epoch_ranges,
             tlb,
             span,
+            exec_op_tag: _,
         } = &mut *scratch;
         if let Some((phys_start, _, _, _)) =
             lookup_or_fill_span_tlb(self.guards, self.as_space, va, len.get(), span)
@@ -3823,6 +3846,10 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .first()?
             .host()
             .physical_region_write_epoch(region_idx)
+    }
+
+    fn note_exec_op_tag(&mut self, tag: &'static str) {
+        self.scratch.get_mut().exec_op_tag = tag;
     }
 
     fn bus_epoch_snapshot(
@@ -4313,6 +4340,10 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
         self.inner.physical_region_write_epoch(region_idx)
+    }
+
+    fn note_exec_op_tag(&mut self, tag: &'static str) {
+        self.inner.note_exec_op_tag(tag);
     }
 
     fn bus_epoch_snapshot(

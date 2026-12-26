@@ -547,7 +547,15 @@ impl Maxwell3dVkSession {
         let packing = req.packing.clone();
         let handle = match req.format {
             TargetFormat::Color(format) => self.ensure_resident_color_entry_with_id(
-                None, target, format, packing, false, false, &protected, id,
+                None,
+                target,
+                format,
+                packing,
+                false,
+                false,
+                &protected,
+                id,
+                crate::resident_surfaces::SurfaceOrigin::HandOver,
             )?,
             TargetFormat::Depth(format) => self.ensure_resident_zeta_entry_with_id(
                 None, target, format, packing, false, false, &protected, id,
@@ -564,6 +572,7 @@ impl Maxwell3dVkSession {
                 false,
                 &protected,
                 Some(*id),
+                crate::resident_surfaces::SurfaceOrigin::HandOver,
             )?;
             protected.extend(handle);
         }

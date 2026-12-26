@@ -399,6 +399,7 @@ pub(crate) struct DirtySurfaceReadback {
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
     pub(crate) color_or_depth_bytes: Vec<u8>,
     pub(crate) stencil_bytes: Option<Vec<u8>>,
+    pub(crate) origin: crate::resident_surfaces::SurfaceOrigin,
 }
 
 /// Read-only guest storage buffers kept on the device by content, so a range the guest did not

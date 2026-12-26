@@ -370,6 +370,10 @@ impl DirtySsboIndex {
         }
     }
 
+    pub(super) fn observed_submits_per_frame(&self) -> u64 {
+        self.observed_submits_per_frame.load(Ordering::Relaxed)
+    }
+
     fn initial_lease_submits(&self) -> u64 {
         self.observed_submits_per_frame
             .load(Ordering::Relaxed)

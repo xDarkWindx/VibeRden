@@ -134,6 +134,7 @@ pub(super) fn mapped_parts(
 }
 
 const MAX_PHYS_RANGE_CACHE_ENTRIES: usize = 16_384;
+const PHYS_RANGE_MRU_SLOTS: usize = 4;
 
 pub(super) type PhysRangeList = Arc<[(u64, u64)]>;
 
@@ -142,6 +143,9 @@ pub(super) struct PhysRangeCache {
     gmmu_gen: Option<u64>,
     host_epoch: Option<u64>,
     entries: FxHashMap<(u64, u64), PhysRangeList>,
+    mru: [Option<((u64, u64), PhysRangeList)>; PHYS_RANGE_MRU_SLOTS],
+    scratch_inval_vas: Vec<(u64, u64)>,
+    scratch_inval_phys: Vec<(u64, u64)>,
     /// Those of addresses that lack memory for a part, as of these mappings. The epochs of the
     /// others do not count new mappings.
     partly_mapped: FxHashMap<(u64, u64), PhysRangeList>,
@@ -207,32 +211,67 @@ impl PhysRangeCache {
         Ok(ranges)
     }
 
-    pub(super) fn resolve(
-        &mut self,
-        gpu_va: GpuVAddr,
-        len: ByteLen,
-        bus: &dyn GpuMemoryBus,
-    ) -> Result<Arc<[(u64, u64)]>, GpuExecError> {
+    fn sync_epochs(&mut self, bus: &dyn GpuMemoryBus) -> (Option<u64>, Option<u64>) {
         let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
         if self.gmmu_gen != cur_gmmu || self.host_epoch != cur_host {
             let mut incrementally_retained = false;
             if let Some(prev_gmmu) = self.gmmu_gen
                 && !self.entries.is_empty()
             {
-                let mut inval_vas = Vec::new();
-                let mut inval_phys = Vec::new();
+                let mut inval_vas = std::mem::take(&mut self.scratch_inval_vas);
+                let mut inval_phys = std::mem::take(&mut self.scratch_inval_phys);
+                inval_vas.clear();
+                inval_phys.clear();
                 if bus.invalidated_ranges_since(
                     prev_gmmu,
                     self.host_epoch.unwrap_or(0),
                     &mut inval_vas,
                     &mut inval_phys,
                 ) {
-                    self.entries.retain(|&(va, entry_len), phys| {
-                        !va_range_overlaps_any(va, entry_len, &inval_vas)
-                            && !phys_len_ranges_overlap_end_ranges(phys, &inval_phys)
-                    });
+                    if inval_vas.is_empty() && inval_phys.is_empty() {
+                        // Nothing in the cache's tracked range set was invalidated: skip O(N) retain.
+                    } else if inval_vas.len() <= 1 && inval_phys.len() <= 1 {
+                        let va_inval = inval_vas.first().copied();
+                        let phys_inval = inval_phys.first().copied();
+                        let invalidated = |va: u64, entry_len: u64, phys: &[(u64, u64)]| {
+                            let va_hit = va_inval.is_some_and(|(s, e)| {
+                                entry_len > 0 && va < e && s < va.saturating_add(entry_len)
+                            });
+                            va_hit
+                                || phys_inval.is_some_and(|(is, ie)| {
+                                    phys.iter().any(|&(ps, plen)| {
+                                        plen > 0 && ps < ie && is < ps.saturating_add(plen)
+                                    })
+                                })
+                        };
+                        self.entries
+                            .retain(|&(va, entry_len), phys| !invalidated(va, entry_len, phys));
+                        for slot in &mut self.mru {
+                            if slot
+                                .as_ref()
+                                .is_some_and(|((va, entry_len), phys)| invalidated(*va, *entry_len, phys))
+                            {
+                                *slot = None;
+                            }
+                        }
+                    } else {
+                        self.entries.retain(|&(va, entry_len), phys| {
+                            !va_range_overlaps_any(va, entry_len, &inval_vas)
+                                && !phys_len_ranges_overlap_end_ranges(phys, &inval_phys)
+                        });
+                        for slot in &mut self.mru {
+                            if slot.as_ref().is_some_and(|((va, entry_len), phys)| {
+                                va_range_overlaps_any(*va, *entry_len, &inval_vas)
+                                    || phys_len_ranges_overlap_end_ranges(phys, &inval_phys)
+                            }) {
+                                *slot = None;
+                            }
+                        }
+                    }
                     incrementally_retained = true;
                 }
+                self.scratch_inval_vas = inval_vas;
+                self.scratch_inval_phys = inval_phys;
             }
             if !incrementally_retained {
                 if !self.entries.is_empty()
@@ -241,16 +280,59 @@ impl PhysRangeCache {
                     perf.phys_range_clears.fetch_add(1, Ordering::Relaxed);
                 }
                 self.entries.clear();
+                self.mru = [const { None }; PHYS_RANGE_MRU_SLOTS];
             }
             self.gmmu_gen = cur_gmmu;
             self.host_epoch = cur_host;
         }
+        (cur_gmmu, cur_host)
+    }
+
+    fn insert_mru(&mut self, key: (u64, u64), list: PhysRangeList) {
+        self.mru.rotate_right(1);
+        if let Some(first) = self.mru.first_mut() {
+            *first = Some((key, list));
+        }
+    }
+
+    pub(super) fn resolve_slice(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        bus: &dyn GpuMemoryBus,
+    ) -> Result<&[(u64, u64)], GpuExecError> {
+        let (cur_gmmu, cur_host) = self.sync_epochs(bus);
         let key = (gpu_va.get(), len.get());
-        if let Some(cached) = self.entries.get(&key) {
+        if let Some(pos) = self
+            .mru
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key))
+        {
+            if pos > 0
+                && let Some(prefix) = self.mru.get_mut(..=pos)
+            {
+                prefix.rotate_right(1);
+            }
             if let Some(perf) = &self.perf {
                 perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
             }
-            return Ok(Arc::clone(cached));
+            return Ok(self
+                .mru
+                .first()
+                .and_then(Option::as_ref)
+                .map_or(&[], |(_, a)| a.as_ref()));
+        }
+        let map_hit = self.entries.get(&key).map(Arc::clone);
+        if let Some(cloned) = map_hit {
+            self.insert_mru(key, cloned);
+            if let Some(perf) = &self.perf {
+                perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(self
+                .mru
+                .first()
+                .and_then(Option::as_ref)
+                .map_or(&[], |(_, a)| a.as_ref()));
         }
         let t0 = self.perf.as_ref().and_then(|p| p.start_timer());
         let mut phys_ranges = Vec::new();
@@ -263,8 +345,70 @@ impl PhysRangeCache {
                     perf.phys_range_clears.fetch_add(1, Ordering::Relaxed);
                 }
                 self.entries.clear();
+                self.mru = [const { None }; PHYS_RANGE_MRU_SLOTS];
             }
             self.entries.insert(key, Arc::clone(&arc));
+        }
+        self.insert_mru(key, arc);
+        if let Some(perf) = &self.perf {
+            perf.phys_range_misses.fetch_add(1, Ordering::Relaxed);
+            Vk3dPerfAtomics::add_ns_opt(&perf.phys_range_ns, t0);
+        }
+        Ok(self
+            .mru
+            .first()
+            .and_then(Option::as_ref)
+            .map_or(&[], |(_, a)| a.as_ref()))
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        bus: &dyn GpuMemoryBus,
+    ) -> Result<Arc<[(u64, u64)]>, GpuExecError> {
+        let (cur_gmmu, cur_host) = self.sync_epochs(bus);
+        let key = (gpu_va.get(), len.get());
+        if let Some(pos) = self
+            .mru
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key))
+        {
+            if pos > 0
+                && let Some(prefix) = self.mru.get_mut(..=pos)
+            {
+                prefix.rotate_right(1);
+            }
+            if let Some(Some((_, cached))) = self.mru.first() {
+                if let Some(perf) = &self.perf {
+                    perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(Arc::clone(cached));
+            }
+        }
+        if let Some(cached) = self.entries.get(&key) {
+            let arc = Arc::clone(cached);
+            self.insert_mru(key, Arc::clone(&arc));
+            if let Some(perf) = &self.perf {
+                perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(arc);
+        }
+        let t0 = self.perf.as_ref().and_then(|p| p.start_timer());
+        let mut phys_ranges = Vec::new();
+        bus.resolve_gpu_physical_ranges(gpu_va, len, &mut phys_ranges)?;
+        join_phys_ranges(&mut phys_ranges);
+        let arc: Arc<[(u64, u64)]> = Arc::from(phys_ranges);
+        if cur_gmmu.is_some() || cur_host.is_some() {
+            if self.entries.len() >= MAX_PHYS_RANGE_CACHE_ENTRIES {
+                if let Some(perf) = &self.perf {
+                    perf.phys_range_clears.fetch_add(1, Ordering::Relaxed);
+                }
+                self.entries.clear();
+                self.mru = [const { None }; PHYS_RANGE_MRU_SLOTS];
+            }
+            self.entries.insert(key, Arc::clone(&arc));
+            self.insert_mru(key, Arc::clone(&arc));
         }
         if let Some(perf) = &self.perf {
             perf.phys_range_misses.fetch_add(1, Ordering::Relaxed);
@@ -422,4 +566,93 @@ pub(crate) fn gpu_ranges_alias(
     bus.resolve_backing_ranges(a.gpu_va(), a.len().get(), &mut a_ranges)?;
     bus.resolve_backing_ranges(b.gpu_va(), b.len().get(), &mut b_ranges)?;
     backing_ranges_overlap(&a_ranges, &b_ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    struct TestRangeBus {
+        gmmu: u64,
+        resolve_calls: AtomicUsize,
+        inval_vas: Vec<(u64, u64)>,
+        inval_phys: Vec<(u64, u64)>,
+    }
+    impl viberden_gpu_core::maxwell::GpuMemoryReader for TestRangeBus {
+        fn read_gpu(&mut self, _va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+    }
+    impl GpuMemoryBus for TestRangeBus {
+        fn write_gpu(&mut self, _va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn gpu_ticks(&self) -> u64 {
+            0
+        }
+        fn gmmu_mapping_generation(&self) -> Option<u64> {
+            Some(self.gmmu)
+        }
+        fn host_mapping_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn invalidated_ranges_since(
+            &self,
+            _prev_gmmu: u64,
+            _prev_host: u64,
+            out_vas: &mut Vec<(u64, u64)>,
+            out_phys: &mut Vec<(u64, u64)>,
+        ) -> bool {
+            out_vas.extend_from_slice(&self.inval_vas);
+            out_phys.extend_from_slice(&self.inval_phys);
+            true
+        }
+        fn resolve_gpu_physical_ranges(
+            &self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+            out: &mut Vec<(u64, u64)>,
+        ) -> Result<(), GpuExecError> {
+            self.resolve_calls.fetch_add(1, Ordering::Relaxed);
+            out.push((gpu_va.get().saturating_add(0x10_0000), len.get()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn empty_invalidation_keeps_entries_and_resolve_slice_matches_resolve() {
+        let mut cache = PhysRangeCache::default();
+        let mut bus = TestRangeBus {
+            gmmu: 1,
+            resolve_calls: AtomicUsize::new(0),
+            inval_vas: Vec::new(),
+            inval_phys: Vec::new(),
+        };
+        let va = GpuVAddr::new(0x2000);
+        let len = ByteLen::new(0x1000);
+        let r1 = cache.resolve(va, len, &bus).expect("initial resolve");
+        let r2 = cache.resolve_slice(va, len, &bus).expect("slice hit");
+        assert_eq!(&*r1, r2);
+        assert_eq!(bus.resolve_calls.load(Ordering::Relaxed), 1);
+
+        // Epoch bumps with empty invalidation list: entry and MRU stay intact.
+        bus.gmmu = 2;
+        let r3 = cache.resolve_slice(va, len, &bus).expect("empty inval hit");
+        assert_eq!(&*r1, r3);
+        assert_eq!(bus.resolve_calls.load(Ordering::Relaxed), 1);
+
+        // Single-range VA invalidation evicts matching entry from both map and MRU.
+        bus.gmmu = 3;
+        bus.inval_vas.push((0x2000, 0x3000));
+        let r4 = cache
+            .resolve_slice(va, len, &bus)
+            .expect("post-inval miss");
+        assert_eq!(&*r1, r4);
+        assert_eq!(bus.resolve_calls.load(Ordering::Relaxed), 2);
+    }
 }

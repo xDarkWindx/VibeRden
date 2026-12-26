@@ -475,7 +475,7 @@ pub(super) struct CbufCacheEntry {
     host_mapping_epoch: Option<u64>,
     submit_seq: u64,
     consecutive_misses: u8,
-    clean_submits: u8,
+    clean_submits: u16,
     arm_blocked: bool,
 }
 
@@ -607,8 +607,17 @@ impl CbufEpochSnapshot {
 }
 
 impl CbufReadCache {
+    #[inline]
     pub(crate) fn on_submit_boundary(&mut self) {
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
+    }
+
+    /// Adaptive RO-arming threshold matching >= 8 full frames (minimum 120 submits) so dynamic
+    /// per-frame CBs in high-submit games never arm inside Frame 1 and thrash `armed_invalidation_epoch`.
+    #[inline]
+    fn ro_arm_submit_threshold(&self) -> u16 {
+        let spf = self.dirty_ssbos.observed_submits_per_frame();
+        u16::try_from(spf.saturating_mul(8).clamp(120, 2048)).unwrap_or(2048)
     }
 
     /// Records tracked `BackOp::InlineCbufBatch` physical page writes in the L1-resident
@@ -907,6 +916,7 @@ impl CbufReadCache {
         } else {
             None
         };
+        let arm_threshold = self.ro_arm_submit_threshold();
         if let (Some(inval_gmmu), Some(global_ep), Some(slot_idx)) =
             (cur_gmmu, cur_global, existing_slot)
             && let Some(entry) = self.slab.get_mut(slot_idx)
@@ -1081,7 +1091,7 @@ impl CbufReadCache {
                 && cur_armed.is_some()
                 && !same_submit
                 && read_usize >= 16
-                && entry.clean_submits >= 8
+                && entry.clean_submits >= arm_threshold
                 && entry.consecutive_misses == 0
             {
                 // A write that comes once the page is watched may move this number before the page
@@ -2263,7 +2273,7 @@ mod inline_coherence_tests {
                 let address = GpuVAddr::new(VA);
                 cache.read_cached_span_fast(address, 64, bus).unwrap()
             };
-            for _ in 0..12 {
+            for _ in 0..122 {
                 let _ = next_submission(&mut cache, &mut bus);
             }
             let looks = bus.looks();
@@ -3240,5 +3250,22 @@ mod inline_coherence_tests {
             });
         let mask = draw_stage_cpu_read_cbuf_mask(&resources, 2);
         assert_eq!(mask, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5));
+    }
+
+    #[test]
+    fn ro_arm_submit_threshold_adapts_to_observed_submits_per_frame() {
+        let cache = CbufReadCache::default();
+        assert_eq!(cache.ro_arm_submit_threshold(), 120);
+
+        for frame in 1u64..=16 {
+            cache.dirty_ssbos.on_submit_boundary(frame.saturating_mul(180));
+            cache.dirty_ssbos.on_frame_presented();
+        }
+        let spf = cache.dirty_ssbos.observed_submits_per_frame();
+        assert!(spf >= 170, "expected adapted spf >= 170, got {spf}");
+        assert_eq!(
+            cache.ro_arm_submit_threshold(),
+            u16::try_from(spf.saturating_mul(8).clamp(120, 2048)).unwrap_or(2048)
+        );
     }
 }

@@ -107,12 +107,12 @@ impl VkMaxwell3dSink {
         if end > PAGE_BYTES {
             return Ok(false);
         }
-        let phys = self.phys_range_cache.resolve(
+        let phys = self.phys_range_cache.resolve_slice(
             GpuVAddr::new(page_va),
             ByteLen::new(PAGE_BYTES),
             &*bus,
         )?;
-        let &[(frame, PAGE_BYTES)] = &*phys else {
+        let &[(frame, PAGE_BYTES)] = phys else {
             return Ok(false);
         };
         let (page, must_be_there) = match report.value {

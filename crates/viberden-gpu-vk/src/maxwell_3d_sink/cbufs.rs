@@ -184,17 +184,23 @@ const MAX_INLINE_TRACKED_LINES: u64 = 32;
 /// `BackOp::InlineCbufBatch` writes touching each 256-byte physical line (`(pa >> 8) & 4095`),
 /// each 4 KiB physical page bucket (`(pa >> 12) & 1023`), and each 2 MiB physical region bucket
 /// (`(pa >> 21) & 255`).
+///
+/// Stores `u32` offsets relative to `base_seq` (rolling over cleanly every `u32::MAX - 1`
+/// batches) so `DataStage` (21 KiB) and `ImageStage` (`page_only`, 5 KiB) fit together inside a
+/// 32 KiB L1d cache.
 pub(crate) struct InlinePageEpochTable {
     seq: u64,
-    line_slots: Box<[u64]>,
-    slots: Box<[u64]>,
-    region_slots: Box<[u64]>,
+    base_seq: u64,
+    line_slots: Box<[u32]>,
+    slots: Box<[u32]>,
+    region_slots: Box<[u32]>,
 }
 
 impl Default for InlinePageEpochTable {
     fn default() -> Self {
         Self {
             seq: 0,
+            base_seq: 0,
             line_slots: vec![0; INLINE_LINE_EPOCH_SLOTS].into_boxed_slice(),
             slots: vec![0; INLINE_PAGE_EPOCH_SLOTS].into_boxed_slice(),
             region_slots: vec![0; INLINE_REGION_EPOCH_SLOTS].into_boxed_slice(),
@@ -203,12 +209,13 @@ impl Default for InlinePageEpochTable {
 }
 
 impl InlinePageEpochTable {
-    /// Page- and region-only variant without the 32 KiB 256-byte `line_slots` table, for
+    /// Page- and region-only variant without the 16 KiB 256-byte `line_slots` table, for
     /// `ImageStage` (`bindless_heap`, `descriptor_cache`, `draw`) which only checks 4 KiB pages
     /// and 2 MiB regions (`span_clean`, `span_clean_wide`, `region_touched_since`).
     pub(crate) fn page_only() -> Self {
         Self {
             seq: 0,
+            base_seq: 0,
             line_slots: Box::new([]),
             slots: vec![0; INLINE_PAGE_EPOCH_SLOTS].into_boxed_slice(),
             region_slots: vec![0; INLINE_REGION_EPOCH_SLOTS].into_boxed_slice(),
@@ -236,12 +243,30 @@ impl InlinePageEpochTable {
     }
 
     #[inline]
+    fn relative_since(&self, since_seq: u64) -> Option<u32> {
+        if since_seq < self.base_seq {
+            return None;
+        }
+        u32::try_from(since_seq.saturating_sub(self.base_seq)).ok()
+    }
+
+    #[inline]
     pub(crate) fn record_writes(&mut self, writes: &[(u64, &[u8])]) {
         if writes.is_empty() {
             return;
         }
         let next = self.seq.wrapping_add(1).max(1);
         self.seq = next;
+        let rel_u64 = next.wrapping_sub(self.base_seq);
+        let rel = if rel_u64 == 0 || rel_u64 >= u64::from(u32::MAX) {
+            self.line_slots.fill(0);
+            self.slots.fill(0);
+            self.region_slots.fill(0);
+            self.base_seq = next.wrapping_sub(1);
+            1_u32
+        } else {
+            u32::try_from(rel_u64).unwrap_or(u32::MAX)
+        };
         for &(pa, slice) in writes {
             if slice.is_empty() {
                 continue;
@@ -250,25 +275,43 @@ impl InlinePageEpochTable {
             if !self.line_slots.is_empty() {
                 let start_line = pa >> 8;
                 let end_line = end_incl >> 8;
-                for line in start_line..=end_line {
-                    if let Some(lslot) = self.line_slots.get_mut(Self::line_slot_index(line)) {
-                        *lslot = next;
+                if start_line == end_line {
+                    if let Some(lslot) = self.line_slots.get_mut(Self::line_slot_index(start_line))
+                    {
+                        *lslot = rel;
+                    }
+                } else {
+                    for line in start_line..=end_line {
+                        if let Some(lslot) = self.line_slots.get_mut(Self::line_slot_index(line)) {
+                            *lslot = rel;
+                        }
                     }
                 }
             }
             let start_pg = pa >> 12;
             let end_pg = end_incl >> 12;
-            for pg in start_pg..=end_pg {
-                if let Some(slot) = self.slots.get_mut(Self::slot_index(pg)) {
-                    *slot = next;
+            if start_pg == end_pg {
+                if let Some(slot) = self.slots.get_mut(Self::slot_index(start_pg)) {
+                    *slot = rel;
                 }
-            }
-            let start_reg = pa >> 21;
-            let end_reg = end_incl >> 21;
-            for reg in start_reg..=end_reg {
-                let idx = usize::try_from(reg).unwrap_or(0) & INLINE_REGION_EPOCH_MASK_USIZE;
-                if let Some(rslot) = self.region_slots.get_mut(idx) {
-                    *rslot = next;
+                let reg_idx =
+                    usize::try_from(start_pg >> 9).unwrap_or(0) & INLINE_REGION_EPOCH_MASK_USIZE;
+                if let Some(rslot) = self.region_slots.get_mut(reg_idx) {
+                    *rslot = rel;
+                }
+            } else {
+                for pg in start_pg..=end_pg {
+                    if let Some(slot) = self.slots.get_mut(Self::slot_index(pg)) {
+                        *slot = rel;
+                    }
+                }
+                let start_reg = start_pg >> 9;
+                let end_reg = end_pg >> 9;
+                for reg in start_reg..=end_reg {
+                    let idx = usize::try_from(reg).unwrap_or(0) & INLINE_REGION_EPOCH_MASK_USIZE;
+                    if let Some(rslot) = self.region_slots.get_mut(idx) {
+                        *rslot = rel;
+                    }
                 }
             }
         }
@@ -282,9 +325,12 @@ impl InlinePageEpochTable {
         if self.seq == since_seq {
             return true;
         }
+        let Some(since_rel) = self.relative_since(since_seq) else {
+            return false;
+        };
         for i in 0..u64::from(line_count) {
             let idx = Self::line_slot_index(start_line.wrapping_add(i));
-            if self.line_slots.get(idx).copied().unwrap_or(u64::MAX) > since_seq {
+            if self.line_slots.get(idx).copied().unwrap_or(u32::MAX) > since_rel {
                 return false;
             }
         }
@@ -299,9 +345,12 @@ impl InlinePageEpochTable {
         if self.seq == since_seq {
             return true;
         }
+        let Some(since_rel) = self.relative_since(since_seq) else {
+            return false;
+        };
         for i in 0..u64::from(page_count) {
             let idx = Self::slot_index(start_pg.wrapping_add(i));
-            if self.slots.get(idx).copied().unwrap_or(u64::MAX) > since_seq {
+            if self.slots.get(idx).copied().unwrap_or(u32::MAX) > since_rel {
                 return false;
             }
         }
@@ -313,11 +362,14 @@ impl InlinePageEpochTable {
         if self.seq == since_seq {
             return false;
         }
+        let Some(since_rel) = self.relative_since(since_seq) else {
+            return true;
+        };
         self.region_slots
             .get(Self::region_slot_index(region_idx))
             .copied()
-            .unwrap_or(u64::MAX)
-            > since_seq
+            .unwrap_or(u32::MAX)
+            > since_rel
     }
 
     /// Checks whether a contiguous physical page span `[start_pg, start_pg + page_count)` was
@@ -331,6 +383,9 @@ impl InlinePageEpochTable {
         if self.seq == since_seq {
             return true;
         }
+        let Some(since_rel) = self.relative_since(since_seq) else {
+            return false;
+        };
         let end_pg_incl = start_pg.saturating_add(u64::from(page_count).saturating_sub(1));
         let start_reg = start_pg >> 9;
         let end_reg = end_pg_incl >> 9;
@@ -352,7 +407,7 @@ impl InlinePageEpochTable {
         }
         for i in 0..u64::from(page_count) {
             let idx = Self::slot_index(start_pg.wrapping_add(i));
-            if self.slots.get(idx).copied().unwrap_or(u64::MAX) > since_seq {
+            if self.slots.get(idx).copied().unwrap_or(u32::MAX) > since_rel {
                 return false;
             }
         }
@@ -5471,5 +5526,45 @@ mod inline_coherence_tests {
         assert!(!tbl.span_clean_wide(0, 16, s0));
         // `line_span_clean` fails closed when `line_slots` is absent.
         assert!(!tbl.line_span_clean(1, 1, s0));
+    }
+
+    #[test]
+    fn inline_page_epoch_table_u32_rollover_invalidates_pre_wrap_and_tracks_post_wrap() {
+        for mut tbl in [
+            InlinePageEpochTable::default(),
+            InlinePageEpochTable::page_only(),
+        ] {
+            let has_lines = !tbl.line_slots.is_empty();
+            // Position `seq` one step before `u32::MAX` relative rollover.
+            tbl.seq = u64::from(u32::MAX) - 1;
+            let pre_wrap_old = tbl.seq() - 1;
+            let pre_wrap_boundary = tbl.seq();
+            // Trigger rollover with a single-page write to page 0 (line 1).
+            tbl.record_writes(&[(0x0000_0100, &[0xBB; 16])]);
+            assert_eq!(tbl.seq(), u64::from(u32::MAX));
+            // Strictly pre-wrap `since_seq < base_seq` must fail closed across all queries.
+            assert!(!tbl.span_clean(5, 1, pre_wrap_old));
+            assert!(!tbl.span_clean_wide(512, 4, pre_wrap_old));
+            assert!(tbl.region_touched_since(3, pre_wrap_old));
+            assert!(!tbl.line_span_clean(10, 1, pre_wrap_old));
+            // Exact boundary `since_seq == base_seq` detects the rollover write and leaves untouched pages clean.
+            assert!(!tbl.span_clean(0, 1, pre_wrap_boundary));
+            assert!(tbl.span_clean(5, 1, pre_wrap_boundary));
+            assert!(tbl.region_touched_since(0, pre_wrap_boundary));
+            assert!(!tbl.region_touched_since(3, pre_wrap_boundary));
+
+            let after_wrap = tbl.seq();
+            // Multi-page write spanning page 1 and page 2 (and lines across page boundary).
+            tbl.record_writes(&[(0x0000_1F80, &[0xCC; 0x200])]);
+            assert!(tbl.span_clean(0, 1, after_wrap));
+            assert!(!tbl.span_clean(1, 1, after_wrap));
+            assert!(!tbl.span_clean(2, 1, after_wrap));
+            assert!(tbl.span_clean(3, 1, after_wrap));
+            assert!(tbl.region_touched_since(0, after_wrap));
+            assert!(!tbl.region_touched_since(1, after_wrap));
+            assert_eq!(tbl.line_span_clean(0, 1, after_wrap), has_lines);
+            assert!(!tbl.line_span_clean(31, 1, after_wrap));
+            assert!(!tbl.line_span_clean(32, 1, after_wrap));
+        }
     }
 }

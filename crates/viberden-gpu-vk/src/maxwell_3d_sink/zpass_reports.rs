@@ -29,7 +29,6 @@ struct CachedReportPage {
     page_id: u64,
     gmmu_gen: u64,
     host_epoch: u64,
-    report_gen: (u64, u64),
     verified_no_dirty_surface_gen: u64,
 }
 
@@ -58,7 +57,6 @@ impl ZPassReports {
         page_va: u64,
         gmmu_gen: Option<u64>,
         host_epoch: Option<u64>,
-        report_gen: (u64, u64),
     ) -> Option<(u64, u64, u64)> {
         let (Some(gmmu_gen), Some(host_epoch)) = (gmmu_gen, host_epoch) else {
             return None;
@@ -67,7 +65,6 @@ impl ZPassReports {
             && cached_va == page_va
             && entry.gmmu_gen == gmmu_gen
             && entry.host_epoch == host_epoch
-            && entry.report_gen == report_gen
         {
             return Some((
                 entry.frame,
@@ -76,10 +73,7 @@ impl ZPassReports {
             ));
         }
         let &entry = self.page_cache.get(&page_va)?;
-        if entry.gmmu_gen == gmmu_gen
-            && entry.host_epoch == host_epoch
-            && entry.report_gen == report_gen
-        {
+        if entry.gmmu_gen == gmmu_gen && entry.host_epoch == host_epoch {
             self.last_cached = Some((page_va, entry));
             return Some((
                 entry.frame,
@@ -110,7 +104,6 @@ impl ZPassReports {
         page_id: u64,
         gmmu_gen: Option<u64>,
         host_epoch: Option<u64>,
-        report_gen: (u64, u64),
         verified_no_dirty_surface_gen: u64,
     ) {
         let (Some(gmmu_gen), Some(host_epoch)) = (gmmu_gen, host_epoch) else {
@@ -121,7 +114,6 @@ impl ZPassReports {
             page_id,
             gmmu_gen,
             host_epoch,
-            report_gen,
             verified_no_dirty_surface_gen,
         };
         if self.page_cache.len() >= 1024 && !self.page_cache.contains_key(&page_va) {
@@ -224,11 +216,10 @@ impl VkMaxwell3dSink {
         let ep = bus.bus_epoch_snapshot(false);
         let gmmu_gen = ep.gmmu_raw;
         let host_epoch = ep.host_raw;
-        let report_gen = self.dirty_ssbos.report_state_gen();
         let cur_dirty_surf_gen = self.dirty_surfaces.generation();
         let (frame, page, verified_surf_gen) = if let Some((cached_frame, cached_page, surf_gen)) =
             self.zpass_reports
-                .lookup_cached_page(page_va, gmmu_gen, host_epoch, report_gen)
+                .lookup_cached_page(page_va, gmmu_gen, host_epoch)
         {
             (cached_frame, cached_page, surf_gen)
         } else {
@@ -257,7 +248,6 @@ impl VkMaxwell3dSink {
                 page,
                 gmmu_gen,
                 host_epoch,
-                report_gen,
                 u64::MAX,
             );
             (frame, page, u64::MAX)
@@ -389,56 +379,37 @@ mod tests {
     }
 
     #[test]
-    fn zpass_report_page_cache_validates_mapping_and_report_state_gens() {
+    fn zpass_report_page_cache_validates_mapping_and_worker_reset() {
         let mut reports = ZPassReports::default();
         let va = 0x10_0000;
         let frame = 0x20_0000;
         let page = reports.page_id((va, frame)).unwrap();
-        let rgen = (1, 1);
 
-        // Cache hit succeeds with matching mapping and report-state generations.
-        reports.store_cached_page(va, frame, page, Some(10), Some(20), rgen, u64::MAX);
+        // Cache hit succeeds with matching mapping generations.
+        reports.store_cached_page(va, frame, page, Some(10), Some(20), u64::MAX);
         assert_eq!(
-            reports.lookup_cached_page(va, Some(10), Some(20), rgen),
+            reports.lookup_cached_page(va, Some(10), Some(20)),
             Some((frame, page, u64::MAX))
         );
         // Recording a clean dirty-surface generation updates both `last_cached` and `page_cache`.
         reports.mark_verified_no_dirty_surface(va, 7);
         assert_eq!(
-            reports.lookup_cached_page(va, Some(10), Some(20), rgen),
+            reports.lookup_cached_page(va, Some(10), Some(20)),
             Some((frame, page, 7))
         );
         reports.last_cached = None;
         assert_eq!(
-            reports.lookup_cached_page(va, Some(10), Some(20), rgen),
+            reports.lookup_cached_page(va, Some(10), Some(20)),
             Some((frame, page, 7))
         );
         // Unknown mapping epochs never hit cache.
-        assert_eq!(reports.lookup_cached_page(va, None, Some(20), rgen), None);
-        assert_eq!(reports.lookup_cached_page(va, Some(10), None, rgen), None);
+        assert_eq!(reports.lookup_cached_page(va, None, Some(20)), None);
+        assert_eq!(reports.lookup_cached_page(va, Some(10), None), None);
         // Remap (`gmmu_gen` or `host_epoch` bump) invalidates cache.
-        assert_eq!(
-            reports.lookup_cached_page(va, Some(11), Some(20), rgen),
-            None
-        );
-        assert_eq!(
-            reports.lookup_cached_page(va, Some(10), Some(21), rgen),
-            None
-        );
-        // Landing/replacement (`inval_gen`) or narrowing (`report_narrow_gen`) invalidates cache.
-        assert_eq!(
-            reports.lookup_cached_page(va, Some(10), Some(20), (2, 1)),
-            None
-        );
-        assert_eq!(
-            reports.lookup_cached_page(va, Some(10), Some(20), (1, 2)),
-            None
-        );
+        assert_eq!(reports.lookup_cached_page(va, Some(11), Some(20)), None);
+        assert_eq!(reports.lookup_cached_page(va, Some(10), Some(21)), None);
         // Worker reset clears cache completely.
         reports.on_worker_reset();
-        assert_eq!(
-            reports.lookup_cached_page(va, Some(10), Some(20), rgen),
-            None
-        );
+        assert_eq!(reports.lookup_cached_page(va, Some(10), Some(20)), None);
     }
 }

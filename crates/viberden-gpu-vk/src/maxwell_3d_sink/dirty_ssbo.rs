@@ -241,7 +241,6 @@ pub(super) struct DirtySsboIndex {
     zpass_narrow_write: AtomicU64,
     zpass_narrow_watch: AtomicU64,
     zpass_narrow_prod: AtomicU64,
-    report_narrow_gen: AtomicU64,
     records: Mutex<DirtyRecords>,
     /// Records taken by a landing that has not written guest RAM yet.
     in_flight: Arc<LandsInFlight>,
@@ -286,7 +285,6 @@ impl Default for DirtySsboIndex {
             zpass_narrow_write: AtomicU64::new(0),
             zpass_narrow_watch: AtomicU64::new(0),
             zpass_narrow_prod: AtomicU64::new(0),
-            report_narrow_gen: AtomicU64::new(1),
             records: Mutex::default(),
             in_flight: Arc::default(),
             pending_host_syncs: Mutex::new(Vec::new()),
@@ -809,18 +807,9 @@ impl DirtySsboIndex {
             .map(|rec| Arc::clone(rec.exact_phys_ranges()))
     }
 
-    #[inline]
-    pub(super) fn report_state_gen(&self) -> (u64, u64) {
-        (
-            self.inval_gen.load(Ordering::Acquire),
-            self.report_narrow_gen.load(Ordering::Acquire),
-        )
-    }
-
     pub(super) fn set_whole_page_report(&self, content_id: u64, enabled: bool) {
         let mut guard = self.records();
         if guard.set_whole_page_registered(content_id, enabled) {
-            self.report_narrow_gen.fetch_add(1, Ordering::Release);
             if enabled {
                 if let Some(rec) = guard.get(content_id) {
                     let mut lo = u64::MAX;

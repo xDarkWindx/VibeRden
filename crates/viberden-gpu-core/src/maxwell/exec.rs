@@ -4806,7 +4806,9 @@ impl MaxwellBackExecutor {
                         .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
                 res?;
-                notify_i2m_upload_phys(&upload, bus, sink_3d);
+                if self.timing_enabled {
+                    notify_i2m_upload_phys(&upload, bus, sink_3d);
+                }
                 stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
                 Ok(())
             }
@@ -4924,7 +4926,9 @@ impl MaxwellBackExecutor {
                             self.limits.max_surface_bytes,
                             turing_gob_swap,
                         )?;
-                        notify_i2m_upload_phys(&upload, bus, sink_3d);
+                        if self.timing_enabled {
+                            notify_i2m_upload_phys(&upload, bus, sink_3d);
+                        }
                         stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
                         if let Some(t) = t_cp {
                             stats.mcomp_ns = stats.mcomp_ns.saturating_add(

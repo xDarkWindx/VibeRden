@@ -4973,7 +4973,7 @@ impl CliPerfTiming {
 
     fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
         format!(
-            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) img_dep=({}/{}) d2i=(ds:{} bs:{} is:{}/{} inl:{}/{}({}B) i2m:{}/{}({}B)) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1} wk_other=(clr={:.1} cp={:.1} ho={:.1} zp={:.1} lst={:.1} sub={:.1}) sub_by=[{}]",
+            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) img_dep=({}/{}) d2i=(ds:{} bs:{} is:{}/{}/{} inl:{}/{}/{}({}B/{}B) i2m:{}/{}/{}({}B/{}B)) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1} wk_other=(clr={:.1} cp={:.1} ho={:.1} zp={:.1} lst={:.1} sub={:.1}) sub_by=[{}]",
             Millis(p.draw_ns),
             Millis(p.draw_pre_ns),
             Millis(p.draw_sh_ns),
@@ -5038,13 +5038,18 @@ impl CliPerfTiming {
             p.d2i_data_on_dirty_surf,
             p.d2i_any_bus_on_dirty_surf,
             p.d2i_img_on_dirty_ssbo_tex,
+            p.d2i_img_on_dirty_ssbo_desc,
             p.d2i_img_on_dirty_ssbo_rt,
             p.d2i_inline_on_tex,
+            p.d2i_inline_on_desc,
             p.d2i_inline_writes,
             p.d2i_inline_on_tex_bytes,
+            p.d2i_inline_on_desc_bytes,
             p.d2i_i2m_on_tex,
+            p.d2i_i2m_on_desc,
             p.d2i_i2m_writes,
             p.d2i_i2m_on_tex_bytes,
+            p.d2i_i2m_on_desc_bytes,
             Millis(p.wk_draw_ns),
             Millis(p.wk_tex_ns),
             Millis(p.wk_surf_ns),
@@ -27466,13 +27471,18 @@ mod tests {
             d2i_data_on_dirty_surf: 1,
             d2i_any_bus_on_dirty_surf: 2,
             d2i_img_on_dirty_ssbo_tex: 4,
+            d2i_img_on_dirty_ssbo_desc: 9,
             d2i_img_on_dirty_ssbo_rt: 5,
             d2i_inline_on_tex: 6,
+            d2i_inline_on_desc: 7,
             d2i_inline_writes: 10,
             d2i_inline_on_tex_bytes: 256,
+            d2i_inline_on_desc_bytes: 64,
             d2i_i2m_on_tex: 1,
+            d2i_i2m_on_desc: 2,
             d2i_i2m_writes: 3,
             d2i_i2m_on_tex_bytes: 512,
+            d2i_i2m_on_desc_bytes: 128,
             ..Default::default()
         });
         assert!(
@@ -27481,7 +27491,7 @@ mod tests {
         );
         assert!(vk_line.contains("img_dep=(3/7)"), "{vk_line}");
         assert!(
-            vk_line.contains("d2i=(ds:1 bs:2 is:4/5 inl:6/10(256B) i2m:1/3(512B))"),
+            vk_line.contains("d2i=(ds:1 bs:2 is:4/9/5 inl:6/7/10(256B/64B) i2m:1/2/3(512B/128B))"),
             "{vk_line}"
         );
         assert_eq!(super::Millis(40_000).to_string(), "0.0");

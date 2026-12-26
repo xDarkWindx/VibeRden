@@ -228,12 +228,63 @@ pub(super) struct DescriptorPoolCache {
     /// them was looked at. The epochs above do not count new mappings.
     unmapped: FxHashSet<(u64, usize)>,
     unmapped_at: (Option<u64>, Option<u64>),
+    /// Refcount of cached TIC/TSC descriptor pages indexed by physical 4 KiB page number (`pa >> 12`).
+    cached_desc_pages: FxHashMap<u64, u32>,
     pub(super) perf: Option<Arc<crate::maxwell_3d::Vk3dPerfAtomics>>,
 }
 
 impl DescriptorPoolCache {
     const MAX_TSC_PAGES: usize = 256;
     const MAX_TIC_PAGES: usize = 512;
+
+    #[inline]
+    fn inc_desc_page(pages: &mut FxHashMap<u64, u32>, phys_base: u64) {
+        if phys_base != 0 {
+            let entry = pages.entry(phys_base >> 12).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn dec_desc_page(pages: &mut FxHashMap<u64, u32>, phys_base: u64) {
+        if phys_base != 0
+            && let std::collections::hash_map::Entry::Occupied(mut occ) =
+                pages.entry(phys_base >> 12)
+        {
+            let next = occ.get().saturating_sub(1);
+            if next == 0 {
+                let _ = occ.remove();
+            } else {
+                *occ.get_mut() = next;
+            }
+        }
+    }
+
+    fn rebuild_desc_pages(&mut self) {
+        self.cached_desc_pages.clear();
+        for page in self.tsc_pages.values() {
+            Self::inc_desc_page(&mut self.cached_desc_pages, page.phys_base);
+        }
+        for page in self.tic_pages.values() {
+            Self::inc_desc_page(&mut self.cached_desc_pages, page.phys_base);
+        }
+    }
+
+    /// Returns `true` if any 4 KiB physical page in `[pa, pa + len)` currently backs a cached
+    /// TIC or TSC descriptor pool page.
+    pub(super) fn overlaps_cached_phys_span(&self, pa: u64, len: u64) -> bool {
+        if len == 0 || self.cached_desc_pages.is_empty() {
+            return false;
+        }
+        let first = pa >> 12;
+        let last = pa.saturating_add(len.saturating_sub(1)) >> 12;
+        for pg in first..=last {
+            if self.cached_desc_pages.contains_key(&pg) {
+                return true;
+            }
+        }
+        false
+    }
 
     pub(super) fn on_submit_boundary(&mut self) {
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
@@ -274,11 +325,13 @@ impl DescriptorPoolCache {
                             )
                     });
                     incrementally_retained = true;
+                    self.rebuild_desc_pages();
                 }
             }
             if !incrementally_retained {
                 self.tsc_pages.clear();
                 self.tic_pages.clear();
+                self.cached_desc_pages.clear();
             }
             self.gmmu_gen = Some(cur_gmmu);
             self.host_epoch = cur_host;
@@ -306,8 +359,10 @@ impl DescriptorPoolCache {
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<ArmedDescPage> {
         if epochs.may_overlap_dirty_va(page_va, 4096) && dirty_ssbos.overlaps_va(page_va, 4096) {
-            if let Some(p) = perf {
-                p.d2i_img_on_dirty_ssbo_tex
+            if let Some(p) = perf
+                && p.timing_enabled()
+            {
+                p.d2i_img_on_dirty_ssbo_desc
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             return None;
@@ -362,8 +417,10 @@ impl DescriptorPoolCache {
             return Ok(None);
         }
         if epochs.may_overlap_dirty_va(page_va, 4096) && dirty_ssbos.overlaps_va(page_va, 4096) {
-            if let Some(ref p) = self.perf {
-                p.d2i_img_on_dirty_ssbo_tex
+            if let Some(ref p) = self.perf
+                && p.timing_enabled()
+            {
+                p.d2i_img_on_dirty_ssbo_desc
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             return Ok(None);
@@ -450,14 +507,21 @@ impl DescriptorPoolCache {
                     } else if let Some(armed) =
                         Self::arm_desc_page(page_va, epochs, dirty_ssbos, self.perf.as_deref(), bus)
                     {
+                        let old_phys = page.phys_base;
                         page.region_idx = armed.reg_idx;
                         page.region_epoch = armed.reg_ep;
                         page.armed_epoch = armed.armed_ep;
                         page.armed_region_epoch = armed.armed_reg_ep;
                         page.page_stamp = armed.stamp;
                         page.phys_base = armed.phys_base;
+                        if old_phys != armed.phys_base {
+                            Self::dec_desc_page(&mut self.cached_desc_pages, old_phys);
+                            Self::inc_desc_page(&mut self.cached_desc_pages, armed.phys_base);
+                        }
                     } else {
-                        self.tsc_pages.remove(&page_va);
+                        if let Some(removed) = self.tsc_pages.remove(&page_va) {
+                            Self::dec_desc_page(&mut self.cached_desc_pages, removed.phys_base);
+                        }
                         return Ok(None);
                     }
                     page.validated_at_global = epochs.global;
@@ -538,13 +602,14 @@ impl DescriptorPoolCache {
         };
         if self.tsc_pages.len() >= Self::MAX_TSC_PAGES {
             self.tsc_pages.clear();
+            self.rebuild_desc_pages();
         }
         let mut samplers = Box::new([None; 128]);
         if let Some(sampler) = samplers.get_mut(slot_idx) {
             *sampler = Some((cfg, words));
         }
         let (reg_idx, reg_ep, stamp) = (armed.reg_idx, armed.reg_ep, armed.stamp);
-        self.tsc_pages.insert(
+        if let Some(prev) = self.tsc_pages.insert(
             page_va,
             CachedTscPage {
                 region_idx: reg_idx,
@@ -562,7 +627,10 @@ impl DescriptorPoolCache {
                 shared_write_page: false,
                 samplers,
             },
-        );
+        ) {
+            Self::dec_desc_page(&mut self.cached_desc_pages, prev.phys_base);
+        }
+        Self::inc_desc_page(&mut self.cached_desc_pages, armed.phys_base);
         Ok(Some((
             cfg,
             (reg_idx, reg_ep),
@@ -596,8 +664,10 @@ impl DescriptorPoolCache {
             return Ok(None);
         }
         if epochs.may_overlap_dirty_va(page_va, 4096) && dirty_ssbos.overlaps_va(page_va, 4096) {
-            if let Some(ref p) = self.perf {
-                p.d2i_img_on_dirty_ssbo_tex
+            if let Some(ref p) = self.perf
+                && p.timing_enabled()
+            {
+                p.d2i_img_on_dirty_ssbo_desc
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             return Ok(None);
@@ -606,6 +676,7 @@ impl DescriptorPoolCache {
         let slot_bit = 1u128 << slot_idx;
         if self.tic_pages.len() >= Self::MAX_TIC_PAGES && !self.tic_pages.contains_key(&page_va) {
             self.tic_pages.clear();
+            self.rebuild_desc_pages();
         }
         let page = match self.tic_pages.entry(page_va) {
             std::collections::hash_map::Entry::Vacant(vac) => {
@@ -614,6 +685,7 @@ impl DescriptorPoolCache {
                 else {
                     return Ok(None);
                 };
+                Self::inc_desc_page(&mut self.cached_desc_pages, armed.phys_base);
                 let slots: Box<[Option<CachedTicSlot>]> = (0..128)
                     .map(|_| None)
                     .collect::<Vec<_>>()
@@ -717,14 +789,20 @@ impl DescriptorPoolCache {
                         } else if let Some(armed) =
                             Self::arm_desc_page(page_va, epochs, dirty_ssbos, self.perf.as_deref(), bus)
                         {
+                            let old_phys = page.phys_base;
                             page.region_idx = armed.reg_idx;
                             page.region_epoch = armed.reg_ep;
                             page.armed_epoch = armed.armed_ep;
                             page.armed_region_epoch = armed.armed_reg_ep;
                             page.page_stamp = armed.stamp;
                             page.phys_base = armed.phys_base;
+                            if old_phys != armed.phys_base {
+                                Self::dec_desc_page(&mut self.cached_desc_pages, old_phys);
+                                Self::inc_desc_page(&mut self.cached_desc_pages, armed.phys_base);
+                            }
                         } else {
-                            let _ = occ.remove();
+                            let removed = occ.remove();
+                            Self::dec_desc_page(&mut self.cached_desc_pages, removed.phys_base);
                             return Ok(None);
                         }
                         page.validated_at_global = epochs.global;
@@ -927,5 +1005,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cached_desc_pages_tracks_insert_overlap_and_clear() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
+        let pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(VA),
+            limit: u32::try_from(PAGES * PAGE / 32 - 1).unwrap(),
+        };
+        let mut bus = RacingBus::new(7);
+        let mut cache = DescriptorPoolCache::default();
+        let nothing = DirtySsboIndex::default();
+
+        assert!(!cache.overlaps_cached_phys_span(0x1000, 32));
+        let global = bus.global_write_epoch().unwrap();
+        let epochs = DescPoolEpochs::capture(global, &bus, &nothing, None);
+        let (_, _, stamp, _) = cache
+            .get_sampler(pool, 0, epochs, None, &nothing, &mut bus)
+            .unwrap()
+            .expect("sampler slot 0 should be cached");
+        let phys = stamp.0.get() << 12;
+        assert!(cache.overlaps_cached_phys_span(phys, 32));
+        assert!(cache.overlaps_cached_phys_span(phys.saturating_sub(16), 32));
+        assert!(!cache.overlaps_cached_phys_span(phys + 0x2000, 32));
+
+        // Mapping change that drops all pages clears cached_desc_pages as well.
+        bus.map_elsewhere();
+        let _ = cache.sync_mapping(&bus);
+        assert!(!cache.overlaps_cached_phys_span(phys, 32));
     }
 }

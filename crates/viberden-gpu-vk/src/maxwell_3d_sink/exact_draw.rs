@@ -553,16 +553,30 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
     }
 
     fn notify_inline_cbuf_writes(&mut self, writes: &[(u64, &[u8])]) {
-        self.perf
-            .d2i_inline_writes
-            .fetch_add(writes.len() as u64, Ordering::Relaxed);
-        for &(pa, bytes) in writes {
-            let len = bytes.len() as u64;
-            if len > 0 && self.texture_cache.overlaps_cached_phys_span(pa, len) {
-                self.perf.d2i_inline_on_tex.fetch_add(1, Ordering::Relaxed);
-                self.perf
-                    .d2i_inline_on_tex_bytes
-                    .fetch_add(len, Ordering::Relaxed);
+        if self.perf.timing_enabled() {
+            self.perf
+                .d2i_inline_writes
+                .fetch_add(writes.len() as u64, Ordering::Relaxed);
+            for &(pa, bytes) in writes {
+                let len = bytes.len() as u64;
+                if len == 0 {
+                    continue;
+                }
+                if self.texture_cache.overlaps_cached_phys_span(pa, len) {
+                    self.perf.d2i_inline_on_tex.fetch_add(1, Ordering::Relaxed);
+                    self.perf
+                        .d2i_inline_on_tex_bytes
+                        .fetch_add(len, Ordering::Relaxed);
+                }
+                if self
+                    .descriptor_pool_cache
+                    .overlaps_cached_phys_span(pa, len)
+                {
+                    self.perf.d2i_inline_on_desc.fetch_add(1, Ordering::Relaxed);
+                    self.perf
+                        .d2i_inline_on_desc_bytes
+                        .fetch_add(len, Ordering::Relaxed);
+                }
             }
         }
         self.cbuf_read_cache.on_inline_cbuf_writes(writes);
@@ -570,14 +584,29 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
     }
 
     fn notify_i2m_writes(&mut self, writes: &[(u64, u64)]) {
+        if !self.perf.timing_enabled() {
+            return;
+        }
         self.perf
             .d2i_i2m_writes
             .fetch_add(writes.len() as u64, Ordering::Relaxed);
         for &(pa, len) in writes {
-            if len > 0 && self.texture_cache.overlaps_cached_phys_span(pa, len) {
+            if len == 0 {
+                continue;
+            }
+            if self.texture_cache.overlaps_cached_phys_span(pa, len) {
                 self.perf.d2i_i2m_on_tex.fetch_add(1, Ordering::Relaxed);
                 self.perf
                     .d2i_i2m_on_tex_bytes
+                    .fetch_add(len, Ordering::Relaxed);
+            }
+            if self
+                .descriptor_pool_cache
+                .overlaps_cached_phys_span(pa, len)
+            {
+                self.perf.d2i_i2m_on_desc.fetch_add(1, Ordering::Relaxed);
+                self.perf
+                    .d2i_i2m_on_desc_bytes
                     .fetch_add(len, Ordering::Relaxed);
             }
         }

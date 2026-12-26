@@ -256,12 +256,14 @@ impl VkMaxwell3dSink {
         // Bytes the GPU wrote there before the report must reach memory first.
         if verified_surf_gen != cur_dirty_surf_gen {
             if self.dirty_surfaces.overlaps(&[(frame, PAGE_BYTES)]) {
-                self.perf
-                    .d2i_data_on_dirty_surf
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.perf
-                    .d2i_any_bus_on_dirty_surf
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self.perf.timing_enabled() {
+                    self.perf
+                        .d2i_data_on_dirty_surf
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.perf
+                        .d2i_any_bus_on_dirty_surf
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 return Ok(false);
             }
             self.zpass_reports

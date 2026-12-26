@@ -1325,7 +1325,9 @@ impl TextureDecodeCache {
             return None;
         }
         if self.dirty_ssbos.overlaps_va(key.guest_va, entry.footprint) {
-            if let Some(ref p) = self.perf {
+            if let Some(ref p) = self.perf
+                && p.timing_enabled()
+            {
                 p.d2i_img_on_dirty_ssbo_tex
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1369,7 +1371,12 @@ impl TextureDecodeCache {
             return Ok(None);
         }
         if self.dirty_ssbos.overlaps_va(key.guest_va, footprint) {
-            if let Some(ref p) = self.perf {
+            // Only count when `find_watched` did not already count this same lookup (i.e. uncached
+            // entry on first decode); avoids double-counting a single texture read.
+            if !self.entries.contains_key(key)
+                && let Some(ref p) = self.perf
+                && p.timing_enabled()
+            {
                 p.d2i_img_on_dirty_ssbo_tex
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }

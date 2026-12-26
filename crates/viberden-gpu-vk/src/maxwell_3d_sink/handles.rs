@@ -833,6 +833,9 @@ impl VkMaxwell3dLandHandle {
 
     /// Records a GPU-bus read hitting a dirty resident surface (Stage 0 `Dados ∥ Imagens` gate).
     pub fn record_d2i_data_on_dirty_surf(&self, is_image_stage: bool) {
+        if !self.perf.timing_enabled() {
+            return;
+        }
         self.perf
             .d2i_any_bus_on_dirty_surf
             .fetch_add(1, Ordering::Relaxed);

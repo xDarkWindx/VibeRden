@@ -255,9 +255,11 @@ impl VkMaxwell3dSink {
     ) -> Result<(), GpuExecError> {
         bus.mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)?;
         if self.dirty_ssbos.count() > 0 && self.dirty_ssbos.overlaps_phys(phys_ranges) {
-            self.perf
-                .d2i_img_on_dirty_ssbo_rt
-                .fetch_add(1, Ordering::Relaxed);
+            if self.perf.timing_enabled() {
+                self.perf
+                    .d2i_img_on_dirty_ssbo_rt
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             self.dirty_ssbo_surface_overlap_gen =
                 self.dirty_ssbo_surface_overlap_gen.wrapping_add(1);
         }

@@ -338,14 +338,17 @@ pub enum BackOp {
         /// Slot index (`0..SLOT_COUNT`).
         slot: u16,
     },
-    /// SL-5: copy one carried 32-bit word from `slot[word]` into a GPU-resident buffer at `dst_va`.
-    LandListWord {
-        /// Destination 40-bit GPU VA written by a 1-line linear compute I2M upload.
+    /// SL-5: copy `count` contiguous 32-bit words from `slot[first_word..first_word+count]` into a
+    /// GPU-resident buffer at `dst_va`.
+    LandListWords {
+        /// Destination 40-bit GPU VA written by linear compute I2M uploads.
         dst_va: GpuVAddr,
         /// Source slot index (`0..SLOT_COUNT`).
         slot: u16,
-        /// Word index within `slot` (`0..3`).
-        word: u8,
+        /// First word index within `slot` (`0..3`).
+        first_word: u8,
+        /// Number of contiguous 32-bit words (`1..=3`, `first_word + count <= 3`).
+        count: u8,
     },
     /// SL-5: concretized compute MME64 Data RAM and register patches applied before a macro runs.
     PatchComputeListState(Box<ComputeListPatches>),

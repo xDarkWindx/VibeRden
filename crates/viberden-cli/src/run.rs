@@ -5209,17 +5209,18 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
             .snapshot_list_words(slot, gpu_va, count, draw_words, bus)
     }
 
-    fn land_list_word(
+    fn land_list_words(
         &mut self,
         dst_va: GpuVAddr,
         slot: u32,
-        word: u8,
+        first_word: u8,
+        count: u8,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         self.sink
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
-            .land_list_word(dst_va, slot, word, bus)
+            .land_list_words(dst_va, slot, first_word, count, bus)
     }
 
     fn read_list_slots(

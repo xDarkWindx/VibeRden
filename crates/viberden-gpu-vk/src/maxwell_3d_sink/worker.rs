@@ -773,11 +773,13 @@ pub(super) enum WorkerMsg {
         draw_words: Option<ListDrawWords>,
         ssbo_updates: Vec<ResidentSsboUpdate>,
     },
-    /// SL-5: copy one carried 32-bit word from `slot[word]` into a resident SSBO on GPU.
-    LandListWordAsync {
+    /// SL-5: copy `count` contiguous carried 32-bit words from `slot[first_word..first_word+count]`
+    /// into a resident SSBO on GPU.
+    LandListWordsAsync {
         target: ActiveSessionKey,
         slot: u32,
-        word: u8,
+        first_word: u8,
+        count: u8,
         dst_content_id: u64,
         dst_offset: u64,
         ssbo_updates: Vec<ResidentSsboUpdate>,
@@ -2857,19 +2859,21 @@ impl WorkerState {
                 });
                 self.note_async_error(res);
             }
-            WorkerMsg::LandListWordAsync {
+            WorkerMsg::LandListWordsAsync {
                 target,
                 slot,
-                word,
+                first_word,
+                count,
                 dst_content_id,
                 dst_offset,
                 ssbo_updates,
                 early_copies,
             } => {
                 let res = self.ensure_session_resident(&target).and_then(|session| {
-                    session.copy_list_word_to_ssbo(
+                    session.copy_list_words_to_ssbo(
                         slot,
-                        word,
+                        first_word,
+                        count,
                         dst_content_id,
                         dst_offset,
                         &ssbo_updates,

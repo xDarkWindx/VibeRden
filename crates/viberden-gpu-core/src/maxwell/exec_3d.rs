@@ -156,16 +156,18 @@ pub trait Maxwell3dDrawSink {
         })
     }
 
-    /// SL-5: copies one carried 32-bit word from `slot[word]` into a GPU-resident buffer at `dst_va`.
-    fn land_list_word(
+    /// SL-5: copies `count` contiguous 32-bit words from `slot[first_word..first_word+count]` into
+    /// a GPU-resident buffer at `dst_va`.
+    fn land_list_words(
         &mut self,
         _dst_va: GpuVAddr,
         _slot: u32,
-        _word: u8,
+        _first_word: u8,
+        _count: u8,
         _bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         Err(GpuExecError::UnsupportedOp {
-            op: "list_indirect_land_word",
+            op: "list_indirect_land_words",
         })
     }
 

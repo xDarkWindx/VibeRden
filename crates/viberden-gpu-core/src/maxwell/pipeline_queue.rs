@@ -783,7 +783,9 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
             BackOp::CounterReport { addr, byte_len, .. } => {
                 self.note_ranged_write(*addr, u64::from(*byte_len), op_seq);
             }
-            BackOp::LandListWord { dst_va, .. } => self.note_ranged_write(*dst_va, 4, op_seq),
+            BackOp::LandListWords { dst_va, count, .. } => {
+                self.note_ranged_write(*dst_va, u64::from(*count).saturating_mul(4), op_seq);
+            }
             BackOp::DrawBase(_) | BackOp::DrawDelta(_) | BackOp::ClearSurface { .. } => {
                 self.pools.writes.last_unknown_mem_write_seq = op_seq;
             }

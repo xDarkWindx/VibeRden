@@ -3700,8 +3700,34 @@ impl MaxwellFrontExecutor {
             return Ok(None);
         }
         let mut last_seq = None;
+        let mut pending: Option<(GpuVAddr, u16, u8, u8)> = None;
         for (dst_va, slot, word) in self.pending_compute_owed_lands.drain(..) {
-            last_seq = Some(sink.push_op(BackOp::LandListWord { dst_va, slot, word })?);
+            if let Some((cur_va, cur_slot, cur_first, cur_count)) = pending {
+                let next_word = cur_first.saturating_add(cur_count);
+                let next_va = cur_va
+                    .get()
+                    .saturating_add(u64::from(cur_count).saturating_mul(4));
+                if slot == cur_slot && word == next_word && dst_va.get() == next_va && next_word < 3
+                {
+                    pending = Some((cur_va, cur_slot, cur_first, cur_count.saturating_add(1)));
+                    continue;
+                }
+                last_seq = Some(sink.push_op(BackOp::LandListWords {
+                    dst_va: cur_va,
+                    slot: cur_slot,
+                    first_word: cur_first,
+                    count: cur_count,
+                })?);
+            }
+            pending = Some((dst_va, slot, word, 1));
+        }
+        if let Some((cur_va, cur_slot, cur_first, cur_count)) = pending {
+            last_seq = Some(sink.push_op(BackOp::LandListWords {
+                dst_va: cur_va,
+                slot: cur_slot,
+                first_word: cur_first,
+                count: cur_count,
+            })?);
         }
         for slot in self.pending_compute_owed_releases.drain(..) {
             let _ = sink.push_op(BackOp::ReleaseListSlot { slot })?;
@@ -4699,9 +4725,14 @@ impl MaxwellBackExecutor {
                 Ok(())
             }
 
-            BackOp::LandListWord { dst_va, slot, word } => {
-                self.last_op_tag = "list_land_word";
-                sink_3d.land_list_word(dst_va, u32::from(slot), word, bus)
+            BackOp::LandListWords {
+                dst_va,
+                slot,
+                first_word,
+                count,
+            } => {
+                self.last_op_tag = "list_land_words";
+                sink_3d.land_list_words(dst_va, u32::from(slot), first_word, count, bus)
             }
 
             BackOp::PatchComputeListState(patches) => {
@@ -12930,36 +12961,131 @@ mod tests {
         assert!(
             !sink.ops.iter().any(|op| matches!(
                 op,
-                BackOp::LandListWord { .. } | BackOp::ReleaseListSlot { .. }
+                BackOp::LandListWords { .. } | BackOp::ReleaseListSlot { .. }
             )),
-            "LandListWord and ReleaseListSlot must wait until I2M upload finishes across macro boundary"
+            "LandListWords and ReleaseListSlot must wait until I2M upload finishes across macro boundary"
         );
 
         // Now send the final untagged UPLOAD_DATA word finishing the 6-byte upload.
         send(&mut front, &mut sink, UPLOAD_DATA, 0x0000_ABCD);
 
-        // Verify exact ordering: ComputeMethod(UPLOAD_DATA, tail) -> LandListWord -> ReleaseListSlot.
+        // Verify exact ordering: ComputeMethod(UPLOAD_DATA, tail) -> LandListWords -> ReleaseListSlot.
         let land_pos = sink
             .ops
             .iter()
             .position(|op| {
                 matches!(
                     op,
-                    BackOp::LandListWord { dst_va, slot: s, word: 0 }
-                    if dst_va.get() == 0x2000_0000 && u32::from(*s) == slot
+                    BackOp::LandListWords {
+                        dst_va,
+                        slot: s,
+                        first_word: 0,
+                        count: 1,
+                    } if dst_va.get() == 0x2000_0000 && u32::from(*s) == slot
                 )
             })
-            .expect("LandListWord must flush once I2M completes");
+            .expect("LandListWords must flush once I2M completes");
         let rel_pos = sink
             .ops
             .iter()
             .position(
                 |op| matches!(op, BackOp::ReleaseListSlot { slot: s } if u32::from(*s) == slot),
             )
-            .expect("ReleaseListSlot must flush after LandListWord");
+            .expect("ReleaseListSlot must flush after LandListWords");
         assert!(
             land_pos < rel_pos,
-            "LandListWord must precede ReleaseListSlot"
+            "LandListWords must precede ReleaseListSlot"
+        );
+    }
+
+    #[test]
+    fn compute_owed_lands_coalesce_contiguous_words_only() {
+        use crate::maxwell::back_op::{BackOp, BackOpSink};
+        use crate::maxwell::exec::{GpuExecError, GpuExecLimits, MaxwellFrontExecutor};
+
+        #[derive(Default)]
+        struct RecordingSink {
+            seq: u64,
+            ops: Vec<BackOp>,
+        }
+        impl BackOpSink for RecordingSink {
+            fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+                self.seq += 1;
+                self.ops.push(op);
+                Ok(self.seq)
+            }
+            fn current_seq(&self) -> u64 {
+                self.seq
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                0
+            }
+            fn read_pushbuffer(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _wait_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_macro(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_acquire_u32(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _watch: &dyn Fn(),
+            ) -> Result<u32, GpuExecError> {
+                Ok(0)
+            }
+        }
+
+        let mut front =
+            MaxwellFrontExecutor::new(test_channel(), GpuExecLimits::default()).unwrap();
+        let mut sink = RecordingSink::default();
+
+        // 3 contiguous words on slot 7 -> single LandListWords(first=0, count=3).
+        // Non-contiguous word index (slot 8 word 0 then word 2) -> 2 separate ops.
+        // Non-contiguous VA (slot 9 word 0 at +0, word 1 at +8) -> 2 separate ops.
+        front.pending_compute_owed_lands.extend([
+            (GpuVAddr::new(0x1000), 7, 0),
+            (GpuVAddr::new(0x1004), 7, 1),
+            (GpuVAddr::new(0x1008), 7, 2),
+            (GpuVAddr::new(0x2000), 8, 0),
+            (GpuVAddr::new(0x2004), 8, 2),
+            (GpuVAddr::new(0x3000), 9, 0),
+            (GpuVAddr::new(0x3008), 9, 1),
+        ]);
+        front.flush_pending_compute_owed_lands(&mut sink).unwrap();
+
+        let lands: Vec<(u64, u16, u8, u8)> = sink
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                BackOp::LandListWords {
+                    dst_va,
+                    slot,
+                    first_word,
+                    count,
+                } => Some((dst_va.get(), *slot, *first_word, *count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lands,
+            vec![
+                (0x1000, 7, 0, 3),
+                (0x2000, 8, 0, 1),
+                (0x2004, 8, 2, 1),
+                (0x3000, 9, 0, 1),
+                (0x3008, 9, 1, 1),
+            ]
         );
     }
 }

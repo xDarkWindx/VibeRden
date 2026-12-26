@@ -983,18 +983,21 @@ impl VkMaxwell3dSink {
         Ok(())
     }
 
-    /// Copies one carried 32-bit word from `slot[word]` into guest memory at `dst_va` on GPU
-    /// (staying resident inside an SSBO window whenever possible; synchronous fallback otherwise).
-    pub(super) fn land_list_word_inner(
+    /// Copies `count` contiguous carried 32-bit words from `slot[first_word..first_word+count]`
+    /// into guest memory at `dst_va` on GPU (staying resident inside an SSBO window whenever
+    /// possible; synchronous fallback otherwise).
+    pub(super) fn land_list_words_inner(
         &mut self,
         dst_va: GpuVAddr,
         slot: u32,
-        word: u8,
+        first_word: u8,
+        count: u8,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        if u32::from(word) >= SLOT_WORDS {
+        if count == 0 || u32::from(first_word).saturating_add(u32::from(count)) > SLOT_WORDS {
             return Err(GpuExecError::InvalidSurface("invalid_list_slot_word_index"));
         }
+        let byte_len = u64::from(count).saturating_mul(4);
         if self.config.residency_mode != GpuResidencyMode::Exact {
             let align = u64::from(
                 self.translate_config
@@ -1003,7 +1006,10 @@ impl VkMaxwell3dSink {
             )
             .max(16);
             let aligned_base = dst_va.get() & !(align.saturating_sub(1));
-            let req_len = dst_va.get().saturating_sub(aligned_base).saturating_add(4);
+            let req_len = dst_va
+                .get()
+                .saturating_sub(aligned_base)
+                .saturating_add(byte_len);
             if let Ok((bytes, _)) = self.ssbo_content_cache.get_or_probe_for_access(
                 aligned_base,
                 BindingReach::exactly(req_len),
@@ -1022,7 +1028,7 @@ impl VkMaxwell3dSink {
                         entry_base,
                         content_id: bytes.content_id,
                         start: dst_offset,
-                        end: dst_offset.saturating_add(4),
+                        end: dst_offset.saturating_add(byte_len),
                     }],
                     &mut early_copies,
                     bus,
@@ -1031,10 +1037,11 @@ impl VkMaxwell3dSink {
                     .iter()
                     .any(crate::maxwell_3d::EarlyCopy::has_bytes);
                 let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
-                self.send_async_worker_msg(WorkerMsg::LandListWordAsync {
+                self.send_async_worker_msg(WorkerMsg::LandListWordsAsync {
                     target: self.compute_dummy_target,
                     slot,
-                    word,
+                    first_word,
+                    count,
                     dst_content_id: bytes.content_id,
                     dst_offset,
                     ssbo_updates,
@@ -1042,7 +1049,7 @@ impl VkMaxwell3dSink {
                 })?;
                 self.list_slots
                     .owed_words_landed
-                    .fetch_add(1, Ordering::Relaxed);
+                    .fetch_add(u64::from(count), Ordering::Relaxed);
                 return Ok(());
             }
         }
@@ -1051,12 +1058,25 @@ impl VkMaxwell3dSink {
         self.list_slots
             .readbacks_back
             .fetch_add(1, Ordering::Relaxed);
-        let value = raw.get(usize::from(word));
-        let value = value.ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
-        bus.write_gpu(dst_va, &value.to_le_bytes())?;
+        let mut packed = [0_u8; (SLOT_WORDS as usize) * 4];
+        let start = usize::from(first_word);
+        let len_u = usize::from(count);
+        let src_words = raw
+            .get(start..start.saturating_add(len_u))
+            .ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
+        for (i, &w) in src_words.iter().enumerate() {
+            let off = i.saturating_mul(4);
+            if let Some(dst) = packed.get_mut(off..off.saturating_add(4)) {
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let write_slice = packed
+            .get(..len_u.saturating_mul(4))
+            .ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
+        bus.write_gpu(dst_va, write_slice)?;
         self.list_slots
             .owed_words_landed
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(u64::from(count), Ordering::Relaxed);
         Ok(())
     }
 

@@ -296,6 +296,7 @@ impl VkMaxwell3dSink {
         &mut self,
         keys: impl IntoIterator<Item = &'k ResidentSurfaceKey>,
         surfaces: &SurfaceList,
+        work_seq: WorkSeq,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         if self.drawn_for_cpu.copied.is_empty() {
@@ -309,7 +310,6 @@ impl VkMaxwell3dSink {
             .map(|s| (s.image_id, Arc::clone(&s.key.phys_ranges)))
             .collect();
         for (image_id, phys_ranges) in again {
-            let work_seq = self.next_work_seq();
             self.mark_written(image_id, &phys_ranges, work_seq, bus)?;
         }
         Ok(())

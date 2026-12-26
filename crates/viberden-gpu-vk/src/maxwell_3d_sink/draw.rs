@@ -621,6 +621,7 @@ impl VkMaxwell3dSink {
             host_restart,
             tex_handles,
             op_seq,
+            work_seqs,
             zero_draw,
             ..
         } = geom;
@@ -829,7 +830,13 @@ impl VkMaxwell3dSink {
                 target_keys.push(zeta.next(false));
             }
             let landed =
-                self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?;
+                self.pre_land_for_resident_keys(
+                    &target_keys,
+                    &mut snapshots,
+                    &target,
+                    work_seqs.hand_over,
+                    bus,
+                )?;
             // Nothing after this point names the surfaces that gave their bytes away.
             cur_topology_for_memo = cur_topology_for_memo.wrapping_add(landed.handed_over);
         }
@@ -912,7 +919,13 @@ impl VkMaxwell3dSink {
                     image: None,
                 })
                 .collect();
-            let _ = self.pre_land_for_resident_keys(&rsi_targets, &mut snapshots, &target, bus)?;
+            let _ = self.pre_land_for_resident_keys(
+                &rsi_targets,
+                &mut snapshots,
+                &target,
+                work_seqs.hand_over,
+                bus,
+            )?;
             for rsi in &resident_storage_images {
                 if rsi.writable {
                     active_write_ranges.extend_from_slice(&rsi.key.phys_ranges);
@@ -4150,6 +4163,7 @@ impl VkMaxwell3dSink {
                     )
                     .chain(remembered_targets.iter().flat_map(|targets| targets.keys())),
                 &snapshots,
+                work_seqs.write,
                 bus,
             )?;
         }
@@ -4265,7 +4279,7 @@ impl VkMaxwell3dSink {
                     let pre_seq = self.next_pre_mark_seq();
                     self.dirty_surfaces
                         .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
-                    let work_seq = self.next_work_seq();
+                    let work_seq = work_seqs.write;
                     for (img_id, phys) in &newly_dirty_producers {
                         if let Err(err) = self.mark_written(*img_id, phys, work_seq, bus) {
                             self.dirty_surfaces.cancel_pre_mark(pre_seq);
@@ -4348,7 +4362,7 @@ impl VkMaxwell3dSink {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_ns, t_rdraw);
         let t_post = self.perf.start_timer();
 
-        let work_seq = self.next_work_seq();
+        let work_seq = work_seqs.write;
         for ((img_id, _, newly_dirty), target) in out.rt_ids().iter().zip(rt_keys.iter().flatten())
         {
             if *newly_dirty {

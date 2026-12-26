@@ -105,6 +105,7 @@ impl VkMaxwell3dSink {
         superseded: &[u64],
         target: &ActiveSessionKey,
         snapshots: &SurfaceList,
+        work_seq: WorkSeq,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<HandedOver, GpuExecError> {
         if !self.mirror.surfaces(snapshots).are_current() {
@@ -196,7 +197,6 @@ impl VkMaxwell3dSink {
         let pre_mark_seq = self.next_pre_mark_seq();
         self.dirty_surfaces
             .pre_mark(pre_mark_seq, Arc::from(owed.as_slice()));
-        let work_seq = self.next_work_seq();
         let mut stack_new_ids = [0_u64; 8];
         let mut heap_new_ids: Vec<u64> = Vec::new();
         let new_ids: &[u64] = if added.len() <= stack_new_ids.len() {

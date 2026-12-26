@@ -125,6 +125,7 @@ impl VkMaxwell3dSink {
             return Ok(false);
         }
         self.caches_used_since_sync = true;
+        let work_seqs = self.alloc_image_work_seqs();
         let Some((src_offsets, dst_offsets)) = compute_fermi2d_blit_regions(op)? else {
             return Ok(true);
         };
@@ -341,7 +342,13 @@ impl VkMaxwell3dSink {
             },
         ];
         let superseded_image_ids = self
-            .pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?
+            .pre_land_for_resident_keys(
+                &target_keys,
+                &mut snapshots,
+                &target,
+                work_seqs.hand_over,
+                bus,
+            )?
             .superseded;
 
         let src_snap = self.mirror.surfaces(&snapshots).get(&src_key);
@@ -511,7 +518,7 @@ impl VkMaxwell3dSink {
         });
         let dst_already_dirty = dst_snap.is_some_and(|s| s.dirty_on_gpu);
         let src_already_present = src_snap.is_some();
-        self.mark_written_again([&req.dst_key], &snapshots, bus)?;
+        self.mark_written_again([&req.dst_key], &snapshots, work_seqs.write, bus)?;
         if !is_verify && dst_already_dirty && src_already_present && superseded_image_ids.is_empty()
         {
             if let Some(snap) = dst_snap {
@@ -656,8 +663,7 @@ impl VkMaxwell3dSink {
                     .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
             }
             if dst_newly_dirty {
-                let work_seq = self.next_work_seq();
-                if let Err(err) = self.mark_written(dst_img_id, &dst_phys, work_seq, bus) {
+                if let Err(err) = self.mark_written(dst_img_id, &dst_phys, work_seqs.write, bus) {
                     self.dirty_surfaces.cancel_pre_mark(pre_seq);
                     self.cached_mirror_epoch = 0;
                     return Err(err);
@@ -731,8 +737,7 @@ impl VkMaxwell3dSink {
         Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rblit_w);
         Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
         if newly_dirty {
-            let work_seq = self.next_work_seq();
-            self.mark_written(dst_img_id, &dst_phys, work_seq, bus)?;
+            self.mark_written(dst_img_id, &dst_phys, work_seqs.write, bus)?;
         }
         self.clear_only_surface_ids.remove(&dst_img_id);
         for old_id in superseded_image_ids {

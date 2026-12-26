@@ -65,6 +65,7 @@ impl VkMaxwell3dSink {
         target_keys: &[NextSurface<'_>],
         snapshots: &mut SurfaceList,
         target: &ActiveSessionKey,
+        hand_over_seq: viberden_types::WorkSeq,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<PreLanded, GpuExecError> {
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
@@ -140,7 +141,15 @@ impl VkMaxwell3dSink {
                     let by_others = superseded_image_ids
                         .get(..superseded_by_others)
                         .unwrap_or_default();
-                    self.try_hand_over(next, target_keys, by_others, target, snapshots, bus)?
+                    self.try_hand_over(
+                        next,
+                        target_keys,
+                        by_others,
+                        target,
+                        snapshots,
+                        hand_over_seq,
+                        bus,
+                    )?
                 } else {
                     HandedOver::Refused("old_snapshots")
                 };

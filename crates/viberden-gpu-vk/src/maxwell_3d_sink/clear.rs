@@ -194,6 +194,7 @@ impl VkMaxwell3dSink {
     pub(super) fn resident_clear(
         &mut self,
         cmd: &Maxwell3dClearSnapshot,
+        work_seqs: super::data_stage::ImageWorkSeqs,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t_rclear = self.perf.start_timer();
@@ -436,7 +437,13 @@ impl VkMaxwell3dSink {
                     && (surface.key.zeta_guest_format == Some(0x0A) || clear_stencil.is_some());
                 target_keys.push(surface.next(full_zeta_clear));
             }
-            self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?
+            self.pre_land_for_resident_keys(
+                &target_keys,
+                &mut snapshots,
+                &target,
+                work_seqs.hand_over,
+                bus,
+            )?
                 .superseded
         };
 
@@ -602,6 +609,7 @@ impl VkMaxwell3dSink {
                 .map(|color| &color.key)
                 .chain(zeta_req.iter().map(|zeta| &zeta.key)),
             &snapshots,
+            work_seqs.write,
             bus,
         )?;
         if !force_flush && color_already_dirty && zeta_already_dirty {
@@ -763,7 +771,7 @@ impl VkMaxwell3dSink {
                 self.dirty_surfaces
                     .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
             }
-            let work_seq = self.next_work_seq();
+            let work_seq = work_seqs.write;
             for (img_id, phys) in &newly_dirty_producers {
                 if let Err(err) = self.mark_written(*img_id, phys, work_seq, bus) {
                     self.dirty_surfaces.cancel_pre_mark(pre_seq);
@@ -835,7 +843,7 @@ impl VkMaxwell3dSink {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.worker_wait_ns, t_rclear_w);
         Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
 
-        let work_seq = self.next_work_seq();
+        let work_seq = work_seqs.write;
         if let (Some((img_id, _, true)), Some(phys)) = (color_id, color_phys) {
             self.mark_written(img_id, &phys, work_seq, bus)?;
             if is_full_rect {

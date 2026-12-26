@@ -521,7 +521,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 || ((cmd.clear_z || cmd.clear_s)
                     && cmd.zeta.as_ref().is_some_and(is_scattered_zeta));
             if !scattered {
-                return self.resident_clear(&cmd, bus);
+                let work_seqs = self.alloc_image_work_seqs();
+                return self.resident_clear(&cmd, work_seqs, bus);
             }
             self.land_handle().land_all_dirty_surfaces(bus)?;
         }

@@ -249,6 +249,7 @@ impl VkMaxwell3dSink {
         images: &mut [ComputeStorageImageReq],
         snapshots: &SurfaceList,
         target: &ActiveSessionKey,
+        work_seq: viberden_types::WorkSeq,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Option<(OptimisticSurfaceSync, Vec<u64>)>, GpuExecError> {
         let mut changed: Vec<ResidentSurfaceSnapshot> = Vec::new();
@@ -303,7 +304,6 @@ impl VkMaxwell3dSink {
         let ranges = drawn.iter().flat_map(|(_, ranges)| ranges.iter().copied());
         let pre_mark_seq = self.next_pre_mark_seq();
         self.dirty_surfaces.pre_mark(pre_mark_seq, ranges.collect());
-        let work_seq = self.next_work_seq();
         let owners: Vec<u64> = drawn.iter().map(|&(image_id, _)| image_id).collect();
         for (image_id, ranges) in &drawn {
             if let Err(err) = self.mark_written(*image_id, ranges, work_seq, bus) {
@@ -439,6 +439,7 @@ impl VkMaxwell3dSink {
         let PreparedComputeData {
             target,
             op_seq,
+            work_seqs,
             shader: (code, code_hash, isa, tr),
             mut cbufs,
             resident_ubos,
@@ -716,7 +717,15 @@ impl VkMaxwell3dSink {
                         image: None,
                     })
                     .collect();
-                match self.try_hand_over(&next, &kept, &[], &target, &snapshots, bus)? {
+                match self.try_hand_over(
+                    &next,
+                    &kept,
+                    &[],
+                    &target,
+                    &snapshots,
+                    work_seqs.hand_over,
+                    bus,
+                )? {
                     HandedOver::Done => snapshots = self.mirror.list(),
                     HandedOver::Refused(why) => {
                         let surfaces = self.mirror.surfaces(&snapshots);
@@ -1027,6 +1036,7 @@ impl VkMaxwell3dSink {
                 .filter(|img| img.writable)
                 .filter_map(|img| img.resident_surface.as_ref()),
             &snapshots,
+            work_seqs.write,
             bus,
         )?;
         let mut uploaded_cp_textures: Vec<u64> = Vec::new();
@@ -1068,7 +1078,13 @@ impl VkMaxwell3dSink {
                 Vec::new()
             };
         let owned = if can_async && can_own_images {
-            self.own_images_of_dispatch(&mut storage_images, &snapshots, &target, bus)?
+            self.own_images_of_dispatch(
+                &mut storage_images,
+                &snapshots,
+                &target,
+                work_seqs.write,
+                bus,
+            )?
         } else {
             None
         };
@@ -1133,8 +1149,7 @@ impl VkMaxwell3dSink {
             && !out.newly_dirty_surfaces.is_empty()
         {
             for (img_id, phys) in &out.newly_dirty_surfaces {
-                let work_seq = self.next_work_seq();
-                self.mark_written(*img_id, phys, work_seq, bus)?;
+                self.mark_written(*img_id, phys, work_seqs.write, bus)?;
             }
         }
 

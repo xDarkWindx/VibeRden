@@ -502,8 +502,9 @@ fn try_hand_over_refuses_stale_snapshots() {
     // Empty `SurfaceList` with `cached_mirror_epoch == 0` is stale relative to `mirror`.
     sink.cached_mirror_epoch = 0;
     let stale = SurfaceList::default();
+    let work_seq = sink.next_work_seq();
     let res = sink
-        .try_hand_over(&next, &[], &[], &target, &stale, &mut bus)
+        .try_hand_over(&next, &[], &[], &target, &stale, work_seq, &mut bus)
         .unwrap();
     assert_eq!(res, HandedOver::Refused("old_snapshots"));
 }

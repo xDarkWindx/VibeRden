@@ -13,7 +13,7 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapsh
 use viberden_gpu_core::{KeplerComputeDispatchSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite};
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::{ShaderStage, Texture2dBinding};
-use viberden_types::{ByteLen, GpuVAddr};
+use viberden_types::{ByteLen, GpuVAddr, WorkSeq};
 
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
 use super::captures::CaptureTarget;
@@ -40,6 +40,24 @@ use crate::maxwell_3d::{
 };
 use crate::maxwell_3d_state::{DepthState, ListRestart};
 
+/// Pre-allocated `WorkSeq` pair handed from Data phase to Image phase so `ImageStage` never
+/// mutates `work_seq`: `hand_over` orders any surface handover copy before `write`, which orders
+/// the draw/compute/clear/blit write itself.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ImageWorkSeqs {
+    pub(super) hand_over: WorkSeq,
+    pub(super) write: WorkSeq,
+}
+
+impl Default for ImageWorkSeqs {
+    fn default() -> Self {
+        Self {
+            hand_over: WorkSeq::new(0),
+            write: WorkSeq::new(0),
+        }
+    }
+}
+
 /// Pre-resolved stage texture handles (`(tic_index, tsc_index)`) read in the Data phase using
 /// `CbufReadCache` so `ImageStage` never touches `cbuf_read_cache`.
 #[derive(Default)]
@@ -59,6 +77,7 @@ pub(super) struct PreparedDrawGeometry {
     pub(super) host_restart: ListRestart,
     pub(super) tex_handles: PreparedDrawTexHandles,
     pub(super) op_seq: u64,
+    pub(super) work_seqs: ImageWorkSeqs,
     pub(super) zero_draw: bool,
     pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
     pub(super) early_copies: Vec<EarlyCopy>,
@@ -69,6 +88,7 @@ pub(super) struct PreparedDrawGeometry {
 pub(super) struct PreparedComputeData {
     pub(super) target: ActiveSessionKey,
     pub(super) op_seq: u64,
+    pub(super) work_seqs: ImageWorkSeqs,
     pub(super) shader: ResidentComputeShader,
     pub(super) cbufs: Vec<(ShaderStage, u32, CbufData)>,
     pub(super) resident_ubos: Vec<(u32, u64, u64, usize, u64)>,
@@ -91,6 +111,14 @@ pub(super) enum PreparedZPassReport {
 }
 
 impl VkMaxwell3dSink {
+    /// Allocates a strictly ordered `(hand_over, write)` `WorkSeq` pair in the Data phase for an
+    /// upcoming Image-phase operation (`hand_over < write`).
+    pub(super) fn alloc_image_work_seqs(&mut self) -> ImageWorkSeqs {
+        let hand_over = self.next_work_seq();
+        let write = self.next_work_seq();
+        ImageWorkSeqs { hand_over, write }
+    }
+
     /// Resolves draw kind, index buffer, and vertex buffers in the Data phase (`GeomBufferCache` +
     /// `SsboContentCache`) before entering the Image phase of a resident draw.
     pub(super) fn prepare_resident_draw_geometry(
@@ -161,6 +189,7 @@ impl VkMaxwell3dSink {
             host_restart,
             tex_handles: PreparedDrawTexHandles::default(),
             op_seq: 0,
+            work_seqs: ImageWorkSeqs::default(),
             zero_draw: false,
             ssbo_updates: Vec::new(),
             early_copies: Vec::new(),
@@ -237,7 +266,9 @@ impl VkMaxwell3dSink {
         }
         let mut ssbo_updates = self.ssbo_content_cache.take_pending_updates();
         ssbo_updates.extend(self.geom_buffer_cache.take_pending_updates());
+        let work_seqs = self.alloc_image_work_seqs();
         geom.op_seq = op_seq;
+        geom.work_seqs = work_seqs;
         geom.zero_draw = zero_draw;
         geom.ssbo_updates = ssbo_updates;
         geom.early_copies = early_copies;
@@ -555,9 +586,11 @@ impl VkMaxwell3dSink {
             return Err(err);
         }
         let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
+        let work_seqs = self.alloc_image_work_seqs();
         Ok(PreparedComputeData {
             target,
             op_seq,
+            work_seqs,
             shader,
             cbufs,
             resident_ubos,

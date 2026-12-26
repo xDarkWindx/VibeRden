@@ -7,9 +7,7 @@ use viberden_types::{ByteLen, GpuVAddr};
 
 use super::pointer_tables::TableMemories;
 use super::ssbo_cache::{BindingReach, SsboContentCache, SsboEpochSnapshot};
-use super::ssbos::{
-    LocatedSsbo, SsboWritebackEntry, StageDirtySpan, StageSsboAcc, locate_ssbo, mapped_or_null,
-};
+use super::ssbos::{LocatedSsbo, SsboWritebackEntry, StageSsboAcc, locate_ssbo, mapped_or_null};
 use crate::kepler_compute_sink::{
     FetchedComputeSsbos, coalesce_overlapping_compute_ssbos_resident,
 };
@@ -187,29 +185,13 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
             if ssbo.writable {
                 let sub_usize = usize::try_from(sub_offset).map_err(|_| SIZE_OVERFLOW)?;
                 let logical_avail = phys_len.saturating_sub(sub_offset);
-                let resolved_span = ssbo
+                let resolved_extent = ssbo
                     .write_extent
-                    .resolve_span(self.cta_thread_dim, self.cta_raster_dim);
-                let write_bounded = resolved_span.is_some();
-                let (dirty_sub_usize, proven_len) = if let Some((start, end)) = resolved_span {
-                    // Align proven start down to a 4-byte word boundary because stores write whole words.
-                    let raw_va_start = guest_va.saturating_add(start);
-                    let aligned_va_start = (raw_va_start & !3).max(aligned_base);
-                    let clamped_va_end = guest_va.saturating_add(end.min(logical_avail));
-                    if clamped_va_end <= aligned_va_start {
-                        acc.dirty_spans.push(StageDirtySpan::Empty);
-                        (sub_usize, 0_u64)
-                    } else {
-                        acc.dirty_spans
-                            .push(StageDirtySpan::Range(aligned_va_start, clamped_va_end));
-                        let off = usize::try_from(aligned_va_start.saturating_sub(aligned_base))
-                            .map_err(|_| SIZE_OVERFLOW)?;
-                        (off, clamped_va_end.saturating_sub(aligned_va_start))
-                    }
-                } else {
-                    acc.dirty_spans.push(StageDirtySpan::Fallback);
-                    (sub_usize, logical_avail)
-                };
+                    .resolve_bytes(self.cta_thread_dim, self.cta_raster_dim);
+                let write_bounded = resolved_extent.is_some();
+                let proven_len = resolved_extent.map_or(logical_avail, |reach| reach.min(logical_avail));
+                acc.dirty_spans
+                    .push((guest_va, guest_va.saturating_add(proven_len)));
                 let upload_logical = if bytes.content_id == 0 {
                     bytes.get(sub_usize..).ok_or(SIZE_OVERFLOW)?.to_vec()
                 } else {
@@ -217,7 +199,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                         ssbo.binding,
                         aligned_base.saturating_sub(bytes.offset as u64),
                         bytes.content_id,
-                        dirty_sub_usize,
+                        sub_usize,
                         usize::try_from(proven_len).map_err(|_| SIZE_OVERFLOW)?,
                         write_bounded,
                     );
@@ -235,7 +217,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                     upload_logical,
                 });
             } else {
-                acc.dirty_spans.push(StageDirtySpan::Fallback);
+                acc.dirty_spans.push((0, 0));
             }
             acc.slices.push((ShaderStage::Compute, ssbo.binding, bytes));
         }
@@ -312,8 +294,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         acc.ranges.push((range, texels.writable));
         acc.min_ends.push(end);
         if texels.writable {
-            acc.dirty_spans
-                .push(StageDirtySpan::Range(texels.address, end));
+            acc.dirty_spans.push((texels.address, end));
             let base = start.saturating_sub(offset);
             written.push((texels.binding, base, bytes.content_id, 0, texels_len, true));
             acc.writebacks.push(SsboWritebackEntry {
@@ -323,7 +304,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 upload_logical: Vec::new(),
             });
         } else {
-            acc.dirty_spans.push(StageDirtySpan::Fallback);
+            acc.dirty_spans.push((0, 0));
         }
         acc.slices
             .push((ShaderStage::Compute, texels.binding, bytes));
@@ -608,81 +589,5 @@ pub(super) mod tests {
                 "compute_ssbo_windows_unsettled"
             ))
         );
-    }
-
-    #[test]
-    fn write_extent_const_start_aligns_down_and_empty_when_past_end() {
-        let mut cache = SsboContentCache::default();
-        let mut bus = GrowingBus {
-            mapped: MIB,
-            grows_to: Vec::new(),
-            generation: 1,
-        };
-        let cbuf: Vec<u8> = (VA + 0x100).to_le_bytes().to_vec();
-        let mut ssbo = binding(0, true);
-        ssbo.write_extent = SsboWriteExtent {
-            bounded: true,
-            const_start: 0xc2,
-            const_end: 0x100,
-            local_stride: [0; 3],
-            group_stride: [0; 3],
-        };
-        let bindings = [ssbo];
-        let dispatch = DispatchSsbos {
-            bindings: &bindings,
-            texels: &[],
-            texel_align: 1,
-            cbufs: &[(ShaderStage::Compute, 0, cbuf)],
-            cta_thread_dim: [1; 3],
-            cta_raster_dim: Some([1; 3]),
-            align: 16,
-        };
-        let dirty = DirtySurfaceIndex::default();
-        let perf = Vk3dPerfAtomics::default();
-        let mut last_err = None;
-        let mut lookup = SsboLookup {
-            cache: &mut cache,
-            dirty_surfaces: &dirty,
-            perf: &perf,
-            last_err: &mut last_err,
-        };
-        let mut written = Vec::new();
-        let _ = dispatch
-            .resolve(&mut lookup, &mut bus, StageSsboAcc::default(), &mut written)
-            .unwrap();
-        assert_eq!(written.len(), 1);
-        let (_, base, _, dirty_sub, dirty_len, write_bounded) = written[0];
-        let guest_va = VA + 0x100;
-        let expected_start = (guest_va + 0xc2) & !3;
-        let expected_end = guest_va + 0x100;
-        assert_eq!(base, VA);
-        assert_eq!(dirty_sub, usize::try_from(expected_start - guest_va).unwrap());
-        assert_eq!(dirty_len, usize::try_from(expected_end - expected_start).unwrap());
-        assert!(write_bounded);
-
-        // `const_start >= logical_avail` produces an empty dirty span (0 bytes).
-        let cbuf_end: Vec<u8> = (VA + MIB - 0x40).to_le_bytes().to_vec();
-        let dispatch_empty = DispatchSsbos {
-            bindings: &bindings,
-            texels: &[],
-            texel_align: 1,
-            cbufs: &[(ShaderStage::Compute, 0, cbuf_end)],
-            cta_thread_dim: [1; 3],
-            cta_raster_dim: Some([1; 3]),
-            align: 16,
-        };
-        let mut lookup2 = SsboLookup {
-            cache: &mut cache,
-            dirty_surfaces: &dirty,
-            perf: &perf,
-            last_err: &mut last_err,
-        };
-        let mut written_empty = Vec::new();
-        let _ = dispatch_empty
-            .resolve(&mut lookup2, &mut bus, StageSsboAcc::default(), &mut written_empty)
-            .unwrap();
-        assert_eq!(written_empty.len(), 1);
-        assert_eq!(written_empty[0].4, 0);
-        assert!(written_empty[0].5);
     }
 }

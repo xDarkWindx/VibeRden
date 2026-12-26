@@ -466,17 +466,6 @@ pub(crate) struct SsboWritebackEntry {
     pub(crate) upload_logical: Vec<u8>,
 }
 
-/// Proven writable GPU VA span for a slice in [`StageSsboAcc`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StageDirtySpan {
-    /// No proven extent (or read-only slice): fall back to full writable range when writable.
-    Fallback,
-    /// Proven empty write (e.g. `const_start >= logical_avail`): registers zero dirty bytes.
-    Empty,
-    /// Proven `[from, to)` writable GPU VA range.
-    Range(u64, u64),
-}
-
 #[derive(Default)]
 pub(crate) struct StageSsboAcc {
     pub(crate) slices: Vec<(ShaderStage, u32, SsboBytes)>,
@@ -485,8 +474,8 @@ pub(crate) struct StageSsboAcc {
     /// Minimum required guest end VA (`aligned_base + min_aligned`) per slice for safe greedy-tail
     /// trimming on large contiguous NVN buffer heaps.
     pub(crate) min_ends: Vec<u64>,
-    /// Optional per-slice proven writable GPU VA interval (parallel to `ranges`).
-    pub(crate) dirty_spans: Vec<StageDirtySpan>,
+    /// Optional per-slice proven writable GPU VA interval `(guest_va, end_va)` (parallel to `ranges`).
+    pub(crate) dirty_spans: Vec<(u64, u64)>,
     /// Zero-filled stand-ins for NULL (`guest_va == 0`) SSBO pointers, and what the host itself
     /// tells the program ([`LocatedSsbo::Own`]). They name no guest memory,
     /// so they stay out of `slices`/`ranges`/`min_ends` (which are index-parallel), never cluster
@@ -936,7 +925,7 @@ fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
                 .of_any_invocation()
                 .map_or(available, |reach| reach.min(available));
             acc.dirty_spans
-                .push(StageDirtySpan::Range(guest_va, guest_va.saturating_add(written)));
+                .push((guest_va, guest_va.saturating_add(written)));
             let upload_logical = if bytes.content_id == 0 {
                 bytes
                     .get(sub_usize..)
@@ -952,7 +941,7 @@ fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
                 upload_logical,
             });
         } else {
-            acc.dirty_spans.push(StageDirtySpan::Fallback);
+            acc.dirty_spans.push((0, 0));
         }
         acc.slices.push((stage, ssbo.binding, bytes));
     }
@@ -1415,9 +1404,7 @@ fn coalesce_overlapping_va_ssbos_into(
                 let base = range.gpu_va().get();
                 let slice_end = base.saturating_add(range.len().get());
                 min_end = min_end.max(acc.min_ends.get(idx).copied().unwrap_or(slice_end));
-                if let Some(StageDirtySpan::Range(from, to)) =
-                    acc.dirty_spans.get(idx).copied().filter(|s| matches!(s, StageDirtySpan::Range(a, b) if a < b))
-                {
+                if let Some(&(from, to)) = acc.dirty_spans.get(idx).filter(|(from, to)| from < to) {
                     wb_by_binding.remove(&slice.1);
                     out_written.push(WrittenSlice {
                         slice: out_slices.len(),

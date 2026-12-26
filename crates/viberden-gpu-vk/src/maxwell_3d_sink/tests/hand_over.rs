@@ -454,3 +454,56 @@ fn an_error_leaves_the_bytes_with_the_old_surface() {
         );
     }
 }
+
+#[test]
+fn try_hand_over_refuses_stale_snapshots() {
+    use super::super::hand_over::{HandedOver, NextSurface};
+    use crate::maxwell_3d::{SurfaceList, TargetFormat};
+    use crate::resident_surfaces::{
+        ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
+    };
+    use crate::maxwell_3d_state::Maxwell3dSampleCount;
+    use std::sync::Arc;
+
+    let mut bus = ResidentTestBus::new(0x6_0000_0000);
+    let mut sink = sink_with("gpu");
+    let target = sink.compute_dummy_target;
+    let key = ResidentSurfaceKey {
+        phys_ranges: Arc::from([(MEMORY + 0x1000, 0x1000)]),
+        width: 64,
+        height: 16,
+        depth: 1,
+        is_3d: false,
+        array_layers: 1,
+        bpp_bytes: 4,
+        layout: ResidentSurfaceLayout::Linear { pitch_bytes: 256 },
+        sample_count: Maxwell3dSampleCount::S1,
+        is_depth_stencil: false,
+        canonical_format: ash::vk::Format::R8G8B8A8_UNORM,
+        zeta_guest_format: None,
+    };
+    let packing = ResidentSurfacePackingMeta::Fermi2d {
+        surface: viberden_gpu_core::maxwell::Fermi2dSurface {
+            address: GpuVAddr::new(MEMORY + 0x1000),
+            format: 0xD5,
+            width: 64,
+            height: 16,
+            depth: 1,
+            layer: 0,
+            layout: viberden_gpu_core::maxwell::Fermi2dSurfaceLayout::Linear { pitch: 256 },
+        },
+        bpp_bytes: 4,
+    };
+    let next = NextSurface {
+        key: &key,
+        full_overwrite: false,
+        image: Some((TargetFormat::Color(ash::vk::Format::R8G8B8A8_UNORM), &packing)),
+    };
+    // Empty `SurfaceList` with `cached_mirror_epoch == 0` is stale relative to `mirror`.
+    sink.cached_mirror_epoch = 0;
+    let stale = SurfaceList::default();
+    let res = sink
+        .try_hand_over(&next, &[], &[], &target, &stale, &mut bus)
+        .unwrap();
+    assert_eq!(res, HandedOver::Refused("old_snapshots"));
+}

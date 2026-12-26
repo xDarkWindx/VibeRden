@@ -2470,10 +2470,8 @@ pub(crate) struct ComputeSharedSsboGroup {
     pub(crate) bytes: Vec<u8>,
     pub(crate) resident: Option<ResidentSharedSsboMeta>,
     /// Exact `(rel_offset_in_group, len)` writable subranges derived from proven shader write
-    /// extents. When `dirty_spans_known` is `false` and `dirty_spans` is empty, callers fall back
-    /// to `(sub_offset, span_len - sub_offset)`.
+    /// extents (empty falls back to `(sub_offset, span_len - sub_offset)`).
     pub(crate) dirty_spans: Vec<(usize, usize)>,
-    pub(crate) dirty_spans_known: bool,
     pub(crate) members: Vec<(ShaderStage, u32, u64, u64)>,
 }
 
@@ -2686,7 +2684,6 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
             let mut min_logical_va: Option<u64> = None;
             let mut group_min_end = start;
             let mut group_dirty_spans: Vec<(usize, usize)> = Vec::new();
-            let mut all_dirty_known = true;
             for idx in members_idx {
                 let Some(&(range, writable)) = acc.ranges.get(idx) else {
                     continue;
@@ -2695,26 +2692,20 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
                 let member_min_end = acc.min_ends.get(idx).copied().unwrap_or(member_end);
                 group_min_end = group_min_end.max(member_min_end);
                 if writable {
-                    let span_pair = match acc.dirty_spans.get(idx).copied() {
-                        Some(crate::maxwell_3d_sink::StageDirtySpan::Range(s, e)) if e > s => {
-                            Some((s, e))
-                        }
-                        Some(crate::maxwell_3d_sink::StageDirtySpan::Empty) => None,
-                        _ => {
-                            all_dirty_known = false;
-                            Some((range.gpu_va().get(), member_end))
-                        }
-                    };
-                    if let Some((ds, de)) = span_pair {
-                        let ds_clamped = ds.max(start).min(end);
-                        let de_clamped = de.max(ds_clamped).min(end);
-                        if let (Ok(off_u), Ok(len_u)) = (
-                            usize::try_from(ds_clamped.saturating_sub(start)),
-                            usize::try_from(de_clamped.saturating_sub(ds_clamped)),
-                        ) && len_u > 0
-                        {
-                            group_dirty_spans.push((off_u, len_u));
-                        }
+                    let (ds, de) = acc
+                        .dirty_spans
+                        .get(idx)
+                        .copied()
+                        .filter(|&(s, e)| e > s)
+                        .unwrap_or((range.gpu_va().get(), member_end));
+                    let ds_clamped = ds.max(start).min(end);
+                    let de_clamped = de.max(ds_clamped).min(end);
+                    if let (Ok(off_u), Ok(len_u)) = (
+                        usize::try_from(ds_clamped.saturating_sub(start)),
+                        usize::try_from(de_clamped.saturating_sub(ds_clamped)),
+                    ) && len_u > 0
+                    {
+                        group_dirty_spans.push((off_u, len_u));
                     }
                 }
                 if let Some((stage, binding, _)) = slices_opt.get_mut(idx).and_then(Option::take) {
@@ -2809,7 +2800,6 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
                 bytes: group_bytes,
                 resident: resident_meta,
                 dirty_spans: group_dirty_spans,
-                dirty_spans_known: all_dirty_known,
                 members: group_members,
             });
         } else {

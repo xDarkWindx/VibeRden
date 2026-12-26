@@ -537,7 +537,7 @@ impl VkMaxwell3dSink {
                             meta.content_id,
                             meta.sub_offset,
                             g_dirty_len,
-                            g.dirty_spans_known || !g.dirty_spans.is_empty(),
+                            !g.dirty_spans.is_empty(),
                         );
                     } else {
                         resident_rw_meta.push((
@@ -546,7 +546,7 @@ impl VkMaxwell3dSink {
                             meta.content_id,
                             meta.sub_offset,
                             g_dirty_len,
-                            g.dirty_spans_known || !g.dirty_spans.is_empty(),
+                            !g.dirty_spans.is_empty(),
                         ));
                     }
                 }
@@ -1137,7 +1137,7 @@ impl VkMaxwell3dSink {
             if g.writable
                 && let Some(meta) = g.resident
             {
-                if g.dirty_spans.is_empty() && !g.dirty_spans_known {
+                if g.dirty_spans.is_empty() {
                     let sub = u64::try_from(meta.sub_offset).unwrap_or(0);
                     let wr_off = meta.buf_offset.saturating_add(sub);
                     let wr_len = (meta.span_len as u64).saturating_sub(sub);

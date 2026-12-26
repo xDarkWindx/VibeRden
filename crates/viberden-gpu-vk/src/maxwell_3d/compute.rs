@@ -710,7 +710,7 @@ impl Maxwell3dVkSession {
                         descs.push((binding, vk_buf, offset, range));
                     }
                     if group.writable {
-                        if group.dirty_spans.is_empty() && !group.dirty_spans_known {
+                        if group.dirty_spans.is_empty() {
                             let dirty_len = meta.span_len.saturating_sub(meta.sub_offset);
                             if dirty_len > 0 {
                                 resident_writable_ssbos.push((

@@ -107,6 +107,9 @@ impl VkMaxwell3dSink {
         snapshots: &SurfaceList,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<HandedOver, GpuExecError> {
+        if !self.mirror.surfaces(snapshots).are_current() {
+            return Ok(HandedOver::Refused("old_snapshots"));
+        }
         let Some((format, packing)) = next.image else {
             return Ok(HandedOver::Refused("only_from_memory"));
         };

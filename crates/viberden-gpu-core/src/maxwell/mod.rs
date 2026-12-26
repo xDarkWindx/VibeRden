@@ -76,7 +76,7 @@ pub use engine_compute::{
     should_dispatch_compute,
 };
 pub use exec::{
-    BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
+    BlockLinearSubrect, BlockLinearSurfaceDesc, BusEpochSnapshot, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
     DEFAULT_MAX_SURFACE_BYTES, FailClosedFermi2dSink, Fermi2dBlitSink, GpuExecError, GpuExecLimits,
     GpuMemoryBus, GpuMemoryReader, MaxwellBackExecutor, MaxwellChannelExecutor,
     MaxwellFrontExecutor, ParkedAcquire, SignedBlitRect, SignedPitchedCopy, SubmitStats,

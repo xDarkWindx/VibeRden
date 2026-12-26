@@ -1760,6 +1760,18 @@ impl<T, L> HostMemory<T, L> {
             .map(|slot| slot.load(Ordering::Acquire))
     }
 
+    /// Checks whether every `(region_idx, expected_epoch)` pair matches its live 2 MiB region
+    /// armed-invalidation epoch in a single slice scan.
+    #[must_use]
+    pub fn all_region_armed_epochs_match(&self, pairs: &[(usize, u64)]) -> bool {
+        let epochs = &self.region_armed_invalidation_epochs;
+        pairs.iter().all(|&(region_idx, expected)| {
+            epochs
+                .get(region_idx)
+                .is_some_and(|slot| slot.load(Ordering::Acquire) == expected)
+        })
+    }
+
     /// Returns a deterministic digest mixing the `Acquire`-loaded write epoch of each distinct
     /// 2 MiB physical DRAM region touched by `ranges` (`[O1]`) together with the coalesced
     /// `(paddr, len)` physical range identity (`#378 [D1/D2]`).

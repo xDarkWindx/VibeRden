@@ -462,6 +462,40 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         self.begun_write_epoch()
     }
 
+    /// Batched snapshot of host-memory and GMMU coherence epochs read in a single vtable call.
+    fn bus_epoch_snapshot(&self, with_effective: bool) -> BusEpochSnapshot {
+        let (gmmu_eff, host_eff) = if with_effective {
+            if let Some((g, h)) = self.mapping_invalidation_epoch() {
+                (Some(g), Some(h))
+            } else {
+                (self.gmmu_mapping_generation(), self.host_mapping_epoch())
+            }
+        } else {
+            (None, None)
+        };
+        BusEpochSnapshot {
+            gmmu_raw: self.gmmu_mapping_generation(),
+            host_raw: self.host_mapping_epoch(),
+            gmmu_eff,
+            host_eff,
+            settled: self.settled_write_epoch(),
+            global: self.global_write_epoch(),
+            non_inline: self.non_inline_write_epoch(),
+            armed: self.armed_invalidation_epoch(),
+        }
+    }
+
+    /// Returns `Some(true)` if every `(region_idx, expected_epoch)` pair matches the live
+    /// armed-invalidation epoch, `Some(false)` if any differs/is OOB, or `None` if unsupported.
+    fn all_physical_region_armed_epochs_match(&self, pairs: &[(usize, u64)]) -> Option<bool> {
+        for &(region_idx, expected) in pairs {
+            if self.physical_region_armed_invalidation_epoch(region_idx)? != expected {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// The same for [`Self::physical_region_armed_invalidation_epoch`] and
     /// [`Self::armed_invalidation_epoch`].
     fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
@@ -710,6 +744,19 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     ) -> Result<bool, GpuExecError> {
         Ok(true)
     }
+}
+
+/// Batched coherence epochs snapshot from [`GpuMemoryBus::bus_epoch_snapshot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BusEpochSnapshot {
+    pub gmmu_raw: Option<u64>,
+    pub host_raw: Option<u64>,
+    pub gmmu_eff: Option<u64>,
+    pub host_eff: Option<u64>,
+    pub settled: Option<u64>,
+    pub global: Option<u64>,
+    pub non_inline: Option<u64>,
+    pub armed: Option<u64>,
 }
 
 /// Pure Layer 1 execution sink for Fermi 2D (`0x902D`) blit operations.

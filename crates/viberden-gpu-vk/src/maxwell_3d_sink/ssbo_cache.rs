@@ -548,13 +548,12 @@ pub(crate) struct SsboEpochSnapshot {
 impl SsboEpochSnapshot {
     #[inline]
     pub(super) fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
-        let gmmu_raw = bus.gmmu_mapping_generation();
-        let host_raw = bus.host_mapping_epoch();
+        let ep = bus.bus_epoch_snapshot(false);
         Self {
-            gmmu_raw,
-            host_raw,
-            armed: bus.armed_invalidation_epoch(),
-            global: bus.global_write_epoch(),
+            gmmu_raw: ep.gmmu_raw,
+            host_raw: ep.host_raw,
+            armed: ep.armed,
+            global: ep.global,
             dirty_ssbo_inval_gen: dirty_ssbos.inval_gen(),
             has_pending_overlays: dirty_ssbos.has_pending_overlays.load(Ordering::Acquire),
         }

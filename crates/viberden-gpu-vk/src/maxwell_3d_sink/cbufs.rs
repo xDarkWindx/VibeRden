@@ -11,7 +11,6 @@ use viberden_shader::{CbufBinding, ShaderStage};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::dirty_ssbo::DirtySsboIndex;
-use super::ranges::effective_mapping_epochs;
 use super::ssbo_cache::SsboContentCache;
 use super::tic::check_surface_limit;
 use super::worker::{
@@ -564,11 +563,7 @@ struct CbufEpochSnapshot {
 impl CbufEpochSnapshot {
     #[inline]
     fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
-        let (gmmu, host) = effective_mapping_epochs(bus);
-        let settled = bus.settled_write_epoch();
-        let global = bus.global_write_epoch();
-        let non_inline = bus.non_inline_write_epoch();
-        let armed = bus.armed_invalidation_epoch();
+        let ep = bus.bus_epoch_snapshot(true);
         let has_dirty_ssbos = dirty_ssbos.count.load(Ordering::Acquire) != 0;
         let (dirty_va_min, dirty_va_max) = if has_dirty_ssbos {
             let lo = dirty_ssbos.va_bbox_min.load(Ordering::Acquire);
@@ -578,12 +573,12 @@ impl CbufEpochSnapshot {
             (u64::MAX, 0)
         };
         Self {
-            gmmu,
-            host,
-            settled,
-            global,
-            non_inline,
-            armed,
+            gmmu: ep.gmmu_eff,
+            host: ep.host_eff,
+            settled: ep.settled,
+            global: ep.global,
+            non_inline: ep.non_inline,
+            armed: ep.armed,
             has_dirty_ssbos,
             dirty_va_min,
             dirty_va_max,

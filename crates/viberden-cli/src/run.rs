@@ -3824,6 +3824,42 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .physical_region_write_epoch(region_idx)
     }
 
+    fn bus_epoch_snapshot(
+        &self,
+        with_effective: bool,
+    ) -> viberden_gpu_core::maxwell::BusEpochSnapshot {
+        let gmmu_raw = Some(self.as_space.mapping_generation());
+        let primary = self.guards.first().map(|g| g.host());
+        let host_raw = primary.map(|h| h.translator().current_epoch().get());
+        let (gmmu_eff, host_eff) = if with_effective {
+            (
+                Some(self.as_space.invalidation_generation()),
+                primary.map(|h| h.translator().invalidation_epoch()),
+            )
+        } else {
+            (None, None)
+        };
+        let settled = primary.map(CliHostMemory::settled_write_epoch);
+        let global = primary.map(CliHostMemory::global_write_epoch);
+        let non_inline = primary.map(CliHostMemory::non_inline_write_epoch);
+        let armed = primary.map(CliHostMemory::armed_invalidation_epoch);
+        viberden_gpu_core::maxwell::BusEpochSnapshot {
+            gmmu_raw,
+            host_raw,
+            gmmu_eff,
+            host_eff,
+            settled,
+            global,
+            non_inline,
+            armed,
+        }
+    }
+
+    fn all_physical_region_armed_epochs_match(&self, pairs: &[(usize, u64)]) -> Option<bool> {
+        let primary = self.guards.first()?;
+        Some(primary.host().all_region_armed_epochs_match(pairs))
+    }
+
     fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
         self.guards
             .first()?
@@ -4272,6 +4308,17 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
         self.inner.physical_region_write_epoch(region_idx)
+    }
+
+    fn bus_epoch_snapshot(
+        &self,
+        with_effective: bool,
+    ) -> viberden_gpu_core::maxwell::BusEpochSnapshot {
+        self.inner.bus_epoch_snapshot(with_effective)
+    }
+
+    fn all_physical_region_armed_epochs_match(&self, pairs: &[(usize, u64)]) -> Option<bool> {
+        self.inner.all_physical_region_armed_epochs_match(pairs)
     }
 
     fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {

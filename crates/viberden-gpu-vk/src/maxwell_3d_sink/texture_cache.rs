@@ -249,9 +249,16 @@ impl ArmedRegionEpochs {
         match &self.0 {
             RegionEpochs::None => false,
             RegionEpochs::One(reg, ep) => read_armed_region_epoch(bus, *reg) == Some(*ep),
-            RegionEpochs::Many(pairs) => pairs
-                .iter()
-                .all(|&(reg, ep)| read_armed_region_epoch(bus, reg) == Some(ep)),
+            RegionEpochs::Many(pairs) => {
+                if pairs.len() > 2
+                    && let Some(ok) = bus.all_physical_region_armed_epochs_match(pairs)
+                {
+                    return ok;
+                }
+                pairs
+                    .iter()
+                    .all(|&(reg, ep)| read_armed_region_epoch(bus, reg) == Some(ep))
+            }
         }
     }
 

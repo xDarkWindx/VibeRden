@@ -7562,6 +7562,28 @@ fn whole_page_report_producer_narrows_so_sibling_watch_succeeds_without_landing(
     host.drain_and_close();
 }
 
+#[test]
+fn all_region_armed_epochs_match_checks_all_pairs_and_oob() {
+    let hp = probe_host_page_size().unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes: ByteLen::new(4 * 1024 * 1024),
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::new(cfg, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let e0 = host.physical_region_armed_invalidation_epoch(0).unwrap();
+    let e1 = host.physical_region_armed_invalidation_epoch(1).unwrap();
+    assert!(host.all_region_armed_epochs_match(&[(0, e0), (1, e1)]));
+    assert!(!host.all_region_armed_epochs_match(&[(0, e0), (1, e1.wrapping_add(1))]));
+    assert!(!host.all_region_armed_epochs_match(&[(0, e0), (9999, 0)]));
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
 /// `Back` drains a full write log and retries once instead of failing the GPU write
 /// (`write_bytes_draining_full_log`, FE NX2 QMD release stall).
 #[test]

@@ -1363,10 +1363,11 @@ pub(super) struct CachedBindlessHeapState {
     /// fast-path skips when inline cbuf writes touch unrelated 2 MiB regions.
     pub(super) unarmed_watch_regions: RegionEpochs,
     pub(super) unarmed_watch_regions_dirty: bool,
-    /// 2 MiB physical region index (`page_idx >> 9`) -> `(last_epoch, watched_ranges indices)`
-    /// for `O(unique_2mib_regions)` validation instead of `O(num_textures)` VA walks.
-    pub(super) watched_regions: Vec<(usize, u64, Vec<usize>)>,
-    /// Maps `region_idx` -> index in `watched_regions`.
+    /// Parallel SoA arrays for 2 MiB physical region armed-invalidation epochs (`16 B/entry`)
+    /// and the `watched_ranges` indices sharing each region.
+    pub(super) watched_region_epochs: Vec<(usize, u64)>,
+    pub(super) watched_region_entries: Vec<Vec<usize>>,
+    /// Maps `region_idx` -> index in `watched_region_epochs` / `watched_region_entries`.
     pub(super) watched_region_map: FxHashMap<usize, usize>,
     /// Resident RT slots currently bound in the heap (`Direct` vs `FeedbackCopy` re-evaluated per draw).
     pub(super) resident_slots: Vec<CachedHeapResidentSlot>,
@@ -1565,7 +1566,7 @@ impl CachedBindlessHeapState {
                 continue;
             };
             if let Some(&place) = self.watched_region_map.get(&region)
-                && let Some((_, _, textures)) = self.watched_regions.get_mut(place)
+                && let Some(textures) = self.watched_region_entries.get_mut(place)
             {
                 // The epoch stays: the others in the region may have changed since they were
                 // compared with it.
@@ -1576,8 +1577,9 @@ impl CachedBindlessHeapState {
                 let is_known = seen.nobody_wrote_watched_pages(bus);
                 let epoch = if is_known { epoch } else { u64::MAX };
                 self.watched_region_map
-                    .insert(region, self.watched_regions.len());
-                self.watched_regions.push((region, epoch, vec![at]));
+                    .insert(region, self.watched_region_epochs.len());
+                self.watched_region_epochs.push((region, epoch));
+                self.watched_region_entries.push(vec![at]);
             }
         }
     }
@@ -1807,8 +1809,9 @@ impl CachedBindlessHeapState {
         {
             return HeapCacheOutcome::Miss(HeapMissReason::Other);
         }
-        let cur_raw_gmmu = bus.gmmu_mapping_generation();
-        let cur_raw_host = bus.host_mapping_epoch();
+        let ep_snap = bus.bus_epoch_snapshot(false);
+        let cur_raw_gmmu = ep_snap.gmmu_raw;
+        let cur_raw_host = ep_snap.host_raw;
         let (mapping_changed, raw_map_changed, cur_gmmu_val, cur_host) =
             if cur_raw_gmmu == self.last_raw_gmmu && cur_raw_host == self.last_raw_host {
                 (false, false, self.gmmu_gen, self.host_epoch)
@@ -1826,10 +1829,10 @@ impl CachedBindlessHeapState {
                 }
                 (mc, rmc, cur_gmmu_val, cur_host)
             };
-        let cur_global = bus.global_write_epoch();
-        let cur_non_inline = bus.non_inline_write_epoch();
+        let cur_global = ep_snap.global;
+        let cur_non_inline = ep_snap.non_inline;
         let cur_inline_seq = inline_epochs.map_or(0, InlinePageEpochTable::seq);
-        let cur_armed = bus.armed_invalidation_epoch();
+        let cur_armed = ep_snap.armed;
         let all_heap_armed = self.armed_invalidation_epoch.is_some() || cur_armed.is_none();
         let is_unarmed_known = cur_armed.is_none() || self.unarmed_checked_submit == submit_seq;
         let pool_unarmed_fast_ok = |checked_submit: u64,
@@ -2329,16 +2332,30 @@ impl CachedBindlessHeapState {
             if armed_watches_unchanged {
                 // Every RO-armed watched texture stayed untouched since `watched_armed_epoch`;
                 // only check any unarmed watched slots (typically 0).
+            } else if !mapping_changed
+                && !self.watched_region_epochs.is_empty()
+                && bus.all_physical_region_armed_epochs_match(&self.watched_region_epochs)
+                    == Some(true)
+            {
+                // Single batched scan across contiguous `(region_idx, epoch)` pairs proved every
+                // watched 2 MiB region untouched.
+                if cur_armed.is_some() {
+                    self.watched_armed_epoch = cur_armed;
+                }
             } else if (!mapping_changed || incremental_inval)
                 && read_armed_region_epoch(bus, 0).is_some()
-                && !self.watched_regions.is_empty()
+                && !self.watched_region_epochs.is_empty()
             {
                 // Fast path: either mappings are unchanged or we have exact invalidated VA/PA
                 // ranges. Check each unique 2 MiB physical region's armed-invalidation epoch with
                 // a single atomic load (completely immune to inline cbufs / unarmed writes in the
                 // same 2 MiB region and armed disarms in other regions).
                 let mut invalidated_watch_indices: Vec<usize> = Vec::new();
-                for (region_idx, last_epoch, entry_indices) in &mut self.watched_regions {
+                for ((region_idx, last_epoch), entry_indices) in self
+                    .watched_region_epochs
+                    .iter_mut()
+                    .zip(&self.watched_region_entries)
+                {
                     let Some(cur_ep) = read_armed_region_epoch(bus, *region_idx) else {
                         return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                     };
@@ -2455,7 +2472,7 @@ impl CachedBindlessHeapState {
                 if mapping_changed {
                     let mut regions_ok = read_armed_region_epoch(bus, 0).is_some();
                     if regions_ok {
-                        for (region_idx, last_epoch, _) in &mut self.watched_regions {
+                        for (region_idx, last_epoch) in &mut self.watched_region_epochs {
                             if let Some(ep) = read_armed_region_epoch(bus, *region_idx) {
                                 *last_epoch = ep;
                             } else {
@@ -2465,11 +2482,12 @@ impl CachedBindlessHeapState {
                         }
                     }
                     if !regions_ok {
-                        self.watched_regions.clear();
+                        self.watched_region_epochs.clear();
+                        self.watched_region_entries.clear();
                         self.watched_region_map.clear();
                     } else if !writes_seen.nobody_wrote_watched_pages(bus) {
                         // The numbers may count a write that came after the search above.
-                        for (_, last_epoch, _) in &mut self.watched_regions {
+                        for (_, last_epoch) in &mut self.watched_region_epochs {
                             *last_epoch = u64::MAX;
                         }
                     }
@@ -3105,7 +3123,8 @@ mod tests {
             unarmed_checked_submit: 0,
             unarmed_watch_regions: RegionEpochs::None,
             unarmed_watch_regions_dirty: false,
-            watched_regions: Vec::new(),
+            watched_region_epochs: Vec::new(),
+            watched_region_entries: Vec::new(),
             watched_region_map: FxHashMap::default(),
             resident_slots,
             mip_chain_slots,
@@ -3214,7 +3233,8 @@ mod tests {
         assert_eq!(heap.watched_ranges.len(), 2);
         assert_eq!(heap.watched_ranges[0].1.get(), 99 << 12);
         // The neighbour was compared at epoch 7 and not since.
-        assert_eq!(heap.watched_regions, [(0, 7, vec![0, 1]), (1, 7, vec![1])]);
+        assert_eq!(heap.watched_region_epochs, [(0, 7), (1, 7)]);
+        assert_eq!(heap.watched_region_entries, [vec![0, 1], vec![1]]);
 
         // One whose pages could not be armed is asked for by its range, for as long as it is so.
         heap.watch(watched(4, 0x5000, &[]), WritesSeen::now(&bus), &bus);
@@ -3450,7 +3470,8 @@ mod tests {
                 Arc::from([]),
             ),
         ];
-        heap.watched_regions = vec![(0, 1, vec![0])];
+        heap.watched_region_epochs = vec![(0, 1)];
+        heap.watched_region_entries = vec![vec![0]];
         heap.watched_region_map.insert(0, 0);
         heap.unarmed_watch_indices = vec![1];
 
@@ -3639,7 +3660,8 @@ mod tests {
             1,
             Arc::from([(PageIndex::new(4), ContentEpoch::new(1))]),
         )];
-        heap.watched_regions = vec![(0, 1, vec![0])];
+        heap.watched_region_epochs = vec![(0, 1)];
+        heap.watched_region_entries = vec![vec![0]];
         heap.watched_region_map.insert(0, 0);
 
         // 1. Pure new map elsewhere: raw_gmmu_gen bumps, slot 1 still unmapped -> HitNone, 0 validates.

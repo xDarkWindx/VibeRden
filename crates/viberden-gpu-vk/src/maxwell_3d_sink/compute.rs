@@ -830,7 +830,7 @@ impl VkMaxwell3dSink {
                         image: None,
                     })
                     .collect();
-                match self.try_hand_over(&next, &kept, &[], &target, bus)? {
+                match self.try_hand_over(&next, &kept, &[], &target, &snapshots, bus)? {
                     HandedOver::Done => snapshots = self.mirror.list(),
                     HandedOver::Refused(why) => {
                         let surfaces = self.mirror.surfaces(&snapshots);

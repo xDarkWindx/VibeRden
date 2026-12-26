@@ -744,9 +744,34 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         Ok(false)
     }
 
+    /// Marks multiple GPU image producers in one batch; each item is
+    /// `(image_id, phys_ranges, bump_epochs_if_unchanged)`.
+    fn mark_gpu_image_producers_batch(
+        &mut self,
+        items: &[(u64, &[(u64, u64)], bool)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        for &(image_id, phys_ranges, bump_if_unchanged) in items {
+            if bump_if_unchanged {
+                self.mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)?;
+            } else {
+                self.advance_gpu_image_producer_work_seq(image_id, phys_ranges, work_seq)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Retires an unlanded GPU producer `image_id` whose backing pages were completely
     /// overwritten and discarded on the GPU, preventing zombie producer accumulation.
     fn discard_gpu_image_producer(&mut self, _image_id: u64) -> Result<(), GpuExecError> {
+        Ok(())
+    }
+
+    /// Retires multiple unlanded GPU producers in one batch.
+    fn discard_gpu_image_producers_batch(&mut self, image_ids: &[u64]) -> Result<(), GpuExecError> {
+        for &image_id in image_ids {
+            self.discard_gpu_image_producer(image_id)?;
+        }
         Ok(())
     }
 

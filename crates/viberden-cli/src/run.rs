@@ -4030,6 +4030,62 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         Ok(whole)
     }
 
+    fn mark_gpu_image_producers_batch(
+        &mut self,
+        items: &[(u64, &[(u64, u64)], bool)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        for &(image_id, phys_ranges, bump_if_unchanged) in items {
+            if bump_if_unchanged
+                && !phys_ranges.is_empty()
+                && let Some(h) = self.land_handle
+                && h.may_overlap_whole_page_report_phys(phys_ranges)
+            {
+                narrow_whole_page_reports_on_guards(
+                    self.guards,
+                    h,
+                    phys_ranges,
+                    false,
+                    viberden_gpu_vk::ZPassNarrowReason::Producer,
+                );
+            }
+            let _ = image_id;
+        }
+        let mut prepared: Vec<(ImageHandle, Vec<(GuestPAddr, ByteLen)>, bool)> =
+            Vec::with_capacity(items.len());
+        for &(image_id, phys_ranges, bump_if_unchanged) in items {
+            if phys_ranges.is_empty() {
+                continue;
+            }
+            let handle = image_handle_from_id(image_id)
+                .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+            let ranges = phys_ranges
+                .iter()
+                .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len)))
+                .collect();
+            prepared.push((handle, ranges, bump_if_unchanged));
+        }
+        if prepared.is_empty() {
+            return Ok(());
+        }
+        let first_id = items.first().map_or(0, |x| x.0);
+        let fence_seq = GpuFenceSeq::new(work_seq.get());
+        let batch_refs: Vec<(ImageHandle, &[(GuestPAddr, ByteLen)], bool)> = prepared
+            .iter()
+            .map(|(h, r, b)| (*h, r.as_slice(), *b))
+            .collect();
+        for guard in self.guards.iter() {
+            guard
+                .host()
+                .mark_image_producers_batch(&batch_refs, fence_seq, work_seq)
+                .map_err(|err| write_not_registered(&err, first_id, work_seq))?;
+        }
+        Ok(())
+    }
+
     fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {
         let handle = image_handle_from_id(image_id)
             .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
@@ -4037,6 +4093,28 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             guard
                 .host()
                 .discard_image_producer_for_overwrite(handle)
+                .map_err(|_| {
+                    GpuExecError::InvalidSurface("discard_image_producer_for_overwrite_failed")
+                })?;
+        }
+        Ok(())
+    }
+
+    fn discard_gpu_image_producers_batch(&mut self, image_ids: &[u64]) -> Result<(), GpuExecError> {
+        if image_ids.is_empty() {
+            return Ok(());
+        }
+        let mut handles: Vec<ImageHandle> = Vec::with_capacity(image_ids.len());
+        for &image_id in image_ids {
+            handles.push(
+                image_handle_from_id(image_id)
+                    .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?,
+            );
+        }
+        for guard in self.guards.iter() {
+            guard
+                .host()
+                .discard_image_producers_batch(&handles)
                 .map_err(|_| {
                     GpuExecError::InvalidSurface("discard_image_producer_for_overwrite_failed")
                 })?;
@@ -4456,8 +4534,20 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
             .mark_report_page_or_exact(image_id, page_paddr, exact_range, work_seq)
     }
 
+    fn mark_gpu_image_producers_batch(
+        &mut self,
+        items: &[(u64, &[(u64, u64)], bool)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner.mark_gpu_image_producers_batch(items, work_seq)
+    }
+
     fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {
         self.inner.discard_gpu_image_producer(image_id)
+    }
+
+    fn discard_gpu_image_producers_batch(&mut self, image_ids: &[u64]) -> Result<(), GpuExecError> {
+        self.inner.discard_gpu_image_producers_batch(image_ids)
     }
 
     fn land_gpu_image_producer_ranges(

@@ -2524,6 +2524,150 @@ impl<T, L> HostMemory<T, L> {
         Ok(())
     }
 
+    /// Marks multiple GPU image producers under one coherence gate lock, syncing shared fastmem
+    /// protections and bumping global/non-inline write epochs at most once at the end.
+    ///
+    /// Each entry is `(image_handle, phys_ranges, bump_epochs_if_unchanged)`.
+    /// On a mid-batch error after some pages have already transitioned, fastmem protections are
+    /// synchronized for those pages before the error is returned.
+    pub fn mark_image_producers_batch(
+        &self,
+        items: &[(ImageHandle, &[(GuestPAddr, ByteLen)], bool)],
+        fence_seq: GpuFenceSeq,
+        work_seq: WorkSeq,
+    ) -> Result<(), HostMemoryError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        if work_seq == WorkSeq::ZERO {
+            return Err(PageLedgerError::InvalidWritePos.into());
+        }
+        let mut prepared: Vec<(ProducerOwner, Vec<(u64, u64)>, bool, bool)> =
+            Vec::with_capacity(items.len());
+        for &(image_handle, ranges, bump_if_unchanged) in items {
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+            for &(paddr, len) in ranges {
+                if len.is_zero() {
+                    continue;
+                }
+                let _ = self.device_memory.validate_physical_range(paddr, len)?;
+                let _ = page_span_for_range(paddr, len)
+                    .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
+                let start = paddr.get();
+                merged.push((start, start.saturating_add(len.get())));
+            }
+            if merged.is_empty() {
+                continue;
+            }
+            merged.sort_unstable();
+            merged.dedup_by(|next, last| {
+                let joined = next.0 <= last.1;
+                if joined {
+                    last.1 = last.1.max(next.1);
+                }
+                joined
+            });
+            prepared.push((
+                ProducerOwner::Image(image_handle),
+                merged,
+                bump_if_unchanged,
+                false,
+            ));
+        }
+        if prepared.is_empty() {
+            return Ok(());
+        }
+
+        let mut state = self.lock_gate()?;
+        let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
+        let mut changed_pages: Vec<PageIndex> = Vec::new();
+        let mut any_epoch_bump = false;
+        let mut batch_err: Option<HostMemoryError> = None;
+
+        for (owner, merged, bump_if_unchanged, needs_bump) in &mut prepared {
+            let stamps_before = state.ledger.armed_invalidation_epoch();
+            let item_pages_before = changed_pages.len();
+            for &(start, end) in merged.iter() {
+                match state.ledger.mark_gpu_producer_batch_only(
+                    *owner,
+                    GuestPAddr::new(start),
+                    ByteLen::new(end.saturating_sub(start)),
+                    work_seq,
+                    fence_seq,
+                ) {
+                    Ok(batch) => {
+                        for tr in batch.transitions() {
+                            let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
+                            let count = tr.host_page_count.saturating_mul(guest_per_host);
+                            for idx in p0..p0.saturating_add(count) {
+                                changed_pages.push(PageIndex::new(idx));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        batch_err = Some(err.into());
+                        break;
+                    }
+                }
+            }
+            let stamps_ended = state.ledger.armed_invalidation_epoch() != stamps_before;
+            let item_had_prot_change = changed_pages.len() != item_pages_before;
+            if *bump_if_unchanged || stamps_ended || item_had_prot_change {
+                *needs_bump = true;
+                any_epoch_bump = true;
+            }
+            if batch_err.is_some() {
+                break;
+            }
+        }
+        let mut sync_err: Option<HostMemoryError> = None;
+        if !changed_pages.is_empty()
+            && let Some(binding) = &self.fastmem
+        {
+            changed_pages.sort_unstable();
+            changed_pages.dedup();
+            let reserved_pages = self.trapped_reservation_pages();
+            if let Err(err) = sync_shared_fastmem_for_physical_pages(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                &changed_pages,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            ) {
+                sync_err = Some(err);
+            }
+        }
+        // Bump region and global epochs AFTER protection sync so ordering matches
+        // `mark_image_producer_physical_ranges_inner`.
+        if any_epoch_bump && (sync_err.is_none() || batch_err.is_some()) {
+            for (_, merged, _, needs_bump) in &prepared {
+                if *needs_bump {
+                    for &(start, end) in merged {
+                        self.bump_region_write_epochs(
+                            GuestPAddr::new(start),
+                            ByteLen::new(end.saturating_sub(start)),
+                        );
+                    }
+                }
+            }
+            self.sync_armed_invalidation_epoch(&mut state.ledger);
+            self.bump_all_write_epochs();
+        }
+        if let Some(err) = batch_err {
+            return Err(err);
+        }
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Registers a single 4 KiB report page as a whole-page GPU producer when unwatched, or only
     /// `[exact_paddr, exact_paddr + exact_len)` otherwise. Returns `true` if registered whole-page.
     pub fn try_mark_image_producer_whole_page_if_unwatched(
@@ -2650,6 +2794,54 @@ impl<T, L> HostMemory<T, L> {
                     affected_pages.push(PageIndex::new(idx));
                 }
             }
+            let reserved_pages = self.trapped_reservation_pages();
+            sync_shared_fastmem_for_physical_pages(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                &affected_pages,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Discards unlanded producer extents for multiple overwritten images under one coherence
+    /// gate lock and one shared fastmem protection sync.
+    pub fn discard_image_producers_batch(
+        &self,
+        image_handles: &[ImageHandle],
+    ) -> Result<(), HostMemoryError> {
+        if image_handles.is_empty() {
+            return Ok(());
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let mut state = self.lock_gate()?;
+        let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
+        let mut affected_pages: Vec<PageIndex> = Vec::new();
+        for &image_handle in image_handles {
+            let outcome = state.ledger.discard_producer_owner_for_recovery(
+                ProducerOwner::Image(image_handle),
+                ProducerDiscardReason::PolicyEvictionRecovery,
+            );
+            for tr in outcome.protection_batch.transitions() {
+                let start = tr.start_host_page.get().saturating_mul(guest_per_host);
+                let count = tr.host_page_count.saturating_mul(guest_per_host);
+                for idx in start..start.saturating_add(count) {
+                    affected_pages.push(PageIndex::new(idx));
+                }
+            }
+        }
+        if !affected_pages.is_empty()
+            && let Some(binding) = &self.fastmem
+        {
+            affected_pages.sort_unstable();
+            affected_pages.dedup();
             let reserved_pages = self.trapped_reservation_pages();
             sync_shared_fastmem_for_physical_pages(
                 binding,
@@ -6181,5 +6373,61 @@ mod tests {
         // Global write epoch MUST bump ONCE for the entire batch (not twice!).
         assert_eq!(host.global_write_epoch(), ep_before.wrapping_add(1));
         assert_eq!(host.armed_invalidation_epoch(), armed_before);
+    }
+
+    #[test]
+    fn mark_and_discard_image_producers_batch_bumps_global_epoch_once() {
+        let dram = ByteLen::new(GUEST_PAGE_SIZE * 8);
+        let hp = probe_host_page_size().unwrap();
+        let cfg = HostMemoryConfig {
+            dram_bytes: dram,
+            host_page_size: hp,
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::default(),
+            write_log_max_writers: 2,
+            write_log_capacity_per_writer: 8,
+            max_land_revalidation_retries: 2,
+        };
+        let dev_mem = DeviceMemory::new_aligned(dram, hp).unwrap();
+        let host =
+            HostMemory::with_device_memory(dev_mem, cfg, FlatGuestMap::new(), NoopProducerLander)
+                .unwrap();
+        let h0 = ImageHandle::from_raw_parts(1, 1).unwrap();
+        let h1 = ImageHandle::from_raw_parts(2, 1).unwrap();
+        let p0 = GuestPAddr::new(0x2000);
+        let p1 = GuestPAddr::new(0x4000);
+        let len = ByteLen::new(GUEST_PAGE_SIZE);
+        let r0 = [(p0, len)];
+        let r1 = [(p1, len)];
+
+        let ep0 = host.global_write_epoch();
+        host.mark_image_producers_batch(
+            &[(h0, &r0, true), (h1, &r1, false)],
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+        assert_eq!(host.global_write_epoch(), ep0.wrapping_add(1));
+
+        // Second batch with `bump_if_unchanged = false` on already-marked ranges must not bump.
+        let ep1 = host.global_write_epoch();
+        host.mark_image_producers_batch(
+            &[(h0, &r0, false), (h1, &r1, false)],
+            GpuFenceSeq::new(2),
+            WorkSeq::new(2),
+        )
+        .unwrap();
+        assert_eq!(host.global_write_epoch(), ep1);
+
+        // Mixed batch: only `h0` asks to bump when unchanged -> single global bump at end.
+        host.mark_image_producers_batch(
+            &[(h0, &r0, true), (h1, &r1, false)],
+            GpuFenceSeq::new(3),
+            WorkSeq::new(3),
+        )
+        .unwrap();
+        assert_eq!(host.global_write_epoch(), ep1.wrapping_add(1));
+
+        host.discard_image_producers_batch(&[h0, h1]).unwrap();
     }
 }

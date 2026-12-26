@@ -11,7 +11,9 @@ use viberden_types::{GpuVAddr, WorkSeq};
 use super::VkMaxwell3dSink;
 use super::residency::TargetSurface;
 use super::worker::{ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg};
-use crate::maxwell_3d::{HandOverReq, ResidentSurfaceSnapshot, TargetFormat, surface_bytes};
+use crate::maxwell_3d::{
+    HandOverReq, ResidentSurfaceSnapshot, SurfaceList, TargetFormat, surface_bytes,
+};
 use crate::resident_surfaces::{
     ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
 };
@@ -102,6 +104,7 @@ impl VkMaxwell3dSink {
         kept: &[NextSurface<'_>],
         superseded: &[u64],
         target: &ActiveSessionKey,
+        snapshots: &SurfaceList,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<HandedOver, GpuExecError> {
         let Some((format, packing)) = next.image else {
@@ -116,10 +119,9 @@ impl VkMaxwell3dSink {
         if self.mirror.get(next.key).is_some() {
             return Ok(HandedOver::Refused("already_there"));
         }
-        let snapshots = self.mirror.list();
         let (drawn, clean): (Vec<_>, Vec<_>) = self
             .mirror
-            .surfaces(&snapshots)
+            .surfaces(snapshots)
             .on(&next.key.phys_ranges)
             .into_iter()
             .map(|snap| (snap.image_id, &snap.key, snap.dirty_on_gpu))
@@ -178,7 +180,7 @@ impl VkMaxwell3dSink {
             rest.push((plain_packing(key), id));
         }
         // Making an image takes the surfaces under it that guest memory has.
-        let surfaces = self.mirror.surfaces(&snapshots);
+        let surfaces = self.mirror.surfaces(snapshots);
         let mut removed: Vec<u64> = drawn.iter().map(|&(image_id, ..)| image_id).collect();
         for new in &added {
             removed.extend(surfaces.replaced_by(&new.key));
@@ -230,11 +232,12 @@ impl VkMaxwell3dSink {
         }
         // Only now do the old ones owe nothing: an access of the guest that lands in between finds
         // either them or the new ones at the worker.
-        for &(image_id, ..) in &drawn {
-            if let Err(err) = bus.discard_gpu_image_producer(image_id) {
-                self.cached_mirror_epoch = 0;
-                return Err(err);
-            }
+        let drawn_ids: Vec<u64> = drawn.iter().map(|&(image_id, ..)| image_id).collect();
+        if let Err(err) = bus.discard_gpu_image_producers_batch(&drawn_ids) {
+            self.cached_mirror_epoch = 0;
+            return Err(err);
+        }
+        for &image_id in &drawn_ids {
             self.clear_only_surface_ids.remove(&image_id);
         }
         for &id in &new_ids {
@@ -276,14 +279,14 @@ fn take_memory(
     work_seq: WorkSeq,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<Vec<u8>, GpuExecError> {
-    for snap in added {
-        let (image, ranges) = (snap.image_id, &snap.key.phys_ranges);
-        if takes_from_memory {
-            bus.mark_gpu_image_producer_ranges(image, ranges, work_seq)?;
-        } else {
-            bus.advance_gpu_image_producer_work_seq(image, ranges, work_seq)?;
-        }
+    let mut batch_items: Vec<(u64, &[(u64, u64)], bool)> = Vec::with_capacity(added.len());
+    for (idx, snap) in added.iter().enumerate() {
+        // Only `next` (index 0) bumps unchanged epochs when it takes bytes from guest memory;
+        // `plan.rest` always moves already-GPU-owned pixels and must not bump unchanged epochs.
+        let bump_if_unchanged = idx == 0 && takes_from_memory;
+        batch_items.push((snap.image_id, &snap.key.phys_ranges, bump_if_unchanged));
     }
+    bus.mark_gpu_image_producers_batch(&batch_items, work_seq)?;
     let len = ranges
         .iter()
         .fold(0_u64, |sum, &(_, len)| sum.saturating_add(len));

@@ -140,7 +140,7 @@ impl VkMaxwell3dSink {
                     let by_others = superseded_image_ids
                         .get(..superseded_by_others)
                         .unwrap_or_default();
-                    self.try_hand_over(next, target_keys, by_others, target, bus)?
+                    self.try_hand_over(next, target_keys, by_others, target, snapshots, bus)?
                 } else {
                     HandedOver::Refused("old_snapshots")
                 };

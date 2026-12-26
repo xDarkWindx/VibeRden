@@ -1264,8 +1264,11 @@ impl VkMaxwell3dSink {
             self.dirty_ssbos.restore_records(dirty);
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let diffs = match self.finish_worker_reply(reply_rx.recv()) {
-            Ok(diffs) => diffs,
+        let worker::DirtySsbosReadback {
+            readbacks: diffs,
+            applied_overlay_patch_seq,
+        } = match self.finish_worker_reply(reply_rx.recv()) {
+            Ok(reply) => reply,
             Err(err) => {
                 self.dirty_ssbos.restore_records(dirty);
                 return Err(err);
@@ -1277,11 +1280,11 @@ impl VkMaxwell3dSink {
                 .iter()
                 .find(|(cid, _)| *cid == rec.content_id)
                 .map_or_else(Vec::new, |(_, s)| s.clone());
-            if !gpu_spans.is_empty() || rec.has_undelivered_overlays() {
-                for (_, data) in &gpu_spans {
-                    wb_bytes = wb_bytes.saturating_add(data.len() as u64);
-                }
-                let spans = merge_record_overlays(gpu_spans, rec);
+            for (_, data) in &gpu_spans {
+                wb_bytes = wb_bytes.saturating_add(data.len() as u64);
+            }
+            let spans = merge_record_overlays(gpu_spans, rec, applied_overlay_patch_seq);
+            if !spans.is_empty() {
                 if is_report_page_id(rec.content_id) {
                     for (offset, bytes) in &spans {
                         let va = rec.entry_base.saturating_add(*offset as u64);

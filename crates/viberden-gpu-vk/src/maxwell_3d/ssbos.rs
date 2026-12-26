@@ -357,6 +357,9 @@ pub(crate) struct ResidentSsboBuffers {
     /// `(content_id, overlay_patch_seq)` pairs whose `ResidentSsboUpdate::Patch` copies have been
     /// recorded into the batch and are ready to be acknowledged in `DirtySsboIndex`.
     applied_overlay_patches: Vec<(u64, u64)>,
+    /// Highest global `overlay_patch_seq` whose `ResidentSsboUpdate::Patch` has been recorded into
+    /// a command buffer (or dropped because the target buffer was already evicted).
+    last_applied_overlay_patch_seq: u64,
     total_bytes: u64,
     seq: u64,
 }
@@ -1303,6 +1306,13 @@ impl Maxwell3dVkSession {
         std::mem::take(&mut self.resident_ssbos.applied_overlay_patches)
     }
 
+    /// Returns the highest global `overlay_patch_seq` whose `Patch` has already been applied to
+    /// resident SSBOs before any subsequent readback on this session.
+    #[must_use]
+    pub(crate) const fn last_applied_overlay_patch_seq(&self) -> u64 {
+        self.resident_ssbos.last_applied_overlay_patch_seq
+    }
+
     /// Stages updates of resident buffers and records their copies in the same step.
     ///
     /// The staged bytes live in the upload arena of the batch being recorded, and that starts
@@ -1336,6 +1346,12 @@ impl Maxwell3dVkSession {
             Self::record_ssbo_patch_copies(&dev, cb, &copies, buffer_writers(&self.device_limits));
         }
         if !staged_overlay_acks.is_empty() {
+            for &(_, patch_seq) in &staged_overlay_acks {
+                self.resident_ssbos.last_applied_overlay_patch_seq = self
+                    .resident_ssbos
+                    .last_applied_overlay_patch_seq
+                    .max(patch_seq);
+            }
             self.resident_ssbos
                 .applied_overlay_patches
                 .extend(staged_overlay_acks);

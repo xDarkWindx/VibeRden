@@ -715,8 +715,11 @@ impl VkMaxwell3dLandHandle {
             self.dirty_ssbos.restore_records(matched);
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let diffs = match reply_rx.recv() {
-            Ok(Ok(diffs)) => diffs,
+        let super::worker::DirtySsbosReadback {
+            readbacks: diffs,
+            applied_overlay_patch_seq,
+        } = match reply_rx.recv() {
+            Ok(Ok(reply)) => reply,
             Ok(Err(err)) => {
                 self.dirty_ssbos.restore_records(matched);
                 return Err(vk_err_to_exec_err(&err));
@@ -733,7 +736,7 @@ impl VkMaxwell3dLandHandle {
                 .iter()
                 .find(|(cid, _)| *cid == rec.content_id)
                 .map_or_else(Vec::new, |(_, s)| s.clone());
-            let spans = merge_record_overlays(gpu_spans, rec);
+            let spans = merge_record_overlays(gpu_spans, rec, applied_overlay_patch_seq);
             out.push((
                 ssbo_producer_id(rec.content_id),
                 rec.entry_base,

@@ -239,7 +239,6 @@ pub(super) struct DirtySsboRecord {
     /// yet acknowledged applying. Kept until delivery so neither early landings nor interleaving
     /// synchronous landings can overwrite CPU bytes in guest RAM.
     pub(super) in_flight_overlays: VecDeque<(u64, OverlayRuns)>,
-    next_overlay_patch_seq: u64,
     /// Landings that took a part of it since the last write.
     parts_taken: u32,
     /// `true` while `HostMemory` tracks the full 4 KiB page for this ZPass report owner.
@@ -281,7 +280,6 @@ impl DirtySsboRecord {
             exact_phys_ranges: OnceCell::new(),
             pending_overlays: OverlayRuns::default(),
             in_flight_overlays: VecDeque::new(),
-            next_overlay_patch_seq: 0,
             parts_taken: 0,
             whole_page_registered: false,
             write_bounded: true,
@@ -301,7 +299,6 @@ impl DirtySsboRecord {
         part.block_overlays = self.block_overlays;
         part.parts_taken = self.parts_taken;
         part.write_bounded = self.write_bounded;
-        part.next_overlay_patch_seq = self.next_overlay_patch_seq;
         part.pending_overlays = self.pending_overlays.on_spans(spans);
         for (seq, runs) in &self.in_flight_overlays {
             let clipped = runs.on_spans(spans);
@@ -328,17 +325,18 @@ impl DirtySsboRecord {
         )
     }
 
-    /// Moves `pending_overlays` into `in_flight_overlays` tagged with a fresh monotonic
-    /// `patch_seq`, returning `(patch_seq, owned_patches)` for `ResidentSsboUpdate::Patch`.
-    pub(super) fn take_pending_overlays_in_flight(&mut self) -> Option<(u64, Vec<(u64, Vec<u8>)>)> {
+    /// Moves `pending_overlays` into `in_flight_overlays` tagged with caller-supplied global
+    /// monotonic `patch_seq`, returning owned `(offset, bytes)` pairs for `ResidentSsboUpdate::Patch`.
+    pub(super) fn take_pending_overlays_in_flight(
+        &mut self,
+        patch_seq: u64,
+    ) -> Option<Vec<(u64, Vec<u8>)>> {
         if self.pending_overlays.is_empty() {
             return None;
         }
-        self.next_overlay_patch_seq = self.next_overlay_patch_seq.wrapping_add(1).max(1);
-        let patch_seq = self.next_overlay_patch_seq;
         let taken = std::mem::take(&mut self.pending_overlays);
         self.in_flight_overlays.push_back((patch_seq, taken.clone()));
-        Some((patch_seq, taken.into_owned_pairs()))
+        Some(taken.into_owned_pairs())
     }
 
     /// Drops all in-flight overlay batches up to and including `ack_seq`.
@@ -879,9 +877,6 @@ impl DirtyRecords {
             for item in record.in_flight_overlays.into_iter().rev() {
                 there.in_flight_overlays.push_front(item);
             }
-            there.next_overlay_patch_seq = there
-                .next_overlay_patch_seq
-                .max(record.next_overlay_patch_seq);
         }
     }
 

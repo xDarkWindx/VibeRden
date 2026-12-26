@@ -5164,6 +5164,7 @@ struct CliGpuExecDiagnostics {
     rblit_shapes: Vec<(String, u64)>,
     ssbo_ptr_overlaps: Vec<((u64, u64, bool), u64)>,
     overlay_targets: Vec<((u64, bool), u64)>,
+    early_land_blocked_in_flight_overlay: u64,
     zpass_narrowed: u64,
     zpass_narrow_counts: (u64, u64, u64),
     cbuf_diag: viberden_gpu_vk::CbufCacheDiag,
@@ -5304,6 +5305,7 @@ impl CliGpuExecDiagnostics {
         self.rblit_shapes = sink_3d.rblit_shapes(8);
         self.ssbo_ptr_overlaps = sink_3d.ssbo_ptr_overlaps(8);
         self.overlay_targets = sink_3d.overlay_targets(8);
+        self.early_land_blocked_in_flight_overlay = sink_3d.early_land_blocked_in_flight_overlay();
         self.zpass_narrowed = sink_3d.zpass_narrowed();
         self.zpass_narrow_counts = sink_3d.zpass_narrow_counts();
         self.cbuf_diag = sink_3d.cbuf_diag();
@@ -19878,6 +19880,7 @@ fn finish_run_session_artifacts(
             ))?;
         }
         if vk_perf.early_land_batches != 0
+            || summary.gpu_exec_diag.early_land_blocked_in_flight_overlay != 0
             || vk_perf.cbuf_memo_hits != 0
             || vk_perf.cbuf_memo_misses != 0
             || vk_perf.geom_memo_hits != 0
@@ -19891,9 +19894,10 @@ fn finish_run_session_artifacts(
             || vk_perf.resolve_tic_calls != 0
         {
             writer.write_config_line(&format!(
-                "[Stop] memo_diag: early_land={}/{} cbuf={}/{} geom={}/{} draw_ssbo={}/{} tex_memo=hit:{} abs:{} base:{} surf:{} ssbo:{} coh:{} slow_res:{} slow_coh:{} fast_res={}/{} fast_stat=hit:{} ep:{} ssbo:{} fp:{} dirty:{} resolve_tic={}",
+                "[Stop] memo_diag: early_land={}/{} early_land_blk_ovl={} cbuf={}/{} geom={}/{} draw_ssbo={}/{} tex_memo=hit:{} abs:{} base:{} surf:{} ssbo:{} coh:{} slow_res:{} slow_coh:{} fast_res={}/{} fast_stat=hit:{} ep:{} ssbo:{} fp:{} dirty:{} resolve_tic={}",
                 vk_perf.early_land_batches,
                 vk_perf.early_land_items,
+                summary.gpu_exec_diag.early_land_blocked_in_flight_overlay,
                 vk_perf.cbuf_memo_hits,
                 vk_perf.cbuf_memo_misses,
                 vk_perf.geom_memo_hits,

@@ -712,6 +712,14 @@ pub(super) enum ZPassMsg {
     Read(ChannelHandle, SyncSender<Result<u64, VkBackendError>>),
 }
 
+/// Reply to [`WorkerMsg::ReadbackDirtySsbos`], pairing readback spans with the highest global
+/// `overlay_patch_seq` whose `ResidentSsboUpdate::Patch` had already been applied to resident
+/// buffers before the readback copy ran.
+pub(super) struct DirtySsbosReadback {
+    pub(super) readbacks: Vec<SsboReadback>,
+    pub(super) applied_overlay_patch_seq: u64,
+}
+
 pub(super) enum WorkerMsg {
     QueryDeviceCaps {
         target: ActiveSessionKey,
@@ -848,7 +856,7 @@ pub(super) enum WorkerMsg {
     ReadbackDirtySsbos {
         /// All that the GPU wrote if there are none.
         parts: Option<Vec<SsboPart>>,
-        reply: SyncSender<Result<Vec<SsboReadback>, VkBackendError>>,
+        reply: SyncSender<Result<DirtySsbosReadback, VkBackendError>>,
     },
     /// Lands these parts as soon as the GPU wrote them, unless somebody writes to them again. Replies
     /// after that.
@@ -2445,7 +2453,7 @@ impl WorkerState {
     fn handle_readback_dirty_ssbos(
         &mut self,
         parts: Option<Vec<SsboPart>>,
-    ) -> Result<Vec<SsboReadback>, VkBackendError> {
+    ) -> Result<DirtySsbosReadback, VkBackendError> {
         let all = parts.is_none();
         let is_report = |part: &SsboPart| is_report_page_id(part.content_id);
         let (reports, ssbos): (Vec<_>, Vec<_>) =
@@ -2465,8 +2473,15 @@ impl WorkerState {
                 None => self.zpass_without_session.take_pages(ids),
             });
         }
+        let applied_overlay_patch_seq = self
+            .session
+            .as_ref()
+            .map_or(0, Maxwell3dVkSession::last_applied_overlay_patch_seq);
         self.sync_resident_batch_flushes();
-        Ok(out)
+        Ok(DirtySsbosReadback {
+            readbacks: out,
+            applied_overlay_patch_seq,
+        })
     }
 
     fn land_ssbos_early(&mut self, parts: Vec<SsboPart>) -> Result<(), VkBackendError> {
@@ -2595,8 +2610,7 @@ impl WorkerState {
             && (self.session.as_ref()).is_some_and(Maxwell3dVkSession::has_zpass_reports_coming)
     }
 
-    /// Brings the reports that the GPU finished to memory: whoever reads them there, the guest or a
-    /// condition of the stream, does not come here for them.
+    /// Acknowledges recorded overlay `Patch` copies on `DirtySsboIndex`.
     fn ack_applied_overlay_patches(&mut self) {
         if let Some(session) = self.session.as_mut() {
             let acked = session.take_applied_overlay_patches();
@@ -2606,6 +2620,8 @@ impl WorkerState {
         }
     }
 
+    /// Brings the reports that the GPU finished to memory: whoever reads them there, the guest or a
+    /// condition of the stream, does not come here for them.
     fn land_ready_early_copies_batched(&mut self) {
         self.ack_applied_overlay_patches();
         let want_ssbos = self.has_unlanded_eager_ssbos();

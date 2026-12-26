@@ -614,6 +614,12 @@ impl SessionCoherenceGate {
         self.inner.lock().map_err(|_| HostMemoryError::GatePoisoned)
     }
 
+    /// Returns `true` when the gate mutex has been poisoned by a panic.
+    #[must_use]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned()
+    }
+
     /// Returns `true` when the gate mutex is currently uncontested/unlocked.
     #[must_use]
     pub fn try_lock_is_free(&self) -> bool {

@@ -8075,3 +8075,38 @@ fn inline_batch_bumps_each_region_epoch_once_after_writes() {
         b3
     );
 }
+
+#[test]
+fn drain_write_log_skips_lock_when_empty_and_still_detects_poisoned_gate() {
+    let config = small_config(8, 4, 16, 2);
+    let host = std::sync::Arc::new(
+        HostMemory::new(config, FlatGuestMap::new(), NoopProducerLander).unwrap(),
+    );
+    let writer = WriterId::CpuCore(0);
+    host.register_writer(writer).unwrap();
+
+    // Initially empty fast path.
+    let empty = host.drain_write_log(|_| ControlFlow::Continue(())).unwrap();
+    assert_eq!(empty.entries_drained, 0);
+
+    // Push before discard=true still drains once, then returns to empty fast path.
+    host.write_physical_bytes(GuestPAddr::new(PAGE), &[1, 2, 3, 4], writer)
+        .unwrap();
+    host.set_write_log_discard(true);
+    let drained = host.drain_write_log(|_| ControlFlow::Continue(())).unwrap();
+    assert_eq!(drained.entries_drained, 1);
+    let empty2 = host.drain_write_log(|_| ControlFlow::Continue(())).unwrap();
+    assert_eq!(empty2.entries_drained, 0);
+
+    // Poisoning the gate while `write_log_non_empty == false` must still surface `GatePoisoned`.
+    let host_clone = std::sync::Arc::clone(&host);
+    let _ = std::thread::spawn(move || {
+        let _guard = host_clone.lock_gate().unwrap();
+        panic!("intentional poison test");
+    })
+    .join();
+    assert!(matches!(
+        host.drain_write_log(|_| ControlFlow::Continue(())),
+        Err(HostMemoryError::GatePoisoned)
+    ));
+}

@@ -1223,6 +1223,7 @@ pub struct HostMemory<T, L> {
     /// When `true` (single-host non-verify runs), skips enqueuing `CpuWriteLogBank` entries while
     /// preserving writer registration validation and all coherence/epoch updates.
     write_log_discard: AtomicBool,
+    write_log_non_empty: AtomicBool,
     /// When `true` (`cpu_accuracy=fast` with inline fastmem exclusives), Dynarmic's own
     /// `ExclusiveMonitor` has already verified and cleared the exclusive reservation before
     /// invoking `MemoryWriteExclusive*` fallback callbacks on protected pages; perform a direct
@@ -1265,7 +1266,7 @@ pub struct HostMemory<T, L> {
 /// RAII wrapper around the `SessionCoherenceGate` guard guaranteeing that any dirty
 /// [`PageLedger::packed_page_stamp`] ranges are flushed to `page_stamp_mirror` before releasing
 /// the lock, even on early returns.
-struct GateGuard<'a> {
+pub(crate) struct GateGuard<'a> {
     guard: MutexGuard<'a, CoherenceState>,
     page_stamp_mirror: &'a [AtomicU64],
 }
@@ -1476,6 +1477,7 @@ impl<T, L> HostMemory<T, L> {
             preparer: OnceLock::new(),
             producer_cpu_write_overlay: AtomicBool::new(false),
             write_log_discard: AtomicBool::new(false),
+            write_log_non_empty: AtomicBool::new(false),
             fastmem_inline_exclusives: AtomicBool::new(false),
             producer_write_lands: AtomicU64::new(0),
             producer_read_lands: AtomicU64::new(0),
@@ -2198,8 +2200,19 @@ impl<T, L> HostMemory<T, L> {
     where
         F: FnMut(WriteLogEntry) -> ControlFlow<()>,
     {
+        if !self.write_log_non_empty.load(Ordering::Acquire) {
+            if self.gate.is_poisoned() {
+                self.gate_poison_errors.fetch_add(1, Ordering::Relaxed);
+                return Err(HostMemoryError::GatePoisoned);
+            }
+            return Ok(DrainStats::default());
+        }
         let mut state = self.lock_gate()?;
-        Ok(state.write_log.drain_all_in_order(f))
+        let stats = state.write_log.drain_all_in_order(f);
+        if state.write_log.is_empty() {
+            self.write_log_non_empty.store(false, Ordering::Release);
+        }
+        Ok(stats)
     }
 
     /// Opens an exclusive SPSC [`HostMemoryAccessGuard`] for `writer` (`09563d63`).
@@ -3838,6 +3851,7 @@ impl<T, L> HostMemory<T, L> {
             let _ = state
                 .write_log
                 .push(writer, paddr, len, latest_content_epoch);
+            self.write_log_non_empty.store(true, Ordering::Release);
         }
         Ok(Some(true))
     }
@@ -4068,6 +4082,7 @@ impl<T, L> HostMemory<T, L> {
                 let _ = state
                     .write_log
                     .push(origin, paddr, len, latest_content_epoch);
+                self.write_log_non_empty.store(true, Ordering::Release);
             }
             if let Some(out) = out_dirty_indices.as_deref_mut()
                 && let Some(slot) = out.get_mut(dirty_pos)
@@ -4180,7 +4195,7 @@ impl<T, L> HostMemory<T, L> {
         Ok(Some(dirty_count))
     }
 
-    fn lock_gate(&self) -> Result<GateGuard<'_>, HostMemoryError> {
+    pub(crate) fn lock_gate(&self) -> Result<GateGuard<'_>, HostMemoryError> {
         let guard = self.gate.lock_state().inspect_err(|_| {
             self.gate_poison_errors.fetch_add(1, Ordering::Relaxed);
         })?;
@@ -4437,6 +4452,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 state
                     .write_log
                     .push(writer, paddr, len, latest_content_epoch)?;
+                self.write_log_non_empty.store(true, Ordering::Release);
             }
             return Ok(());
         }
@@ -4530,6 +4546,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 state
                     .write_log
                     .push(writer, paddr, len, latest_content_epoch)?;
+                self.write_log_non_empty.store(true, Ordering::Release);
             }
             return Ok(());
         }
@@ -5318,6 +5335,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 .write_log
                 .push(writer, seg.paddr, seg.len, latest_content_epoch)
                 .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+            self.write_log_non_empty.store(true, Ordering::Release);
         }
         Ok(Ok(prev))
     }
@@ -5457,6 +5475,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     .write_log
                     .push(writer, seg.paddr, seg.len, latest_content_epoch)
                     .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+                self.write_log_non_empty.store(true, Ordering::Release);
             }
         }
         Ok(())
@@ -5613,6 +5632,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     .write_log
                     .push(writer, seg.paddr, seg.len, latest_content_epoch)
                     .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+                self.write_log_non_empty.store(true, Ordering::Release);
             }
         }
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);

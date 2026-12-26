@@ -303,6 +303,12 @@ impl CpuWriteLogBank {
         self.queues.len()
     }
 
+    /// Returns `true` when every registered writer queue is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queues.values().all(|q| q.is_empty())
+    }
+
     /// Returns the peak number of concurrently registered writers.
     #[must_use]
     pub const fn high_water_writers(&self) -> usize {

@@ -864,10 +864,16 @@ where
             }
 
             // Host timer & observer loop runs on the calling thread (`viberden-timer` role).
-            // Waits on its own `timer_cv` (signaled only on terminal stop/error).
+            // Keeps `shared` locked across `timer_cv.wait_timeout` and runs `on_drain_write_log` /
+            // `on_observer` at `tick_interval` cadence instead of on every async GPU wakeup.
+            const MAX_COALESCED_GPU_POLLS: u32 = 4;
             let tick_interval = Duration::from_millis(1);
+            let mut last_observer_poll = Instant::now()
+                .checked_sub(tick_interval)
+                .unwrap_or_else(Instant::now);
+            let mut coalesced_gpu_polls = 0u32;
+            let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
-                let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 if st.stop_reason.is_some() || st.fatal_error.is_some() {
                     break;
                 }
@@ -903,13 +909,9 @@ where
                     st2.snapshot_request = false;
                     st2.publish_snapshot();
                     st = st2;
+                    coalesced_gpu_polls = 0;
                 }
 
-                let progress = RunnerQuantumProgress {
-                    total_steps: st.total_steps,
-                    total_ticks: st.kernel.system_tick(),
-                    svc_breaks: u64::try_from(st.kernel.break_events().len()).unwrap_or(u64::MAX),
-                };
                 if let Some(limit) = st.max_steps
                     && st.total_steps >= limit
                 {
@@ -917,43 +919,69 @@ where
                     wakes.wake(&mut st);
                     break;
                 }
-                drop(st);
 
-                if let Err(err) = on_drain_write_log() {
-                    drain_error = Some(err);
-                    let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.set_stop(StopReason::QuitRequested, &interrupts);
-                    wakes.wake(&mut st);
-                    break;
-                }
-                if on_observer(progress) {
-                    let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.set_stop(StopReason::QuitRequested, &interrupts);
-                    wakes.wake(&mut st);
-                    break;
+                let now = Instant::now();
+                if now.saturating_duration_since(last_observer_poll) >= tick_interval {
+                    last_observer_poll = now;
+                    let progress = RunnerQuantumProgress {
+                        total_steps: st.total_steps,
+                        total_ticks: st.kernel.system_tick(),
+                        svc_breaks: u64::try_from(st.kernel.break_events().len())
+                            .unwrap_or(u64::MAX),
+                    };
+                    drop(st);
+                    coalesced_gpu_polls = 0;
+
+                    if let Err(err) = on_drain_write_log() {
+                        drain_error = Some(err);
+                        let mut st_stop = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        st_stop.set_stop(StopReason::QuitRequested, &interrupts);
+                        wakes.wake(&mut st_stop);
+                        st = st_stop;
+                        break;
+                    }
+                    if on_observer(progress) {
+                        let mut st_stop = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        st_stop.set_stop(StopReason::QuitRequested, &interrupts);
+                        wakes.wake(&mut st_stop);
+                        st = st_stop;
+                        break;
+                    }
+
+                    st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    if st.stop_reason.is_some() || st.fatal_error.is_some() {
+                        break;
+                    }
                 }
 
-                let st = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if st.stop_reason.is_some() || st.fatal_error.is_some() {
-                    break;
-                }
                 if st.ipc.has_unpolled_async_gpu_progress() {
+                    if coalesced_gpu_polls < MAX_COALESCED_GPU_POLLS {
+                        coalesced_gpu_polls = coalesced_gpu_polls.saturating_add(1);
+                        continue;
+                    }
+                    coalesced_gpu_polls = 0;
+                    drop(st);
+                    thread::yield_now();
+                    st = shared.lock().unwrap_or_else(PoisonError::into_inner);
                     continue;
                 }
-                let _ = timer_cv
-                    .wait_timeout(st, tick_interval)
+                let wait_dur = tick_interval
+                    .saturating_sub(last_observer_poll.elapsed())
+                    .max(Duration::from_micros(50));
+                let (guard, _) = timer_cv
+                    .wait_timeout(st, wait_dur)
                     .unwrap_or_else(PoisonError::into_inner);
+                st = guard;
+                coalesced_gpu_polls = 0;
             }
 
             // Ensure every worker thread receives STOP and exits cleanly before scope ends.
-            {
-                let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                st.ipc.set_async_gpu_wake_condvar(None);
-                for h in interrupts.iter() {
-                    h.request(InterruptMask::STOP);
-                }
-                wakes.wake(&mut st);
+            st.ipc.set_async_gpu_wake_condvar(None);
+            for h in interrupts.iter() {
+                h.request(InterruptMask::STOP);
             }
+            wakes.wake(&mut st);
+            drop(st);
             for handle in handles {
                 let _ = handle.join();
             }

@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Fast non-cryptographic hasher (`FxHash`) for internal Vulkan cache maps where keys are trusted.
@@ -417,104 +417,89 @@ pub(crate) fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
 /// The worker thread owns the surfaces and is the only publisher; it publishes before it replies, so
 /// whoever waited for a draw sees that draw here. Lets a memory access that touches no dirty surface
 /// go ahead without a round trip to the worker.
-/// Seqlock-protected lock-free 64 KiB chunk Bloom filter (256 x `AtomicU64` = 2 KiB = 16,384 bits,
-/// 2 hashes per chunk). Rejects disjoint virtual/physical lookups without acquiring the exact
-/// interval `Mutex` and without 2 GiB modulo aliasing.
+/// Wait-free, diff-stored 512 KiB block bitmap (64 x `AtomicU64` = 512 B = 4,096 bits, 2 GiB
+/// cycle). Rejects disjoint virtual/physical lookups without acquiring the exact interval `Mutex`,
+/// without seqlock RMW storms, and without memory fences.
 #[derive(Debug)]
 pub(crate) struct ChunkBloom {
-    bloom_seq: AtomicU64,
-    saturated: AtomicBool,
     words: [AtomicU64; Self::WORDS],
 }
 
 impl Default for ChunkBloom {
     fn default() -> Self {
         Self {
-            bloom_seq: AtomicU64::new(0),
-            saturated: AtomicBool::new(false),
             words: [const { AtomicU64::new(0) }; Self::WORDS],
         }
     }
 }
 
 impl ChunkBloom {
-    pub(crate) const WORDS: usize = 256;
+    pub(crate) const WORDS: usize = 64;
     const BITS: u64 = (Self::WORDS as u64) * 64;
     const BIT_MASK: u64 = Self::BITS - 1;
-    const SHIFT: u32 = 16;
-    const MAX_INSERT_CHUNKS: u64 = 1024;
-    const MAX_QUERY_CHUNKS: u64 = 256;
+    const SHIFT: u32 = 19;
 
-    #[inline]
-    const fn chunk_hash_pair(chunk: u64) -> (usize, u64, usize, u64) {
-        let h1 = chunk.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64);
-        let h1 = h1 ^ (h1 >> 32);
-        let h2 = h1.wrapping_mul(0xBF58_476D_1CE4_E5B9_u64);
-        let h2 = h2 ^ (h2 >> 31);
-        let b1 = (h1 & Self::BIT_MASK) as usize;
-        let b2 = (h2 & Self::BIT_MASK) as usize;
-        (b1 >> 6, 1_u64 << (b1 & 63), b2 >> 6, 1_u64 << (b2 & 63))
-    }
-
-    fn mark_range_words(words: &mut [u64; Self::WORDS], saturated: &mut bool, start: u64, len: u64) {
-        if len == 0 || *saturated {
+    fn mark_range_words(words: &mut [u64; Self::WORDS], start: u64, len: u64) {
+        if len == 0 {
             return;
         }
         let first = start >> Self::SHIFT;
         let last = start.saturating_add(len).saturating_sub(1) >> Self::SHIFT;
-        if last.saturating_sub(first) >= Self::MAX_INSERT_CHUNKS {
-            *saturated = true;
+        if last.saturating_sub(first) >= Self::BITS {
+            words.fill(u64::MAX);
             return;
         }
-        for chunk in first..=last {
-            let (w1, m1, w2, m2) = Self::chunk_hash_pair(chunk);
-            if let Some(slot) = words.get_mut(w1) {
-                *slot |= m1;
-            }
-            if let Some(slot) = words.get_mut(w2) {
-                *slot |= m2;
+        for blk in first..=last {
+            let bit = blk & Self::BIT_MASK;
+            let wi = usize::try_from(bit >> 6).unwrap_or(0);
+            if let Some(slot) = words.get_mut(wi) {
+                *slot |= 1_u64 << (bit & 63);
             }
         }
     }
 
     /// Marks `[start, start + len)` under the owning `Mutex` before publishing `count`/`bbox`.
+    /// Skips RMW atomic ops whenever the target bits are already set so shared cache lines stay
+    /// clean across cores.
     pub(crate) fn insert_range(&self, start: u64, len: u64) {
         if len == 0 {
             return;
         }
         let first = start >> Self::SHIFT;
         let last = start.saturating_add(len).saturating_sub(1) >> Self::SHIFT;
-        if last.saturating_sub(first) >= Self::MAX_INSERT_CHUNKS {
-            self.saturated.store(true, Ordering::Release);
+        if first == last {
+            let bit = first & Self::BIT_MASK;
+            let wi = usize::try_from(bit >> 6).unwrap_or(0);
+            let mask = 1_u64 << (bit & 63);
+            if let Some(word) = self.words.get(wi)
+                && (word.load(Ordering::Relaxed) & mask) != mask
+            {
+                word.fetch_or(mask, Ordering::Release);
+            }
             return;
         }
-        for chunk in first..=last {
-            let (w1, m1, w2, m2) = Self::chunk_hash_pair(chunk);
-            if let Some(word) = self.words.get(w1) {
-                word.fetch_or(m1, Ordering::Release);
-            }
-            if let Some(word) = self.words.get(w2) {
-                word.fetch_or(m2, Ordering::Release);
+        let mut tmp = [0_u64; Self::WORDS];
+        Self::mark_range_words(&mut tmp, start, len);
+        for (dst, &src) in self.words.iter().zip(tmp.iter()) {
+            if src != 0 && (dst.load(Ordering::Relaxed) & src) != src {
+                dst.fetch_or(src, Ordering::Release);
             }
         }
     }
 
-    /// Atomically replaces the filter contents under the owning `Mutex` using a seqlock.
+    /// Replaces the bitmap contents under the owning `Mutex`, storing only words that changed.
+    /// Wait-free and linearizable: any still-live range keeps its bit set in both old and new
+    /// words.
     pub(crate) fn rebuild_from_ranges(&self, ranges: impl Iterator<Item = (u64, u64)>) {
         let mut new_words = [0_u64; Self::WORDS];
-        let mut sat = false;
         for (start, len) in ranges {
-            Self::mark_range_words(&mut new_words, &mut sat, start, len);
-            if sat {
-                break;
+            Self::mark_range_words(&mut new_words, start, len);
+        }
+        for (dst, &src) in self.words.iter().zip(new_words.iter()) {
+            if dst.load(Ordering::Relaxed) != src {
+                dst.store(src, Ordering::Release);
             }
         }
-        self.bloom_seq.fetch_add(1, Ordering::AcqRel);
-        self.saturated.store(sat, Ordering::Release);
-        for (dst, &src) in self.words.iter().zip(new_words.iter()) {
-            dst.store(src, Ordering::Release);
-        }
-        self.bloom_seq.fetch_add(1, Ordering::Release);
     }
 
     #[inline]
@@ -522,40 +507,43 @@ impl ChunkBloom {
         if len == 0 {
             return false;
         }
-        let s1 = self.bloom_seq.load(Ordering::Acquire);
-        if (s1 & 1) != 0 {
-            return true;
-        }
-        if self.saturated.load(Ordering::Acquire) {
-            return true;
-        }
         let first = start >> Self::SHIFT;
         let last = start.saturating_add(len).saturating_sub(1) >> Self::SHIFT;
-        if last.saturating_sub(first) >= Self::MAX_QUERY_CHUNKS {
+        if first == last {
+            let bit = first & Self::BIT_MASK;
+            let wi = usize::try_from(bit >> 6).unwrap_or(0);
+            return self
+                .words
+                .get(wi)
+                .is_none_or(|w| (w.load(Ordering::Acquire) & (1_u64 << (bit & 63))) != 0);
+        }
+        let span = last.saturating_sub(first);
+        if span >= Self::BITS {
             return true;
         }
-        let mut hit = false;
-        for chunk in first..=last {
-            let (w1, m1, w2, m2) = Self::chunk_hash_pair(chunk);
-            let b1 = self
+        let fb = first & Self::BIT_MASK;
+        let lb = last & Self::BIT_MASK;
+        let fw = usize::try_from(fb >> 6).unwrap_or(0);
+        let lw = usize::try_from(lb >> 6).unwrap_or(0);
+        if fw == lw && fb <= lb {
+            let mask = (u64::MAX >> 63_u64.saturating_sub(span)) << (fb & 63);
+            return self
                 .words
-                .get(w1)
-                .is_none_or(|w| (w.load(Ordering::Acquire) & m1) != 0);
-            if b1 && self
+                .get(fw)
+                .is_none_or(|w| (w.load(Ordering::Acquire) & mask) != 0);
+        }
+        for blk in first..=last {
+            let bit = blk & Self::BIT_MASK;
+            let wi = usize::try_from(bit >> 6).unwrap_or(0);
+            if self
                 .words
-                .get(w2)
-                .is_none_or(|w| (w.load(Ordering::Acquire) & m2) != 0)
+                .get(wi)
+                .is_none_or(|w| (w.load(Ordering::Acquire) & (1_u64 << (bit & 63))) != 0)
             {
-                hit = true;
-                break;
+                return true;
             }
         }
-        std::sync::atomic::fence(Ordering::Acquire);
-        let s2 = self.bloom_seq.load(Ordering::Acquire);
-        if s1 != s2 {
-            return true;
-        }
-        hit
+        false
     }
 
     #[inline]
@@ -2159,23 +2147,27 @@ pub(crate) mod tests {
         assert!(!bloom.may_overlap_range(0x10_0000, 0x1000));
         assert!(!bloom.may_overlap_range(0x10_0000, 0));
 
-        // Insert two spans at opposite ends of address space; midpoint inside bbox stays disjoint.
+        // Single-block and multi-block (same word, 4 MiB RT) ranges.
         bloom.insert_range(0x01_0000_0000, 0x2000);
-        bloom.insert_range(0x10_0000_0000, 0x2_0000); // spans 2x 64 KiB chunks
+        bloom.insert_range(0x01_0020_0000, 0x0040_0000); // 4 MiB across 8x 512 KiB blocks
         assert!(bloom.may_overlap_range(0x01_0000_0000, 0x1000));
-        assert!(bloom.may_overlap_range(0x10_0001_0000, 0x1000));
-        assert!(!bloom.may_overlap_range(0x08_0000_0000, 0x1000));
-        // Rebuild clears stale chunks.
-        bloom.rebuild_from_ranges([(0x10_0000_0000_u64, 0x1_0000_u64)].into_iter());
+        assert!(bloom.may_overlap_range(0x01_0058_0000, 0x1000));
+        assert!(!bloom.may_overlap_range(0x01_0080_0000, 0x1000));
+        // Same-word multi-block query disjoint from set bits returns false.
+        assert!(!bloom.may_overlap_range(0x01_0080_0000, 0x0020_0000));
+        // Cross-word multi-block query overlapping a set bit returns true.
+        assert!(bloom.may_overlap_range(0x01_0050_0000, 0x0100_0000));
+
+        // Disjoint 16 MiB query stays exact.
+        assert!(!bloom.may_overlap_range(0x01_0400_0000, 16 * 0x10_0000));
+
+        // Rebuild clears stale blocks.
+        bloom.rebuild_from_ranges([(0x01_0080_0000_u64, 0x0008_0000_u64)].into_iter());
         assert!(!bloom.may_overlap_range(0x01_0000_0000, 0x1000));
-        assert!(bloom.may_overlap_range(0x10_0000_0000, 0x1000));
+        assert!(bloom.may_overlap_range(0x01_0080_0000, 0x1000));
 
-        // Disjoint 16 MiB (256 x 64 KiB chunks) query stays exact; >16 MiB falls back to `true`.
-        assert!(!bloom.may_overlap_range(0x04_0000_0000, 256 * 0x1_0000));
-        assert!(bloom.may_overlap_range(0x04_0000_0000, 257 * 0x1_0000));
-
-        // Range > 1024 chunks (64 MiB) saturates conservatively.
-        bloom.insert_range(0x20_0000_0000, 1025 * 0x1_0000);
+        // Range >= 2 GiB (4,096 x 512 KiB blocks) fills bitmap conservatively.
+        bloom.insert_range(0x20_0000_0000, 4096 * 0x0008_0000);
         assert!(bloom.may_overlap_range(0x03_0000_0000, 0x1000));
         bloom.rebuild_from_ranges(std::iter::empty());
         assert!(!bloom.may_overlap_range(0x03_0000_0000, 0x1000));

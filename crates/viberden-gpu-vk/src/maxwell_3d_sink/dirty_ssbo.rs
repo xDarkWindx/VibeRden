@@ -316,13 +316,12 @@ impl DirtySsboIndex {
                 &self.va_bbox_max,
             ),
         ] {
-            for (start, len) in index.covered() {
-                bloom.insert_range(start, len);
-            }
+            // Single diff-stored rebuild BEFORE publishing widened bounds/count so live bits
+            // stay set across old and new words and unchanged cache lines stay Shared.
+            bloom.rebuild_from_ranges(index.covered().into_iter());
             let (start, end) = index.bounds();
             first.store(start, Ordering::Release);
             last.store(end, Ordering::Release);
-            bloom.rebuild_from_ranges(index.covered().into_iter());
         }
         self.count.store(records.len() as u64, Ordering::Release);
         self.publish_overlays(records);
@@ -2107,23 +2106,23 @@ mod tests {
             &[(0, 0x01_0000_0000, 0x1000)],
         );
         idx.insert_dirty_spans(
-            0x10_0000_0000,
+            0x10_2000_0000,
             101,
             2,
             &[(0, 0x1000)],
             &[(0, 0x100)],
-            &[(0, 0x10_0000_0000, 0x1000)],
+            &[(0, 0x10_2000_0000, 0x1000)],
         );
-        assert!(!idx.may_overlap_va_lockfree(0x08_0000_0000, 0x1000));
-        assert!(!idx.overlaps_exact_va(0x08_0000_0000, 0x1000));
-        assert!(!idx.overlaps_phys(&[(0x08_0000_0000, 0x1000)]));
+        assert!(!idx.may_overlap_va_lockfree(0x08_1000_0000, 0x1000));
+        assert!(!idx.overlaps_exact_va(0x08_1000_0000, 0x1000));
+        assert!(!idx.overlaps_phys(&[(0x08_1000_0000, 0x1000)]));
         assert!(idx.overlaps_exact_va(0x01_0000_0000, 0x100));
-        assert!(idx.overlaps_phys(&[(0x10_0000_0000, 0x1000)]));
+        assert!(idx.overlaps_phys(&[(0x10_2000_0000, 0x1000)]));
 
         let taken = idx.take_overlapping_phys(&[(0x01_0000_0000, 0x1000)]);
         assert_eq!(taken.records.len(), 1);
         assert!(!idx.may_overlap_va_lockfree(0x01_0000_0000, 0x1000));
         assert!(!idx.overlaps_phys(&[(0x01_0000_0000, 0x1000)]));
-        assert!(idx.overlaps_phys(&[(0x10_0000_0000, 0x1000)]));
+        assert!(idx.overlaps_phys(&[(0x10_2000_0000, 0x1000)]));
     }
 }

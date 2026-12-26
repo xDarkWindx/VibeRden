@@ -18952,6 +18952,47 @@ fn finish_run_session_artifacts(
                 vk_perf.format_vk_submits_by_cause(),
             ))?;
         }
+        if vk_perf.early_land_batches != 0
+            || vk_perf.cbuf_memo_hits != 0
+            || vk_perf.cbuf_memo_misses != 0
+            || vk_perf.geom_memo_hits != 0
+            || vk_perf.geom_memo_misses != 0
+            || vk_perf.draw_ssbo_memo_hits != 0
+            || vk_perf.draw_ssbo_memo_misses != 0
+            || vk_perf.tex_memo_hits != 0
+            || vk_perf.tex_memo_miss_absent != 0
+            || vk_perf.fast_res_hits != 0
+            || vk_perf.fast_stat_hits != 0
+            || vk_perf.resolve_tic_calls != 0
+        {
+            writer.write_config_line(&format!(
+                "[Stop] memo_diag: early_land={}/{} cbuf={}/{} geom={}/{} draw_ssbo={}/{} tex_memo=hit:{} abs:{} base:{} surf:{} ssbo:{} coh:{} slow_res:{} slow_coh:{} fast_res={}/{} fast_stat=hit:{} ep:{} ssbo:{} fp:{} dirty:{} resolve_tic={}",
+                vk_perf.early_land_batches,
+                vk_perf.early_land_items,
+                vk_perf.cbuf_memo_hits,
+                vk_perf.cbuf_memo_misses,
+                vk_perf.geom_memo_hits,
+                vk_perf.geom_memo_misses,
+                vk_perf.draw_ssbo_memo_hits,
+                vk_perf.draw_ssbo_memo_misses,
+                vk_perf.tex_memo_hits,
+                vk_perf.tex_memo_miss_absent,
+                vk_perf.tex_memo_miss_base,
+                vk_perf.tex_memo_miss_surfaces,
+                vk_perf.tex_memo_miss_ssbo,
+                vk_perf.tex_memo_miss_coherent,
+                vk_perf.tex_memo_slow_res,
+                vk_perf.tex_memo_slow_coherent,
+                vk_perf.fast_res_hits,
+                vk_perf.fast_res_misses,
+                vk_perf.fast_stat_hits,
+                vk_perf.fast_stat_miss_epochs,
+                vk_perf.fast_stat_miss_ssbo,
+                vk_perf.fast_stat_miss_fp,
+                vk_perf.fast_stat_miss_dirty,
+                vk_perf.resolve_tic_calls,
+            ))?;
+        }
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Perf,
             viberden_policy::StatsLevel::Basic,

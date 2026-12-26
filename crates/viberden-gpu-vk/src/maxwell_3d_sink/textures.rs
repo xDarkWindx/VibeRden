@@ -101,6 +101,7 @@ pub(super) struct ResidentTexLookupCtx<'a> {
     pub(super) out_heap_mip_candidates: Vec<CachedHeapMipChainCandidate>,
     /// Places of the heap that stay empty while a surface is drawn over their memory.
     pub(super) out_covered: Vec<(u32, CoveredTexture)>,
+    pub(super) perf: Option<&'a crate::maxwell_3d::Vk3dPerfAtomics>,
 }
 
 impl ResidentTexLookupCtx<'_> {
@@ -861,6 +862,9 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                             bus,
                         );
                         if epochs_valid && fr.target == tex.target {
+                            if let Some(p) = rctx.perf {
+                                p.fast_res_hits.fetch_add(1, Ordering::Relaxed);
+                            }
                             if !fr.dirty_on_gpu {
                                 rctx.any_clean_resident_hit = true;
                             }
@@ -933,6 +937,9 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                         if !epochs_valid {
                             *fast_resident = None;
                         }
+                        if let Some(p) = rctx.perf {
+                            p.fast_res_misses.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     if !is_verify_mode
                         && !tex.query_only
@@ -954,6 +961,9 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                         true
                                     }));
                         if !epochs_ok {
+                            if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
+                                p.fast_stat_miss_epochs.fetch_add(1, Ordering::Relaxed);
+                            }
                             *fast_static = None;
                         } else if fs.target == tex.target
                             && !dirty_ssbos_ref
@@ -989,6 +999,9 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                 false
                             };
                             if fp_ok && dirty_ok {
+                                if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
+                                    p.fast_stat_hits.fetch_add(1, Ordering::Relaxed);
+                                }
                                 if let Some(we) = out_watched_epochs.as_deref_mut() {
                                     if we.all_regions_ok
                                         && !fs.region_epochs.append_unique_regions(we.regions)
@@ -1003,7 +1016,15 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                 d.sampler = sampler;
                                 out.push(d);
                                 continue;
+                            } else if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
+                                if !fp_ok {
+                                    p.fast_stat_miss_fp.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    p.fast_stat_miss_dirty.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
+                        } else if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
+                            p.fast_stat_miss_ssbo.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     let pre_words = *header_words;
@@ -1338,6 +1359,9 @@ pub(super) fn resolve_tic_texture(
     resident_ctx: Option<&mut ResidentTexLookupCtx<'_>>,
     last_vk_error: Option<&mut Option<String>>,
 ) -> Result<Option<DecodedTexture2d>, GpuExecError> {
+    if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
+        p.resolve_tic_calls.fetch_add(1, Ordering::Relaxed);
+    }
     let mut resident_ctx = resident_ctx;
     let mut last_vk_error = last_vk_error;
     let mut cache = cache;

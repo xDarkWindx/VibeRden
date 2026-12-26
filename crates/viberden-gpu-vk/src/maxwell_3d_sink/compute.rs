@@ -888,6 +888,7 @@ impl VkMaxwell3dSink {
                     out_heap_candidates: Vec::new(),
                     out_heap_mip_candidates: Vec::new(),
                     out_covered: Vec::new(),
+                    perf: Some(&self.perf),
                 },
                 made: (storage_images.iter())
                     .filter_map(|image| Some(image.promote.as_ref()?.key.clone()))

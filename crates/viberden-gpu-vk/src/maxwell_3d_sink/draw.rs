@@ -678,6 +678,7 @@ impl VkMaxwell3dSink {
             out_heap_candidates: Vec::new(),
             out_heap_mip_candidates: Vec::new(),
             out_covered: Vec::new(),
+            perf: Some(&self.perf),
         };
         let t_tex = self.perf.start_timer();
         let root_tables = cmd.native_root_tables.as_deref();
@@ -831,6 +832,7 @@ impl VkMaxwell3dSink {
                     true
                 } else {
                     // Otherwise some may be clean now that these numbers say nothing about.
+                    self.perf.tex_memo_slow_res.fetch_add(1, Ordering::Relaxed);
                     let are_same_surfaces = m.resident_bounds.iter().copied().all(untouched);
                     let pre_res_armed = bus.armed_invalidation_epoch();
                     let mut clean_res_stamps: Vec<&[(PageIndex, ContentEpoch)]> = Vec::new();
@@ -1073,6 +1075,9 @@ impl VkMaxwell3dSink {
                         m.submit_seq = self.submit_seq;
                         true
                     } else if m.desc_pages_volatile {
+                        self.perf
+                            .tex_memo_slow_coherent
+                            .fetch_add(1, Ordering::Relaxed);
                         let tex_ok = validate_tex_ok(m, &mut self.texture_cache, bus);
                         let desc_ok = m.desc_words_valid
                             && (((same_submit || cur_armed_tex.is_none())
@@ -1166,6 +1171,7 @@ impl VkMaxwell3dSink {
                     false
                 };
                 if coherent {
+                    self.perf.tex_memo_hits.fetch_add(1, Ordering::Relaxed);
                     m.last_used_draw = cur_draw_seq;
                     if allow_bank_arc && m.all_uploaded {
                         if !m.normal_textures.is_empty() {
@@ -1197,9 +1203,27 @@ impl VkMaxwell3dSink {
                     }
                     true
                 } else {
+                    if !base_key_ok {
+                        self.perf.tex_memo_miss_base.fetch_add(1, Ordering::Relaxed);
+                    } else if !surfaces_ok {
+                        self.perf
+                            .tex_memo_miss_surfaces
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else if !ssbo_clean {
+                        self.perf.tex_memo_miss_ssbo.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.perf
+                            .tex_memo_miss_coherent
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     false
                 }
             } else {
+                if !is_verify_mode && shader_key_opt.is_some() {
+                    self.perf
+                        .tex_memo_miss_absent
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 false
             };
             if memo_hit {

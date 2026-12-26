@@ -11365,6 +11365,35 @@ fn format_code_stats_line(stats: &CodeStats) -> Option<String> {
     })
 }
 
+fn format_hos_lock_stats_line(stats: &viberden_hos::MultiCoreLockStats) -> Option<String> {
+    (stats.total_acquires() > 0).then(|| {
+        let ms = |ns: u64| ns as f64 / 1_000_000.0;
+        format!(
+            "hos_lock: q={}/{}/{:.1}ms svc={}/{}/{:.1}ms irq={}/{}/{:.1}ms ent={}/{}/{:.1}ms tmr={}/{}/{:.1}ms oth={}/{}/{:.1}ms q_safety={} q_tick_sw={}",
+            stats.quantum.acquires,
+            stats.quantum.contended,
+            ms(stats.quantum.wait_ns),
+            stats.svc.acquires,
+            stats.svc.contended,
+            ms(stats.svc.wait_ns),
+            stats.interrupt.acquires,
+            stats.interrupt.contended,
+            ms(stats.interrupt.wait_ns),
+            stats.entry.acquires,
+            stats.entry.contended,
+            ms(stats.entry.wait_ns),
+            stats.timer.acquires,
+            stats.timer.contended,
+            ms(stats.timer.wait_ns),
+            stats.other.acquires,
+            stats.other.contended,
+            ms(stats.other.wait_ns),
+            stats.quantum_safety_catches,
+            stats.quantum_tick_switches,
+        )
+    })
+}
+
 fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
     format!(
         "ipc_diag: copy_limit_rejects={} b_trunc={} c_trunc={} max_b={} max_storage_read={} max_storage_write={} stream_reads={} stream_read_bytes={} stream_writes={} stream_write_bytes={} partial_write_faults={} video_resume_failures={}\n",
@@ -15028,6 +15057,7 @@ fn build_run_report(
         gpu_counters: ipc.gpu_counters(),
         ipc_diag: ipc.ipc_diag_stats(),
         code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
     }
 }
 
@@ -19262,6 +19292,11 @@ fn log_run_stop_with_swapchain(
             && let Some(code) = format_code_stats_line(&report.code)
         {
             write_res = writer.write_config_line(&format!("[Stop] {code}"));
+        }
+        if write_res.is_ok()
+            && let Some(hos_lock) = format_hos_lock_stats_line(&report.lock_stats)
+        {
+            write_res = writer.write_config_line(&format!("[Stop] {hos_lock}"));
         }
     }
     if write_res.is_ok()
@@ -23667,6 +23702,7 @@ mod tests {
             },
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
         };
         let json = super::format_run_report_json(
             &resolved,
@@ -23832,6 +23868,7 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
         };
         let mut zero_gpu = super::CliGpuExecDiagnostics::new(false);
         zero_gpu.pipelines_evicted = 9;
@@ -28867,6 +28904,7 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let vk_val_diag = super::CliGpuExecDiagnostics::new(true);
@@ -29043,6 +29081,7 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let mut dump_err_diag = clean_diag.clone();
@@ -31520,6 +31559,7 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let summary = super::RunArtifactSummary {
@@ -34027,6 +34067,29 @@ mod tests {
             super::format_code_stats_line(&viberden_types::CodeStats::default()),
             None
         );
+        assert_eq!(
+            super::format_hos_lock_stats_line(&viberden_hos::MultiCoreLockStats::default()),
+            None
+        );
+        let lock_stats = viberden_hos::MultiCoreLockStats {
+            quantum: viberden_hos::LockBucketStats {
+                acquires: 100,
+                contended: 10,
+                wait_ns: 2_500_000,
+            },
+            svc: viberden_hos::LockBucketStats {
+                acquires: 50,
+                contended: 5,
+                wait_ns: 1_200_000,
+            },
+            quantum_safety_catches: 0,
+            quantum_tick_switches: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::format_hos_lock_stats_line(&lock_stats).unwrap(),
+            "hos_lock: q=100/10/2.5ms svc=50/5/1.2ms irq=0/0/0.0ms ent=0/0/0.0ms tmr=0/0/0.0ms oth=0/0/0.0ms q_safety=0 q_tick_sw=3"
+        );
     }
 
     #[test]
@@ -36488,6 +36551,7 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
         };
         report.svc_histogram.insert(0x21, 7);
         report.svc_histogram.insert(0x26, 1);
@@ -36725,6 +36789,7 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
         };
         finish_run_session_artifacts(
             &empty_args,
@@ -36771,6 +36836,7 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
         };
         finish_run_session_artifacts(
             &clean_args,
@@ -37940,6 +38006,7 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
         };
         let mut text = String::new();
         super::append_text_gpu_exec_diag(&mut text, &report, Some(&gpu_diag));
@@ -38355,6 +38422,7 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
         };
         super::log_run_stop_with_swapchain(
             log_arc.as_ref(),
@@ -38867,6 +38935,7 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
+        lock_stats: viberden_hos::MultiCoreLockStats::default(),
         };
         finish_run_session_artifacts(
             &args,

@@ -15,14 +15,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
 use viberden_types::{
     ByteLen, CodeStats, CpuContext, CpuCore, CpuEnv, CpuInterruptHandle, GuestPAddr, GuestVAddr,
-    HaltReason, InterruptMask, KernelObjectHandle, WriterId,
 };
 
 use crate::SvcId;
@@ -35,8 +34,9 @@ use crate::preemption::pin_if_asked;
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
 use crate::runner::{
-    IcacheDrain, MappingPublisher, PendingSvcWriteback, RunReport, RunnerConfig, RunnerError,
-    RunnerQuantumProgress, StopReason, ThreadExecState, build_live_a64_thread_context,
+    IcacheDrain, LockBucketStats, MappingPublisher, MultiCoreLockStats, PendingSvcWriteback,
+    RunReport, RunnerConfig, RunnerError, RunnerQuantumProgress, StopReason, ThreadExecState,
+    build_live_a64_thread_context,
 };
 use crate::scheduler::CORE_LOAN_TICKS;
 use crate::svc::KernelState;
@@ -251,6 +251,13 @@ impl CoresInGuest {
         (self.cores.get_mut(core_idx)).map_or(IcacheDrain::None, |(_, old)| old.take())
     }
 
+    /// Whether `core_idx` has pending cross-core icache invalidations waiting to be applied.
+    fn has_pending_changes(&self, core_idx: usize) -> bool {
+        self.cores
+            .get(core_idx)
+            .is_some_and(|(_, old)| !old.is_empty())
+    }
+
     /// Whether a core in the guest may still run code that changed. Nobody enters meanwhile: with
     /// its next instruction it could tell that core about the new code. The console waits as well:
     /// its kernel for an answer of every core, a program for the end of its `DSB`.
@@ -336,6 +343,77 @@ impl CoreWakes {
                 woken.notify_one();
             }
         });
+    }
+}
+
+#[derive(Debug, Default)]
+struct LockBucketAtomics {
+    acquires: AtomicU64,
+    contended: AtomicU64,
+    wait_ns: AtomicU64,
+}
+
+impl LockBucketAtomics {
+    fn snapshot(&self) -> LockBucketStats {
+        LockBucketStats {
+            acquires: self.acquires.load(Ordering::Relaxed),
+            contended: self.contended.load(Ordering::Relaxed),
+            wait_ns: self.wait_ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SharedLockMetrics {
+    quantum: LockBucketAtomics,
+    svc: LockBucketAtomics,
+    interrupt: LockBucketAtomics,
+    entry: LockBucketAtomics,
+    timer: LockBucketAtomics,
+    other: LockBucketAtomics,
+    quantum_safety_catches: AtomicU64,
+    quantum_tick_switches: AtomicU64,
+}
+
+impl SharedLockMetrics {
+    fn snapshot(&self) -> MultiCoreLockStats {
+        MultiCoreLockStats {
+            quantum: self.quantum.snapshot(),
+            svc: self.svc.snapshot(),
+            interrupt: self.interrupt.snapshot(),
+            entry: self.entry.snapshot(),
+            timer: self.timer.snapshot(),
+            other: self.other.snapshot(),
+            quantum_safety_catches: self.quantum_safety_catches.load(Ordering::Relaxed),
+            quantum_tick_switches: self.quantum_tick_switches.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Acquires `shared`, recording total acquires and measuring wait duration only when `try_lock`
+/// contends (`WouldBlock`), keeping the uncontended path free of clock syscalls.
+fn lock_shared_measured<'a, T>(
+    shared: &'a Mutex<T>,
+    bucket: &LockBucketAtomics,
+) -> MutexGuard<'a, T> {
+    match shared.try_lock() {
+        Ok(guard) => {
+            bucket.acquires.fetch_add(1, Ordering::Relaxed);
+            guard
+        }
+        Err(TryLockError::WouldBlock) => {
+            let t0 = Instant::now();
+            let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let elapsed = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            bucket.acquires.fetch_add(1, Ordering::Relaxed);
+            bucket.contended.fetch_add(1, Ordering::Relaxed);
+            bucket.wait_ns.fetch_add(elapsed, Ordering::Relaxed);
+            guard
+        }
+        Err(TryLockError::Poisoned(err)) => {
+            bucket.acquires.fetch_add(1, Ordering::Relaxed);
+            err.into_inner()
+        }
     }
 }
 
@@ -542,7 +620,11 @@ where
         ));
     }
 
-    fn build_report(&mut self, stop_reason: StopReason) -> RunReport {
+    fn build_report(
+        &mut self,
+        stop_reason: StopReason,
+        lock_stats: MultiCoreLockStats,
+    ) -> RunReport {
         self.publish_snapshot();
         let mut svc_histogram = BTreeMap::new();
         for (imm_idx, &count) in self.kernel.svc_counts().iter().enumerate() {
@@ -563,6 +645,7 @@ where
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
             code: self.code_stats,
+            lock_stats,
         }
     }
 }
@@ -814,6 +897,10 @@ where
                 .collect(),
         );
         let shared = Mutex::new(self.shared);
+        let lock_metrics = SharedLockMetrics::default();
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .config
         let wakes = CoreWakes::new(self.cores.len());
         let timer_cv = Arc::new(Condvar::new());
         if let Ok(mut st) = shared.lock() {
@@ -830,6 +917,7 @@ where
             for (core_idx, (mut core, env)) in cores.into_iter().enumerate() {
                 let core_id = u8::try_from(core_idx).unwrap_or(0);
                 let shared_ref = &shared;
+                let lock_metrics_ref = &lock_metrics;
                 let wakes_ref = &wakes;
                 let timer_cv_ref = &timer_cv;
                 let clock_ref = Arc::clone(&clock);
@@ -841,18 +929,19 @@ where
                         &mut core,
                         env,
                         shared_ref,
+                        lock_metrics_ref,
                         wakes_ref,
                         timer_cv_ref,
                         &clock_ref,
                         &interrupts_ref,
                     );
-                    let mut st = shared_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut st = lock_shared_measured(shared_ref, &lock_metrics_ref.other);
                     st.code_stats.add(&core.code_stats());
                 });
                 if let Ok(h) = spawn_res {
                     handles.push(h);
                 } else {
-                    let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut st = lock_shared_measured(&shared, &lock_metrics.other);
                     st.set_fatal(
                         RunnerError::InvalidConfig("failed to spawn guest CPU worker thread"),
                         &interrupts,
@@ -872,7 +961,7 @@ where
                 .checked_sub(tick_interval)
                 .unwrap_or_else(Instant::now);
             let mut coalesced_gpu_polls = 0u32;
-            let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut st = lock_shared_measured(&shared, &lock_metrics.timer);
             loop {
                 if st.stop_reason.is_some() || st.fatal_error.is_some() {
                     break;
@@ -934,21 +1023,21 @@ where
 
                     if let Err(err) = on_drain_write_log() {
                         drain_error = Some(err);
-                        let mut st_stop = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut st_stop = lock_shared_measured(&shared, &lock_metrics.timer);
                         st_stop.set_stop(StopReason::QuitRequested, &interrupts);
                         wakes.wake(&mut st_stop);
                         st = st_stop;
                         break;
                     }
                     if on_observer(progress) {
-                        let mut st_stop = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut st_stop = lock_shared_measured(&shared, &lock_metrics.timer);
                         st_stop.set_stop(StopReason::QuitRequested, &interrupts);
                         wakes.wake(&mut st_stop);
                         st = st_stop;
                         break;
                     }
 
-                    st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    st = lock_shared_measured(&shared, &lock_metrics.timer);
                     if st.stop_reason.is_some() || st.fatal_error.is_some() {
                         break;
                     }
@@ -962,7 +1051,7 @@ where
                     coalesced_gpu_polls = 0;
                     drop(st);
                     thread::yield_now();
-                    st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    st = lock_shared_measured(&shared, &lock_metrics.timer);
                     continue;
                 }
                 let wait_dur = tick_interval
@@ -995,13 +1084,13 @@ where
             // Caller checks write-log error after run returns, matching single-core behavior.
         }
         let reason = st.stop_reason.unwrap_or(StopReason::QuitRequested);
-        Ok(st.build_report(reason))
+        Ok(st.build_report(reason, lock_metrics.snapshot()))
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "worker binds core state, shared kernel mutex, scheduler/timer condvars, clock, and interrupt handles"
+    reason = "worker binds core state, shared kernel mutex, lock metrics, scheduler/timer condvars, clock, and interrupt handles"
 )]
 #[expect(
     clippy::too_many_lines,
@@ -1012,6 +1101,7 @@ fn run_core_worker<C, E, P, I, H>(
     core: &mut C,
     mut env: E,
     shared: &Mutex<SharedMultiCoreState<P, I, H>>,
+    lock_metrics: &SharedLockMetrics,
     wakes: &CoreWakes,
     timer_cv: &Condvar,
     clock: &SharedGuestClock,
@@ -1036,7 +1126,7 @@ fn run_core_worker<C, E, P, I, H>(
         let (run_handle, budget, tick_now) = {
             let mut st = held
                 .take()
-                .unwrap_or_else(|| shared.lock().unwrap_or_else(PoisonError::into_inner));
+                .unwrap_or_else(|| lock_shared_measured(shared, &lock_metrics.entry));
             loop {
                 if st.stop_reason.is_some() || st.fatal_error.is_some() {
                     if let Some(prev) = st.unload(core_idx) {
@@ -1249,7 +1339,7 @@ fn run_core_worker<C, E, P, I, H>(
         let local_icache = env.drain_icache_invalidation();
 
         if let Err(err) = apply_icache_to_core(core, &local_icache) {
-            let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut st = lock_shared_measured(shared, &lock_metrics.other);
             st.in_guest.leave(core_idx);
             st.set_fatal(err, interrupts);
             wakes.wake(&mut st);
@@ -1257,16 +1347,42 @@ fn run_core_worker<C, E, P, I, H>(
         }
 
         // Re-acquire kernel lock to dispatch halt / SVC / cross-core wakeups.
-        let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock_bucket = match halt {
+            HaltReason::TicksExhausted | HaltReason::StepComplete => &lock_metrics.quantum,
+            HaltReason::Svc { .. } => &lock_metrics.svc,
+            HaltReason::Interrupt(_) => &lock_metrics.interrupt,
+            _ => &lock_metrics.other,
+        };
+        let mut st = lock_shared_measured(shared, lock_bucket);
         if st.in_guest.leave(core_idx) {
             wakes.wake(&mut st);
         }
         st.total_steps = st.total_steps.saturating_add(executed);
         (st.in_guest).code_changed(&local_icache, core_idx, interrupts);
 
+        let is_quantum_halt = matches!(halt, HaltReason::TicksExhausted | HaltReason::StepComplete);
+        let scheduled_before_tick = st.kernel.scheduler().running_thread(core_id);
+        let loaded_now = st.loaded(core_idx);
+        if is_quantum_halt
+            && !core_is_lent
+            && (scheduled_before_tick != loaded_now || st.in_guest.has_pending_changes(core_idx))
+        {
+            lock_metrics
+                .quantum_safety_catches
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
         let now_tick = clock.now_ticks();
         let before_tick = st.snapshot_running_cores();
         let _ = st.kernel.set_system_tick(now_tick);
+        if is_quantum_halt
+            && scheduled_before_tick == loaded_now
+            && st.kernel.scheduler().running_thread(core_id) != loaded_now
+        {
+            lock_metrics
+                .quantum_tick_switches
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if st.notify_changed_cores(&before_tick, Some(core_idx), interrupts) {
             wakes.wake(&mut st);
         }
@@ -1851,5 +1967,35 @@ mod tests {
         let paced_50 = SharedGuestClock::new_paced(31_250_000, 0, Some(50));
         assert!(paced_50.is_real_time_paced());
         assert_eq!(paced_50.effective_ticks_per_sec(), 15_625_000);
+    }
+
+    #[test]
+    fn lock_metrics_counts_uncontended_and_contended_acquires() {
+        let m = Mutex::new(());
+        let metrics = SharedLockMetrics::default();
+        // Uncontended acquire increments acquires without contention.
+        {
+            let _g = lock_shared_measured(&m, &metrics.quantum);
+        }
+        // Contended acquire via scoped thread holding the mutex briefly.
+        std::thread::scope(|s| {
+            let held = m.lock().unwrap();
+            let metrics_ref = &metrics;
+            let m_ref = &m;
+            let h = s.spawn(move || {
+                let _g = lock_shared_measured(m_ref, &metrics_ref.svc);
+            });
+            std::thread::sleep(Duration::from_millis(2));
+            drop(held);
+            h.join().unwrap();
+        });
+        let snap = metrics.snapshot();
+        assert_eq!(snap.quantum.acquires, 1);
+        assert_eq!(snap.quantum.contended, 0);
+        assert_eq!(snap.svc.acquires, 1);
+        assert_eq!(snap.svc.contended, 1);
+        assert!(snap.svc.wait_ns > 0);
+        assert_eq!(snap.total_acquires(), 2);
+        assert_eq!(snap.quantum_safety_catches, 0);
     }
 }

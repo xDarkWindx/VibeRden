@@ -393,6 +393,53 @@ pub struct HeadlessGpuCounters {
     pub nvdrv_gpfifo_entries_rejected: u64,
 }
 
+/// Per-cause acquire/contention counts and total wait duration for the shared kernel mutex.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LockBucketStats {
+    /// Total lock acquisitions in this bucket.
+    pub acquires: u64,
+    /// Acquisitions where `try_lock` contended (`WouldBlock`) and blocked.
+    pub contended: u64,
+    /// Cumulative wall-clock wait duration spent blocked on contended acquisitions (ns).
+    pub wait_ns: u64,
+}
+
+/// Multi-core `shared.lock()` contention-by-cause and quantum safety-net diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MultiCoreLockStats {
+    /// Re-acquiring `shared` after `HaltReason::TicksExhausted | StepComplete`.
+    pub quantum: LockBucketStats,
+    /// Re-acquiring `shared` after `HaltReason::Svc`.
+    pub svc: LockBucketStats,
+    /// Re-acquiring `shared` after `HaltReason::Interrupt`.
+    pub interrupt: LockBucketStats,
+    /// Top-of-loop `shared` acquisition when `held` was empty.
+    pub entry: LockBucketStats,
+    /// Timer/observer thread acquisitions of `shared`.
+    pub timer: LockBucketStats,
+    /// Other/error-path acquisitions of `shared`.
+    pub other: LockBucketStats,
+    /// Non-loan `TicksExhausted` halts where `scheduled != loaded` or pending icache existed
+    /// BEFORE `set_system_tick` (counts cases where the quantum lock caught a missed `BREAK_LOOP`).
+    pub quantum_safety_catches: u64,
+    /// `TicksExhausted` halts where `set_system_tick` caused this core's scheduled thread to change.
+    pub quantum_tick_switches: u64,
+}
+
+impl MultiCoreLockStats {
+    /// Returns the total number of recorded `shared` lock acquisitions across all buckets.
+    #[must_use]
+    pub const fn total_acquires(&self) -> u64 {
+        self.quantum
+            .acquires
+            .saturating_add(self.svc.acquires)
+            .saturating_add(self.interrupt.acquires)
+            .saturating_add(self.entry.acquires)
+            .saturating_add(self.timer.acquires)
+            .saturating_add(self.other.acquires)
+    }
+}
+
 /// Structured execution summary returned by [`GuestMachine::run_until_stop`].
 #[derive(Debug, Clone)]
 pub struct RunReport {
@@ -416,6 +463,8 @@ pub struct RunReport {
     pub ipc_diag: IpcDiagStats,
     /// How the cores got through new code, all of them together.
     pub code: CodeStats,
+    /// Multi-core shared kernel mutex contention and quantum safety-net diagnostics.
+    pub lock_stats: MultiCoreLockStats,
 }
 
 /// Per-thread architectural execution state tracked by [`GuestMachine`].
@@ -1395,6 +1444,7 @@ where
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
             code: self.core.code_stats(),
+            lock_stats: MultiCoreLockStats::default(),
         }
     }
 }

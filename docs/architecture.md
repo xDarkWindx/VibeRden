@@ -621,7 +621,7 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
 | `TextureDecodeCache`, heap bindless, `StageTexBankMemo`, snapshots de superfícies residentes, `Fermi2dEngine`, retradução por tipo de textura, envio ao `VulkanWorker` | `Imagens` | `Dados` não lê; consulta só as publicações abaixo |
 | `Posição de comando (op_seq)` | `Dados`, monotônica em todo `BackOp` | Régua única de *overlays*, diário de desfazimento, `ImageWritesInFlight`, `images_seq` (último `op_seq` consumido por `Imagens`) e `P` (`op_seq` do comando atual em `Imagens`) |
 | `WorkSeq` de escrita da GPU | `Dados`, só em escritas da GPU | Continua exclusivamente como identificador do produtor em `HostMemory`/`DirtySsboIndex`/`DirtySurfaceIndex`. Cada registro em `DirtySsboIndex` guarda também `(first_op_seq, last_op_seq)` das escritas da GPU que o alimentam, ligando as duas réguas |
-| `DirtySsboIndex` | `Dados` insere (SSBOs e páginas de relatório de query); o pouso retira | Registro com `(first_op_seq, last_op_seq)` e `WorkSeq` da GPU; cada *overlay* pendente leva seu intervalo de validade `[start_op, end_op)` |
+| `DirtySsboIndex` e tabela somente-leitura de `WrittenBuffers` | `Dados` insere (SSBOs e páginas de relatório de query); o pouso retira | Registro com `(first_op_seq, last_op_seq)`, `WorkSeq` da GPU e metadados somente-leitura para `WrittenBuffers` (`va_base`, `entry_len`, `content_id`, `gmmu_gen`, `host_epoch`, `dirty_spans` com `first_written_op`, stamps das páginas limpas enviadas em `< P` e `left_out`); cada *overlay* pendente leva seu intervalo `[start_op, end_op)` |
 | `DirtySurfaceIndex` | `Imagens` marca; o pouso retira | `Dados` consulta depois de verificar `ImageWritesInFlight` |
 | `ImageWritesInFlight` (faixas físicas de alvos, clears, blits, imagens de compute, `DmaCopy`/`DmaClear` e relatórios síncronos já enviados) | `Dados` | Privado de `Dados`, indexado por `op_seq`; item sai quando `images_seq` passa do `op_seq` do escritor |
 | Relatório de query (`ZPassReports`) | `Dados` (decisão e registro) e `Imagens` (envio) | `Dados` decide se adia (depende de `DirtySurfaceIndex` via regra 2): se adia, cria o `WorkSeq`, insere no `DirtySsboIndex` com `op_seq` e marca a página em `HostMemory`, e `Imagens` só envia `ZPassMsg::Report` ao `VulkanWorker`; se síncrono, `Dados` registra a faixa em `ImageWritesInFlight` (como `DmaCopy`) e `Imagens` escreve na RAM na ordem |
@@ -686,6 +686,17 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
    ignorado, porque a RAM ainda tem os bytes corretos. Esperar por ele travaria. Se `first_op_seq < P`,
    pousa pelo `VulkanWorker` na posição `P`; quando `last_op_seq > P`, grava os bytes mas mantém a
    página como produtor.
+   - **Textura 1D-buffer sobre SSBO sujo (`WrittenBuffers`, somente leitura):** antes de pousar uma
+     textura 1D-buffer em `P`, `Imagens` consulta a visão somente-leitura de `DirtySsboIndex` (sem
+     tocar `&mut SsboContentCache`, sem drenar *overlays* e sem gerar `pending_updates`). Só vincula
+     `TexelWindow { content_id, offset, len }` se: (a) `first_op_seq < P`, a faixa cabe em
+     `[va_base, va_base + entry_len)` e `offset % texel_align == 0`; (b) `gmmu_gen` e `host_epoch`
+     batem com o snapshot de `P` (regra 6); (c) nenhum run de `pending_overlays` com
+     `start_op <= P < end_op` intercepta `[offset, offset + len)`; e (d) cada byte de
+     `[offset, offset + len)` está coberto por `dirty_spans` gravados em `first_written_op < P`,
+     **ou** está em páginas limpas sem `left_out`, sem interseção em `DirtySurfaceIndex` e cujos
+     stamps enviados antes de `P` ainda batem com a RAM. Fora disso retorna `None` e cai no pouso
+     normal da regra 4 (ou RAM + diário da regra 3).
 5. **Pouso pedido por falha de página da CPU, ou por `Dados` (como leituras `ssbo_ptr` de compute):**
    a ordem obrigatória para evitar deadlock com `Imagens` (preservando o invariante de
    `lands_in_flight.rs` de nunca segurar um pouso enquanto espera) é: (1) ler `last_op_seq` do
@@ -703,8 +714,14 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
    `images_seq`.
 6. **Mapeamento:** `as_view` e gerações de GMMU viajam com o lote; cada estágio usa os do comando que
    está executando, não os mais recentes.
-7. **Erro em `Dados`** vira item em ordem e aparece no mesmo `SubmitEnd` de hoje. `Imagens` não executa
-   comando cujos dados falharam.
+7. **Erro em `Dados` ou `Imagens`:** erro em `Dados` vira item em ordem e aparece no mesmo
+   `SubmitEnd` de hoje; `Imagens` não executa comando cujos dados falharam. Se `Imagens` recusar um
+   comando (ex.: formato de textura ou imagem sem suporte) depois que `Dados` já registrou SSBOs
+   sujos e drenou as atualizações de buffer (`ssbo_updates` / `geom_updates`) para o `ImageOp`,
+   `Imagens` **ainda envia essas atualizações de buffer ao `VulkanWorker` na ordem do stream**
+   (`WorkerMsg::ApplyBufferUpdates`) antes de devolver o erro, descartando apenas o draw ou
+   dispatch — assim um pouso posterior daquele SSBO devolve os bytes corretos que já estavam no
+   buffer.
 8. **`exact` continua sendo o oráculo:** as mesmas duas funções, chamadas em sequência para cada comando,
    na mesma thread e sem fila, diário ou espera. Encerramento: `Front` → `Dados` → `Imagens` →
    `VulkanWorker`.
@@ -721,8 +738,11 @@ pedido por `Imagens` com o diário principal de `Dados` cheio (sem deadlock); po
 página da CPU e pouso de `Imagens` disputando a mesma faixa com atraso semeado (sem deadlock); inline
 sobre alvo de draw ainda em voo (regra 2 na escrita); compute que escreve textura lida antes e
 depois; draw em alvo lido como cbuf; semáforo publicado só depois de `Imagens`; falha de página entre
-a marcação e o envio; diário cheio em `Dados`; canal de capacidade 1; erro em `Dados`; encerramento
-com espera pendente. Depois, o mesmo `.vrtrace` em `exact` e dividido, sob Validation Layers.
+a marcação e o envio; diário cheio em `Dados`; canal de capacidade 1; erro em `Dados`; comando
+recusado por `Imagens` carregando atualizações de buffer e SSBO já registrado como sujo, seguido de
+leitura do mesmo SSBO; textura 1D-buffer (`WrittenBuffers`) lida em `P` sobre SSBO escrito pela GPU
+antes de `P`, com e sem *overlay* pendente cruzando a faixa; encerramento com espera pendente.
+Depois, o mesmo `.vrtrace` em `exact` e dividido, sob Validation Layers.
 
 ---
 

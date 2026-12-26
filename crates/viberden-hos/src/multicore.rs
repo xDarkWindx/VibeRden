@@ -978,10 +978,12 @@ where
             // Keeps `shared` locked across `timer_cv.wait_timeout` and runs `on_drain_write_log` /
             // `on_observer` at `tick_interval` cadence instead of on every async GPU wakeup.
             const MAX_COALESCED_GPU_POLLS: u32 = 4;
+            const SVC_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
             let tick_interval = Duration::from_millis(1);
             let mut last_observer_poll = Instant::now()
                 .checked_sub(tick_interval)
                 .unwrap_or_else(Instant::now);
+            let mut last_svc_publish = last_observer_poll;
             let mut coalesced_gpu_polls = 0u32;
             let mut st = lock_shared_measured(&shared, &lock_metrics.timer);
             loop {
@@ -1032,6 +1034,12 @@ where
                 }
 
                 let now = Instant::now();
+                if now.saturating_duration_since(last_svc_publish) >= SVC_PUBLISH_INTERVAL {
+                    last_svc_publish = now;
+                    if let Some(diag) = st.diagnostics.as_ref() {
+                        diag.publish_svc_counts(st.kernel.svc_counts());
+                    }
+                }
                 if now.saturating_duration_since(last_observer_poll) >= tick_interval {
                     last_observer_poll = now;
                     let progress = RunnerQuantumProgress {

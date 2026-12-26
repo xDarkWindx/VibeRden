@@ -554,10 +554,21 @@ fn sample_register_strings(
 }
 
 /// Hand-off between the host, which asks for snapshots, and the runner, which owns the guest.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct GuestDiagnostics {
     requested: AtomicBool,
     latest: Mutex<Option<GuestSnapshot>>,
+    svc_counts_live: Mutex<[u64; 256]>,
+}
+
+impl Default for GuestDiagnostics {
+    fn default() -> Self {
+        Self {
+            requested: AtomicBool::new(false),
+            latest: Mutex::new(None),
+            svc_counts_live: Mutex::new([0; 256]),
+        }
+    }
 }
 
 impl GuestDiagnostics {
@@ -573,6 +584,23 @@ impl GuestDiagnostics {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// Publishes a periodic copy of `KernelState::svc_counts()` for live per-window histograms.
+    pub fn publish_svc_counts(&self, counts: &[u64; 256]) {
+        *self
+            .svc_counts_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = *counts;
+    }
+
+    /// Returns the most recently published cumulative 256-entry SVC call histogram.
+    #[must_use]
+    pub fn snapshot_svc_counts(&self) -> [u64; 256] {
+        *self
+            .svc_counts_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn take_request(&self) -> bool {

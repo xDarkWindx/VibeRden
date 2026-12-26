@@ -229,6 +229,68 @@ impl SvcId {
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
+
+    /// Returns a concise static display name for `imm` (`"Unknown"` when unmapped).
+    #[must_use]
+    pub const fn name_for_imm(imm: u8) -> &'static str {
+        match Self::from_imm(imm) {
+            Some(Self::SetHeapSize) => "SetHeapSize",
+            Some(Self::SetMemoryPermission) => "SetMemoryPermission",
+            Some(Self::SetMemoryAttribute) => "SetMemoryAttribute",
+            Some(Self::MapMemory) => "MapMemory",
+            Some(Self::UnmapMemory) => "UnmapMemory",
+            Some(Self::QueryMemory) => "QueryMemory",
+            Some(Self::ExitProcess) => "ExitProcess",
+            Some(Self::CreateThread) => "CreateThread",
+            Some(Self::StartThread) => "StartThread",
+            Some(Self::ExitThread) => "ExitThread",
+            Some(Self::SleepThread) => "SleepThread",
+            Some(Self::GetThreadPriority) => "GetThreadPriority",
+            Some(Self::SetThreadPriority) => "SetThreadPriority",
+            Some(Self::GetThreadCoreMask) => "GetThreadCoreMask",
+            Some(Self::SetThreadCoreMask) => "SetThreadCoreMask",
+            Some(Self::GetCurrentProcessorNumber) => "GetCurrentProcessorNumber",
+            Some(Self::SignalEvent) => "SignalEvent",
+            Some(Self::ClearEvent) => "ClearEvent",
+            Some(Self::MapSharedMemory) => "MapSharedMemory",
+            Some(Self::UnmapSharedMemory) => "UnmapSharedMemory",
+            Some(Self::CreateTransferMemory) => "CreateTransferMemory",
+            Some(Self::CloseHandle) => "CloseHandle",
+            Some(Self::ResetSignal) => "ResetSignal",
+            Some(Self::WaitSynchronization) => "WaitSynchronization",
+            Some(Self::CancelSynchronization) => "CancelSynchronization",
+            Some(Self::ArbitrateLock) => "ArbitrateLock",
+            Some(Self::ArbitrateUnlock) => "ArbitrateUnlock",
+            Some(Self::WaitProcessWideKeyAtomic) => "WaitProcessWideKeyAtomic",
+            Some(Self::SignalProcessWideKey) => "SignalProcessWideKey",
+            Some(Self::GetSystemTick) => "GetSystemTick",
+            Some(Self::ConnectToNamedPort) => "ConnectToNamedPort",
+            Some(Self::SendSyncRequest) => "SendSyncRequest",
+            Some(Self::SendSyncRequestWithUserBuffer) => "SendSyncRequestWithUserBuffer",
+            Some(Self::GetProcessId) => "GetProcessId",
+            Some(Self::GetThreadId) => "GetThreadId",
+            Some(Self::Break) => "Break",
+            Some(Self::OutputDebugString) => "OutputDebugString",
+            Some(Self::GetInfo) => "GetInfo",
+            Some(Self::FlushEntireDataCache) => "FlushEntireDataCache",
+            Some(Self::FlushDataCache) => "FlushDataCache",
+            Some(Self::MapPhysicalMemory) => "MapPhysicalMemory",
+            Some(Self::UnmapPhysicalMemory) => "UnmapPhysicalMemory",
+            Some(Self::GetResourceLimitLimitValue) => "GetResourceLimitLimitValue",
+            Some(Self::GetResourceLimitCurrentValue) => "GetResourceLimitCurrentValue",
+            Some(Self::SetThreadActivity) => "SetThreadActivity",
+            Some(Self::GetThreadContext3) => "GetThreadContext3",
+            Some(Self::WaitForAddress) => "WaitForAddress",
+            Some(Self::SignalToAddress) => "SignalToAddress",
+            Some(Self::SynchronizePreemptionState) => "SynchronizePreemptionState",
+            Some(Self::CreateEvent) => "CreateEvent",
+            Some(Self::MapTransferMemory) => "MapTransferMemory",
+            Some(Self::UnmapTransferMemory) => "UnmapTransferMemory",
+            Some(Self::FlushProcessDataCache) => "FlushProcessDataCache",
+            Some(Self::SetGpuMemoryAttribute) => "SetGpuMemoryAttribute",
+            None => "Unknown",
+        }
+    }
 }
 
 /// Horizon OS `svcGetInfo` query identifiers (`Vibeden/src/core/hle/kernel/svc_types.h`).

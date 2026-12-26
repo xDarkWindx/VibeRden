@@ -11401,6 +11401,44 @@ fn format_hos_lock_stats_line(stats: &viberden_hos::MultiCoreLockStats) -> Optio
     })
 }
 
+fn format_svc_top_line(counts: &[u64; 256], max_entries: usize) -> Option<String> {
+    let total: u64 = counts.iter().copied().fold(0u64, u64::saturating_add);
+    if total == 0 || max_entries == 0 {
+        return None;
+    }
+    let mut entries: Vec<(u8, u64)> = counts
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &c)| (c > 0).then(|| (u8::try_from(idx).ok(), c)))
+        .filter_map(|(imm, c)| imm.map(|i| (i, c)))
+        .collect();
+    entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries.truncate(max_entries);
+    let mut out = format!("svc_top: total={total}");
+    for (imm, count) in entries {
+        let pct = (count as f64) * 100.0 / (total as f64);
+        let name = viberden_hos::SvcId::name_for_imm(imm);
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(" 0x{imm:02x}({name})={count}({pct:.1}%)"),
+        );
+    }
+    Some(out)
+}
+
+fn format_svc_top_from_map(
+    histogram: &std::collections::BTreeMap<u8, u64>,
+    max_entries: usize,
+) -> Option<String> {
+    let mut counts = [0u64; 256];
+    for (&imm, &count) in histogram {
+        if let Some(slot) = counts.get_mut(usize::from(imm)) {
+            *slot = count;
+        }
+    }
+    format_svc_top_line(&counts, max_entries)
+}
+
 fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
     format!(
         "ipc_diag: copy_limit_rejects={} b_trunc={} c_trunc={} max_b={} max_storage_read={} max_storage_write={} stream_reads={} stream_read_bytes={} stream_writes={} stream_write_bytes={} partial_write_faults={} video_resume_failures={}\n",
@@ -14439,7 +14477,10 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         .session_log
         .as_ref()
         .filter(|_| opts.selection.is_enabled())
-        .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
+        .map(|_| {
+            PeriodicStatsState::new(opts.run_started, opts.selection)
+                .with_diagnostics(Arc::clone(&watch.diagnostics))
+        });
     let hid_shmem_paddr = booted.hid_shmem_paddr;
     let hid_state = booted.service_set.hid_state();
     if let Some(cheats) = booted.cheats {
@@ -18120,6 +18161,8 @@ struct PeriodicStatsState {
     counts: CountsPerFrame<13>,
     /// How long the last report took to make and write.
     last_cost: std::time::Duration,
+    diagnostics: Option<Arc<viberden_hos::GuestDiagnostics>>,
+    prev_svc_counts: [u64; 256],
 }
 
 impl PeriodicStatsState {
@@ -18135,7 +18178,14 @@ impl PeriodicStatsState {
             threads: ThreadWork::default(),
             counts: CountsPerFrame::default(),
             last_cost: std::time::Duration::ZERO,
+            diagnostics: None,
+            prev_svc_counts: [0; 256],
         }
+    }
+
+    fn with_diagnostics(mut self, diagnostics: Arc<viberden_hos::GuestDiagnostics>) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
     }
 
     /// What the frames of the window that ends now were like, one line each.
@@ -18231,6 +18281,30 @@ impl PeriodicStatsState {
             for (level, line) in self.window_lines(now, frames, &threads, &diag, overlay_hits) {
                 if let Err(err) =
                     writer.emit_stats_line(viberden_policy::LogGroup::Perf, level, false, &line)
+                {
+                    writer.record_deferred_error(err);
+                }
+            }
+            if self.selection.times_the_work()
+                && let Some(guest_diag) = self.diagnostics.as_ref()
+            {
+                let cur = guest_diag.snapshot_svc_counts();
+                let mut delta = [0u64; 256];
+                for ((d, &c), p) in delta
+                    .iter_mut()
+                    .zip(cur.iter())
+                    .zip(self.prev_svc_counts.iter_mut())
+                {
+                    *d = c.saturating_sub(*p);
+                    *p = c;
+                }
+                if let Some(svc_line) = format_svc_top_line(&delta, 8)
+                    && let Err(err) = writer.emit_stats_line(
+                        viberden_policy::LogGroup::Perf,
+                        viberden_policy::StatsLevel::Full,
+                        false,
+                        &svc_line,
+                    )
                 {
                     writer.record_deferred_error(err);
                 }
@@ -19311,6 +19385,11 @@ fn log_run_stop_with_swapchain(
             && let Some(hos_lock) = format_hos_lock_stats_line(&report.lock_stats)
         {
             write_res = writer.write_config_line(&format!("[Stop] {hos_lock}"));
+        }
+        if write_res.is_ok()
+            && let Some(svc_top) = format_svc_top_from_map(&report.svc_histogram, 10)
+        {
+            write_res = writer.write_config_line(&format!("[Stop] {svc_top}"));
         }
     }
     if write_res.is_ok()
@@ -34164,6 +34243,15 @@ mod tests {
         assert_eq!(
             super::format_hos_lock_stats_line(&lock_stats).unwrap(),
             "hos_lock: q=100/10/2.5ms svc=50/5/1.2ms irq=0/0/0.0ms ent=0/0/0.0ms tmr=0/0/0.0ms oth=0/0/0.0ms q_safety=0 q_tick_sw=3 loans=0 max_loan_ticks=0"
+        );
+        let mut svc_counts = [0u64; 256];
+        svc_counts[0x34] = 60;
+        svc_counts[0x0b] = 30;
+        svc_counts[0x21] = 10;
+        assert_eq!(super::format_svc_top_line(&[0u64; 256], 8), None);
+        assert_eq!(
+            super::format_svc_top_line(&svc_counts, 2).unwrap(),
+            "svc_top: total=100 0x34(WaitForAddress)=60(60.0%) 0x0b(SleepThread)=30(30.0%)"
         );
     }
 

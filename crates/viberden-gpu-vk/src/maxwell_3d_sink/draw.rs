@@ -1362,17 +1362,15 @@ impl VkMaxwell3dSink {
                                 && cur_armed_tex == m.tex_armed_invalidation_epoch);
                         if same_submit
                             && m.desc_words_valid
+                            && non_inline_same
                             && !m.desc_region_epochs.is_empty()
                             && tex_armed_clean
-                            && ((non_inline_same
-                                && m.desc_region_epochs.inline_clean_since(
-                                    &self.cbuf_read_cache.inline_page_epochs,
-                                    m.inline_page_seq,
-                                ))
-                                || m.desc_region_epochs.is_valid(bus))
+                            && m.desc_region_epochs.inline_clean_since(
+                                &self.cbuf_read_cache.inline_page_epochs,
+                                m.inline_page_seq,
+                            )
                         {
                             m.global_write_epoch = cg;
-                            m.non_inline_write_epoch = cur_non_inline_tex;
                             m.inline_page_seq = cur_inline_seq_tex;
                             true
                         } else {
@@ -2964,7 +2962,6 @@ impl VkMaxwell3dSink {
                                 raw_host_epoch: pre_raw_host,
                                 last_raw_gmmu: pre_raw_gmmu,
                                 last_raw_host: pre_raw_host,
-                                last_hit_fast_stamp: None,
                                 mirror_epoch: listed.mirror,
                                 topology_epoch: listed.topology,
                                 land_epoch: listed.land,

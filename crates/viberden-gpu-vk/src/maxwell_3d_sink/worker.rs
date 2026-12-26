@@ -807,6 +807,17 @@ pub(super) enum WorkerMsg {
         ssbo_updates: Vec<ResidentSsboUpdate>,
         early_copies: Vec<EarlyCopy>,
     },
+    /// Fills a 4-byte-aligned range inside a resident SSBO with `data` (`vkCmdFillBuffer`),
+    /// avoiding `VkImage` creation for linear buffer clears.
+    FillResidentSsbo {
+        target: ActiveSessionKey,
+        content_id: u64,
+        offset: u64,
+        len: u64,
+        data: u32,
+        ssbo_updates: Vec<ResidentSsboUpdate>,
+        early_copies: Vec<EarlyCopy>,
+    },
     /// SL-5: download raw 3-word payloads for `slots` to host memory.
     ReadListSlots {
         slots: Vec<u32>,
@@ -2991,6 +3002,27 @@ impl WorkerState {
                         count,
                         dst_content_id,
                         dst_offset,
+                        &ssbo_updates,
+                        &early_copies,
+                    )
+                });
+                self.note_async_error(res);
+            }
+            WorkerMsg::FillResidentSsbo {
+                target,
+                content_id,
+                offset,
+                len,
+                data,
+                ssbo_updates,
+                early_copies,
+            } => {
+                let res = self.ensure_session_resident(&target).and_then(|session| {
+                    session.execute_resident_ssbo_fill(
+                        content_id,
+                        offset,
+                        len,
+                        data,
                         &ssbo_updates,
                         &early_copies,
                     )

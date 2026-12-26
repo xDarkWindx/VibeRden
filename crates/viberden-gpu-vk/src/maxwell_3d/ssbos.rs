@@ -1634,3 +1634,103 @@ mod copy_order_tests {
         assert!(!overwrites_unordered_copy(&copies, 2, 4));
     }
 }
+
+impl Maxwell3dVkSession {
+    /// Records a device-local `vkCmdFillBuffer` into a resident SSBO (used to emulate linear
+    /// 4-bpp buffer clears such as `nvnCommandBufferClearBuffer` without promoting the buffer to
+    /// a `VkImage` in `ResidentSurfaceTable`).
+    ///
+    /// Leaves `buf.shadow` untouched at the last host-RAM state so `diff_against_shadow` reports
+    /// every word whose GPU-filled value differs from guest RAM on readback.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched resident buffer fill carries updates and eager readback requests"
+    )]
+    pub(crate) fn execute_resident_ssbo_fill(
+        &mut self,
+        content_id: u64,
+        offset: u64,
+        len: u64,
+        data: u32,
+        ssbo_updates: &[ResidentSsboUpdate],
+        early_copies: &[EarlyCopy],
+    ) -> Res<()> {
+        if len == 0 || (offset & 3) != 0 || (len & 3) != 0 {
+            return Err(E::RecorderStateViolation("resident_ssbo_fill_unaligned"));
+        }
+        if !ssbo_updates.is_empty() {
+            self.upload_resident_ssbos(ssbo_updates)?;
+        }
+        let cb = self.acquire_batched_command_buffer()?;
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            dev.clone()
+        };
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+        let Some((dst_buf, dst_size)) = self.resident_ssbos.buffer_for_content_id(content_id)
+        else {
+            return Err(E::RecorderStateViolation("resident_ssbo_fill_missing_ssbo"));
+        };
+        if offset.saturating_add(len) > dst_size {
+            return Err(E::RecorderStateViolation("resident_ssbo_fill_oob"));
+        }
+        let before = vk::BufferMemoryBarrier::default()
+            .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+            .dst_access_mask(Acc::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(dst_buf)
+            .offset(offset)
+            .size(len);
+        let all_stages = Stg::ALL_GRAPHICS
+            .bitor(Stg::COMPUTE_SHADER)
+            .bitor(Stg::TRANSFER)
+            .bitor(Stg::DRAW_INDIRECT);
+        // SAFETY: `cb` is recording outside any render pass and `dst_buf` covers `[offset..+len)`.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                all_stages,
+                Stg::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&before),
+                &[],
+            );
+        }
+        // SAFETY: `cb` is recording outside any render pass, `dst_buf` has `TRANSFER_DST`, and
+        // `offset`/`len` are 4-byte aligned within `dst_size`.
+        unsafe { dev.cmd_fill_buffer(cb, dst_buf, offset, len, data) };
+        let after = vk::BufferMemoryBarrier::default()
+            .src_access_mask(Acc::TRANSFER_WRITE)
+            .dst_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(dst_buf)
+            .offset(offset)
+            .size(len);
+        // SAFETY: `cb` is recording outside any render pass; publishes fill to all subsequent users.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::TRANSFER,
+                all_stages,
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&after),
+                &[],
+            );
+        }
+        let len_u = usize::try_from(len)
+            .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
+        self.resident_ssbos.mark_dirty_range(content_id, offset, len_u)?;
+        if !early_copies.is_empty() {
+            self.resident_ssbos.ask_early_copies(early_copies);
+        }
+        self.cp_dirty_ssbos.insert(content_id);
+        self.pending_ops = self.pending_ops.saturating_add(1);
+        Ok(())
+    }
+}

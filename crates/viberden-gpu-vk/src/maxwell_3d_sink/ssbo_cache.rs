@@ -1027,9 +1027,26 @@ impl SsboContentCache {
             });
         }
     }
+    /// Returns `true` if any cached resident SSBO window overlaps `[va, va + len)`.
+    #[inline]
+    pub(super) fn overlaps_any_va(&self, va: u64, len: u64) -> bool {
+        if len == 0 || self.entries.is_empty() {
+            return false;
+        }
+        let end = va.saturating_add(len);
+        self.entries
+            .range(..end)
+            .rev()
+            .take(16)
+            .any(|(&base, entry)| {
+                let entry_end = base.saturating_add(u64::try_from(entry.byte_len).unwrap_or(0));
+                entry_end > va
+            })
+    }
+
     /// Hands the CPU writes over a dirty window to its GPU buffer and to the host copy that the
     /// window at `entry_base` may keep.
-    fn flush_pending_cpu_overlays_for(&mut self, entry_base: u64, content_id: u64) {
+    pub(super) fn flush_pending_cpu_overlays_for(&mut self, entry_base: u64, content_id: u64) {
         if !self.dirty_ssbos.has_pending_overlays_for(content_id) {
             return;
         }

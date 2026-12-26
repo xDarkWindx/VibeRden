@@ -1509,121 +1509,7 @@ impl CbufReadCache {
             let mut direct_phys_zeroed = false;
             let mut direct_data: Option<CbufData> = None;
             let mapped_len = entry.phys_map.mapped_len();
-            let streaming_skip = entry.consecutive_misses >= 2
-                && !is_armed
-                && newly_armed.is_none()
-                && map_ok
-                && mapped_len > 0;
-            let mut streaming_handled = false;
-            if streaming_skip {
-                let data_len = mapped_len.min(len_usize);
-                let zeroed = entry.zeroed_any;
-                // Read straight into a uniquely-owned destination (inline buffer, existing
-                // entry `Arc` only when not held by the worker, or recycled pooled `Arc`) without
-                // running `read_physical_if_changed` or equality `memcmp`.
-                let fill_phys = |map: &CbufPhysMapping, data_part: &mut [u8]| -> bool {
-                    match map {
-                        CbufPhysMapping::Single { phys, .. } => {
-                            bus.read_physical_bytes(*phys, data_part)
-                        }
-                        CbufPhysMapping::Multi { spans, .. } => {
-                            let mut off = 0usize;
-                            for &(pa, slen) in spans.iter() {
-                                let end = off.saturating_add(slen);
-                                let Some(dst_s) = data_part.get_mut(off..end) else {
-                                    return false;
-                                };
-                                if !bus.read_physical_bytes(pa, dst_s) {
-                                    return false;
-                                }
-                                off = end;
-                            }
-                            true
-                        }
-                        CbufPhysMapping::Unresolved
-                        | CbufPhysMapping::ZeroUnmapped
-                        | CbufPhysMapping::Unresolvable => false,
-                    }
-                };
-                if len_usize <= INLINE_CBUF_CAP {
-                    let mut inline_buf = [0u8; INLINE_CBUF_CAP];
-                    if let Some(buf) = inline_buf.get_mut(..len_usize) {
-                        let (data_part, tail_part) = buf.split_at_mut(data_len);
-                        tail_part.fill(0);
-                        if fill_phys(&entry.phys_map, data_part)
-                            && let Ok(len_u16) = u16::try_from(len_usize)
-                        {
-                            direct_phys_changed = true;
-                            direct_phys_zeroed = zeroed;
-                            direct_data = Some(CbufData::Inline {
-                                len: len_u16,
-                                data: inline_buf,
-                            });
-                            streaming_handled = true;
-                        }
-                    }
-                } else {
-                    if let CbufPhysMapping::Single { phys, .. } = entry.phys_map
-                        && let CbufData::Shared(arc) = &mut entry.bytes
-                        && arc.len() == len_usize
-                        && let Some(dst) = Arc::get_mut(arc)
-                        && let Some(buf) = dst.get_mut(..len_usize)
-                    {
-                        let (data_part, tail_part) = buf.split_at_mut(data_len);
-                        if bus.read_physical_bytes(phys, data_part) {
-                            tail_part.fill(0);
-                            direct_phys_changed = true;
-                            direct_phys_zeroed = zeroed;
-                            direct_data = Some(entry.bytes.clone());
-                            streaming_handled = true;
-                        }
-                    }
-                    if !streaming_handled
-                        && let Some(mut cand) = take_unique_pooled_arc(
-                            self.shared_arc_pool.as_ref(),
-                            &mut self.local_arc_pool,
-                            &mut self.local_arc_count,
-                            len_usize,
-                        )
-                    {
-                        let ok = Arc::get_mut(&mut cand)
-                            .and_then(|dst| dst.get_mut(..len_usize))
-                            .is_some_and(|buf| {
-                                let (data_part, tail_part) = buf.split_at_mut(data_len);
-                                tail_part.fill(0);
-                                fill_phys(&entry.phys_map, data_part)
-                            });
-                        if ok {
-                            direct_phys_changed = true;
-                            direct_phys_zeroed = zeroed;
-                            direct_data = Some(CbufData::Shared(cand));
-                            streaming_handled = true;
-                        } else {
-                            return_unique_local_arc(
-                                &mut self.local_arc_pool,
-                                &mut self.local_arc_count,
-                                cand,
-                            );
-                        }
-                    }
-                    if !streaming_handled {
-                        if self.read_scratch.len() < len_usize {
-                            self.read_scratch.resize(len_usize, 0);
-                        }
-                        if let Some(buf) = self.read_scratch.get_mut(..len_usize) {
-                            let (data_part, tail_part) = buf.split_at_mut(data_len);
-                            tail_part.fill(0);
-                            if fill_phys(&entry.phys_map, data_part) {
-                                direct_phys_changed = true;
-                                direct_phys_zeroed = zeroed;
-                                streaming_handled = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if !streaming_handled
-                && map_ok
+            if map_ok
                 && mapped_len > 0
                 && let Some(cached_head) = entry.bytes.as_slice().get(..mapped_len)
             {
@@ -5146,24 +5032,23 @@ mod inline_coherence_tests {
     }
 
     #[test]
-    fn streaming_cbuf_skips_compare_and_catches_racing_write_via_pre_read_epochs() {
+    fn cbuf_returns_to_equal_after_multiple_changes_resets_consecutive_misses() {
         use std::cell::{Cell, RefCell};
         use std::rc::Rc;
 
-        struct StreamingRaceBus {
+        struct ReequalRaceBus {
             ram: Rc<RefCell<Vec<u8>>>,
             global_ep: Cell<u64>,
-            if_changed_calls: Cell<usize>,
             inject_race_on_next_read: Cell<bool>,
         }
-        impl viberden_gpu_core::maxwell::GpuMemoryReader for StreamingRaceBus {
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for ReequalRaceBus {
             fn read_gpu(&mut self, addr: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
                 let off = usize::try_from(addr.get().saturating_sub(0x8000_0000)).unwrap();
                 dst.copy_from_slice(&self.ram.borrow()[off..off + dst.len()]);
                 Ok(())
             }
         }
-        impl GpuMemoryBus for StreamingRaceBus {
+        impl GpuMemoryBus for ReequalRaceBus {
             fn write_gpu(&mut self, _addr: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
                 Ok(())
             }
@@ -5201,32 +5086,23 @@ mod inline_coherence_tests {
                 }
                 true
             }
-            fn read_physical_if_changed(
-                &self,
-                _phys: u64,
-                _expected: &[u8],
-                _dst: &mut [u8],
-            ) -> Option<bool> {
-                self.if_changed_calls.set(self.if_changed_calls.get() + 1);
-                Some(true)
-            }
-            fn bytes_equal_physical(&self, _phys: u64, _expected: &[u8]) -> Option<bool> {
-                Some(false)
+            fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+                let off = usize::try_from(phys).unwrap();
+                Some(&self.ram.borrow()[off..off + expected.len()] == expected)
             }
         }
 
         let len = 256usize;
         let addr = GpuVAddr::new(0x8000_0000);
-        let mut bus = StreamingRaceBus {
+        let mut bus = ReequalRaceBus {
             ram: Rc::new(RefCell::new(vec![0x11u8; 4096])),
             global_ep: Cell::new(1),
-            if_changed_calls: Cell::new(0),
             inject_race_on_next_read: Cell::new(false),
         };
         let mut cache = CbufReadCache::default();
         cache.on_submit_boundary();
 
-        let (d0, id0, ..) = cache
+        let (d0, ..) = cache
             .read_cached_with_epochs(
                 addr,
                 len,
@@ -5238,11 +5114,12 @@ mod inline_coherence_tests {
             .unwrap();
         assert_eq!(d0.as_slice()[0], 0x11);
 
-        // Two consecutive changing reads push `consecutive_misses` to 2.
-        for (ep, val) in [(2u64, 0x22u8), (3u64, 0x33u8)] {
+        // Three consecutive changing reads push `consecutive_misses` to 3.
+        let mut last_id = 0u64;
+        for (ep, val) in [(2u64, 0x22u8), (3u64, 0x33u8), (4u64, 0x44u8)] {
             bus.ram.borrow_mut()[..len].fill(val);
             bus.global_ep.set(ep);
-            let _ = cache
+            let (_, id, ..) = cache
                 .read_cached_with_epochs(
                     addr,
                     len,
@@ -5252,15 +5129,22 @@ mod inline_coherence_tests {
                     &mut bus,
                 )
                 .unwrap();
+            last_id = id;
         }
+        let slot = cache.key_to_slot[&(addr.get(), len, len)];
+        assert!(cache.slab[slot].consecutive_misses >= 2);
 
-        // At `consecutive_misses == 2`, an unchanged read skips `read_physical_if_changed` and
-        // bumps `cbuf_id`, while a racing write after the pre-read epoch snapshot MUST be caught
-        // on the next read.
-        bus.if_changed_calls.set(0);
-        bus.global_ep.set(4);
+        // Seed a recycled exact-size Arc; when bytes stay equal at consecutive_misses >= 2,
+        // equality must still be detected, cbuf_id preserved, consecutive_misses reset to 0,
+        // and the unused pooled Arc returned to local_arc_pool.
+        cache.local_arc_pool.clear();
+        cache.local_arc_count = 0;
+        cache.recycle_local_arc(Arc::from(vec![0x99u8; len]));
+        assert_eq!(cache.local_arc_count, 1);
+
+        bus.global_ep.set(5);
         bus.inject_race_on_next_read.set(true);
-        let (d3, id3, ..) = cache
+        let (d_eq, id_eq, ..) = cache
             .read_cached_with_epochs(
                 addr,
                 len,
@@ -5270,11 +5154,19 @@ mod inline_coherence_tests {
                 &mut bus,
             )
             .unwrap();
-        assert_eq!(bus.if_changed_calls.get(), 0, "streaming skip must bypass read_physical_if_changed");
-        assert_ne!(id0, id3);
-        assert_eq!(d3.as_slice()[0], 0x33);
+        assert_eq!(id_eq, last_id, "unchanged cbuf must keep cbuf_id");
+        assert_eq!(d_eq.as_slice()[0], 0x44);
+        assert_eq!(
+            cache.slab[slot].consecutive_misses, 0,
+            "equal read must reset consecutive_misses so RO-arming recovers"
+        );
+        assert_eq!(
+            cache.local_arc_count, 1,
+            "unused pooled Arc must be returned to local_arc_pool on equality"
+        );
 
-        let (d4, id4, ..) = cache
+        // Racing write that landed after pre-read epoch capture must be caught on next read.
+        let (d_race, id_race, ..) = cache
             .read_cached_with_epochs(
                 addr,
                 len,
@@ -5284,8 +5176,8 @@ mod inline_coherence_tests {
                 &mut bus,
             )
             .unwrap();
-        assert_ne!(id3, id4, "racing write must invalidate cached pre-read epoch");
-        assert_eq!(d4.as_slice()[0], 0x7E);
+        assert_ne!(id_eq, id_race, "racing write must invalidate cached pre-read epoch");
+        assert_eq!(d_race.as_slice()[0], 0x7E);
     }
 
     #[test]
@@ -5383,7 +5275,7 @@ mod inline_coherence_tests {
     }
 
     #[test]
-    fn failed_streaming_physical_read_does_not_corrupt_cached_entry_bytes() {
+    fn failed_direct_physical_read_does_not_corrupt_cached_entry_bytes() {
         use std::cell::Cell;
 
         struct FailReadBus {

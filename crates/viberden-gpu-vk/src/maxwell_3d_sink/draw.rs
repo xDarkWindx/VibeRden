@@ -1350,7 +1350,8 @@ impl VkMaxwell3dSink {
                     } else if m.desc_pages_volatile {
                         let tex_armed_clean = (m.tex_region_epochs.is_empty()
                             && m.tex_armed_region_epochs.is_empty()
-                            && m.tex_page_stamps.is_empty())
+                            && m.tex_page_stamps.is_empty()
+                            && m.normal_textures.iter().all(|t| t.content_id == 0))
                             || (m.tex_armed_invalidation_epoch.is_some()
                                 && cur_armed_tex == m.tex_armed_invalidation_epoch);
                         if same_submit

@@ -142,6 +142,10 @@ pub trait Maxwell3dDrawSink {
     /// `(phys_start, bytes)` physical spans without bumping `non_inline_write_epoch`.
     fn notify_inline_cbuf_writes(&mut self, _writes: &[(u64, &[u8])]) {}
 
+    /// Notifies the 3D sink that a mid-submit semaphore acquire observed guest RAM directly so
+    /// CPU-visibility caches (e.g. hot-page submit stamps) re-validate without flushing GPU work.
+    fn on_cpu_memory_sync(&mut self) {}
+
     /// SL-5: snapshots `count` 32-bit words from `gpu_va` into device-local indirect slot `slot`.
     fn snapshot_list_words(
         &mut self,

@@ -2557,10 +2557,12 @@ impl WorkerState {
                     max_work_seq: b.write_seq,
                 });
             }
-            perf.early_land_batches.fetch_add(1, Ordering::Relaxed);
-            perf.early_land_items
-                .fetch_add(items.len() as u64, Ordering::Relaxed);
-            let outcomes = cb(&items).unwrap_or_default();
+            let outcomes = dispatch_early_land_batches(&items, MAX_EARLY_LAND_BATCH_BYTES, |chunk| {
+                perf.early_land_batches.fetch_add(1, Ordering::Relaxed);
+                perf.early_land_items
+                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                cb(chunk).unwrap_or_default()
+            });
             // ALWAYS call `finish_early_land` for every begun entry, even on error or short vec.
             for (pos, b) in begun.into_iter().enumerate() {
                 let ok = outcomes.get(pos).copied().unwrap_or(false);
@@ -3422,6 +3424,49 @@ impl PendingAsyncMsgs {
     }
 }
 
+/// Maximum summed changed-byte payload per batched early-landing `SubmitGate` lock acquisition.
+const MAX_EARLY_LAND_BATCH_BYTES: usize = 1024 * 1024;
+
+/// Invokes `land_chunk` on contiguous ordered chunks of `items` whose summed span bytes do not
+/// exceed `max_batch_bytes` (always advancing by at least 1 item). Returns one outcome bool per
+/// input item, filling `false` if a chunk callback returns fewer outcomes than its chunk length.
+fn dispatch_early_land_batches<F>(
+    items: &[EarlySsboLandItem<'_>],
+    max_batch_bytes: usize,
+    mut land_chunk: F,
+) -> Vec<bool>
+where
+    F: FnMut(&[EarlySsboLandItem<'_>]) -> Vec<bool>,
+{
+    let mut outcomes = vec![false; items.len()];
+    let mut start = 0usize;
+    while start < items.len() {
+        let mut end = start;
+        let mut batch_bytes = 0usize;
+        while let Some(item) = items.get(end) {
+            let item_bytes = item
+                .spans
+                .iter()
+                .fold(0usize, |acc, (_, bytes)| acc.saturating_add(bytes.len()));
+            if end > start && batch_bytes.saturating_add(item_bytes) > max_batch_bytes {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(item_bytes);
+            end = end.saturating_add(1);
+        }
+        if let Some(chunk) = items.get(start..end) {
+            let chunk_res = land_chunk(chunk);
+            if let Some(dst_slice) = outcomes.get_mut(start..end) {
+                for (dst, src) in dst_slice.iter_mut().zip(chunk_res.into_iter()) {
+                    *dst = src;
+                }
+            }
+        }
+        start = end;
+    }
+    outcomes
+}
+
 #[cfg(test)]
 mod eager_end_tests {
     use super::*;
@@ -3433,5 +3478,51 @@ mod eager_end_tests {
         assert!(!should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS - 1));
         assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS));
         assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS + 100));
+    }
+
+    #[test]
+    fn early_land_batches_split_by_byte_cap_preserving_order_and_short_returns() {
+        let s0 = [(0usize, vec![1u8; 600])];
+        let s1 = [(0usize, vec![2u8; 600])];
+        let s2 = [(0usize, vec![3u8; 1500])];
+        let s3 = [(0usize, vec![4u8; 200])];
+        let items = [
+            EarlySsboLandItem {
+                producer_id: 10,
+                phys_segments: &[],
+                spans: &s0,
+                max_work_seq: 1,
+            },
+            EarlySsboLandItem {
+                producer_id: 11,
+                phys_segments: &[],
+                spans: &s1,
+                max_work_seq: 2,
+            },
+            EarlySsboLandItem {
+                producer_id: 12,
+                phys_segments: &[],
+                spans: &s2,
+                max_work_seq: 3,
+            },
+            EarlySsboLandItem {
+                producer_id: 13,
+                phys_segments: &[],
+                spans: &s3,
+                max_work_seq: 4,
+            },
+        ];
+        let mut chunks: Vec<Vec<u64>> = Vec::new();
+        let outcomes = dispatch_early_land_batches(&items, 1024, |chunk| {
+            chunks.push(chunk.iter().map(|i| i.producer_id).collect());
+            if chunk.first().map(|i| i.producer_id) == Some(12) {
+                // Simulate short/error return on oversized single item.
+                Vec::new()
+            } else {
+                vec![true; chunk.len()]
+            }
+        });
+        assert_eq!(chunks, vec![vec![10], vec![11], vec![12], vec![13]]);
+        assert_eq!(outcomes, vec![true, true, false, true]);
     }
 }

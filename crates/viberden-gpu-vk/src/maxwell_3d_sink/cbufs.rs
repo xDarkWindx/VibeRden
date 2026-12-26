@@ -1715,7 +1715,7 @@ pub(super) fn fetch_compute_cbufs_cached_into(
                         ));
                         return Ok(());
                     }
-                } else {
+                } else if !is_dynamic {
                     let spans =
                         collect_compute_cbuf_cpu_spans(resources, bindless_cb_slot, slot, read_len);
                     if cbuf_cache.read_scratch.len() < clamped_len {

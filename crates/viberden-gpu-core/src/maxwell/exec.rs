@@ -4553,6 +4553,7 @@ impl MaxwellBackExecutor {
                 let res = evaluate_semaphore_acquire(bus, addr, payload, SemaphoreAcquireOp::Equal)
                     .and_then(|met| {
                         if met {
+                            sink_3d.on_cpu_memory_sync();
                             Ok(())
                         } else {
                             Err(GpuExecError::UnsupportedOp {
@@ -4566,6 +4567,11 @@ impl MaxwellBackExecutor {
                         .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
                 res
+            }
+
+            BackOp::CpuMemorySync => {
+                sink_3d.on_cpu_memory_sync();
+                Ok(())
             }
 
             BackOp::I2mUpload {

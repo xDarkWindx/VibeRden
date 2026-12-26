@@ -352,6 +352,9 @@ pub enum BackOp {
     },
     /// SL-5: concretized compute MME64 Data RAM and register patches applied before a macro runs.
     PatchComputeListState(Box<ComputeListPatches>),
+    /// Signals `GPUBack` that a mid-submit semaphore acquire was satisfied by reading guest RAM,
+    /// invalidating per-submit CPU-visibility stamps without triggering end-of-submit flushing.
+    CpuMemorySync,
 }
 
 /// Internal lightweight 3D op produced by [`Maxwell3dEngine`](super::Maxwell3dEngine)'s fast Front

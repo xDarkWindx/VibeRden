@@ -555,6 +555,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         self.ssbo_content_cache.on_inline_cbuf_writes(writes);
     }
 
+    fn on_cpu_memory_sync(&mut self) {
+        self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
+        self.ssbo_content_cache.on_submit_boundary();
+        self.cbuf_read_cache.on_submit_boundary();
+        self.geom_buffer_cache.on_submit_boundary();
+        self.descriptor_pool_cache.on_submit_boundary();
+    }
+
     fn snapshot_list_words(
         &mut self,
         slot: u32,

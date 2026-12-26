@@ -764,7 +764,8 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
             | BackOp::ZPassCounter { .. }
             | BackOp::SnapshotListWords { .. }
             | BackOp::ReleaseListSlot { .. }
-            | BackOp::PatchComputeListState(_) => {}
+            | BackOp::PatchComputeListState(_)
+            | BackOp::CpuMemorySync => {}
             BackOp::SemaphoreRelease {
                 addr,
                 payload,
@@ -1026,6 +1027,9 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
                         self.diag.acquires_met_in_memory.saturating_add(1);
                 }
                 if check.met || is_over {
+                    if check.met {
+                        let _ = self.push_op(BackOp::CpuMemorySync)?;
+                    }
                     return Ok(check);
                 }
                 // The queue has no release of the front's own to this word. Another channel may have
@@ -1038,7 +1042,11 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             }
         }
         let word = self.read_acquire_u32(gpu_va, watch)?;
-        Ok(AcquireCheck::of(word, payload, op))
+        let check = AcquireCheck::of(word, payload, op);
+        if check.met {
+            let _ = self.push_op(BackOp::CpuMemorySync)?;
+        }
+        Ok(check)
     }
 
     fn back_consumed_seq(&self) -> u64 {
@@ -2839,9 +2847,10 @@ mod tests {
         assert_eq!(retry(1, 0), (true, Some(2)));
         // They ran, and the word is what it was: more looks would never end.
         assert_eq!(retry(2, 0), (true, None));
-        // The next acquire has commands of its own before it: three of others and one more.
-        assert_eq!(retry(2, 7), (true, Some(6)));
-        assert_eq!(retry(6, 9), (false, None));
+        // The next acquire has commands of its own before it: three of others, the
+        // `CpuMemorySync` emitted by the RAM-satisfied acquire, and one more.
+        assert_eq!(retry(2, 7), (true, Some(7)));
+        assert_eq!(retry(7, 9), (false, None));
     }
 
     /// Contract Test #9: Queue capacity = 1 with `batch_limit = 64` proves partial flush executes
@@ -4324,5 +4333,88 @@ mod tests {
         assert_eq!(diag.acquire_waits_other_value, 1);
         assert_eq!(diag.acquires_met_in_queue, 1);
         assert_eq!(diag.acquires_met_in_memory, 2);
+    }
+
+    #[test]
+    fn cpu_memory_sync_emitted_only_for_ram_satisfied_acquires() {
+        use crate::maxwell::SemaphoreAcquireOp;
+
+        struct RecordingBridge {
+            consumed: u64,
+            ram: BTreeMap<u64, u32>,
+            sent: Vec<BackOp>,
+        }
+        impl FrontReadBridge for RecordingBridge {
+            fn send_batch(&mut self, ops: Vec<BackOp>, _end_seq: u64) -> Result<(), GpuExecError> {
+                self.sent.extend(ops);
+                Ok(())
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                self.consumed
+            }
+            fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+                self.consumed = self.consumed.max(target_seq);
+                Ok(())
+            }
+            fn read_gpu_coherent(
+                &mut self,
+                gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _by: FrontRead,
+            ) -> Result<(), GpuExecError> {
+                let w = self.ram.get(&gpu_va.get()).copied().unwrap_or(0);
+                dst.copy_from_slice(&w.to_le_bytes());
+                Ok(())
+            }
+        }
+
+        let sem_q = GpuVAddr::new(0x5523_9000);
+        let sem_m = GpuVAddr::new(0x5523_9010);
+        let mut bridge = RecordingBridge {
+            consumed: 0,
+            ram: BTreeMap::from([(sem_m.get(), 42)]),
+            sent: Vec::new(),
+        };
+        let mut seq = 0u64;
+        let mut pools = FrontRecyclePools::default();
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            // 1) Satisfied in-queue: must NOT emit CpuMemorySync.
+            sink.push_op(BackOp::SemaphoreRelease {
+                addr: sem_q,
+                payload: 7,
+                byte_len: 4,
+            })
+            .unwrap();
+            assert!(
+                sink.check_acquire(sem_q, 7, SemaphoreAcquireOp::Equal, &|| {})
+                    .unwrap()
+                    .met
+            );
+            sink.flush_pending().unwrap();
+        }
+        let syncs_after_queue = bridge
+            .sent
+            .iter()
+            .filter(|op| matches!(op, BackOp::CpuMemorySync))
+            .count();
+        assert_eq!(syncs_after_queue, 0);
+
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            // 2) Satisfied by reading guest RAM: MUST emit CpuMemorySync.
+            assert!(
+                sink.check_acquire(sem_m, 42, SemaphoreAcquireOp::Equal, &|| {})
+                    .unwrap()
+                    .met
+            );
+            sink.flush_pending().unwrap();
+        }
+        let syncs_after_mem = bridge
+            .sent
+            .iter()
+            .filter(|op| matches!(op, BackOp::CpuMemorySync))
+            .count();
+        assert_eq!(syncs_after_mem, 1);
     }
 }

@@ -745,22 +745,61 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
     effective_align: u32,
     bus: &mut dyn GpuMemoryBus,
     acc: &mut StageSsboAcc,
-    mut content_cache: Option<&mut SsboContentCache>,
+    content_cache: Option<&mut SsboContentCache>,
     dirty_surfaces: Option<&DirtySurfaceIndex>,
     perf: Option<&Vk3dPerfAtomics>,
 ) -> Result<(), GpuExecError> {
+    if ssbos.is_empty() {
+        return Ok(());
+    }
+    let mut ssbo_epochs: Option<SsboEpochSnapshot> = None;
+    fetch_stage_ssbos_with_epochs(
+        stage,
+        ssbos,
+        cbufs,
+        native_root_tables,
+        effective_align,
+        bus,
+        acc,
+        content_cache,
+        &mut ssbo_epochs,
+        dirty_surfaces,
+        perf,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares one SsboEpochSnapshot and sync_landed_ssbos across all shader stages in a draw"
+)]
+fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
+    stage: ShaderStage,
+    ssbos: &[SsboBinding],
+    cbufs: &[(ShaderStage, u32, C)],
+    native_root_tables: Option<&NativeRootTables>,
+    effective_align: u32,
+    bus: &mut dyn GpuMemoryBus,
+    acc: &mut StageSsboAcc,
+    mut content_cache: Option<&mut SsboContentCache>,
+    ssbo_epochs: &mut Option<SsboEpochSnapshot>,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
+    perf: Option<&Vk3dPerfAtomics>,
+) -> Result<(), GpuExecError> {
+    if ssbos.is_empty() {
+        return Ok(());
+    }
     let align_u64 = u64::from(effective_align.max(16));
     let align_mask = align_u64.saturating_sub(1);
     let mut tables = TableMemories::default();
     let mut cached_rt_bank: u32 = u32::MAX;
     let mut cached_rt_bytes = [0u8; NativeRootTables::SIZE_BYTES];
     let mut cached_cb_slot: Option<(u32, &[u8])> = None;
-    let mut ssbo_epochs = if let Some(cache) = content_cache.as_deref_mut() {
+    if ssbo_epochs.is_none()
+        && let Some(cache) = content_cache.as_deref_mut()
+    {
         cache.sync_landed_ssbos(bus);
-        Some(SsboEpochSnapshot::capture(bus, &cache.dirty_ssbos))
-    } else {
-        None
-    };
+        *ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &cache.dirty_ssbos));
+    }
     for ssbo in ssbos {
         let mut locate =
             |cbuf: &[u8]| locate_ssbo(ssbo, ssbos, cbuf, align_u64, &mut tables, &mut *bus);
@@ -830,13 +869,13 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
                     buffer.reach(sub_offset, min_bytes),
                     align_u64,
                     ssbo.writable,
-                    ssbo_epochs,
+                    *ssbo_epochs,
                     dirty_surfaces,
                     perf,
                     bus,
                 );
                 if cache.misses != misses_before {
-                    ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &cache.dirty_ssbos));
+                    *ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &cache.dirty_ssbos));
                 }
                 res
             }
@@ -1586,7 +1625,8 @@ pub(super) fn fetch_all_draw_ssbos_recorded_into<C: AsRef<[u8]>>(
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
     let mut pass = 0usize;
     loop {
-        let mut fetch_res = fetch_stage_ssbos_with_root_tables(
+        let mut ssbo_epochs: Option<SsboEpochSnapshot> = None;
+        let mut fetch_res = fetch_stage_ssbos_with_epochs(
             first_stage,
             vs_ssbos,
             cbufs,
@@ -1595,6 +1635,7 @@ pub(super) fn fetch_all_draw_ssbos_recorded_into<C: AsRef<[u8]>>(
             bus,
             &mut acc,
             content_cache.as_deref_mut(),
+            &mut ssbo_epochs,
             dirty_surfaces,
             perf,
         );
@@ -1602,7 +1643,7 @@ pub(super) fn fetch_all_draw_ssbos_recorded_into<C: AsRef<[u8]>>(
             && let Some(opt) = opt_stages
         {
             fetch_res = opt.try_for_each_stage(|stage, _, tr| {
-                fetch_stage_ssbos_with_root_tables(
+                fetch_stage_ssbos_with_epochs(
                     stage,
                     &tr.resources.ssbos,
                     cbufs,
@@ -1611,13 +1652,14 @@ pub(super) fn fetch_all_draw_ssbos_recorded_into<C: AsRef<[u8]>>(
                     bus,
                     &mut acc,
                     content_cache.as_deref_mut(),
+                    &mut ssbo_epochs,
                     dirty_surfaces,
                     perf,
                 )
             });
         }
         let fetch_res = fetch_res.and_then(|()| {
-            fetch_stage_ssbos_with_root_tables(
+            fetch_stage_ssbos_with_epochs(
                 ShaderStage::Fragment,
                 fs_ssbos,
                 cbufs,
@@ -1626,6 +1668,7 @@ pub(super) fn fetch_all_draw_ssbos_recorded_into<C: AsRef<[u8]>>(
                 bus,
                 &mut acc,
                 content_cache.as_deref_mut(),
+                &mut ssbo_epochs,
                 dirty_surfaces,
                 perf,
             )

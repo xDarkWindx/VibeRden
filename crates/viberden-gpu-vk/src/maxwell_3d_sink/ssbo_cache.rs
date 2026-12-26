@@ -49,7 +49,41 @@ pub(super) fn record_ssbo_bind_range_cap_hit(
 const SSBO_HOT_PAGE_STRIKE_THRESHOLD: u8 = 2;
 const SSBO_MAX_HOT_PAGES_PER_ENTRY: usize = 2048;
 const SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS: u16 = 1024;
-const SSBO_MRU_SLOTS: usize = 16;
+const SSBO_LOOKUP_CACHE_SLOTS: usize = 256;
+const SSBO_LOOKUP_CACHE_MASK: usize = SSBO_LOOKUP_CACHE_SLOTS - 1;
+
+#[inline]
+fn lookup_cache_idx(aligned_base: u64) -> usize {
+    usize::try_from((aligned_base >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56).unwrap_or(0)
+        & SSBO_LOOKUP_CACHE_MASK
+}
+
+#[inline]
+fn covering_entry_matches(
+    entry_base: u64,
+    entry_len: u64,
+    cap_hit: bool,
+    aligned_base: u64,
+    min_aligned: u64,
+    align: u64,
+) -> bool {
+    if entry_len == 0 || aligned_base < entry_base {
+        return false;
+    }
+    let rel_off = aligned_base.saturating_sub(entry_base);
+    if !rel_off.is_multiple_of(align) {
+        return false;
+    }
+    let Some(avail) = entry_len.checked_sub(rel_off) else {
+        return false;
+    };
+    if avail < min_aligned {
+        return false;
+    }
+    !(cap_hit
+        && entry_len >= MAX_SSBO_BIND_RANGE
+        && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2))
+}
 /// Longest window that joining may create. Its pages stay far below what `ArmedRegionEpochs` can
 /// track, so a joined window is still validated by region and not page by page.
 const SSBO_MAX_JOINED_BYTES: u64 = 4 * MAX_SSBO_BIND_RANGE;
@@ -216,9 +250,11 @@ pub(crate) struct SsboContentCache {
     pub(super) scratch_phys_runs: Vec<(u64, u64)>,
     pub(super) scratch_hot_dirty: Vec<usize>,
     pub(super) scratch_hot_sub_dirty: Vec<usize>,
-    /// 4-entry MRU lookup cache `(entry_base, entry_len, cap_hit)` checked before `BTreeMap::range`
-    /// in [`Self::find_covering_entry_base`].
-    pub(super) mru_entries: [(u64, u64, bool); SSBO_MRU_SLOTS],
+    /// L0 last-hit window `(entry_base, entry_len, cap_hit)` and O(1) direct-mapped lookup cache
+    /// `(entry_base, entry_len, cap_hit, clear_gen)` checked before `BTreeMap::range`.
+    pub(super) last_entry: (u64, u64, bool),
+    pub(super) lookup_cache: Box<[(u64, u64, bool, u32)]>,
+    pub(super) lookup_clear_gen: u32,
     /// 2 KiB (16,384-bit, 2-hash) L1-resident bloom filter of physical 4 KiB pages currently in
     /// `hot_pages` across all entries, used to ignore unrelated `InlineCbufBatch` writes in O(1).
     pub(super) hot_pages_bloom: Box<[u64; SSBO_HOT_BLOOM_WORDS]>,
@@ -483,7 +519,9 @@ impl Default for SsboContentCache {
             scratch_phys_runs: Vec::new(),
             scratch_hot_dirty: Vec::new(),
             scratch_hot_sub_dirty: Vec::new(),
-            mru_entries: [(0, 0, false); SSBO_MRU_SLOTS],
+            last_entry: (0, 0, false),
+            lookup_cache: vec![(0, 0, false, 0); SSBO_LOOKUP_CACHE_SLOTS].into_boxed_slice(),
+            lookup_clear_gen: 1,
             hot_pages_bloom: Box::new([0; SSBO_HOT_BLOOM_WORDS]),
             any_hot_pages: false,
             hot_inline_hit_gen: 0,
@@ -498,8 +536,6 @@ impl Default for SsboContentCache {
 pub(super) struct SsboEpochSnapshot {
     gmmu_raw: Option<u64>,
     host_raw: Option<u64>,
-    gmmu_eff: Option<u64>,
-    host_eff: Option<u64>,
     armed: Option<u64>,
     global: Option<u64>,
     dirty_ssbo_gen: u64,
@@ -511,12 +547,9 @@ impl SsboEpochSnapshot {
     pub(super) fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
         let gmmu_raw = bus.gmmu_mapping_generation();
         let host_raw = bus.host_mapping_epoch();
-        let (gmmu_eff, host_eff) = effective_mapping_epochs(bus);
         Self {
             gmmu_raw,
             host_raw,
-            gmmu_eff,
-            host_eff,
             armed: bus.armed_invalidation_epoch(),
             global: bus.global_write_epoch(),
             dirty_ssbo_gen: dirty_ssbos.mutation_gen(),
@@ -588,28 +621,21 @@ impl SsboContentCache {
     }
 
     #[inline]
-    fn promote_mru(&mut self, base: u64, byte_len: u64, cap_hit: bool) {
-        if let Some(pos) = self
-            .mru_entries
-            .iter()
-            .position(|&(b, l, _)| l > 0 && b == base)
-        {
-            if let Some(prefix) = self.mru_entries.get_mut(..=pos) {
-                prefix.rotate_right(1);
-            }
-            self.mru_entries[0] = (base, byte_len, cap_hit);
-            return;
+    fn record_lookup(&mut self, aligned_base: u64, base: u64, byte_len: u64, cap_hit: bool) {
+        self.last_entry = (base, byte_len, cap_hit);
+        let idx = lookup_cache_idx(aligned_base);
+        if let Some(slot) = self.lookup_cache.get_mut(idx) {
+            *slot = (base, byte_len, cap_hit, self.lookup_clear_gen);
         }
-        self.mru_entries.rotate_right(1);
-        self.mru_entries[0] = (base, byte_len, cap_hit);
     }
 
     #[inline]
-    fn invalidate_mru_base(&mut self, base: u64) {
-        for slot in &mut self.mru_entries {
-            if slot.1 > 0 && slot.0 == base {
-                *slot = (0, 0, false);
-            }
+    fn invalidate_lookup(&mut self) {
+        self.last_entry = (0, 0, false);
+        self.lookup_clear_gen = self.lookup_clear_gen.wrapping_add(1);
+        if self.lookup_clear_gen == 0 {
+            self.lookup_clear_gen = 1;
+            self.lookup_cache.fill((0, 0, false, 0));
         }
     }
 
@@ -1099,7 +1125,7 @@ impl SsboContentCache {
         let Some(old) = self.entries.remove(&base) else {
             return false;
         };
-        self.invalidate_mru_base(base);
+        self.invalidate_lookup();
         let len = u64::try_from(old.byte_len).unwrap_or(u64::MAX);
         if old.gpu_dirty {
             self.owing.push((old.content_id, len));
@@ -1704,65 +1730,36 @@ impl SsboContentCache {
         min_offset_align: u64,
     ) -> Option<u64> {
         let align = min_offset_align.max(16);
-        let mut mru_hit: Option<(usize, u64)> = None;
-        for (i, &(entry_base, entry_len, cap_hit)) in self.mru_entries.iter().enumerate() {
-            if entry_len == 0 || aligned_base < entry_base {
-                continue;
-            }
-            let rel_off = aligned_base.saturating_sub(entry_base);
-            if !rel_off.is_multiple_of(align) {
-                continue;
-            }
-            let Some(avail) = entry_len.checked_sub(rel_off) else {
-                continue;
-            };
-            if avail < min_aligned {
-                continue;
-            }
-            if cap_hit
-                && entry_len >= MAX_SSBO_BIND_RANGE
-                && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2)
-            {
-                continue;
-            }
-            mru_hit = Some((i, entry_base));
-            break;
+        let (lb, ll, lcap) = self.last_entry;
+        if covering_entry_matches(lb, ll, lcap, aligned_base, min_aligned, align) {
+            return Some(lb);
         }
-        if let Some((i, entry_base)) = mru_hit {
-            if i > 0
-                && let Some(prefix) = self.mru_entries.get_mut(..=i)
-            {
-                prefix.rotate_right(1);
-            }
-            return Some(entry_base);
+        let idx = lookup_cache_idx(aligned_base);
+        if let Some(&(cb, cl, ccap, cgen)) = self.lookup_cache.get(idx)
+            && cgen == self.lookup_clear_gen
+            && covering_entry_matches(cb, cl, ccap, aligned_base, min_aligned, align)
+        {
+            self.last_entry = (cb, cl, ccap);
+            return Some(cb);
         }
         let mut found: Option<(u64, u64, bool)> = None;
         for (&entry_base, entry) in self.entries.range(..=aligned_base).rev().take(16) {
-            let rel_off = aligned_base.saturating_sub(entry_base);
-            if !rel_off.is_multiple_of(align) {
-                continue;
-            }
             let entry_len = u64::try_from(entry.byte_len).unwrap_or(0);
-            let Some(avail) = entry_len.checked_sub(rel_off) else {
-                continue;
-            };
-            if avail < min_aligned {
-                continue;
-            }
-            // When the cached window hit the 16 MiB cap (mapping continues past the window),
-            // require at least half the cap to remain after `aligned_base` so dynamic indexing
-            // near the tail is never truncated.
-            if entry.cap_hit
-                && entry_len >= MAX_SSBO_BIND_RANGE
-                && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2)
-            {
+            if !covering_entry_matches(
+                entry_base,
+                entry_len,
+                entry.cap_hit,
+                aligned_base,
+                min_aligned,
+                align,
+            ) {
                 continue;
             }
             found = Some((entry_base, entry_len, entry.cap_hit));
             break;
         }
         if let Some((entry_base, entry_len, cap_hit)) = found {
-            self.promote_mru(entry_base, entry_len, cap_hit);
+            self.record_lookup(aligned_base, entry_base, entry_len, cap_hit);
             return Some(entry_base);
         }
         None
@@ -1936,7 +1933,7 @@ impl SsboContentCache {
             let (cur_gmmu_opt, cur_host, cur_armed_fast, cur_global_fast, cur_dirty_ssbo_gen, maybe_overlays) =
                 if let Some(ep) = epochs {
                     let (g, h) = if entry.cap_hit {
-                        (ep.gmmu_eff, ep.host_eff)
+                        effective_mapping_epochs(bus)
                     } else {
                         (ep.gmmu_raw, ep.host_raw)
                     };
@@ -2810,7 +2807,7 @@ impl SsboContentCache {
                 last_used: seq,
             },
         );
-        self.promote_mru(probe_base, len_u64, cap_hit);
+        self.record_lookup(aligned_base, probe_base, len_u64, cap_hit);
         Ok((out_sb, cap_hit))
     }
 }
@@ -2987,7 +2984,7 @@ mod ssbo_fastpath_tests {
         cache.record_hot_page_bloom(hot_pg);
         entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
         cache.entries.insert(base, entry);
-        cache.promote_mru(base, 0x2000, false);
+        cache.record_lookup(base, base, 0x2000, false);
 
         // MRU hit returns covering base immediately.
         assert_eq!(
@@ -3400,7 +3397,7 @@ mod joined_window_tests {
 
         let (first, _) = bind(&mut cache, &mut bus, 6 * MIB, 16, true);
         assert_eq!(windows(&cache)[0], (4 * MIB, 16 * MIB));
-        cache.mru_entries = SsboContentCache::default().mru_entries;
+        cache.invalidate_lookup();
         let (again, _) = bind(&mut cache, &mut bus, 6 * MIB, 16, true);
         assert_eq!(first.content_id, again.content_id);
 
@@ -4893,5 +4890,82 @@ mod hot_page_tests {
             window.cache.entries.get(&VA).unwrap().last_validated_fast.0,
             window.cache.submit_seq
         );
+    }
+
+    #[test]
+    fn direct_mapped_lookup_cache_invalidates_across_pages_and_wraps() {
+        let mut cache = SsboContentCache::default();
+        let base = 0x4000_0000u64;
+        let len = 0x4000u64;
+        cache.record_lookup(base, base, len, false);
+        cache.record_lookup(base + 0x2000, base, len, false);
+        // Evicting L0 (`last_entry`) still hits L1 `lookup_cache` for both pages.
+        cache.last_entry = (0, 0, false);
+        assert_eq!(cache.find_covering_entry_base(base, 16, 16), Some(base));
+        cache.last_entry = (0, 0, false);
+        assert_eq!(
+            cache.find_covering_entry_base(base + 0x2000, 16, 16),
+            Some(base)
+        );
+        // Generation bump invalidates ALL pages of the multi-page entry at once.
+        cache.invalidate_lookup();
+        assert_eq!(cache.find_covering_entry_base(base, 16, 16), None);
+        assert_eq!(cache.find_covering_entry_base(base + 0x2000, 16, 16), None);
+        // Wrap-around at `u32::MAX` resets generation to 1 and clears the table.
+        cache.lookup_clear_gen = u32::MAX;
+        cache.record_lookup(base, base, len, false);
+        cache.invalidate_lookup();
+        assert_eq!(cache.lookup_clear_gen, 1);
+        assert_eq!(cache.find_covering_entry_base(base, 16, 16), None);
+        assert!(cache.lookup_cache.iter().all(|&(_, _, _, g)| g == 0));
+    }
+
+    #[test]
+    fn epoch_snapshot_skips_effective_mapping_epochs_until_cap_hit() {
+        struct CountingEpochBus {
+            inval_calls: std::cell::Cell<usize>,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for CountingEpochBus {
+            fn read_gpu(&mut self, _gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for CountingEpochBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+                self.inval_calls
+                    .set(self.inval_calls.get().saturating_add(1));
+                Some((1, 1))
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+        }
+        let bus = CountingEpochBus {
+            inval_calls: std::cell::Cell::new(0),
+        };
+        let dirty = DirtySsboIndex::default();
+        let snap = SsboEpochSnapshot::capture(&bus, &dirty);
+        assert_eq!(snap.gmmu_raw, Some(1));
+        assert_eq!(snap.host_raw, Some(1));
+        assert_eq!(bus.inval_calls.get(), 0);
     }
 }

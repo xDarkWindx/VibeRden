@@ -161,6 +161,10 @@ pub struct RunnerConfig {
     /// When `true`, captures compiled JIT block descriptors (`CpuCore::dump_jit_block_map`) at
     /// session stop for offline ETL/WPR hotspot attribution. Default `false`.
     pub capture_jit_block_map: bool,
+    /// When `true`, enables lock-free repeated no-op `svcSleepThread(0/-1)` and lock-free
+    /// `svcGetCurrentProcessorNumber` in [`crate::MultiCoreGuestMachine`] (`exp:hos_fast_yield`).
+    /// Disabled in `exact` and single-core modes; default `false`.
+    pub fast_svc_enabled: bool,
 }
 
 impl RunnerConfig {
@@ -208,6 +212,7 @@ impl Default for RunnerConfig {
             single_step: false,
             max_run_overshoot_guard: 0,
             capture_jit_block_map: false,
+            fast_svc_enabled: false,
         }
     }
 }
@@ -432,6 +437,10 @@ pub struct MultiCoreLockStats {
     pub core_loans: u64,
     /// Longest observed IPC core loan duration in guest CNTPCT ticks.
     pub core_loan_max_ticks: u64,
+    /// Repeated no-op `svcSleepThread(0/-1)` calls served lock-free without acquiring `shared`.
+    pub fast_yield_skips: u64,
+    /// `svcGetCurrentProcessorNumber` calls served lock-free without acquiring `shared`.
+    pub fast_cpunum_hits: u64,
 }
 
 impl MultiCoreLockStats {

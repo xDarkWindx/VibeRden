@@ -389,6 +389,8 @@ impl SharedLockMetrics {
             quantum_tick_switches: self.quantum_tick_switches.load(Ordering::Relaxed),
             core_loans: 0,
             core_loan_max_ticks: 0,
+            fast_yield_skips: 0,
+            fast_cpunum_hits: 0,
         }
     }
 }

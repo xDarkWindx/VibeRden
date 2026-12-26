@@ -805,6 +805,49 @@ public:
         return code_stats;
     }
 
+    std::vector<Jit::JitBlockMapEntry> GetBlockMap() const {
+        std::vector<Jit::JitBlockMapEntry> out;
+        out.reserve(emitter.block_descriptors.size());
+        const uintptr_t code_begin = reinterpret_cast<uintptr_t>(block_of_code.GetCodeBegin());
+        const auto& patches = emitter.fastmem_patch_info;
+        for (const auto& [loc, desc] : emitter.block_descriptors) {
+            const u64 host_addr = static_cast<u64>(reinterpret_cast<uintptr_t>(desc.entrypoint));
+            const u32 host_size = static_cast<u32>(desc.size);
+            u32 fastmem_sites = 0;
+            u32 page_table_sites = 0;
+            if (host_addr >= code_begin && host_size > 0 && !patches.empty()) {
+                const u64 rel_start = host_addr - code_begin;
+                const u64 rel_end = rel_start + host_size;
+                if (rel_start <= UINT32_MAX) {
+                    const u32 lo = static_cast<u32>(rel_start);
+                    auto it = std::lower_bound(
+                        patches.begin(),
+                        patches.end(),
+                        lo,
+                        [](const auto& info, u32 key) { return info.rip < key; });
+                    for (; it != patches.end() && static_cast<u64>(it->rip) < rel_end; ++it) {
+                        if (it->recompile != 0) {
+                            ++fastmem_sites;
+                        } else {
+                            ++page_table_sites;
+                        }
+                    }
+                }
+            }
+            out.push_back(Jit::JitBlockMapEntry{
+                host_addr,
+                A64::LocationDescriptor{loc}.PC(),
+                host_size,
+                fastmem_sites,
+                page_table_sites,
+            });
+        }
+        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+            return a.host_addr < b.host_addr;
+        });
+        return out;
+    }
+
     bool IsExecuting() const {
         return is_executing;
     }
@@ -1784,6 +1827,10 @@ bool Jit::StoreExclusive(VAddr vaddr, const std::function<bool(Vector)>& store) 
 
 Jit::CodeStats Jit::GetCodeStats() const {
     return impl->GetCodeStats();
+}
+
+std::vector<Jit::JitBlockMapEntry> Jit::GetBlockMap() const {
+    return impl->GetBlockMap();
 }
 
 bool Jit::IsExecuting() const {

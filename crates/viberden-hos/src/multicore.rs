@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
 use viberden_types::{
     ByteLen, CodeStats, CpuContext, CpuCore, CpuEnv, CpuInterruptHandle, GuestPAddr, GuestVAddr,
+    HaltReason, InterruptMask, JitBlockMapEntry, KernelObjectHandle, WriterId,
 };
 
 use crate::SvcId;
@@ -442,6 +443,9 @@ struct SharedMultiCoreState<P, I, H> {
     max_steps: Option<u64>,
     /// Of the cores that have ended.
     code_stats: CodeStats,
+    /// Compiled JIT blocks captured from each core at teardown when `config.capture_jit_block_map`
+    /// is enabled.
+    jit_blocks: Vec<JitBlockMapEntry>,
 }
 
 impl<P, I, H> SharedMultiCoreState<P, I, H>
@@ -646,6 +650,7 @@ where
             ipc_diag: self.ipc.ipc_diag_stats(),
             code: self.code_stats,
             lock_stats,
+            jit_blocks: std::mem::take(&mut self.jit_blocks),
         }
     }
 }
@@ -839,6 +844,7 @@ where
                 total_steps: 0,
                 max_steps: None,
                 code_stats: CodeStats::default(),
+                jit_blocks: Vec::new(),
             },
         })
     }
@@ -898,9 +904,11 @@ where
         );
         let shared = Mutex::new(self.shared);
         let lock_metrics = SharedLockMetrics::default();
+        let capture_jit_block_map = shared
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .config
+            .capture_jit_block_map;
         let wakes = CoreWakes::new(self.cores.len());
         let timer_cv = Arc::new(Condvar::new());
         if let Ok(mut st) = shared.lock() {
@@ -935,8 +943,18 @@ where
                         &clock_ref,
                         &interrupts_ref,
                     );
+                    let mut core_blocks = Vec::new();
+                    if capture_jit_block_map {
+                        core.dump_jit_block_map(&mut core_blocks);
+                        for entry in &mut core_blocks {
+                            entry.core_id = core_id;
+                        }
+                    }
                     let mut st = lock_shared_measured(shared_ref, &lock_metrics_ref.other);
                     st.code_stats.add(&core.code_stats());
+                    if !core_blocks.is_empty() {
+                        st.jit_blocks.extend(core_blocks);
+                    }
                 });
                 if let Ok(h) = spawn_res {
                     handles.push(h);

@@ -907,3 +907,20 @@ fn only_the_fast_image_without_cycle_counting_leaves_blocks_out() {
         DynarmicA64::<TestJitEnv>::new(fast, &monitor, &config, CoreExecutionMode::Fast).is_err()
     );
 }
+
+#[test]
+fn fast_image_dumps_compiled_jit_block_map_entries() {
+    let mut m = Machine::new(1, 0).with(CODE, &BUMP);
+    let _ = m.run(0, CODE);
+    let mut blocks = Vec::new();
+    m.cores[0].dump_jit_block_map(&mut blocks);
+    assert!(
+        !blocks.is_empty(),
+        "dynarmic-fast should export at least one compiled block after execution"
+    );
+    let hit = blocks.iter().find(|b| b.guest_pc == CODE);
+    assert!(
+        hit.is_some_and(|b| b.host_addr != 0 && b.host_size > 0),
+        "expected compiled block for CODE ({CODE:#x}) with non-zero host address and size, got {blocks:?}"
+    );
+}

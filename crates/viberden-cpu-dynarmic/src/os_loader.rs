@@ -14,7 +14,7 @@ use crate::abi::{
     CoreA32SetTpidruroFn, CoreA32StepFn, CoreClearCacheFn, CoreClearExclusiveStateFn,
     CoreClearHaltFn, CoreCreateFn, CoreDestroyFn, CoreGetContextFn, CoreHaltExecutionFn,
     CoreInvalidateCacheRangeFn, CoreRunFn, CoreSetContextFn, CoreSetTpidrroEl0Fn, CoreStepFn,
-    CoreCreateWithPageTableFn,
+    CoreCreateWithPageTableFn, DumpBlockMapFn,
     MonitorClearFn, MonitorClearProcessorFn, MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn,
     ViberdenDynarmicA32Vtable, ViberdenDynarmicVtable,
 };
@@ -67,6 +67,7 @@ const SYM_MARK_EXCLUSIVE: &CStr = c"viberden_dynarmic_mark_exclusive";
 const SYM_KEEP_EXCLUSIVE: &CStr = c"viberden_dynarmic_keep_exclusive";
 const SYM_STORE_EXCLUSIVE: &CStr = c"viberden_dynarmic_store_exclusive";
 const SYM_CODE_STATS: &CStr = c"viberden_dynarmic_code_stats";
+const SYM_DUMP_BLOCK_MAP: &CStr = c"viberden_dynarmic_dump_block_map";
 
 const SYM_A32_QUERY_ABI: &CStr = c"viberden_dynarmic_a32_query_abi";
 const SYM_A32_CREATE: &CStr = c"viberden_dynarmic_a32_create";
@@ -215,6 +216,9 @@ pub(crate) unsafe fn resolve_vtable<R: SymbolResolver>(
     // SAFETY: Optional additive symbol matching `viberden_dynarmic_create_with_page_table`.
     let create_with_page_table: Option<CoreCreateWithPageTableFn> =
         unsafe { resolve_typed(resolver, SYM_CREATE_WITH_PAGE_TABLE) }.ok();
+    // SAFETY: Optional diagnostic symbol matching `viberden_dynarmic_dump_block_map`.
+    let dump_block_map: Option<DumpBlockMapFn> =
+        unsafe { resolve_typed(resolver, SYM_DUMP_BLOCK_MAP) }.ok();
     // SAFETY: Same invariant for `viberden_dynarmic_destroy`.
     let destroy: CoreDestroyFn = unsafe { resolve_typed(resolver, SYM_DESTROY) }?;
     // SAFETY: Same invariant for `viberden_dynarmic_run`.
@@ -253,6 +257,7 @@ pub(crate) unsafe fn resolve_vtable<R: SymbolResolver>(
         monitor_clear_processor,
         create,
         create_with_page_table,
+        dump_block_map,
         destroy,
         run,
         step,

@@ -29,7 +29,7 @@ use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{
     CodeStats, CpuContext, CpuControlError, CpuCore, CpuEnv, CpuInterruptController,
     CpuInterruptHandle, CpuStateError, HaltReason, InternalFaultKind, InterruptControlError,
-    InterruptMask, InterruptWake, u128_to_le_u64_pair,
+    InterruptMask, InterruptWake, JitBlockMapEntry, u128_to_le_u64_pair,
 };
 
 pub use a32::DynarmicA32;
@@ -57,7 +57,7 @@ use trampoline::with_store_callback;
 
 use abi::{
     CONFIG_FLAG_INTERPRET_COLD_BLOCKS, ColdBlockVtable, CoreClearExclusiveStateFn,
-    VIBERDEN_STATUS_OK, ViberdenCodeStats,
+    VIBERDEN_STATUS_OK, ViberdenCodeStats, ViberdenJitBlockEntry,
 };
 use library::ExclusiveMonitorInner;
 use wake::DynarmicWakeState;
@@ -802,6 +802,45 @@ impl<E: CpuEnv> CpuCore<E> for DynarmicA64<E> {
         }
     }
 
+    fn dump_jit_block_map(&self, out: &mut Vec<JitBlockMapEntry>) {
+        let Some(dump_fn) = self.vtable.dump_block_map else {
+            return;
+        };
+        let handle = self.wake_state.raw_handle();
+        if handle.is_null() {
+            return;
+        }
+        let mut count: u32 = 0;
+        // SAFETY: `handle` is live (non-null) and owned by `&self`; passing null `out_entries`
+        // with `capacity = 0` queries the total compiled block count into `&raw mut count`.
+        let status = unsafe { dump_fn(handle, std::ptr::null_mut(), 0, &raw mut count) };
+        if status != VIBERDEN_STATUS_OK || count == 0 {
+            return;
+        }
+        let Ok(cap_usize) = usize::try_from(count) else {
+            return;
+        };
+        let mut raw = vec![ViberdenJitBlockEntry::default(); cap_usize];
+        let mut written: u32 = 0;
+        // SAFETY: `raw` is uniquely owned with `count` elements of `ViberdenJitBlockEntry`.
+        let status = unsafe { dump_fn(handle, raw.as_mut_ptr(), count, &raw mut written) };
+        if status != VIBERDEN_STATUS_OK {
+            return;
+        }
+        let take = usize::try_from(written).unwrap_or(0).min(raw.len());
+        out.reserve(take);
+        for entry in raw.iter().take(take) {
+            out.push(JitBlockMapEntry {
+                core_id: 0,
+                host_addr: entry.host_addr,
+                guest_pc: entry.guest_pc,
+                host_size: entry.host_size,
+                fastmem_sites: entry.fastmem_sites,
+                page_table_sites: entry.page_table_sites,
+            });
+        }
+    }
+
     fn clear_exclusive_state(&mut self, env: &mut E) -> Result<(), CpuControlError> {
         // R1: always disarm the physical reservation + write-watch FIRST before touching backend.
         env.clear_exclusive();
@@ -1391,6 +1430,7 @@ mod tests {
             monitor_clear_processor: mock_monitor_clear_proc,
             create: mock_core_create,
             create_with_page_table: None,
+            dump_block_map: None,
             destroy: mock_core_destroy,
             run: mock_core_run,
             step: mock_core_step,

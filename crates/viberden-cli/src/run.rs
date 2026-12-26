@@ -13525,6 +13525,7 @@ struct SingleCpuRuntimeOptions<'a> {
     live_input: Option<Arc<Mutex<LiveInputHub>>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
     window_present: Option<VkMaxwell3dWindowPresentConfig>,
+    capture_jit_block_map: bool,
     max_frames: Option<u64>,
 }
 
@@ -13668,6 +13669,7 @@ impl<'a> SingleCpuRuntimeOptions<'a> {
             live_input: None,
             trace_recorder: None,
             window_present: None,
+            capture_jit_block_map: false,
             max_frames: None,
         }
     }
@@ -13731,6 +13733,7 @@ where
             live_input: None,
             trace_recorder: None,
             window_present: None,
+            capture_jit_block_map: false,
             max_frames: None,
         },
         make_core,
@@ -14124,6 +14127,7 @@ where
             RunnerConfig {
                 quantum_ticks: runner_quantum_ticks_for_policy(policies),
                 max_run_overshoot_guard,
+                capture_jit_block_map: opts.capture_jit_block_map,
                 ..RunnerConfig::default()
             }
             .with_platform_clock(platform_facts),
@@ -14402,6 +14406,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         RunnerConfig {
             quantum_ticks: runner_quantum_ticks_for_policy(policies),
             max_run_overshoot_guard,
+            capture_jit_block_map: opts.capture_jit_block_map,
             ..RunnerConfig::default()
         }
         .with_platform_clock(platform_facts),
@@ -15058,6 +15063,7 @@ fn build_run_report(
         ipc_diag: ipc.ipc_diag_stats(),
         code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
     }
 }
 
@@ -15709,6 +15715,7 @@ where
             live_input: None,
             trace_recorder: None,
             window_present: None,
+            capture_jit_block_map: false,
             max_frames: None,
         },
         make_cores,
@@ -19567,11 +19574,50 @@ fn write_unclean_crash_diagnostics(
 }
 
 #[expect(clippy::too_many_lines, reason = "one line of the log after another")]
+fn write_jit_block_map_tsv(
+    path: &Path,
+    blocks: &[viberden_types::JitBlockMapEntry],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create jit-map directory: {err}"))?;
+    }
+    let mut out = String::with_capacity(blocks.len().saturating_mul(64).saturating_add(64));
+    out.push_str("core\thost_addr\thost_size\tguest_pc\tfastmem_sites\tpage_table_sites\n");
+    for entry in blocks {
+        let _ = writeln!(
+            out,
+            "{}\t0x{:016x}\t{}\t0x{:016x}\t{}\t{}",
+            entry.core_id,
+            entry.host_addr,
+            entry.host_size,
+            entry.guest_pc,
+            entry.fastmem_sites,
+            entry.page_table_sites,
+        );
+    }
+    fs::write(path, out).map_err(|err| format!("failed to write jit-map `{}`: {err}", path.display()))
+}
+
 fn finish_run_session_artifacts(
     args: &RunArgs,
     session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
     summary: &RunArtifactSummary<'_>,
 ) -> Result<(), String> {
+    if let Some(jit_map_path) = args.log.jit_map.as_deref() {
+        write_jit_block_map_tsv(jit_map_path, &summary.report.jit_blocks)?;
+        if let Some(log_arc) = session_log
+            && let Ok(mut writer) = log_arc.lock()
+        {
+            let _ = writer.write_config_line(&format!(
+                "[Stop] jit_map: blocks={} path={}",
+                summary.report.jit_blocks.len(),
+                jit_map_path.display()
+            ));
+        }
+    }
     if let Some(log_arc) = session_log {
         let mut writer = log_arc
             .lock()
@@ -21038,6 +21084,7 @@ fn run_guest_image_with_meta(
                 live_input,
                 trace_recorder: trace_recorder.clone(),
                 window_present,
+                capture_jit_block_map: args.log.jit_map.is_some(),
                 max_frames: args.max_frames.map(std::num::NonZeroU64::get),
             },
         },
@@ -23703,6 +23750,7 @@ mod tests {
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
         };
         let json = super::format_run_report_json(
             &resolved,
@@ -23869,6 +23917,7 @@ mod tests {
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
         };
         let mut zero_gpu = super::CliGpuExecDiagnostics::new(false);
         zero_gpu.pipelines_evicted = 9;
@@ -28905,6 +28954,7 @@ mod tests {
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let vk_val_diag = super::CliGpuExecDiagnostics::new(true);
@@ -29082,6 +29132,7 @@ mod tests {
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let mut dump_err_diag = clean_diag.clone();
@@ -29330,6 +29381,7 @@ mod tests {
             live_input: None,
             trace_recorder: None,
             window_present: None,
+            capture_jit_block_map: false,
             max_frames: None,
         };
         let _present_guard_log = super::install_vi_present_hook(
@@ -29948,6 +30000,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    capture_jit_block_map: false,
                     max_frames: None,
                 },
                 |_facts| Ok(InterpA64::new()),
@@ -30048,6 +30101,7 @@ mod tests {
                         live_input: None,
                         trace_recorder: None,
                         window_present: None,
+                        capture_jit_block_map: false,
                         max_frames: None,
                     },
                     |_facts| Ok((InterpA64::new(), InterpA64::new())),
@@ -30103,6 +30157,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    capture_jit_block_map: false,
                     max_frames: None,
                 },
                 |_facts| Ok(InterpA64::new()),
@@ -30140,6 +30195,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    capture_jit_block_map: false,
                     max_frames: None,
                 },
                 |_facts| Ok((InterpA64::new(), InterpA64::new())),
@@ -30402,6 +30458,7 @@ mod tests {
                     live_input: Some(std::sync::Arc::clone(&hub)),
                     trace_recorder: None,
                     window_present: None,
+                    capture_jit_block_map: false,
                     max_frames: None,
                 },
                 |_facts| Ok(InterpA64::new()),
@@ -30982,6 +31039,7 @@ mod tests {
                 live_input: Some(std::sync::Arc::clone(&hub)),
                 trace_recorder: None,
                 window_present: None,
+                capture_jit_block_map: false,
                 max_frames: None,
             },
             false,
@@ -31560,6 +31618,7 @@ mod tests {
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let summary = super::RunArtifactSummary {
@@ -32973,6 +33032,7 @@ mod tests {
                 live_input: None,
                 trace_recorder: Some(std::sync::Arc::clone(&recorder)),
                 window_present: None,
+                capture_jit_block_map: false,
                 max_frames: None,
             },
             false,
@@ -33691,6 +33751,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    capture_jit_block_map: false,
                     max_frames: None,
                 },
                 |_facts| Ok(viberden_cpu_interp::InterpA32::new()),
@@ -33744,6 +33805,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    capture_jit_block_map: false,
                     max_frames: None,
                 },
                 |_facts| Ok(viberden_cpu_interp::InterpA32::new()),
@@ -33804,6 +33866,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    capture_jit_block_map: false,
                     max_frames: None,
                 },
                 |facts| {
@@ -36552,6 +36615,7 @@ mod tests {
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
         };
         report.svc_histogram.insert(0x21, 7);
         report.svc_histogram.insert(0x26, 1);
@@ -36790,6 +36854,7 @@ mod tests {
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
         };
         finish_run_session_artifacts(
             &empty_args,
@@ -36837,6 +36902,7 @@ mod tests {
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
         };
         finish_run_session_artifacts(
             &clean_args,
@@ -38007,6 +38073,7 @@ mod tests {
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
         };
         let mut text = String::new();
         super::append_text_gpu_exec_diag(&mut text, &report, Some(&gpu_diag));
@@ -38423,6 +38490,7 @@ mod tests {
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
         };
         super::log_run_stop_with_swapchain(
             log_arc.as_ref(),
@@ -38936,6 +39004,7 @@ mod tests {
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
         lock_stats: viberden_hos::MultiCoreLockStats::default(),
+        jit_blocks: Vec::new(),
         };
         finish_run_session_artifacts(
             &args,

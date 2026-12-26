@@ -381,6 +381,23 @@ uint32_t viberden_dynarmic_store_exclusive(ViberdenDynarmicHandle* handle,
                                            void* store_data);
 uint32_t viberden_dynarmic_code_stats(const ViberdenDynarmicHandle* handle, ViberdenCodeStats* out_stats);
 
+typedef struct ViberdenJitBlockEntry {
+    uint64_t host_addr;        /*  0: host entrypoint address in code cache */
+    uint64_t guest_pc;         /*  8: guest A64 starting PC */
+    uint32_t host_size;        /* 16: emitted x86-64 block size in bytes */
+    uint32_t fastmem_sites;    /* 20: emitted fastmem sites (recompile=1) */
+    uint32_t page_table_sites; /* 24: emitted page-table sites (recompile=0) */
+    uint32_t reserved;         /* 28: zero padding */
+} ViberdenJitBlockEntry;
+VIBERDEN_STATIC_ASSERT(sizeof(ViberdenJitBlockEntry) == 32, "ViberdenJitBlockEntry size must be 32");
+
+/* Optional diagnostic symbol (dynarmic-fast): queries total compiled block count when
+   `out_entries == NULL || capacity == 0`, or writes up to `capacity` entries sorted by host_addr. */
+uint32_t viberden_dynarmic_dump_block_map(const ViberdenDynarmicHandle* handle,
+                                          ViberdenJitBlockEntry* out_entries,
+                                          uint32_t capacity,
+                                          uint32_t* out_count);
+
 /* Optional additive A32 C ABI v1 functions (13 symbols; discovered lazily via query_abi) */
 uint32_t viberden_dynarmic_a32_query_abi(ViberdenDynarmicA32AbiInfo* out_info);
 uint32_t viberden_dynarmic_a32_create(const ViberdenCpuConfig* config,

@@ -1011,6 +1011,7 @@ where
             ipc_diag: self.ipc.ipc_diag_stats(),
             code: CodeStats::default(),
             lock_stats: crate::runner::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
         }
     }
 }

@@ -87,6 +87,16 @@ public:
     };
     CodeStats GetCodeStats() const;
 
+    /// Compiled host code block descriptor for offline ETL/WPR hotspot attribution.
+    struct JitBlockMapEntry {
+        std::uint64_t host_addr = 0;
+        std::uint64_t guest_pc = 0;
+        std::uint32_t host_size = 0;
+        std::uint32_t fastmem_sites = 0;
+        std::uint32_t page_table_sites = 0;
+    };
+    std::vector<JitBlockMapEntry> GetBlockMap() const;
+
     /**
      * Reset CPU state to state at startup. Does not clear code cache.
      * Cannot be called from a callback.

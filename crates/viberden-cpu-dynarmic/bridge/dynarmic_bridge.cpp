@@ -28,6 +28,7 @@
 #pragma comment(linker, "/export:viberden_dynarmic_keep_exclusive")
 #pragma comment(linker, "/export:viberden_dynarmic_store_exclusive")
 #pragma comment(linker, "/export:viberden_dynarmic_code_stats")
+#pragma comment(linker, "/export:viberden_dynarmic_dump_block_map")
 #endif
 #pragma comment(linker, "/export:viberden_dynarmic_a32_query_abi")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_create")
@@ -1494,6 +1495,40 @@ VIBERDEN_API uint32_t viberden_dynarmic_code_stats(
     const auto stats = handle->jit->GetCodeStats();
     *out_stats = {stats.cold_stops, stats.cold_runs, stats.translations, stats.translation_ns, stats.longest_translation_ns};
     return VIBERDEN_STATUS_OK;
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_dump_block_map(
+    const ViberdenDynarmicHandle* handle,
+    ViberdenJitBlockEntry* out_entries,
+    uint32_t capacity,
+    uint32_t* out_count) {
+    if (handle == nullptr || out_count == nullptr || !handle->jit) {
+        return VIBERDEN_STATUS_NULL_POINTER;
+    }
+    try {
+        const auto blocks = handle->jit->GetBlockMap();
+        const uint32_t total = blocks.size() > UINT32_MAX
+                                   ? UINT32_MAX
+                                   : static_cast<uint32_t>(blocks.size());
+        *out_count = total;
+        if (out_entries != nullptr && capacity > 0) {
+            const uint32_t to_copy = total < capacity ? total : capacity;
+            for (uint32_t i = 0; i < to_copy; ++i) {
+                const auto& b = blocks[i];
+                out_entries[i] = {
+                    b.host_addr,
+                    b.guest_pc,
+                    b.host_size,
+                    b.fastmem_sites,
+                    b.page_table_sites,
+                    0u,
+                };
+            }
+        }
+        return VIBERDEN_STATUS_OK;
+    } catch (...) {
+        return VIBERDEN_STATUS_INTERNAL_ERROR;
+    }
 }
 #endif
 

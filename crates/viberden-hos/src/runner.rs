@@ -20,7 +20,7 @@ use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
 use viberden_types::{
     ActiveInterrupts, ByteLen, CodeStats, CpuContext, CpuControlError, CpuCore, CpuEnv,
     CpuMemoryFault, CpuStateError, GuestPAddr, GuestVAddr, HaltReason, InternalFaultKind,
-    InterruptControlError, InterruptMask, KernelObjectHandle, WriterId,
+    InterruptControlError, InterruptMask, JitBlockMapEntry, KernelObjectHandle, WriterId,
 };
 
 use crate::cheats::CheatEngine;
@@ -158,6 +158,9 @@ pub struct RunnerConfig {
     /// runner switches to `CpuCore::step` (budget `1`), and otherwise caps `run()` budget to
     /// `steps_left - guard`. Default `0` (exact single-instruction interpreter backends).
     pub max_run_overshoot_guard: u64,
+    /// When `true`, captures compiled JIT block descriptors (`CpuCore::dump_jit_block_map`) at
+    /// session stop for offline ETL/WPR hotspot attribution. Default `false`.
+    pub capture_jit_block_map: bool,
 }
 
 impl RunnerConfig {
@@ -204,6 +207,7 @@ impl Default for RunnerConfig {
             halt_on_unimplemented_svc: false,
             single_step: false,
             max_run_overshoot_guard: 0,
+            capture_jit_block_map: false,
         }
     }
 }
@@ -465,6 +469,9 @@ pub struct RunReport {
     pub code: CodeStats,
     /// Multi-core shared kernel mutex contention and quantum safety-net diagnostics.
     pub lock_stats: MultiCoreLockStats,
+    /// Compiled JIT block descriptors captured at stop when `RunnerConfig::capture_jit_block_map`
+    /// is enabled; empty otherwise.
+    pub jit_blocks: Vec<JitBlockMapEntry>,
 }
 
 /// Per-thread architectural execution state tracked by [`GuestMachine`].
@@ -1433,6 +1440,10 @@ where
                 svc_histogram.insert(imm, count);
             }
         }
+        let mut jit_blocks = Vec::new();
+        if self.config.capture_jit_block_map {
+            self.core.dump_jit_block_map(&mut jit_blocks);
+        }
         RunReport {
             stop_reason,
             total_steps,
@@ -1445,6 +1456,7 @@ where
             ipc_diag: self.ipc.ipc_diag_stats(),
             code: self.core.code_stats(),
             lock_stats: MultiCoreLockStats::default(),
+            jit_blocks,
         }
     }
 }

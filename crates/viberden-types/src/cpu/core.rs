@@ -87,6 +87,23 @@ impl fmt::Display for CpuControlError {
 
 impl Error for CpuControlError {}
 
+/// Compiled host JIT block descriptor for offline ETL/WPR hotspot attribution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JitBlockMapEntry {
+    /// Virtual guest core index that compiled this block.
+    pub core_id: u8,
+    /// Host entrypoint address inside the core's JIT code cache.
+    pub host_addr: u64,
+    /// Guest A64 starting PC of the compiled block.
+    pub guest_pc: u64,
+    /// Emitted x86-64 machine code size in bytes.
+    pub host_size: u32,
+    /// Number of emitted fastmem access sites (`recompile=1`) inside this block.
+    pub fastmem_sites: u32,
+    /// Number of emitted page-table access sites (`recompile=0`) inside this block.
+    pub page_table_sites: u32,
+}
+
 /// How a core got through the code of the guest that it met for the first time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CodeStats {
@@ -240,6 +257,10 @@ pub trait CpuCore<E: CpuEnv>: Sized {
     fn code_stats(&self) -> CodeStats {
         CodeStats::default()
     }
+
+    /// Appends compiled host JIT block descriptors for offline profiler attribution. No-op for
+    /// interpreters and backends without a block map export.
+    fn dump_jit_block_map(&self, _out: &mut Vec<JitBlockMapEntry>) {}
 }
 
 /// Sibling execution and state-control contract implemented by every `AArch32` CPU backend

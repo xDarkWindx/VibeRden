@@ -19231,6 +19231,22 @@ fn finish_run_session_artifacts(
                 vk_perf.linear_clear_bounced_to_draw,
             ))?;
         }
+        let rblit_total = vk_perf
+            .rblit_linear_ssbo_ok
+            .saturating_add(vk_perf.rblit_linear_ssbo_reject_surf)
+            .saturating_add(vk_perf.rblit_linear_ssbo_reject_overlap)
+            .saturating_add(vk_perf.rblit_linear_ssbo_reject_probe)
+            .saturating_add(vk_perf.rblit_image_path);
+        if rblit_total != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] rblit_2d: linear_ssbo_ok={} reject_surf={} reject_overlap={} reject_probe={} image_path={}",
+                vk_perf.rblit_linear_ssbo_ok,
+                vk_perf.rblit_linear_ssbo_reject_surf,
+                vk_perf.rblit_linear_ssbo_reject_overlap,
+                vk_perf.rblit_linear_ssbo_reject_probe,
+                vk_perf.rblit_image_path,
+            ))?;
+        }
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Perf,
             viberden_policy::StatsLevel::Basic,

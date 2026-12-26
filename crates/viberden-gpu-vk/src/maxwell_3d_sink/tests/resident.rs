@@ -1831,13 +1831,13 @@ fn resident_blit_2d_stays_on_gpu_and_matches_exact_with_zero_landings() {
     assert!(sink.try_resident_blit_2d(&op, &mut res_bus).unwrap());
     assert_eq!(sink.resident_2d_blits(), 1);
     assert_eq!(res_bus.land_calls, 0);
-    assert_eq!(sink.land_handle().dirty_surface_count(), 1);
+    // Packed linear 1:1 non-overlapping copies stay on GPU as resident SSBO vkCmdCopyBuffer.
+    assert_eq!(sink.perf_snapshot().rblit_linear_ssbo_ok, 1);
+    assert_eq!(sink.land_handle().dirty_surface_count(), 0);
+    assert_eq!(sink.land_handle().dirty_ssbo_count(), 1);
 
-    let landed = sink
-        .land_handle()
-        .land_all_dirty_surfaces(&mut res_bus)
-        .unwrap();
-    assert_eq!(landed, 1);
+    sink.flush_dirty_ssbos(&mut res_bus).unwrap();
+    assert_eq!(sink.land_handle().dirty_ssbo_count(), 0);
     let mut res_dst = vec![0u8; bytes];
     res_bus
         .read_gpu(GpuVAddr::new(dst_va), &mut res_dst)

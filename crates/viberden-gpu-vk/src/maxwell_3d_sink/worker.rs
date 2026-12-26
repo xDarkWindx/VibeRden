@@ -819,6 +819,17 @@ pub(super) enum WorkerMsg {
         early_copies: Vec<EarlyCopy>,
         discard_surfaces: Vec<ResidentSurfaceKey>,
     },
+    CopyResidentSsbo {
+        target: ActiveSessionKey,
+        src_content_id: u64,
+        src_offset: u64,
+        dst_content_id: u64,
+        dst_offset: u64,
+        len: u64,
+        ssbo_updates: Vec<ResidentSsboUpdate>,
+        early_copies: Vec<EarlyCopy>,
+        discard_surfaces: Vec<ResidentSurfaceKey>,
+    },
     /// SL-5: download raw 3-word payloads for `slots` to host memory.
     ReadListSlots {
         slots: Vec<u32>,
@@ -3042,6 +3053,40 @@ impl WorkerState {
                         offset,
                         len,
                         data,
+                        &ssbo_updates,
+                        &early_copies,
+                    )
+                });
+                if had_discard {
+                    self.mirror_epoch.fetch_add(1, Ordering::Release);
+                    self.topology_epoch.fetch_add(1, Ordering::Release);
+                    self.land_epoch.fetch_add(1, Ordering::Release);
+                    self.publish_dirty_surfaces();
+                }
+                self.note_async_error(res);
+            }
+            WorkerMsg::CopyResidentSsbo {
+                target,
+                src_content_id,
+                src_offset,
+                dst_content_id,
+                dst_offset,
+                len,
+                ssbo_updates,
+                early_copies,
+                discard_surfaces,
+            } => {
+                let had_discard = !discard_surfaces.is_empty();
+                let res = self.ensure_session_resident(&target).and_then(|session| {
+                    if !discard_surfaces.is_empty() {
+                        session.discard_resident_surfaces(&discard_surfaces)?;
+                    }
+                    session.execute_resident_ssbo_copy(
+                        src_content_id,
+                        src_offset,
+                        dst_content_id,
+                        dst_offset,
+                        len,
                         &ssbo_updates,
                         &early_copies,
                     )

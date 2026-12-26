@@ -186,6 +186,11 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) linear_clear_reject_exists_drawn: AtomicU64,
     pub(crate) linear_clear_reject_probe: AtomicU64,
     pub(crate) linear_clear_bounced_to_draw: AtomicU64,
+    pub(crate) rblit_linear_ssbo_ok: AtomicU64,
+    pub(crate) rblit_linear_ssbo_reject_surf: AtomicU64,
+    pub(crate) rblit_linear_ssbo_reject_overlap: AtomicU64,
+    pub(crate) rblit_linear_ssbo_reject_probe: AtomicU64,
+    pub(crate) rblit_image_path: AtomicU64,
 }
 
 impl Vk3dPerfAtomics {
@@ -350,6 +355,17 @@ impl Vk3dPerfAtomics {
             linear_clear_bounced_to_draw: self
                 .linear_clear_bounced_to_draw
                 .load(Ordering::Relaxed),
+            rblit_linear_ssbo_ok: self.rblit_linear_ssbo_ok.load(Ordering::Relaxed),
+            rblit_linear_ssbo_reject_surf: self
+                .rblit_linear_ssbo_reject_surf
+                .load(Ordering::Relaxed),
+            rblit_linear_ssbo_reject_overlap: self
+                .rblit_linear_ssbo_reject_overlap
+                .load(Ordering::Relaxed),
+            rblit_linear_ssbo_reject_probe: self
+                .rblit_linear_ssbo_reject_probe
+                .load(Ordering::Relaxed),
+            rblit_image_path: self.rblit_image_path.load(Ordering::Relaxed),
         }
     }
 }
@@ -478,6 +494,11 @@ pub struct Vk3dPerfSnapshot {
     pub linear_clear_reject_exists_drawn: u64,
     pub linear_clear_reject_probe: u64,
     pub linear_clear_bounced_to_draw: u64,
+    pub rblit_linear_ssbo_ok: u64,
+    pub rblit_linear_ssbo_reject_surf: u64,
+    pub rblit_linear_ssbo_reject_overlap: u64,
+    pub rblit_linear_ssbo_reject_probe: u64,
+    pub rblit_image_path: u64,
 }
 
 impl Vk3dPerfSnapshot {

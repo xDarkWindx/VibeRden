@@ -1733,4 +1733,130 @@ impl Maxwell3dVkSession {
         self.pending_ops = self.pending_ops.saturating_add(1);
         Ok(())
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resident SSBO-to-SSBO GPU copy with updates and early copies"
+    )]
+    pub(crate) fn execute_resident_ssbo_copy(
+        &mut self,
+        src_content_id: u64,
+        src_offset: u64,
+        dst_content_id: u64,
+        dst_offset: u64,
+        len: u64,
+        ssbo_updates: &[ResidentSsboUpdate],
+        early_copies: &[EarlyCopy],
+    ) -> Res<()> {
+        if len == 0 {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_empty"));
+        }
+        if !ssbo_updates.is_empty() {
+            self.upload_resident_ssbos(ssbo_updates)?;
+        }
+        let cb = self.acquire_batched_command_buffer()?;
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            dev.clone()
+        };
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+        let Some((src_buf, src_size)) = self.resident_ssbos.buffer_for_content_id(src_content_id)
+        else {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_missing_src"));
+        };
+        let Some((dst_buf, dst_size)) = self.resident_ssbos.buffer_for_content_id(dst_content_id)
+        else {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_missing_dst"));
+        };
+        let src_end = src_offset
+            .checked_add(len)
+            .ok_or(E::RecorderStateViolation("resident_ssbo_copy_src_oob"))?;
+        let dst_end = dst_offset
+            .checked_add(len)
+            .ok_or(E::RecorderStateViolation("resident_ssbo_copy_dst_oob"))?;
+        if src_end > src_size {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_src_oob"));
+        }
+        if dst_end > dst_size {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_dst_oob"));
+        }
+        if src_buf == dst_buf && src_offset < dst_end && dst_offset < src_end {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_overlap"));
+        }
+        let all_stages = Stg::ALL_GRAPHICS
+            .bitor(Stg::COMPUTE_SHADER)
+            .bitor(Stg::TRANSFER)
+            .bitor(Stg::DRAW_INDIRECT);
+        let before = [
+            vk::BufferMemoryBarrier::default()
+                .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+                .dst_access_mask(Acc::TRANSFER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(src_buf)
+                .offset(src_offset)
+                .size(len),
+            vk::BufferMemoryBarrier::default()
+                .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+                .dst_access_mask(Acc::TRANSFER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(dst_buf)
+                .offset(dst_offset)
+                .size(len),
+        ];
+        // SAFETY: `cb` is recording outside any render pass and both buffer ranges are valid.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                all_stages,
+                Stg::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &before,
+                &[],
+            );
+        }
+        let region = vk::BufferCopy {
+            src_offset,
+            dst_offset,
+            size: len,
+        };
+        // SAFETY: `cb` is recording outside any render pass; `src_buf` has `TRANSFER_SRC`,
+        // `dst_buf` has `TRANSFER_DST`, both ranges are in bounds, and same-buffer copies do not
+        // overlap.
+        unsafe { dev.cmd_copy_buffer(cb, src_buf, dst_buf, std::slice::from_ref(&region)) };
+        let after = vk::BufferMemoryBarrier::default()
+            .src_access_mask(Acc::TRANSFER_WRITE)
+            .dst_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(dst_buf)
+            .offset(dst_offset)
+            .size(len);
+        // SAFETY: `cb` is recording outside any render pass; publishes copy to all subsequent users.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::TRANSFER,
+                all_stages,
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&after),
+                &[],
+            );
+        }
+        let len_u = usize::try_from(len)
+            .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
+        self.resident_ssbos
+            .mark_dirty_range(dst_content_id, dst_offset, len_u)?;
+        if !early_copies.is_empty() {
+            self.resident_ssbos.ask_early_copies(early_copies);
+        }
+        self.cp_dirty_ssbos.insert(dst_content_id);
+        self.pending_ops = self.pending_ops.saturating_add(1);
+        Ok(())
+    }
 }

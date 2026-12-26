@@ -1072,6 +1072,13 @@ impl SsboContentCache {
             })
     }
 
+    #[inline]
+    pub(super) fn contains_content_id(&self, entry_base: u64, content_id: u64) -> bool {
+        self.entries
+            .get(&entry_base)
+            .is_some_and(|e| e.content_id == content_id)
+    }
+
     /// Hands the CPU writes over a dirty window to its GPU buffer and to the host copy that the
     /// window at `entry_base` may keep.
     pub(super) fn flush_pending_cpu_overlays_for(&mut self, entry_base: u64, content_id: u64) {

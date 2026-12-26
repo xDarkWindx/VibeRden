@@ -172,12 +172,6 @@ impl EarlyCopy {
     }
 }
 
-/// Sparse changed-byte readback for a writable resident compute SSBO.
-pub(crate) struct ResidentComputeSsboDiff {
-    pub(crate) binding: u32,
-    pub(crate) spans: Vec<(usize, Vec<u8>)>,
-}
-
 /// Controls which history-predicted SSBOs are skipped when coalescing eager DMA copies on batch
 /// submission (e.g. to avoid duplicating copies already recorded by `readback_dirty_resident_ssbos`).
 #[derive(Clone, Copy)]

@@ -13,7 +13,7 @@ use super::copy_images::TexelsBeside;
 use super::descriptors::Maxwell3dStorageImageInput;
 use super::formats::Maxwell3dClearColor;
 use super::pipeline::Maxwell3dTessellationStages;
-use super::ssbos::{EarlyCopy, ResidentComputeSsboDiff};
+use super::ssbos::EarlyCopy;
 use super::vertex::Maxwell3dIndexType;
 use super::viewport::Maxwell3dScissor;
 use super::xfb::XfbBufferTarget;
@@ -470,7 +470,6 @@ pub(crate) struct ResidentComputeReq {
 /// Readback result from [`Maxwell3dVkSession::execute_resident_compute_dispatch`].
 #[derive(Default)]
 pub(crate) struct ResidentComputeOutput {
-    pub(crate) resident_ssbo_diffs: Vec<ResidentComputeSsboDiff>,
     pub(crate) inline_ssbo_readbacks: Vec<(u32, Vec<u8>)>,
     pub(crate) image_readbacks: Vec<(u32, Vec<u8>)>,
     pub(crate) newly_dirty_surfaces: Vec<DirtySurfaceRanges>,

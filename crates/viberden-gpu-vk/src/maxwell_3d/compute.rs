@@ -1856,7 +1856,6 @@ impl Maxwell3dVkSession {
                 }
             }
             Ok(ResidentComputeOutput {
-                resident_ssbo_diffs: Vec::new(),
                 inline_ssbo_readbacks,
                 image_readbacks,
                 newly_dirty_surfaces: Vec::new(),

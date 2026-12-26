@@ -1167,20 +1167,6 @@ impl VkMaxwell3dSink {
         let mut wb_ssbo_bytes = 0u64;
         let mut wb_img_bytes = 0u64;
         let defer_status = if let Some(out) = out_opt {
-            for diff in &out.resident_ssbo_diffs {
-                for (_, bytes) in &diff.spans {
-                    wb_ssbo_bytes = wb_ssbo_bytes.saturating_add(bytes.len() as u64);
-                }
-                if let Some(&(_, aligned_base, content_id, _, _, _)) =
-                    resident_rw_meta.iter().find(|m| m.0 == diff.binding)
-                {
-                    self.ssbo_content_cache.apply_gpu_writeback_spans(
-                        (aligned_base, content_id),
-                        &diff.spans,
-                        bus,
-                    )?;
-                }
-            }
             for (_, b) in &out.inline_ssbo_readbacks {
                 wb_ssbo_bytes = wb_ssbo_bytes.saturating_add(b.len() as u64);
             }

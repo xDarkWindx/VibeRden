@@ -1348,6 +1348,16 @@ impl KernelState {
         self.set_system_tick(self.system_tick.saturating_add(delta))
     }
 
+    /// Returns the earliest guest tick at which [`Self::set_system_tick`] has work to do
+    /// (timed sleep/wait expiry, 10 ms preemption rotation, or 1 ms core-loan cap).
+    #[must_use]
+    pub(crate) fn next_tick_event(&self) -> u64 {
+        self.scheduler
+            .next_wake_tick_hint()
+            .min(self.next_preemption_tick)
+            .min(self.scheduler.earliest_loan_expiry_tick())
+    }
+
     /// Advances the monotonic guest system tick and wakes expired timers/waiters.
     pub fn set_system_tick(&mut self, tick: u64) -> usize {
         self.system_tick = self.system_tick.max(tick);
@@ -5985,6 +5995,37 @@ mod tests {
         let _ = k.set_system_tick(50_005_000);
         assert_eq!(k.scheduler().running_thread(1), Some(sender));
         assert_eq!(k.scheduler().core_loan_max_ticks(), 25_000);
+    }
+
+    #[test]
+    fn next_tick_event_tracks_earliest_of_sleep_preemption_and_loan() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let (_, waiter) = spawn_pinned_thread(&mut k, main_t, 50, 1);
+        let (_, sender) = spawn_pinned_thread(&mut k, main_t, 30, 1);
+        let _ = waiter;
+
+        // Initially next_preemption_tick is 0 so the first tick runs preemption setup.
+        assert_eq!(k.next_tick_event(), 0);
+        let _ = k.set_system_tick(1_000);
+        // 10 ms at 19.2 MHz = 192_000 ticks.
+        assert_eq!(k.next_tick_event(), 193_000);
+
+        // A 1 ms core loan (19_200 ticks) brings the earliest deadline down to 20_200.
+        assert!(k.lend_core_during_request_at(
+            u16::from(SvcId::SendSyncRequest.as_u8()),
+            sender,
+            1_000,
+        ));
+        assert_eq!(k.next_tick_event(), 20_200);
+
+        // A 50 us timed sleep (~960 ticks) brings the earliest deadline even closer.
+        let r = k.dispatch_svc(
+            main_t,
+            SvcRequest::SleepThread { timeout_ns: 50_000 },
+            None,
+        );
+        assert_eq!(r.result, ResultCode::SUCCESS);
+        assert!(k.next_tick_event() > 1_000 && k.next_tick_event() < 5_000);
     }
 
     #[test]

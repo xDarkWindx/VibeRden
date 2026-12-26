@@ -4830,4 +4830,478 @@ mod tests {
             "entries=1 words=14 runs=2 writes=5 rejected_reads=0 rejected_writes=2 unsupported_ops=0 truncated_runs=0"
         );
     }
+
+    struct FastSvcProbeState {
+        clear_exclusive_calls: std::sync::atomic::AtomicU64,
+        take_interrupt_calls: std::sync::atomic::AtomicU64,
+        svc_count: std::sync::atomic::AtomicU64,
+        inject_break_on_svc: u64,
+        final_ctx: std::sync::Mutex<Option<CpuContext>>,
+    }
+
+    impl FastSvcProbeState {
+        fn new(inject_break_on_svc: u64) -> Arc<Self> {
+            Arc::new(Self {
+                clear_exclusive_calls: std::sync::atomic::AtomicU64::new(0),
+                take_interrupt_calls: std::sync::atomic::AtomicU64::new(0),
+                svc_count: std::sync::atomic::AtomicU64::new(0),
+                inject_break_on_svc,
+                final_ctx: std::sync::Mutex::new(None),
+            })
+        }
+    }
+
+    /// Custom opcode setting `X0 = u64::MAX` (`-1_i64`) inside `FastSvcProbeCore`.
+    const OP_SET_X0_NEG1: u32 = 0xCAFE_0001;
+    /// Custom opcode setting `X0 = 0` inside `FastSvcProbeCore`.
+    const OP_SET_X0_ZERO: u32 = 0xCAFE_0002;
+    /// Custom opcode setting `X0 = 50_000` (50 us sleep timeout) inside `FastSvcProbeCore`.
+    const OP_SET_X0_50US: u32 = 0xCAFE_0003;
+    /// Custom opcode recording `X0` into `X19` (`X19 += X0 + 1`) so tests verify every
+    /// `GetCurrentProcessorNumber` return value observed by the guest.
+    const OP_ACCUM_X0_IN_X19: u32 = 0xCAFE_0004;
+
+    struct FastSvcProbeCore {
+        inner: MiniA64Core,
+        probe: Arc<FastSvcProbeState>,
+    }
+
+    impl FastSvcProbeCore {
+        fn new(probe: Arc<FastSvcProbeState>) -> Self {
+            Self {
+                inner: MiniA64Core::new(),
+                probe,
+            }
+        }
+    }
+
+    impl CpuCore<MockRunnerEnv> for FastSvcProbeCore {
+        fn run(&mut self, env: &mut MockRunnerEnv) -> HaltReason {
+            loop {
+                if let Some(active) = self.inner.interrupts.active() {
+                    return HaltReason::Interrupt(active);
+                }
+                if env.ticks_remaining() == 0 {
+                    return HaltReason::TicksExhausted;
+                }
+                let pc = self.inner.ctx.pc;
+                match env.read_code(pc) {
+                    Ok(OP_SET_X0_NEG1) => {
+                        self.inner.ctx.x[0] = u64::MAX;
+                        self.inner.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
+                        env.add_ticks(1);
+                        continue;
+                    }
+                    Ok(OP_SET_X0_ZERO) => {
+                        self.inner.ctx.x[0] = 0;
+                        self.inner.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
+                        env.add_ticks(1);
+                        continue;
+                    }
+                    Ok(OP_SET_X0_50US) => {
+                        self.inner.ctx.x[0] = 50_000;
+                        self.inner.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
+                        env.add_ticks(1);
+                        continue;
+                    }
+                    Ok(OP_ACCUM_X0_IN_X19) => {
+                        self.inner.ctx.x[19] = self.inner.ctx.x[19]
+                            .saturating_add(self.inner.ctx.x[0].saturating_add(1));
+                        self.inner.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
+                        env.add_ticks(1);
+                        continue;
+                    }
+                    _ => {}
+                }
+                let halt = self.inner.exec_one(env);
+                if let HaltReason::Svc { imm } = halt {
+                    let n = self
+                        .probe
+                        .svc_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .saturating_add(1);
+                    if self.probe.inject_break_on_svc != 0 && n == self.probe.inject_break_on_svc {
+                        self.inner
+                            .interrupt_handle()
+                            .request(InterruptMask::BREAK_LOOP);
+                    }
+                    if imm == u16::from(SvcId::ExitProcess.as_u8())
+                        && let Ok(mut slot) = self.probe.final_ctx.lock()
+                    {
+                        *slot = Some(self.inner.ctx.clone());
+                    }
+                    return halt;
+                }
+                if !matches!(halt, HaltReason::StepComplete) {
+                    return halt;
+                }
+            }
+        }
+
+        fn step(&mut self, env: &mut MockRunnerEnv) -> HaltReason {
+            self.inner.step(env)
+        }
+
+        fn context(&self) -> Result<CpuContext, CpuStateError> {
+            self.inner.context()
+        }
+
+        fn set_context(&mut self, ctx: &CpuContext) -> Result<(), CpuStateError> {
+            self.inner.set_context(ctx)
+        }
+
+        fn set_tpidrro_el0(&mut self, val: u64) -> Result<(), CpuStateError> {
+            self.inner.set_tpidrro_el0(val)
+        }
+
+        fn interrupt_handle(&self) -> CpuInterruptHandle {
+            self.inner.interrupt_handle()
+        }
+
+        fn take_interrupt(
+            &mut self,
+            mask: InterruptMask,
+        ) -> Result<InterruptMask, InterruptControlError> {
+            self.probe
+                .take_interrupt_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.take_interrupt(mask)
+        }
+
+        fn invalidate_cache_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+        ) -> Result<(), CpuControlError> {
+            self.inner.invalidate_cache_range(addr, len)
+        }
+
+        fn clear_cache(&mut self) -> Result<(), CpuControlError> {
+            self.inner.clear_cache()
+        }
+
+        fn clear_exclusive_state(
+            &mut self,
+            env: &mut MockRunnerEnv,
+        ) -> Result<(), CpuControlError> {
+            self.probe
+                .clear_exclusive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.clear_exclusive_state(env)
+        }
+    }
+
+    fn run_fast_svc_probe_program(
+        program: &[u32],
+        fast_svc_enabled: bool,
+        inject_break_on_svc: u64,
+    ) -> (RunReport, Arc<FastSvcProbeState>) {
+        let entry_va = GuestVAddr::new(HOS_ASLR_START_39);
+        let mut env = MockRunnerEnv::new();
+        for (idx, &word) in program.iter().enumerate() {
+            let offset = u64::try_from(idx.saturating_mul(4)).unwrap_or(0);
+            env.code.insert(entry_va.get().saturating_add(offset), word);
+        }
+        let (m, main_h) = build_machine(
+            entry_va,
+            env,
+            RunnerConfig {
+                quantum_ticks: 10_000,
+                fast_svc_enabled,
+                ..RunnerConfig::default()
+            },
+        );
+        let state = m.thread_state(main_h).unwrap();
+        let (main_ctx, main_tls) = (state.ctx.clone(), state.tls_va);
+        let threads: Vec<_> = m.threads.iter().map(|(&h, t)| (h, t.clone())).collect();
+        let clock = Arc::new(SharedGuestClock::new(PlatformFacts::SWITCH1.cntfrq_hz, 0));
+        let core0_probe = FastSvcProbeState::new(inject_break_on_svc);
+        let cores: Vec<_> = (0..m.kernel().scheduler().core_count())
+            .map(|idx| {
+                let probe = if idx == 0 {
+                    Arc::clone(&core0_probe)
+                } else {
+                    FastSvcProbeState::new(0)
+                };
+                (FastSvcProbeCore::new(probe), m.env.on_another_core())
+            })
+            .collect();
+        let mut multi = MultiCoreGuestMachine::new(
+            cores,
+            clock,
+            m.env.on_another_core(),
+            MockPublisher::new(),
+            m.kernel,
+            MockIpc::default(),
+            main_h,
+            main_ctx,
+            main_tls,
+            m.config,
+        )
+        .unwrap();
+        for (handle, thread) in threads {
+            multi.add_thread(handle, thread);
+        }
+        let start = std::time::Instant::now();
+        let report = multi
+            .run_until_stop_with_observer(None, |_| start.elapsed().as_secs() >= 10, || Ok(()))
+            .unwrap();
+        (report, core0_probe)
+    }
+
+    #[test]
+    fn fast_svc_matches_locked_context_exclusives_and_histogram() {
+        let mut program = Vec::new();
+        for _ in 0..20 {
+            program.push(op_svc(u16::from(SvcId::GetCurrentProcessorNumber.as_u8())));
+            program.push(OP_ACCUM_X0_IN_X19);
+        }
+        program.push(OP_SET_X0_ZERO);
+        for _ in 0..20 {
+            program.push(op_svc(u16::from(SvcId::SleepThread.as_u8())));
+        }
+        program.push(OP_SET_X0_NEG1);
+        for _ in 0..5 {
+            program.push(op_svc(u16::from(SvcId::SleepThread.as_u8())));
+        }
+        program.push(op_svc(u16::from(SvcId::ExitProcess.as_u8())));
+
+        let (locked_rep, locked_probe) = run_fast_svc_probe_program(&program, false, 0);
+        let (fast_rep, fast_probe) = run_fast_svc_probe_program(&program, true, 0);
+
+        assert_eq!(locked_rep.stop_reason, StopReason::ProcessExited);
+        assert_eq!(fast_rep.stop_reason, StopReason::ProcessExited);
+        assert_eq!(locked_rep.svc_histogram, fast_rep.svc_histogram);
+        assert_eq!(
+            fast_rep
+                .svc_histogram
+                .get(&SvcId::GetCurrentProcessorNumber.as_u8())
+                .copied(),
+            Some(20)
+        );
+        assert_eq!(
+            fast_rep
+                .svc_histogram
+                .get(&SvcId::SleepThread.as_u8())
+                .copied(),
+            Some(25)
+        );
+
+        let locked_ctx = locked_probe.final_ctx.lock().unwrap().clone().unwrap();
+        let fast_ctx = fast_probe.final_ctx.lock().unwrap().clone().unwrap();
+        assert_eq!(locked_ctx, fast_ctx);
+        assert_eq!(fast_ctx.x[19], 20, "all 20 GetCurrentProcessorNumber returned core 0");
+
+        let locked_clrex = locked_probe
+            .clear_exclusive_calls
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let fast_clrex = fast_probe
+            .clear_exclusive_calls
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(locked_clrex >= 46, "locked_clrex={locked_clrex}");
+        assert!(fast_clrex >= 46, "fast_clrex={fast_clrex}");
+
+        assert_eq!(locked_rep.lock_stats.fast_cpunum_hits, 0);
+        assert_eq!(locked_rep.lock_stats.fast_yield_skips, 0);
+        assert!(
+            fast_rep.lock_stats.fast_cpunum_hits >= 19,
+            "fast_cpunum_hits={}",
+            fast_rep.lock_stats.fast_cpunum_hits
+        );
+        assert!(
+            fast_rep.lock_stats.fast_yield_skips >= 20,
+            "fast_yield_skips={}",
+            fast_rep.lock_stats.fast_yield_skips
+        );
+        assert!(
+            fast_rep.lock_stats.svc.acquires < 10,
+            "fast svc.acquires={}",
+            fast_rep.lock_stats.svc.acquires
+        );
+    }
+
+    #[test]
+    fn fast_yield_exits_when_other_core_wakes_equal_priority_peer_on_same_core() {
+        // Thread A (main, core 0, prio 44): starts Thread B on core 1, then loops SleepThread(0).
+        // Thread B (core 1, prio 44): sleeps briefly, starts Thread C (core 0, prio 44), spins.
+        // Thread C (core 0, prio 44): calls ExitProcess.
+        let (mut m, main_h, child_b) = two_thread_machine(
+            &[
+                op_svc(u16::from(SvcId::StartThread.as_u8())),
+                OP_SET_X0_ZERO,
+                op_svc(u16::from(SvcId::SleepThread.as_u8())),
+                OP_B_BACK1,
+            ],
+            &[
+                OP_SET_X0_50US,
+                op_svc(u16::from(SvcId::SleepThread.as_u8())),
+                OP_NEXT_ARGS,
+                op_svc(u16::from(SvcId::StartThread.as_u8())),
+                OP_B_SELF,
+            ],
+            1,
+            10_000,
+        );
+        m.config.fast_svc_enabled = true;
+        // Create Thread C (equal priority 44, pinned to core 0) in Created state.
+        let entry_c = GuestVAddr::new(0x0080_4000);
+        m.env
+            .code
+            .insert(entry_c.get(), op_svc(u16::from(SvcId::ExitProcess.as_u8())));
+        let create_c = m.kernel_mut().dispatch_svc(
+            main_h,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry: entry_c,
+                arg: 0,
+                stack_top: GuestVAddr::new(0x0053_0000),
+                tls_addr: GuestVAddr::new(0x0060_0600),
+                priority: 44,
+                ideal_core: 0,
+                affinity_mask: 1 << 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(gh_c) = create_c.payload else {
+            panic!("failed to create child_c thread");
+        };
+        let child_c = m
+            .kernel()
+            .handle_table()
+            .resolve_without_pseudo(gh_c.raw())
+            .unwrap();
+        m.threads.insert(
+            child_c,
+            super::ThreadExecState {
+                ctx: CpuContext {
+                    pc: entry_c,
+                    sp: 0x0053_0000,
+                    tpidrro_el0: 0x0060_0600,
+                    ..CpuContext::default()
+                },
+                tls_va: GuestVAddr::new(0x0060_0600),
+                pending_writeback: PendingSvcWriteback::None,
+                remaining_quantum: 10_000,
+            },
+        );
+        m.env.map_ram(GuestVAddr::new(COUNTER_VA), &1_u32.to_le_bytes());
+        set_gprs(&mut m, child_b, &[(20, u64::from(gh_c.raw())), (21, 0)]);
+
+        let state = m.thread_state(main_h).unwrap();
+        let (main_ctx, main_tls) = (state.ctx.clone(), state.tls_va);
+        let threads: Vec<_> = m.threads.iter().map(|(&h, t)| (h, t.clone())).collect();
+        let clock = Arc::new(SharedGuestClock::new(PlatformFacts::SWITCH1.cntfrq_hz, 0));
+        let cores: Vec<_> = (0..m.kernel().scheduler().core_count())
+            .map(|_| {
+                (
+                    FastSvcProbeCore::new(FastSvcProbeState::new(0)),
+                    m.env.on_another_core(),
+                )
+            })
+            .collect();
+        let mut multi = MultiCoreGuestMachine::new(
+            cores,
+            clock,
+            m.env.on_another_core(),
+            MockPublisher::new(),
+            m.kernel,
+            MockIpc::default(),
+            main_h,
+            main_ctx,
+            main_tls,
+            m.config,
+        )
+        .unwrap();
+        for (handle, thread) in threads {
+            multi.add_thread(handle, thread);
+        }
+        let start = std::time::Instant::now();
+        let report = multi
+            .run_until_stop_with_observer(None, |_| start.elapsed().as_secs() >= 5, || Ok(()))
+            .unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+    }
+
+    #[test]
+    fn fast_yield_does_not_bypass_or_consume_pending_break_loop() {
+        let mut program = vec![OP_SET_X0_ZERO];
+        for _ in 0..8 {
+            program.push(op_svc(u16::from(SvcId::SleepThread.as_u8())));
+        }
+        program.push(op_svc(u16::from(SvcId::ExitProcess.as_u8())));
+
+        // Inject BREAK_LOOP right on the 4th SVC (while the fast-yield cache is armed).
+        let (report, probe) = run_fast_svc_probe_program(&program, true, 4);
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        // The 4th SVC must fall back to the locked path (not fast-yield) and BREAK_LOOP must only
+        // be consumed inside the locked entry path (never outside shared.lock()).
+        assert!(
+            report.lock_stats.svc.acquires >= 3,
+            "expected locked fallback on BREAK_LOOP SVC, got svc.acquires={}",
+            report.lock_stats.svc.acquires
+        );
+        assert!(
+            probe
+                .take_interrupt_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 2,
+            "BREAK_LOOP must remain pending until consumed in locked entry path"
+        );
+    }
+
+    #[test]
+    fn fast_svc_deadline_guard_wakes_short_sleeper_on_time() {
+        // Core 0 starts Core 1 (which sleeps 50 us then exits) and spins on GetCurrentProcessorNumber
+        // + SleepThread(0). With fast_svc_enabled=true, the next_tick_event deadline guard must force
+        // Core 0 out of the fast loop once the 50 us deadline arrives so set_system_tick wakes Core 1.
+        let (mut m, main_h, _child) = two_thread_machine(
+            &[
+                op_svc(u16::from(SvcId::StartThread.as_u8())),
+                op_svc(u16::from(SvcId::GetCurrentProcessorNumber.as_u8())),
+                OP_SET_X0_ZERO,
+                op_svc(u16::from(SvcId::SleepThread.as_u8())),
+                OP_B_BACK1,
+            ],
+            &[
+                OP_SET_X0_50US,
+                op_svc(u16::from(SvcId::SleepThread.as_u8())),
+                op_svc(u16::from(SvcId::ExitProcess.as_u8())),
+            ],
+            1,
+            10_000,
+        );
+        m.config.fast_svc_enabled = true;
+        let state = m.thread_state(main_h).unwrap();
+        let (main_ctx, main_tls) = (state.ctx.clone(), state.tls_va);
+        let threads: Vec<_> = m.threads.iter().map(|(&h, t)| (h, t.clone())).collect();
+        let clock = Arc::new(SharedGuestClock::new(PlatformFacts::SWITCH1.cntfrq_hz, 0));
+        let cores: Vec<_> = (0..m.kernel().scheduler().core_count())
+            .map(|_| {
+                (
+                    FastSvcProbeCore::new(FastSvcProbeState::new(0)),
+                    m.env.on_another_core(),
+                )
+            })
+            .collect();
+        let mut multi = MultiCoreGuestMachine::new(
+            cores,
+            clock,
+            m.env.on_another_core(),
+            MockPublisher::new(),
+            m.kernel,
+            MockIpc::default(),
+            main_h,
+            main_ctx,
+            main_tls,
+            m.config,
+        )
+        .unwrap();
+        for (handle, thread) in threads {
+            multi.add_thread(handle, thread);
+        }
+        let start = std::time::Instant::now();
+        let report = multi
+            .run_until_stop_with_observer(None, |_| start.elapsed().as_secs() >= 5, || Ok(()))
+            .unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+    }
 }

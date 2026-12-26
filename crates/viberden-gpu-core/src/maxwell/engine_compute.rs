@@ -989,13 +989,13 @@ pub const fn should_dispatch_compute(method: u16, argument: u32) -> bool {
         && (argument & maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE) != 0
 }
 
-/// Snapshot of `GPUBack` compute registers and MME64 Data RAM for `GPUFront` resynchronization.
+/// Snapshot of `GPUBack` compute registers, MME64 Data RAM, and I2M upload state for `GPUFront`
+/// resynchronization.
 #[derive(Debug, Clone)]
 pub struct FrontComputeSnapshot {
     pub native_regs: Box<[u32]>,
     pub data_ram: Box<[u32]>,
-    pub pending_macro: Option<u16>,
-    pub macro_params: Vec<u32>,
+    pub upload: MaxwellI2mState,
 }
 
 /// Per-channel synchronization cell allowing `GPUFront` to recover `front_compute_state_valid`
@@ -1177,8 +1177,7 @@ impl MaxwellComputeEngine {
         FrontComputeSnapshot {
             native_regs: self.native_regs.clone(),
             data_ram: self.turing_mme.data_ram().to_vec().into_boxed_slice(),
-            pending_macro: self.pending_macro,
-            macro_params: self.macro_params.clone(),
+            upload: self.upload.clone(),
         }
     }
 

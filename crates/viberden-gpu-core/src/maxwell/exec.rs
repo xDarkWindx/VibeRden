@@ -3531,8 +3531,7 @@ impl MaxwellFrontExecutor {
             if dram.len() == snap.data_ram.len() {
                 dram.copy_from_slice(&snap.data_ram);
             }
-            self.front_compute_pending_macro = snap.pending_macro;
-            self.front_compute_macro_params = snap.macro_params;
+            self.front_compute_i2m = snap.upload;
             self.front_compute_state_valid = true;
         }
     }
@@ -12645,7 +12644,7 @@ mod tests {
         use crate::maxwell::EngineMethodDispatch;
         use crate::maxwell::list_indirect::{INLINE_QMD_GRID_FIRST, ListSlotTable, placeholder};
         use crate::maxwell::mme_turing::TuringMmeSharedContext;
-        use crate::maxwell_compute_reg;
+        use crate::maxwell::maxwell_compute_reg;
         use viberden_hw_spec::maxwell::ampere_compute_reg;
 
         struct RecordingSink {
@@ -12843,7 +12842,7 @@ mod tests {
             ListSlotTable, UPLOAD_DATA, UPLOAD_EXEC, UPLOAD_LINE_COUNT, placeholder,
         };
         use crate::maxwell::mme_turing::TuringMmeSharedContext;
-        use crate::maxwell_compute_reg;
+        use crate::maxwell::maxwell_compute_reg;
         use viberden_hw_spec::maxwell::{ampere_compute_reg, i2m_reg};
 
         struct RecordingSink {
@@ -13261,6 +13260,251 @@ mod tests {
         assert_eq!(
             front.front_compute_turing_mme.data_ram().get(3).copied(),
             Some(0x8765_4321)
+        );
+    }
+
+    #[test]
+    fn front_compute_resync_preserves_in_flight_single_word_macro_param() {
+        use std::sync::{Arc, Mutex};
+        use crate::maxwell::{FailClosedComputeSink, maxwell_compute_reg};
+        use viberden_hw_spec::maxwell::{MaxwellEngineClass, ampere_compute_reg, i2m_reg};
+        use super::super::dma::MaxwellI2mState;
+        use super::super::puller::EngineMethodDispatch;
+        use super::super::{MaxwellOp, MaxwellOpKind};
+        use super::{
+            BackOp, BackOpSink, ComputeListPatches, FailClosed3dSink, FailClosedFermi2dSink,
+            MaxwellBackExecutor, MaxwellFrontExecutor, NativeQmdScheduler, PendingCbufWrite,
+            SharedFrontComputeState, TuringMmeSharedContext,
+        };
+
+        #[derive(Default)]
+        struct CaptureSink {
+            notes: Vec<u8>,
+            ops: Vec<BackOp>,
+        }
+        impl BackOpSink for CaptureSink {
+            fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+                self.ops.push(op);
+                Ok(1)
+            }
+            fn current_seq(&self) -> u64 {
+                1
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                1
+            }
+            fn read_pushbuffer(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _wait_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_macro(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_acquire_u32(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _watch: &dyn Fn(),
+            ) -> Result<u32, GpuExecError> {
+                Ok(0)
+            }
+            fn note_qmd_diag(&mut self, kind: u8) {
+                self.notes.push(kind);
+            }
+        }
+
+        // Encode a 1-word Turing MME64 macro at PC 0:
+        //   0: r1 = load0 + 0; emit (method=0x0020, data=load0)
+        //   1: (end_next) dram[5] = r1
+        //   2: nop
+        let encode_inst = |end_next: bool,
+                           op0: u8,
+                           dst0: u8,
+                           src_a0: u8,
+                           src_b0: u8,
+                           imm0: u16,
+                           out_mthd0: u8,
+                           out_emit0: u8|
+         -> [u32; 3] {
+            let mut bits = [0_u32; 3];
+            let mut put = |low: u32, count: u32, val: u32| {
+                let mask = 1_u64.wrapping_shl(count).wrapping_sub(1);
+                let v = (u64::from(val) & mask).wrapping_shl(low % 32);
+                let word_idx = (low / 32) as usize;
+                let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+                if let Some(slot) = bits.get_mut(word_idx) {
+                    *slot |= u32::from_le_bytes([b0, b1, b2, b3]);
+                }
+                if word_idx < 2
+                    && let Some(slot) = bits.get_mut(word_idx.wrapping_add(1))
+                {
+                    *slot |= u32::from_le_bytes([b4, b5, b6, b7]);
+                }
+            };
+            put(0, 1, u32::from(end_next));
+            // Lane 0
+            put(10, 5, u32::from(op0));
+            put(15, 5, u32::from(dst0));
+            put(20, 5, u32::from(src_a0));
+            put(25, 5, u32::from(src_b0));
+            put(30, 16, u32::from(imm0));
+            // Lane 1 NOP (Zero regs)
+            put(51, 5, 24);
+            put(56, 5, 24);
+            put(61, 5, 24);
+            // Output 0
+            put(82, 3, u32::from(out_mthd0));
+            put(85, 4, u32::from(out_emit0));
+            [
+                bits.get(2).copied().unwrap_or(0),
+                bits.get(1).copied().unwrap_or(0),
+                bits.first().copied().unwrap_or(0),
+            ]
+        };
+        let mut ctx = TuringMmeSharedContext::default();
+        let i0 = encode_inst(false, 0, 1, 28, 24, 0x0020, 5, 3);
+        let i1 = encode_inst(true, 31, 24, 25, 1, 5, 0, 0);
+        let i2 = encode_inst(false, 0, 24, 24, 24, 0, 0, 0);
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER, 0)
+            .unwrap();
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM, 0)
+            .unwrap();
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER, 0)
+            .unwrap();
+        for inst in [i0, i1, i2] {
+            for word in inst {
+                ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM, word)
+                    .unwrap();
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(ctx));
+        let sched = Arc::new(Mutex::new(NativeQmdScheduler::default()));
+        let state = Arc::new(SharedFrontComputeState::default());
+
+        let mut front = MaxwellFrontExecutor::with_shared_turing_context(
+            test_channel(),
+            GpuExecLimits::default(),
+            Arc::clone(&shared),
+        )
+        .unwrap();
+        front.set_back_qmd_scheduler(Arc::clone(&sched));
+        front.set_back_compute_state(Arc::clone(&state));
+
+        let mut back = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            shared,
+            sched,
+            true,
+        )
+        .unwrap();
+        back.set_back_compute_state(Arc::clone(&state));
+
+        let mut sink = CaptureSink::default();
+        front.invalidate_front_compute_state(&mut sink);
+        assert!(!front.front_compute_state_valid);
+
+        // Dirty Front's shadow state and start an in-flight I2M upload on Front so resync must
+        // clear it from Back's clean upload state.
+        let _ = front
+            .front_compute_i2m
+            .call_method(i2m_reg::LINE_LENGTH_IN, 4, 1024);
+        let _ = front
+            .front_compute_i2m
+            .call_method(i2m_reg::LINE_COUNT, 1, 1024);
+        let _ = front
+            .front_compute_i2m
+            .call_method(i2m_reg::LAUNCH_EXEC, 1, 1024);
+        assert!(front.front_compute_i2m.active_progress().is_some());
+
+        let mut bus = MockGpuBus::new(0x1000);
+        let mut stats = SubmitStats::default();
+        back.execute_op(
+            BackOp::PatchComputeListState(Box::new(ComputeListPatches {
+                clear_pending_macro: true,
+                macro_params_prefix: Vec::new(),
+                regs: vec![(0x21, 0x1122_3344)],
+                dram: vec![(4, 0x5566_7788)],
+            })),
+            &mut bus,
+            &mut FailClosed3dSink,
+            None,
+            Some(&mut FailClosedFermi2dSink),
+            &mut stats,
+        )
+        .unwrap();
+
+        // Dispatch a 1-word macro (`is_last_call = true`) through Front: hits
+        // `try_retake_front_qmd_scheduler` right before `execute_front_ampere_macro`.
+        let dispatch = EngineMethodDispatch {
+            subchannel: 1,
+            class: MaxwellEngineClass::AmpereCompute,
+            method: maxwell_compute_reg::MACRO_REGISTERS_START,
+            argument: 0xCAFE_1234,
+            is_last_call: true,
+        };
+        let op = MaxwellOp {
+            pos: viberden_memory_model::WritePos::ZERO,
+            channel: test_channel(),
+            reads: Vec::new(),
+            guest_memory_writes: Vec::new(),
+            kind: MaxwellOpKind::EngineMethod(dispatch),
+        };
+        let mut ops_3d = Vec::new();
+        let mut pending_cbuf = PendingCbufWrite::default();
+        front
+            .emit_op(op, true, &mut ops_3d, &mut pending_cbuf, &mut sink, &mut stats)
+            .unwrap();
+        let pushed_ops = std::mem::take(&mut sink.ops);
+        assert_eq!(pushed_ops.len(), 1);
+        for pushed in pushed_ops {
+            back.execute_op(
+                pushed,
+                &mut bus,
+                &mut FailClosed3dSink,
+                Some(&mut FailClosedComputeSink),
+                Some(&mut FailClosedFermi2dSink),
+                &mut stats,
+            )
+            .unwrap();
+        }
+
+        // Front must recover validity, sync clean I2M state, preserve the 1-word macro param,
+        // and match Back's compute registers and Data RAM.
+        assert!(front.front_compute_state_valid);
+        assert!(!state.needs_resync());
+        assert_eq!(front.front_compute_i2m.active_progress(), None);
+        assert_eq!(
+            MaxwellI2mState::default().active_progress(),
+            back.maxwell_compute.front_compute_snapshot().upload.active_progress()
+        );
+        let back_snap = back.maxwell_compute.front_compute_snapshot();
+        assert_eq!(front.front_compute_regs.get(0x20).copied(), Some(0xCAFE_1234));
+        assert_eq!(
+            front.front_compute_regs.get(0x20).copied(),
+            back_snap.native_regs.get(0x20).copied()
+        );
+        assert_eq!(front.front_compute_regs.get(0x21).copied(), Some(0x1122_3344));
+        assert_eq!(
+            front.front_compute_turing_mme.data_ram().get(4).copied(),
+            Some(0x5566_7788)
+        );
+        assert_eq!(
+            front.front_compute_turing_mme.data_ram().get(5).copied(),
+            Some(0xCAFE_1234)
+        );
+        assert_eq!(
+            front.front_compute_turing_mme.data_ram().get(5).copied(),
+            back_snap.data_ram.get(5).copied()
         );
     }
 }

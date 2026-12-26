@@ -3237,7 +3237,7 @@ impl MaxwellFrontExecutor {
                                 let snap = self.capture_compute_mme_snapshot()?;
                                 front_snap = Some(Arc::clone(&snap));
                                 mme_snapshot = Some(snap);
-                                if !self.front_qmd_current
+                                if (!self.front_qmd_current || !self.front_compute_state_valid)
                                     && sink.back_consumed_seq() >= sink.current_seq()
                                 {
                                     self.try_retake_front_qmd_scheduler();
@@ -3265,7 +3265,7 @@ impl MaxwellFrontExecutor {
                                     .map_err(MaxwellFrontError::from)?;
                                 front_applied_mme_upload = true;
                             }
-                            if !self.front_qmd_current
+                            if (!self.front_qmd_current || !self.front_compute_state_valid)
                                 && sink.back_consumed_seq() >= sink.current_seq()
                             {
                                 self.try_retake_front_qmd_scheduler();

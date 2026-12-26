@@ -65,7 +65,7 @@ use crate::maxwell_3d_pool::{
     ShaderBuildCounters,
 };
 use crate::maxwell_3d_state::{
-    BlendState, BoundTextureSlot, DepthBiasParams, DepthState, Maxwell3dSampleCount,
+    BlendState, DepthBiasParams, DepthState, Maxwell3dSampleCount,
     Maxwell3dSamplerConfig, MaxwellDepthFormat, MaxwellDepthTarget, RasterizerState,
     ResidentTextureImage, ResidentTextureKey, StencilState,
 };
@@ -414,7 +414,7 @@ pub struct Maxwell3dVkSession {
     use_general_resident_layout: bool,
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
-    bound_textures: FxHashMap<(u8, u32), BoundTextureSlot>,
+    bound_textures: textures::BoundTextureMap,
     /// Bindless texture heap (set 1), created on the first draw whose pipeline reads it.
     bindless_heap: Option<BindlessHeap>,
     /// Lazily-created Vulkan compute ASTC -> BC3 transcoder (`astc_decode=gpu`).
@@ -648,7 +648,7 @@ impl Maxwell3dVkSession {
             use_general_resident_layout: config.use_general_resident_layout,
             vk_pipeline_cache,
             device_limits,
-            bound_textures: FxHashMap::default(),
+            bound_textures: textures::BoundTextureMap::new(),
             bindless_heap: None,
             astc_gpu: None,
             surface_bytes: None,

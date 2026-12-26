@@ -30,7 +30,8 @@ use crate::context_probe::vk_err;
 use crate::kepler_compute_sink::{
     storage_image_linear_vk_format, validate_storage_image_format_compat_with_caps,
 };
-use crate::maxwell_3d_state::{BoundTextureSlot, Tex2dBindingSpec, tex_target_to_vk_types};
+use super::textures::BoundTextureMap;
+use crate::maxwell_3d_state::{Tex2dBindingSpec, tex_target_to_vk_types};
 use crate::resident_surfaces::FxHashMap;
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::upload_arena::UploadArena;
@@ -1518,7 +1519,7 @@ pub(super) fn prepare_descriptors(
     shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
     storage_images: &[Maxwell3dStorageImageInput<'_>],
     resident_storage_views: &[(ShaderStage, u32, vk::ImageView)],
-    bound_textures: &FxHashMap<(u8, u32), BoundTextureSlot>,
+    bound_textures: &BoundTextureMap,
     max_uniform_buffer_range: u32,
     ubo_offset_align: u64,
     min_ssbo_offset_align: u64,

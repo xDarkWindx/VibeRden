@@ -22,12 +22,150 @@ use crate::cache_budget::{CacheBudget, collect_lru};
 use crate::cmd_ops::cmd_image_barrier;
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::{
-    MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dMipCopyRegion, Maxwell3dSamplerConfig,
-    Maxwell3dTexture2dUpload, Maxwell3dTextureUpload, ResidentImageViewKey, ResidentTextureImage,
-    ResidentTextureKey, cmd_image_barrier_range, cmd_tex_to_shader_read_range,
-    cmd_tex2d_barrier_transfer_to_shader_read, tex_target_to_vk_types, validate_texture_2d_upload,
+    BoundTextureSlot, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dMipCopyRegion,
+    Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload, Maxwell3dTextureUpload, ResidentImageViewKey,
+    ResidentTextureImage, ResidentTextureKey, cmd_image_barrier_range,
+    cmd_tex_to_shader_read_range, cmd_tex2d_barrier_transfer_to_shader_read,
+    tex_target_to_vk_types, validate_texture_2d_upload,
 };
+use crate::resident_surfaces::FxHashMap;
 use crate::resources::{VkBufferEntry, dev_handles};
+
+const BOUND_TEX_FAST_STAGES: usize = 5;
+const BOUND_TEX_FAST_SLOTS: usize = MAX_TEXTURE_2D_SLOTS as usize;
+const BOUND_TEX_FAST_LEN: usize = BOUND_TEX_FAST_STAGES * BOUND_TEX_FAST_SLOTS;
+
+/// Direct-indexed `(stage, slot) -> BoundTextureSlot` map for graphics stages `0..5` and slots
+/// `0..MAX_TEXTURE_2D_SLOTS`, with an overflow `FxHashMap` for bindless heap keys (`HEAP_BIND_STAGE`).
+pub(super) struct BoundTextureMap {
+    fast: Box<[Option<BoundTextureSlot>]>,
+    fast_occupied: Vec<u16>,
+    overflow: FxHashMap<(u8, u32), BoundTextureSlot>,
+}
+
+impl Default for BoundTextureMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BoundTextureMap {
+    pub(super) fn new() -> Self {
+        Self {
+            fast: vec![None; BOUND_TEX_FAST_LEN].into_boxed_slice(),
+            fast_occupied: Vec::with_capacity(32),
+            overflow: FxHashMap::default(),
+        }
+    }
+
+    #[inline]
+    fn fast_idx(stage: u8, slot: u32) -> Option<usize> {
+        let st = usize::from(stage);
+        let sl = usize::try_from(slot).ok()?;
+        if st < BOUND_TEX_FAST_STAGES && sl < BOUND_TEX_FAST_SLOTS {
+            Some(st.saturating_mul(BOUND_TEX_FAST_SLOTS).saturating_add(sl))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, &(stage, slot): &(u8, u32)) -> Option<&BoundTextureSlot> {
+        if let Some(idx) = Self::fast_idx(stage, slot) {
+            self.fast.get(idx).and_then(Option::as_ref)
+        } else {
+            self.overflow.get(&(stage, slot))
+        }
+    }
+
+    #[inline]
+    pub(super) fn insert(
+        &mut self,
+        (stage, slot): (u8, u32),
+        val: BoundTextureSlot,
+    ) -> Option<BoundTextureSlot> {
+        if let Some(idx) = Self::fast_idx(stage, slot) {
+            let cell = self.fast.get_mut(idx)?;
+            let prev = cell.replace(val);
+            if prev.is_none()
+                && let Ok(idx16) = u16::try_from(idx)
+            {
+                self.fast_occupied.push(idx16);
+            }
+            prev
+        } else {
+            self.overflow.insert((stage, slot), val)
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, &(stage, slot): &(u8, u32)) -> Option<BoundTextureSlot> {
+        if let Some(idx) = Self::fast_idx(stage, slot) {
+            let prev = self.fast.get_mut(idx).and_then(Option::take);
+            if prev.is_some()
+                && let Ok(idx16) = u16::try_from(idx)
+                && let Some(pos) = self.fast_occupied.iter().position(|&i| i == idx16)
+            {
+                self.fast_occupied.swap_remove(pos);
+            }
+            prev
+        } else {
+            self.overflow.remove(&(stage, slot))
+        }
+    }
+
+    pub(super) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&(u8, u32), &mut BoundTextureSlot) -> bool,
+    {
+        self.fast_occupied.retain(|&idx16| {
+            let idx = usize::from(idx16);
+            let Some(cell) = self.fast.get_mut(idx) else {
+                return false;
+            };
+            let Some(val) = cell.as_mut() else {
+                return false;
+            };
+            let stage = u8::try_from(idx / BOUND_TEX_FAST_SLOTS).unwrap_or(0);
+            let slot = u32::try_from(idx % BOUND_TEX_FAST_SLOTS).unwrap_or(0);
+            if f(&(stage, slot), val) {
+                true
+            } else {
+                *cell = None;
+                false
+            }
+        });
+        self.overflow.retain(f);
+    }
+
+    pub(super) fn clear(&mut self) {
+        for &idx16 in &self.fast_occupied {
+            if let Some(cell) = self.fast.get_mut(usize::from(idx16)) {
+                *cell = None;
+            }
+        }
+        self.fast_occupied.clear();
+        self.overflow.clear();
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &BoundTextureSlot> {
+        self.fast_occupied
+            .iter()
+            .filter_map(|&idx16| self.fast.get(usize::from(idx16)).and_then(Option::as_ref))
+            .chain(self.overflow.values())
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.fast_occupied.len().saturating_add(self.overflow.len())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.fast_occupied.is_empty() && self.overflow.is_empty()
+    }
+}
 
 pub(super) struct ResidentTextureEntry {
     pub(super) image: ResidentTextureImage,
@@ -1309,5 +1447,71 @@ impl Maxwell3dVkSession {
             cmd_tex2d_barrier_transfer_to_shader_read(dev, cb, image);
         }
         self.submit_and_wait(cb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ash::vk::Handle;
+
+    use super::*;
+
+    fn slot_with_image(raw: u64) -> BoundTextureSlot {
+        BoundTextureSlot {
+            image: vk::Image::from_raw(raw),
+            view: vk::ImageView::from_raw(raw.saturating_add(100)),
+            buffer_view: vk::BufferView::null(),
+            sampler: vk::Sampler::from_raw(raw.saturating_add(200)),
+            layout: Lay::SHADER_READ_ONLY_OPTIMAL,
+            fast_hit: None,
+        }
+    }
+
+    #[test]
+    fn bound_texture_map_handles_fast_and_overflow_slots() {
+        use vk::Handle;
+        let mut map = BoundTextureMap::new();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+
+        let fast_k = (4u8, 127u32);
+        let fast_k2 = (0u8, 0u32);
+        let heap_k = (HEAP_BIND_STAGE, 42u32);
+        let oob_slot = (0u8, MAX_TEXTURE_2D_SLOTS);
+
+        assert!(map.insert(fast_k, slot_with_image(1)).is_none());
+        assert!(map.insert(fast_k2, slot_with_image(2)).is_none());
+        assert!(map.insert(heap_k, slot_with_image(3)).is_none());
+        assert!(map.insert(oob_slot, slot_with_image(4)).is_none());
+        assert_eq!(map.len(), 4);
+        assert!(!map.is_empty());
+        assert_eq!(map.get(&fast_k).map(|s| s.image.as_raw()), Some(1));
+        assert_eq!(map.get(&heap_k).map(|s| s.image.as_raw()), Some(3));
+
+        // Overwrite existing fast key must not duplicate `fast_occupied` or grow `len`.
+        let prev = map.insert(fast_k, slot_with_image(11)).unwrap();
+        assert_eq!(prev.image.as_raw(), 1);
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.get(&fast_k).map(|s| s.image.as_raw()), Some(11));
+
+        // `values()` visits every live entry once.
+        let mut imgs: Vec<u64> = map.values().map(|s| s.image.as_raw()).collect();
+        imgs.sort_unstable();
+        assert_eq!(imgs, vec![2, 3, 4, 11]);
+
+        // `retain` drops selectively across both fast and overflow storage.
+        map.retain(|&(stage, _), b| stage == HEAP_BIND_STAGE || b.image.as_raw() == 11);
+        assert_eq!(map.len(), 2);
+        assert!(map.get(&fast_k).is_some());
+        assert!(map.get(&heap_k).is_some());
+        assert!(map.get(&fast_k2).is_none());
+        assert!(map.get(&oob_slot).is_none());
+
+        assert_eq!(map.remove(&fast_k).map(|s| s.image.as_raw()), Some(11));
+        assert_eq!(map.len(), 1);
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert!(map.get(&heap_k).is_none());
     }
 }

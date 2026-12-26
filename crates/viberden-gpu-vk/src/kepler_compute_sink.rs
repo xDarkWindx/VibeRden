@@ -2560,7 +2560,7 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
     bus: &mut dyn GpuMemoryBus,
     last_err: Option<&mut Option<String>>,
 ) -> Result<FetchedComputeSsbos, GpuExecError> {
-    coalesce_overlapping_compute_ssbos_resident(acc, bus, None, 16, None, None, last_err)
+    coalesce_overlapping_compute_ssbos_resident(acc, bus, None, 16, None, None, None, last_err)
 }
 
 #[expect(
@@ -2571,11 +2571,16 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
     clippy::similar_names,
     reason = "ds and de are the start and end of a dirty span"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coalesces overlapping compute SSBO clusters using optional resident backing and captured epoch snapshot"
+)]
 pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
     mut acc: StageSsboAcc,
     bus: &mut dyn GpuMemoryBus,
     mut content_cache: Option<&mut SsboContentCache>,
     min_offset_align: u64,
+    epochs: Option<crate::maxwell_3d_sink::SsboEpochSnapshot>,
     dirty_surfaces: Option<&crate::resident_surfaces::DirtySurfaceIndex>,
     perf: Option<&crate::maxwell_3d::Vk3dPerfAtomics>,
     mut last_err: Option<&mut Option<String>>,
@@ -2737,11 +2742,12 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
             let wb_sub_offset = usize::try_from(wb_va.saturating_sub(start))
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
             let resident_sb = if let Some(cache) = content_cache.as_deref_mut() {
-                let (sb, _) = cache.get_or_probe_for_access(
+                let (sb, _) = cache.get_or_probe_for_access_with_epochs(
                     start,
                     BindingReach::exactly(span_len),
                     min_offset_align,
                     true,
+                    epochs,
                     dirty_surfaces,
                     perf,
                     bus,

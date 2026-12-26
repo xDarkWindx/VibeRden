@@ -533,7 +533,7 @@ impl Default for SsboContentCache {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct SsboEpochSnapshot {
+pub(crate) struct SsboEpochSnapshot {
     gmmu_raw: Option<u64>,
     host_raw: Option<u64>,
     armed: Option<u64>,
@@ -1865,7 +1865,7 @@ impl SsboContentCache {
         clippy::too_many_arguments,
         reason = "range-shared SSBO cache lookup needs alignment, access mode, optional pre-captured epochs, dirty-surface guard, perf atomics, and memory bus"
     )]
-    pub(super) fn get_or_probe_for_access_with_epochs(
+    pub(crate) fn get_or_probe_for_access_with_epochs(
         &mut self,
         aligned_base: u64,
         reach: BindingReach,
@@ -1960,6 +1960,28 @@ impl SsboContentCache {
                         self.dirty_ssbos.has_pending_overlays.load(Ordering::Acquire),
                     )
                 };
+            // RO-armed zero-hot-page fast hit: independent of `submit_seq`, `global_write_epoch`,
+            // and unrelated `dirty_ssbo_gen` churn. Any write to a watched page (CPU store or GPU
+            // producer write through another window) bumps `armed_invalidation_epoch`, while
+            // overlays and async landings are guarded directly below.
+            if entry.hot_pages.is_empty()
+                && !entry.page_stamps.is_empty()
+                && cur_armed_fast.is_some()
+                && entry.armed_invalidation_epoch == cur_armed_fast
+                && cur_gmmu_opt == Some(entry.gmmu_mapping_gen)
+                && cur_host == entry.host_mapping_epoch
+                && !entry.left_out.overlaps(&asked)
+                && (!need_host_cached || entry.host_cached)
+                && !self.dirty_ssbos.has_pending_syncs()
+                && (!maybe_overlays || !self.dirty_ssbos.has_pending_overlays_for(entry.content_id))
+            {
+                entry.last_used = seq;
+                self.hits = self.hits.saturating_add(1);
+                if let Some(p) = perf {
+                    p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+            }
             let hot_checked_this_submit =
                 entry.hot_pages.is_empty() || entry.hot_checked_submit_seq == self.submit_seq;
             let can_use_fast_stamp = cur_gmmu_opt.is_some()
@@ -2014,7 +2036,11 @@ impl SsboContentCache {
                 // avoid 4 extra BTreeMap lookups when clean pages, hot pages, and CPU overlays
                 // are all already synchronized.
                 let has_all = !entry.left_out.overlaps(&asked);
-                let cur_armed = bus.armed_invalidation_epoch();
+                let cur_armed = if epochs.is_some() {
+                    cur_armed_fast
+                } else {
+                    bus.armed_invalidation_epoch()
+                };
                 let armed_clean = entry.armed_invalidation_epoch.is_some()
                     && cur_armed == entry.armed_invalidation_epoch;
                 let clean_ok = has_all
@@ -2093,7 +2119,11 @@ impl SsboContentCache {
                     .ok_or(GpuExecError::InvalidSurface("ssbo_gpu_dirty_missing"))?;
                 return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
             }
-            let cur_armed = bus.armed_invalidation_epoch();
+            let cur_armed = if epochs.is_some() {
+                cur_armed_fast
+            } else {
+                bus.armed_invalidation_epoch()
+            };
             let has_all = !entry.left_out.overlaps(&asked);
             let armed_fast_hit = has_all
                 && same_gmmu
@@ -4851,14 +4881,22 @@ mod hot_page_tests {
         }
         assert_eq!(window.hot_pages(), 0, "GPU-landed pages must not become hot_pages");
 
-        // Repeated clean lookups in the same submit with unchanged epochs populate `last_validated_fast`.
+        // Repeated clean lookups (including across submit boundaries) hit the RO-armed fast path
+        // with zero guest RAM re-reads; a CPU write bumps epochs and invalidates immediately.
+        let hits_before = window.cache.hits;
+        let reads_before = window.bus.reads[3];
         window.draw();
-        let stamp_before = window.cache.entries.get(&VA).unwrap().last_validated_fast;
-        assert_eq!(stamp_before.0, window.cache.submit_seq);
-        assert_eq!(stamp_before.4, window.bus.global_write_epoch());
-        // A CPU write bumps write/page epochs so the cached stamp no longer matches.
+        window.cache.on_submit_boundary();
+        window.draw();
+        assert_eq!(window.cache.hits, hits_before.saturating_add(2));
+        assert_eq!(window.bus.reads[3], reads_before);
+        let armed_before = window.cache.entries.get(&VA).unwrap().armed_invalidation_epoch;
+        assert_eq!(armed_before, window.bus.armed_invalidation_epoch());
+        // A CPU write bumps write/page/armed epochs and triggers a re-read of page 3.
         window.bus.cpu_write(3, 0xFE);
-        assert_ne!(stamp_before.4, window.bus.global_write_epoch());
+        assert_ne!(armed_before, window.bus.armed_invalidation_epoch());
+        window.draw();
+        assert!(window.bus.reads[3] > reads_before);
     }
 
     #[test]
@@ -4967,5 +5005,220 @@ mod hot_page_tests {
         assert_eq!(snap.gmmu_raw, Some(1));
         assert_eq!(snap.host_raw, Some(1));
         assert_eq!(bus.inval_calls.get(), 0);
+    }
+
+    #[test]
+    fn ro_armed_zero_hot_page_ssbo_fast_hit_survives_submit_and_invalidates_on_armed_overlay_or_sync(
+    ) {
+        struct ArmedTestBus {
+            ram: Vec<u8>,
+            base: u64,
+            armed_ep: u64,
+            global_ep: u64,
+            page_ep: u64,
+            read_calls: usize,
+        }
+        impl GpuMemoryReader for ArmedTestBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.read_calls = self.read_calls.saturating_add(1);
+                let off = usize::try_from(gpu_va.get().saturating_sub(self.base)).unwrap();
+                let src = self
+                    .ram
+                    .get(off..off.saturating_add(dst.len()))
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va,
+                        len: ByteLen::new(dst.len() as u64),
+                    })?;
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for ArmedTestBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                let start = gpu_va.get();
+                let end = start.saturating_add(len.get());
+                let ram_end = self.base.saturating_add(self.ram.len() as u64);
+                if start < self.base || end > ram_end {
+                    return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+                }
+                out.push((start, len.get()));
+                Ok(())
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+            ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+                let first = gpu_va.get() >> 12;
+                let last = gpu_va.get().saturating_add(len.get().saturating_sub(1)) >> 12;
+                Ok(Some(
+                    (first..=last)
+                        .map(|p| (PageIndex::new(p), ContentEpoch::new(self.page_ep)))
+                        .collect(),
+                ))
+            }
+            fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+                stamps.iter().all(|&(_, ep)| ep.get() == self.page_ep)
+            }
+            fn find_dirty_gpu_pages(
+                &self,
+                stamps: &[(PageIndex, ContentEpoch)],
+                out: &mut Vec<PageIndex>,
+            ) -> bool {
+                for &(pg, ep) in stamps {
+                    if ep.get() != self.page_ep {
+                        out.push(pg);
+                    }
+                }
+                true
+            }
+        }
+
+        let base = 0x20_0000_u64;
+        let mut bus = ArmedTestBus {
+            ram: vec![0xAAu8; 0x2000],
+            base,
+            armed_ep: 10,
+            global_ep: 100,
+            page_ep: 5,
+            read_calls: 0,
+        };
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            retain_host_bytes: true,
+            ..Default::default()
+        };
+        let (sb, _) = cache
+            .get_or_probe_for_access(base, BindingReach::exactly(0x2000), 16, true, None, None, &mut bus)
+            .unwrap();
+        let cid = sb.content_id;
+        assert_eq!(bus.read_calls, 1);
+        let hits_after_miss = cache.hits;
+
+        // Advance submit_seq, global_write_epoch, and record an unrelated dirty SSBO mutation:
+        // RO-armed zero-hot-page entry must stay a fast hit with zero guest RAM re-reads.
+        cache.on_submit_boundary();
+        cache.on_submit_boundary();
+        bus.global_ep = 999;
+        dirty.insert_dirty_spans(
+            0x90_0000,
+            cid.saturating_add(7),
+            1,
+            &[(0, 0x100)],
+            &[(0, 0x100)],
+            &[(0, 0x90_0000, 0x1000)],
+        );
+        let snap = SsboEpochSnapshot::capture(&bus, &dirty);
+        let (sb2, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(sb2.content_id, cid);
+        assert_eq!(bus.read_calls, 1);
+        assert_eq!(cache.hits, hits_after_miss.saturating_add(1));
+
+        // 1) Bump armed_invalidation_epoch (e.g. overlapping GPU producer write): must re-read.
+        bus.ram[0] = 0xBB;
+        bus.armed_ep = 11;
+        bus.page_ep = 6;
+        let snap2 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let (sb3, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap2),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(sb3.content_id, cid);
+        assert!(bus.read_calls >= 2);
+        let reads_after_armed_bump = bus.read_calls;
+
+        // 2) Record a pending CPU overlay for THIS window: must NOT take the fast hit that skips overlays.
+        dirty.insert_dirty_spans(
+            base,
+            cid,
+            2,
+            &[(0, 0x1000)],
+            &[(0, 0x1000)],
+            &[(0, base, 0x2000)],
+        );
+        cache.mark_entry_gpu_dirty(base, cid);
+        assert!(dirty.try_record_overlays(&[(base + 0x10, &[0xCC, 0xDD])]));
+        let snap3 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let _ = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap3),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let updates = cache.take_pending_updates();
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                ResidentSsboUpdate::Patch { content_id, patches }
+                    if *content_id == cid && patches.iter().any(|(off, bytes)| *off == 0x10 && bytes == &[0xCC, 0xDD])
+            )),
+            "expected pending CPU overlay to be flushed rather than bypassed by RO-armed fast hit"
+        );
+        let _ = reads_after_armed_bump;
+
+        // 3) Pending host sync (async landing) must bypass the fast hit and clear `armed_invalidation_epoch`.
+        let landed = dirty.take_overlapping_phys(&[(base, 0x1000)]);
+        assert!(!landed.records.is_empty());
+        dirty.push_host_sync_regions(base, cid, vec![], vec![]);
+        assert!(dirty.has_pending_syncs());
+        cache.sync_landed_ssbos(&mut bus);
+        assert!(
+            cache
+                .entries
+                .get(&base)
+                .is_some_and(|e| e.armed_invalidation_epoch.is_none())
+        );
     }
 }

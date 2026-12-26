@@ -565,6 +565,8 @@ pub struct QueuedBackOpSink<'a, B: FrontReadBridge> {
     syncpoint_deltas_overflowed: bool,
     batch_limit: usize,
     pending_ops: Vec<BackOp>,
+    /// True when a `BackOp::CpuMemorySync` was pushed and no subsequent cache-using op has run yet.
+    cpu_sync_pending: bool,
     timing_enabled: bool,
     diag: QueuedFrontDiag,
 }
@@ -610,6 +612,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
             syncpoint_deltas_overflowed: false,
             batch_limit: cap,
             pending_ops,
+            cpu_sync_pending: false,
             timing_enabled,
             diag: QueuedFrontDiag::default(),
         }
@@ -842,6 +845,14 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
 
 impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
     fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+        if matches!(op, BackOp::CpuMemorySync) {
+            if self.cpu_sync_pending {
+                return Ok(*self.seq);
+            }
+            self.cpu_sync_pending = true;
+        } else {
+            self.cpu_sync_pending = false;
+        }
         *self.seq = self.seq.saturating_add(1);
         let op_seq = *self.seq;
         self.track_pushed_op(&op, op_seq);
@@ -4416,5 +4427,35 @@ mod tests {
             .filter(|op| matches!(op, BackOp::CpuMemorySync))
             .count();
         assert_eq!(syncs_after_mem, 1);
+
+        // 3) Back-to-back RAM-satisfied acquires must coalesce to a single CpuMemorySync;
+        //    an intervening op resets coalescing so the next acquire emits a fresh one.
+        bridge.sent.clear();
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            assert!(
+                sink.check_acquire(sem_m, 42, SemaphoreAcquireOp::Equal, &|| {})
+                    .unwrap()
+                    .met
+            );
+            assert!(
+                sink.check_acquire(sem_m, 42, SemaphoreAcquireOp::Equal, &|| {})
+                    .unwrap()
+                    .met
+            );
+            sink.push_op(BackOp::SyncpointIncrement { id: 1 }).unwrap();
+            assert!(
+                sink.check_acquire(sem_m, 42, SemaphoreAcquireOp::Equal, &|| {})
+                    .unwrap()
+                    .met
+            );
+            sink.flush_pending().unwrap();
+        }
+        let syncs_coalesced = bridge
+            .sent
+            .iter()
+            .filter(|op| matches!(op, BackOp::CpuMemorySync))
+            .count();
+        assert_eq!(syncs_coalesced, 2);
     }
 }

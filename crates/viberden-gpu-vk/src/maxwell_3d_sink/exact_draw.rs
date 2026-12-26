@@ -410,6 +410,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         self.step_rdc_capture();
+        self.caches_used_since_sync = true;
         if usize::from(cmd.rt_index) >= MAX_COLOR_ATTACHMENTS {
             return Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_clear_unsupported_mode",
@@ -547,6 +548,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         report: &Maxwell3dReportWrite,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        self.caches_used_since_sync = true;
         self.write_report_in_order(report, bus)
     }
 
@@ -556,6 +558,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
     }
 
     fn on_cpu_memory_sync(&mut self) {
+        if !self.caches_used_since_sync {
+            return;
+        }
+        self.caches_used_since_sync = false;
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
         self.ssbo_content_cache.on_submit_boundary();
         self.cbuf_read_cache.on_submit_boundary();
@@ -571,6 +577,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         draw_words: Option<ListDrawWords>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        self.caches_used_since_sync = true;
         self.snapshot_list_words_inner(slot, gpu_va, count, draw_words, bus)
     }
 
@@ -617,6 +624,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
     ) -> Result<(), GpuExecError> {
         let t_draw_entry = self.perf.start_timer();
         self.step_rdc_capture();
+        self.caches_used_since_sync = true;
         let device_local_bytes = self.device_local_bytes.load(Ordering::Acquire);
         if device_local_bytes != self.last_device_local_bytes {
             self.last_device_local_bytes = device_local_bytes;

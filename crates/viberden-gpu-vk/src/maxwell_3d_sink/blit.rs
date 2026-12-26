@@ -45,6 +45,7 @@ impl VkMaxwell3dSink {
         if !self.can_execute_resident_2d_blit(op) {
             return Ok(false);
         }
+        self.caches_used_since_sync = true;
         let Some((src_offsets, dst_offsets)) = compute_fermi2d_blit_regions(op)? else {
             return Ok(true);
         };

@@ -70,13 +70,14 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         for _ in 0..buffers.saturating_add(SPARE_PASSES) {
             acc.clear();
             written.clear();
-            self.look_up(lookup, bus, &mut acc, written)?;
+            let ssbo_epochs = self.look_up(lookup, bus, &mut acc, written)?;
             let bytes = acc.probed_bytes;
             let mut fetched = coalesce_overlapping_compute_ssbos_resident(
                 std::mem::take(&mut acc),
                 bus,
                 Some(&mut *lookup.cache),
                 u64::from(self.align),
+                ssbo_epochs,
                 Some(lookup.dirty_surfaces),
                 Some(lookup.perf),
                 Some(&mut *lookup.last_err),
@@ -102,12 +103,16 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         bus: &mut dyn GpuMemoryBus,
         acc: &mut StageSsboAcc,
         written: &mut Vec<WrittenWindow>,
-    ) -> Result<(), GpuExecError> {
+    ) -> Result<Option<SsboEpochSnapshot>, GpuExecError> {
         let align_mask = u64::from(self.align).saturating_sub(1);
         let mut tables = TableMemories::default();
         let mut cached_cb_slot: Option<(u32, &[u8])> = None;
+        if self.bindings.is_empty() && self.texels.is_empty() {
+            return Ok(None);
+        }
         lookup.cache.sync_landed_ssbos(bus);
-        let mut ssbo_epochs = SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos);
+        let mut ssbo_epochs = (!self.bindings.is_empty())
+            .then(|| SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
         for ssbo in self.bindings {
             let cbuf_bytes = match cached_cb_slot {
                 Some((s, bytes)) if s == ssbo.cbuf_binding => bytes,
@@ -153,13 +158,13 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 buffer.reach(sub_offset, min_bytes),
                 u64::from(self.align),
                 ssbo.writable,
-                Some(ssbo_epochs),
+                ssbo_epochs,
                 Some(lookup.dirty_surfaces),
                 Some(lookup.perf),
                 bus,
             );
             if lookup.cache.misses != misses_before {
-                ssbo_epochs = SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos);
+                ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
             }
             let Some((mut bytes, cap_hit)) =
                 mapped_or_null(probed, ssbo, aligned_base, bus, Some(lookup.perf))?
@@ -217,7 +222,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         for texels in self.texels {
             self.look_up_texels(texels, lookup, bus, acc, written)?;
         }
-        Ok(())
+        Ok(ssbo_epochs)
     }
 
     /// How far into the window of a storage buffer the texels start. Windows start where such a

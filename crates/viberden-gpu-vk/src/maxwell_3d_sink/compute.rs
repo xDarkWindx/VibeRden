@@ -370,6 +370,7 @@ impl VkMaxwell3dSink {
         ) {
             return Ok(false);
         }
+        self.caches_used_since_sync = true;
         if !self.device_caps_synced {
             let sync_target = self.compute_dummy_target;
             self.sync_device_caps(&sync_target)?;

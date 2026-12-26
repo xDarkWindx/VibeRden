@@ -123,7 +123,7 @@ pub(crate) use shader_code::fetch_maxwell_sass_bundles;
 pub use shader_code::{
     MAX_SHADER_CODE_BYTES, fetch_ampere_shader_bytecode, fetch_maxwell_shader_bytecode,
 };
-pub(crate) use ssbo_cache::{BindingReach, SsboContentCache};
+pub(crate) use ssbo_cache::{BindingReach, SsboContentCache, SsboEpochSnapshot};
 use ssbos::{FetchedDrawSsbos, fetch_all_draw_ssbos_recorded_into};
 pub(crate) use ssbos::{
     SsboBytes, SsboRangeOwner, SsboWritebackEntry, StageSsboAcc, fetch_stage_ssbos_with_cache,
@@ -440,6 +440,8 @@ pub struct VkMaxwell3dSink {
     local_read_history_gen: u64,
     descriptor_pool_cache: DescriptorPoolCache,
     submit_seq: u64,
+    /// True when any submit-dependent cache was read or updated since the last submit/sync boundary.
+    caches_used_since_sync: bool,
     scratch_tex_handles: Vec<(u32, u32)>,
     resident_write_seq: u64,
     cached_bindless_heap: Option<CachedBindlessHeapState>,
@@ -716,6 +718,7 @@ impl VkMaxwell3dSink {
             local_read_history_gen: 0,
             descriptor_pool_cache: DescriptorPoolCache::default(),
             submit_seq: 0,
+            caches_used_since_sync: false,
             scratch_tex_handles: Vec::new(),
             resident_write_seq: 0,
             cached_bindless_heap: None,
@@ -773,6 +776,7 @@ impl VkMaxwell3dSink {
     /// Flushes any queued asynchronous GPU messages to the Vulkan worker thread at a real GPFIFO
     /// submit boundary.
     pub fn flush_pending_async_msgs(&mut self) -> Result<(), GpuExecError> {
+        self.caches_used_since_sync = false;
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
         self.dirty_ssbos.on_submit_boundary(self.submit_seq);
         self.ssbo_content_cache.on_submit_boundary();

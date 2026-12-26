@@ -212,6 +212,8 @@ pub(super) struct GeomBufferEntry {
 }
 
 const DRAW_VB_MEMO_CAP: usize = 4096;
+const DRAW_VB_MEMO_SEEN_SLOTS: usize = 4096;
+const DRAW_VB_MEMO_SEEN_MASK: usize = DRAW_VB_MEMO_SEEN_SLOTS - 1;
 
 #[derive(Clone, Copy)]
 struct DrawVbMemoStream {
@@ -239,13 +241,46 @@ struct DrawVbMemoEntry {
     region_epochs: ArmedRegionEpochs,
 }
 
-#[derive(Default)]
 pub(super) struct DrawVbMemoTable {
     last: Option<(u64, DrawVbMemoEntry)>,
     map: FxHashMap<u64, DrawVbMemoEntry>,
+    seen: Box<[u64]>,
+}
+
+impl Default for DrawVbMemoTable {
+    fn default() -> Self {
+        Self {
+            last: None,
+            map: FxHashMap::default(),
+            seen: vec![0u64; DRAW_VB_MEMO_SEEN_SLOTS].into_boxed_slice(),
+        }
+    }
 }
 
 impl DrawVbMemoTable {
+    #[inline]
+    fn contains(&self, hash: u64) -> bool {
+        self.last.as_ref().is_some_and(|(h, _)| *h == hash) || self.map.contains_key(&hash)
+    }
+
+    /// 2-strike admission filter so one-shot dynamic draws never allocate `DrawVbMemoEntry`.
+    #[inline]
+    fn should_admit(&mut self, hash: u64) -> bool {
+        if self.contains(hash) {
+            return true;
+        }
+        let tag = hash.max(1);
+        let idx = usize::try_from(hash).unwrap_or(0) & DRAW_VB_MEMO_SEEN_MASK;
+        if let Some(slot) = self.seen.get_mut(idx) {
+            if *slot == tag {
+                return true;
+            }
+            *slot = tag;
+            return false;
+        }
+        true
+    }
+
     fn get_mut(&mut self, hash: u64) -> Option<&mut DrawVbMemoEntry> {
         if self.last.as_ref().is_some_and(|(h, _)| *h == hash) {
             return self.last.as_mut().map(|(_, e)| e);
@@ -1565,96 +1600,95 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
         && let Some(h) = hash_draw_vb_memo_key(vertex_layout, attr_ends, cmd, &stream_idx_by_binding)
     {
         let cache_gen = geom_cache.mutation_gen;
-        let hit_data: Option<Vec<(u32, u64, u64, u64)>> =
-            if let Some(m) = geom_cache.draw_vb_memo.get_mut(h)
-                && m.geom_cache_gen == cache_gen
-                && m.gmmu_gen == cur_gmmu
-                && m.host_epoch == epochs.host
-                && (m.all_armed || epochs.armed.is_none())
-                && m.streams.len() == vertex_layout.streams.len()
-            {
-                let mut exact = true;
-                let mut tmp: Vec<(u32, u64, u64, u64)> = Vec::with_capacity(m.streams.len());
-                for (saved, stream_layout) in m.streams.iter().zip(vertex_layout.streams.iter()) {
-                    let binding_usize = usize::try_from(stream_layout.binding).ok();
-                    let stream = binding_usize
-                        .and_then(|b| stream_idx_by_binding.get(b).copied())
-                        .filter(|&i| i != u8::MAX)
-                        .and_then(|i| cmd.vertex_streams.get(usize::from(i)))
-                        .or_else(|| {
-                            cmd.vertex_streams
-                                .iter()
-                                .find(|s| u32::from(s.index) == stream_layout.binding)
-                        });
-                    let Some(stream) = stream else {
-                        exact = false;
-                        break;
-                    };
-                    let attr_end = binding_usize
-                        .and_then(|b| attr_ends.get(b).copied())
-                        .or_else(|| stream_max_attr_end(vertex_layout, stream_layout.binding))
-                        .unwrap_or(0);
-                    let is_instance =
-                        matches!(stream_layout.input_rate, Maxwell3dVertexInputRate::Instance);
-                    let stream_limit = stream.range.len().get();
-                    if saved.binding != stream_layout.binding
-                        || saved.gpu_va != stream.gpu_va.get()
-                        || saved.stream_limit != stream_limit
-                        || saved.stride != stream_layout.stride
-                        || saved.is_instance != is_instance
-                        || saved.attr_end != attr_end
-                    {
-                        exact = false;
-                        break;
-                    }
-                    let elements = if is_instance {
-                        instance_end
-                    } else {
-                        vertex_end
-                    };
-                    let needed = elements
-                        .saturating_sub(1)
-                        .saturating_mul(u64::from(stream_layout.stride))
-                        .saturating_add(attr_end)
-                        .max(1)
-                        .min(stream_limit);
-                    if saved.rel_off.saturating_add(needed) > saved.entry_len {
-                        exact = false;
-                        break;
-                    }
-                    tmp.push((saved.binding, saved.cid, saved.rel_off, needed));
-                }
-                let dirty_overlap = exact
-                    && has_dirty_ssbos
-                    && epochs.may_overlap_dirty_ssbo(m.va_min, m.va_max.saturating_sub(m.va_min))
-                    && m.streams.iter().zip(tmp.iter()).any(|(s, &(_, _, _, len))| {
-                        geom_cache.dirty_ssbos.overlaps_va(s.gpu_va, len)
+        let hit = if let Some(m) = geom_cache.draw_vb_memo.get_mut(h)
+            && m.geom_cache_gen == cache_gen
+            && m.gmmu_gen == cur_gmmu
+            && m.host_epoch == epochs.host
+            && (m.all_armed || epochs.armed.is_none())
+            && m.streams.len() == vertex_layout.streams.len()
+        {
+            let mut exact = true;
+            for (saved, stream_layout) in m.streams.iter().zip(vertex_layout.streams.iter()) {
+                let binding_usize = usize::try_from(stream_layout.binding).ok();
+                let stream = binding_usize
+                    .and_then(|b| stream_idx_by_binding.get(b).copied())
+                    .filter(|&i| i != u8::MAX)
+                    .and_then(|i| cmd.vertex_streams.get(usize::from(i)))
+                    .or_else(|| {
+                        cmd.vertex_streams
+                            .iter()
+                            .find(|s| u32::from(s.index) == stream_layout.binding)
                     });
-                let coherent = exact
-                    && !dirty_overlap
-                    && (m.global_write_epoch == cur_global
-                        || (m.all_armed
-                            && m.armed_invalidation_epoch.is_some()
-                            && m.armed_invalidation_epoch == epochs.armed)
-                        || (!m.region_epochs.is_empty() && m.region_epochs.is_valid(bus)));
-                if coherent {
-                    if m.global_write_epoch != cur_global {
-                        m.global_write_epoch = cur_global;
-                        if m.all_armed && m.armed_invalidation_epoch.is_some() {
-                            m.armed_invalidation_epoch = epochs.armed;
-                        }
-                    }
-                    Some(tmp)
-                } else {
-                    None
+                let Some(stream) = stream else {
+                    exact = false;
+                    break;
+                };
+                let attr_end = binding_usize
+                    .and_then(|b| attr_ends.get(b).copied())
+                    .or_else(|| stream_max_attr_end(vertex_layout, stream_layout.binding))
+                    .unwrap_or(0);
+                let is_instance =
+                    matches!(stream_layout.input_rate, Maxwell3dVertexInputRate::Instance);
+                let stream_limit = stream.range.len().get();
+                if saved.binding != stream_layout.binding
+                    || saved.gpu_va != stream.gpu_va.get()
+                    || saved.stream_limit != stream_limit
+                    || saved.stride != stream_layout.stride
+                    || saved.is_instance != is_instance
+                    || saved.attr_end != attr_end
+                {
+                    exact = false;
+                    break;
                 }
+                let elements = if is_instance {
+                    instance_end
+                } else {
+                    vertex_end
+                };
+                let needed = elements
+                    .saturating_sub(1)
+                    .saturating_mul(u64::from(stream_layout.stride))
+                    .saturating_add(attr_end)
+                    .max(1)
+                    .min(stream_limit);
+                if saved.rel_off.saturating_add(needed) > saved.entry_len {
+                    exact = false;
+                    break;
+                }
+                resident_vbs.push((saved.binding, saved.cid, saved.rel_off, needed));
+            }
+            let dirty_overlap = exact
+                && has_dirty_ssbos
+                && epochs.may_overlap_dirty_ssbo(m.va_min, m.va_max.saturating_sub(m.va_min))
+                && m.streams
+                    .iter()
+                    .zip(resident_vbs.iter())
+                    .any(|(s, &(_, _, _, len))| geom_cache.dirty_ssbos.overlaps_va(s.gpu_va, len));
+            let coherent = exact
+                && !dirty_overlap
+                && (m.global_write_epoch == cur_global
+                    || (m.all_armed
+                        && m.armed_invalidation_epoch.is_some()
+                        && m.armed_invalidation_epoch == epochs.armed)
+                    || (!m.region_epochs.is_empty() && m.region_epochs.is_valid(bus)));
+            if coherent {
+                if m.global_write_epoch != cur_global {
+                    m.global_write_epoch = cur_global;
+                    if m.all_armed && m.armed_invalidation_epoch.is_some() {
+                        m.armed_invalidation_epoch = epochs.armed;
+                    }
+                }
+                true
             } else {
-                None
-            };
-        if let Some(items) = hit_data {
-            for item in items {
+                resident_vbs.clear();
+                false
+            }
+        } else {
+            false
+        };
+        if hit {
+            for item in resident_vbs.iter() {
                 geom_cache.pin_draw_cid(item.1);
-                resident_vbs.push(item);
             }
             if let Some(p) = perf {
                 p.geom_memo_hits.fetch_add(1, Ordering::Relaxed);
@@ -1664,7 +1698,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
         if let Some(p) = perf {
             p.geom_memo_misses.fetch_add(1, Ordering::Relaxed);
         }
-        Some(h)
+        geom_cache.draw_vb_memo.should_admit(h).then_some(h)
     } else {
         None
     };
@@ -2946,18 +2980,20 @@ mod geom_cache_tests {
         let mut rvbs = Vec::new();
         let epochs = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
 
-        // 1. Alternating cold misses populate `draw_vb_memo` for both meshes.
-        fetch_draw_vertex_buffers_cached_into(
-            &layout, None, &cmd_a, 16, epochs, false, None, &mut cache, &mut ssbo_cache, true,
-            Some(&perf), &mut bus, &mut vbs, &mut rvbs,
-        )
-        .unwrap();
-        fetch_draw_vertex_buffers_cached_into(
-            &layout, None, &cmd_b, 16, epochs, false, None, &mut cache, &mut ssbo_cache, true,
-            Some(&perf), &mut bus, &mut vbs, &mut rvbs,
-        )
-        .unwrap();
-        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 2);
+        // 1. First sighting primes 2-strike admission filter; second sighting populates `draw_vb_memo`.
+        for _ in 0..2 {
+            fetch_draw_vertex_buffers_cached_into(
+                &layout, None, &cmd_a, 16, epochs, false, None, &mut cache, &mut ssbo_cache, true,
+                Some(&perf), &mut bus, &mut vbs, &mut rvbs,
+            )
+            .unwrap();
+            fetch_draw_vertex_buffers_cached_into(
+                &layout, None, &cmd_b, 16, epochs, false, None, &mut cache, &mut ssbo_cache, true,
+                Some(&perf), &mut bus, &mut vbs, &mut rvbs,
+            )
+            .unwrap();
+        }
+        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 4);
         assert_eq!(perf.geom_memo_hits.load(Ordering::Relaxed), 0);
 
         // 2. Alternating back hits `draw_vb_memo` for BOTH meshes despite 1-slot `vb_memo[0]`.
@@ -2980,7 +3016,7 @@ mod geom_cache_tests {
             Some(&perf), &mut bus, &mut vbs, &mut rvbs,
         )
         .unwrap();
-        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 3);
+        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 5);
 
         // 4. Write epoch bump MUST invalidate memo.
         bus.cpu_write_page(0, 0x77, true);
@@ -2990,7 +3026,7 @@ mod geom_cache_tests {
             Some(&perf), &mut bus, &mut vbs, &mut rvbs,
         )
         .unwrap();
-        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 4);
+        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 6);
 
         // 5. Dirty SSBO overlap MUST invalidate memo.
         let _ = cache.dirty_ssbos.insert_dirty_spans(
@@ -3002,7 +3038,7 @@ mod geom_cache_tests {
             Some(&perf), &mut bus, &mut vbs, &mut rvbs,
         )
         .unwrap();
-        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 5);
+        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 7);
 
         // 6. Cache eviction (`remove_entry` bumps `mutation_gen`) MUST invalidate memo.
         let _ = cache.remove_entry(va_a);
@@ -3012,6 +3048,6 @@ mod geom_cache_tests {
             Some(&perf), &mut bus, &mut vbs, &mut rvbs,
         )
         .unwrap();
-        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 6);
+        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 8);
     }
 }

@@ -230,6 +230,8 @@ pub struct VkMaxwell3dSinkConfig {
     pub window_present: Option<VkMaxwell3dWindowPresentConfig>,
     /// Counts shader pipeline builds of every session this sink opens.
     pub shader_builds: Arc<ShaderBuildCounters>,
+    /// Live per-process `DEVICE_LOCAL` VRAM usage published by the Vulkan worker.
+    pub vram_usage: Arc<crate::VramUsageCounters>,
     /// Enable Turing/Ampere block-linear GOB bit-5/6 swap for Switch 2 (`T239`) surfaces.
     pub turing_gob_swap: bool,
     /// GPU timestamp profiling request.
@@ -248,6 +250,7 @@ impl Default for VkMaxwell3dSinkConfig {
             residency_mode: GpuResidencyMode::Exact,
             window_present: None,
             shader_builds: Arc::default(),
+            vram_usage: Arc::default(),
             turing_gob_swap: false,
             gpu_profile: GpuProfileConfig::default(),
         }
@@ -1301,6 +1304,7 @@ impl VkMaxwell3dSink {
         Some(VkMaxwell3dPresentHandle {
             worker_tx: Arc::clone(&self.worker_tx_shared),
             shader_builds: Arc::clone(&self.config.shader_builds),
+            vram_usage: Arc::clone(&self.config.vram_usage),
             swapchain_stats: Arc::clone(&self.swapchain_stats),
             queued_frames: Arc::clone(&self.queued_frames),
         })
@@ -1898,6 +1902,7 @@ impl VkMaxwell3dSink {
                         pending_async: worker_pending_async,
                         eager_land_armed: false,
                         quiet_ticks: 0,
+                        last_vram_sample: None,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);

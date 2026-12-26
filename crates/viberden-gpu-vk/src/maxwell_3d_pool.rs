@@ -7,7 +7,7 @@
 
 use crate::resident_surfaces::FxHashMap;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -81,6 +81,45 @@ impl Drop for ShaderBuildTicket {
     fn drop(&mut self) {
         self.0.building.fetch_sub(1, Ordering::Relaxed);
         self.0.built.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// One reading of per-process `DEVICE_LOCAL` VRAM usage and remaining OS budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VramUsageSnapshot {
+    /// Device-local VRAM currently used by this process, in bytes.
+    pub used_bytes: u64,
+    /// Remaining device-local VRAM budget available to this process, in bytes.
+    pub free_bytes: u64,
+}
+
+/// Live `DEVICE_LOCAL` VRAM usage published by the Vulkan worker for the frontend overlay.
+#[derive(Debug, Default)]
+pub struct VramUsageCounters {
+    available: AtomicBool,
+    used_bytes: AtomicU64,
+    free_bytes: AtomicU64,
+}
+
+impl VramUsageCounters {
+    /// Returns the latest reading, or `None` when the GPU does not expose `VK_EXT_memory_budget`
+    /// or no sample has been recorded yet.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<VramUsageSnapshot> {
+        if !self.available.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(VramUsageSnapshot {
+            used_bytes: self.used_bytes.load(Ordering::Relaxed),
+            free_bytes: self.free_bytes.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Publishes a new reading from the Vulkan worker thread.
+    pub(crate) fn store(&self, snap: VramUsageSnapshot) {
+        self.used_bytes.store(snap.used_bytes, Ordering::Relaxed);
+        self.free_bytes.store(snap.free_bytes, Ordering::Relaxed);
+        self.available.store(true, Ordering::Release);
     }
 }
 

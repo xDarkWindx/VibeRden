@@ -1126,6 +1126,12 @@ impl Maxwell3dVkSession {
             }
         }
     }
+    /// Queries live per-process `DEVICE_LOCAL` VRAM usage via `VK_EXT_memory_budget`.
+    pub(crate) fn query_vram_usage(&self) -> Option<crate::VramUsageSnapshot> {
+        self.context
+            .as_ref()
+            .and_then(VkHeadlessContext::query_vram_usage)
+    }
 }
 
 impl fmt::Debug for Maxwell3dVkSession {

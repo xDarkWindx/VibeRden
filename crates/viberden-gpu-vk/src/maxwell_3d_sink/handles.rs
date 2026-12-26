@@ -22,7 +22,9 @@ use super::vk_err_to_exec_err;
 use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
 use crate::VkBackendError;
 use crate::maxwell_3d::{Vk3dPerfAtomics, is_report_page_id};
-use crate::maxwell_3d_pool::{ShaderBuildCounters, ShaderBuildSnapshot};
+use crate::maxwell_3d_pool::{
+    ShaderBuildCounters, ShaderBuildSnapshot, VramUsageCounters, VramUsageSnapshot,
+};
 use crate::resident_surfaces::{DirtySurfaceIndex, ResidentSurfaceKey, join_phys_ranges};
 use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
 
@@ -32,6 +34,7 @@ use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
 pub struct VkMaxwell3dPresentHandle {
     pub(super) worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
     pub(super) shader_builds: Arc<ShaderBuildCounters>,
+    pub(super) vram_usage: Arc<VramUsageCounters>,
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     pub(super) queued_frames: Arc<QueuedFrames>,
 }
@@ -182,6 +185,12 @@ impl VkMaxwell3dPresentHandle {
     #[must_use]
     pub fn shader_builds(&self) -> ShaderBuildSnapshot {
         self.shader_builds.snapshot()
+    }
+
+    /// Returns the latest per-process `DEVICE_LOCAL` VRAM usage reading, when available.
+    #[must_use]
+    pub fn vram_usage(&self) -> Option<VramUsageSnapshot> {
+        self.vram_usage.snapshot()
     }
 
     /// Captures a canonical `RGBA8` screenshot of the frame on screen, or of the next one shown when

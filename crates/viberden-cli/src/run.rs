@@ -12764,12 +12764,16 @@ struct LiveSession {
     control: viberden_session::LiveControl,
     shader_builds: Option<viberden_gpu_vk::ShaderBuildSnapshot>,
     next_shader_report: Option<Instant>,
+    vram_usage: Option<viberden_gpu_vk::VramUsageSnapshot>,
+    next_vram_report: Option<Instant>,
     /// What the title missed of the firmware, whether there is one, and what was already told.
     firmware_gaps: Option<(Arc<FirmwareGaps>, bool, u32)>,
 }
 
 /// Keeps the status bar current without a packet per compiled pipeline.
 const SHADER_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+/// Keeps the overlay VRAM readout current at ~1 Hz without waking the TCP socket per frame.
+const VRAM_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl LiveInputHub {
     #[cfg(test)]
@@ -12968,6 +12972,27 @@ impl LiveInputHub {
             && writer.send_shader_builds(builds)
         {
             self.live.shader_builds = Some(builds);
+        }
+    }
+
+    /// Tells the frontend live per-process VRAM usage at most once per second.
+    fn report_vram_usage(&mut self, now: Instant) {
+        if self.live.next_vram_report.is_some_and(|due| now < due) {
+            return;
+        }
+        self.live.next_vram_report = now.checked_add(VRAM_REPORT_INTERVAL);
+        let Some(vram) = self
+            .present_handle
+            .as_ref()
+            .and_then(VkMaxwell3dPresentHandle::vram_usage)
+        else {
+            return;
+        };
+        if self.live.vram_usage != Some(vram)
+            && let Some(writer) = self.telemetry_writer.as_mut()
+            && writer.send_vram_usage(vram)
+        {
+            self.live.vram_usage = Some(vram);
         }
     }
 
@@ -13290,6 +13315,7 @@ impl LiveInputHub {
                 }
             }
             self.report_shader_builds(now);
+            self.report_vram_usage(now);
             self.report_firmware_gaps();
         }
         if let Some(poller) = self.xinput.as_ref()

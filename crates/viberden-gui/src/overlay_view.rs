@@ -366,6 +366,12 @@ fn metric(
             usage.map_or_else(waiting, |u| gigabytes(u.free_bytes)),
             colors.text,
         ),
+        OverlayBlock::Vram => ("VRAM", gigabytes(telemetry.vram?.used_bytes), colors.text),
+        OverlayBlock::VramFree => (
+            "VRAM LIVRE",
+            gigabytes(telemetry.vram?.free_bytes),
+            colors.text,
+        ),
         OverlayBlock::Cpu => (
             "CPU",
             usage
@@ -384,9 +390,7 @@ fn metric(
         OverlayBlock::Stats => ("MED", number(stats.avg_fps), colors.text),
         OverlayBlock::Header => ("TEMPO", clock(elapsed_secs), colors.text),
         // The emulator does not report these yet, and an invented value would mislead.
-        OverlayBlock::Vram
-        | OverlayBlock::VramFree
-        | OverlayBlock::Threads
+        OverlayBlock::Threads
         | OverlayBlock::Settling
         | OverlayBlock::Policies
         | OverlayBlock::Graph => return None,
@@ -494,6 +498,10 @@ mod tests {
             free_bytes: 8 * 1024 * 1024 * 1024,
             cpu_percent: Some(12.6),
         });
+        t.vram = Some(crate::runner::VramUsage {
+            used_bytes: 3584 * 1024 * 1024,
+            free_bytes: 12 * 1024 * 1024 * 1024,
+        });
         let of = |block| value_of(block, true, &t);
         assert_eq!(of(OverlayBlock::Fps).unwrap(), "25/30");
         assert_eq!(of(OverlayBlock::Frametime).unwrap(), "40.0 ms");
@@ -501,12 +509,12 @@ mod tests {
         assert_eq!(of(OverlayBlock::Stats).unwrap(), "33");
         assert_eq!(of(OverlayBlock::Ram).unwrap(), "1.5 GB");
         assert_eq!(of(OverlayBlock::RamFree).unwrap(), "8.0 GB");
+        assert_eq!(of(OverlayBlock::Vram).unwrap(), "3.5 GB");
+        assert_eq!(of(OverlayBlock::VramFree).unwrap(), "12.0 GB");
         assert_eq!(of(OverlayBlock::Cpu).unwrap(), "13%");
         assert_eq!(of(OverlayBlock::Header).unwrap(), "1:02:05");
         assert_eq!(of(OverlayBlock::Shaders).unwrap(), "0");
         for unknown in [
-            OverlayBlock::Vram,
-            OverlayBlock::VramFree,
             OverlayBlock::Threads,
             OverlayBlock::Settling,
             OverlayBlock::Policies,
@@ -515,6 +523,8 @@ mod tests {
         }
 
         let idle = LiveTelemetry::default();
+        assert_eq!(value_of(OverlayBlock::Vram, false, &idle), None);
+        assert_eq!(value_of(OverlayBlock::VramFree, false, &idle), None);
         for block in [
             OverlayBlock::Fps,
             OverlayBlock::Frametime,

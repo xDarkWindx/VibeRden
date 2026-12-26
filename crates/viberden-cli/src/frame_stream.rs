@@ -44,6 +44,8 @@ pub(crate) const VRKB_PACKET_SIZE: usize = 44;
 pub(crate) const VRAU_PACKET_SIZE: usize = 8;
 /// Wire magic for 36-byte zero-pixel `VRSH` shader build packets (`building: u32`, `built: u64`).
 pub(crate) const VRSH_MAGIC: [u8; 4] = *b"VRSH";
+/// Wire magic for 36-byte zero-pixel `VRVM` VRAM usage packets (`used_bytes: u64`, `free_bytes: u64`).
+pub(crate) const VRVM_MAGIC: [u8; 4] = *b"VRVM";
 
 /// Encodes a zero-pixel `VRSH` packet in little-endian wire format.
 #[must_use]
@@ -52,6 +54,16 @@ pub(crate) fn encode_vrsh(builds: viberden_gpu_vk::ShaderBuildSnapshot) -> [u8; 
     out[0..4].copy_from_slice(&VRSH_MAGIC);
     out[4..8].copy_from_slice(&builds.building.to_le_bytes());
     out[8..16].copy_from_slice(&builds.built.to_le_bytes());
+    out
+}
+
+/// Encodes a zero-pixel `VRVM` VRAM usage packet in little-endian wire format.
+#[must_use]
+pub(crate) fn encode_vrvm(vram: viberden_gpu_vk::VramUsageSnapshot) -> [u8; VRFR_HEADER_SIZE] {
+    let mut out = [0u8; VRFR_HEADER_SIZE];
+    out[0..4].copy_from_slice(&VRVM_MAGIC);
+    out[4..12].copy_from_slice(&vram.used_bytes.to_le_bytes());
+    out[12..20].copy_from_slice(&vram.free_bytes.to_le_bytes());
     out
 }
 
@@ -947,6 +959,14 @@ impl FrameStreamWriter {
         self.send_metadata(&encode_vrsh(builds))
     }
 
+    /// Sends a `VRVM` VRAM usage packet. Returns `true` when the socket accepted it.
+    pub(crate) fn send_vram_usage(&mut self, vram: viberden_gpu_vk::VramUsageSnapshot) -> bool {
+        if self.disconnect.is_disconnected() {
+            return false;
+        }
+        self.send_metadata(&encode_vrvm(vram))
+    }
+
     /// Sends a `VRFW` packet. Returns `true` when the socket accepted it.
     pub(crate) fn send_firmware_gaps(&mut self, missing: u32, has_firmware: bool) -> bool {
         !self.disconnect.is_disconnected()
@@ -1358,6 +1378,24 @@ mod tests {
         });
         assert_eq!(&packet[..16], b"VRSH\x03\0\0\0\x02\0\0\0\x01\0\0\0");
         assert!(packet[16..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn vram_usage_packet_layout() {
+        let packet = encode_vrvm(viberden_gpu_vk::VramUsageSnapshot {
+            used_bytes: 0x0102_0304_0506_0708,
+            free_bytes: 0x1112_1314_1516_1718,
+        });
+        assert_eq!(&packet[0..4], b"VRVM");
+        assert_eq!(
+            u64::from_le_bytes(packet[4..12].try_into().unwrap()),
+            0x0102_0304_0506_0708
+        );
+        assert_eq!(
+            u64::from_le_bytes(packet[12..20].try_into().unwrap()),
+            0x1112_1314_1516_1718
+        );
+        assert!(packet[20..].iter().all(|b| *b == 0));
     }
 
     #[test]

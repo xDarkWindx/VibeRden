@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use viberden_gpu_core::maxwell::list_indirect::ListDrawWords;
@@ -1158,6 +1158,8 @@ pub(super) struct WorkerState {
     pub(super) eager_land_armed: bool,
     /// Consecutive `EAGER_RETIRE_POLL` timeouts observed without an incoming worker message.
     pub(super) quiet_ticks: u8,
+    /// Last time `VK_EXT_memory_budget` was polled on the worker thread.
+    pub(super) last_vram_sample: Option<Instant>,
 }
 
 pub(super) fn session_needs_recreate_for_samples(
@@ -2577,8 +2579,29 @@ impl WorkerState {
         self.finish_cpu_copies();
     }
 
+    fn sample_vram_if_due(&mut self) {
+        const VRAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+        let now = Instant::now();
+        if self
+            .last_vram_sample
+            .is_some_and(|at| now.saturating_duration_since(at) < VRAM_SAMPLE_INTERVAL)
+        {
+            return;
+        }
+        let Some(snap) = self
+            .session
+            .as_ref()
+            .and_then(Maxwell3dVkSession::query_vram_usage)
+        else {
+            return;
+        };
+        self.last_vram_sample = Some(now);
+        self.config.vram_usage.store(snap);
+    }
+
     /// Nothing came for a while, so that no later work carries the recorded one to the GPU.
     fn finish_copies_in_quiet(&mut self) {
+        self.sample_vram_if_due();
         self.quiet_ticks = self.quiet_ticks.saturating_add(1);
         if should_submit_quiet_work(self.quiet_ticks) {
             self.quiet_ticks = 0;
@@ -3396,13 +3419,15 @@ impl WorkerState {
                 flip_v,
                 reply,
             } => {
-                let _ = reply.send(self.handle_try_present_resident(
+                let res = self.handle_try_present_resident(
                     &phys_ranges,
                     width,
                     height,
                     crop,
                     flip_v,
-                ));
+                );
+                self.sample_vram_if_due();
+                let _ = reply.send(res);
             }
             WorkerMsg::PresentRgba8Fallback {
                 src_rgba,
@@ -3411,8 +3436,9 @@ impl WorkerState {
                 flip_v,
                 reply,
             } => {
-                let _ =
-                    reply.send(self.handle_present_rgba8_fallback(&src_rgba, src_w, src_h, flip_v));
+                let res = self.handle_present_rgba8_fallback(&src_rgba, src_w, src_h, flip_v);
+                self.sample_vram_if_due();
+                let _ = reply.send(res);
             }
             WorkerMsg::SetWindowDisplay { display, reply } => {
                 let _ = reply.send(self.handle_set_window_display(display));

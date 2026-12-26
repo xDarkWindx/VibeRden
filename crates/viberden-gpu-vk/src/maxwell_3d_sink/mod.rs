@@ -333,6 +333,8 @@ pub struct VkMaxwell3dSink {
     eager_ssbo_written_in_submit: bool,
     /// Bumped whenever a surface `mark_written` overlaps an active dirty SSBO/report page.
     dirty_ssbo_surface_overlap_gen: u64,
+    /// Per-page re-arm strike counts shared across all `StageTexBankMemo` entries (`u8::MAX` = blocked).
+    desc_page_strikes: FxHashMap<u64, u8>,
     resident_rt_hits: Arc<AtomicU64>,
     resident_rt_misses: Arc<AtomicU64>,
     resident_rt_landings: Arc<AtomicU64>,
@@ -600,6 +602,7 @@ impl VkMaxwell3dSink {
             has_early_ssbo_lander,
             eager_ssbo_written_in_submit: false,
             dirty_ssbo_surface_overlap_gen: 0,
+            desc_page_strikes: FxHashMap::default(),
             resident_rt_hits: Arc::new(AtomicU64::new(0)),
             resident_rt_misses: Arc::new(AtomicU64::new(0)),
             resident_rt_landings,

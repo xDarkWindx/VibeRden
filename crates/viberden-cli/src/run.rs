@@ -507,10 +507,10 @@ impl DynamicGpuProducerLander {
                 let _access = cb_gate.access_results();
                 let surf_n = cb_handle
                     .land_overlapping_phys_ranges_with_rearm(
-                        if req.reason == DecisionReason::ActiveGpuProducer {
-                            CPU_READ
-                        } else {
-                            "cpu write"
+                        match req.reason {
+                            DecisionReason::ActiveGpuProducer => CPU_READ,
+                            DecisionReason::WatchArmProducer => "watch",
+                            _ => "cpu write",
                         },
                         &page_range,
                         &mut |image_id, writes, still_current| {

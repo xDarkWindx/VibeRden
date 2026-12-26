@@ -2568,12 +2568,25 @@ impl WorkerState {
                     max_work_seq: b.write_seq,
                 });
             }
+            let mut batch_err: Option<String> = None;
             let outcomes = dispatch_early_land_batches(&items, MAX_EARLY_LAND_BATCH_BYTES, |chunk| {
                 perf.early_land_batches.fetch_add(1, Ordering::Relaxed);
                 perf.early_land_items
                     .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                cb(chunk).unwrap_or_default()
+                match cb(chunk) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        batch_err.get_or_insert_with(|| err.to_string());
+                        Vec::new()
+                    }
+                }
             });
+            if let Some(err) = batch_err {
+                self.async_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(err);
+            }
             // ALWAYS call `finish_early_land` for every begun entry, even on error or short vec.
             for (pos, b) in begun.into_iter().enumerate() {
                 let ok = outcomes.get(pos).copied().unwrap_or(false);

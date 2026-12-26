@@ -225,15 +225,12 @@ fn try_rearm_desc_pages(
     all_static_tex_armed: bool,
     cur_armed: Option<u64>,
     desc_arm_blocked: &mut bool,
-    desc_volatile_strikes: &mut u8,
+    desc_page_strikes: &mut FxHashMap<u64, u8>,
     bus: &mut dyn GpuMemoryBus,
 ) -> DescRearmOutcome {
-    if cur_armed.is_none() || *desc_arm_blocked || *desc_volatile_strikes >= 4 {
+    if cur_armed.is_none() || *desc_arm_blocked {
         return DescRearmOutcome::FallbackVolatile;
     }
-    *desc_volatile_strikes = desc_volatile_strikes.saturating_add(1);
-    let pre_rearm_writes = WritesSeen::now(bus);
-    let pre_rearm_armed = bus.armed_invalidation_epoch();
     let mut desc_pages: Vec<u64> = Vec::with_capacity(desc_words.len());
     for &(va, _, _) in desc_words {
         let page_va = va.get() & !0xFFF;
@@ -241,6 +238,20 @@ fn try_rearm_desc_pages(
             desc_pages.push(page_va);
         }
     }
+    for &page_va in &desc_pages {
+        if desc_page_strikes.get(&page_va).copied().unwrap_or(0) >= 4 {
+            return DescRearmOutcome::FallbackVolatile;
+        }
+    }
+    if desc_page_strikes.len() > 8192 {
+        desc_page_strikes.retain(|_, v| *v >= 4);
+    }
+    for &page_va in &desc_pages {
+        let slot = desc_page_strikes.entry(page_va).or_insert(0);
+        *slot = slot.saturating_add(1);
+    }
+    let pre_rearm_writes = WritesSeen::now(bus);
+    let pre_rearm_armed = bus.armed_invalidation_epoch();
     let mut fresh_stamps: Vec<(PageIndex, ContentEpoch)> =
         Vec::with_capacity(tex_page_stamps.len().saturating_add(desc_pages.len()));
     fresh_stamps.extend_from_slice(tex_page_stamps);
@@ -250,6 +261,7 @@ fn try_rearm_desc_pages(
                 fresh_stamps.extend(stamps);
             }
             _ => {
+                *desc_page_strikes.entry(page_va).or_insert(0) = u8::MAX;
                 *desc_arm_blocked = true;
                 return DescRearmOutcome::FallbackVolatile;
             }
@@ -327,8 +339,6 @@ pub(super) struct StageTexBankMemo {
     /// Latched true once a TIC/TSC descriptor page proves to share a 4 KiB page with hot writes,
     /// skipping the guaranteed-to-fail `watched_page_stamps` check on subsequent draws.
     desc_pages_volatile: bool,
-    /// Number of descriptor-page re-arm attempts after unrelated writes on the same 4 KiB page.
-    desc_volatile_strikes: u8,
     /// Latched true when `arm_ro_gpu_range` fails or declines to arm a descriptor page.
     desc_arm_blocked: bool,
     /// `(gpu_va, len)` spans for dirty-SSBO overlap checks.
@@ -1236,7 +1246,7 @@ impl VkMaxwell3dSink {
                                 m.all_static_tex_armed,
                                 cur_armed_tex,
                                 &mut m.desc_arm_blocked,
-                                &mut m.desc_volatile_strikes,
+                                &mut self.desc_page_strikes,
                                 bus,
                             ) {
                                 DescRearmOutcome::Rearmed {
@@ -1779,7 +1789,6 @@ impl VkMaxwell3dSink {
                         desc_words,
                         desc_words_valid,
                         desc_pages_volatile: false,
-                        desc_volatile_strikes: 0,
                         desc_arm_blocked: false,
                         watched_ranges,
                         watched_va_min,
@@ -4285,7 +4294,8 @@ mod desc_rearm_tests {
             arm_calls: 0,
         };
         let mut blocked = false;
-        let mut strikes = 0u8;
+        let mut strikes: FxHashMap<u64, u8> = FxHashMap::default();
+        let page_va = va.get() & !0xFFF;
         match try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus) {
             DescRearmOutcome::Rearmed {
                 armed_epoch,
@@ -4298,7 +4308,7 @@ mod desc_rearm_tests {
             _ => panic!("expected Rearmed"),
         }
         assert!(!blocked);
-        assert_eq!(strikes, 1);
+        assert_eq!(strikes.get(&page_va).copied(), Some(1));
         assert_eq!(bus.arm_calls, 1);
 
         // 2. Concurrent write during arming returns Raced (miss) without blocking.
@@ -4308,27 +4318,47 @@ mod desc_rearm_tests {
             DescRearmOutcome::Raced
         ));
         assert!(!blocked);
-        assert_eq!(strikes, 2);
+        assert_eq!(strikes.get(&page_va).copied(), Some(2));
 
-        // 3. Reaches 4-strike cap and falls back to volatile.
+        // 3. Reaches 4-strike cap shared across ANOTHER memo referencing the same 4 KiB page.
         bus.bytes = [0x11u8; 32];
         bus.mutate_on_arm = false;
+        let desc_other_memo = [(GpuVAddr::new(page_va + 0x200), None, [0x11u8; 32])];
+        let mut blocked_other = false;
         assert!(matches!(
-            try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus),
+            try_rearm_desc_pages(
+                &desc_other_memo,
+                &tex_stamps,
+                true,
+                Some(42),
+                &mut blocked_other,
+                &mut strikes,
+                &mut bus
+            ),
             DescRearmOutcome::Rearmed { .. }
         ));
         assert!(matches!(
-            try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus),
+            try_rearm_desc_pages(
+                &desc_other_memo,
+                &tex_stamps,
+                true,
+                Some(42),
+                &mut blocked_other,
+                &mut strikes,
+                &mut bus
+            ),
             DescRearmOutcome::Rearmed { .. }
         ));
-        assert_eq!(strikes, 4);
+        assert_eq!(strikes.get(&page_va).copied(), Some(4));
+        let arm_calls_at_cap = bus.arm_calls;
         assert!(matches!(
             try_rearm_desc_pages(&desc, &tex_stamps, true, Some(42), &mut blocked, &mut strikes, &mut bus),
             DescRearmOutcome::FallbackVolatile
         ));
+        assert_eq!(bus.arm_calls, arm_calls_at_cap);
 
-        // 4. Declined arm (`Ok(None)`) latches `desc_arm_blocked`.
-        let mut strikes2 = 0u8;
+        // 4. Declined arm (`Ok(None)`) latches `desc_arm_blocked` and `u8::MAX` on the page.
+        let mut strikes2: FxHashMap<u64, u8> = FxHashMap::default();
         let mut blocked2 = false;
         bus.arm_result = None;
         assert!(matches!(
@@ -4336,5 +4366,6 @@ mod desc_rearm_tests {
             DescRearmOutcome::FallbackVolatile
         ));
         assert!(blocked2);
+        assert_eq!(strikes2.get(&page_va).copied(), Some(u8::MAX));
     }
 }

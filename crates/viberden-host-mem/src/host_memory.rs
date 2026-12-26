@@ -2735,6 +2735,9 @@ impl<T, L> HostMemory<T, L> {
         let mut any_landed = false;
         let mut any_bytes_written = false;
 
+        // Pre-validate every item and epoch headroom BEFORE mutating guest RAM or the ledger.
+        let mut prepared_items = Vec::with_capacity(items.len());
+        let mut total_non_empty_writes: u64 = 0;
         for item in items {
             let mut validated_writes: Vec<(GuestPAddr, ByteLen, &[u8])> =
                 Vec::with_capacity(item.changed_writes.len());
@@ -2775,17 +2778,26 @@ impl<T, L> HostMemory<T, L> {
                 }
                 validated_full.push((paddr, byte_len));
             }
+            total_non_empty_writes = total_non_empty_writes
+                .saturating_add(u64::try_from(validated_writes.len()).unwrap_or(u64::MAX));
+            prepared_items.push((item, validated_writes, validated_full, item_pages));
+        }
+        if total_non_empty_writes > 0
+            && !has_content_epoch_headroom(
+                state.ledger.current_content_epoch(),
+                total_non_empty_writes,
+            )
+        {
+            return Err(HostMemoryError::CoherenceFault(
+                CoherenceFaultKind::LedgerError,
+            ));
+        }
+
+        let mut apply_res: Result<(), HostMemoryError> = Ok(());
+        for (item, validated_writes, validated_full, item_pages) in prepared_items {
             if validated_writes.is_empty() && validated_full.is_empty() {
                 results.push(item.max_work_seq.is_none());
                 continue;
-            }
-            let non_empty_u64 = u64::try_from(validated_writes.len()).unwrap_or(u64::MAX);
-            if non_empty_u64 > 0
-                && !has_content_epoch_headroom(state.ledger.current_content_epoch(), non_empty_u64)
-            {
-                return Err(HostMemoryError::CoherenceFault(
-                    CoherenceFaultKind::LedgerError,
-                ));
             }
             let owner = ProducerOwner::Image(item.image_handle);
             if let Some(limit_ws) = item.max_work_seq {
@@ -2793,12 +2805,18 @@ impl<T, L> HostMemory<T, L> {
                 let mut any_extent = false;
                 let mut superseded = false;
                 for &(paddr, byte_len) in &validated_full {
-                    let extents = state.ledger.owner_extents_in_range_at(
+                    let extents = match state.ledger.owner_extents_in_range_at(
                         owner,
                         paddr,
                         byte_len,
                         max_write_pos,
-                    )?;
+                    ) {
+                        Ok(extents) => extents,
+                        Err(err) => {
+                            apply_res = Err(err.into());
+                            break;
+                        }
+                    };
                     for ext in extents {
                         any_extent = true;
                         if ext.write_pos > limit_pos {
@@ -2810,6 +2828,9 @@ impl<T, L> HostMemory<T, L> {
                         break;
                     }
                 }
+                if apply_res.is_err() {
+                    break;
+                }
                 if !any_extent || superseded {
                     results.push(false);
                     continue;
@@ -2818,7 +2839,10 @@ impl<T, L> HostMemory<T, L> {
             affected_pages.extend(item_pages);
             let mut written: Vec<(GuestPAddr, ByteLen)> = Vec::new();
             for (paddr, byte_len, bytes) in validated_writes {
-                self.device_memory.write_physical(paddr, bytes)?;
+                if let Err(err) = self.device_memory.write_physical(paddr, bytes) {
+                    apply_res = Err(err.into());
+                    break;
+                }
                 match written.last_mut() {
                     Some((start, len)) if continues_in_page(*start, *len, paddr) => {
                         let end = paddr.get().saturating_add(byte_len.get());
@@ -2829,14 +2853,19 @@ impl<T, L> HostMemory<T, L> {
             }
             if !written.is_empty() {
                 any_bytes_written = true;
+                any_landed = true;
+            }
+            if apply_res.is_err() {
+                break;
             }
             for (paddr, byte_len) in written {
-                let (start_page, end_page) = page_span_for_range(paddr, byte_len).ok_or(
-                    HostMemoryError::PhysicalRangeOverflow {
+                let Some((start_page, end_page)) = page_span_for_range(paddr, byte_len) else {
+                    apply_res = Err(HostMemoryError::PhysicalRangeOverflow {
                         paddr,
                         len: byte_len,
-                    },
-                )?;
+                    });
+                    break;
+                };
                 affected_pages.extend((start_page..end_page).map(PageIndex::new));
                 self.bump_region_write_epochs(paddr, byte_len);
                 let invalidated = self
@@ -2847,47 +2876,78 @@ impl<T, L> HostMemory<T, L> {
                         cleared_pages.push(page);
                     }
                 }
-                let _ = state.ledger.record_guest_ram_write(
+                if let Err(err) = state.ledger.record_guest_ram_write(
                     paddr,
                     byte_len,
                     EmulatorWriteKind::ReadbackLanding,
                     frame_id,
-                )?;
+                ) {
+                    apply_res = Err(err.into());
+                    break;
+                }
+            }
+            if apply_res.is_err() {
+                break;
             }
             for (paddr, byte_len) in validated_full {
-                let extents = state.ledger.owner_extents_in_range_at(
+                let extents = match state.ledger.owner_extents_in_range_at(
                     owner,
                     paddr,
                     byte_len,
                     max_write_pos,
-                )?;
+                ) {
+                    Ok(extents) => extents,
+                    Err(err) => {
+                        apply_res = Err(err.into());
+                        break;
+                    }
+                };
                 for ext in extents {
-                    state
-                        .ledger
-                        .record_landed_write_pos(ext.paddr, ext.len, ext.write_pos)?;
-                    if matches!(
-                        state.ledger.disarm_gpu_producer_extent_at(
-                            owner,
-                            ext.paddr,
-                            ext.len,
-                            ext.arm_gen,
-                            ext.write_pos,
-                            ext.fence_seq,
-                            ext.write_pos,
-                            item.fence_seq,
-                        )?,
-                        DisarmOutcome::StaleSuperseded { .. }
+                    if let Err(err) =
+                        state
+                            .ledger
+                            .record_landed_write_pos(ext.paddr, ext.len, ext.write_pos)
+                    {
+                        apply_res = Err(err.into());
+                        break;
+                    }
+                    any_landed = true;
+                    match state.ledger.disarm_gpu_producer_extent_at(
+                        owner,
+                        ext.paddr,
+                        ext.len,
+                        ext.arm_gen,
+                        ext.write_pos,
+                        ext.fence_seq,
+                        ext.write_pos,
+                        item.fence_seq,
                     ) {
-                        return Err(HostMemoryError::CoherenceFault(
-                            CoherenceFaultKind::LedgerError,
-                        ));
+                        Ok(DisarmOutcome::StaleSuperseded { .. }) => {
+                            apply_res = Err(HostMemoryError::CoherenceFault(
+                                CoherenceFaultKind::LedgerError,
+                            ));
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            apply_res = Err(err.into());
+                            break;
+                        }
                     }
                 }
+                if apply_res.is_err() {
+                    break;
+                }
+            }
+            if apply_res.is_err() {
+                break;
             }
             any_landed = true;
             results.push(true);
         }
 
+        // Always sync fastmem protections and epochs if ANY item mutated RAM or ledger.
+        let mut finalize_res: Result<(), HostMemoryError> = Ok(());
         if any_landed {
             affected_pages.extend(cleared_pages);
             affected_pages.sort_unstable();
@@ -2896,7 +2956,7 @@ impl<T, L> HostMemory<T, L> {
                 && let Some(binding) = &self.fastmem
             {
                 let reserved_pages = self.trapped_reservation_pages();
-                sync_shared_fastmem_for_physical_pages(
+                finalize_res = sync_shared_fastmem_for_physical_pages(
                     binding,
                     &self.device_memory,
                     &state.ledger,
@@ -2904,13 +2964,15 @@ impl<T, L> HostMemory<T, L> {
                     &affected_pages,
                     &self.fastmem_vm_failures,
                     &self.fastmem_protection_updates,
-                )?;
+                );
             }
             self.sync_armed_invalidation_epoch(&mut state.ledger);
             if any_bytes_written {
                 self.bump_all_write_epochs();
             }
         }
+        apply_res?;
+        finalize_res?;
         Ok(results)
     }
 
@@ -3637,13 +3699,14 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             // the page `NoAccess`, which already traps the CPU writes the stamps must notice.
             let producer = state.ledger.first_producer_of_bytes(ranges)?;
             if let Some((page, snap)) = producer
-                && let Some(req) = land_before_write(page, &snap)?
+                && let Some(mut req) = land_before_write(page, &snap)?
             {
                 if !land_producers {
                     self.arm_ro_deferred_live_producer
                         .fetch_add(1, Ordering::Relaxed);
                     return Ok(None);
                 }
+                req.reason = viberden_memory_model::DecisionReason::WatchArmProducer;
                 drop(state);
                 self.wait_and_land_outside_gate(req, &mut budget)?;
                 continue;

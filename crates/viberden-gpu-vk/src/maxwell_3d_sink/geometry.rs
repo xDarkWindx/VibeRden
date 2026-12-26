@@ -867,6 +867,7 @@ impl GeomBufferCache {
                                                         ResidentSsboUpdate::Patch {
                                                             content_id: entry.content_id,
                                                             patches,
+                                                            overlay_patch_seq: None,
                                                         },
                                                     );
                                                 }
@@ -923,6 +924,7 @@ impl GeomBufferCache {
                                         self.pending_updates.push(ResidentSsboUpdate::Patch {
                                             content_id: entry.content_id,
                                             patches: vec![(0, refreshed)],
+                                            overlay_patch_seq: None,
                                         });
                                         entry.armed_invalidation_epoch = (!new_stamps.is_empty())
                                             .then_some(pre_arm_armed)
@@ -1025,6 +1027,7 @@ impl GeomBufferCache {
                                 self.pending_updates.push(ResidentSsboUpdate::Patch {
                                     content_id: entry.content_id,
                                     patches: hot_patches,
+                                    overlay_patch_seq: None,
                                 });
                                 entry.max_index_cache.clear();
                                 mutated_entry = true;
@@ -2263,6 +2266,7 @@ mod geom_cache_tests {
                         ResidentSsboUpdate::Patch {
                             content_id,
                             patches,
+                            ..
                         } => {
                             let buffer = on_gpu.get_mut(&content_id).unwrap();
                             for (at, bytes) in patches {
@@ -2387,7 +2391,7 @@ mod geom_cache_tests {
         let patches = cache.take_pending_updates();
         assert!(matches!(
             patches.as_slice(),
-            [ResidentSsboUpdate::Patch { content_id, patches }]
+            [ResidentSsboUpdate::Patch { content_id, patches, .. }]
                 if *content_id == cid && patches.len() == 1 && patches[0].0 == 0 && patches[0].1[0] == 0xEE
         ));
     }
@@ -2530,7 +2534,7 @@ mod geom_cache_tests {
         let patches = cache.take_pending_updates();
         assert!(matches!(
             patches.as_slice(),
-            [ResidentSsboUpdate::Patch { content_id, patches }]
+            [ResidentSsboUpdate::Patch { content_id, patches, .. }]
                 if *content_id == cid && patches.len() == 1 && patches[0].0 == 0 && patches[0].1[0] == 0xAA
         ));
     }

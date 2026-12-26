@@ -112,15 +112,24 @@ pub(super) const REPORT_PAGE_BYTES: u64 = 0x1000;
 const MAX_PENDING_SSBO_OVERLAYS: usize = 16_384;
 const MAX_COALESCED_SSBO_OVERLAY_BYTES: usize = 65_536;
 
-pub(super) fn merge_pending_overlays(
+pub(super) fn merge_record_overlays(
     mut spans: Vec<(usize, Vec<u8>)>,
-    overlays: &OverlayRuns,
+    rec: &DirtySsboRecord,
 ) -> Vec<(usize, Vec<u8>)> {
-    if overlays.is_empty() {
+    if !rec.has_undelivered_overlays() {
         return spans;
     }
-    spans.reserve(overlays.len());
-    for (off, bytes) in overlays.iter() {
+    spans.reserve(rec.total_overlay_runs());
+    for (_, runs) in &rec.in_flight_overlays {
+        for (off, bytes) in runs.iter() {
+            if !bytes.is_empty()
+                && let Ok(off_usize) = usize::try_from(off)
+            {
+                spans.push((off_usize, bytes.to_vec()));
+            }
+        }
+    }
+    for (off, bytes) in rec.pending_overlays.iter() {
         if !bytes.is_empty()
             && let Ok(off_usize) = usize::try_from(off)
         {
@@ -237,6 +246,9 @@ pub(super) struct DirtySsboIndex {
     next_probe_submit: AtomicU64,
     overlay_hits: AtomicU64,
     pub(super) overlay_fallbacks: AtomicU64,
+    /// Counts `begin_early_land_batch` rejections where `pending_overlays` was already empty
+    /// (`take_overlays_for` ran) but `VulkanWorker` had not yet acknowledged applying the `Patch`.
+    early_land_blocked_in_flight_overlay: AtomicU64,
     pub(super) zpass_narrowed: AtomicU64,
     zpass_narrow_write: AtomicU64,
     zpass_narrow_watch: AtomicU64,
@@ -281,6 +293,7 @@ impl Default for DirtySsboIndex {
             next_probe_submit: AtomicU64::new(u64::MAX),
             overlay_hits: AtomicU64::new(0),
             overlay_fallbacks: AtomicU64::new(0),
+            early_land_blocked_in_flight_overlay: AtomicU64::new(0),
             zpass_narrowed: AtomicU64::new(0),
             zpass_narrow_write: AtomicU64::new(0),
             zpass_narrow_watch: AtomicU64::new(0),
@@ -390,6 +403,7 @@ impl DirtySsboIndex {
         self.has_pending_syncs.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(super) fn has_pending_overlays(&self) -> bool {
         self.has_pending_overlays.load(Ordering::Acquire)
     }
@@ -623,11 +637,10 @@ impl DirtySsboIndex {
                         .try_coalesce(rel_off, bytes, MAX_COALESCED_SSBO_OVERLAY_BYTES)
                 });
                 if !merged {
-                    let total_existing: usize = if self.has_pending_overlays() {
-                        guard.iter().map(|r| r.pending_overlays.len()).sum()
-                    } else {
-                        0
-                    };
+                    let total_existing: usize = guard
+                        .iter()
+                        .map(DirtySsboRecord::total_overlay_runs)
+                        .sum();
                     if total_existing.saturating_add(1) > MAX_PENDING_SSBO_OVERLAYS {
                         self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
                         return false;
@@ -647,11 +660,10 @@ impl DirtySsboIndex {
                 return true;
             }
         }
-        let mut total_existing: usize = if self.has_pending_overlays() {
-            guard.iter().map(|r| r.pending_overlays.len()).sum()
-        } else {
-            0
-        };
+        let mut total_existing: usize = guard
+            .iter()
+            .map(DirtySsboRecord::total_overlay_runs)
+            .sum();
         let mut staged: Vec<(u64, u64, &[u8])> = Vec::with_capacity(writes.len());
         // Offset and length of the last overlay of each buffer, with those of `staged`.
         let mut tails: FxHashMap<u64, Option<(u64, usize)>> = FxHashMap::default();
@@ -722,18 +734,35 @@ impl DirtySsboIndex {
         true
     }
 
-    pub(super) fn take_overlays_for(&self, content_id: u64) -> Vec<(u64, Vec<u8>)> {
+    pub(super) fn take_overlays_for(&self, content_id: u64) -> Option<(u64, Vec<(u64, Vec<u8>)>)> {
         if !self.has_pending_overlays.load(Ordering::Acquire) {
-            return Vec::new();
+            return None;
         }
         let mut guard = self.records();
         let taken = guard
             .get_mut(content_id)
-            .map_or_else(OverlayRuns::default, |rec| {
-                std::mem::take(&mut rec.pending_overlays)
-            });
+            .and_then(DirtySsboRecord::take_pending_overlays_in_flight);
         self.publish_overlays(&guard);
-        taken.into_owned_pairs()
+        taken
+    }
+
+    /// Acknowledges that `VulkanWorker` has recorded `ResidentSsboUpdate::Patch` copies for the
+    /// listed `(content_id, overlay_patch_seq)` batches, allowing early landings to proceed.
+    pub(super) fn ack_overlay_patches_delivered(&self, acked: &[(u64, u64)]) {
+        if acked.is_empty() || self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self.records();
+        for &(content_id, patch_seq) in acked {
+            if let Some(rec) = guard.get_mut(content_id) {
+                rec.ack_overlay_patch(patch_seq);
+            }
+        }
+    }
+
+    pub(super) fn early_land_blocked_in_flight_overlay(&self) -> u64 {
+        self.early_land_blocked_in_flight_overlay
+            .load(Ordering::Relaxed)
     }
 
     pub(super) fn mutation_gen(&self) -> u64 {
@@ -1059,10 +1088,16 @@ impl DirtySsboIndex {
         for &(content_id, expected_write_seq, part, copied) in items {
             let target = guard.get(content_id).and_then(|rec| {
                 if rec.write_seq != expected_write_seq
-                    || !rec.pending_overlays.is_empty()
                     || rec.lands_early()
                     || !spans::without(copied, rec.dirty_spans()).is_empty()
                 {
+                    return None;
+                }
+                if rec.has_undelivered_overlays() {
+                    if rec.pending_overlays.is_empty() && !rec.in_flight_overlays.is_empty() {
+                        self.early_land_blocked_in_flight_overlay
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     return None;
                 }
                 Some((rec.entry_base, rec.segments_of(part)?))
@@ -1333,20 +1368,20 @@ impl DirtySsboIndex {
         content_id: u64,
         written: &[(u64, u64)],
     ) {
-        if !self.has_pending_overlays.load(Ordering::Acquire) {
-            return;
-        }
         for id in records.pages().on(written) {
             let Some(record) = records.get_mut(id).filter(|r| r.content_id != content_id) else {
                 continue;
             };
+            if !record.has_undelivered_overlays() {
+                continue;
+            }
             for &(offset, address, len) in Arc::clone(record.phys_segments()).iter() {
                 for &(start, written) in written {
                     let from = start.max(address);
                     let to = (start.saturating_add(written)).min(address.saturating_add(len));
                     if from < to {
                         let place = |at: u64| offset.saturating_add(at.saturating_sub(address));
-                        cut_overlays(&mut record.pending_overlays, (place(from), place(to)));
+                        record.cut_all_overlays((place(from), place(to)));
                     }
                 }
             }
@@ -2052,7 +2087,7 @@ mod tests {
                 index.insert_dirty_spans(2 << 32, 2, 1, &[pages], &[bytes], &[segment]);
             }
             let left = vec![(0x808, vec![0x11; 8]), (0x7F0, vec![0x11; 0x10])];
-            assert_eq!(index.take_overlays_for(1), left, "{case}");
+            assert_eq!(index.take_overlays_for(1).map(|(_, p)| p), Some(left), "{case}");
         }
     }
 
@@ -2129,7 +2164,7 @@ mod tests {
         ]));
         assert_eq!(idx.records().get(7).unwrap().pending_overlays.len(), 4);
         // 7) Verify coalesced contents.
-        let taken = idx.take_overlays_for(7);
+        let (seq1, taken) = idx.take_overlays_for(7).expect("expected 4 overlays");
         assert_eq!(taken.len(), 4);
         assert_eq!(taken[0].0, 0x100);
         let mut expected = vec![0xBB; 16];
@@ -2139,12 +2174,18 @@ mod tests {
         assert_eq!(taken[2], (0x300, vec![0x12; 4]));
         assert_eq!(taken[3], (0x1300, vec![0x34; 4]));
 
-        // 7) `lands_early` rejects single-write overlays.
+        // Early landing is blocked until VulkanWorker acknowledges applying the taken Patch.
+        assert!(idx.begin_early_land(7, 1, &[(0, 0x1000)], &[]).is_none());
+        assert_eq!(idx.early_land_blocked_in_flight_overlay(), 1);
+        idx.ack_overlay_patches_delivered(&[(7, seq1)]);
+
+        // 7b) `lands_early` rejects single-write overlays.
         assert!(idx.begin_early_land(7, 1, &[(0, 0x1000)], &[]).is_some());
         assert!(!idx.try_record_overlays(&[(PA_BASE + 0x200, &[0xEE; 4])]));
         idx.finish_early_land(7, 1, &[(0, 0x1000)], false);
         assert!(idx.try_record_overlays(&[(PA_BASE + 0x200, &[0xEE; 4])]));
-        let _ = idx.take_overlays_for(7);
+        let (seq2, _) = idx.take_overlays_for(7).expect("expected 1 overlay");
+        idx.ack_overlay_patches_delivered(&[(7, seq2)]);
 
         // 8) Cap enforcement (`MAX_PENDING_SSBO_OVERLAYS`).
         for i in 0..super::MAX_PENDING_SSBO_OVERLAYS {
@@ -2232,7 +2273,7 @@ mod tests {
         assert!(idx.try_record_overlays(&[(PA_BASE + 0x100, &[0xBB; 4])]));
         assert!(idx.try_record_overlays(&[(PA_BASE + 0x100, &[0xCC; 16])]));
         let mut buf = vec![0u8; 0x200];
-        for (off, data) in idx.take_overlays_for(11) {
+        for (off, data) in idx.take_overlays_for(11).map_or_else(Vec::new, |(_, p)| p) {
             let start = usize::try_from(off).unwrap();
             buf.get_mut(start..start + data.len())
                 .unwrap()
@@ -2245,7 +2286,7 @@ mod tests {
         assert!(idx.try_record_overlays(&[(PA_BASE + 0x10C, &[0xBB; 8])]));
         assert!(idx.try_record_overlays(&[(PA_BASE + 0x110, &[0xCC; 4])]));
         buf.fill(0);
-        for (off, data) in idx.take_overlays_for(11) {
+        for (off, data) in idx.take_overlays_for(11).map_or_else(Vec::new, |(_, p)| p) {
             let start = usize::try_from(off).unwrap();
             buf.get_mut(start..start + data.len())
                 .unwrap()
@@ -2261,7 +2302,7 @@ mod tests {
             (PA_BASE + 0x100, &[0xCC; 16]),
         ]));
         buf.fill(0);
-        for (off, data) in idx.take_overlays_for(11) {
+        for (off, data) in idx.take_overlays_for(11).map_or_else(Vec::new, |(_, p)| p) {
             let start = usize::try_from(off).unwrap();
             buf.get_mut(start..start + data.len())
                 .unwrap()
@@ -2298,9 +2339,76 @@ mod tests {
         assert!(!idx.has_pending_overlays_for(11));
 
         // Draining record 10 clears both the mask bit and the global flag.
-        assert_eq!(idx.take_overlays_for(10).len(), 1);
+        let (seq, patches) = idx.take_overlays_for(10).expect("expected 1 overlay");
+        assert_eq!(patches.len(), 1);
         assert!(!idx.has_pending_overlays_for(10));
         assert!(!idx.has_pending_overlays());
+        idx.ack_overlay_patches_delivered(&[(10, seq)]);
+    }
+
+    #[test]
+    fn overlay_blocks_early_land_and_merges_into_landing_until_worker_acks_patch() {
+        const PA_BASE: u64 = 0xC0_0000;
+        let idx = DirtySsboIndex::default();
+        idx.insert_dirty_spans(
+            0x2_0000_0000,
+            77,
+            5,
+            &[(0, 0x1000)],
+            &[(0, 0x40)],
+            &[(0, PA_BASE, 0x1000)],
+        );
+
+        // CPU writes over GPU-dirty bytes.
+        assert!(idx.try_record_overlays(&[(PA_BASE + 0x10, &[0xDE, 0xAD, 0xBE, 0xEF])]));
+
+        // Read-only draw takes the overlay into a `Patch` that has not reached VulkanWorker yet.
+        let (patch_seq, taken) = idx.take_overlays_for(77).expect("overlay must be taken");
+        assert_eq!(taken, vec![(0x10, vec![0xDE, 0xAD, 0xBE, 0xEF])]);
+        assert!(!idx.has_pending_overlays_for(77));
+
+        // 1) Before worker ack, early landing MUST refuse so stale GPU bytes cannot overwrite CPU.
+        assert!(
+            idx.begin_early_land(77, 5, &[(0, 0x1000)], &[(0, 0x40)])
+                .is_none()
+        );
+        assert_eq!(idx.early_land_blocked_in_flight_overlay(), 1);
+
+        // 2) Before worker ack, a synchronous landing MUST merge the in-flight overlay on top of
+        //    the pre-Patch GPU readback.
+        let landed = idx.take_overlapping_phys(&[(PA_BASE, 0x40)]);
+        assert_eq!(landed.records.len(), 1);
+        let merged = super::merge_record_overlays(
+            vec![(0x10, vec![0x11, 0x22, 0x33, 0x44])],
+            &landed.records[0],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                (0x10, vec![0x11, 0x22, 0x33, 0x44]),
+                (0x10, vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            ]
+        );
+
+        // 3) Restoring the record preserves in_flight_overlays; once VulkanWorker acks delivery,
+        //    early landing succeeds and synchronous landings no longer duplicate the acked patch.
+        idx.restore_records(landed.records);
+        assert!(
+            idx.begin_early_land(77, 5, &[(0, 0x1000)], &[(0, 0x40)])
+                .is_none()
+        );
+        idx.ack_overlay_patches_delivered(&[(77, patch_seq)]);
+        assert!(
+            idx.begin_early_land(77, 5, &[(0, 0x1000)], &[(0, 0x40)])
+                .is_some()
+        );
+        idx.finish_early_land(77, 5, &[(0, 0x1000)], false);
+        let landed_after = idx.take_overlapping_phys(&[(PA_BASE, 0x40)]);
+        let merged_after = super::merge_record_overlays(
+            vec![(0x10, vec![0xDE, 0xAD, 0xBE, 0xEF])],
+            &landed_after.records[0],
+        );
+        assert_eq!(merged_after, vec![(0x10, vec![0xDE, 0xAD, 0xBE, 0xEF])]);
     }
 
     #[test]

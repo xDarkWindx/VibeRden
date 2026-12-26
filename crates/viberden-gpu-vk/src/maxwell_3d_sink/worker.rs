@@ -2597,7 +2597,17 @@ impl WorkerState {
 
     /// Brings the reports that the GPU finished to memory: whoever reads them there, the guest or a
     /// condition of the stream, does not come here for them.
+    fn ack_applied_overlay_patches(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            let acked = session.take_applied_overlay_patches();
+            if !acked.is_empty() {
+                self.dirty_ssbos.ack_overlay_patches_delivered(&acked);
+            }
+        }
+    }
+
     fn land_ready_early_copies_batched(&mut self) {
+        self.ack_applied_overlay_patches();
         let want_ssbos = self.has_unlanded_eager_ssbos();
         let want_reports = self.has_early_ssbo_lander.load(Ordering::Relaxed)
             && self
@@ -2930,6 +2940,7 @@ impl WorkerState {
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_draw(&mut req, force_flush);
+                self.ack_applied_overlay_patches();
                 self.finish_resident_op(
                     before_rev,
                     before_topo_rev,
@@ -2993,6 +3004,7 @@ impl WorkerState {
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_draw(&mut req, false);
+                self.ack_applied_overlay_patches();
                 let is_err = res.is_err();
                 if let Err(err) = res {
                     let mut slot = self
@@ -3075,6 +3087,7 @@ impl WorkerState {
                 let res = self
                     .ensure_session_resident(&target)
                     .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                self.ack_applied_overlay_patches();
                 self.finish_resident_op(
                     before_rev,
                     before_topo_rev,
@@ -3098,6 +3111,7 @@ impl WorkerState {
                 let res = self
                     .ensure_session_resident(&target)
                     .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                self.ack_applied_overlay_patches();
                 let is_err = res.is_err();
                 if let Err(err) = res {
                     let mut slot = self
@@ -3185,6 +3199,7 @@ impl WorkerState {
                 let res = self.ensure_session_resident(&target).and_then(|session| {
                     session.snapshot_list_words(slot, &src, count, draw_words, &ssbo_updates)
                 });
+                self.ack_applied_overlay_patches();
                 self.note_async_error(res);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_list_ns, t0);
             }
@@ -3210,6 +3225,7 @@ impl WorkerState {
                         &early_copies,
                     )
                 });
+                self.ack_applied_overlay_patches();
                 self.note_async_error(res);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_list_ns, t0);
             }
@@ -3237,6 +3253,7 @@ impl WorkerState {
                         &early_copies,
                     )
                 });
+                self.ack_applied_overlay_patches();
                 if had_discard {
                     self.mirror_epoch.fetch_add(1, Ordering::Release);
                     self.topology_epoch.fetch_add(1, Ordering::Release);
@@ -3271,6 +3288,7 @@ impl WorkerState {
                         &early_copies,
                     )
                 });
+                self.ack_applied_overlay_patches();
                 if had_discard {
                     self.mirror_epoch.fetch_add(1, Ordering::Release);
                     self.topology_epoch.fetch_add(1, Ordering::Release);

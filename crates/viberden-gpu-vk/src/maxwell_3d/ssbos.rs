@@ -354,6 +354,9 @@ pub(crate) struct ResidentSsboBuffers {
     asked_early: Vec<u64>,
     /// Completed `HOST_CACHED` staging buffers ready to be reused by future eager readbacks.
     pub(super) eager_staging_pool: Vec<VkBufferEntry>,
+    /// `(content_id, overlay_patch_seq)` pairs whose `ResidentSsboUpdate::Patch` copies have been
+    /// recorded into the batch and are ready to be acknowledged in `DirtySsboIndex`.
+    applied_overlay_patches: Vec<(u64, u64)>,
     total_bytes: u64,
     seq: u64,
 }
@@ -542,8 +545,10 @@ impl ResidentSsboBuffers {
         updates: &[ResidentSsboUpdate],
         transient: &mut DrawTransient,
         copies: &mut Vec<SsboPatchCopy>,
+        staged_overlay_acks: &mut Vec<(u64, u64)>,
     ) -> Res<()> {
         copies.clear();
+        staged_overlay_acks.clear();
         let seq = self.seq;
         let captures = if ctx.transform_feedback_enabled() {
             BufUse::TRANSFORM_FEEDBACK_BUFFER_EXT
@@ -635,8 +640,12 @@ impl ResidentSsboBuffers {
                 ResidentSsboUpdate::Patch {
                     content_id,
                     patches,
+                    overlay_patch_seq,
                 } => {
                     let Some(buf) = self.buffers.get_mut(content_id) else {
+                        if let Some(patch_seq) = *overlay_patch_seq {
+                            staged_overlay_acks.push((*content_id, patch_seq));
+                        }
                         continue;
                     };
                     buf.last_used = seq;
@@ -671,6 +680,9 @@ impl ResidentSsboBuffers {
                             dst_off: *dst_off,
                             size,
                         });
+                    }
+                    if let Some(patch_seq) = *overlay_patch_seq {
+                        staged_overlay_acks.push((*content_id, patch_seq));
                     }
                 }
             }
@@ -1285,6 +1297,12 @@ impl Maxwell3dVkSession {
         }
     }
 
+    /// Drains `(content_id, overlay_patch_seq)` pairs whose `Patch` copies have been recorded into
+    /// the command buffer by [`Self::upload_resident_ssbos`].
+    pub(crate) fn take_applied_overlay_patches(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.resident_ssbos.applied_overlay_patches)
+    }
+
     /// Stages updates of resident buffers and records their copies in the same step.
     ///
     /// The staged bytes live in the upload arena of the batch being recorded, and that starts
@@ -1297,6 +1315,7 @@ impl Maxwell3dVkSession {
         let cb = self.acquire_batched_command_buffer()?;
         let mut copies = std::mem::take(&mut self.resident_ssbos.copy_scratch);
         copies.clear();
+        let mut staged_overlay_acks = Vec::new();
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let arena = &mut self.upload_arena;
         // The batch that records the copies also keeps their sources and the replaced buffers.
@@ -1307,6 +1326,7 @@ impl Maxwell3dVkSession {
             updates,
             &mut self.pending_transient,
             &mut copies,
+            &mut staged_overlay_acks,
         );
         // Copies listed before a failure fill buffers that later draws already count as uploaded.
         if !copies.is_empty() {
@@ -1314,6 +1334,11 @@ impl Maxwell3dVkSession {
             let dev = dev.clone();
             self.end_active_render_pass(&dev, cb);
             Self::record_ssbo_patch_copies(&dev, cb, &copies, buffer_writers(&self.device_limits));
+        }
+        if !staged_overlay_acks.is_empty() {
+            self.resident_ssbos
+                .applied_overlay_patches
+                .extend(staged_overlay_acks);
         }
         copies.clear();
         self.resident_ssbos.copy_scratch = copies;

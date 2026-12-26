@@ -1610,7 +1610,7 @@ mod linear_buffer_clear_tests {
         let patch = updates
             .iter()
             .find_map(|u| match u {
-                crate::maxwell_3d::ResidentSsboUpdate::Patch { content_id, patches }
+                crate::maxwell_3d::ResidentSsboUpdate::Patch { content_id, patches, .. }
                     if *content_id == cid =>
                 {
                     Some(patches.as_slice())

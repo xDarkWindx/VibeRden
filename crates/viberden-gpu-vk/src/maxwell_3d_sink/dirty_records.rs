@@ -4,6 +4,7 @@
 //! that it reads. What a question costs must not depend on how many there are.
 
 use std::cell::OnceCell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::dirty_ssbo::{DirtySsboSpanList, DirtySsboSpanPair, clip_segments_to_spans};
@@ -43,6 +44,25 @@ impl OverlayRuns {
     #[inline]
     pub(super) fn last_meta(&self) -> Option<(u64, usize)> {
         self.runs.last().map(|&(off, _, len)| (off, len as usize))
+    }
+
+    /// Clips all stored runs to `spans`.
+    pub(super) fn on_spans(&self, spans: &[(u64, u64)]) -> Self {
+        let mut kept = Self::default();
+        for (offset, bytes) in self.iter() {
+            let end = offset.saturating_add(bytes.len() as u64);
+            let there = spans::within(&[(offset, end)], spans);
+            for (start, end) in there {
+                if let (Ok(from), Ok(to)) = (
+                    usize::try_from(start.saturating_sub(offset)),
+                    usize::try_from(end.saturating_sub(offset)),
+                ) && let Some(slice) = bytes.get(from..to)
+                {
+                    let _ = kept.push(start, slice);
+                }
+            }
+        }
+        kept
     }
 
     #[inline]
@@ -215,6 +235,11 @@ pub(super) struct DirtySsboRecord {
     /// record may grow hundreds of times before that.
     exact_phys_ranges: OnceCell<Arc<[(u64, u64)]>>,
     pub(super) pending_overlays: OverlayRuns,
+    /// CPU overlays already taken into `ResidentSsboUpdate::Patch`es that `VulkanWorker` has not
+    /// yet acknowledged applying. Kept until delivery so neither early landings nor interleaving
+    /// synchronous landings can overwrite CPU bytes in guest RAM.
+    pub(super) in_flight_overlays: VecDeque<(u64, OverlayRuns)>,
+    next_overlay_patch_seq: u64,
     /// Landings that took a part of it since the last write.
     parts_taken: u32,
     /// `true` while `HostMemory` tracks the full 4 KiB page for this ZPass report owner.
@@ -255,6 +280,8 @@ impl DirtySsboRecord {
             phys_ranges: Arc::from([]),
             exact_phys_ranges: OnceCell::new(),
             pending_overlays: OverlayRuns::default(),
+            in_flight_overlays: VecDeque::new(),
+            next_overlay_patch_seq: 0,
             parts_taken: 0,
             whole_page_registered: false,
             write_bounded: true,
@@ -274,22 +301,64 @@ impl DirtySsboRecord {
         part.block_overlays = self.block_overlays;
         part.parts_taken = self.parts_taken;
         part.write_bounded = self.write_bounded;
-        let mut kept_overlays = OverlayRuns::default();
-        for (offset, bytes) in self.pending_overlays.iter() {
-            let end = offset.saturating_add(bytes.len() as u64);
-            let there = spans::within(&[(offset, end)], spans);
-            for (start, end) in there {
-                if let (Ok(from), Ok(to)) = (
-                    usize::try_from(start.saturating_sub(offset)),
-                    usize::try_from(end.saturating_sub(offset)),
-                ) && let Some(slice) = bytes.get(from..to)
-                {
-                    let _ = kept_overlays.push(start, slice);
-                }
+        part.next_overlay_patch_seq = self.next_overlay_patch_seq;
+        part.pending_overlays = self.pending_overlays.on_spans(spans);
+        for (seq, runs) in &self.in_flight_overlays {
+            let clipped = runs.on_spans(spans);
+            if !clipped.is_empty() {
+                part.in_flight_overlays.push_back((*seq, clipped));
             }
         }
-        part.pending_overlays = kept_overlays;
         part
+    }
+
+    /// Returns `true` while any CPU overlay has not yet been acknowledged as applied by `VulkanWorker`.
+    #[inline]
+    pub(super) fn has_undelivered_overlays(&self) -> bool {
+        !self.pending_overlays.is_empty() || !self.in_flight_overlays.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn total_overlay_runs(&self) -> usize {
+        self.pending_overlays.len().saturating_add(
+            self.in_flight_overlays
+                .iter()
+                .map(|(_, runs)| runs.len())
+                .sum::<usize>(),
+        )
+    }
+
+    /// Moves `pending_overlays` into `in_flight_overlays` tagged with a fresh monotonic
+    /// `patch_seq`, returning `(patch_seq, owned_patches)` for `ResidentSsboUpdate::Patch`.
+    pub(super) fn take_pending_overlays_in_flight(&mut self) -> Option<(u64, Vec<(u64, Vec<u8>)>)> {
+        if self.pending_overlays.is_empty() {
+            return None;
+        }
+        self.next_overlay_patch_seq = self.next_overlay_patch_seq.wrapping_add(1).max(1);
+        let patch_seq = self.next_overlay_patch_seq;
+        let taken = std::mem::take(&mut self.pending_overlays);
+        self.in_flight_overlays.push_back((patch_seq, taken.clone()));
+        Some((patch_seq, taken.into_owned_pairs()))
+    }
+
+    /// Drops all in-flight overlay batches up to and including `ack_seq`.
+    pub(super) fn ack_overlay_patch(&mut self, ack_seq: u64) {
+        while let Some(&(seq, _)) = self.in_flight_overlays.front() {
+            if seq <= ack_seq {
+                let _ = self.in_flight_overlays.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Cuts `[start, end)` from both `pending_overlays` and `in_flight_overlays`.
+    pub(super) fn cut_all_overlays(&mut self, range: (u64, u64)) {
+        self.pending_overlays.cut(range);
+        for (_, runs) in &mut self.in_flight_overlays {
+            runs.cut(range);
+        }
+        self.in_flight_overlays.retain(|(_, runs)| !runs.is_empty());
     }
 
     /// `[start, end)` of the window, widened to whole steps of `bytes` by address.
@@ -807,6 +876,12 @@ impl DirtyRecords {
             // What the CPU wrote since then is newer.
             record.pending_overlays.append(&mut there.pending_overlays);
             there.pending_overlays = record.pending_overlays;
+            for item in record.in_flight_overlays.into_iter().rev() {
+                there.in_flight_overlays.push_front(item);
+            }
+            there.next_overlay_patch_seq = there
+                .next_overlay_patch_seq
+                .max(record.next_overlay_patch_seq);
         }
     }
 

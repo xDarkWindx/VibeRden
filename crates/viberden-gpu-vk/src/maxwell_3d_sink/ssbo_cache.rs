@@ -1177,6 +1177,7 @@ impl SsboContentCache {
             self.pending_updates.push(ResidentSsboUpdate::Patch {
                 content_id,
                 patches,
+                overlay_patch_seq: None,
             });
         }
     }
@@ -1210,14 +1211,14 @@ impl SsboContentCache {
         if !self.dirty_ssbos.has_pending_overlays_for(content_id) {
             return;
         }
-        let patches = self.dirty_ssbos.take_overlays_for(content_id);
-        if !patches.is_empty() {
+        if let Some((patch_seq, patches)) = self.dirty_ssbos.take_overlays_for(content_id) {
             if let Some(entry) = self.entries.get_mut(&entry_base) {
                 entry.patch_host_bytes(&patches);
             }
             self.pending_updates.push(ResidentSsboUpdate::Patch {
                 content_id,
                 patches,
+                overlay_patch_seq: Some(patch_seq),
             });
         }
     }
@@ -1780,6 +1781,7 @@ impl SsboContentCache {
                 self.pending_updates.push(ResidentSsboUpdate::Patch {
                     content_id: cid,
                     patches,
+                    overlay_patch_seq: None,
                 });
             }
         }
@@ -2873,6 +2875,7 @@ impl SsboContentCache {
                                         self.pending_updates.push(ResidentSsboUpdate::Patch {
                                             content_id: entry.content_id,
                                             patches,
+                                            overlay_patch_seq: None,
                                         });
                                     }
                                     entry.last_used = seq;
@@ -2955,6 +2958,7 @@ impl SsboContentCache {
                                 self.pending_updates.push(ResidentSsboUpdate::Patch {
                                     content_id: entry.content_id,
                                     patches: vec![(0, full_buf)],
+                                    overlay_patch_seq: None,
                                 });
                             }
                             entry.last_used = seq;
@@ -5120,6 +5124,7 @@ mod hot_page_tests {
                         ResidentSsboUpdate::Patch {
                             content_id,
                             patches,
+                            ..
                         } => {
                             let buffer = on_gpu.get_mut(&content_id).unwrap();
                             for (at, bytes) in patches {
@@ -6338,7 +6343,7 @@ mod hot_page_tests {
         assert!(
             updates.iter().any(|u| matches!(
                 u,
-                ResidentSsboUpdate::Patch { content_id, patches }
+                ResidentSsboUpdate::Patch { content_id, patches, .. }
                     if *content_id == cid && patches.iter().any(|(off, bytes)| *off == 0x10 && bytes == &[0xCC, 0xDD])
             )),
             "expected pending CPU overlay to be flushed rather than bypassed by RO-armed fast hit"

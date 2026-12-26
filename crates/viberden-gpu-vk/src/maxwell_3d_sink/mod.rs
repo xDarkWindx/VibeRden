@@ -104,7 +104,7 @@ use cbufs::CbufReadCache;
 use cpu_copies::{CpuCopies, DrawnForCpu};
 use descriptor_cache::DescriptorPoolCache;
 pub(crate) use descriptor_cache::tic_raw_address_is_unmapped;
-use dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_pending_overlays};
+use dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_record_overlays};
 use draw::{LastDrawShadersCache, RtZetaMemo, StageTexBankMemo};
 use exact_draw::RtAliasValidKey;
 pub(crate) use exact_draw::span_to_gpu_range;
@@ -940,6 +940,13 @@ impl VkMaxwell3dSink {
         self.dirty_ssbos.top_overlay_targets(count)
     }
 
+    /// Number of early SSBO landings blocked because a taken overlay `Patch` had not yet been
+    /// applied by `VulkanWorker`.
+    #[must_use]
+    pub fn early_land_blocked_in_flight_overlay(&self) -> u64 {
+        self.dirty_ssbos.early_land_blocked_in_flight_overlay()
+    }
+
     /// The most frequent reasons to send drawn images through guest memory: what asked for it, the
     /// surfaces that were there and how often it happened.
     #[must_use]
@@ -1270,11 +1277,11 @@ impl VkMaxwell3dSink {
                 .iter()
                 .find(|(cid, _)| *cid == rec.content_id)
                 .map_or_else(Vec::new, |(_, s)| s.clone());
-            if !gpu_spans.is_empty() || !rec.pending_overlays.is_empty() {
+            if !gpu_spans.is_empty() || rec.has_undelivered_overlays() {
                 for (_, data) in &gpu_spans {
                     wb_bytes = wb_bytes.saturating_add(data.len() as u64);
                 }
-                let spans = merge_pending_overlays(gpu_spans, &rec.pending_overlays);
+                let spans = merge_record_overlays(gpu_spans, rec);
                 if is_report_page_id(rec.content_id) {
                     for (offset, bytes) in &spans {
                         let va = rec.entry_base.saturating_add(*offset as u64);

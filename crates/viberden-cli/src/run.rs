@@ -13721,7 +13721,12 @@ where
             |progress| {
                 watch.on_quantum();
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
-                    let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
+                    let _ = p.maybe_emit(
+                        progress,
+                        &gpu_diag,
+                        host.producer_access_diag().2,
+                        log_arc,
+                    );
                 }
                 let max_frames_reached =
                     vi_max_frames_reached_atomic(&vi_queued_frames, opts.max_frames);
@@ -13754,6 +13759,7 @@ where
     );
     watch.write_pending("stop");
     log_host_memory_stop(opts.session_log.as_ref(), host);
+    log_vi2_slot_diag_stop(opts.session_log.as_ref(), &booted.vi_state);
     log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
@@ -13961,7 +13967,12 @@ where
             |progress| {
                 watch.on_quantum();
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
-                    let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
+                    let _ = p.maybe_emit(
+                        progress,
+                        &gpu_diag,
+                        host.producer_access_diag().2,
+                        log_arc,
+                    );
                 }
                 let max_frames_reached =
                     vi_max_frames_reached_atomic(&vi_queued_frames, opts.max_frames);
@@ -13994,6 +14005,7 @@ where
     );
     watch.write_pending("stop");
     log_host_memory_stop(opts.session_log.as_ref(), host);
+    log_vi2_slot_diag_stop(opts.session_log.as_ref(), &booted.vi_state);
     log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
@@ -14253,7 +14265,12 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
                 }
                 watch.on_quantum();
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
-                    let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
+                    let _ = p.maybe_emit(
+                        progress,
+                        &gpu_diag,
+                        host.producer_access_diag().2,
+                        log_arc,
+                    );
                 }
                 let max_frames_reached =
                     vi_max_frames_reached_atomic(&vi_queued_frames, opts.max_frames);
@@ -14296,6 +14313,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     );
     watch.write_pending("stop");
     log_host_memory_stop(opts.session_log.as_ref(), host);
+    log_vi2_slot_diag_stop(opts.session_log.as_ref(), &booted.vi_state);
     log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
@@ -15639,7 +15657,7 @@ where
             if progress.total_steps.is_multiple_of(256)
                 && let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
             {
-                let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
+                let _ = p.maybe_emit(progress, &gpu_diag, 0, log_arc);
             }
             let max_frames_reached = vi_max_frames_reached(&booted.vi_state, opts.max_frames);
             let quit_requested = if let Some((live, quit)) = opts.control {
@@ -17861,7 +17879,7 @@ struct PeriodicStatsState {
     selection: viberden_policy::LogSelection,
     quanta: u32,
     threads: ThreadWork,
-    counts: CountsPerFrame<12>,
+    counts: CountsPerFrame<13>,
     /// How long the last report took to make and write.
     last_cost: std::time::Duration,
 }
@@ -17889,6 +17907,7 @@ impl PeriodicStatsState {
         frames: FrameTimes,
         threads: &[viberden_host_mem::ThreadCpuTime],
         diag: &CliGpuExecDiagnostics,
+        overlay_hits: u64,
     ) -> impl Iterator<Item = (viberden_policy::StatsLevel, String)> + use<> {
         use viberden_policy::StatsLevel::{Basic, Medium};
 
@@ -17908,6 +17927,7 @@ impl PeriodicStatsState {
             ("hand_overs", vk.hand_overs),
             ("images_made", vk.wk_copy_images_made),
             ("shaders_translated", vk.shader_tr_misses),
+            ("overlay_hits", overlay_hits),
         ];
         [
             Some((
@@ -17931,6 +17951,7 @@ impl PeriodicStatsState {
         &mut self,
         progress: viberden_hos::RunnerQuantumProgress,
         gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
+        overlay_hits: u64,
         session_log: &Arc<Mutex<SessionLogWriter>>,
     ) -> bool {
         if !self.selection.is_enabled() {
@@ -17941,7 +17962,13 @@ impl PeriodicStatsState {
         if cur != 0 && !cur.is_multiple_of(Self::CHECK_EVERY_QUANTA) {
             return false;
         }
-        self.maybe_emit_at(Instant::now(), progress, gpu_diag, session_log)
+        self.maybe_emit_at(
+            Instant::now(),
+            progress,
+            gpu_diag,
+            overlay_hits,
+            session_log,
+        )
     }
 
     fn maybe_emit_at(
@@ -17949,6 +17976,7 @@ impl PeriodicStatsState {
         now: Instant,
         progress: viberden_hos::RunnerQuantumProgress,
         gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
+        overlay_hits: u64,
         session_log: &Arc<Mutex<SessionLogWriter>>,
     ) -> bool {
         if !self.selection.is_enabled() || now.duration_since(self.last_emit) < self.interval {
@@ -17962,7 +17990,7 @@ impl PeriodicStatsState {
         let threads = viberden_host_mem::thread_cpu_times();
         if let Ok(mut writer) = session_log.lock() {
             let frames = writer.take_frames();
-            for (level, line) in self.window_lines(now, frames, &threads, &diag) {
+            for (level, line) in self.window_lines(now, frames, &threads, &diag, overlay_hits) {
                 if let Err(err) =
                     writer.emit_stats_line(viberden_policy::LogGroup::Perf, level, false, &line)
                 {
@@ -19082,6 +19110,43 @@ fn format_host_memory_diag_line(
         let _ = write!(line, " first_land_failure=\"{first}\"");
     }
     line
+}
+
+fn log_vi2_slot_diag_stop(
+    session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
+    vi_state: &Arc<Mutex<viberden_hos::services::ViState>>,
+) {
+    let Some(log_arc) = session_log else {
+        return;
+    };
+    let Some(snap) = vi_state.lock().ok().map(|vi| vi.vi2_slot_diag_snapshot()) else {
+        return;
+    };
+    if snap.releases_total == 0 {
+        return;
+    }
+    let Ok(mut writer) = log_arc.lock() else {
+        return;
+    };
+    let line = format!(
+        "[Stop] vi2_slot_diag: slots={} max_queued={} releases={} with_waiter={} queued=(1:{} 2:{} 3:{} 4+:{}) lag=(0:{} 1:{} 2:{} 3+:{}) polls_empty={}",
+        snap.slots_registered,
+        snap.max_queued,
+        snap.releases_total,
+        snap.releases_with_waiter,
+        snap.releases_by_queued[0],
+        snap.releases_by_queued[1],
+        snap.releases_by_queued[2],
+        snap.releases_by_queued[3],
+        snap.releases_by_lag[0],
+        snap.releases_by_lag[1],
+        snap.releases_by_lag[2],
+        snap.releases_by_lag[3],
+        snap.polls_zero_avail,
+    );
+    if let Err(err) = writer.write_config_line(&line).and_then(|()| writer.flush()) {
+        writer.record_deferred_error(err);
+    }
 }
 
 fn log_host_memory_stop(session_log: Option<&Arc<Mutex<SessionLogWriter>>>, host: &CliHostMemory) {
@@ -29143,6 +29208,7 @@ mod tests {
             t0 + std::time::Duration::from_secs(10),
             prog,
             &gpu_diag,
+            0,
             &log_off
         ));
 
@@ -29174,12 +29240,14 @@ mod tests {
             t0 + std::time::Duration::from_millis(1999),
             prog,
             &gpu_diag,
+            100,
             &log_med
         ));
         assert!(p_med.maybe_emit_at(
             t0 + std::time::Duration::from_secs(2),
             prog,
             &gpu_diag,
+            100,
             &log_med
         ));
         end_frames(4, 10.0, 20);
@@ -29187,12 +29255,14 @@ mod tests {
             t0 + std::time::Duration::from_secs(3),
             prog,
             &gpu_diag,
+            260,
             &log_med
         ));
         assert!(p_med.maybe_emit_at(
             t0 + std::time::Duration::from_secs(4),
             prog,
             &gpu_diag,
+            260,
             &log_med
         ));
         let tail = log_med.lock().unwrap().tail_lines(16);
@@ -29219,6 +29289,8 @@ mod tests {
         assert_eq!(per_frame.len(), 2);
         assert!(per_frame[0].contains(" draws=15.0 "));
         assert!(per_frame[1].contains(" draws=5.0 "));
+        assert!(per_frame[0].contains("overlay_hits=50.0"));
+        assert!(per_frame[1].contains("overlay_hits=40.0"));
         // The first times of the threads have nothing to be compared with.
         assert_eq!(begun_with("[Stats][perf] threads: ").len(), 1);
         assert_eq!(
@@ -34958,6 +35030,7 @@ mod tests {
                     svc_breaks: 0,
                 },
                 &gpu_diag,
+                0,
                 &log,
             ));
             let tail = log.lock().unwrap().tail_lines(8);

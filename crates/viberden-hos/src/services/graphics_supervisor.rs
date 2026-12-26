@@ -3007,16 +3007,22 @@ struct Vi2SharedState {
     notification_event: Option<KernelObjectHandle>,
     async_present_active: Arc<AtomicBool>,
     present_completed_frame: Arc<AtomicU64>,
+    slot_diag: Arc<super::vi::Vi2SlotDiagAtomics>,
 }
 
 impl Vi2SharedState {
-    fn new(async_present_active: Arc<AtomicBool>, present_completed_frame: Arc<AtomicU64>) -> Self {
+    fn new(
+        async_present_active: Arc<AtomicBool>,
+        present_completed_frame: Arc<AtomicU64>,
+        slot_diag: Arc<super::vi::Vi2SlotDiagAtomics>,
+    ) -> Self {
         Self {
             client_states: vec![Vi2ClientState::default(); MAX_VI2_CLIENT_STATES],
             notifications: [0; 32],
             notification_event: None,
             async_present_active,
             present_completed_frame,
+            slot_diag,
         }
     }
 
@@ -3099,6 +3105,7 @@ impl Vi2SharedState {
         &mut self,
         now_tick: u64,
         nvdrv_state: &Arc<Mutex<NvDrvState>>,
+        waiter_sleeping: bool,
     ) -> Option<KernelObjectHandle> {
         let async_present_active = self.async_present_active.load(Ordering::Acquire);
         let present_completed_frame = if async_present_active {
@@ -3110,6 +3117,12 @@ impl Vi2SharedState {
         for state in &mut self.client_states {
             if state.token == 0 {
                 continue;
+            }
+            let mut queued_before = 0usize;
+            let mut latest_frame = 0u64;
+            for q in state.queued.iter().flatten() {
+                queued_before = queued_before.saturating_add(1);
+                latest_frame = latest_frame.max(q.frame_number);
             }
             let mut changed = false;
             for (slot, entry) in state.queued.iter_mut().enumerate() {
@@ -3136,6 +3149,9 @@ impl Vi2SharedState {
                 {
                     continue;
                 }
+                let lag = latest_frame.saturating_sub(queued.frame_number);
+                self.slot_diag
+                    .record_release(queued_before, lag, waiter_sleeping);
                 *entry = None;
                 state.available |= 1u64 << slot;
                 changed = true;
@@ -3176,10 +3192,12 @@ impl ViPeriodicHook for Vi2PeriodicReleaseHook {
         let Some(shared) = self.shared.upgrade() else {
             return false;
         };
-        let signal_ev = shared
-            .lock()
-            .ok()
-            .and_then(|mut g| g.refresh_released_buffers_at(now_tick, &self.nvdrv_state));
+        let signal_ev = shared.lock().ok().and_then(|mut g| {
+            let waiter_sleeping = g
+                .notification_event
+                .is_some_and(|ev| kernel.event_has_waiter(ev));
+            g.refresh_released_buffers_at(now_tick, &self.nvdrv_state, waiter_sleeping)
+        });
         if let Some(ev) = signal_ev {
             let _ = kernel.signal_event_object(ev);
         }
@@ -3224,18 +3242,23 @@ impl Vi2Session {
         nvdrv_state: Arc<Mutex<NvDrvState>>,
         images: Arc<Mutex<NativeImageRegistry>>,
     ) -> Self {
-        let (async_present_active, present_completed_frame) = vi_state.lock().map_or_else(
+        let (async_present_active, present_completed_frame, slot_diag) = vi_state.lock().map_or_else(
             |_| {
                 (
                     Arc::new(AtomicBool::new(false)),
                     Arc::new(AtomicU64::new(0)),
+                    Arc::new(super::vi::Vi2SlotDiagAtomics::default()),
                 )
             },
-            |vi| vi.present_completion_handles(),
+            |vi| {
+                let (active, completed) = vi.present_completion_handles();
+                (active, completed, vi.vi2_slot_diag_handle())
+            },
         );
         let shared = Arc::new(Mutex::new(Vi2SharedState::new(
             async_present_active,
             present_completed_frame,
+            slot_diag,
         )));
         if let Ok(mut vi) = vi_state.lock() {
             vi.register_periodic_hook(Arc::new(Vi2PeriodicReleaseHook {
@@ -3282,7 +3305,7 @@ impl Vi2Session {
             .shared
             .lock()
             .ok()
-            .and_then(|mut s| s.refresh_released_buffers_at(now_tick, &self.nvdrv_state));
+            .and_then(|mut s| s.refresh_released_buffers_at(now_tick, &self.nvdrv_state, false));
         if let Some(ev) = ev {
             let _ = ctx.signal_event(ev);
         }
@@ -3671,6 +3694,13 @@ impl Vi2Session {
                 });
             }
             state_mut.available &= !(1u64 << slot);
+            let queued_count = state_mut
+                .queued
+                .iter()
+                .filter(|entry| entry.is_some())
+                .count() as u64;
+            shared.slot_diag.record_slot(slot);
+            shared.slot_diag.record_queued_count(queued_count);
         }
         if recorder != 0
             && let Some(rec_idx) = usize::try_from(recorder.saturating_sub(1)).ok()
@@ -3759,6 +3789,11 @@ impl ServiceHandler for Vi2Session {
                 let Ok(mut shared) = self.shared.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
+                if shared.client_states.iter().any(|s| {
+                    s.token != 0 && s.available == 0 && s.queued.iter().any(Option::is_some)
+                }) {
+                    shared.slot_diag.record_poll_zero_avail();
+                }
                 let needed = shared.notifications.len().saturating_mul(4);
                 let out_cap = req.buffer_b_lens.first().copied().unwrap_or(0);
                 if out_cap < needed {
@@ -4128,6 +4163,7 @@ impl ServiceHandler for Vi2Session {
                             }
                             st.available |= 1u64 << slot;
                             available = st.reported_availability();
+                            shared.slot_diag.record_slot(slot);
                             rc = ResultCode::SUCCESS;
                         } else {
                             rc = ResultCode::KERNEL_NOT_FOUND;
@@ -6546,5 +6582,42 @@ mod tests {
         assert_eq!(r216.result, ResultCode::SUCCESS);
         assert_eq!(&r216.raw_out[0..8], &2u64.to_le_bytes());
         assert_eq!(mem.read_raw(BUF_B0_VA, 2), vec![0x06, 0x06]);
+    }
+
+    #[test]
+    fn vi2_slot_diag_tracks_slots_queued_lag_waiter_and_empty_polls() {
+        let diag = Arc::new(crate::services::vi::Vi2SlotDiagAtomics::default());
+        let active = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicU64::new(0));
+        let nvdrv = Arc::new(Mutex::new(NvDrvState::new()));
+        let mut shared = Vi2SharedState::new(active, completed, Arc::clone(&diag));
+        let slot_a = 0usize;
+        let slot_b = 1usize;
+        shared.client_states[0].token = 1;
+        shared.client_states[0].available_notification = 3;
+        shared.client_states[0].queued[slot_a] = Some(QueuedVi2Slot {
+            fence: None,
+            release_tick: 100,
+            frame_number: 10,
+        });
+        shared.client_states[0].queued[slot_b] = Some(QueuedVi2Slot {
+            fence: None,
+            release_tick: 200,
+            frame_number: 11,
+        });
+        diag.record_slot(slot_a);
+        diag.record_slot(slot_b);
+        diag.record_queued_count(2);
+        diag.record_poll_zero_avail();
+
+        let _ = shared.refresh_released_buffers_at(150, &nvdrv, true);
+        let snap = diag.snapshot();
+        assert_eq!(snap.slots_registered, 2);
+        assert_eq!(snap.max_queued, 2);
+        assert_eq!(snap.releases_total, 1);
+        assert_eq!(snap.releases_with_waiter, 1);
+        assert_eq!(snap.releases_by_queued, [0, 1, 0, 0]);
+        assert_eq!(snap.releases_by_lag, [0, 1, 0, 0]);
+        assert_eq!(snap.polls_zero_avail, 1);
     }
 }

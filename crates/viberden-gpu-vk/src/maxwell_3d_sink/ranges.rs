@@ -304,6 +304,21 @@ impl PhysRangeCache {
     ) -> Result<&[(u64, u64)], GpuExecError> {
         let (cur_gmmu, cur_host) = self.sync_epochs(bus);
         let key = (gpu_va.get(), len.get());
+        if self
+            .mru
+            .first()
+            .and_then(Option::as_ref)
+            .is_some_and(|(k, _)| *k == key)
+        {
+            if let Some(perf) = &self.perf {
+                perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(self
+                .mru
+                .first()
+                .and_then(Option::as_ref)
+                .map_or(&[], |(_, a)| a.as_ref()));
+        }
         if let Some(pos) = self
             .mru
             .iter()
@@ -377,6 +392,14 @@ impl PhysRangeCache {
     ) -> Result<Arc<[(u64, u64)]>, GpuExecError> {
         let (cur_gmmu, cur_host) = self.sync_epochs(bus);
         let key = (gpu_va.get(), len.get());
+        if let Some(Some((k, cached))) = self.mru.first()
+            && *k == key
+        {
+            if let Some(perf) = &self.perf {
+                perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(Arc::clone(cached));
+        }
         if let Some(pos) = self
             .mru
             .iter()

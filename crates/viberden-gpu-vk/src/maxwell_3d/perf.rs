@@ -51,11 +51,22 @@ impl SubmitCause {
     ];
 }
 
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct CacheLinePad;
+
 /// Single-owner Vulkan 1.3 Maxwell 3D offscreen rendering session consuming `viberden-shader` SPIR-V.
 /// Zero-allocation atomic performance counters shared across `VkMaxwell3dSink` and its worker.
+///
+/// Fields are grouped by writer thread and separated by 64-byte boundaries to prevent false sharing
+/// between the read-mostly `timing_enabled` flag, `gpu-back`, and `vk-worker`.
 #[derive(Debug, Default)]
+#[repr(C)]
 pub(crate) struct Vk3dPerfAtomics {
+    // --- Read-mostly header ---
     pub(crate) timing_enabled: AtomicBool,
+    _pad_header: CacheLinePad,
+    // --- gpu-back-written counters & mutexes ---
     pub(crate) draw_ns: AtomicU64,
     pub(crate) clear_ns: AtomicU64,
     pub(crate) rblit_ns: AtomicU64,
@@ -75,19 +86,6 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) pre_land_ns: AtomicU64,
     pub(crate) pre_land_evicts: AtomicU64,
     pub(crate) worker_wait_ns: AtomicU64,
-    pub(crate) vk_submit_wait_ns: AtomicU64,
-    pub(crate) vk_submits: AtomicU64,
-    pub(crate) vk_submits_by_cause: [AtomicU64; SubmitCause::COUNT],
-    pub(crate) vk_batch_flushes: AtomicU64,
-    pub(crate) vk_defer_reject_cap: AtomicU64,
-    pub(crate) vk_defer_reject_ring: AtomicU64,
-    pub(crate) vk_defer_reject_pool: AtomicU64,
-    pub(crate) vk_defer_reject_writable: AtomicU64,
-    pub(crate) vk_defer_reject_force: AtomicU64,
-    pub(crate) vk_bindless_ns: AtomicU64,
-    pub(crate) vk_bindless_flushes: AtomicU64,
-    pub(crate) vk_land_ns: AtomicU64,
-    pub(crate) vk_land_calls: AtomicU64,
     pub(crate) heap_hits: AtomicU64,
     pub(crate) heap_res_hits: AtomicU64,
     pub(crate) heap_misses_mirror: AtomicU64,
@@ -153,37 +151,8 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) draw_rt_ns: AtomicU64,
     pub(crate) draw_send_ns: AtomicU64,
     pub(crate) draw_post_ns: AtomicU64,
-    pub(crate) wk_draw_ns: AtomicU64,
-    pub(crate) wk_tex_ns: AtomicU64,
-    pub(crate) wk_surf_ns: AtomicU64,
-    pub(crate) wk_overlap_evicts: AtomicU64,
-    /// Images of targets that no free one served.
-    pub(crate) wk_surface_images_made: AtomicU64,
-    pub(crate) wk_fb_ns: AtomicU64,
-    pub(crate) wk_fb_copies: AtomicU64,
-    /// Images of copies that no free one served.
-    pub(crate) wk_copy_images_made: AtomicU64,
-    /// Copies that wait for the next draw that asks for them, and their memory, by now.
-    pub(crate) wk_copies_kept: AtomicU64,
-    pub(crate) wk_copy_bytes_kept: AtomicU64,
-    pub(crate) wk_mc_copies: AtomicU64,
-    pub(crate) wk_mc_misses: AtomicU64,
-    pub(crate) wk_mc_evicts: AtomicU64,
     pub(crate) heap_mc_slots: AtomicU64,
     pub(crate) heap_mc_slices: AtomicU64,
-    pub(crate) wk_pipe_ns: AtomicU64,
-    pub(crate) wk_desc_ns: AtomicU64,
-    pub(crate) wk_rec_ns: AtomicU64,
-    pub(crate) wk_retain_ns: AtomicU64,
-    pub(crate) wk_blit_ns: AtomicU64,
-    pub(crate) wk_pres_ns: AtomicU64,
-    pub(crate) wk_retire_ns: AtomicU64,
-    pub(crate) wk_vb_ns: AtomicU64,
-    pub(crate) wk_vb_bytes: AtomicU64,
-    pub(crate) wk_cb_ns: AtomicU64,
-    pub(crate) wk_ssbo_ns: AtomicU64,
-    pub(crate) wk_simg_ns: AtomicU64,
-    pub(crate) wk_dset_ns: AtomicU64,
     pub(crate) linear_clear_fill_ok: AtomicU64,
     pub(crate) linear_clear_reject_partial_ds: AtomicU64,
     pub(crate) linear_clear_reject_fmt: AtomicU64,
@@ -221,6 +190,50 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) ssbo_ptr_overlaps: Mutex<FxHashMap<(u64, u64, bool), u64>>,
     pub(crate) written_ssbo_empty_early_calls: AtomicU64,
     pub(crate) written_ssbo_empty_early_ns: AtomicU64,
+    _pad_worker: CacheLinePad,
+    // --- vk-worker-written counters ---
+    pub(crate) vk_submit_wait_ns: AtomicU64,
+    pub(crate) vk_submits: AtomicU64,
+    pub(crate) vk_submits_by_cause: [AtomicU64; SubmitCause::COUNT],
+    pub(crate) vk_batch_flushes: AtomicU64,
+    pub(crate) vk_defer_reject_cap: AtomicU64,
+    pub(crate) vk_defer_reject_ring: AtomicU64,
+    pub(crate) vk_defer_reject_pool: AtomicU64,
+    pub(crate) vk_defer_reject_writable: AtomicU64,
+    pub(crate) vk_defer_reject_force: AtomicU64,
+    pub(crate) vk_bindless_ns: AtomicU64,
+    pub(crate) vk_bindless_flushes: AtomicU64,
+    pub(crate) vk_land_ns: AtomicU64,
+    pub(crate) vk_land_calls: AtomicU64,
+    pub(crate) wk_draw_ns: AtomicU64,
+    pub(crate) wk_tex_ns: AtomicU64,
+    pub(crate) wk_surf_ns: AtomicU64,
+    pub(crate) wk_overlap_evicts: AtomicU64,
+    /// Images of targets that no free one served.
+    pub(crate) wk_surface_images_made: AtomicU64,
+    pub(crate) wk_fb_ns: AtomicU64,
+    pub(crate) wk_fb_copies: AtomicU64,
+    /// Images of copies that no free one served.
+    pub(crate) wk_copy_images_made: AtomicU64,
+    /// Copies that wait for the next draw that asks for them, and their memory, by now.
+    pub(crate) wk_copies_kept: AtomicU64,
+    pub(crate) wk_copy_bytes_kept: AtomicU64,
+    pub(crate) wk_mc_copies: AtomicU64,
+    pub(crate) wk_mc_misses: AtomicU64,
+    pub(crate) wk_mc_evicts: AtomicU64,
+    pub(crate) wk_pipe_ns: AtomicU64,
+    pub(crate) wk_desc_ns: AtomicU64,
+    pub(crate) wk_rec_ns: AtomicU64,
+    pub(crate) wk_retain_ns: AtomicU64,
+    pub(crate) wk_blit_ns: AtomicU64,
+    pub(crate) wk_pres_ns: AtomicU64,
+    pub(crate) wk_retire_ns: AtomicU64,
+    pub(crate) wk_vb_ns: AtomicU64,
+    pub(crate) wk_vb_bytes: AtomicU64,
+    pub(crate) wk_cb_ns: AtomicU64,
+    pub(crate) wk_ssbo_ns: AtomicU64,
+    pub(crate) wk_simg_ns: AtomicU64,
+    pub(crate) wk_dset_ns: AtomicU64,
 }
 
 impl Vk3dPerfAtomics {
@@ -676,5 +689,17 @@ mod tests {
             snap.format_vk_submits_by_cause(),
             "eager_phase=3 quiet_rep=2 present=2"
         );
+    }
+
+    #[test]
+    fn perf_atomics_isolate_header_back_and_worker_cache_lines() {
+        let a = Vk3dPerfAtomics::default();
+        let header = (&raw const a.timing_enabled) as usize;
+        let back = (&raw const a.draw_ns) as usize;
+        let worker = (&raw const a.wk_draw_ns) as usize;
+        assert!(back.abs_diff(header) >= 64);
+        assert!(worker.abs_diff(back) >= 64);
+        let worker_first = (&raw const a.vk_submit_wait_ns) as usize;
+        assert!(worker_first.abs_diff(back) >= 64);
     }
 }

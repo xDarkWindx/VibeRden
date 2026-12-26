@@ -513,7 +513,7 @@ fn phys_span_meta(phys_start: Option<u64>, read_usize: usize) -> (u64, u8, u64, 
     (start_pg, page_count, start_line, line_count, region_idx)
 }
 
-const CBUF_DIRECT_SLOTS: usize = 8192;
+const CBUF_DIRECT_SLOTS: usize = 16_384;
 /// Largest `robustUniformBufferAccessSizeAlignment` that Vulkan allows.
 const UBO_RANGE_ROUNDING: u64 = 256;
 const CBUF_DIRECT_MASK: usize = CBUF_DIRECT_SLOTS - 1;
@@ -564,7 +564,7 @@ pub struct CbufCacheDiag {
     pub unarm_eq_blocked: u64,
 }
 
-const CBUF_SLAB_CAPACITY: usize = 16_384;
+const CBUF_SLAB_CAPACITY: usize = 32_768;
 
 pub(crate) struct CbufReadCache {
     /// Reads past the range of a uniform descriptor give zero (`robustBufferAccess2`).
@@ -1487,18 +1487,21 @@ impl CbufReadCache {
             // before the pages are watched: a store is told of and ends the watch before it is
             // done, so that the bytes that are read here may lack it.
             let cur_non_inline = cur_non_inline.unwrap_or(global_ep);
+            let skip_streaming_region_epochs = !can_trust_epochs && entry.consecutive_misses >= 2;
             let mut region_write_epoch = if let Some(ep) = checked_reg_ep {
                 ep
-            } else if !can_trust_epochs
-                && entry.phys_region_idx.is_none()
-                && entry.consecutive_misses >= 2
-            {
+            } else if skip_streaming_region_epochs {
                 None
             } else {
                 entry.region_write_epoch_now(address, read_usize, bus)
             };
-            let mut non_inline_region_write_epoch = checked_ni_reg_ep
-                .unwrap_or_else(|| entry.non_inline_region_write_epoch_now(read_usize, bus));
+            let mut non_inline_region_write_epoch = if let Some(ep) = checked_ni_reg_ep {
+                ep
+            } else if skip_streaming_region_epochs {
+                None
+            } else {
+                entry.non_inline_region_write_epoch_now(read_usize, bus)
+            };
             // Zero-copy physical fast path when the entry's single-span mapping (full range or
             // mapped prefix + unmapped zero tail) is still valid: compares directly against
             // physical guest DRAM via `bytes_equal_physical` (skipping GMMU walks and

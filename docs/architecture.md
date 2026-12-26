@@ -820,13 +820,15 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
      passam pelo callback (Ocarina / FE / Bananza) e só 50 mil / 9,8 mil / 704 alcançam um cache;
      no FE, `Write<u32>` é 4,0% do núcleo que limita o jogo (medida do `Vibeden`). *Hipótese para a
      diferença: site recompilado depois de uma falta segue no callback com a página já quieta.*
-     Aqui é política `fastmem_fault_site=recompile|keep|by-cause`: `by-cause` mantém o site no
-     fastmem quando a falta se resolveu por transição de estado (write-watch → `Quiet`) e só
-     recompila quando a página segue sem acesso depois do acesso (`Producer`, fora da arena).
+     Aqui é política `fastmem_fault_site=recompile|keep|by-cause`: `by-cause` decide pela
+     proteção do SO antes do callback — mantém o site no fastmem em `PAGE_READONLY` e
+     `PAGE_READWRITE` (`Armed` e `Quiet`) e recompila para a `page_table` em software quando a
+     página está em `PAGE_NOACCESS` (`Producer`) ou fora da arena, mantendo stores em RAM RW
+     inline e evitando faltas de SO em páginas `Producer`.
      Manter o site troca callbacks por faltas (uma por página por rearme), então decide-se junto
      com `page_rewatch` (§7.2) no primeiro trace, com três contadores sempre ligados: escritas pelo
      callback, escritas pelo callback em página observada e faltas de write-watch. Começa em
-     `recompile`, o comportamento conhecido. *Grau: hipótese quanto a qual ganha.*
+     `keep` na política atual (`recompile` em `exact`). *Grau: hipótese quanto a qual ganha.*
    - **Uma imagem de `dynarmic` por processo:** `cpu_backend` tem fronteira `Process`. Duas
      bibliotecas carregadas juntas seriam dois tratadores globais de sinal no POSIX (o singleton
      `sig_handler` existe por imagem).

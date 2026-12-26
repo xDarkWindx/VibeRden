@@ -690,6 +690,7 @@ mod tests {
             monitor_clear: mock_monitor_clear,
             monitor_clear_processor: mock_monitor_clear_proc,
             create: noop_create,
+            create_with_page_table: None,
             destroy: noop_destroy,
             run: noop_run,
             step: noop_run,

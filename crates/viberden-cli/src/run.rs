@@ -10915,6 +10915,28 @@ fn create_dynarmic_core_opt_fastmem<E: CpuEnv>(
     // as `Vibeden` `arm_dynarmic_64.cpp:305` does.
     let fast_mode = mode == CoreExecutionMode::Fast;
     let inline_exclusives = fast_mode && fastmem_arena.is_some();
+    let fault_mode = if fastmem_arena.is_some() {
+        match fault_site_policy {
+            viberden_policy::FastmemFaultSiteMode::Keep => FastmemFaultSiteMode::Keep as u8,
+            viberden_policy::FastmemFaultSiteMode::ByCause => FastmemFaultSiteMode::ByCause as u8,
+            viberden_policy::FastmemFaultSiteMode::Recompile => {
+                if fault_site_is_default && gpu_residency_mode != GpuResidencyMode::Exact {
+                    FastmemFaultSiteMode::ByCause as u8
+                } else {
+                    FastmemFaultSiteMode::Recompile as u8
+                }
+            }
+        }
+    } else {
+        0
+    };
+    if let Some(arena) = &fastmem_arena
+        && fault_mode != FastmemFaultSiteMode::Keep as u8
+    {
+        arena
+            .enable_page_table()
+            .map_err(|err| format!("failed to enable fastmem software page table: {err}"))?;
+    }
     // Disabling `check_halt_on_memory_access` in `CoreExecutionMode::Fast` enables Dynarmic's
     // `A64GetSetElimination` + `DeadCodeElimination` passes (`opt_passes.cpp:1468`) and drops
     // per-access halt branches; omitting `HOOK_DC_OPS` lets `A64CallbackConfigPass` lower `DC ZVA`
@@ -10939,23 +10961,7 @@ fn create_dynarmic_core_opt_fastmem<E: CpuEnv>(
         enable_cycle_counting: 1,
         check_halt_on_memory_access: u8::from(!fast_mode),
         detect_misaligned_vaddr: 0,
-        fastmem_fault_site_mode: if fastmem_arena.is_some() {
-            match fault_site_policy {
-                viberden_policy::FastmemFaultSiteMode::Keep => FastmemFaultSiteMode::Keep as u8,
-                viberden_policy::FastmemFaultSiteMode::ByCause => {
-                    FastmemFaultSiteMode::ByCause as u8
-                }
-                viberden_policy::FastmemFaultSiteMode::Recompile => {
-                    if fault_site_is_default && gpu_residency_mode != GpuResidencyMode::Exact {
-                        FastmemFaultSiteMode::ByCause as u8
-                    } else {
-                        FastmemFaultSiteMode::Recompile as u8
-                    }
-                }
-            }
-        } else {
-            0
-        },
+        fastmem_fault_site_mode: fault_mode,
         config_flags: DYNARMIC_FLAG_DEFINE_UNPREDICTABLE
             | if hook_dc_ops {
                 DYNARMIC_FLAG_HOOK_DC_OPS
@@ -11080,6 +11086,13 @@ fn create_dynarmic_multicore_set<E: CpuEnv>(
             0
         };
     let mut cores = Vec::with_capacity(usize::from(core_count.max(1)));
+    if let Some(arena) = fastmem_arena
+        && fault_mode != FastmemFaultSiteMode::Keep as u8
+    {
+        arena
+            .enable_page_table()
+            .map_err(|err| format!("failed to enable fastmem software page table: {err}"))?;
+    }
     for core_id in 0..proc_count {
         let config = ViberdenCpuConfig {
             abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,

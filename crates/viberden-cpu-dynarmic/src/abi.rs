@@ -790,6 +790,13 @@ pub type CoreCreateFn = unsafe extern "C" fn(
     *const ViberdenDynarmicCallbacks,
     *mut *mut ViberdenDynarmicHandle,
 ) -> u32;
+/// `viberden_dynarmic_create_with_page_table` symbol signature (optional additive export).
+pub type CoreCreateWithPageTableFn = unsafe extern "C" fn(
+    *const ViberdenCpuConfig,
+    *const ViberdenDynarmicCallbacks,
+    *mut *mut c_void,
+    *mut *mut ViberdenDynarmicHandle,
+) -> u32;
 /// `viberden_dynarmic_destroy` symbol signature.
 pub type CoreDestroyFn = unsafe extern "C" fn(*mut ViberdenDynarmicHandle);
 /// `viberden_dynarmic_run` symbol signature.
@@ -952,6 +959,8 @@ pub struct ViberdenDynarmicVtable {
     pub monitor_clear_processor: MonitorClearProcessorFn,
     /// `viberden_dynarmic_create`.
     pub create: CoreCreateFn,
+    /// Optional `viberden_dynarmic_create_with_page_table`.
+    pub create_with_page_table: Option<CoreCreateWithPageTableFn>,
     /// `viberden_dynarmic_destroy`.
     pub destroy: CoreDestroyFn,
     /// `viberden_dynarmic_run`.

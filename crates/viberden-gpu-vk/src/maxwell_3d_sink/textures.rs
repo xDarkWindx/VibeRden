@@ -615,20 +615,29 @@ pub(super) fn validate_desc_words(
     desc_words: &[WatchedDescWord],
     bus: &mut dyn GpuMemoryBus,
 ) -> bool {
-    if desc_words.len() > 1
-        && desc_words.len() <= 32
-        && desc_words.iter().all(|w| w.1.is_some())
-    {
-        let mut pairs = [(0_u64, [0_u8; 32]); 32];
-        for (idx, &(_, phys_opt, expected_bytes)) in desc_words.iter().enumerate() {
-            if let (Some(slot), Some(pa)) = (pairs.get_mut(idx), phys_opt) {
-                *slot = (pa, expected_bytes);
-            }
+    let n = desc_words.len();
+    if n > 1 && n <= 32 && desc_words.iter().all(|w| w.1.is_some()) {
+        macro_rules! check_batch {
+            ($cap:expr) => {{
+                let mut pairs = [(0_u64, [0_u8; 32]); $cap];
+                for (idx, &(_, phys_opt, expected_bytes)) in desc_words.iter().enumerate() {
+                    if let (Some(slot), Some(pa)) = (pairs.get_mut(idx), phys_opt) {
+                        *slot = (pa, expected_bytes);
+                    }
+                }
+                if let Some(slice) = pairs.get(..n)
+                    && let Some(eq) = bus.all_physical_desc_words_equal(slice)
+                {
+                    return eq;
+                }
+            }};
         }
-        if let Some(slice) = pairs.get(..desc_words.len())
-            && let Some(eq) = bus.all_physical_desc_words_equal(slice)
-        {
-            return eq;
+        if n <= 4 {
+            check_batch!(4);
+        } else if n <= 12 {
+            check_batch!(12);
+        } else {
+            check_batch!(32);
         }
     }
     let mut raw = [0u8; 32];

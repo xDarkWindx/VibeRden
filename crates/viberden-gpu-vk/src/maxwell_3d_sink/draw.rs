@@ -1367,35 +1367,46 @@ impl VkMaxwell3dSink {
                                 }));
                         if tex_ok && desc_ok {
                             let cur_frame = self.dirty_ssbos.frame_seq();
-                            let recovered_ok = match try_recover_volatile_desc_pages(
-                                &m.desc_words,
-                                &m.tex_page_stamps,
-                                m.all_static_tex_armed,
-                                cur_armed_tex,
-                                cur_frame,
-                                &mut m.desc_arm_blocked,
-                                &mut m.desc_rearm_retry_frame,
-                                &mut self.desc_page_strikes,
-                                bus,
-                            ) {
-                                Some(DescRearmOutcome::Rearmed {
-                                    armed_epoch,
-                                    writes_seen: rearm_writes,
-                                    watched_page_stamps,
-                                }) => {
-                                    m.watched_page_stamps = watched_page_stamps;
-                                    m.watched_armed_region_epochs =
-                                        ArmedRegionEpochs::capture(bus, &m.watched_page_stamps)
-                                            .read_since(rearm_writes, bus);
-                                    m.watched_region_epochs.follow(rearm_writes, bus);
-                                    m.desc_region_epochs.follow(rearm_writes, bus);
-                                    m.armed_invalidation_epoch = armed_epoch;
-                                    m.desc_pages_volatile = false;
+                            let recovered_ok =
+                                if !same_submit
+                                    && !m.desc_arm_blocked
+                                    && cur_frame >= m.desc_rearm_retry_frame
+                                {
+                                    match try_recover_volatile_desc_pages(
+                                        &m.desc_words,
+                                        &m.tex_page_stamps,
+                                        m.all_static_tex_armed,
+                                        cur_armed_tex,
+                                        cur_frame,
+                                        &mut m.desc_arm_blocked,
+                                        &mut m.desc_rearm_retry_frame,
+                                        &mut self.desc_page_strikes,
+                                        bus,
+                                    ) {
+                                        Some(DescRearmOutcome::Rearmed {
+                                            armed_epoch,
+                                            writes_seen: rearm_writes,
+                                            watched_page_stamps,
+                                        }) => {
+                                            m.watched_page_stamps = watched_page_stamps;
+                                            m.watched_armed_region_epochs =
+                                                ArmedRegionEpochs::capture(
+                                                    bus,
+                                                    &m.watched_page_stamps,
+                                                )
+                                                .read_since(rearm_writes, bus);
+                                            m.watched_region_epochs.follow(rearm_writes, bus);
+                                            m.desc_region_epochs.follow(rearm_writes, bus);
+                                            m.armed_invalidation_epoch = armed_epoch;
+                                            m.desc_pages_volatile = false;
+                                            true
+                                        }
+                                        Some(DescRearmOutcome::Raced) => false,
+                                        Some(DescRearmOutcome::FallbackVolatile) | None => true,
+                                    }
+                                } else {
                                     true
-                                }
-                                Some(DescRearmOutcome::Raced) => false,
-                                Some(DescRearmOutcome::FallbackVolatile) | None => true,
-                            };
+                                };
                             if recovered_ok {
                                 m.global_write_epoch = cg;
                                 m.non_inline_write_epoch = cur_non_inline_tex;

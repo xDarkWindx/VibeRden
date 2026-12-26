@@ -3681,6 +3681,11 @@ impl Maxwell3dEngine {
         let mut bus = bus;
         let mut concrete_params: Option<Vec<u32>> = None;
         let mut carried_emitted = false;
+        let mut saved_draw_holders: Option<(
+            Arc<ListSlotTable>,
+            super::list_indirect::DrawListHoldersSnapshot,
+        )> = None;
+        let mut carried_releases: Vec<u16> = Vec::new();
         let mut emitted = std::mem::take(&mut self.macro_emitted_scratch);
         emitted.clear();
         if self.ampere_mode {
@@ -3702,6 +3707,7 @@ impl Maxwell3dEngine {
             if self.list_draw_front.pending()
                 && let Some(table) = self.list_slots.clone()
             {
+                let pre_snap = self.list_draw_front.snapshot_holders(&table);
                 let run_res = if let Some((_, ref snap)) = self.turing_snapshot_cache {
                     let regs = &self.regs;
                     self.list_emits_scratch.clear();
@@ -3728,12 +3734,20 @@ impl Maxwell3dEngine {
                         });
                     }
                     self.list_emits_scratch.clear();
+                    carried_releases.extend(self.list_releases_scratch.drain(..));
+                    saved_draw_holders = Some((table, pre_snap));
+                    carried_emitted = true;
+                } else {
+                    self.list_releases_scratch.clear();
+                    self.list_draw_front.discard_snapshot(
+                        pre_snap,
+                        &table,
+                        &mut self.list_releases_scratch,
+                    );
                     for &slot in &self.list_releases_scratch {
                         out.push_release_list_slot(slot);
                     }
                     self.list_releases_scratch.clear();
-                    carried_emitted = true;
-                } else {
                     let mut patched_params = params.to_vec();
                     if let Err(err) =
                         self.settle_list_draw_regs(bus.as_deref_mut(), &mut patched_params, out)
@@ -3812,6 +3826,13 @@ impl Maxwell3dEngine {
         }
 
         if emitted.is_empty() {
+            if let Some((table, snap)) = saved_draw_holders.take() {
+                self.list_draw_front
+                    .discard_snapshot(snap, &table, &mut carried_releases);
+            }
+            for slot in carried_releases {
+                out.push_release_list_slot(slot);
+            }
             self.macro_emitted_scratch = emitted;
             return Ok(());
         }
@@ -3827,6 +3848,13 @@ impl Maxwell3dEngine {
             }
             if !carried_emitted && self.list_draw_front.busy() {
                 self.prune_list_draw_front(out);
+            }
+            if let Some((table, snap)) = saved_draw_holders.take() {
+                self.list_draw_front
+                    .discard_snapshot(snap, &table, &mut carried_releases);
+            }
+            for slot in carried_releases {
+                out.push_release_list_slot(slot);
             }
             self.macro_emitted_scratch = emitted;
             return Ok(());
@@ -3965,7 +3993,13 @@ impl Maxwell3dEngine {
                     }
                 }
                 out.truncate(start_out);
-                if self.list_draw_front.busy() {
+                if let Some((table, snap)) = saved_draw_holders.take() {
+                    self.list_draw_front
+                        .restore_snapshot(snap, &table, &mut carried_releases);
+                    for slot in carried_releases {
+                        out.push_release_list_slot(slot);
+                    }
+                } else if self.list_draw_front.busy() {
                     self.prune_list_draw_front(out);
                 }
                 self.macro_emitted_scratch = emitted;
@@ -3988,6 +4022,13 @@ impl Maxwell3dEngine {
         self.macro_rt_undo_scratch = rt_undo;
         if !carried_emitted && self.list_draw_front.busy() {
             self.prune_list_draw_front(out);
+        }
+        if let Some((table, snap)) = saved_draw_holders.take() {
+            self.list_draw_front
+                .discard_snapshot(snap, &table, &mut carried_releases);
+        }
+        for slot in carried_releases {
+            out.push_release_list_slot(slot);
         }
         Ok(())
     }
@@ -11864,5 +11905,164 @@ mod tests {
         assert_send_sync::<Maxwell3dOp>();
         assert_send_sync::<Maxwell3dEngine>();
         assert_eq!(super::DEFAULT_MAX_INLINE_UPLOAD_BYTES, 4_194_304);
+    }
+
+    #[test]
+    fn carried_3d_macro_error_rollback_preserves_old_slot_and_releases_new_slot()
+    -> Result<(), MaxwellFrontError> {
+        use std::sync::Arc;
+
+        use super::super::list_indirect::{
+            DRAW_COUNT_REGISTER, DRAW_FIRST_REGISTER, ListSlotTable, placeholder,
+        };
+        use super::super::mme_turing::TuringMmeSharedContext;
+        use super::Front3dOp;
+        use viberden_hw_spec::maxwell::MaxwellEngineClass;
+        use viberden_types::{ChannelHandle, WorkSeq};
+
+        let encode_inst =
+            |end_next: bool, imm0: u16, imm1: u16, out_mthd: u8, out_emit: u8| -> [u32; 3] {
+                let mut bits = [0_u32; 3];
+                let mut put = |low: u32, count: u32, val: u32| {
+                    let mask = 1_u64.wrapping_shl(count).wrapping_sub(1);
+                    let v = (u64::from(val) & mask).wrapping_shl(low % 32);
+                    let word_idx = (low / 32) as usize;
+                    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+                    bits[word_idx] |= u32::from_le_bytes([b0, b1, b2, b3]);
+                    if word_idx < 2 {
+                        bits[word_idx.wrapping_add(1)] |= u32::from_le_bytes([b4, b5, b6, b7]);
+                    }
+                };
+                put(0, 1, u32::from(end_next));
+                for lane in 0..2_u32 {
+                    let base = lane.wrapping_mul(36);
+                    put(15_u32.wrapping_add(base), 5, 24);
+                    put(20_u32.wrapping_add(base), 5, 24);
+                    put(25_u32.wrapping_add(base), 5, 24);
+                }
+                put(30, 16, u32::from(imm0));
+                put(66, 16, u32::from(imm1));
+                put(82, 3, u32::from(out_mthd));
+                put(85, 4, u32::from(out_emit));
+                [bits[2], bits[1], bits[0]]
+            };
+
+        // Macro 0 (PC 0): writes count=load0, first=load1 (valid carried draw).
+        let ok_0 = encode_inst(false, DRAW_COUNT_REGISTER, 0, 5, 3);
+        let ok_1 = encode_inst(true, DRAW_FIRST_REGISTER, 0, 5, 3);
+        let ok_2 = encode_inst(false, 0, 0, 0, 0);
+        // Macro 1 (PC 3): writes count=load0, first=load1, then writes invalid RENDER_ENABLE_MODE (0x00FF) -> Err!
+        let fail_0 = encode_inst(false, DRAW_COUNT_REGISTER, 0, 5, 3);
+        let fail_1 = encode_inst(false, DRAW_FIRST_REGISTER, 0, 5, 3);
+        let fail_2 = encode_inst(true, maxwell3d_reg::RENDER_ENABLE_MODE, 0x00FF, 5, 6);
+        let fail_3 = encode_inst(false, 0, 0, 0, 0);
+
+        let mut ctx = TuringMmeSharedContext::default();
+        ctx.graphics_mut()
+            .write_upload_method(LOAD_MME_START_ADDRESS_RAM_POINTER, 0)
+            .unwrap();
+        ctx.graphics_mut()
+            .write_upload_method(LOAD_MME_START_ADDRESS_RAM, 0)
+            .unwrap();
+        ctx.graphics_mut()
+            .write_upload_method(LOAD_MME_START_ADDRESS_RAM, 3)
+            .unwrap();
+        ctx.graphics_mut()
+            .write_upload_method(LOAD_MME_INSTRUCTION_RAM_POINTER, 0)
+            .unwrap();
+        for inst in [ok_0, ok_1, ok_2, fail_0, fail_1, fail_2, fail_3] {
+            for word in inst {
+                ctx.graphics_mut()
+                    .write_upload_method(LOAD_MME_INSTRUCTION_RAM, word)
+                    .unwrap();
+            }
+        }
+
+        let shared = Arc::new(std::sync::Mutex::new(ctx));
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        eng.set_shared_turing_context(shared);
+        eng.ampere_mode = true;
+        eng.regs.set_shadow_control(ShadowRamControl::Track);
+        let table = Arc::new(ListSlotTable::new());
+        eng.set_list_slots(Arc::clone(&table));
+
+        let ch = ChannelHandle::from_raw_parts(1, 1).unwrap();
+        // 1) Run valid carried draw macro 0 with slot_a under Track mode.
+        let slot_a = table.acquire().expect("slot_a");
+        let mut rel = Vec::new();
+        assert!(
+            eng.prepare_list_draw(maxwell3d_reg::MACRO_REGISTERS_START, slot_a, &mut rel)?
+                .is_some()
+        );
+        let mut out_ok: Vec<Front3dOp> = Vec::new();
+        eng.finish_macro_dispatch_with_params(
+            WritePos::new(WorkSeq::new(1), 0),
+            ch,
+            maxwell3d_reg::MACRO_REGISTERS_START,
+            &[placeholder(slot_a, 0), placeholder(slot_a, 1)],
+            None,
+            &mut out_ok,
+        )?;
+        assert_eq!(eng.regs.read(DRAW_COUNT_REGISTER), placeholder(slot_a, 0));
+        assert_eq!(
+            eng.regs.read_shadow(DRAW_COUNT_REGISTER),
+            placeholder(slot_a, 0)
+        );
+        assert!(
+            eng.list_draw_front
+                .holds(DRAW_COUNT_REGISTER, placeholder(slot_a, 0))
+        );
+        assert!(
+            eng.list_draw_front
+                .holds_shadow(DRAW_COUNT_REGISTER, placeholder(slot_a, 0))
+        );
+
+        // 2) Run failing carried draw macro 1 with slot_b: must roll back regs + shadow + holders.
+        let slot_b = table.acquire().expect("slot_b");
+        rel.clear();
+        assert!(
+            eng.prepare_list_draw(maxwell3d_reg::MACRO_REGISTERS_START + 2, slot_b, &mut rel)?
+                .is_some()
+        );
+        let mut out_err: Vec<Front3dOp> = Vec::new();
+        let err = eng.finish_macro_dispatch_with_params(
+            WritePos::new(WorkSeq::new(2), 0),
+            ch,
+            maxwell3d_reg::MACRO_REGISTERS_START + 2,
+            &[placeholder(slot_b, 0), placeholder(slot_b, 1)],
+            None,
+            &mut out_err,
+        );
+        assert!(
+            err.is_err(),
+            "invalid RENDER_ENABLE_MODE 0x00FF must fail macro"
+        );
+
+        // Registers, shadow, and DrawListFront holders must all be restored to slot_a.
+        assert_eq!(eng.regs.read(DRAW_COUNT_REGISTER), placeholder(slot_a, 0));
+        assert_eq!(
+            eng.regs.read_shadow(DRAW_COUNT_REGISTER),
+            placeholder(slot_a, 0)
+        );
+        assert!(
+            eng.list_draw_front
+                .holds(DRAW_COUNT_REGISTER, placeholder(slot_a, 0))
+        );
+        assert!(
+            eng.list_draw_front
+                .holds_shadow(DRAW_COUNT_REGISTER, placeholder(slot_a, 0))
+        );
+
+        // Only slot_b should be released in `out_err`; slot_a must NEVER be released.
+        let released: Vec<u16> = out_err
+            .iter()
+            .filter_map(|op| match op {
+                Front3dOp::ReleaseListSlot { slot } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(released, vec![u16::try_from(slot_b).unwrap()]);
+        let _ = MaxwellEngineClass::Ampere3d;
+        Ok(())
     }
 }

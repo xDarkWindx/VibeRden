@@ -1059,7 +1059,9 @@ fn compute_places_ok(run: &TaggedRun, registers: &[u32]) -> bool {
         registers.get(usize::from(method)).copied().unwrap_or(0)
     };
     for (i, emit) in run.emits.iter().enumerate() {
-        if (MACRO_CODE_FIRST..=MACRO_CODE_LAST).contains(&emit.address) {
+        if emit.address >= MACRO_REGISTERS_START
+            || (MACRO_CODE_FIRST..=MACRO_CODE_LAST).contains(&emit.address)
+        {
             return false;
         }
         if !emit.tagged {
@@ -1520,6 +1522,14 @@ impl ComputeListFront {
     }
 }
 
+/// Snapshot of `DrawListFront` register and shadow holders used to roll back cleanly on a
+/// mid-macro 3D error without dropping restored slots.
+#[derive(Debug, Default)]
+pub struct DrawListHoldersSnapshot {
+    registers: Vec<Holder>,
+    shadow: Vec<Holder>,
+}
+
 /// Front-side placeholder tracker for one channel's Ampere 3D (`0xC797`) engine.
 #[derive(Debug, Default, Clone)]
 pub struct DrawListFront {
@@ -1557,6 +1567,52 @@ impl DrawListFront {
         self.shadow
             .iter()
             .any(|h| h.address == address && h.value == value)
+    }
+
+    /// Captures current `registers` and `shadow` holders, taking a temporary `front_hold` on each
+    /// so a mid-macro rollback can restore them without their slot refs ever reaching 0.
+    #[must_use]
+    pub fn snapshot_holders(&self, table: &ListSlotTable) -> DrawListHoldersSnapshot {
+        for h in self.registers.iter().chain(self.shadow.iter()) {
+            table.front_hold(placeholder_slot(h.value));
+        }
+        DrawListHoldersSnapshot {
+            registers: self.registers.clone(),
+            shadow: self.shadow.clone(),
+        }
+    }
+
+    /// Releases the temporary `front_hold`s of a snapshot after a carried 3D macro succeeds.
+    pub fn discard_snapshot(
+        &self,
+        snap: DrawListHoldersSnapshot,
+        table: &ListSlotTable,
+        releases: &mut Vec<u16>,
+    ) {
+        for h in snap.registers.into_iter().chain(snap.shadow) {
+            let slot = placeholder_slot(h.value);
+            if table.front_drop(slot) {
+                releases.push(u16::try_from(slot).unwrap_or(0));
+            }
+        }
+    }
+
+    /// Restores pre-macro holders on a mid-macro 3D error rollback, dropping only the rolled-back
+    /// holders while transferring the snapshot's live holds back into `self`.
+    pub fn restore_snapshot(
+        &mut self,
+        snap: DrawListHoldersSnapshot,
+        table: &ListSlotTable,
+        releases: &mut Vec<u16>,
+    ) {
+        for h in self.registers.drain(..).chain(self.shadow.drain(..)) {
+            let slot = placeholder_slot(h.value);
+            if table.front_drop(slot) {
+                releases.push(u16::try_from(slot).unwrap_or(0));
+            }
+        }
+        self.registers = snap.registers;
+        self.shadow = snap.shadow;
     }
 
     fn update_holder(

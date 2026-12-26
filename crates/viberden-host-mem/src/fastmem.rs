@@ -79,6 +79,42 @@ struct ArenaState {
     /// Active shared-physical views keyed by `va_start` (disjoint, aligned to
     /// `view_granularity`). Only populated in [`FastmemBackingMode::SharedPhysicalBacking`].
     mapped_views: BTreeMap<u64, MappedView>,
+    /// Single-entry cache of the last looked-up `(run_start, run_len, prot)` in `committed_pages`.
+    last_prot_run: Option<(u64, u64, VmProtect)>,
+    /// Single-entry cache of the last looked-up `(view_va, view)` in `mapped_views`.
+    last_mapped_view: Option<(u64, MappedView)>,
+}
+
+impl ArenaState {
+    #[inline]
+    fn get_prot_cached(&mut self, hp: u64) -> Option<VmProtect> {
+        if let Some((start, len, prot)) = self.last_prot_run
+            && hp >= start
+            && hp < start.saturating_add(len)
+        {
+            return Some(prot);
+        }
+        let (start, len, &prot) = self.committed_pages.get_run(hp)?;
+        self.last_prot_run = Some((start, len, prot));
+        Some(prot)
+    }
+
+    #[inline]
+    fn get_view_cached(&mut self, va: u64, gran: u64) -> Option<(u64, MappedView)> {
+        if let Some((view_va, view)) = self.last_mapped_view
+            && va >= view_va
+            && va.saturating_add(gran) <= view_va.saturating_add(view.len)
+        {
+            return Some((view_va, view));
+        }
+        let (&view_va, &view) = self.mapped_views.range(..=va).next_back()?;
+        if va.saturating_add(gran) <= view_va.saturating_add(view.len) {
+            self.last_mapped_view = Some((view_va, view));
+            Some((view_va, view))
+        } else {
+            None
+        }
+    }
 }
 
 /// Yields the views of `views` that overlap `[start, end)`, in VA order.
@@ -448,6 +484,7 @@ impl FastmemArena {
         // SAFETY: `view_ptr` is the exact base of a live view mapped via `map_section_view`.
         unsafe { ops.unmap_section_view(view_ptr, view_len_usize) }?;
         let _ = state.mapped_views.remove(&view_va);
+        state.last_mapped_view = None;
 
         if split_left || split_right {
             self.split_count.fetch_add(1, Ordering::Relaxed);
@@ -480,6 +517,7 @@ impl FastmemArena {
                     paddr_start: view.paddr_start,
                 },
             );
+            state.last_mapped_view = None;
             self.apply_subpage_protections_in_view(view_va, &left_prots)?;
         }
         if split_right {
@@ -507,6 +545,7 @@ impl FastmemArena {
                     paddr_start: right_paddr,
                 },
             );
+            state.last_mapped_view = None;
             self.apply_subpage_protections_in_view(cut_end, &right_prots)?;
         }
 
@@ -600,6 +639,7 @@ impl FastmemArena {
                 end_page.saturating_sub(start_page).saturating_add(1),
                 None,
             );
+            state.last_prot_run = None;
         }
         Ok(())
     }
@@ -675,6 +715,7 @@ impl FastmemArena {
         }
 
         state.mapped_views.insert(va_offset, view);
+        state.last_mapped_view = None;
         let (start_page, _end_page) = self.host_page_indices(va_offset, va_end);
         let mut run_start = 0_usize;
         while let Some(&prot) = page_protects.get(run_start) {
@@ -686,6 +727,7 @@ impl FastmemArena {
             let _ = state.committed_pages.assign(first, count, Some(prot));
             run_start = run_start.saturating_add(run_len.max(1));
         }
+        state.last_prot_run = None;
         Ok(())
     }
 
@@ -825,17 +867,12 @@ impl FastmemArena {
     /// by a shared view.
     #[must_use]
     pub(crate) fn mapped_paddr_for_granule(&self, va_offset: u64) -> Option<u64> {
-        let state = self.state.lock().ok()?;
-        let (&view_va, &view) = state.mapped_views.range(..=va_offset).next_back()?;
-        let view_end = view_va.saturating_add(view.len);
-        if va_offset.saturating_add(self.view_granularity) <= view_end {
-            Some(
-                view.paddr_start
-                    .saturating_add(va_offset.saturating_sub(view_va)),
-            )
-        } else {
-            None
-        }
+        let mut state = self.state.lock().ok()?;
+        let (view_va, view) = state.get_view_cached(va_offset, self.view_granularity)?;
+        Some(
+            view.paddr_start
+                .saturating_add(va_offset.saturating_sub(view_va)),
+        )
     }
 
     /// Classifies a CPU fallback access at `va_offset` against the current shared-physical view
@@ -863,20 +900,15 @@ impl FastmemArena {
             .checked_div(self.view_granularity)
             .unwrap_or(0)
             .saturating_mul(self.view_granularity);
-        let Ok(state) = self.state.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return FastmemAccessCause::Unmapped;
         };
         let mut gran_va = first_gran;
         while gran_va <= last_gran {
-            let is_mapped = state
-                .mapped_views
-                .range(..=gran_va)
-                .next_back()
-                .is_some_and(|(&view_va, &view)| {
-                    gran_va.saturating_add(self.view_granularity)
-                        <= view_va.saturating_add(view.len)
-                });
-            if !is_mapped {
+            if state
+                .get_view_cached(gran_va, self.view_granularity)
+                .is_none()
+            {
                 return FastmemAccessCause::Unmapped;
             }
             gran_va = gran_va.saturating_add(self.view_granularity);
@@ -885,7 +917,7 @@ impl FastmemArena {
         let first_hp = va_offset.checked_div(hp_bytes).unwrap_or(0);
         let last_hp = end_incl.checked_div(hp_bytes).unwrap_or(0);
         for hp in first_hp..=last_hp {
-            let prot = state.committed_pages.get(hp).unwrap_or(VmProtect::NoAccess);
+            let prot = state.get_prot_cached(hp).unwrap_or(VmProtect::NoAccess);
             let allowed = if is_write {
                 prot == VmProtect::ReadWrite
             } else {
@@ -913,6 +945,7 @@ impl FastmemArena {
             end_page.saturating_sub(start_page).saturating_add(1),
             Some(protect),
         );
+        state.last_prot_run = None;
         Ok(())
     }
 
@@ -932,6 +965,7 @@ impl FastmemArena {
             end_page.saturating_sub(start_page).saturating_add(1),
             None,
         );
+        state.last_prot_run = None;
         Ok(())
     }
 
@@ -986,6 +1020,7 @@ impl FastmemArena {
         let _ = state
             .committed_pages
             .assign(start_page, page_count, Some(protect));
+        state.last_prot_run = None;
         Ok(())
     }
 
@@ -1904,5 +1939,43 @@ mod tests {
             arena.unmap_physical_range(virt_off.saturating_add(1), hp.get()),
             Err(OsVmError::MisalignedRange { .. })
         ));
+    }
+
+    #[test]
+    fn arena_run_and_view_caches_invalidate_on_protect_and_unmap() {
+        let hp = probe_host_page_size().unwrap();
+        let alloc_gran = probe_allocation_granularity().unwrap();
+        let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2).max(hp.get().saturating_mul(4)));
+        let (_dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+        let page_sz = hp.get();
+        let gran = arena.view_granularity();
+        arena
+            .map_physical_range(0, 0, gran.saturating_mul(2), VmProtect::ReadWrite)
+            .unwrap();
+        assert_eq!(
+            arena.classify_access(0, 4, true),
+            FastmemAccessCause::Marked
+        );
+        // Second call hits cached view + prot run.
+        assert_eq!(
+            arena.classify_access(gran, 4, true),
+            FastmemAccessCause::Marked
+        );
+        // Changing protection invalidates cached prot run.
+        arena
+            .protect_range(gran, page_sz, VmProtect::ReadOnly)
+            .unwrap();
+        assert_eq!(
+            arena.classify_access(gran, 4, true),
+            FastmemAccessCause::Protected
+        );
+        // Unmapping invalidates cached view.
+        arena.unmap_physical_range(0, gran).unwrap();
+        assert_eq!(
+            arena.classify_access(0, 4, false),
+            FastmemAccessCause::Unmapped
+        );
+        assert_eq!(arena.mapped_paddr_for_granule(0), None);
+        assert_eq!(arena.mapped_paddr_for_granule(gran), Some(gran));
     }
 }

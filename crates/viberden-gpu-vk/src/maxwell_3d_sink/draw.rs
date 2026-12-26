@@ -438,9 +438,10 @@ impl VkMaxwell3dSink {
             None
         };
         let rt_zeta_matches = |m: &RtZetaMemo, gmmu_gen: u64| -> bool {
+            let mirror_epochs_match =
+                m.topology_epoch == cur_topology_for_memo && m.land_epoch == cur_land_for_memo;
             m.gmmu_gen == gmmu_gen
                 && m.host_epoch == cur_host_for_memo
-                && m.land_epoch == cur_land_for_memo
                 && m.rt_len == ctx.rts.len()
                 && m.fmt_len == ctx.formats.len()
                 && m.zeta == zeta_opt
@@ -449,7 +450,7 @@ impl VkMaxwell3dSink {
                 && m.drawn_layers == drawn_layers
                 && m.formats.get(..m.fmt_len) == Some(&ctx.formats[..])
                 && m.rts.get(..m.rt_len) == Some(&ctx.rts[..])
-                && (m.topology_epoch == cur_topology_for_memo
+                && (mirror_epochs_match
                     || m.seen_changes.is_some_and(|seen| {
                         !self.mirror.changes().any_since(seen, m.target_bounds)
                     }))
@@ -461,8 +462,11 @@ impl VkMaxwell3dSink {
                 .is_some_and(|(h, m)| *h == key_hash && rt_zeta_matches(m, gmmu_gen));
             if hit_last {
                 if let Some((_, ref mut m)) = self.last_rt_zeta {
-                    if m.topology_epoch != cur_topology_for_memo {
+                    if m.topology_epoch != cur_topology_for_memo
+                        || m.land_epoch != cur_land_for_memo
+                    {
                         m.topology_epoch = cur_topology_for_memo;
+                        m.land_epoch = cur_land_for_memo;
                         m.seen_changes = Some(self.mirror.changes().now());
                     }
                     active_write_ranges.extend_from_slice(&m.active_write_ranges);
@@ -474,8 +478,9 @@ impl VkMaxwell3dSink {
                 .is_some_and(|m| rt_zeta_matches(m, gmmu_gen))
                 && let Some(mut m) = self.rt_zeta_memo.remove(&key_hash)
             {
-                if m.topology_epoch != cur_topology_for_memo {
+                if m.topology_epoch != cur_topology_for_memo || m.land_epoch != cur_land_for_memo {
                     m.topology_epoch = cur_topology_for_memo;
+                    m.land_epoch = cur_land_for_memo;
                     m.seen_changes = Some(self.mirror.changes().now());
                 }
                 active_write_ranges.extend_from_slice(&m.active_write_ranges);

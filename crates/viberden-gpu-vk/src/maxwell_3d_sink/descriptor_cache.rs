@@ -70,6 +70,7 @@ pub(super) struct CachedStaticTexFast {
 pub(super) enum CachedResidentTexFastSource {
     Single {
         handle: Option<ImageHandle>,
+        image_id: u64,
         surface_key: ResidentSurfaceKey,
         copy_extent: Option<(u32, u32)>,
     },
@@ -85,6 +86,8 @@ pub(super) struct CachedResidentTexFast {
     pub(super) target: TexTarget,
     pub(super) topology_epoch: u64,
     pub(super) land_epoch: u64,
+    pub(super) seen_changes: Option<u64>,
+    pub(super) phys_bounds: (u64, u64),
     pub(super) dirty_on_gpu: bool,
     pub(super) region_epochs: RegionEpochs,
     pub(super) source: CachedResidentTexFastSource,

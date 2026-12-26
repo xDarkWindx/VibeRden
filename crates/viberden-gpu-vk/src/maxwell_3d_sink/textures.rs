@@ -850,14 +850,16 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                         && !tex.query_only
                         && let Some(rctx) = resident_ctx.as_deref_mut()
                         && rctx.topology_epoch != 0
-                        && let Some(fr) = fast_resident.as_ref()
+                        && let Some(fr) = fast_resident.as_mut()
                     {
-                        let epochs_valid = fr.topology_epoch == rctx.topology_epoch
-                            && if fr.dirty_on_gpu {
-                                fr.land_epoch == rctx.land_epoch
-                            } else {
-                                fr.region_epochs.is_valid(bus)
-                            };
+                        let epochs_valid = revalidate_fast_resident(
+                            fr,
+                            tex.target,
+                            rctx.topology_epoch,
+                            rctx.land_epoch,
+                            rctx.surfaces,
+                            bus,
+                        );
                         if epochs_valid && fr.target == tex.target {
                             if !fr.dirty_on_gpu {
                                 rctx.any_clean_resident_hit = true;
@@ -867,6 +869,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                     handle,
                                     surface_key,
                                     copy_extent,
+                                    ..
                                 } => {
                                     let is_feedback = ranges_overlap(
                                         &surface_key.phys_ranges,
@@ -1097,14 +1100,22 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                             .read_since(pre_decode_writes, bus)
                                     };
                                     if snap.dirty_on_gpu || !region_epochs.is_empty() {
+                                        let phys_bounds =
+                                            phys_ranges_bounds(&surface_key.phys_ranges);
                                         *fast_resident = Some(Box::new(CachedResidentTexFast {
                                             target: tex.target,
                                             topology_epoch: rctx.topology_epoch,
                                             land_epoch: rctx.land_epoch,
+                                            seen_changes: rctx
+                                                .surfaces
+                                                .changes()
+                                                .map(crate::by_address::RecentChanges::now),
+                                            phys_bounds,
                                             dirty_on_gpu: snap.dirty_on_gpu,
                                             region_epochs,
                                             source: CachedResidentTexFastSource::Single {
                                                 handle: *handle,
+                                                image_id: snap.image_id,
                                                 surface_key: surface_key.clone(),
                                                 copy_extent: None,
                                             },
@@ -1139,14 +1150,22 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                             .read_since(pre_decode_writes, bus)
                                     };
                                     if snap.dirty_on_gpu || !region_epochs.is_empty() {
+                                        let phys_bounds =
+                                            phys_ranges_bounds(&surface_key.phys_ranges);
                                         *fast_resident = Some(Box::new(CachedResidentTexFast {
                                             target: tex.target,
                                             topology_epoch: rctx.topology_epoch,
                                             land_epoch: rctx.land_epoch,
+                                            seen_changes: rctx
+                                                .surfaces
+                                                .changes()
+                                                .map(crate::by_address::RecentChanges::now),
+                                            phys_bounds,
                                             dirty_on_gpu: snap.dirty_on_gpu,
                                             region_epochs,
                                             source: CachedResidentTexFastSource::Single {
                                                 handle: *handle,
+                                                image_id: snap.image_id,
                                                 surface_key: surface_key.clone(),
                                                 copy_extent: *copy_extent,
                                             },
@@ -1178,10 +1197,30 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                 // Cache dirty-on-GPU mip chains / cubemaps directly on the TIC slot
                                 // so IBL/bloom draws bypass per-draw mip layout + snapshot scans.
                                 if !rctx.any_clean_resident_hit && guest_levels.is_empty() {
+                                    let mut min_p = u64::MAX;
+                                    let mut max_p = 0u64;
+                                    for slice in mips.iter() {
+                                        let (lo, hi) =
+                                            phys_ranges_bounds(&slice.surface.phys_ranges);
+                                        if lo < hi {
+                                            min_p = min_p.min(lo);
+                                            max_p = max_p.max(hi);
+                                        }
+                                    }
+                                    let phys_bounds = if min_p < max_p {
+                                        (min_p, max_p)
+                                    } else {
+                                        (0, 0)
+                                    };
                                     *fast_resident = Some(Box::new(CachedResidentTexFast {
                                         target: tex.target,
                                         topology_epoch: rctx.topology_epoch,
                                         land_epoch: rctx.land_epoch,
+                                        seen_changes: rctx
+                                            .surfaces
+                                            .changes()
+                                            .map(crate::by_address::RecentChanges::now),
+                                        phys_bounds,
                                         dirty_on_gpu: true,
                                         region_epochs: RegionEpochs::None,
                                         source: CachedResidentTexFastSource::MipChain {
@@ -1776,4 +1815,183 @@ pub(super) fn compute_sampled_buffer_tex_masks(
         }
     }
     (vs, tcs, tes, gs, fs)
+}
+
+fn phys_ranges_bounds(ranges: &[(u64, u64)]) -> (u64, u64) {
+    let mut min_p = u64::MAX;
+    let mut max_p = 0u64;
+    for &(s, l) in ranges {
+        if l > 0 {
+            min_p = min_p.min(s);
+            max_p = max_p.max(s.saturating_add(l));
+        }
+    }
+    if min_p < max_p {
+        (min_p, max_p)
+    } else {
+        (0, 0)
+    }
+}
+
+fn revalidate_fast_resident(
+    fr: &mut CachedResidentTexFast,
+    target: TexTarget,
+    topology_epoch: u64,
+    land_epoch: u64,
+    surfaces: Surfaces<'_, '_>,
+    bus: &dyn GpuMemoryBus,
+) -> bool {
+    if !fr.dirty_on_gpu && !fr.region_epochs.is_valid(bus) {
+        return false;
+    }
+    if fr.topology_epoch == topology_epoch && (!fr.dirty_on_gpu || fr.land_epoch == land_epoch) {
+        return true;
+    }
+    if fr.target != target {
+        return false;
+    }
+    let changes_clear = fr
+        .seen_changes
+        .zip(surfaces.changes())
+        .is_some_and(|(seen, changes)| !changes.any_since(seen, fr.phys_bounds));
+    let revalidated = if changes_clear {
+        true
+    } else if fr.topology_epoch == topology_epoch {
+        match &fr.source {
+            CachedResidentTexFastSource::Single {
+                handle,
+                image_id,
+                surface_key,
+                ..
+            } => surfaces.get(surface_key).is_some_and(|snap| {
+                snap.image_id == *image_id
+                    && (handle.is_none() || snap.handle == *handle)
+                    && snap.dirty_on_gpu == fr.dirty_on_gpu
+            }),
+            CachedResidentTexFastSource::MipChain { mips, .. } => mips.iter().all(|slice| {
+                surfaces.get(&slice.surface).is_some_and(|snap| {
+                    snap.dirty_on_gpu && (slice.handle.is_none() || snap.handle == slice.handle)
+                })
+            }),
+        }
+    } else {
+        false
+    };
+    if revalidated {
+        fr.topology_epoch = topology_epoch;
+        fr.land_epoch = land_epoch;
+        fr.seen_changes = surfaces.changes().map(crate::by_address::RecentChanges::now);
+    }
+    revalidated
+}
+
+#[cfg(test)]
+mod fast_resident_tests {
+    use super::*;
+    use crate::maxwell_3d::ResidentSurfaceSnapshot;
+    use crate::maxwell_3d_sink::surface_mirror::SurfaceMirror;
+    use crate::maxwell_3d_state::Maxwell3dSampleCount;
+    use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfaceLayout};
+
+    struct DummyBus;
+    impl viberden_gpu_core::maxwell::GpuMemoryReader for DummyBus {
+        fn read_gpu(&mut self, _va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+    }
+    impl GpuMemoryBus for DummyBus {
+        fn write_gpu(&mut self, _va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn gpu_ticks(&self) -> u64 {
+            0
+        }
+    }
+
+    fn make_snap(id: u64, phys: u64, dirty: bool) -> ResidentSurfaceSnapshot {
+        ResidentSurfaceSnapshot {
+            handle: None,
+            key: ResidentSurfaceKey {
+                phys_ranges: Arc::from([(phys, 0x1000)]),
+                width: 16,
+                height: 16,
+                depth: 1,
+                array_layers: 1,
+                bpp_bytes: 4,
+                canonical_format: vk::Format::R8G8B8A8_UNORM,
+                layout: ResidentSurfaceLayout::Linear { pitch_bytes: 64 },
+                is_depth_stencil: false,
+                is_3d: false,
+                sample_count: Maxwell3dSampleCount::S1,
+                zeta_guest_format: None,
+            },
+            image_id: id,
+            base_format: vk::Format::R8G8B8A8_UNORM,
+            supports_storage: true,
+            dirty_on_gpu: dirty,
+            region_write_epoch: None,
+            page_stamps: Arc::from([]),
+            footprint_bytes: 0x1000,
+            last_used_seq: 0,
+        }
+    }
+
+    #[test]
+    fn fast_resident_survives_unrelated_landing_and_invalidates_on_own_landing() {
+        let mut mirror = SurfaceMirror::default();
+        let tex_snap = make_snap(1, 0x10_000, true);
+        let other_snap = make_snap(2, 0x80_000, true);
+        mirror.update(vec![tex_snap.clone(), other_snap], &[]);
+        let mut fr = CachedResidentTexFast {
+            target: TexTarget::Color2D,
+            topology_epoch: 10,
+            land_epoch: 5,
+            seen_changes: Some(mirror.changes().now()),
+            phys_bounds: phys_ranges_bounds(&tex_snap.key.phys_ranges),
+            dirty_on_gpu: true,
+            region_epochs: RegionEpochs::None,
+            source: CachedResidentTexFastSource::Single {
+                handle: None,
+                image_id: 1,
+                surface_key: tex_snap.key.clone(),
+                copy_extent: None,
+            },
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            view_type: vk::ImageViewType::TYPE_2D,
+            sample_grid: None,
+            normalized_coords: true,
+            guest_ranges: Arc::from([]),
+        };
+
+        // Unrelated surface landing bumps land_epoch (and even topology_epoch): fast_resident stays valid.
+        mirror.update(vec![make_snap(2, 0x80_000, false)], &[]);
+        let list_after_other = mirror.list();
+        assert!(revalidate_fast_resident(
+            &mut fr,
+            TexTarget::Color2D,
+            11,
+            6,
+            mirror.surfaces(&list_after_other),
+            &DummyBus,
+        ));
+        assert_eq!(fr.topology_epoch, 11);
+        assert_eq!(fr.land_epoch, 6);
+
+        // Landing the cached surface itself MUST invalidate fast_resident.
+        mirror.update(vec![make_snap(1, 0x10_000, false)], &[]);
+        let list_after_self = mirror.list();
+        assert!(!revalidate_fast_resident(
+            &mut fr,
+            TexTarget::Color2D,
+            11,
+            7,
+            mirror.surfaces(&list_after_self),
+            &DummyBus,
+        ));
+    }
 }

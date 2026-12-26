@@ -216,6 +216,11 @@ impl<'l, 'm> Surfaces<'l, 'm> {
         self.mirror.is_some()
     }
 
+    /// The mirror's recent change log when this view matches the live mirror.
+    pub(super) fn changes(self) -> Option<&'m RecentChanges> {
+        self.mirror.map(SurfaceMirror::changes)
+    }
+
     pub(super) fn get(self, key: &ResidentSurfaceKey) -> Option<&'l ResidentSurfaceSnapshot> {
         match self.mirror {
             Some(mirror) => self.list.get(*mirror.by_key.get(key)?),

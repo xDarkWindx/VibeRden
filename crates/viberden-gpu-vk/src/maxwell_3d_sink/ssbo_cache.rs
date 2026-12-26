@@ -49,7 +49,7 @@ pub(super) fn record_ssbo_bind_range_cap_hit(
 const SSBO_HOT_PAGE_STRIKE_THRESHOLD: u8 = 2;
 const SSBO_MAX_HOT_PAGES_PER_ENTRY: usize = 2048;
 const SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS: u16 = 1024;
-const SSBO_MRU_SLOTS: usize = 4;
+const SSBO_MRU_SLOTS: usize = 16;
 /// Longest window that joining may create. Its pages stay far below what `ArmedRegionEpochs` can
 /// track, so a joined window is still validated by region and not page by page.
 const SSBO_MAX_JOINED_BYTES: u64 = 4 * MAX_SSBO_BIND_RANGE;
@@ -311,7 +311,7 @@ pub(super) struct SsboContentEntry {
     recently_landed_pages: Vec<PageIndex>,
     /// Per-submit fast validation stamp:
     /// `(submit_seq, gmmu, host, armed, global, dirty_ssbo_gen)`.
-    last_validated_fast: (u64, Option<u64>, Option<u64>, Option<u64>, Option<u64>, u64),
+    last_validated_fast: (u64, Option<u64>, Option<u64>, Option<u64>, Option<u64>, u64, u64),
     last_used: u64,
 }
 
@@ -455,6 +455,7 @@ impl SsboContentEntry {
         self.hot_non_inline_write_epoch = 0;
         self.hot_inline_hit_gen = 0;
         self.hot_checked_submit_seq = 0;
+        self.last_validated_fast = (0, None, None, None, None, 0, 0);
     }
 }
 
@@ -489,6 +490,37 @@ impl Default for SsboContentCache {
             retired: Vec::new(),
             owing: Vec::new(),
             command_seq: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SsboEpochSnapshot {
+    gmmu_raw: Option<u64>,
+    host_raw: Option<u64>,
+    gmmu_eff: Option<u64>,
+    host_eff: Option<u64>,
+    armed: Option<u64>,
+    global: Option<u64>,
+    dirty_ssbo_gen: u64,
+    has_pending_overlays: bool,
+}
+
+impl SsboEpochSnapshot {
+    #[inline]
+    pub(super) fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
+        let gmmu_raw = bus.gmmu_mapping_generation();
+        let host_raw = bus.host_mapping_epoch();
+        let (gmmu_eff, host_eff) = effective_mapping_epochs(bus);
+        Self {
+            gmmu_raw,
+            host_raw,
+            gmmu_eff,
+            host_eff,
+            armed: bus.armed_invalidation_epoch(),
+            global: bus.global_write_epoch(),
+            dirty_ssbo_gen: dirty_ssbos.mutation_gen(),
+            has_pending_overlays: dirty_ssbos.has_pending_overlays.load(Ordering::Acquire),
         }
     }
 }
@@ -1575,7 +1607,7 @@ impl SsboContentCache {
             let owes = self.dirty_ssbos.owes_memory(content_id);
             if let Some(entry) = self.window_of(entry_base, content_id) {
                 entry.gpu_dirty &= owes;
-                entry.last_validated_fast = (0, None, None, None, None, 0);
+                entry.last_validated_fast = (0, None, None, None, None, 0, 0);
                 if landed_regions.is_empty() {
                     entry.region_epochs = ArmedRegionEpochs::NONE;
                 } else {
@@ -1626,6 +1658,7 @@ impl SsboContentCache {
         entry.region_epochs = ArmedRegionEpochs::NONE;
         entry.armed_invalidation_epoch = None;
         entry.hot_checked_submit_seq = 0;
+        entry.last_validated_fast = (0, None, None, None, None, 0, 0);
         if spans.is_empty() {
             return Ok(());
         }
@@ -1802,11 +1835,39 @@ impl SsboContentCache {
         perf: Option<&Vk3dPerfAtomics>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(SsboBytes, bool), GpuExecError> {
+        self.get_or_probe_for_access_with_epochs(
+            aligned_base,
+            reach,
+            min_offset_align,
+            need_host_cached,
+            None,
+            dirty_surfaces,
+            perf,
+            bus,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "range-shared SSBO cache lookup needs alignment, access mode, optional pre-captured epochs, dirty-surface guard, perf atomics, and memory bus"
+    )]
+    pub(super) fn get_or_probe_for_access_with_epochs(
+        &mut self,
+        aligned_base: u64,
+        reach: BindingReach,
+        min_offset_align: u64,
+        need_host_cached: bool,
+        epochs: Option<SsboEpochSnapshot>,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        perf: Option<&Vk3dPerfAtomics>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(SsboBytes, bool), GpuExecError> {
         let (mut bytes, cap_hit) = self.get_or_probe_window(
             aligned_base,
             reach,
             min_offset_align,
             need_host_cached,
+            epochs,
             dirty_surfaces,
             perf,
             bus,
@@ -1832,12 +1893,15 @@ impl SsboContentCache {
         reach: BindingReach,
         min_offset_align: u64,
         need_host_cached: bool,
+        epochs: Option<SsboEpochSnapshot>,
         dirty_surfaces: Option<&DirtySurfaceIndex>,
         perf: Option<&Vk3dPerfAtomics>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(SsboBytes, bool), GpuExecError> {
         let min_bytes = reach.needed;
-        self.sync_landed_ssbos(bus);
+        if epochs.is_none() {
+            self.sync_landed_ssbos(bus);
+        }
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
         let retain_host_bytes = self.retain_host_bytes;
@@ -1852,17 +1916,41 @@ impl SsboContentCache {
             let base = GpuVAddr::new(entry_base);
             let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(u64::MAX);
             let len = ByteLen::new(entry_len_u64);
-            let (cur_gmmu_opt, cur_host) = if entry.cap_hit {
-                effective_mapping_epochs(bus)
-            } else {
-                (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
-            };
-            let cur_armed_fast = bus.armed_invalidation_epoch();
-            let cur_global_fast = bus.global_write_epoch();
-            let cur_dirty_ssbo_gen = self.dirty_ssbos.mutation_gen();
+            let (cur_gmmu_opt, cur_host, cur_armed_fast, cur_global_fast, cur_dirty_ssbo_gen, maybe_overlays) =
+                if let Some(ep) = epochs {
+                    let (g, h) = if entry.cap_hit {
+                        (ep.gmmu_eff, ep.host_eff)
+                    } else {
+                        (ep.gmmu_raw, ep.host_raw)
+                    };
+                    (
+                        g,
+                        h,
+                        ep.armed,
+                        ep.global,
+                        ep.dirty_ssbo_gen,
+                        ep.has_pending_overlays,
+                    )
+                } else {
+                    let (g, h) = if entry.cap_hit {
+                        effective_mapping_epochs(bus)
+                    } else {
+                        (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+                    };
+                    (
+                        g,
+                        h,
+                        bus.armed_invalidation_epoch(),
+                        bus.global_write_epoch(),
+                        self.dirty_ssbos.mutation_gen(),
+                        self.dirty_ssbos.has_pending_overlays.load(Ordering::Acquire),
+                    )
+                };
+            let hot_checked_this_submit =
+                entry.hot_pages.is_empty() || entry.hot_checked_submit_seq == self.submit_seq;
             let can_use_fast_stamp = cur_gmmu_opt.is_some()
                 && cur_global_fast.is_some()
-                && entry.hot_pages.is_empty()
+                && hot_checked_this_submit
                 && (!entry.page_stamps.is_empty() || cur_armed_fast.is_none());
             let fast_stamp = (
                 self.submit_seq,
@@ -1871,12 +1959,13 @@ impl SsboContentCache {
                 cur_armed_fast,
                 cur_global_fast,
                 cur_dirty_ssbo_gen,
+                self.hot_inline_hit_gen,
             );
             if can_use_fast_stamp
                 && entry.last_validated_fast == fast_stamp
                 && !entry.left_out.overlaps(&asked)
                 && (!need_host_cached || entry.host_cached)
-                && !self.dirty_ssbos.has_pending_overlays_for(entry.content_id)
+                && (!maybe_overlays || !self.dirty_ssbos.has_pending_overlays_for(entry.content_id))
             {
                 entry.last_used = seq;
                 self.hits = self.hits.saturating_add(1);
@@ -1940,8 +2029,14 @@ impl SsboContentCache {
                         if let Some(p) = perf {
                             p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                         }
-                        if !self.dirty_ssbos.has_pending_overlays_for(cid) {
-                            if can_use_fast_stamp {
+                        if !maybe_overlays || !self.dirty_ssbos.has_pending_overlays_for(cid) {
+                            if cur_gmmu_opt.is_some()
+                                && cur_global_fast.is_some()
+                                && (entry.hot_pages.is_empty()
+                                    || (entry.hot_checked_submit_seq == self.submit_seq
+                                        && Some(entry.hot_global_write_epoch) == cur_global_fast))
+                                && (!entry.page_stamps.is_empty() || cur_armed_fast.is_none())
+                            {
                                 entry.last_validated_fast = fast_stamp;
                             }
                             return Ok((entry.to_ssbo_bytes(rel_off, avail_len), cap));
@@ -1967,6 +2062,7 @@ impl SsboContentCache {
                         reach,
                         min_offset_align,
                         need_host_cached,
+                        None,
                         dirty_surfaces,
                         perf,
                         bus,
@@ -2032,7 +2128,15 @@ impl SsboContentCache {
                 if need_hot {
                     drop(out_sb);
                     self.refresh_hot_pages_if_needed(entry_base, &asked, dirty_surfaces, bus);
-                    if let Some(e) = self.entries.get(&entry_base) {
+                    if let Some(e) = self.entries.get_mut(&entry_base) {
+                        if cur_gmmu_opt.is_some()
+                            && cur_global_fast.is_some()
+                            && e.hot_checked_submit_seq == self.submit_seq
+                            && Some(e.hot_global_write_epoch) == cur_global_fast
+                            && (!e.page_stamps.is_empty() || cur_armed_fast.is_none())
+                        {
+                            e.last_validated_fast = fast_stamp;
+                        }
                         out_sb = e.to_ssbo_bytes(rel_off, avail_len);
                     } else {
                         return Err(GpuExecError::InvalidSurface("ssbo_hot_refresh_missing"));
@@ -2685,7 +2789,7 @@ impl SsboContentCache {
                 hot_inline_hit_gen: 0,
                 hot_checked_submit_seq: 0,
                 recently_landed_pages: Vec::new(),
-                last_validated_fast: (0, None, None, None, None, 0),
+                last_validated_fast: (0, None, None, None, None, 0, 0),
                 last_used: seq,
             },
         );
@@ -2860,7 +2964,7 @@ mod ssbo_fastpath_tests {
             hot_inline_hit_gen: 0,
             hot_checked_submit_seq: cache.submit_seq,
             recently_landed_pages: Vec::new(),
-            last_validated_fast: (0, None, None, None, None, 0),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);
@@ -4741,5 +4845,36 @@ mod hot_page_tests {
         // A CPU write bumps write/page epochs so the cached stamp no longer matches.
         window.bus.cpu_write(3, 0xFE);
         assert_ne!(stamp_before.4, window.bus.global_write_epoch());
+    }
+
+    #[test]
+    fn hot_page_entry_hits_fast_stamp_and_invalidates_on_inline_hit_gen_or_submit() {
+        let mut window = Window::new(false);
+        for step in 1..=SSBO_HOT_PAGE_STRIKE_THRESHOLD {
+            window.submit(&[(3, step)]);
+        }
+        assert_eq!(window.hot_pages(), 1);
+        window.draw();
+        let s1 = window.cache.entries.get(&VA).unwrap().last_validated_fast;
+        assert_eq!(s1.0, window.cache.submit_seq);
+        assert_eq!(s1.6, window.cache.hot_inline_hit_gen);
+        // Same-submit lookup with unchanged epochs hits fast stamp without re-reading page 3.
+        let reads_before = window.bus.reads[3];
+        window.draw();
+        assert_eq!(window.bus.reads[3], reads_before);
+        // Bumping `hot_inline_hit_gen` invalidates `fast_stamp`.
+        window.cache.hot_inline_hit_gen = window.cache.hot_inline_hit_gen.wrapping_add(1);
+        window.draw();
+        assert_eq!(
+            window.cache.entries.get(&VA).unwrap().last_validated_fast.6,
+            window.cache.hot_inline_hit_gen
+        );
+        // Advancing `submit_seq` invalidates `fast_stamp`.
+        window.cache.on_submit_boundary();
+        window.draw();
+        assert_eq!(
+            window.cache.entries.get(&VA).unwrap().last_validated_fast.0,
+            window.cache.submit_seq
+        );
     }
 }

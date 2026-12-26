@@ -6,7 +6,7 @@ use viberden_shader::{ShaderStage, SsboBinding};
 use viberden_types::{ByteLen, GpuVAddr};
 
 use super::pointer_tables::TableMemories;
-use super::ssbo_cache::{BindingReach, SsboContentCache};
+use super::ssbo_cache::{BindingReach, SsboContentCache, SsboEpochSnapshot};
 use super::ssbos::{LocatedSsbo, SsboWritebackEntry, StageSsboAcc, locate_ssbo, mapped_or_null};
 use crate::kepler_compute_sink::{
     FetchedComputeSsbos, coalesce_overlapping_compute_ssbos_resident,
@@ -105,13 +105,25 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
     ) -> Result<(), GpuExecError> {
         let align_mask = u64::from(self.align).saturating_sub(1);
         let mut tables = TableMemories::default();
+        let mut cached_cb_slot: Option<(u32, &[u8])> = None;
+        lookup.cache.sync_landed_ssbos(bus);
+        let mut ssbo_epochs = SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos);
         for ssbo in self.bindings {
-            let cbuf_bytes = self
-                .cbufs
-                .iter()
-                .find(|(st, slot, _)| *st == ShaderStage::Compute && *slot == ssbo.cbuf_binding)
-                .map(|(_, _, data)| data.as_ref())
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
+            let cbuf_bytes = match cached_cb_slot {
+                Some((s, bytes)) if s == ssbo.cbuf_binding => bytes,
+                _ => {
+                    let found = self
+                        .cbufs
+                        .iter()
+                        .find(|(st, slot, _)| {
+                            *st == ShaderStage::Compute && *slot == ssbo.cbuf_binding
+                        })
+                        .map(|(_, _, data)| data.as_ref())
+                        .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
+                    cached_cb_slot = Some((ssbo.cbuf_binding, found));
+                    found
+                }
+            };
             let align = u64::from(self.align);
             let buffer =
                 match locate_ssbo(ssbo, self.bindings, cbuf_bytes, align, &mut tables, bus)? {
@@ -135,15 +147,20 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 .ok_or(SIZE_OVERFLOW)?
                 .max(4);
             let min_aligned = (min_bytes.saturating_add(3)) & !3;
-            let probed = lookup.cache.get_or_probe_for_access(
+            let misses_before = lookup.cache.misses;
+            let probed = lookup.cache.get_or_probe_for_access_with_epochs(
                 aligned_base,
                 buffer.reach(sub_offset, min_bytes),
                 u64::from(self.align),
                 ssbo.writable,
+                Some(ssbo_epochs),
                 Some(lookup.dirty_surfaces),
                 Some(lookup.perf),
                 bus,
             );
+            if lookup.cache.misses != misses_before {
+                ssbo_epochs = SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos);
+            }
             let Some((mut bytes, cap_hit)) =
                 mapped_or_null(probed, ssbo, aligned_base, bus, Some(lookup.perf))?
             else {

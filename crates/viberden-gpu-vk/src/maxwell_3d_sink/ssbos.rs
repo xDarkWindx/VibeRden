@@ -12,7 +12,7 @@ use viberden_types::{ByteLen, GpuVAddr};
 
 use super::pointer_tables::{TableMemories, TableMemory};
 use super::ranges::{gpu_ranges_alias, sorted_end_ranges_overlap};
-use super::ssbo_cache::{BindingReach, SsboContentCache};
+use super::ssbo_cache::{BindingReach, SsboContentCache, SsboEpochSnapshot};
 use super::worker::{OptionalDrawStages, OwnedSharedSsboGroup};
 use super::written_ssbos::{WrittenRange, add_written_range};
 use crate::maxwell_3d::Vk3dPerfAtomics;
@@ -755,6 +755,12 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
     let mut cached_rt_bank: u32 = u32::MAX;
     let mut cached_rt_bytes = [0u8; NativeRootTables::SIZE_BYTES];
     let mut cached_cb_slot: Option<(u32, &[u8])> = None;
+    let mut ssbo_epochs = if let Some(cache) = content_cache.as_deref_mut() {
+        cache.sync_landed_ssbos(bus);
+        Some(SsboEpochSnapshot::capture(bus, &cache.dirty_ssbos))
+    } else {
+        None
+    };
     for ssbo in ssbos {
         let mut locate =
             |cbuf: &[u8]| locate_ssbo(ssbo, ssbos, cbuf, align_u64, &mut tables, &mut *bus);
@@ -817,16 +823,23 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
             .max(4);
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
         let probed = match content_cache.as_deref_mut() {
-            Some(cache) if !ssbo.writable || acc.keep_writes_on_gpu => cache
-                .get_or_probe_for_access(
+            Some(cache) if !ssbo.writable || acc.keep_writes_on_gpu => {
+                let misses_before = cache.misses;
+                let res = cache.get_or_probe_for_access_with_epochs(
                     aligned_base,
                     buffer.reach(sub_offset, min_bytes),
                     align_u64,
                     ssbo.writable,
+                    ssbo_epochs,
                     dirty_surfaces,
                     perf,
                     bus,
-                ),
+                );
+                if cache.misses != misses_before {
+                    ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &cache.dirty_ssbos));
+                }
+                res
+            }
             _ => {
                 if ssbo.writable
                     && let Some(p) = perf

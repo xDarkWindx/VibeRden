@@ -191,13 +191,9 @@ impl VkMaxwell3dSink {
             );
         } else {
             if !added.whole_page_registered && !added.new_phys.is_empty() {
-                // Extends the existing exact owner without bumping global write epochs when no RO
-                // stamp is invalidated.
-                bus.advance_gpu_image_producer_work_seq(
-                    producer,
-                    added.new_phys.as_slice(),
-                    work_seq,
-                )?;
+                // Newly written exact sub-report bytes must be marked as producer-owned so
+                // HostMemory and sibling watches track them before work_seq advances.
+                bus.mark_gpu_image_producer_ranges(producer, added.new_phys.as_slice(), work_seq)?;
             }
             if self.zpass_reports.should_advance_work_seq(
                 page,
@@ -205,11 +201,17 @@ impl VkMaxwell3dSink {
                 added.landing.is_some(),
                 self.dirty_ssbo_surface_overlap_gen,
             ) {
-                let fallback = [(frame, PAGE_BYTES)];
                 if added.whole_page_registered {
-                    bus.advance_gpu_image_producer_work_seq(producer, &fallback, work_seq)?;
+                    let whole = [(frame, PAGE_BYTES)];
+                    bus.advance_gpu_image_producer_work_seq(producer, &whole, work_seq)?;
                 } else {
-                    let all = added.landing.as_deref().unwrap_or(&fallback);
+                    let owned;
+                    let all: &[(u64, u64)] = if let Some(landing) = added.landing.as_deref() {
+                        landing
+                    } else {
+                        owned = self.dirty_ssbos.exact_phys_ranges_of(page);
+                        owned.as_deref().unwrap_or(&[])
+                    };
                     let rest = others(all, added.new_phys.as_slice());
                     if !rest.is_empty() {
                         bus.advance_gpu_image_producer_work_seq(producer, &rest, work_seq)?;

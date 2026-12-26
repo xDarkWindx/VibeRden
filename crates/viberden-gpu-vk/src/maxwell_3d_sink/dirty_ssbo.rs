@@ -729,6 +729,12 @@ impl DirtySsboIndex {
         self.whole_page_report_count.load(Ordering::Acquire) != 0
     }
 
+    pub(super) fn exact_phys_ranges_of(&self, content_id: u64) -> Option<Arc<[(u64, u64)]>> {
+        self.records()
+            .get(content_id)
+            .map(|rec| Arc::clone(rec.exact_phys_ranges()))
+    }
+
     pub(super) fn set_whole_page_report(&self, content_id: u64, enabled: bool) {
         let mut guard = self.records();
         if guard.set_whole_page_registered(content_id, enabled) {

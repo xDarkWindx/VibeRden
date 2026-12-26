@@ -1000,6 +1000,7 @@ impl VkMaxwell3dSink {
                 content_id: dst_cid,
                 start: dst_rel_off,
                 end: dst_rel_off.saturating_add(copy_bytes),
+                write_bounded: true,
             }],
             &mut early_copies,
             bus,

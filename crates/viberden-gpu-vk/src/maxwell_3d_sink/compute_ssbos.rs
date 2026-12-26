@@ -20,8 +20,8 @@ const SIZE_OVERFLOW: GpuExecError = GpuExecError::InvalidSurface("maxwell3d_ssbo
 /// that too replaces windows; the limit only keeps a defect from becoming an endless loop.
 const SPARE_PASSES: usize = 8;
 
-/// A window that the dispatch writes: `(binding, window base, content id, offset, written bytes)`.
-pub(super) type WrittenWindow = (u32, u64, u64, usize, usize);
+/// A window that the dispatch writes: `(binding, window base, content id, offset, written bytes, bounded)`.
+pub(super) type WrittenWindow = (u32, u64, u64, usize, usize, bool);
 
 /// Guest memory that a dispatch reads or writes as the texels of a buffer image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,10 +185,11 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
             if ssbo.writable {
                 let sub_usize = usize::try_from(sub_offset).map_err(|_| SIZE_OVERFLOW)?;
                 let logical_avail = phys_len.saturating_sub(sub_offset);
-                let proven_len = ssbo
+                let resolved_extent = ssbo
                     .write_extent
-                    .resolve_bytes(self.cta_thread_dim, self.cta_raster_dim)
-                    .map_or(logical_avail, |reach| reach.min(logical_avail));
+                    .resolve_bytes(self.cta_thread_dim, self.cta_raster_dim);
+                let write_bounded = resolved_extent.is_some();
+                let proven_len = resolved_extent.map_or(logical_avail, |reach| reach.min(logical_avail));
                 acc.dirty_spans
                     .push((guest_va, guest_va.saturating_add(proven_len)));
                 let upload_logical = if bytes.content_id == 0 {
@@ -200,6 +201,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                         bytes.content_id,
                         sub_usize,
                         usize::try_from(proven_len).map_err(|_| SIZE_OVERFLOW)?,
+                        write_bounded,
                     );
                     if let Some(slot) = written.iter_mut().find(|w| w.0 == ssbo.binding) {
                         *slot = window;
@@ -294,7 +296,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         if texels.writable {
             acc.dirty_spans.push((texels.address, end));
             let base = start.saturating_sub(offset);
-            written.push((texels.binding, base, bytes.content_id, 0, texels_len));
+            written.push((texels.binding, base, bytes.content_id, 0, texels_len, true));
             acc.writebacks.push(SsboWritebackEntry {
                 binding: texels.binding,
                 guest_va: GpuVAddr::new(texels.address),

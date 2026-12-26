@@ -218,6 +218,9 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) compute_ptr8_diff: AtomicU64,
     pub(crate) first_pa_4096x113: AtomicU64,
     pub(crate) first_pa_draw_fd200: AtomicU64,
+    pub(crate) ssbo_ptr_overlaps: Mutex<FxHashMap<(u64, u64, bool), u64>>,
+    pub(crate) written_ssbo_empty_early_calls: AtomicU64,
+    pub(crate) written_ssbo_empty_early_ns: AtomicU64,
 }
 
 impl Vk3dPerfAtomics {
@@ -269,6 +272,32 @@ impl Vk3dPerfAtomics {
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items.truncate(max);
+        items
+    }
+
+    pub(crate) fn record_ssbo_ptr_overlap(&self, rel_off: u64, dirty_len: u64, bounded: bool) {
+        let mut map = self
+            .ssbo_ptr_overlaps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = (rel_off, dirty_len, bounded);
+        if let Some(count) = map.get_mut(&key) {
+            *count = count.saturating_add(1);
+        } else if map.len() < 64 {
+            map.insert(key, 1);
+        }
+    }
+
+    pub(crate) fn top_ssbo_ptr_overlaps(&self, max: usize) -> Vec<((u64, u64, bool), u64)> {
+        let mut items: Vec<((u64, u64, bool), u64)> = self
+            .ssbo_ptr_overlaps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(&k, &v)| (k, v))
             .collect();
         items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         items.truncate(max);
@@ -443,6 +472,10 @@ impl Vk3dPerfAtomics {
             compute_ptr8_diff: self.compute_ptr8_diff.load(Ordering::Relaxed),
             first_pa_4096x113: self.first_pa_4096x113.load(Ordering::Relaxed),
             first_pa_draw_fd200: self.first_pa_draw_fd200.load(Ordering::Relaxed),
+            written_ssbo_empty_early_calls: self
+                .written_ssbo_empty_early_calls
+                .load(Ordering::Relaxed),
+            written_ssbo_empty_early_ns: self.written_ssbo_empty_early_ns.load(Ordering::Relaxed),
         }
     }
 }
@@ -600,6 +633,8 @@ pub struct Vk3dPerfSnapshot {
     pub compute_ptr8_diff: u64,
     pub first_pa_4096x113: u64,
     pub first_pa_draw_fd200: u64,
+    pub written_ssbo_empty_early_calls: u64,
+    pub written_ssbo_empty_early_ns: u64,
 }
 
 impl Vk3dPerfSnapshot {

@@ -915,17 +915,30 @@ impl DirtySsboIndex {
 
     /// Adds bytes on `pages`, which the record holds already. Returns `None` when they landed. The
     /// caller tells the number of the write.
+    pub(super) fn add_exact_dirty_span_bounded(
+        &self,
+        content_id: u64,
+        pages: (u64, u64),
+        exact_span: (u64, u64),
+        write_bounded: bool,
+    ) -> Option<AddedSpans> {
+        let mut guard = self.records();
+        let rec = guard.get_mut(content_id)?;
+        if !spans::covers(rec.dirty_spans(), pages) {
+            return None;
+        }
+        rec.write_bounded &= write_bounded;
+        self.add_to_record(&mut guard, content_id, &[], &[exact_span], &[])
+    }
+
+    #[cfg(test)]
     pub(super) fn add_exact_dirty_span(
         &self,
         content_id: u64,
         pages: (u64, u64),
         exact_span: (u64, u64),
     ) -> Option<AddedSpans> {
-        let mut guard = self.records();
-        if !spans::covers(guard.get(content_id)?.dirty_spans(), pages) {
-            return None;
-        }
-        self.add_to_record(&mut guard, content_id, &[], &[exact_span], &[])
+        self.add_exact_dirty_span_bounded(content_id, pages, exact_span, true)
     }
 
     /// Returns `None` without a record of that buffer.
@@ -1077,6 +1090,31 @@ impl DirtySsboIndex {
         add_exact_spans: &[(u64, u64)],
         add_segments: &[(u64, u64, u64)],
     ) -> AddedSpans {
+        self.insert_dirty_spans_bounded(
+            entry_base,
+            content_id,
+            write_seq,
+            add_spans,
+            add_exact_spans,
+            add_segments,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records dirty page spans, exact byte spans, segments, and whether write extent was proven bounded"
+    )]
+    pub(super) fn insert_dirty_spans_bounded(
+        &self,
+        entry_base: u64,
+        content_id: u64,
+        write_seq: u64,
+        add_spans: &[(u64, u64)],
+        add_exact_spans: &[(u64, u64)],
+        add_segments: &[(u64, u64, u64)],
+        write_bounded: bool,
+    ) -> AddedSpans {
         let mut guard = self.records();
         for &(s, e) in add_spans {
             if e > s {
@@ -1096,6 +1134,7 @@ impl DirtySsboIndex {
         }
         if let Some(rec) = guard.get_mut(content_id) {
             rec.written_again(write_seq);
+            rec.write_bounded &= write_bounded;
         }
         if let Some(added) = self.add_to_record(
             &mut guard,
@@ -1107,7 +1146,8 @@ impl DirtySsboIndex {
             return added;
         }
         let buffer = (entry_base, content_id, write_seq);
-        let record = DirtySsboRecord::new(buffer, add_spans, add_exact_spans, add_segments);
+        let mut record = DirtySsboRecord::new(buffer, add_spans, add_exact_spans, add_segments);
+        record.write_bounded = write_bounded;
         let held = record.held();
         let new_phys = Arc::clone(record.exact_phys_ranges());
         guard.insert(record);

@@ -1031,6 +1031,7 @@ impl VkMaxwell3dSink {
                 content_id,
                 start: rel_off,
                 end: rel_off.saturating_add(footprint),
+                write_bounded: true,
             }],
             &mut early_copies,
             bus,

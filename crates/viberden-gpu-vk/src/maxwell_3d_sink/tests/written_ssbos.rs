@@ -362,6 +362,7 @@ fn what_came_back_before_a_write_does_not_count_as_that_write() {
         content_id,
         start,
         end: start + 4,
+        write_bounded: true,
     }];
     sink.register_written_ssbos(&written, &mut Vec::new(), &mut bus)
         .unwrap();
@@ -454,6 +455,7 @@ fn a_window_that_no_write_was_registered_for_owes_nothing() {
             content_id,
             start,
             end: start + 4,
+            write_bounded: true,
         }];
         sink.register_written_ssbos(&written, &mut Vec::new(), bus)
             .unwrap();
@@ -645,6 +647,7 @@ fn a_write_without_usual_readers_tells_its_number_and_asks_for_no_copy() {
         content_id: window.content_id,
         start,
         end: start + 4,
+        write_bounded: true,
     }];
     let mut copies = Vec::new();
     sink.register_written_ssbos(&written, &mut copies, &mut bus)
@@ -714,6 +717,7 @@ fn a_write_while_an_early_copy_lands_gives_each_byte_its_number_once() {
         content_id: id,
         start: start + 0x800,
         end: start + PAGE + 4,
+        write_bounded: true,
     }];
     sink.register_written_ssbos(&written, &mut Vec::new(), &mut bus)
         .unwrap();
@@ -823,6 +827,7 @@ fn reading_one_piece_of_a_buffer_leaves_the_others_on_the_gpu() {
         content_id: entry.content_id,
         start,
         end: start + 0x4_0000,
+        write_bounded: true,
     }];
     let mut copies = Vec::new();
     sink.register_written_ssbos(&written, &mut copies, &mut bus)
@@ -849,6 +854,7 @@ fn pieces_that_are_read_are_found_from_either_side() {
             content_id: 1,
             start,
             end,
+            write_bounded: true,
         })
     };
     for others in [0, 100] {
@@ -1052,6 +1058,7 @@ fn a_surface_behind_the_buffers_of_a_window_cuts_all_of_them_at_one_address() {
             content_id: 5,
             start: 0x340,
             end: 0x800,
+            write_bounded: true,
         }]
     );
 }
@@ -1072,6 +1079,7 @@ fn written_ranges_of_one_window_join_where_they_touch() {
         content_id,
         start,
         end,
+        write_bounded: true,
     };
     add_written_range(&mut ranges, 0x1000, 5, 0x100, 0x100);
     add_written_range(&mut ranges, 0x1000, 5, 0x80, 0);

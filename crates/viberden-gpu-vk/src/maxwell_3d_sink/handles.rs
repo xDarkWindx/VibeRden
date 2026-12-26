@@ -581,6 +581,23 @@ impl VkMaxwell3dLandHandle {
     ) -> Result<LandedSsbos, GpuExecError> {
         let start = Instant::now();
         let taken = self.dirty_ssbos.take_overlapping_exact_phys(phys_ranges);
+        if by == "gpu read(ssbo_ptr)"
+            && let Some(&(pa, len)) = phys_ranges.first()
+        {
+            let read_end = pa.saturating_add(len);
+            for rec in &taken.records {
+                for &(e_start, e_len) in rec.exact_phys_ranges().iter() {
+                    let e_end = e_start.saturating_add(e_len);
+                    if pa < e_end && e_start < read_end {
+                        self.perf.record_ssbo_ptr_overlap(
+                            pa.saturating_sub(e_start),
+                            e_len,
+                            rec.write_bounded,
+                        );
+                    }
+                }
+            }
+        }
         let written = taken.written();
         let landed = self.readback_dirty_ssbo_records(taken, false);
         self.count_buffer_landing(by, phys_ranges, written, start);

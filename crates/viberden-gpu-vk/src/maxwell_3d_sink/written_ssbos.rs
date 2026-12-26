@@ -4,6 +4,7 @@
 //! reads that memory finds out that the GPU has it.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_policy::ReadbackEagerMode;
@@ -12,7 +13,7 @@ use viberden_types::{ByteLen, GpuVAddr, WorkSeq};
 use super::VkMaxwell3dSink;
 use super::dirty_records::PIECE_BYTES;
 use super::dirty_ssbo::{EarlyLandWriteSeqStatus, ssbo_producer_id};
-use crate::maxwell_3d::{EarlyCopy, SsboPart};
+use crate::maxwell_3d::{EarlyCopy, SsboPart, Vk3dPerfAtomics};
 use crate::spans;
 
 const PAGE_MASK: u64 = 0xFFF;
@@ -24,6 +25,7 @@ pub(super) struct WrittenRange {
     pub(super) content_id: u64,
     pub(super) start: u64,
     pub(super) end: u64,
+    pub(super) write_bounded: bool,
 }
 
 /// Adds `len` bytes at `offset` of a window, joined to a range of the same window that they touch.
@@ -33,6 +35,18 @@ pub(super) fn add_written_range(
     content_id: u64,
     offset: u64,
     len: u64,
+) {
+    add_written_range_bounded(ranges, entry_base, content_id, offset, len, true);
+}
+
+/// Like [`add_written_range`], recording whether the write extent was proven bounded.
+pub(super) fn add_written_range_bounded(
+    ranges: &mut Vec<WrittenRange>,
+    entry_base: u64,
+    content_id: u64,
+    offset: u64,
+    len: u64,
+    write_bounded: bool,
 ) {
     if len == 0 {
         return;
@@ -44,12 +58,14 @@ pub(super) fn add_written_range(
     {
         known.start = known.start.min(offset);
         known.end = known.end.max(end);
+        known.write_bounded &= write_bounded;
     } else {
         ranges.push(WrittenRange {
             entry_base,
             content_id,
             start: offset,
             end,
+            write_bounded,
         });
     }
 }
@@ -189,20 +205,42 @@ impl VkMaxwell3dSink {
             first.saturating_sub(entry_base),
             last.saturating_sub(entry_base).min(entry_len),
         );
-        let missing = match self.unregistered(content_id, pages, exact) {
+        let missing = match self.unregistered(content_id, pages, exact, range.write_bounded) {
             Unregistered::Pages(missing) => missing,
             Unregistered::Bytes(phys) => {
                 if phys.is_empty() && early.is_none() {
                     (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
                     return Ok(());
                 }
+                let is_empty_early =
+                    phys.is_empty() && early.as_ref().is_some_and(|e| e.spans.is_empty());
+                let t_empty_early = if is_empty_early {
+                    self.perf
+                        .written_ssbo_empty_early_calls
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.perf.start_timer()
+                } else {
+                    None
+                };
                 let number = self.number_registered_write(content_id, pages, &phys, bus)?;
                 if let Some(number) = number {
                     if let Some(early) = early {
                         early.ask(content_id, number.get());
                     }
+                    if is_empty_early {
+                        Vk3dPerfAtomics::add_ns_opt(
+                            &self.perf.written_ssbo_empty_early_ns,
+                            t_empty_early,
+                        );
+                    }
                     (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
                     return Ok(());
+                }
+                if is_empty_early {
+                    Vk3dPerfAtomics::add_ns_opt(
+                        &self.perf.written_ssbo_empty_early_ns,
+                        t_empty_early,
+                    );
                 }
                 vec![pages]
             }
@@ -228,13 +266,14 @@ impl VkMaxwell3dSink {
         }
         // The index knows the bytes before memory traps on them: an access that traps looks for
         // them there.
-        let added = self.dirty_ssbos.insert_dirty_spans(
+        let added = self.dirty_ssbos.insert_dirty_spans_bounded(
             entry_base,
             content_id,
             write_seq.get(),
             &missing,
             &[exact],
             &segments,
+            range.write_bounded,
         );
         (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
         // Only these bytes: something else that is on the same page may be read and watched as if
@@ -265,6 +304,7 @@ impl VkMaxwell3dSink {
         content_id: u64,
         pages: (u64, u64),
         exact: (u64, u64),
+        write_bounded: bool,
     ) -> Unregistered {
         if self.local_dirty_ssbo_gen != self.dirty_ssbos.inval_gen() {
             self.forget_dirty_ssbo_copies(self.dirty_ssbos.inval_gen());
@@ -282,7 +322,12 @@ impl VkMaxwell3dSink {
         if !missing.is_empty() {
             return Unregistered::Pages(missing);
         }
-        let added = (self.dirty_ssbos).add_exact_dirty_span(content_id, pages, exact);
+        let added = (self.dirty_ssbos).add_exact_dirty_span_bounded(
+            content_id,
+            pages,
+            exact,
+            write_bounded,
+        );
         let Some(added) = added else {
             // It landed in between.
             return Unregistered::Pages(vec![pages]);

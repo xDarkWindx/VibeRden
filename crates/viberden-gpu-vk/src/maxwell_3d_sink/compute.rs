@@ -23,7 +23,7 @@ use super::texture_watch::watch_before_read;
 use super::textures::{ResidentTexLookupCtx, tic_dirty_overlap_phys_ranges};
 use super::tic::TicDecodedData;
 use super::worker::{ActiveSessionKey, COMPUTE_REQ_BATCH_XFER, OptimisticSurfaceSync, WorkerMsg};
-use super::written_ssbos::add_written_range;
+use super::written_ssbos::add_written_range_bounded;
 use crate::kepler_compute_sink::{
     ComputeMipAssembleReq, ComputeStorageImageReq, ComputeTextureSource, DrawnTexture,
     DrawnTextureImage,
@@ -537,6 +537,7 @@ impl VkMaxwell3dSink {
                             meta.content_id,
                             meta.sub_offset,
                             g_dirty_len,
+                            !g.dirty_spans.is_empty(),
                         );
                     } else {
                         resident_rw_meta.push((
@@ -545,6 +546,7 @@ impl VkMaxwell3dSink {
                             meta.content_id,
                             meta.sub_offset,
                             g_dirty_len,
+                            !g.dirty_spans.is_empty(),
                         ));
                     }
                 }
@@ -1118,15 +1120,16 @@ impl VkMaxwell3dSink {
                     dirty_len,
                     ..
                 } = *slice
-                && let Some(&(_, entry_base, _, _, _)) =
+                && let Some(&(_, entry_base, _, _, _, write_bounded)) =
                     resident_rw_meta.iter().find(|m| m.0 == binding)
             {
-                add_written_range(
+                add_written_range_bounded(
                     &mut dirty_rw_targets,
                     entry_base,
                     content_id,
                     buf_offset.saturating_add(sub_offset as u64),
                     dirty_len as u64,
+                    write_bounded,
                 );
             }
         }
@@ -1138,22 +1141,24 @@ impl VkMaxwell3dSink {
                     let sub = u64::try_from(meta.sub_offset).unwrap_or(0);
                     let wr_off = meta.buf_offset.saturating_add(sub);
                     let wr_len = (meta.span_len as u64).saturating_sub(sub);
-                    add_written_range(
+                    add_written_range_bounded(
                         &mut dirty_rw_targets,
                         meta.entry_base,
                         meta.content_id,
                         wr_off,
                         wr_len,
+                        false,
                     );
                 } else {
                     for &(rel_off, span_len) in &g.dirty_spans {
                         let wr_off = meta.buf_offset.saturating_add(rel_off as u64);
-                        add_written_range(
+                        add_written_range_bounded(
                             &mut dirty_rw_targets,
                             meta.entry_base,
                             meta.content_id,
                             wr_off,
                             span_len as u64,
+                            true,
                         );
                     }
                 }
@@ -1316,7 +1321,7 @@ impl VkMaxwell3dSink {
                 for (_, bytes) in &diff.spans {
                     wb_ssbo_bytes = wb_ssbo_bytes.saturating_add(bytes.len() as u64);
                 }
-                if let Some(&(_, aligned_base, content_id, _, _)) =
+                if let Some(&(_, aligned_base, content_id, _, _, _)) =
                     resident_rw_meta.iter().find(|m| m.0 == diff.binding)
                 {
                     self.ssbo_content_cache.apply_gpu_writeback_spans(

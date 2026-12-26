@@ -4865,6 +4865,7 @@ struct CliGpuExecDiagnostics {
     /// Drawn images that had to go through guest memory to be sampled, the most frequent first.
     image_landings: Vec<(String, u64)>,
     rblit_shapes: Vec<(String, u64)>,
+    ssbo_ptr_overlaps: Vec<((u64, u64, bool), u64)>,
     zpass_narrowed: u64,
     zpass_narrow_counts: (u64, u64, u64),
     cbuf_diag: viberden_gpu_vk::CbufCacheDiag,
@@ -5003,6 +5004,7 @@ impl CliGpuExecDiagnostics {
             sink_3d.last_failed_shader_dump_error().map(str::to_owned);
         self.image_landings = sink_3d.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
         self.rblit_shapes = sink_3d.rblit_shapes(8);
+        self.ssbo_ptr_overlaps = sink_3d.ssbo_ptr_overlaps(8);
         self.zpass_narrowed = sink_3d.zpass_narrowed();
         self.zpass_narrow_counts = sink_3d.zpass_narrow_counts();
         self.cbuf_diag = sink_3d.cbuf_diag();
@@ -19327,6 +19329,23 @@ fn finish_run_session_artifacts(
                 vk_perf.ssbo_rb_early_absent,
                 vk_perf.first_pa_4096x113,
                 vk_perf.first_pa_draw_fd200,
+            ))?;
+        }
+        if !summary.gpu_exec_diag.ssbo_ptr_overlaps.is_empty() {
+            let mut parts = String::new();
+            for &((off, len, bnd), count) in &summary.gpu_exec_diag.ssbo_ptr_overlaps {
+                if !parts.is_empty() {
+                    parts.push(' ');
+                }
+                parts.push_str(&format!("{count}x(off={off:#x},len={len:#x},bnd={bnd})"));
+            }
+            writer.write_config_line(&format!("[Stop] ssbo_ptr_overlap_diag: {parts}"))?;
+        }
+        if vk_perf.written_ssbo_empty_early_calls > 0 {
+            writer.write_config_line(&format!(
+                "[Stop] written_ssbo_diag: empty_early_calls={} empty_early_ms={:.2}",
+                vk_perf.written_ssbo_empty_early_calls,
+                (vk_perf.written_ssbo_empty_early_ns as f64) / 1_000_000.0,
             ))?;
         }
         let lc_total = vk_perf

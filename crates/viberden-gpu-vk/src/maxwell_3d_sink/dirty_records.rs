@@ -49,6 +49,8 @@ pub(super) struct DirtySsboRecord {
     parts_taken: u32,
     /// `true` while `HostMemory` tracks the full 4 KiB page for this ZPass report owner.
     pub(super) whole_page_registered: bool,
+    /// `true` while every registered write overlapping this record had a proven bounded extent.
+    pub(super) write_bounded: bool,
 }
 
 /// The parts of `segments` on `spans` of the window.
@@ -85,6 +87,7 @@ impl DirtySsboRecord {
             pending_overlays: Vec::new(),
             parts_taken: 0,
             whole_page_registered: false,
+            write_bounded: true,
         };
         record.extend(spans, exact_spans, segments);
         record
@@ -100,6 +103,7 @@ impl DirtySsboRecord {
         );
         part.block_overlays = self.block_overlays;
         part.parts_taken = self.parts_taken;
+        part.write_bounded = self.write_bounded;
         part.pending_overlays = (self.pending_overlays.iter())
             .flat_map(|(offset, bytes)| {
                 let end = offset.saturating_add(bytes.len() as u64);

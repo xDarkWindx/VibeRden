@@ -921,6 +921,12 @@ impl VkMaxwell3dSink {
         self.perf.top_rblit_shapes(count)
     }
 
+    /// Top `(rel_off, dirty_len, bounded)` overlaps for `gpu read(ssbo_ptr)` buffer landings.
+    #[must_use]
+    pub fn ssbo_ptr_overlaps(&self, count: usize) -> Vec<((u64, u64, bool), u64)> {
+        self.perf.top_ssbo_ptr_overlaps(count)
+    }
+
     /// The most frequent reasons to send drawn images through guest memory: what asked for it, the
     /// surfaces that were there and how often it happened.
     #[must_use]
@@ -1089,6 +1095,7 @@ impl VkMaxwell3dSink {
                         content_id: bytes.content_id,
                         start: dst_offset,
                         end: dst_offset.saturating_add(byte_len),
+                        write_bounded: true,
                     }],
                     &mut early_copies,
                     bus,

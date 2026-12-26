@@ -238,6 +238,10 @@ impl ArmedRegionEpochs {
         self.0.is_empty()
     }
 
+    pub(super) fn append_unique_regions(&self, out: &mut Vec<(usize, u64)>) -> bool {
+        self.0.append_unique_regions(out)
+    }
+
     #[inline]
     pub(super) fn is_valid(&self, bus: &dyn GpuMemoryBus) -> bool {
         match &self.0 {

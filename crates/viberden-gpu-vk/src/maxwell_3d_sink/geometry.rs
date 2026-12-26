@@ -17,7 +17,7 @@ use super::worker::{WorkerDrawKind, compute_stream_attr_ends};
 use crate::cache_budget::CacheBudget;
 use crate::maxwell_3d::{
     MaxIndexScan, Maxwell3dIndexType, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
-    ResidentSsboUpdate, stream_max_attr_end,
+    ResidentSsboUpdate, Vk3dPerfAtomics, stream_max_attr_end,
 };
 use crate::maxwell_3d_state::ListRestart;
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
@@ -211,6 +211,69 @@ pub(super) struct GeomBufferEntry {
     max_index_cache: FxHashMap<(u64, u64, u8, bool), Option<u32>>,
 }
 
+const DRAW_VB_MEMO_CAP: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct DrawVbMemoStream {
+    binding: u32,
+    gpu_va: u64,
+    stream_limit: u64,
+    stride: u32,
+    is_instance: bool,
+    attr_end: u64,
+    cid: u64,
+    rel_off: u64,
+    entry_len: u64,
+}
+
+struct DrawVbMemoEntry {
+    streams: Box<[DrawVbMemoStream]>,
+    geom_cache_gen: u64,
+    gmmu_gen: u64,
+    host_epoch: Option<u64>,
+    va_min: u64,
+    va_max: u64,
+    all_armed: bool,
+    global_write_epoch: u64,
+    armed_invalidation_epoch: Option<u64>,
+    region_epochs: ArmedRegionEpochs,
+}
+
+#[derive(Default)]
+pub(super) struct DrawVbMemoTable {
+    last: Option<(u64, DrawVbMemoEntry)>,
+    map: FxHashMap<u64, DrawVbMemoEntry>,
+}
+
+impl DrawVbMemoTable {
+    fn get_mut(&mut self, hash: u64) -> Option<&mut DrawVbMemoEntry> {
+        if self.last.as_ref().is_some_and(|(h, _)| *h == hash) {
+            return self.last.as_mut().map(|(_, e)| e);
+        }
+        if let Some(entry) = self.map.remove(&hash) {
+            if let Some((old_hash, old_entry)) = self.last.replace((hash, entry)) {
+                if self.map.len() >= DRAW_VB_MEMO_CAP {
+                    self.map.clear();
+                }
+                self.map.insert(old_hash, old_entry);
+            }
+            return self.last.as_mut().map(|(_, e)| e);
+        }
+        None
+    }
+
+    fn insert(&mut self, hash: u64, entry: DrawVbMemoEntry) {
+        if let Some((old_hash, old_entry)) = self.last.replace((hash, entry))
+            && old_hash != hash
+        {
+            if self.map.len() >= DRAW_VB_MEMO_CAP {
+                self.map.clear();
+            }
+            self.map.insert(old_hash, old_entry);
+        }
+    }
+}
+
 pub(super) struct GeomBufferCache {
     pub(super) slab: Vec<Option<GeomBufferEntry>>,
     pub(super) free_slots: Vec<usize>,
@@ -238,6 +301,7 @@ pub(super) struct GeomBufferCache {
     pub(super) mutation_gen: u64,
     pub(super) vb_memo: Box<[Option<VbBindMemo>; 32]>,
     pub(super) ib_memo: Option<IbBindMemo>,
+    pub(super) draw_vb_memo: DrawVbMemoTable,
     pub(super) pending_updates: Vec<ResidentSsboUpdate>,
     pub(super) pinned_draw_cids: Vec<u64>,
     pub(super) deferred_evictions: Vec<u64>,
@@ -262,6 +326,7 @@ impl Default for GeomBufferCache {
             mutation_gen: 1,
             vb_memo: Box::new(std::array::from_fn(|_| None)),
             ib_memo: None,
+            draw_vb_memo: DrawVbMemoTable::default(),
             pending_updates: Vec::new(),
             pinned_draw_cids: Vec::new(),
             deferred_evictions: Vec::new(),
@@ -1417,9 +1482,45 @@ pub(super) fn fetch_draw_vertex_buffers(
     Ok(vertex_buffers)
 }
 
+fn hash_draw_vb_memo_key(
+    vertex_layout: &Maxwell3dVertexLayout,
+    attr_ends: &[u64; 32],
+    cmd: &Maxwell3dDrawSnapshot,
+    stream_idx_by_binding: &[u8; 32],
+) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::resident_surfaces::FxHasher::default();
+    vertex_layout.streams.len().hash(&mut h);
+    for stream_layout in &vertex_layout.streams {
+        let binding_usize = usize::try_from(stream_layout.binding).ok()?;
+        let stream = stream_idx_by_binding
+            .get(binding_usize)
+            .copied()
+            .filter(|&i| i != u8::MAX)
+            .and_then(|i| cmd.vertex_streams.get(usize::from(i)))
+            .or_else(|| {
+                cmd.vertex_streams
+                    .iter()
+                    .find(|s| u32::from(s.index) == stream_layout.binding)
+            })?;
+        let attr_end = attr_ends
+            .get(binding_usize)
+            .copied()
+            .or_else(|| stream_max_attr_end(vertex_layout, stream_layout.binding))?;
+        let is_instance = matches!(stream_layout.input_rate, Maxwell3dVertexInputRate::Instance);
+        stream_layout.binding.hash(&mut h);
+        stream.gpu_va.get().hash(&mut h);
+        stream.range.len().get().hash(&mut h);
+        stream_layout.stride.hash(&mut h);
+        is_instance.hash(&mut h);
+        attr_end.hash(&mut h);
+    }
+    Some(h.finish())
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "populates recycled vertex buffer scratch vectors using precomputed attr ends and per-slot bind memo"
+    reason = "populates recycled vertex buffer scratch vectors using precomputed attr ends and draw/per-slot bind memos"
 )]
 pub(super) fn fetch_draw_vertex_buffers_cached_into(
     vertex_layout: &Maxwell3dVertexLayout,
@@ -1432,6 +1533,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
     geom_cache: &mut GeomBufferCache,
     ssbo_cache: &mut SsboContentCache,
     allow_resident: bool,
+    perf: Option<&Vk3dPerfAtomics>,
     bus: &mut dyn GpuMemoryBus,
     vertex_buffers: &mut Vec<(u32, Vec<u8>)>,
     resident_vbs: &mut Vec<(u32, u64, u64, u64)>,
@@ -1458,6 +1560,120 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
             *slot = i_u8;
         }
     }
+    let memo_hash = if allow_resident
+        && let (Some(cur_gmmu), Some(cur_global)) = (epochs.gmmu, epochs.global)
+        && let Some(h) = hash_draw_vb_memo_key(vertex_layout, attr_ends, cmd, &stream_idx_by_binding)
+    {
+        let cache_gen = geom_cache.mutation_gen;
+        let hit_data: Option<Vec<(u32, u64, u64, u64)>> =
+            if let Some(m) = geom_cache.draw_vb_memo.get_mut(h)
+                && m.geom_cache_gen == cache_gen
+                && m.gmmu_gen == cur_gmmu
+                && m.host_epoch == epochs.host
+                && (m.all_armed || epochs.armed.is_none())
+                && m.streams.len() == vertex_layout.streams.len()
+            {
+                let mut exact = true;
+                let mut tmp: Vec<(u32, u64, u64, u64)> = Vec::with_capacity(m.streams.len());
+                for (saved, stream_layout) in m.streams.iter().zip(vertex_layout.streams.iter()) {
+                    let binding_usize = usize::try_from(stream_layout.binding).ok();
+                    let stream = binding_usize
+                        .and_then(|b| stream_idx_by_binding.get(b).copied())
+                        .filter(|&i| i != u8::MAX)
+                        .and_then(|i| cmd.vertex_streams.get(usize::from(i)))
+                        .or_else(|| {
+                            cmd.vertex_streams
+                                .iter()
+                                .find(|s| u32::from(s.index) == stream_layout.binding)
+                        });
+                    let Some(stream) = stream else {
+                        exact = false;
+                        break;
+                    };
+                    let attr_end = binding_usize
+                        .and_then(|b| attr_ends.get(b).copied())
+                        .or_else(|| stream_max_attr_end(vertex_layout, stream_layout.binding))
+                        .unwrap_or(0);
+                    let is_instance =
+                        matches!(stream_layout.input_rate, Maxwell3dVertexInputRate::Instance);
+                    let stream_limit = stream.range.len().get();
+                    if saved.binding != stream_layout.binding
+                        || saved.gpu_va != stream.gpu_va.get()
+                        || saved.stream_limit != stream_limit
+                        || saved.stride != stream_layout.stride
+                        || saved.is_instance != is_instance
+                        || saved.attr_end != attr_end
+                    {
+                        exact = false;
+                        break;
+                    }
+                    let elements = if is_instance {
+                        instance_end
+                    } else {
+                        vertex_end
+                    };
+                    let needed = elements
+                        .saturating_sub(1)
+                        .saturating_mul(u64::from(stream_layout.stride))
+                        .saturating_add(attr_end)
+                        .max(1)
+                        .min(stream_limit);
+                    if saved.rel_off.saturating_add(needed) > saved.entry_len {
+                        exact = false;
+                        break;
+                    }
+                    tmp.push((saved.binding, saved.cid, saved.rel_off, needed));
+                }
+                let dirty_overlap = exact
+                    && has_dirty_ssbos
+                    && epochs.may_overlap_dirty_ssbo(m.va_min, m.va_max.saturating_sub(m.va_min))
+                    && m.streams.iter().zip(tmp.iter()).any(|(s, &(_, _, _, len))| {
+                        geom_cache.dirty_ssbos.overlaps_va(s.gpu_va, len)
+                    });
+                let coherent = exact
+                    && !dirty_overlap
+                    && (m.global_write_epoch == cur_global
+                        || (m.all_armed
+                            && m.armed_invalidation_epoch.is_some()
+                            && m.armed_invalidation_epoch == epochs.armed)
+                        || (!m.region_epochs.is_empty() && m.region_epochs.is_valid(bus)));
+                if coherent {
+                    if m.global_write_epoch != cur_global {
+                        m.global_write_epoch = cur_global;
+                        if m.all_armed && m.armed_invalidation_epoch.is_some() {
+                            m.armed_invalidation_epoch = epochs.armed;
+                        }
+                    }
+                    Some(tmp)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        if let Some(items) = hit_data {
+            for item in items {
+                geom_cache.pin_draw_cid(item.1);
+                resident_vbs.push(item);
+            }
+            if let Some(p) = perf {
+                p.geom_memo_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+        if let Some(p) = perf {
+            p.geom_memo_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(h)
+    } else {
+        None
+    };
+    let mut memo_eligible = memo_hash.is_some();
+    let mut memo_streams: Vec<DrawVbMemoStream> = if memo_eligible {
+        Vec::with_capacity(vertex_layout.streams.len())
+    } else {
+        Vec::new()
+    };
     for stream_layout in &vertex_layout.streams {
         let binding_usize = usize::try_from(stream_layout.binding).ok();
         let stream = binding_usize
@@ -1481,17 +1697,20 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                 GpuExecError::InvalidSurface("maxwell3d_vertex_attribute_overflow"),
             )?
         };
-        let elements = match stream_layout.input_rate {
-            Maxwell3dVertexInputRate::Vertex => vertex_end,
-            Maxwell3dVertexInputRate::Instance => instance_end,
+        let is_instance = matches!(stream_layout.input_rate, Maxwell3dVertexInputRate::Instance);
+        let elements = if is_instance {
+            instance_end
+        } else {
+            vertex_end
         };
+        let stream_limit = stream.range.len().get();
         let needed = elements
             .saturating_sub(1)
             .saturating_mul(u64::from(stream_layout.stride))
             .saturating_add(attr_end)
             // Vulkan rejects empty vertex buffers.
             .max(1);
-        let len = needed.min(stream.range.len().get());
+        let len = needed.min(stream_limit);
         if allow_resident {
             let stream_va = stream.gpu_va.get();
             let may_overlap_dirty = has_dirty_ssbos
@@ -1501,6 +1720,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                 && let Some((cid, rel_off)) =
                     ssbo_cache.try_bind_dirty_ssbo_as_vb(stream_va, len, dirty_surfaces, bus)
             {
+                memo_eligible = false;
                 resident_vbs.push((stream_layout.binding, cid, rel_off, len));
                 continue;
             }
@@ -1509,6 +1729,26 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                 && let Some((cid, rel_off)) =
                     geom_cache.try_get_vb_memo(b, stream_va, len, epochs, bus)
             {
+                if memo_eligible {
+                    if let Some(m) = geom_cache.vb_memo.get(b).and_then(Option::as_ref)
+                        && m.content_id == cid
+                        && m.hot_submit_seq.is_none()
+                    {
+                        memo_streams.push(DrawVbMemoStream {
+                            binding: stream_layout.binding,
+                            gpu_va: stream_va,
+                            stream_limit,
+                            stride: stream_layout.stride,
+                            is_instance,
+                            attr_end,
+                            cid,
+                            rel_off,
+                            entry_len: m.entry_len,
+                        });
+                    } else {
+                        memo_eligible = false;
+                    }
+                }
                 resident_vbs.push((stream_layout.binding, cid, rel_off, len));
                 continue;
             }
@@ -1522,10 +1762,34 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                 None,
                 bus,
             )? {
+                if memo_eligible {
+                    if !may_overlap_dirty
+                        && let Some((entry_base, slot)) =
+                            geom_cache.find_covering_entry_slot(stream_va, len)
+                        && let Some(entry) = geom_cache.slab.get(slot).and_then(Option::as_ref)
+                        && entry.content_id == cid
+                        && entry.hot_pages.is_empty()
+                    {
+                        memo_streams.push(DrawVbMemoStream {
+                            binding: stream_layout.binding,
+                            gpu_va: stream_va,
+                            stream_limit,
+                            stride: stream_layout.stride,
+                            is_instance,
+                            attr_end,
+                            cid,
+                            rel_off: stream_va.saturating_sub(entry_base),
+                            entry_len: u64::try_from(entry.byte_len).unwrap_or(0),
+                        });
+                    } else {
+                        memo_eligible = false;
+                    }
+                }
                 resident_vbs.push((stream_layout.binding, cid, rel_off, len));
                 continue;
             }
         }
+        memo_eligible = false;
         let data = read_bounded_gpu_buffer(stream.gpu_va, len, bus)?;
         if allow_resident {
             match geom_cache.observe_inline(stream.gpu_va.get(), data, None, bus) {
@@ -1538,6 +1802,85 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
             }
         } else {
             vertex_buffers.push((stream_layout.binding, data));
+        }
+    }
+    if memo_eligible
+        && let Some(h) = memo_hash
+        && let (Some(cur_gmmu), Some(cur_global)) = (epochs.gmmu, epochs.global)
+        && !memo_streams.is_empty()
+    {
+        let mut all_armed = true;
+        let mut all_global = true;
+        let mut all_armed_ep = epochs.armed.is_some();
+        let mut all_regions = true;
+        let mut reg_pairs: Vec<(usize, u64)> = Vec::new();
+        let mut va_min = u64::MAX;
+        let mut va_max = 0u64;
+        let mut valid = true;
+        for s in &memo_streams {
+            let Some((_, slot)) = geom_cache.find_covering_entry_slot(s.gpu_va, 1) else {
+                valid = false;
+                break;
+            };
+            let Some(entry) = geom_cache.slab.get(slot).and_then(Option::as_ref) else {
+                valid = false;
+                break;
+            };
+            if entry.content_id != s.cid
+                || !entry.hot_pages.is_empty()
+                || entry.gmmu_mapping_gen != cur_gmmu
+                || entry.host_mapping_epoch != epochs.host
+                || (entry.page_stamps.is_empty() && epochs.armed.is_some())
+            {
+                valid = false;
+                break;
+            }
+            let entry_armed = !entry.page_stamps.is_empty();
+            if !entry_armed {
+                all_armed = false;
+                all_armed_ep = false;
+            } else if entry.armed_invalidation_epoch != epochs.armed {
+                all_armed_ep = false;
+            }
+            if entry.global_write_epoch != cur_global {
+                all_global = false;
+            }
+            if all_regions
+                && (entry.region_epochs.is_empty()
+                    || !entry.region_epochs.append_unique_regions(&mut reg_pairs))
+            {
+                all_regions = false;
+            }
+            let span_end = s
+                .gpu_va
+                .saturating_add(s.stream_limit.min(s.entry_len.saturating_sub(s.rel_off)));
+            va_min = va_min.min(s.gpu_va);
+            va_max = va_max.max(span_end);
+        }
+        if valid {
+            geom_cache.draw_vb_memo.insert(
+                h,
+                DrawVbMemoEntry {
+                    streams: memo_streams.into_boxed_slice(),
+                    geom_cache_gen: geom_cache.mutation_gen,
+                    gmmu_gen: cur_gmmu,
+                    host_epoch: epochs.host,
+                    va_min,
+                    va_max,
+                    all_armed,
+                    global_write_epoch: if all_global { cur_global } else { u64::MAX },
+                    armed_invalidation_epoch: if all_armed && all_armed_ep {
+                        epochs.armed
+                    } else {
+                        None
+                    },
+                    region_epochs: if all_regions && !reg_pairs.is_empty() {
+                        ArmedRegionEpochs::from_pairs(&reg_pairs)
+                    } else {
+                        ArmedRegionEpochs::NONE
+                    },
+                },
+            );
         }
     }
     Ok(())
@@ -2529,5 +2872,146 @@ mod geom_cache_tests {
             [ResidentSsboUpdate::Patch { content_id, patches }]
                 if *content_id == cid && patches.len() == 1 && patches[0].0 == 0 && patches[0].1[0] == 0xAA
         ));
+    }
+
+    #[test]
+    fn geom_vb_memo_hits_and_invalidates_on_epoch_or_eviction() {
+        let mut bus = HotGeomBus::new(0x10_000);
+        let mut cache = GeomBufferCache {
+            budget: CacheBudget::buffers_from_device_local(1024 * 1024 * 1024),
+            hot_page_cooldown_enabled: false,
+            ..GeomBufferCache::default()
+        };
+        let mut ssbo_cache = SsboContentCache::default();
+        let perf = Vk3dPerfAtomics::default();
+
+        let va_a = bus.va_base;
+        let va_b = bus.va_base + 0x4000;
+        let buf_len = 4096u64;
+        // Promote both meshes into `GeomBufferCache` (2-hit admission; bytes must match guest RAM).
+        for &va in &[va_a, va_b] {
+            let _ = cache.observe_inline(va, vec![0x11; buf_len as usize], None, &mut bus);
+            let _ = cache
+                .observe_inline(va, vec![0x11; buf_len as usize], None, &mut bus)
+                .unwrap();
+        }
+        assert_eq!(cache.base_to_slot.len(), 2);
+
+        let layout = Maxwell3dVertexLayout {
+            streams: vec![crate::maxwell_3d::Maxwell3dVertexStreamLayout::vertex(0, 16)],
+            attributes: vec![crate::maxwell_3d::Maxwell3dVertexAttribute {
+                location: 0,
+                binding: 0,
+                format: crate::maxwell_3d::Maxwell3dVertexFormat::Float4,
+                offset: 0,
+            }],
+        };
+        let make_cmd = |va: u64, limit_len: u64| {
+            let dummy_rt = viberden_gpu_core::Maxwell3dRenderTarget {
+                layer_stride: 0,
+                is_volume: false,
+                slot: 0,
+                address: GpuVAddr::new(0x50_0000),
+                width: 16,
+                height: 4,
+                depth: 1,
+                format: 0xD5,
+                layout: viberden_gpu_core::Maxwell3dSurfaceLayout::Linear,
+                range: viberden_gpu_core::GpuVAddrRange::new(
+                    GpuVAddr::new(0x50_0000),
+                    ByteLen::new(64),
+                )
+                .unwrap(),
+            };
+            let mut cmd = crate::maxwell_3d_sink::tests::sample_draw_snapshot(dummy_rt);
+            cmd.instance_count = 1;
+            cmd.vertex_streams = vec![viberden_gpu_core::maxwell::Maxwell3dVertexStream {
+                index: 0,
+                gpu_va: GpuVAddr::new(va),
+                limit: GpuVAddr::new(va + limit_len - 1),
+                stride: 16,
+                divisor: 0,
+                instanced: false,
+                range: viberden_gpu_core::GpuVAddrRange::new(
+                    GpuVAddr::new(va),
+                    ByteLen::new(limit_len),
+                )
+                .unwrap(),
+            }];
+            cmd
+        };
+        let cmd_a = make_cmd(va_a, 0x2000);
+        let cmd_b = make_cmd(va_b, 0x2000);
+        let mut vbs = Vec::new();
+        let mut rvbs = Vec::new();
+        let epochs = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+
+        // 1. Alternating cold misses populate `draw_vb_memo` for both meshes.
+        fetch_draw_vertex_buffers_cached_into(
+            &layout, None, &cmd_a, 16, epochs, false, None, &mut cache, &mut ssbo_cache, true,
+            Some(&perf), &mut bus, &mut vbs, &mut rvbs,
+        )
+        .unwrap();
+        fetch_draw_vertex_buffers_cached_into(
+            &layout, None, &cmd_b, 16, epochs, false, None, &mut cache, &mut ssbo_cache, true,
+            Some(&perf), &mut bus, &mut vbs, &mut rvbs,
+        )
+        .unwrap();
+        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 2);
+        assert_eq!(perf.geom_memo_hits.load(Ordering::Relaxed), 0);
+
+        // 2. Alternating back hits `draw_vb_memo` for BOTH meshes despite 1-slot `vb_memo[0]`.
+        fetch_draw_vertex_buffers_cached_into(
+            &layout, None, &cmd_a, 32, epochs, false, None, &mut cache, &mut ssbo_cache, true,
+            Some(&perf), &mut bus, &mut vbs, &mut rvbs,
+        )
+        .unwrap();
+        assert_eq!(rvbs.first().map(|v| v.3), Some(32 * 16));
+        fetch_draw_vertex_buffers_cached_into(
+            &layout, None, &cmd_b, 16, epochs, false, None, &mut cache, &mut ssbo_cache, true,
+            Some(&perf), &mut bus, &mut vbs, &mut rvbs,
+        )
+        .unwrap();
+        assert_eq!(perf.geom_memo_hits.load(Ordering::Relaxed), 2);
+
+        // 3. `vertex_end` exceeding `entry_len` (300 * 16 = 4800 > 4096) MUST miss memo.
+        fetch_draw_vertex_buffers_cached_into(
+            &layout, None, &cmd_a, 300, epochs, false, None, &mut cache, &mut ssbo_cache, true,
+            Some(&perf), &mut bus, &mut vbs, &mut rvbs,
+        )
+        .unwrap();
+        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 3);
+
+        // 4. Write epoch bump MUST invalidate memo.
+        bus.cpu_write_page(0, 0x77, true);
+        let epochs2 = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        fetch_draw_vertex_buffers_cached_into(
+            &layout, None, &cmd_a, 16, epochs2, false, None, &mut cache, &mut ssbo_cache, true,
+            Some(&perf), &mut bus, &mut vbs, &mut rvbs,
+        )
+        .unwrap();
+        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 4);
+
+        // 5. Dirty SSBO overlap MUST invalidate memo.
+        let _ = cache.dirty_ssbos.insert_dirty_spans(
+            va_b, 500, 1, &[(0, 0x100)], &[(0, 0x100)], &[(0, 0x4000, 0x100)],
+        );
+        let epochs3 = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        fetch_draw_vertex_buffers_cached_into(
+            &layout, None, &cmd_b, 16, epochs3, true, None, &mut cache, &mut ssbo_cache, true,
+            Some(&perf), &mut bus, &mut vbs, &mut rvbs,
+        )
+        .unwrap();
+        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 5);
+
+        // 6. Cache eviction (`remove_entry` bumps `mutation_gen`) MUST invalidate memo.
+        let _ = cache.remove_entry(va_a);
+        let epochs4 = GeomEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        fetch_draw_vertex_buffers_cached_into(
+            &layout, None, &cmd_a, 16, epochs4, false, None, &mut cache, &mut ssbo_cache, true,
+            Some(&perf), &mut bus, &mut vbs, &mut rvbs,
+        )
+        .unwrap();
+        assert_eq!(perf.geom_memo_misses.load(Ordering::Relaxed), 6);
     }
 }

@@ -385,9 +385,10 @@ impl VkMaxwell3dLandHandle {
         &self,
         phys_ranges: &[(u64, u64)],
         only_for_sibling_bytes: bool,
+        reason: super::dirty_ssbo::ZPassNarrowReason,
     ) -> Vec<(u64, u64, Arc<[(u64, u64)]>)> {
         self.dirty_ssbos
-            .take_whole_page_reports_to_narrow(phys_ranges, only_for_sibling_bytes)
+            .take_whole_page_reports_to_narrow(phys_ranges, only_for_sibling_bytes, reason)
     }
 
     /// Returns `true` if any GPU-dirty resident SSBO overlaps `phys_ranges` at 4 KiB page

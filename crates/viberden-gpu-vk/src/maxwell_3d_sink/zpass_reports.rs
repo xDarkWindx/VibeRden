@@ -183,14 +183,14 @@ impl VkMaxwell3dSink {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     self.perf
-                        .zpass_exact_reg
+                        .zpass_exact_watched
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             } else {
                 // Sibling reads/watches previously shared this 4 KiB page; keep bytes exact.
                 bus.mark_gpu_image_producer_ranges(producer, added.new_phys.as_slice(), work_seq)?;
                 self.perf
-                    .zpass_exact_reg
+                    .zpass_exact_banned
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let _ = self.zpass_reports.should_advance_work_seq(

@@ -299,12 +299,13 @@ fn narrow_whole_page_reports_on_guards(
     handle: &VkMaxwell3dLandHandle,
     phys_ranges: &[(u64, u64)],
     only_for_sibling_bytes: bool,
+    reason: viberden_gpu_vk::ZPassNarrowReason,
 ) {
     if !handle.has_whole_page_reports() {
         return;
     }
     for (producer_id, frame, exact) in
-        handle.take_whole_page_reports_to_narrow(phys_ranges, only_for_sibling_bytes)
+        handle.take_whole_page_reports_to_narrow(phys_ranges, only_for_sibling_bytes, reason)
     {
         let Some(img_handle) = image_handle_from_id(producer_id) else {
             continue;
@@ -2773,7 +2774,13 @@ impl CliGpuMemoryBus<'_, '_, '_> {
             && let Some(h) = self.land_handle
             && h.may_overlap_whole_page_report_phys(phys_ranges)
         {
-            narrow_whole_page_reports_on_guards(self.guards, h, phys_ranges, false);
+            narrow_whole_page_reports_on_guards(
+                self.guards,
+                h,
+                phys_ranges,
+                false,
+                viberden_gpu_vk::ZPassNarrowReason::Producer,
+            );
         }
         let handle = image_handle_from_id(image_id)
             .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
@@ -2972,11 +2979,6 @@ impl GpuMemoryReader for CliGpuMemoryBus<'_, '_, '_> {
             };
             if let Some((phys_start, true, _, host_inval)) = span_hit {
                 let single = [(phys_start, len_u64)];
-                if let Some(h) = self.land_handle
-                    && h.may_overlap_whole_page_report_phys(&single)
-                {
-                    narrow_whole_page_reports_on_guards(self.guards, h, &single, true);
-                }
                 let needs_land = self.land_handle.as_ref().is_some_and(|h| {
                     (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
                         || (h.dirty_ssbo_count() > 0
@@ -3093,11 +3095,6 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             };
             if let Some((phys_start, true, _, host_inval)) = span_hit {
                 let single = [(phys_start, len_u64)];
-                if let Some(h) = self.land_handle
-                    && h.may_overlap_whole_page_report_phys(&single)
-                {
-                    narrow_whole_page_reports_on_guards(self.guards, h, &single, true);
-                }
                 let needs_land = self.land_handle.as_ref().is_some_and(|h| {
                     (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
                         || (h.dirty_ssbo_count() > 0
@@ -3318,7 +3315,13 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 if let Some(h) = self.land_handle
                     && h.may_overlap_whole_page_report_phys(&single)
                 {
-                    narrow_whole_page_reports_on_guards(self.guards, h, &single, true);
+                    narrow_whole_page_reports_on_guards(
+                        self.guards,
+                        h,
+                        &single,
+                        true,
+                        viberden_gpu_vk::ZPassNarrowReason::Write,
+                    );
                 }
                 let (land_surfaces, land_ssbos) =
                     self.land_handle.as_ref().map_or((false, false), |h| {
@@ -3556,12 +3559,6 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         if len_u64 == 0 {
             return Some(true);
         }
-        let single = [(phys, len_u64)];
-        if let Some(h) = self.land_handle
-            && h.may_overlap_whole_page_report_phys(&single)
-        {
-            narrow_whole_page_reports_on_guards(self.guards, h, &single, true);
-        }
         if self.owes_physical_range(phys, len_u64) {
             return None;
         }
@@ -3573,14 +3570,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
 
     fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {
         let primary = self.guards.first()?;
-        let whole_handle = self.land_handle.filter(|h| h.has_whole_page_reports());
         for (pa, expected) in words {
-            let single = [(*pa, 32_u64)];
-            if let Some(h) = whole_handle
-                && h.may_overlap_whole_page_report_phys(&single)
-            {
-                narrow_whole_page_reports_on_guards(self.guards, h, &single, true);
-            }
             if self.owes_physical_range(*pa, 32) {
                 return None;
             }
@@ -3600,12 +3590,6 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         };
         if len_u64 == 0 {
             return true;
-        }
-        let single = [(phys, len_u64)];
-        if let Some(h) = self.land_handle
-            && h.may_overlap_whole_page_report_phys(&single)
-        {
-            narrow_whole_page_reports_on_guards(self.guards, h, &single, true);
         }
         !self.owes_physical_range(phys, len_u64) && self.read_marked_physical_bytes(phys, dst)
     }
@@ -3674,7 +3658,13 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         if let Some(h) = self.land_handle
             && h.may_overlap_whole_page_report_phys(phys_ranges)
         {
-            narrow_whole_page_reports_on_guards(self.guards, h, phys_ranges, true);
+            narrow_whole_page_reports_on_guards(
+                self.guards,
+                h,
+                phys_ranges,
+                true,
+                viberden_gpu_vk::ZPassNarrowReason::Watch,
+            );
         }
         match primary
             .host()
@@ -4848,6 +4838,7 @@ struct CliGpuExecDiagnostics {
     image_landings: Vec<(String, u64)>,
     rblit_shapes: Vec<(String, u64)>,
     zpass_narrowed: u64,
+    zpass_narrow_counts: (u64, u64, u64),
     cbuf_diag: viberden_gpu_vk::CbufCacheDiag,
     /// Waits for buffers that programs wrote, those that took longest first.
     buffer_landings: Vec<(String, u64, Duration)>,
@@ -4985,6 +4976,7 @@ impl CliGpuExecDiagnostics {
         self.image_landings = sink_3d.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
         self.rblit_shapes = sink_3d.rblit_shapes(8);
         self.zpass_narrowed = sink_3d.zpass_narrowed();
+        self.zpass_narrow_counts = sink_3d.zpass_narrow_counts();
         self.cbuf_diag = sink_3d.cbuf_diag();
         self.buffer_landings = sink_3d.buffer_landings(MAX_IMAGE_LANDINGS_IN_LOG);
     }
@@ -19217,16 +19209,22 @@ fn finish_run_session_artifacts(
         }
         let zp_total = vk_perf
             .zpass_whole_reg
-            .saturating_add(vk_perf.zpass_exact_reg)
+            .saturating_add(vk_perf.zpass_exact_banned)
+            .saturating_add(vk_perf.zpass_exact_watched)
             .saturating_add(vk_perf.zpass_sub_whole)
             .saturating_add(vk_perf.zpass_sub_exact)
             .saturating_add(summary.gpu_exec_diag.zpass_narrowed);
         if zp_total != 0 {
+            let (nw_wr, nw_wat, nw_prod) = summary.gpu_exec_diag.zpass_narrow_counts;
             writer.write_config_line(&format!(
-                "[Stop] zpass_diag: whole_reg={} exact_reg={} narrowed={} sub_whole={} sub_exact={}",
+                "[Stop] zpass_diag: whole_reg={} exact_banned={} exact_watched={} narrowed={} (wr={} wat={} prod={}) sub_whole={} sub_exact={}",
                 vk_perf.zpass_whole_reg,
-                vk_perf.zpass_exact_reg,
+                vk_perf.zpass_exact_banned,
+                vk_perf.zpass_exact_watched,
                 summary.gpu_exec_diag.zpass_narrowed,
+                nw_wr,
+                nw_wat,
+                nw_prod,
                 vk_perf.zpass_sub_whole,
                 vk_perf.zpass_sub_exact,
             ))?;

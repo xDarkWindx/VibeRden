@@ -110,6 +110,7 @@ pub(crate) use exact_draw::span_to_gpu_range;
 use geometry::GeomBufferCache;
 use handles::QueuedFrames;
 pub use cbufs::CbufCacheDiag;
+pub use dirty_ssbo::ZPassNarrowReason;
 pub use handles::{
     CPU_READ, EarlySsboBatchLandCallback, EarlySsboLandCallback, EarlySsboLandItem, LandedSsbo,
     LandedSsbos, QueuedFrame, ResidentLandCommitFn, ResidentRearmFn, VkMaxwell3dLandHandle,
@@ -931,6 +932,12 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub fn zpass_narrowed(&self) -> u64 {
         self.dirty_ssbos.zpass_narrowed()
+    }
+
+    /// Breakdown of whole-page ZPass report narrowings by reason `(write, watch, producer)`.
+    #[must_use]
+    pub fn zpass_narrow_counts(&self) -> (u64, u64, u64) {
+        self.dirty_ssbos.zpass_narrow_counts()
     }
 
     /// Snapshot of `CbufReadCache` slow-path, arming, and eviction counters.

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::dirty_ssbo::{DirtySsboSpanList, DirtySsboSpanPair, clip_segments_to_spans};
 use crate::by_address::ByAddress;
-use crate::resident_surfaces::{FxHashMap, FxHashSet, normalize_phys_ranges};
+use crate::resident_surfaces::{FxHashMap, normalize_phys_ranges};
 use crate::spans;
 
 /// Offset in the window, physical address and length.
@@ -361,8 +361,9 @@ pub(super) struct DirtyRecords {
     /// The buffers with a record on each stretch of physical memory, by whole pages.
     pages: ByAddress<u64>,
     pages_va: ByAddress<u64>,
-    /// Report page frames that were narrowed due to sibling watch/access and must stay exact.
-    exact_report_pages: FxHashSet<u64>,
+    /// Report page frames that were narrowed due to sibling watch/access, mapped to the frame
+    /// sequence until which they must stay exact.
+    exact_report_pages: FxHashMap<u64, u64>,
     /// Number of live records with `whole_page_registered == true`.
     whole_page_reports: u64,
 }
@@ -380,13 +381,20 @@ impl DirtyRecords {
         self.whole_page_reports
     }
 
-    pub(super) fn is_exact_report_page(&self, frame: u64) -> bool {
-        self.exact_report_pages.contains(&frame)
+    pub(super) fn is_exact_report_page(&self, frame: u64, cur_frame: u64) -> bool {
+        self.exact_report_pages
+            .get(&frame)
+            .is_some_and(|&until| cur_frame < until)
     }
 
-    pub(super) fn mark_exact_report_page(&mut self, frame: u64) {
-        if self.exact_report_pages.len() < 4096 {
-            self.exact_report_pages.insert(frame);
+    pub(super) fn mark_exact_report_page(&mut self, frame: u64, cur_frame: u64) {
+        if self.exact_report_pages.len() >= 4096 {
+            self.exact_report_pages
+                .retain(|_, &mut until| cur_frame < until);
+        }
+        if self.exact_report_pages.len() < 4096 || self.exact_report_pages.contains_key(&frame) {
+            self.exact_report_pages
+                .insert(frame, cur_frame.saturating_add(60));
         }
     }
 

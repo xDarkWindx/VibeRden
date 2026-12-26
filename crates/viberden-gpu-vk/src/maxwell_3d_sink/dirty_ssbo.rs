@@ -207,6 +207,14 @@ impl TakenSsbos {
     }
 }
 
+/// Why a whole-page ZPass report was narrowed down to byte-exact tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZPassNarrowReason {
+    Write,
+    Watch,
+    Producer,
+}
+
 pub(super) struct DirtySsboIndex {
     pub(super) count: AtomicU64,
     /// Bumped on every insertion, span growth, report addition, removal/landing, restore, or clear.
@@ -243,6 +251,9 @@ pub(super) struct DirtySsboIndex {
     overlay_hits: AtomicU64,
     pub(super) overlay_fallbacks: AtomicU64,
     pub(super) zpass_narrowed: AtomicU64,
+    zpass_narrow_write: AtomicU64,
+    zpass_narrow_watch: AtomicU64,
+    zpass_narrow_prod: AtomicU64,
     records: Mutex<DirtyRecords>,
     /// Records taken by a landing that has not written guest RAM yet.
     in_flight: Arc<LandsInFlight>,
@@ -283,6 +294,9 @@ impl Default for DirtySsboIndex {
             overlay_hits: AtomicU64::new(0),
             overlay_fallbacks: AtomicU64::new(0),
             zpass_narrowed: AtomicU64::new(0),
+            zpass_narrow_write: AtomicU64::new(0),
+            zpass_narrow_watch: AtomicU64::new(0),
+            zpass_narrow_prod: AtomicU64::new(0),
             records: Mutex::default(),
             in_flight: Arc::default(),
             pending_host_syncs: Mutex::new(Vec::new()),
@@ -828,6 +842,7 @@ impl DirtySsboIndex {
         &self,
         phys_ranges: &[(u64, u64)],
         only_for_sibling_bytes: bool,
+        reason: ZPassNarrowReason,
     ) -> Vec<(u64, u64, Arc<[(u64, u64)]>)> {
         if !self.may_overlap_whole_page_report_phys(phys_ranges) {
             return Vec::new();
@@ -840,6 +855,7 @@ impl DirtySsboIndex {
         if ids.is_empty() {
             return Vec::new();
         }
+        let cur_frame = self.frame_seq.load(Ordering::Relaxed);
         let mut out = Vec::new();
         for id in ids {
             let Some(rec) = guard.get(id) else {
@@ -854,8 +870,19 @@ impl DirtySsboIndex {
             let frame = rec.phys_segments().first().map_or(0, |&(_, pa, _)| pa);
             let exact = Arc::clone(rec.exact_phys_ranges());
             guard.set_whole_page_registered(id, false);
-            guard.mark_exact_report_page(frame);
+            guard.mark_exact_report_page(frame, cur_frame);
             self.zpass_narrowed.fetch_add(1, Ordering::Relaxed);
+            match reason {
+                ZPassNarrowReason::Write => {
+                    self.zpass_narrow_write.fetch_add(1, Ordering::Relaxed);
+                }
+                ZPassNarrowReason::Watch => {
+                    self.zpass_narrow_watch.fetch_add(1, Ordering::Relaxed);
+                }
+                ZPassNarrowReason::Producer => {
+                    self.zpass_narrow_prod.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             out.push((ssbo_producer_id(id), frame, exact));
         }
         if !out.is_empty() {
@@ -866,6 +893,14 @@ impl DirtySsboIndex {
 
     pub(super) fn zpass_narrowed(&self) -> u64 {
         self.zpass_narrowed.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn zpass_narrow_counts(&self) -> (u64, u64, u64) {
+        (
+            self.zpass_narrow_write.load(Ordering::Relaxed),
+            self.zpass_narrow_watch.load(Ordering::Relaxed),
+            self.zpass_narrow_prod.load(Ordering::Relaxed),
+        )
     }
 
     pub(super) fn clone_dirty_and_exact_spans(&self, content_id: u64) -> DirtySsboSpanPair {
@@ -1148,7 +1183,8 @@ impl DirtySsboIndex {
         if require_existing {
             return None;
         }
-        let allow_whole_page = !guard.is_exact_report_page(frame);
+        let cur_frame = self.frame_seq.load(Ordering::Relaxed);
+        let allow_whole_page = !guard.is_exact_report_page(frame, cur_frame);
         drop(guard);
         let whole = (0, REPORT_PAGE_BYTES);
         // The end of a landing frees the page from its producer, which must not undo this report.
@@ -1516,7 +1552,7 @@ fn regions_from_segments(segments: &[(u64, u64, u64)]) -> Vec<usize> {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{DirtySsboIndex, EarlyLandWriteSeqStatus, REPORT_PAGE_BYTES};
+    use super::{DirtySsboIndex, EarlyLandWriteSeqStatus, REPORT_PAGE_BYTES, ZPassNarrowReason};
     use crate::maxwell_3d::report_page_id;
 
     #[test]
@@ -2238,8 +2274,13 @@ mod tests {
         assert!(!idx.may_overlap_whole_page_report_phys(&[(0x2000_0000, 0x1000)]));
         assert!(idx.may_overlap_whole_page_report_phys(&[(0x3000_0000, 0x1000)]));
 
-        let narrowed = idx.take_whole_page_reports_to_narrow(&[(0x3000_0000, 0x1000)], false);
+        let narrowed = idx.take_whole_page_reports_to_narrow(
+            &[(0x3000_0000, 0x1000)],
+            false,
+            ZPassNarrowReason::Producer,
+        );
         assert_eq!(narrowed.len(), 1);
+        assert_eq!(idx.zpass_narrow_counts(), (0, 0, 1));
         assert!(!idx.has_whole_page_reports());
         assert!(!idx.may_overlap_whole_page_report_phys(&[(0x3000_0000, 0x1000)]));
     }
@@ -2255,10 +2296,14 @@ mod tests {
         assert!(rep.allow_whole_page);
         idx.set_whole_page_report(report_id, true);
 
-        // Self-overlapping access must NOT narrow or permanently poison the page.
+        // Self-overlapping access must NOT narrow or poison the page.
         assert!(
-            idx.take_whole_page_reports_to_narrow(&[(page + 0x10, 0x10)], true)
-                .is_empty()
+            idx.take_whole_page_reports_to_narrow(
+                &[(page + 0x10, 0x10)],
+                true,
+                ZPassNarrowReason::Watch,
+            )
+            .is_empty()
         );
         assert!(idx.has_whole_page_reports());
         assert_eq!(idx.zpass_narrowed(), 0);
@@ -2277,15 +2322,29 @@ mod tests {
         assert!(idx.overlaps_exact_phys(&[(page + 0x10, 0x10)]));
         assert!(!idx.overlaps_exact_phys(&[(page + 0x100, 0x10)]));
 
-        // Disjoint sibling byte access narrows and marks the page exact for future reports.
-        let narrowed = idx.take_whole_page_reports_to_narrow(&[(page + 0x100, 0x10)], true);
+        // Disjoint sibling byte access narrows and bans the page until lease expiry.
+        let narrowed = idx.take_whole_page_reports_to_narrow(
+            &[(page + 0x100, 0x10)],
+            true,
+            ZPassNarrowReason::Watch,
+        );
         assert_eq!(narrowed.len(), 1);
         assert!(!idx.has_whole_page_reports());
         assert_eq!(idx.zpass_narrowed(), 1);
+        assert_eq!(idx.zpass_narrow_counts(), (0, 1, 0));
         let _ = idx.take_overlapping_phys(&[(page, 0x1000)]);
         let rep3 = idx
             .try_insert_report(report_id, (page, page), (0x10, 0x20), 3, false)
             .unwrap();
         assert!(!rep3.allow_whole_page);
+        let _ = idx.take_overlapping_phys(&[(page, 0x1000)]);
+        // After 60 frames without narrowing, the page is eligible for whole-page mode again.
+        for _ in 0..60 {
+            idx.on_frame_presented();
+        }
+        let rep4 = idx
+            .try_insert_report(report_id, (page, page), (0x10, 0x20), 4, false)
+            .unwrap();
+        assert!(rep4.allow_whole_page);
     }
 }

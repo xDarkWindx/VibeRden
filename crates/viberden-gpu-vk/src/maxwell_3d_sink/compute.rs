@@ -12,12 +12,11 @@ use viberden_policy::GpuResidencyMode;
 use viberden_shader::{ShaderStage, TexTarget};
 
 use super::VkMaxwell3dSink;
-use super::cbufs::fetch_compute_cbufs_cached_into;
-use super::compute_ssbos::{DispatchSsbos, SsboLookup};
+use super::data_stage::PreparedComputeData;
 use super::hand_over::{HandedOver, NextSurface, drawn_snapshot};
 use super::resident_textures::{try_bind_partly_drawn_texture, try_resolve_resident_tex_binding};
-use super::ssbos::{StageSsboAcc, find_overlapping_writable_alias_pair_with_scratch};
-use super::texel_windows::{WrittenBuffers, buffer_images, kept_bindings};
+use super::ssbos::find_overlapping_writable_alias_pair_with_scratch;
+use super::texel_windows::WrittenBuffers;
 use super::texture_cache::{DrawScratchBuffers, TextureDecodeCache};
 use super::texture_watch::watch_before_read;
 use super::textures::{ResidentTexLookupCtx, tic_dirty_overlap_phys_ranges};
@@ -346,24 +345,12 @@ impl VkMaxwell3dSink {
 
     /// Executes a compute dispatch directly on the 3D Vulkan device and queue so resident Color
     /// RTs (read/written as storage images) and cached SSBOs stay in VRAM with sparse diff readbacks.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "orchestrates resident compute resource binding, alias validation, and sparse GPU writeback"
-    )]
-    #[expect(
-        clippy::similar_names,
-        reason = "t_ prefixes name the timer of each phase"
-    )]
     pub fn try_resident_compute_dispatch(
         &mut self,
         snapshot: &viberden_gpu_core::KeplerComputeDispatchSnapshot,
         compute_sink: &mut crate::kepler_compute_sink::VkKeplerComputeSink,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
-        use crate::kepler_compute_sink::{
-            ComputeTexTraits, compute_tex_traits, fetch_compute_storage_images_with_resident,
-            trim_greedy_compute_ssbos_against_non_ssbos, write_compute_readbacks_to_bus,
-        };
         if matches!(
             self.config.residency_mode,
             GpuResidencyMode::Exact | GpuResidencyMode::Verify
@@ -390,179 +377,42 @@ impl VkMaxwell3dSink {
             }
         };
         compute_sink.sync_caps_from_3d(self.translate_config.device_caps, synced_cl);
-        let target = self.compute_dummy_target;
+        let prepared = self.prepare_resident_compute_data(snapshot, compute_sink, bus)?;
+        self.finish_resident_compute_images(prepared, snapshot, compute_sink, bus)
+    }
 
-        let timers_enabled = self.perf.timing_enabled();
-        let (code, code_hash, isa, tr) =
-            compute_sink.prepare_shader_for_resident(snapshot, bus, timers_enabled)?;
-        self.ssbo_content_cache.sync_landed_ssbos(bus);
-        let t_cb = timers_enabled.then(Instant::now);
-        let mut cbufs = std::mem::take(&mut self.scratch_compute_cbufs);
-        cbufs.clear();
-        let mut cpu_read_cbuf_mask = 0u32;
-        for ssbo in &tr.resources.ssbos {
-            if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
-                cpu_read_cbuf_mask |= bit;
-            }
-        }
-        for tex in &tr.resources.textures_2d {
-            let slot = tex.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
-            if let Some(bit) = 1u32.checked_shl(slot) {
-                cpu_read_cbuf_mask |= bit;
-            }
-        }
-        for img in &tr.resources.storage_images {
-            let slot = img.handle.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
-            if let Some(bit) = 1u32.checked_shl(slot) {
-                cpu_read_cbuf_mask |= bit;
-            }
-        }
-        let mut resident_ubos: Vec<(u32, u64, u64, usize, u64)> = Vec::new();
-        let mut cp_cb_read_bytes = 0u64;
-        let mut cp_cb_hits = 0u64;
-        let mut cp_cb_misses = 0u64;
-        let mut cp_cb_dirty = 0u64;
-        let cb_res = fetch_compute_cbufs_cached_into(
-            &tr.resources,
-            snapshot.bindless_cb_slot,
-            &snapshot.qmd.constant_buffers,
-            cpu_read_cbuf_mask,
-            &mut self.ssbo_content_cache,
-            Some(&self.dirty_surfaces),
-            bus,
-            &mut self.cbuf_read_cache,
-            Some(compute_sink.zero_cbuf_counter_mut()),
-            &mut cbufs,
-            &mut resident_ubos,
-            &mut cp_cb_read_bytes,
-            &mut cp_cb_hits,
-            &mut cp_cb_misses,
-            &mut cp_cb_dirty,
-        );
-        if let Err(err) = cb_res {
-            cbufs.clear();
-            self.scratch_compute_cbufs = cbufs;
-            return Err(err);
-        }
-        {
-            let cp = compute_sink.perf_mut();
-            cp.cbuf_read_bytes = cp.cbuf_read_bytes.saturating_add(cp_cb_read_bytes);
-            cp.cbuf_hits = cp.cbuf_hits.saturating_add(cp_cb_hits);
-            cp.cbuf_misses = cp.cbuf_misses.saturating_add(cp_cb_misses);
-            cp.cbuf_dirty_bypasses = cp.cbuf_dirty_bypasses.saturating_add(cp_cb_dirty);
-            if let Some(t) = t_cb {
-                cp.cbuf_ns = cp
-                    .cbuf_ns
-                    .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
-            }
-        }
-
-        // 1. Fetch SSBOs via the 3D sink's unified SsboContentCache (caching both RO and RW SSBOs!).
-        let t_ssbo = timers_enabled.then(Instant::now);
-        let ssbo_acc = std::mem::take(&mut self.scratch_compute_ssbo_acc);
-        let mut resident_rw_meta = std::mem::take(&mut self.scratch_compute_rw_meta);
-        let limits = *compute_sink.compute_limits();
-        let texels = buffer_images(&tr.resources.storage_images, &cbufs, snapshot, &limits, bus);
-        let mut dispatch = DispatchSsbos {
-            bindings: &tr.resources.ssbos,
-            texels: &texels,
-            texel_align: limits.texel_buffer_offset_align,
-            cbufs: &cbufs,
-            cta_thread_dim: snapshot.qmd.cta_thread_dim.map(u32::from),
-            cta_raster_dim: snapshot
-                .indirect_list_slot
-                .is_none()
-                .then_some(snapshot.qmd.cta_raster_dim),
-            align: self
-                .translate_config
-                .device_caps
-                .effective_ssbo_offset_align(),
+    /// Runs the Image phase of a resident compute dispatch (storage images, sampled textures,
+    /// texture-trait retranslation, alias validation, and `VulkanWorker` dispatch).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates resident compute image binding, alias validation, and sparse GPU writeback"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "t_ prefixes name the timer of each phase"
+    )]
+    fn finish_resident_compute_images(
+        &mut self,
+        prepared: PreparedComputeData,
+        snapshot: &viberden_gpu_core::KeplerComputeDispatchSnapshot,
+        compute_sink: &mut crate::kepler_compute_sink::VkKeplerComputeSink,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        use crate::kepler_compute_sink::{
+            ComputeTexTraits, compute_tex_traits, fetch_compute_storage_images_with_resident,
+            trim_greedy_compute_ssbos_against_non_ssbos, write_compute_readbacks_to_bus,
         };
-        let mut lookup = SsboLookup {
-            cache: &mut self.ssbo_content_cache,
-            dirty_surfaces: &self.dirty_surfaces,
-            perf: &self.perf,
-            last_err: compute_sink.last_vk_error_mut(),
-        };
-        let mut resolved = dispatch.resolve(&mut lookup, bus, ssbo_acc, &mut resident_rw_meta);
-        let mut in_buffers = match &resolved {
-            Ok((fetched, _)) => kept_bindings(&texels, dispatch.texel_align, fetched),
-            Err(_) if texels.is_empty() => Some(Vec::new()),
-            Err(_) => None,
-        };
-        if in_buffers.is_none() {
-            dispatch.texels = &[];
-            let acc = StageSsboAcc::default();
-            resolved = dispatch.resolve(&mut lookup, bus, acc, &mut resident_rw_meta);
-        }
-        let in_buffers = in_buffers.take().unwrap_or_default();
-        let (mut fetched_ssbos, probed_bytes) = match resolved {
-            Ok(v) => v,
-            Err(err) => {
-                if matches!(
-                    err,
-                    GpuExecError::UnsupportedOp {
-                        op: "maxwell3d_ssbo_overlapping_writable_alias"
-                    }
-                ) {
-                    compute_sink.note_resident_alias_reject(
-                        compute_sink
-                            .last_vk_error()
-                            .unwrap_or("maxwell3d_ssbo_overlapping_writable_alias")
-                            .to_owned(),
-                    );
-                }
-                return Err(err);
-            }
-        };
-        {
-            let cp = compute_sink.perf_mut();
-            for (_, b, wr) in &fetched_ssbos.ssbos {
-                if *wr {
-                    cp.ssbo_rw_bytes = cp.ssbo_rw_bytes.saturating_add(b.len() as u64);
-                } else {
-                    cp.ssbo_ro_bytes = cp.ssbo_ro_bytes.saturating_add(b.len() as u64);
-                }
-            }
-            for g in &fetched_ssbos.shared_groups {
-                if let Some(meta) = g.resident {
-                    let g_dirty_len = meta.span_len.saturating_sub(meta.sub_offset);
-                    if let Some(slot) = resident_rw_meta
-                        .iter_mut()
-                        .find(|m| m.0 == g.readback_binding)
-                    {
-                        *slot = (
-                            g.readback_binding,
-                            meta.entry_base,
-                            meta.content_id,
-                            meta.sub_offset,
-                            g_dirty_len,
-                            !g.dirty_spans.is_empty(),
-                        );
-                    } else {
-                        resident_rw_meta.push((
-                            g.readback_binding,
-                            meta.entry_base,
-                            meta.content_id,
-                            meta.sub_offset,
-                            g_dirty_len,
-                            !g.dirty_spans.is_empty(),
-                        ));
-                    }
-                }
-                let g_len = g.resident.map_or(g.bytes.len(), |m| m.span_len) as u64;
-                if g.writable {
-                    cp.ssbo_rw_bytes = cp.ssbo_rw_bytes.saturating_add(g_len);
-                } else {
-                    cp.ssbo_ro_bytes = cp.ssbo_ro_bytes.saturating_add(g_len);
-                }
-            }
-            if let Some(t) = t_ssbo {
-                cp.ssbo_ns = cp
-                    .ssbo_ns
-                    .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
-            }
-        }
+        let PreparedComputeData {
+            target,
+            shader: (code, code_hash, isa, tr),
+            mut cbufs,
+            resident_ubos,
+            mut fetched_ssbos,
+            mut resident_rw_meta,
+            in_buffers,
+            probed_bytes,
+            timers_enabled,
+        } = prepared;
 
         // 2. Fetch storage images, binding live resident VRAM surfaces directly or promoting
         //    eligible 2D / 2DArray compute storage images into `ResidentSurfaceTable` (zero landing!).

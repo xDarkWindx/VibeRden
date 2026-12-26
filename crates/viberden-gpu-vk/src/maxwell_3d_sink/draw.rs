@@ -27,9 +27,6 @@ use super::bindless_heap::{
 };
 use super::cbufs::stage_const_buffers;
 use super::exact_draw::{ValidatedDrawContext, span_to_gpu_range};
-use super::geometry::{
-    GeomEpochSnapshot, fetch_draw_vertex_buffers_cached_into, resolve_worker_draw_kind_cached,
-};
 use super::hand_over::NextSurface;
 use super::heap_candidates::HeapCandidates;
 use super::heap_surfaces::SeenSurfaces;
@@ -536,20 +533,29 @@ impl VkMaxwell3dSink {
         alpha_test: Option<viberden_shader::AlphaTestConfig>,
         mut cbufs: Vec<(ShaderStage, u32, CbufData)>,
         mut fetched_ssbos: FetchedDrawSsbos,
+        geom: super::data_stage::PreparedDrawGeometry,
         ext_si_formats: bool,
         xfb_config: Option<Arc<XfbConfig>>,
         xfb_targets: &[CaptureTarget],
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t_rdraw = self.perf.start_timer();
+        let super::data_stage::PreparedDrawGeometry {
+            kind,
+            resident_ib,
+            cached_max_index,
+            mut vertex_buffers,
+            mut resident_vbs,
+            host_restart,
+        } = geom;
         let (
             vs_key_ref,
             vs_tr_ref,
             fs_key_ref,
             fs_tr_ref,
             opt_stages_ref,
-            vertex_layout_ref,
-            precomputed_attr_ends,
+            _vertex_layout_ref,
+            _precomputed_attr_ends,
         ): DrawStageRefs<'_> = match &inputs {
             ResidentDrawInputs::Owned {
                 vs: (vk, vt, _, _),
@@ -3156,56 +3162,6 @@ impl VkMaxwell3dSink {
                 Some(&mut self.last_vk_error),
             )?;
         }
-
-        let t_geom = self.perf.start_timer();
-        let allow_resident_geom = self.config.residency_mode != GpuResidencyMode::Verify;
-        self.geom_buffer_cache.begin_draw();
-        let host_restart = match &inputs {
-            ResidentDrawInputs::Cached { host_restart, .. } => *host_restart,
-            ResidentDrawInputs::Owned { .. } => self.host_list_restart(),
-        };
-        let geom_epochs = GeomEpochSnapshot::capture(bus, &self.dirty_ssbos);
-        let has_dirty_ssbos_geom = self.dirty_ssbos.count() > 0;
-        let (mut kind, resident_ib, cached_max_index, mut vertex_end) =
-            resolve_worker_draw_kind_cached(
-                cmd,
-                geom_epochs,
-                has_dirty_ssbos_geom,
-                &mut self.geom_buffer_cache,
-                allow_resident_geom,
-                host_restart,
-                bus,
-            )?;
-        // Only the GPU knows how many vertices a list that it wrote draws.
-        if let WorkerDrawKind::Arrays {
-            vertex_count,
-            first_vertex,
-            indirect_slot,
-        } = &mut kind
-            && let Some(slot) = self.list_slots.draw_slot(*vertex_count, *first_vertex)
-        {
-            *indirect_slot = Some(slot);
-            vertex_end = u64::MAX;
-        }
-        let mut vertex_buffers = std::mem::take(&mut self.scratch_vertex_buffers);
-        let mut resident_vbs = std::mem::take(&mut self.scratch_resident_vbs);
-        fetch_draw_vertex_buffers_cached_into(
-            vertex_layout_ref,
-            precomputed_attr_ends,
-            cmd,
-            vertex_end,
-            geom_epochs,
-            has_dirty_ssbos_geom,
-            Some(&self.dirty_surfaces),
-            &mut self.geom_buffer_cache,
-            &mut self.ssbo_content_cache,
-            allow_resident_geom,
-            Some(&self.perf),
-            bus,
-            &mut vertex_buffers,
-            &mut resident_vbs,
-        )?;
-        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_geom_ns, t_geom);
 
         let (mut rasterizer_state, depth_bias) = match &inputs {
             ResidentDrawInputs::Cached {

@@ -16,6 +16,7 @@ mod clear;
 mod compute;
 mod compute_ssbos;
 mod cpu_copies;
+mod data_stage;
 mod descriptor_cache;
 mod dirty_records;
 mod dirty_ssbo;

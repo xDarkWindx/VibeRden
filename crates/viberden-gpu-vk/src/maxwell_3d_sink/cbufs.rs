@@ -1563,14 +1563,15 @@ impl CbufReadCache {
                         }
                     }
                 } else {
-                    if let CbufData::Shared(arc) = &mut entry.bytes
+                    if let CbufPhysMapping::Single { phys, .. } = entry.phys_map
+                        && let CbufData::Shared(arc) = &mut entry.bytes
                         && arc.len() == len_usize
                         && let Some(dst) = Arc::get_mut(arc)
                         && let Some(buf) = dst.get_mut(..len_usize)
                     {
                         let (data_part, tail_part) = buf.split_at_mut(data_len);
-                        tail_part.fill(0);
-                        if fill_phys(&entry.phys_map, data_part) {
+                        if bus.read_physical_bytes(phys, data_part) {
+                            tail_part.fill(0);
                             direct_phys_changed = true;
                             direct_phys_zeroed = zeroed;
                             direct_data = Some(entry.bytes.clone());
@@ -5379,6 +5380,174 @@ mod inline_coherence_tests {
         }
         assert!(worker_hold.as_slice().iter().all(|&b| b == 0x10));
         assert_eq!(cache.local_arc_count, 0, "held Arc must never be recycled into pool");
+    }
+
+    #[test]
+    fn failed_streaming_physical_read_does_not_corrupt_cached_entry_bytes() {
+        use std::cell::Cell;
+
+        struct FailReadBus {
+            fail_single: Cell<bool>,
+            fail_phys: u64,
+            global_ep: u64,
+            span2: bool,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for FailReadBus {
+            fn read_gpu(&mut self, _addr: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                if self.fail_single.get() {
+                    return Err(GpuExecError::InvalidSurface("read_gpu_fail"));
+                }
+                dst.fill(0xAB);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for FailReadBus {
+            fn write_gpu(&mut self, _addr: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn non_inline_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn physical_region_write_epoch(&self, _region: usize) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, _len: ByteLen) -> Option<u64> {
+                if self.span2 {
+                    None
+                } else {
+                    Some(gpu_va.get().saturating_sub(0x8000_0000))
+                }
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                let base = gpu_va.get().saturating_sub(0x8000_0000);
+                if self.span2 {
+                    let first = len.get() / 2;
+                    out.push((base, first));
+                    out.push((base + 0x2000, len.get() - first));
+                } else {
+                    out.push((base, len.get()));
+                }
+                Ok(())
+            }
+            fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+                if self.fail_single.get() && phys == self.fail_phys {
+                    return false;
+                }
+                dst.fill(0xCD);
+                true
+            }
+            fn bytes_equal_physical(&self, _phys: u64, _expected: &[u8]) -> Option<bool> {
+                Some(true)
+            }
+        }
+
+        // Case 1: Single span with zeroed tail fails physical read -> cached tail and bytes stay intact.
+        let addr = GpuVAddr::new(0x8000_0000);
+        let mapped_len = 256usize;
+        let full_len = 320usize;
+        let mut bus = FailReadBus {
+            fail_single: Cell::new(false),
+            fail_phys: 0,
+            global_ep: 1,
+            span2: false,
+        };
+        let mut cache = CbufReadCache::default();
+        cache.on_submit_boundary();
+        let _ = cache
+            .read_cached_with_epochs(
+                addr,
+                mapped_len,
+                full_len,
+                CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos),
+                Some(false),
+                &mut bus,
+            )
+            .unwrap();
+        // Force streaming state (`consecutive_misses >= 2`) with a sentinel in cached bytes.
+        let slot1 = cache.key_to_slot[&(addr.get(), mapped_len, full_len)];
+        cache.slab[slot1].consecutive_misses = 2;
+        cache.slab[slot1].bytes = CbufData::Shared(Arc::from(vec![0x55u8; full_len]));
+        bus.fail_single.set(true);
+        bus.global_ep = 2;
+        assert!(
+            cache
+                .read_cached_with_epochs(
+                    addr,
+                    mapped_len,
+                    full_len,
+                    CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos),
+                    Some(false),
+                    &mut bus,
+                )
+                .is_err()
+        );
+        let entry = &cache.slab[slot1];
+        assert!(
+            entry.bytes.as_slice().iter().all(|&b| b == 0x55),
+            "Single failed streaming read must not zero tail or mutate entry.bytes in place"
+        );
+
+        // Case 2: Multi span where span 2 fails -> span 1 must not be overwritten in entry.bytes.
+        let mut bus2 = FailReadBus {
+            fail_single: Cell::new(false),
+            fail_phys: 0x2000,
+            global_ep: 1,
+            span2: true,
+        };
+        let mut cache2 = CbufReadCache::default();
+        cache2.on_submit_boundary();
+        let _ = cache2
+            .read_cached_with_epochs(
+                addr,
+                mapped_len,
+                mapped_len,
+                CbufEpochSnapshot::capture(&bus2, &cache2.dirty_ssbos),
+                Some(false),
+                &mut bus2,
+            )
+            .unwrap();
+        let slot2 = cache2.key_to_slot[&(addr.get(), mapped_len, mapped_len)];
+        cache2.slab[slot2].consecutive_misses = 2;
+        cache2.slab[slot2].bytes = CbufData::Shared(Arc::from(vec![0x55u8; mapped_len]));
+        bus2.fail_single.set(true);
+        bus2.global_ep = 2;
+        assert!(
+            cache2
+                .read_cached_with_epochs(
+                    addr,
+                    mapped_len,
+                    mapped_len,
+                    CbufEpochSnapshot::capture(&bus2, &cache2.dirty_ssbos),
+                    Some(false),
+                    &mut bus2,
+                )
+                .is_err()
+        );
+        let entry2 = &cache2.slab[slot2];
+        assert!(
+            entry2.bytes.as_slice().iter().all(|&b| b == 0x55),
+            "Multi span-2 failure must not overwrite span 1 in entry.bytes"
+        );
     }
 
 }

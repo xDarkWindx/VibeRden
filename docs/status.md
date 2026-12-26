@@ -141,3 +141,4 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Uma `Condvar` por núcleo do guest e thread de prazos com precisão de µs | As esperas do núcleo 0 caem de 58 mil para 18 mil, mas o FPS não sobe (levemente menor nos pares); os prazos atrasados em `~1 ms` também não limitam a Praça |
 | Cache L1 de cbuf de `256` para `2048` posições | Os erros por conflito são baratos: `Back` em `23,6` contra `23,1 ms/f` |
 | LTO para fechar a distância | Excluído por decisão do usuário: o Vibeden de referência também é sem LTO |
+| `exp:hos_fast_yield` (pulo sem trava de `SleepThread(0/-1)` e `GetCurrentProcessorNumber`) | Perdeu nos dois pares do A/B (`20,75/21,64` vs `19,47/21,12 FPS`, `-0,90 FPS`); pular `1,8M` travas baixou `ent` em `~7,2s`, mas elevou `svc` (`+5,2–6,5s`) e `irq` (`+1,3–1,5s`), mantendo a espera total empatada em `~115s` |

@@ -601,7 +601,7 @@ impl DirtySsboIndex {
                     if let Some((seg_start, seg_end, seg_off)) = cacheable {
                         guard.record_overlay_miss_and_cache(seg_start, seg_end, cid, seg_off, shape);
                     } else {
-                        guard.invalidate_overlay_cache();
+                        guard.record_overlay_target_other();
                     }
                     Some((cid, rel_off))
                 } else {

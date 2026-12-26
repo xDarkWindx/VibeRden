@@ -19526,9 +19526,13 @@ fn finish_run_session_artifacts(
                 if !parts.is_empty() {
                     parts.push(' ');
                 }
-                parts.push_str(&format!(
-                    "{count}x(written={written_bytes:#x},bnd={bounded})"
-                ));
+                if written_bytes == u64::MAX && !bounded {
+                    parts.push_str(&format!("{count}x(other)"));
+                } else {
+                    parts.push_str(&format!(
+                        "{count}x(written={written_bytes:#x},bnd={bounded})"
+                    ));
+                }
             }
             writer.write_config_line(&format!("[Stop] overlay_target_diag: {parts}"))?;
         }

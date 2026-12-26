@@ -91,6 +91,23 @@ impl OverlayRuns {
                 }
                 return true;
             }
+            if prev_end == rel_off
+                && prev_len_usize <= 256
+                && prev_len_usize.saturating_add(bytes.len()) <= max_coalesced
+                && data_len
+                    .saturating_add(prev_len_usize)
+                    .saturating_add(bytes.len())
+                    <= 4 * 1024 * 1024
+                && let (Ok(new_data_off), Some(new_len)) =
+                    (u32::try_from(data_len), prev_len.checked_add(len_u32))
+            {
+                self.data.extend_from_within(prev_data_start..prev_data_end);
+                self.data.extend_from_slice(bytes);
+                if let Some(slot) = self.runs.get_mut(rev_idx) {
+                    *slot = (prev_off, new_data_off, new_len);
+                }
+                return true;
+            }
             // Stop at any newer overlapping entry so coalescing never reorders writes past it.
             if prev_off < end && rel_off < prev_end {
                 return false;
@@ -589,6 +606,11 @@ impl DirtyRecords {
         self.last_overlay_pending_hits = 1;
     }
 
+    pub(super) fn record_overlay_target_other(&mut self) {
+        self.invalidate_overlay_cache();
+        *self.overlay_targets.entry((u64::MAX, false)).or_insert(0) += 1;
+    }
+
     pub(super) fn iter(&self) -> std::slice::Iter<'_, DirtySsboRecord> {
         self.list.iter()
     }
@@ -908,11 +930,9 @@ impl DirtyRecords {
             })
     }
 
-    /// Like [`Self::sole_at`], also returning the full `(seg_pa_start, seg_pa_end, seg_rel_base)`
-    /// of the matched segment so single-slice callers can cache it.
-    /// Wait: if another record shares a different page inside the same segment, we must only
-    /// cache the contiguous sub-range that is actually sole — so we only cache when
-    /// `self.pages.on(&[(seg_start, seg_len)]).len() == 1`.
+    /// Like [`Self::sole_at`], also returning `(seg_pa_start, seg_pa_end, seg_rel_base)` when
+    /// `self.pages.on(&[(seg_start, seg_len)])` names only `id`, guaranteeing sole ownership across
+    /// the entire segment so single-slice callers can safely cache it.
     pub(super) fn sole_at_with_seg(
         &self,
         address: u64,
@@ -1432,5 +1452,35 @@ mod tests {
             assert_eq!(multi.exact_phys_overlaps(&query), expected, "multi query={query:?}");
         }
         assert!(multi.exact_phys_ranges.get().is_some());
+    }
+
+    #[test]
+    fn overlay_runs_coalesce_interleaved_sequential_streams() {
+        let mut runs = super::OverlayRuns::default();
+        for (off, bytes) in [
+            (0x000u64, [1u8, 2, 3, 4]),
+            (0x100u64, [10u8, 11, 12, 13]),
+            (0x004u64, [5u8, 6, 7, 8]),
+            (0x104u64, [14u8, 15, 16, 17]),
+            (0x008u64, [9u8, 10, 11, 12]),
+            (0x108u64, [18u8, 19, 20, 21]),
+        ] {
+            if !runs.try_coalesce(off, &bytes, 64) {
+                assert!(runs.push(off, &bytes));
+            }
+        }
+        assert_eq!(runs.len(), 2);
+        let pairs = runs.into_owned_pairs();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs.first().map(|(o, _)| *o), Some(0x000));
+        assert_eq!(
+            pairs.first().map(|(_, b)| b.as_slice()),
+            Some(&[1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12][..])
+        );
+        assert_eq!(pairs.get(1).map(|(o, _)| *o), Some(0x100));
+        assert_eq!(
+            pairs.get(1).map(|(_, b)| b.as_slice()),
+            Some(&[10u8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21][..])
+        );
     }
 }

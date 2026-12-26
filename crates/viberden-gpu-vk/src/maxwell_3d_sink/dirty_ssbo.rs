@@ -772,6 +772,7 @@ impl DirtySsboIndex {
     }
 
     /// Adds a report to its page, whose record may be gone.
+    #[cfg(test)]
     fn grow_by_report(
         &self,
         content_id: u64,
@@ -1015,6 +1016,7 @@ impl DirtySsboIndex {
     }
 
     /// Forgets what the CPU wrote under `span`, because the GPU writes there after it.
+    #[cfg(test)]
     fn drop_overlays_under(&self, content_id: u64, (start, end): (u64, u64)) {
         if !self.has_pending_overlays_for(content_id) {
             return;

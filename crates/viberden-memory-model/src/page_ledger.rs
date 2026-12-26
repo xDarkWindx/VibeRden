@@ -2206,6 +2206,11 @@ impl PageLedger {
                     Some(stayed) => stayed,
                     None => self.sync_page_after_opt(page, &mut slots, false, true),
                 }
+            } else if !added_new && range_no_landings {
+                match self.apply_existing_owner_producer_page(page, domain, fast_slot) {
+                    Some(stayed) => stayed,
+                    None => self.sync_page_after_opt(page, &mut slots, false, true),
+                }
             } else {
                 self.sync_page_after_opt(page, &mut slots, !range_no_landings, true)
             };
@@ -3907,6 +3912,43 @@ impl PageLedger {
         slot.arm_gen = slot.arm_gen.max(added.arm_gen);
         slot.latest_work_seq = slot.latest_work_seq.max(added.latest_work_seq);
         slot.latest_fence_seq = slot.latest_fence_seq.max(added.latest_fence_seq);
+        rec.producers_in_ram = false;
+        rec.visibility = VisibilityState::DeviceDirty;
+        Some(stayed_noaccess)
+    }
+
+    /// O(1) fast path when updating a page that already contains `owner` in
+    /// `PageProtectionState::Producer` with no active landings. Safe when the new extent's
+    /// `arm_gen`, `work_seq`, and `fence_seq` are at least the current page maxima, so overwriting
+    /// any earlier extent of `owner` cannot lower the page's maxima and `active_count` is unchanged.
+    #[inline]
+    fn apply_existing_owner_producer_page(
+        &mut self,
+        page: PageIndex,
+        domain: ProducerDomain,
+        updated: ProducerSlotSnapshot,
+    ) -> Option<bool> {
+        let rec = self.ensure_record_mut(page)?;
+        if rec.protection_state != PageProtectionState::Producer {
+            return None;
+        }
+        let slot = match domain {
+            ProducerDomain::BufferProducer => &mut rec.buffer_producer,
+            ProducerDomain::ImageProducer => &mut rec.image_producer,
+            ProducerDomain::QueryProducer => &mut rec.query_producer,
+        };
+        if slot.active_count == 0
+            || updated.arm_gen < slot.arm_gen
+            || updated.latest_work_seq < slot.latest_work_seq
+            || updated.latest_fence_seq < slot.latest_fence_seq
+        {
+            return None;
+        }
+        let stayed_noaccess = rec.host_access == HostPageAccess::NoAccess;
+        slot.arm_gen = updated.arm_gen;
+        slot.latest_work_seq = updated.latest_work_seq;
+        slot.latest_fence_seq = updated.latest_fence_seq;
+        rec.reset_volatile_streaks();
         rec.producers_in_ram = false;
         rec.visibility = VisibilityState::DeviceDirty;
         Some(stayed_noaccess)
@@ -9404,5 +9446,74 @@ mod tests {
             assert_eq!(mark(9, 0, 4, work), Err(expected));
         }
         assert!(mark(9, 0, 4, 4).is_ok());
+    }
+
+    #[test]
+    fn existing_owner_producer_page_fast_path_matches_full_scan_and_falls_back() {
+        let host_4k = HostPageSize::new(PAGE).unwrap();
+        let mut ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
+        let page = PageIndex::new(0);
+        let owner_a = test_img_prod(1);
+        let owner_b = test_img_prod(2);
+
+        // Two distinct owners share page 0 so `sole_owner` is false and `added_new` is false.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                GuestPAddr::new(0),
+                ByteLen::new(16),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_b,
+                GuestPAddr::new(0x800),
+                ByteLen::new(16),
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        // 64 distinct 16-byte extents on the same page with advancing work_seq/fence_seq.
+        for i in 0_u64..64 {
+            let work = 3 + i;
+            let _ = ledger
+                .mark_gpu_producer_batch_only(
+                    owner_a,
+                    GuestPAddr::new(i * 16),
+                    ByteLen::new(16),
+                    WorkSeq::new(work),
+                    GpuFenceSeq::new(work),
+                )
+                .unwrap();
+            let owners = ledger.page_producers.of(page);
+            let full = ledger.read_producer_slots(page, owners);
+            let rec = ledger.read_record_or_default(page);
+            assert_eq!(rec.image_producer, full.image, "extent {i}");
+            assert_eq!(rec.image_producer.active_count, 2);
+            assert_eq!(rec.image_producer.latest_work_seq, WorkSeq::new(work));
+            assert_eq!(rec.image_producer.latest_fence_seq, GpuFenceSeq::new(work));
+        }
+
+        // Non-monotonic work_seq/fence_seq on a disjoint range of the same page must fall back to
+        // `sync_page_after_opt` and keep the page's existing maxima (`66`).
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                GuestPAddr::new(0x400),
+                ByteLen::new(16),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(10),
+            )
+            .unwrap();
+        let owners = ledger.page_producers.of(page);
+        let full = ledger.read_producer_slots(page, owners);
+        let rec = ledger.read_record_or_default(page);
+        assert_eq!(rec.image_producer, full.image);
+        assert_eq!(rec.image_producer.active_count, 2);
+        assert_eq!(rec.image_producer.latest_work_seq, WorkSeq::new(66));
+        assert_eq!(rec.image_producer.latest_fence_seq, GpuFenceSeq::new(66));
     }
 }

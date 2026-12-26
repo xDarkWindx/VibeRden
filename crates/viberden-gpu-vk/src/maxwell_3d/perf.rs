@@ -99,6 +99,11 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) heap_misses_other: AtomicU64,
     pub(crate) ssbo_ro_hits: AtomicU64,
     pub(crate) ssbo_ro_misses: AtomicU64,
+    pub(crate) ssbo_ro_miss_no_cover: AtomicU64,
+    pub(crate) ssbo_ro_miss_mapping: AtomicU64,
+    pub(crate) ssbo_ro_miss_arm_fail: AtomicU64,
+    pub(crate) ssbo_ro_miss_unarmed: AtomicU64,
+    pub(crate) ssbo_ro_miss_set_aside: AtomicU64,
     pub(crate) ssbo_rw_count: AtomicU64,
     /// Storage buffers bound as zeros because nothing is mapped at their address. Always counted.
     pub(crate) unmapped_ssbos: AtomicU64,
@@ -403,6 +408,11 @@ impl Vk3dPerfAtomics {
             zpass_exact_reg: self.zpass_exact_reg.load(Ordering::Relaxed),
             zpass_sub_whole: self.zpass_sub_whole.load(Ordering::Relaxed),
             zpass_sub_exact: self.zpass_sub_exact.load(Ordering::Relaxed),
+            ssbo_ro_miss_no_cover: self.ssbo_ro_miss_no_cover.load(Ordering::Relaxed),
+            ssbo_ro_miss_mapping: self.ssbo_ro_miss_mapping.load(Ordering::Relaxed),
+            ssbo_ro_miss_arm_fail: self.ssbo_ro_miss_arm_fail.load(Ordering::Relaxed),
+            ssbo_ro_miss_unarmed: self.ssbo_ro_miss_unarmed.load(Ordering::Relaxed),
+            ssbo_ro_miss_set_aside: self.ssbo_ro_miss_set_aside.load(Ordering::Relaxed),
         }
     }
 }
@@ -453,6 +463,11 @@ pub struct Vk3dPerfSnapshot {
     pub heap_misses_other: u64,
     pub ssbo_ro_hits: u64,
     pub ssbo_ro_misses: u64,
+    pub ssbo_ro_miss_no_cover: u64,
+    pub ssbo_ro_miss_mapping: u64,
+    pub ssbo_ro_miss_arm_fail: u64,
+    pub ssbo_ro_miss_unarmed: u64,
+    pub ssbo_ro_miss_set_aside: u64,
     pub ssbo_rw_count: u64,
     pub land_pre_calls: u64,
     pub hand_overs: u64,

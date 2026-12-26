@@ -1957,6 +1957,7 @@ impl SsboContentCache {
         let seq = self.seq;
         let retain_host_bytes = self.retain_host_bytes;
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
+        let mut miss_reason: u8 = 0;
         let covering = self.find_covering_entry_base(aligned_base, min_aligned, min_offset_align);
         if let Some(entry_base) = covering
             && let Some(entry) = self.entries.get_mut(&entry_base)
@@ -2080,6 +2081,13 @@ impl SsboContentCache {
                 same_gmmu = true;
                 same_host = true;
             }
+            miss_reason = if !same_gmmu || !same_host {
+                1
+            } else if !entry.page_stamps.is_empty() {
+                2
+            } else {
+                3
+            };
             if entry.gpu_dirty && same_gmmu && same_host {
                 // Inline O(1) fast path: keep the borrowed `&mut SsboContentEntry` alive and
                 // avoid 4 extra BTreeMap lookups when clean pages, hot pages, and CPU overlays
@@ -2160,6 +2168,9 @@ impl SsboContentCache {
                 let cid = entry.content_id;
                 entry.last_used = seq;
                 if !self.refresh_gpu_dirty_clean_pages(entry_base, &asked, dirty_surfaces, bus) {
+                    if let Some(p) = perf {
+                        p.ssbo_ro_miss_set_aside.fetch_add(1, Ordering::Relaxed);
+                    }
                     // Its buffer lacks bytes that the binding asks for, and memory has the rest.
                     let need_host_cached = self.set_aside(entry_base) || need_host_cached;
                     return self.get_or_probe_window(
@@ -2759,6 +2770,12 @@ impl SsboContentCache {
         self.misses = self.misses.saturating_add(1);
         if let Some(p) = perf {
             p.ssbo_ro_misses.fetch_add(1, Ordering::Relaxed);
+            match miss_reason {
+                0 => p.ssbo_ro_miss_no_cover.fetch_add(1, Ordering::Relaxed),
+                1 => p.ssbo_ro_miss_mapping.fetch_add(1, Ordering::Relaxed),
+                2 => p.ssbo_ro_miss_arm_fail.fetch_add(1, Ordering::Relaxed),
+                _ => p.ssbo_ro_miss_unarmed.fetch_add(1, Ordering::Relaxed),
+            };
         }
         // Who writes there has its writes read back from the next window too.
         let need_host_cached =

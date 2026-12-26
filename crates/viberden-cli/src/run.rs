@@ -19247,6 +19247,17 @@ fn finish_run_session_artifacts(
                 cd.arm_declined,
             ))?;
         }
+        if vk_perf.ssbo_ro_misses != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] ssbo_miss_diag: total={} no_cover={} mapping={} arm_fail={} unarmed={} set_aside={}",
+                vk_perf.ssbo_ro_misses,
+                vk_perf.ssbo_ro_miss_no_cover,
+                vk_perf.ssbo_ro_miss_mapping,
+                vk_perf.ssbo_ro_miss_arm_fail,
+                vk_perf.ssbo_ro_miss_unarmed,
+                vk_perf.ssbo_ro_miss_set_aside,
+            ))?;
+        }
         let lc_total = vk_perf
             .linear_clear_fill_ok
             .saturating_add(vk_perf.linear_clear_reject_partial_ds)

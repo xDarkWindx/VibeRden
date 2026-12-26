@@ -411,11 +411,24 @@ impl DirtyRecords {
     ) -> Option<Growth> {
         let place = self.place_of(content_id)?;
         let record = self.list.get_mut(place)?;
-        let new_pages = spans::without(spans, &record.dirty_spans);
-        let new_bytes = spans::without(exact_spans, &record.exact_dirty_spans);
-        let mut new_segments = segments.to_vec();
-        new_segments.sort_unstable();
-        new_segments.retain(|segment| record.phys_segments.binary_search(segment).is_err());
+        let new_pages = if spans.is_empty() {
+            Vec::new()
+        } else {
+            spans::without(spans, &record.dirty_spans)
+        };
+        let new_bytes = if exact_spans.is_empty() {
+            Vec::new()
+        } else {
+            spans::without(exact_spans, &record.exact_dirty_spans)
+        };
+        let new_segments = if segments.is_empty() {
+            Vec::new()
+        } else {
+            let mut segs = segments.to_vec();
+            segs.sort_unstable();
+            segs.retain(|segment| record.phys_segments.binary_search(segment).is_err());
+            segs
+        };
         if new_bytes.is_empty() && new_pages.is_empty() && new_segments.is_empty() {
             return Some(Growth::default());
         }

@@ -127,9 +127,7 @@ impl VkMaxwell3dSink {
             return Ok(false);
         };
         // Bytes the GPU wrote there before the report must reach memory first.
-        if self.dirty_surfaces.overlaps(&phys)
-            || !(self.dirty_ssbos).check_report_page(page, frame, must_be_there)
-        {
+        if self.dirty_surfaces.overlaps(&phys) {
             return Ok(false);
         }
         let Ok(offset) = u16::try_from(start) else {
@@ -143,9 +141,15 @@ impl VkMaxwell3dSink {
             write_seq: work_seq.get(),
             gpu_ticks: bus.gpu_ticks(),
         };
-        let added =
-            self.dirty_ssbos
-                .insert_report(page, (page_va, frame), (start, end), work_seq.get());
+        let Some(added) = self.dirty_ssbos.try_insert_report(
+            page,
+            (page_va, frame),
+            (start, end),
+            work_seq.get(),
+            must_be_there,
+        ) else {
+            return Ok(false);
+        };
         let producer = ssbo_producer_id(page);
         // Whoever read these bytes from their page must look again.
         if !added.new_phys.is_empty() {

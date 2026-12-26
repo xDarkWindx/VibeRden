@@ -925,23 +925,54 @@ impl DirtySsboIndex {
             .wrapping_add(1)
     }
 
-    /// Single-lock report precheck: verifies that `content_id` exists (when `require_existing` is
-    /// true) and that no other record owns bytes on the 4 KiB physical page `pa`.
-    pub(super) fn check_report_page(
+    /// Single-lock fast path combining page ownership check, overlay trimming, and report growth.
+    /// Returns `None` when another record owns `frame` or when `require_existing` is `true` and
+    /// `content_id` is absent.
+    pub(super) fn try_insert_report(
         &self,
         content_id: u64,
-        pa: u64,
+        (page, frame): (u64, u64),
+        span: (u64, u64),
+        write_seq: u64,
         require_existing: bool,
-    ) -> bool {
-        let page = [(pa, REPORT_PAGE_BYTES)];
-        if !require_existing && !self.overlaps_record_pages(&page) {
-            return true;
+    ) -> Option<AddedReport> {
+        let page_range = [(frame, REPORT_PAGE_BYTES)];
+        let mut guard = self.records();
+        if guard.pages().any_other_on(&page_range, content_id) {
+            return None;
         }
-        let guard = self.records();
-        if require_existing && guard.get(content_id).is_none() {
-            return false;
+        if let Some(rec) = guard.get_mut(content_id) {
+            let mut cleared_overlay = false;
+            if self.has_pending_overlays_for(content_id) {
+                cut_overlays(&mut rec.pending_overlays, span);
+                cleared_overlay = rec.pending_overlays.is_empty();
+            }
+            rec.written_again(write_seq);
+            if cleared_overlay {
+                self.publish_overlays(&guard);
+            }
+            let (added, _) = self.grow(&mut guard, content_id, &[], &[span], &[])?;
+            return Some(added);
         }
-        !guard.pages().any_other_on(&page, content_id)
+        if require_existing {
+            return None;
+        }
+        drop(guard);
+        let whole = (0, REPORT_PAGE_BYTES);
+        // The end of a landing frees the page from its producer, which must not undo this report.
+        self.in_flight.wait_for_other_threads(&page_range, false);
+        let added = self.insert_dirty_spans(
+            page,
+            content_id,
+            write_seq,
+            &[whole],
+            &[span],
+            &[(0, frame, REPORT_PAGE_BYTES)],
+        );
+        Some(AddedReport {
+            new_phys: added.new_phys,
+            landing: added.landing,
+        })
     }
 
     /// Whether writes to the buffer `content_id` are yet to reach guest RAM: they are registered, or
@@ -953,6 +984,7 @@ impl DirtySsboIndex {
     }
 
     /// Registers the bytes of a report on the page `(virtual, physical)`.
+    #[cfg(test)]
     pub(super) fn insert_report(
         &self,
         content_id: u64,
@@ -1909,6 +1941,40 @@ mod tests {
         // Draining record 10 clears both the mask bit and the global flag.
         assert_eq!(idx.take_overlays_for(10).len(), 1);
         assert!(!idx.has_pending_overlays_for(10));
+        assert!(!idx.has_pending_overlays());
+    }
+
+    #[test]
+    fn try_insert_report_checks_owner_trims_overlays_and_handles_require_existing() {
+        const PA_PAGE: u64 = 0xB0_0000;
+        const VA_PAGE: u64 = 0x3_0000_0000;
+        let idx = DirtySsboIndex::default();
+
+        // Missing record: rejected when `require_existing == true`, created when `false`.
+        assert!(
+            idx.try_insert_report(20, (VA_PAGE, PA_PAGE), (0x10, 0x20), 1, true)
+                .is_none()
+        );
+        let first = idx
+            .try_insert_report(20, (VA_PAGE, PA_PAGE), (0x10, 0x20), 1, false)
+            .expect("new report page should insert");
+        assert_eq!(first.new_phys.as_ref(), &[(PA_PAGE + 0x10, 0x10)]);
+
+        // Another content_id owning the same physical page is rejected.
+        assert!(
+            idx.try_insert_report(21, (VA_PAGE, PA_PAGE), (0x30, 0x40), 2, false)
+                .is_none()
+        );
+
+        // Existing record with an overlay overlapping the new report span: trims overlay and
+        // clears the pending overlay flag/mask when empty.
+        assert!(idx.try_record_overlays(&[(PA_PAGE + 0x40, &[0x55; 8])]));
+        assert!(idx.has_pending_overlays_for(20));
+        let second = idx
+            .try_insert_report(20, (VA_PAGE, PA_PAGE), (0x40, 0x48), 3, true)
+            .expect("existing report page should grow");
+        assert_eq!(second.new_phys.as_ref(), &[(PA_PAGE + 0x40, 0x08)]);
+        assert!(!idx.has_pending_overlays_for(20));
         assert!(!idx.has_pending_overlays());
     }
 }

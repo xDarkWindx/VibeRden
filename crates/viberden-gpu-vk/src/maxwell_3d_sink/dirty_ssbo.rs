@@ -7,7 +7,7 @@ use super::dirty_records::{DirtyRecords, DirtySsboRecord, Segment};
 use super::landings::WrittenBytes;
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
 use crate::maxwell_3d::{SsboPart, is_report_page_id};
-use crate::resident_surfaces::{FxHashMap, PhysBlockBitmap, normalize_phys_ranges};
+use crate::resident_surfaces::{ChunkBloom, FxHashMap, normalize_phys_ranges};
 use crate::spans;
 
 /// Cache entry and physical segments an SSBO is landed into.
@@ -207,8 +207,8 @@ pub(super) struct DirtySsboIndex {
     phys_bbox_max: AtomicU64,
     pub(super) va_bbox_min: AtomicU64,
     pub(super) va_bbox_max: AtomicU64,
-    phys_bitmap: PhysBlockBitmap,
-    pub(super) va_bitmap: PhysBlockBitmap,
+    pa_bloom: ChunkBloom,
+    pub(super) va_bloom: ChunkBloom,
     pub(super) bus_lands: AtomicU64,
     pub(super) host_lands: AtomicU64,
     pub(super) has_pending_syncs: AtomicBool,
@@ -242,8 +242,8 @@ impl Default for DirtySsboIndex {
             phys_bbox_max: AtomicU64::new(0),
             va_bbox_min: AtomicU64::new(u64::MAX),
             va_bbox_max: AtomicU64::new(0),
-            phys_bitmap: PhysBlockBitmap::default(),
-            va_bitmap: PhysBlockBitmap::default(),
+            pa_bloom: ChunkBloom::default(),
+            va_bloom: ChunkBloom::default(),
             bus_lands: AtomicU64::new(0),
             host_lands: AtomicU64::new(0),
             has_pending_syncs: AtomicBool::new(false),
@@ -281,29 +281,27 @@ impl DirtySsboIndex {
     /// Tells the checks that take no lock what `records` holds, after some left or came back.
     fn publish(&self, records: &DirtyRecords) {
         self.mutation_gen.fetch_add(1, Ordering::Release);
-        for (index, bitmap, first, last) in [
+        for (index, bloom, first, last) in [
             (
                 records.pages(),
-                &self.phys_bitmap,
+                &self.pa_bloom,
                 &self.phys_bbox_min,
                 &self.phys_bbox_max,
             ),
             (
                 records.pages_va(),
-                &self.va_bitmap,
+                &self.va_bloom,
                 &self.va_bbox_min,
                 &self.va_bbox_max,
             ),
         ] {
-            let mut words = [0u64; PhysBlockBitmap::WORDS];
             for (start, len) in index.covered() {
-                PhysBlockBitmap::mark_range_words(&mut words, start, len);
+                bloom.insert_range(start, len);
             }
             let (start, end) = index.bounds();
-            bitmap.or_words(&words);
             first.store(start, Ordering::Release);
             last.store(end, Ordering::Release);
-            bitmap.store_words(&words);
+            bloom.rebuild_from_ranges(index.covered().into_iter());
         }
         self.count.store(records.len() as u64, Ordering::Release);
         self.publish_overlays(records);
@@ -870,13 +868,13 @@ impl DirtySsboIndex {
             if e > s {
                 let va = entry_base.saturating_add(s);
                 let span_len = e.saturating_sub(s);
-                self.va_bitmap.insert_range(va, span_len);
+                self.va_bloom.insert_range(va, span_len);
                 self.widen_va_bbox(va, span_len);
             }
         }
         for &(_, pa, len) in add_segments {
             if len > 0 {
-                self.phys_bitmap.insert_range(pa, len);
+                self.pa_bloom.insert_range(pa, len);
                 self.phys_bbox_min.fetch_min(pa, Ordering::AcqRel);
                 self.phys_bbox_max
                     .fetch_max(pa.saturating_add(len), Ordering::AcqRel);
@@ -1014,27 +1012,27 @@ impl DirtySsboIndex {
     }
 
     /// Whether a record may be on the pages of this range, without a lock.
-    fn may_overlap_va(&self, va: u64, len: u64) -> bool {
+    pub(super) fn may_overlap_va_lockfree(&self, va: u64, len: u64) -> bool {
         len > 0
             && self.count.load(Ordering::Acquire) != 0
             && va < self.va_bbox_max.load(Ordering::Acquire)
             && self.va_bbox_min.load(Ordering::Acquire) < va.saturating_add(len)
-            && self.va_bitmap.may_overlap_range(va, len)
+            && self.va_bloom.may_overlap_range(va, len)
     }
 
     pub(super) fn overlaps_va(&self, va: u64, len: u64) -> bool {
-        self.may_overlap_va(va, len) && self.records().pages_va().any_on(&[(va, len)])
+        self.may_overlap_va_lockfree(va, len) && self.records().pages_va().any_on(&[(va, len)])
     }
 
     /// Whether the GPU wrote bytes of this range. Others on their pages do not count.
     pub(super) fn overlaps_exact_va(&self, va: u64, len: u64) -> bool {
-        self.may_overlap_va(va, len) && self.records().bytes_va().any_on(&[(va, len)])
+        self.may_overlap_va_lockfree(va, len) && self.records().bytes_va().any_on(&[(va, len)])
     }
 
     /// Start and buffer of the only record on the pages of this range, and whether the GPU wrote all
     /// of it.
     pub(super) fn sole_overlapping_record(&self, va: u64, len: u64) -> Option<(u64, u64, bool)> {
-        if !self.may_overlap_va(va, len) {
+        if !self.may_overlap_va_lockfree(va, len) {
             return None;
         }
         let guard = self.records();
@@ -1068,7 +1066,7 @@ impl DirtySsboIndex {
         phys_ranges.iter().any(|&(start, len)| {
             start < last
                 && first < start.saturating_add(len)
-                && self.phys_bitmap.may_overlap_range(start, len)
+                && self.pa_bloom.may_overlap_range(start, len)
         })
     }
 
@@ -1984,5 +1982,37 @@ mod tests {
         assert!(!dup.is_new_record);
         assert!(dup.new_phys.is_empty());
         assert_eq!(idx.mutation_gen(), gen_before_dup);
+    }
+
+    #[test]
+    fn dirty_ssbo_bloom_filters_wide_bbox_and_rebuilds_on_take() {
+        let idx = DirtySsboIndex::default();
+        idx.insert_dirty_spans(
+            0x01_0000_0000,
+            100,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x100)],
+            &[(0, 0x01_0000_0000, 0x1000)],
+        );
+        idx.insert_dirty_spans(
+            0x10_0000_0000,
+            101,
+            2,
+            &[(0, 0x1000)],
+            &[(0, 0x100)],
+            &[(0, 0x10_0000_0000, 0x1000)],
+        );
+        assert!(!idx.may_overlap_va_lockfree(0x08_0000_0000, 0x1000));
+        assert!(!idx.overlaps_exact_va(0x08_0000_0000, 0x1000));
+        assert!(!idx.overlaps_phys(&[(0x08_0000_0000, 0x1000)]));
+        assert!(idx.overlaps_exact_va(0x01_0000_0000, 0x100));
+        assert!(idx.overlaps_phys(&[(0x10_0000_0000, 0x1000)]));
+
+        let taken = idx.take_overlapping_phys(&[(0x01_0000_0000, 0x1000)]);
+        assert_eq!(taken.records.len(), 1);
+        assert!(!idx.may_overlap_va_lockfree(0x01_0000_0000, 0x1000));
+        assert!(!idx.overlaps_phys(&[(0x01_0000_0000, 0x1000)]));
+        assert!(idx.overlaps_phys(&[(0x10_0000_0000, 0x1000)]));
     }
 }

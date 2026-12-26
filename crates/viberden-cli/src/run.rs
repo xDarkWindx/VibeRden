@@ -442,8 +442,13 @@ fn commit_ssbo_landings_batch_to_host(
             max_work_seq: Some(p.max_ws),
         })
         .collect();
-    host.commit_ssbo_producer_landing_batch(&batch)
-        .map_err(|_| GpuExecError::InvalidSurface("commit_ssbo_producer_landing_batch_failed"))
+    match host.commit_ssbo_producer_landing_batch(&batch) {
+        Ok(outcomes) => Ok(outcomes),
+        Err(HostMemoryError::SessionClosing) => Ok(vec![false; items.len()]),
+        Err(_) => Err(GpuExecError::InvalidSurface(
+            "commit_ssbo_producer_landing_batch_failed",
+        )),
+    }
 }
 
 fn commit_ssbo_landing_to_host(
@@ -39553,5 +39558,21 @@ mod tests {
             .unwrap();
         assert_eq!(u32::from_le_bytes(pixel), expected_rgba);
         teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn commit_ssbo_landings_batch_returns_false_on_session_closing() {
+        let host = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        host.drain_and_close();
+        let segs = [(0u64, 0x10_0000u64, 0x1000u64)];
+        let spans = [(0usize, vec![0xAAu8; 16])];
+        let items = [viberden_gpu_vk::EarlySsboLandItem {
+            producer_id: 0x1_0000_0001,
+            phys_segments: &segs,
+            spans: &spans,
+            max_work_seq: 1,
+        }];
+        let outcomes = super::commit_ssbo_landings_batch_to_host(&host, &items).unwrap();
+        assert_eq!(outcomes, vec![false]);
     }
 }

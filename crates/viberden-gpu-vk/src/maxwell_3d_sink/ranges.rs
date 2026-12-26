@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{BlockLinearRuns, GpuExecError, GpuMemoryBus};
 use viberden_hw_spec::maxwell::TicDescriptor;
-use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
+use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use crate::maxwell_3d::Vk3dPerfAtomics;
 use crate::resident_surfaces::{FxHashMap, join_phys_ranges};
@@ -446,16 +446,7 @@ pub(super) fn find_dirty_pages_in_regions(
     regions: &[usize],
     dirty_pages: &mut Vec<PageIndex>,
 ) -> bool {
-    regions.iter().all(|&region| {
-        let first_page = (region as u64) << REGION_WRITE_EPOCH_PAGE_SHIFT;
-        let end_page = (region as u64).saturating_add(1) << REGION_WRITE_EPOCH_PAGE_SHIFT;
-        let lo = stamps.partition_point(|&(p, _)| p.get() < first_page);
-        let hi = stamps.partition_point(|&(p, _)| p.get() < end_page);
-        match stamps.get(lo..hi) {
-            Some(tracked) if !tracked.is_empty() => bus.find_dirty_gpu_pages(tracked, dirty_pages),
-            _ => true,
-        }
-    })
+    bus.find_dirty_gpu_pages_in_regions(stamps, regions, dirty_pages)
 }
 
 #[inline]

@@ -447,6 +447,27 @@ impl GpuMemoryBus for RacingBus {
         Some(self.look(|ram| ram[at..at + expected.len()] == *expected))
     }
 
+    fn read_physical_if_changed(
+        &self,
+        phys: u64,
+        expected: &[u8],
+        dst: &mut [u8],
+    ) -> Option<bool> {
+        if expected.len() != dst.len() {
+            return None;
+        }
+        let at = usize::try_from(phys - VA).unwrap();
+        Some(self.look(|ram| {
+            let live = &ram[at..at + expected.len()];
+            if live == expected {
+                false
+            } else {
+                dst.copy_from_slice(live);
+                true
+            }
+        }))
+    }
+
     fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
         let at = usize::try_from(phys - VA).unwrap();
         self.look(|ram| dst.copy_from_slice(&ram[at..at + dst.len()]));

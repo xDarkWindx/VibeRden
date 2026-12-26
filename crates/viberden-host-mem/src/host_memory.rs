@@ -1928,6 +1928,37 @@ impl<T, L> HostMemory<T, L> {
         true
     }
 
+    /// Scans all `(page, expected_epoch)` sub-slices of `stamps` falling within `regions` under a
+    /// single coherence gate lock, appending changed pages into `out_dirty_pages`.
+    pub fn find_dirty_physical_pages_in_regions(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        regions: &[usize],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        if regions.is_empty() || stamps.is_empty() {
+            return true;
+        }
+        let Ok(state) = self.lock_gate() else {
+            return false;
+        };
+        for &region in regions {
+            let first_page = (region as u64) << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
+            let end_page = (region as u64).saturating_add(1)
+                << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
+            let lo = stamps.partition_point(|&(p, _)| p.get() < first_page);
+            let hi = stamps.partition_point(|&(p, _)| p.get() < end_page);
+            if let Some(tracked) = stamps.get(lo..hi)
+                && !tracked.is_empty()
+            {
+                state
+                    .ledger
+                    .collect_dirty_page_epochs(tracked, out_dirty_pages);
+            }
+        }
+        true
+    }
+
     /// Updates changed `(PageIndex, ContentEpoch)` entries in `stamps` in place and appends
     /// their indices to `out_dirty_indices`.
     pub fn refresh_dirty_physical_page_epochs(

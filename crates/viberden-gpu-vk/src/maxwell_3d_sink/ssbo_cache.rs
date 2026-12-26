@@ -810,16 +810,14 @@ impl SsboContentCache {
                     (false, entry.content_id, None)
                 }
             } else {
-                // New GPFIFO submit: snapshot epochs BEFORE reading guest memory (`[D3]`).
+                // New GPFIFO submit: snapshot region epochs BEFORE reading guest memory (`[D3]`).
+                // Skip eager per-page stamp refresh: stale stamps only over-report dirty pages,
+                // which are byte-compared anyway.
                 let _ = capture_hot_page_region_epochs(
                     &entry.hot_pages,
                     bus,
                     &mut entry.hot_region_epochs,
                 );
-                let mut ignored = std::mem::take(&mut self.scratch_hot_sub_dirty);
-                ignored.clear();
-                let _ = bus.refresh_dirty_gpu_page_epochs(&mut entry.hot_page_stamps, &mut ignored);
-                self.scratch_hot_sub_dirty = ignored;
                 if let Some(g) = cur_global {
                     entry.hot_global_write_epoch = g;
                 }
@@ -892,17 +890,12 @@ impl SsboContentCache {
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
                         continue;
                     };
-                    match bus.bytes_equal_physical(hot.phys_addr, &hot.shadow) {
-                        Some(true) => continue,
-                        Some(false) => {
-                            if !bus.read_physical_bytes(hot.phys_addr, tmp_slice)
-                                && bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err()
-                            {
-                                continue;
-                            }
-                        }
+                    match bus.read_physical_if_changed(hot.phys_addr, &hot.shadow, tmp_slice) {
+                        Some(false) => continue,
+                        Some(true) => {}
                         None => {
                             if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
+                                unchecked.push(idx);
                                 continue;
                             }
                             if tmp_slice == &*hot.shadow {
@@ -940,23 +933,18 @@ impl SsboContentCache {
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
                         continue;
                     };
-                    let changed = match bus.bytes_equal_physical(hot.phys_addr, &hot.shadow) {
-                        Some(true) => false,
-                        Some(false) => {
-                            if !bus.read_physical_bytes(hot.phys_addr, tmp_slice)
-                                && bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err()
-                            {
-                                continue;
+                    let changed =
+                        match bus.read_physical_if_changed(hot.phys_addr, &hot.shadow, tmp_slice) {
+                            Some(false) => false,
+                            Some(true) => true,
+                            None => {
+                                if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
+                                    unchecked.push(idx);
+                                    continue;
+                                }
+                                tmp_slice != &*hot.shadow
                             }
-                            true
-                        }
-                        None => {
-                            if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
-                                continue;
-                            }
-                            tmp_slice != &*hot.shadow
-                        }
-                    };
+                        };
                     if changed {
                         hot.clean_submits = 0;
                         if let Some((rel, bytes)) =
@@ -3023,6 +3011,27 @@ mod ssbo_fastpath_tests {
             };
             dst.copy_from_slice(src);
             true
+        }
+        fn read_physical_if_changed(
+            &self,
+            phys: u64,
+            expected: &[u8],
+            dst: &mut [u8],
+        ) -> Option<bool> {
+            if expected.len() != dst.len() {
+                return None;
+            }
+            self.bytes_eq_calls.fetch_add(1, Ordering::Relaxed);
+            let off = usize::try_from(phys).ok()?;
+            let src = off
+                .checked_add(expected.len())
+                .and_then(|end| self.ram.get(off..end))?;
+            if src == expected {
+                return Some(false);
+            }
+            self.read_phys_calls.fetch_add(1, Ordering::Relaxed);
+            dst.copy_from_slice(src);
+            Some(true)
         }
         fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
             Ok(())

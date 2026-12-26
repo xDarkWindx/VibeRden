@@ -698,6 +698,29 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         false
     }
 
+    /// Scans all `(page, expected_epoch)` sub-slices of `stamps` within `regions` (preferably
+    /// under a single coherence lock). Returns `false` when unsupported.
+    fn find_dirty_gpu_pages_in_regions(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        regions: &[usize],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        regions.iter().all(|&region| {
+            let first_page = (region as u64) << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
+            let end_page = (region as u64).saturating_add(1)
+                << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
+            let lo = stamps.partition_point(|&(p, _)| p.get() < first_page);
+            let hi = stamps.partition_point(|&(p, _)| p.get() < end_page);
+            match stamps.get(lo..hi) {
+                Some(tracked) if !tracked.is_empty() => {
+                    self.find_dirty_gpu_pages(tracked, out_dirty_pages)
+                }
+                _ => true,
+            }
+        })
+    }
+
     /// Updates changed `(PageIndex, ContentEpoch)` entries in `stamps` in place and appends their
     /// indices to `out_dirty_indices`. Returns `false` when unsupported.
     fn refresh_dirty_gpu_page_epochs(

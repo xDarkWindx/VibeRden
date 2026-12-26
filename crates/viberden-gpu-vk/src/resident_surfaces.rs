@@ -5,7 +5,7 @@
 //! GPU VAs and sRGB/UNORM format views share the same backing `VkImage`.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -982,6 +982,9 @@ pub(crate) struct ResidentSurfaceTable {
     /// Those that hold bytes guest memory lacks.
     drawn: ByAddress<ImageHandle>,
     drawn_count: u64,
+    /// Clean (`!dirty_on_gpu`) surfaces ordered by ascending `(last_used_seq, handle)` for O(1)
+    /// amortized LRU eviction without scanning `key_to_handle`.
+    clean_lru: BTreeSet<(u64, ImageHandle)>,
     written: RecentChanges,
     total_bytes: usize,
     seq: u64,
@@ -1021,6 +1024,7 @@ impl ResidentSurfaceTable {
             on_memory: ByAddress::default(),
             drawn: ByAddress::default(),
             drawn_count: 0,
+            clean_lru: BTreeSet::new(),
             written: RecentChanges::default(),
             total_bytes: 0,
             seq: 0,
@@ -1089,9 +1093,11 @@ impl ResidentSurfaceTable {
         self.written.note(ranges);
         entry.content.producer_gen = entry.content.producer_gen.saturating_add(1);
         let newly = !entry.content.dirty_on_gpu;
+        let old_seq = entry.last_used_seq;
         entry.content.dirty_on_gpu = true;
         let drawn = (entry.image_id, entry.content.producer_gen, newly);
         if newly {
+            self.clean_lru.remove(&(old_seq, handle));
             self.drawn.add(handle, ranges);
             self.drawn_count = self.drawn_count.saturating_add(1);
             self.mark_snapshot_changed();
@@ -1150,6 +1156,7 @@ impl ResidentSurfaceTable {
         if std::mem::take(&mut entry.content.dirty_on_gpu) {
             self.drawn.remove(handle, &entry.key.phys_ranges);
             self.drawn_count = self.drawn_count.saturating_sub(1);
+            self.clean_lru.insert((entry.last_used_seq, handle));
             changed = true;
         }
         if !page_stamps.is_empty() {
@@ -1214,7 +1221,12 @@ impl ResidentSurfaceTable {
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
         if let Ok(entry) = self.slots.get_mut(handle) {
+            let old_seq = entry.last_used_seq;
             entry.last_used_seq = seq;
+            if !entry.content.dirty_on_gpu {
+                self.clean_lru.remove(&(old_seq, handle));
+                self.clean_lru.insert((seq, handle));
+            }
         }
     }
 
@@ -1258,6 +1270,8 @@ impl ResidentSurfaceTable {
         if entry.content.dirty_on_gpu {
             self.drawn.remove(handle, ranges);
             self.drawn_count = self.drawn_count.saturating_sub(1);
+        } else {
+            self.clean_lru.remove(&(entry.last_used_seq, handle));
         }
         self.written.note(ranges);
         self.total_bytes = self.total_bytes.saturating_sub(entry.footprint_bytes);
@@ -1391,20 +1405,16 @@ impl ResidentSurfaceTable {
         incoming_bytes: usize,
         protected_handles: &[ImageHandle],
     ) -> Vec<ResidentSurfaceEntry> {
+        if self.clean_lru.is_empty() {
+            return Vec::new();
+        }
         let mut evicted = Vec::new();
         while (self.key_to_handle.len() >= self.max_entries
             || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
-            && let Some(evict_handle) = self
-                .key_to_handle
-                .values()
-                .copied()
-                .filter(|h| !protected_handles.contains(h) && !self.held.is_held(*h))
-                .filter_map(|h| {
-                    let e = self.slots.get(h).ok()?;
-                    (!e.content.dirty_on_gpu).then_some((h, e.last_used_seq))
-                })
-                .min_by_key(|&(_, seq)| seq)
-                .map(|(h, _)| h)
+            && let Some(&(_, evict_handle)) = self
+                .clean_lru
+                .iter()
+                .find(|&&(_, h)| !protected_handles.contains(&h) && !self.held.is_held(h))
         {
             evicted.extend(self.remove(evict_handle));
         }
@@ -1482,7 +1492,8 @@ impl ResidentSurfaceTable {
             retired.extend(self.remove(prev));
         }
         retired.extend(self.evict_for_handles(entry.footprint_bytes, protected_handles));
-        entry.last_used_seq = self.next_seq();
+        let entry_seq = self.next_seq();
+        entry.last_used_seq = entry_seq;
         let key = entry.key.clone();
         let (image_id, footprint) = (entry.image_id, entry.footprint_bytes);
         let is_drawn = entry.content.dirty_on_gpu;
@@ -1498,6 +1509,8 @@ impl ResidentSurfaceTable {
         if is_drawn {
             self.drawn.add(handle, &key.phys_ranges);
             self.drawn_count = self.drawn_count.saturating_add(1);
+        } else {
+            self.clean_lru.insert((entry_seq, handle));
         }
         self.written.note(&key.phys_ranges);
         self.key_to_handle.insert(key, handle);
@@ -1534,6 +1547,7 @@ impl ResidentSurfaceTable {
         self.on_memory.clear();
         self.drawn.clear();
         self.drawn_count = 0;
+        self.clean_lru.clear();
         self.written.note_all();
         self.total_bytes = 0;
         if had_entries {
@@ -2301,5 +2315,52 @@ pub(crate) mod tests {
         let gen2 = idx.generation();
         idx.publish_with_retire(None, None);
         assert_eq!(idx.generation(), gen2);
+    }
+
+    #[test]
+    fn clean_lru_tracks_touch_dirty_clean_and_evicts_oldest_unprotected() {
+        let mut table = ResidentSurfaceTable::with_limits(4096 * 3, 3);
+        let k1 = dummy_key(0x10_0000, 4096, false);
+        let k3 = dummy_key(0x30_0000, 4096, false);
+
+        let (h1, _) =
+            table.insert_or_replace_with_handles(dummy_entry(0x10_0000, 4096, 4096, false, 1, false), &[]);
+        let (h2, _) =
+            table.insert_or_replace_with_handles(dummy_entry(0x20_0000, 4096, 4096, false, 2, false), &[]);
+        let (h3, _) =
+            table.insert_or_replace_with_handles(dummy_entry(0x30_0000, 4096, 4096, true, 3, false), &[]);
+        let (h1, h2, h3) = (h1.unwrap(), h2.unwrap(), h3.unwrap());
+        assert_eq!(table.clean_lru.len(), 2);
+
+        // Touch h1 so h2 becomes the oldest clean entry.
+        table.touch_handle(h1);
+        assert_eq!(table.clean_lru.len(), 2);
+
+        // Protecting h2 skips it and evicts h1 instead.
+        let evicted = table.evict_for_handles(4096, &[h2]);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, k1);
+        assert_eq!(table.clean_lru.len(), 1);
+
+        // Marking h2 dirty removes it from clean_lru; eviction finds nothing to evict.
+        let _ = table.note_drawn(h2);
+        assert!(table.clean_lru.is_empty());
+        assert!(table.evict_for_handles(4096, &[]).is_empty());
+
+        // Marking h3 clean inserts it into clean_lru so k4 evicts h3.
+        let id3 = table.get_by_handle(h3).unwrap().image_id;
+        let gen3 = table.get_by_handle(h3).unwrap().content.producer_gen;
+        assert_eq!(
+            table.mark_clean(id3, gen3, Arc::from([]), None),
+            MarkCleanOutcome::Cleaned
+        );
+        assert_eq!(table.clean_lru.len(), 1);
+        let (_, retired) = table.insert_or_replace_with_handles(
+            dummy_entry(0x40_0000, 4096 * 2, 4096 * 2, false, 4, false),
+            &[],
+        );
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].key, k3);
+        assert_eq!(table.clean_lru.len(), 1);
     }
 }

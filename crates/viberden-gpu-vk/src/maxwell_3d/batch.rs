@@ -426,6 +426,11 @@ impl Maxwell3dVkSession {
         }
     }
 
+    /// Returns the number of operations recorded into the currently open command-buffer batch.
+    pub(crate) const fn pending_ops(&self) -> u32 {
+        self.pending_ops
+    }
+
     /// Returns `true` when at least one dirty history-predicted SSBO has not yet had its current
     /// `write_gen` submitted with an eager DMA readback copy (regardless of whether `pending_cb`
     /// is currently open).

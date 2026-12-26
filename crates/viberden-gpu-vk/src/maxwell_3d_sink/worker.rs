@@ -1103,9 +1103,6 @@ pub(super) struct WorkerState {
     pub(super) preamble_arc_pool: PreambleArcPool,
     pub(super) local_recycled_preambles: Vec<Arc<CachedDrawPreamblePayload>>,
     pub(super) pending_async: Arc<PendingAsyncMsgs>,
-    /// Fast local flag set when a compute dispatch records a history-predicted dirty SSBO so we
-    /// flush the eager DMA copy at compute->graphics phase boundaries or before blocking on `rx`.
-    pub(super) has_eager_ssbo_pending: bool,
     /// Armed at `EndSubmitEagerLand` so completed eager SSBO copies early-land at submit end
     /// rather than ping-ponging `HostMemory` protections mid-submit.
     pub(super) eager_land_armed: bool,
@@ -1152,6 +1149,13 @@ fn make_tex(tex: &DecodedTexture2d) -> (ShaderStage, u32, Maxwell3dTextureUpload
         },
         tex.content_id,
     )
+}
+
+const EAGER_END_SUBMIT_MIN_OPS: u32 = 256;
+
+#[inline]
+const fn should_submit_eager_end(pending_ops: u32) -> bool {
+    pending_ops >= EAGER_END_SUBMIT_MIN_OPS
 }
 
 impl WorkerState {
@@ -2367,27 +2371,6 @@ impl WorkerState {
         dirty_count
     }
 
-    fn flush_eager_ssbo_on_phase_boundary(&mut self) {
-        if !self.has_eager_ssbo_pending {
-            return;
-        }
-        self.has_eager_ssbo_pending = false;
-        if let Some(session) = self.session.as_mut() {
-            if let Err(err) =
-                session.submit_if_eager_ssbo_pending(crate::maxwell_3d::SubmitCause::EagerPhase)
-            {
-                let mut slot = self
-                    .async_error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(err.to_string());
-                }
-            }
-            self.sync_resident_batch_flushes();
-        }
-    }
-
     fn has_unlanded_eager_ssbos(&self) -> bool {
         self.eager_land_armed
             && self.has_early_ssbo_lander.load(Ordering::Relaxed)
@@ -2512,7 +2495,6 @@ impl WorkerState {
         );
         flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
         flush_recycled_preambles(&self.preamble_arc_pool, &mut self.local_recycled_preambles);
-        self.has_eager_ssbo_pending = false;
         if let Some(session) = self.session.as_mut() {
             if let Err(err) = session.maybe_submit_idle_batch() {
                 let mut slot = self
@@ -2580,7 +2562,6 @@ impl WorkerState {
                 force_flush,
                 reply,
             } => {
-                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2604,7 +2585,6 @@ impl WorkerState {
                 force_flush,
                 reply,
             } => {
-                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2620,7 +2600,6 @@ impl WorkerState {
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentBlit2d { req, reply } => {
-                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2640,7 +2619,6 @@ impl WorkerState {
                 zeta,
                 optimistic_sync,
             } => {
-                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2668,7 +2646,6 @@ impl WorkerState {
                 mut req,
                 optimistic_sync,
             } => {
-                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2696,7 +2673,6 @@ impl WorkerState {
                 req,
                 optimistic_sync,
             } => {
-                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2724,7 +2700,6 @@ impl WorkerState {
                 req,
                 optimistic_sync,
             } => {
-                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2748,16 +2723,12 @@ impl WorkerState {
                 );
             }
             WorkerMsg::ResidentCompute { target, req, reply } => {
-                let mark_eager = req.early_copies.iter().any(EarlyCopy::has_bytes);
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self
                     .ensure_session_resident(&target)
                     .and_then(|session| session.execute_resident_compute_dispatch(&req));
-                if res.is_ok() && mark_eager {
-                    self.has_eager_ssbo_pending = true;
-                }
                 self.finish_resident_op(
                     before_rev,
                     before_topo_rev,
@@ -2773,7 +2744,6 @@ impl WorkerState {
                 req,
                 optimistic_sync,
             } => {
-                let mark_eager = req.early_copies.iter().any(EarlyCopy::has_bytes);
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2781,9 +2751,7 @@ impl WorkerState {
                     .ensure_session_resident(&target)
                     .and_then(|session| session.execute_resident_compute_dispatch(&req));
                 let is_err = res.is_err();
-                if !is_err && mark_eager {
-                    self.has_eager_ssbo_pending = true;
-                } else if let Err(err) = res {
+                if let Err(err) = res {
                     let mut slot = self
                         .async_error
                         .lock()
@@ -3022,8 +2990,9 @@ impl WorkerState {
                 self.serve_waiting_captures();
             }
             WorkerMsg::EndSubmitEagerLand => {
-                self.has_eager_ssbo_pending = false;
-                if let Some(session) = self.session.as_mut() {
+                if let Some(session) = self.session.as_mut()
+                    && should_submit_eager_end(session.pending_ops())
+                {
                     if let Err(err) = session
                         .submit_if_eager_ssbo_pending(crate::maxwell_3d::SubmitCause::EagerEnd)
                     {
@@ -3311,5 +3280,19 @@ impl PendingAsyncMsgs {
             self.flush_with_tx(&tx)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod eager_end_tests {
+    use super::*;
+
+    #[test]
+    fn eager_end_coalesces_small_batches_and_flushes_at_threshold() {
+        assert!(!should_submit_eager_end(0));
+        assert!(!should_submit_eager_end(1));
+        assert!(!should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS - 1));
+        assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS));
+        assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS + 100));
     }
 }

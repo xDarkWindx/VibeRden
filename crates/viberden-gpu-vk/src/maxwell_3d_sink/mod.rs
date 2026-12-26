@@ -1818,7 +1818,6 @@ impl VkMaxwell3dSink {
                         preamble_arc_pool: worker_preamble_arc_pool,
                         local_recycled_preambles: Vec::with_capacity(16),
                         pending_async: worker_pending_async,
-                        has_eager_ssbo_pending: false,
                         eager_land_armed: false,
                     };
                     state.run(&rx);

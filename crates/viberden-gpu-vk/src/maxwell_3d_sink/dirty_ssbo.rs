@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::dirty_records::{DirtyRecords, DirtySsboRecord, Segment};
+use super::dirty_records::{AddedReportPhys, DirtyRecords, DirtySsboRecord, Segment};
 use super::landings::WrittenBytes;
 use super::lands_in_flight::{InFlightLand, LandsInFlight, TakenBuffer};
 use crate::maxwell_3d::{SsboPart, is_report_page_id};
@@ -28,15 +28,22 @@ pub(super) struct AddedSpans {
     /// Where all its bytes are, while an early copy of some of them comes to memory.
     pub(super) landing: Option<Arc<[(u64, u64)]>>,
     /// The generation of the index before this and from now on.
+    #[cfg_attr(not(test), expect(dead_code, reason = "kept for mutation_gen contract tests"))]
     pub(super) index_gens: (u64, u64),
+    /// Invalidation generation (only bumped on removals/clears/early-land start, not span additions).
+    pub(super) inval_gen: u64,
 }
 
 /// What a report added to the record of its page.
 pub(super) struct AddedReport {
     /// Whether this call created the page record (requiring initial `HostMemory` registration).
     pub(super) is_new_record: bool,
-    /// [`AddedSpans::new_phys`].
-    pub(super) new_phys: Arc<[(u64, u64)]>,
+    /// Whether this new report page is eligible for whole-page registration in `HostMemory`.
+    pub(super) allow_whole_page: bool,
+    /// Whether this existing report page is currently registered whole-page in `HostMemory`.
+    pub(super) whole_page_registered: bool,
+    /// Newly added byte-exact physical ranges (stack-allocated on monotonic sub-report appends).
+    pub(super) new_phys: AddedReportPhys,
     /// [`AddedSpans::landing`].
     pub(super) landing: Option<Arc<[(u64, u64)]>>,
 }
@@ -203,6 +210,8 @@ impl TakenSsbos {
 pub(super) struct DirtySsboIndex {
     pub(super) count: AtomicU64,
     pub(super) mutation_gen: AtomicU64,
+    pub(super) inval_gen: AtomicU64,
+    whole_page_report_count: AtomicU64,
     phys_bbox_min: AtomicU64,
     phys_bbox_max: AtomicU64,
     pub(super) va_bbox_min: AtomicU64,
@@ -238,6 +247,8 @@ impl Default for DirtySsboIndex {
         Self {
             count: AtomicU64::new(0),
             mutation_gen: AtomicU64::new(1),
+            inval_gen: AtomicU64::new(1),
+            whole_page_report_count: AtomicU64::new(0),
             phys_bbox_min: AtomicU64::new(u64::MAX),
             phys_bbox_max: AtomicU64::new(0),
             va_bbox_min: AtomicU64::new(u64::MAX),
@@ -281,6 +292,9 @@ impl DirtySsboIndex {
     /// Tells the checks that take no lock what `records` holds, after some left or came back.
     fn publish(&self, records: &DirtyRecords) {
         self.mutation_gen.fetch_add(1, Ordering::Release);
+        self.inval_gen.fetch_add(1, Ordering::Release);
+        self.whole_page_report_count
+            .store(records.whole_page_reports(), Ordering::Release);
         for (index, bloom, first, last) in [
             (
                 records.pages(),
@@ -699,6 +713,64 @@ impl DirtySsboIndex {
         self.mutation_gen.load(Ordering::Acquire)
     }
 
+    pub(super) fn inval_gen(&self) -> u64 {
+        self.inval_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn has_whole_page_reports(&self) -> bool {
+        self.whole_page_report_count.load(Ordering::Acquire) != 0
+    }
+
+    pub(super) fn set_whole_page_report(&self, content_id: u64, enabled: bool) {
+        let mut guard = self.records();
+        if guard.set_whole_page_registered(content_id, enabled) {
+            self.whole_page_report_count
+                .store(guard.whole_page_reports(), Ordering::Release);
+        }
+    }
+
+    /// Transitions any whole-page ZPass report records overlapping `phys_ranges` to exact-byte
+    /// tracking and returns `(producer_id, page_paddr, exact_phys_ranges)` to narrow in `HostMemory`.
+    pub(super) fn take_whole_page_reports_to_narrow(
+        &self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Vec<(u64, u64, Arc<[(u64, u64)]>)> {
+        if !self.has_whole_page_reports() || phys_ranges.is_empty() {
+            return Vec::new();
+        }
+        if !self.may_overlap_phys(phys_ranges) {
+            return Vec::new();
+        }
+        let mut guard = self.records();
+        if guard.whole_page_reports() == 0 {
+            return Vec::new();
+        }
+        let ids = guard.pages().on(phys_ranges);
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(rec) = guard.get(id) else {
+                continue;
+            };
+            if !rec.whole_page_registered {
+                continue;
+            }
+            let frame = rec.phys_segments().first().map_or(0, |&(_, pa, _)| pa);
+            let exact = Arc::clone(rec.exact_phys_ranges());
+            guard.set_whole_page_registered(id, false);
+            guard.mark_exact_report_page(frame);
+            out.push((ssbo_producer_id(id), frame, exact));
+        }
+        if !out.is_empty() {
+            self.whole_page_report_count
+                .store(guard.whole_page_reports(), Ordering::Release);
+        }
+        out
+    }
+
     pub(super) fn clone_dirty_and_exact_spans(&self, content_id: u64) -> DirtySsboSpanPair {
         if self.count.load(Ordering::Acquire) == 0 {
             return (Vec::new(), Vec::new());
@@ -734,11 +806,17 @@ impl DirtySsboIndex {
         segments: &[Segment],
     ) -> Option<AddedSpans> {
         let (added, index_gens) = self.grow(records, content_id, spans, exact_spans, segments)?;
+        let new_phys = match added.new_phys {
+            AddedReportPhys::Multi(arc) => arc,
+            AddedReportPhys::Single(pair) => Arc::from([pair]),
+            AddedReportPhys::Empty => Arc::from([]),
+        };
         Some(AddedSpans {
             held: records.get(content_id)?.held(),
-            new_phys: added.new_phys,
+            new_phys,
             landing: added.landing,
             index_gens,
+            inval_gen: self.inval_gen(),
         })
     }
 
@@ -753,6 +831,7 @@ impl DirtySsboIndex {
     ) -> Option<(AddedReport, (u64, u64))> {
         let grown = records.extend(content_id, spans, exact_spans, segments)?;
         let record = records.get(content_id)?;
+        let whole_page_registered = record.whole_page_registered;
         let landing = record
             .lands_early()
             .then(|| Arc::clone(record.exact_phys_ranges()));
@@ -766,7 +845,9 @@ impl DirtySsboIndex {
         self.drop_overlays_of_others(records, content_id, &grown.new_phys);
         let added = AddedReport {
             is_new_record: false,
-            new_phys: grown.new_phys,
+            allow_whole_page: false,
+            whole_page_registered,
+            new_phys: AddedReportPhys::Multi(grown.new_phys),
             landing,
         };
         Some((added, (before, after)))
@@ -821,6 +902,7 @@ impl DirtySsboIndex {
         }
         let target = (rec.entry_base, rec.segments_of(part)?);
         guard.set_lands_early(content_id, true);
+        self.inval_gen.fetch_add(1, Ordering::Release);
         Some(target)
     }
 
@@ -900,11 +982,13 @@ impl DirtySsboIndex {
         self.count.store(guard.len() as u64, Ordering::Release);
         self.drop_overlays_of_others(&mut guard, content_id, &new_phys);
         let before = self.mutation_gen();
+        let inval_gen = self.inval_gen();
         AddedSpans {
             held,
             new_phys,
             landing: None,
             index_gens: (before, self.next_mutation_gen()),
+            inval_gen,
         }
     }
 
@@ -938,6 +1022,7 @@ impl DirtySsboIndex {
             }
             rec.written_again(write_seq);
             let early_landing = rec.lands_early();
+            let whole_page_registered = rec.whole_page_registered;
             if cleared_overlay {
                 self.publish_overlays(&guard);
             }
@@ -945,10 +1030,20 @@ impl DirtySsboIndex {
             if !new_phys.is_empty() {
                 let _ = self.next_mutation_gen();
             }
-            let landing =
-                early_landing.then(|| Arc::clone(guard.get(content_id).map_or(&new_phys, DirtySsboRecord::exact_phys_ranges)));
+            let landing = early_landing.then(|| {
+                if whole_page_registered {
+                    Arc::from([(frame, REPORT_PAGE_BYTES)])
+                } else {
+                    guard.get(content_id).map_or_else(
+                        || Arc::from(new_phys.as_slice()),
+                        |r| Arc::clone(r.exact_phys_ranges()),
+                    )
+                }
+            });
             return Some(AddedReport {
                 is_new_record: false,
+                allow_whole_page: false,
+                whole_page_registered,
                 new_phys,
                 landing,
             });
@@ -956,6 +1051,7 @@ impl DirtySsboIndex {
         if require_existing {
             return None;
         }
+        let allow_whole_page = !guard.is_exact_report_page(frame);
         drop(guard);
         let whole = (0, REPORT_PAGE_BYTES);
         // The end of a landing frees the page from its producer, which must not undo this report.
@@ -970,7 +1066,9 @@ impl DirtySsboIndex {
         );
         Some(AddedReport {
             is_new_record: true,
-            new_phys: added.new_phys,
+            allow_whole_page,
+            whole_page_registered: false,
+            new_phys: AddedReportPhys::Multi(added.new_phys),
             landing: added.landing,
         })
     }
@@ -1948,7 +2046,7 @@ mod tests {
             .try_insert_report(20, (VA_PAGE, PA_PAGE), (0x10, 0x20), 1, false)
             .expect("new report page should insert");
         assert!(first.is_new_record);
-        assert_eq!(first.new_phys.as_ref(), &[(PA_PAGE + 0x10, 0x10)]);
+        assert_eq!(first.new_phys.as_slice(), &[(PA_PAGE + 0x10, 0x10)]);
         let gen_after_first = idx.mutation_gen();
 
         // Another content_id owning the same physical page is rejected.
@@ -1965,7 +2063,7 @@ mod tests {
             .try_insert_report(20, (VA_PAGE, PA_PAGE), (0x40, 0x48), 3, true)
             .expect("existing report page should grow");
         assert!(!second.is_new_record);
-        assert_eq!(second.new_phys.as_ref(), &[(PA_PAGE + 0x40, 0x08)]);
+        assert_eq!(second.new_phys.as_slice(), &[(PA_PAGE + 0x40, 0x08)]);
         assert!(idx.mutation_gen() > gen_after_first);
         assert!(idx.overlaps_exact_va(VA_PAGE + 0x40, 8));
         assert!(idx.overlaps_exact_phys(&[(PA_PAGE + 0x40, 8)]));

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::dirty_ssbo::{DirtySsboSpanList, DirtySsboSpanPair, clip_segments_to_spans};
 use crate::by_address::ByAddress;
-use crate::resident_surfaces::{FxHashMap, normalize_phys_ranges};
+use crate::resident_surfaces::{FxHashMap, FxHashSet, normalize_phys_ranges};
 use crate::spans;
 
 /// Offset in the window, physical address and length.
@@ -47,6 +47,8 @@ pub(super) struct DirtySsboRecord {
     pub(super) pending_overlays: Vec<(u64, Vec<u8>)>,
     /// Landings that took a part of it since the last write.
     parts_taken: u32,
+    /// `true` while `HostMemory` tracks the full 4 KiB page for this ZPass report owner.
+    pub(super) whole_page_registered: bool,
 }
 
 /// The parts of `segments` on `spans` of the window.
@@ -82,6 +84,7 @@ impl DirtySsboRecord {
             exact_phys_ranges: OnceCell::new(),
             pending_overlays: Vec::new(),
             parts_taken: 0,
+            whole_page_registered: false,
         };
         record.extend(spans, exact_spans, segments);
         record
@@ -262,6 +265,34 @@ pub(super) struct Growth {
     pub(super) new_phys: Arc<[(u64, u64)]>,
 }
 
+/// Stack-friendly physical ranges returned when extending a ZPass report page.
+#[derive(Debug)]
+pub(super) enum AddedReportPhys {
+    Empty,
+    Single((u64, u64)),
+    Multi(Arc<[(u64, u64)]>),
+}
+
+impl AddedReportPhys {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Single((_, len)) => *len == 0,
+            Self::Multi(s) => s.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[(u64, u64)] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(pair) => std::slice::from_ref(pair),
+            Self::Multi(s) => s.as_ref(),
+        }
+    }
+}
+
 /// All records, with one per buffer.
 #[derive(Default)]
 pub(super) struct DirtyRecords {
@@ -274,6 +305,10 @@ pub(super) struct DirtyRecords {
     bytes: ByAddress<u64>,
     pages_va: ByAddress<u64>,
     bytes_va: ByAddress<u64>,
+    /// Report page frames that were narrowed due to sibling watch/access and must stay exact.
+    exact_report_pages: FxHashSet<u64>,
+    /// Number of live records with `whole_page_registered == true`.
+    whole_page_reports: u64,
 }
 
 impl DirtyRecords {
@@ -283,6 +318,36 @@ impl DirtyRecords {
 
     pub(super) const fn len(&self) -> usize {
         self.list.len()
+    }
+
+    pub(super) const fn whole_page_reports(&self) -> u64 {
+        self.whole_page_reports
+    }
+
+    pub(super) fn is_exact_report_page(&self, frame: u64) -> bool {
+        self.exact_report_pages.contains(&frame)
+    }
+
+    pub(super) fn mark_exact_report_page(&mut self, frame: u64) {
+        if self.exact_report_pages.len() < 4096 {
+            self.exact_report_pages.insert(frame);
+        }
+    }
+
+    pub(super) fn set_whole_page_registered(&mut self, content_id: u64, enabled: bool) -> bool {
+        let Some(record) = self.get_mut(content_id) else {
+            return false;
+        };
+        if record.whole_page_registered == enabled {
+            return false;
+        }
+        record.whole_page_registered = enabled;
+        if enabled {
+            self.whole_page_reports = self.whole_page_reports.saturating_add(1);
+        } else {
+            self.whole_page_reports = self.whole_page_reports.saturating_sub(1);
+        }
+        true
     }
 
     pub(super) fn set_lands_early(&mut self, content_id: u64, lands: bool) {
@@ -307,6 +372,9 @@ impl DirtyRecords {
     /// Puts a record in whose buffer has none.
     pub(super) fn insert(&mut self, record: DirtySsboRecord) {
         let id = record.content_id;
+        if record.whole_page_registered {
+            self.whole_page_reports = self.whole_page_reports.saturating_add(1);
+        }
         self.pages.add(id, &record.phys_ranges);
         self.bytes.add(id, record.exact_phys_ranges());
         self.pages_va.add(id, &record.placed(&record.dirty_spans));
@@ -319,6 +387,9 @@ impl DirtyRecords {
     pub(super) fn remove(&mut self, content_id: u64) -> Option<DirtySsboRecord> {
         let place = self.places.remove(&content_id)?;
         let record = self.list.swap_remove(place);
+        if record.whole_page_registered {
+            self.whole_page_reports = self.whole_page_reports.saturating_sub(1);
+        }
         if let Some(moved) = self.list.get(place) {
             self.places.insert(moved.content_id, place);
         }
@@ -382,7 +453,10 @@ impl DirtyRecords {
     }
 
     pub(super) fn take(&mut self) -> Vec<DirtySsboRecord> {
-        std::mem::take(self).list
+        let exact_report_pages = std::mem::take(&mut self.exact_report_pages);
+        let list = std::mem::take(self).list;
+        self.exact_report_pages = exact_report_pages;
+        list
     }
 
     /// Puts back what a landing took and could not write to memory.
@@ -454,20 +528,38 @@ impl DirtyRecords {
 
     /// Fast path for adding a sub-report byte span to an already-registered ZPass report page.
     /// Skips `pages`, `pages_va`, and segment merging since the full 4 KiB page is already tracked.
-    /// Returns the newly added byte-exact physical ranges (empty if already covered).
+    /// Returns newly added byte-exact physical ranges without heap allocation on monotonic appends.
     pub(super) fn extend_report_exact_span(
         &mut self,
         content_id: u64,
         span: (u64, u64),
-    ) -> Option<Arc<[(u64, u64)]>> {
+    ) -> Option<AddedReportPhys> {
         let place = self.place_of(content_id)?;
         let record = self.list.get_mut(place)?;
         if span.0 >= span.1 || spans::covers(&record.exact_dirty_spans, span) {
-            return Some(Arc::from([]));
+            return Some(AddedReportPhys::Empty);
+        }
+        // Zero-alloc monotonic append fast path for single-page ZPass reports.
+        if let &[(0, frame, 0x1000)] = record.phys_segments.as_ref()
+            && let Some(last) = record.exact_dirty_spans.last_mut()
+            && span.0 >= last.1
+        {
+            if span.0 == last.1 {
+                last.1 = span.1;
+            } else {
+                record.exact_dirty_spans.push(span);
+            }
+            record.exact_phys_ranges = OnceCell::new();
+            let len = span.1.saturating_sub(span.0);
+            let new_phys = (frame.saturating_add(span.0), len);
+            self.bytes.add(content_id, &[new_phys]);
+            self.bytes_va
+                .add(content_id, &[(record.entry_base.saturating_add(span.0), len)]);
+            return Some(AddedReportPhys::Single(new_phys));
         }
         let new_bytes = spans::without(&[span], &record.exact_dirty_spans);
         if new_bytes.is_empty() {
-            return Some(Arc::from([]));
+            return Some(AddedReportPhys::Empty);
         }
         spans::merge(&mut record.exact_dirty_spans, &new_bytes);
         record.exact_phys_ranges = OnceCell::new();
@@ -475,7 +567,7 @@ impl DirtyRecords {
         let placed_bytes = record.placed(&new_bytes);
         self.bytes.add(content_id, &new_phys);
         self.bytes_va.add(content_id, &placed_bytes);
-        Some(new_phys)
+        Some(AddedReportPhys::Multi(new_phys))
     }
 
     /// The only record with the byte at `address` on its pages, with the offset of that byte in its

@@ -555,7 +555,7 @@ fn a_write_on_pages_that_land_meanwhile_registers_them_again() {
     bus.inner.write_bytes(COUNTERS_VA, &VERTICES.to_le_bytes());
     sink.dirty_ssbos.finish_early_land(id, last, &all, true);
     bus.producer_ranges.clear();
-    sink.local_dirty_ssbo_gen = sink.dirty_ssbos.mutation_gen();
+    sink.local_dirty_ssbo_gen = sink.dirty_ssbos.inval_gen();
     assert!(!sink.local_dirty_ssbo_spans.is_empty());
     sink.draw(&cmd, &mut bus).unwrap();
     assert!(sink.dirty_ssbos.records().get(id).is_some());

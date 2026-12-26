@@ -7512,6 +7512,56 @@ fn mark_image_producer_bumps_region_write_epoch_and_invalidates_ro_stamps() {
     host.drain_and_close();
 }
 
+#[test]
+fn whole_page_report_producer_narrows_so_sibling_watch_succeeds_without_landing() {
+    let hp = probe_host_page_size().unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes: ByteLen::new(4 * GUEST_PAGE_SIZE),
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::new(cfg, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let page_pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let exact_pa = GuestPAddr::new(GUEST_PAGE_SIZE + 0x10);
+    let exact_len = ByteLen::new(0x10);
+    let img = make_image_handle(17);
+
+    let whole = host
+        .try_mark_image_producer_whole_page_if_unwatched(
+            img,
+            page_pa,
+            exact_pa,
+            exact_len,
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+    assert!(whole);
+
+    // Narrow before a sibling arms RO watch on disjoint bytes of the same 4 KiB page.
+    assert!(
+        host.narrow_image_producer_page_extents(img, page_pa, &[(exact_pa, exact_len)])
+            .unwrap()
+    );
+    let sibling_pa = GuestPAddr::new(GUEST_PAGE_SIZE + 0x200);
+    let sibling_stamps = host
+        .try_arm_ro_and_snapshot_physical_pages(&[(sibling_pa, ByteLen::new(0x10))])
+        .unwrap();
+    assert!(sibling_stamps.is_some());
+    assert!(
+        host.try_arm_ro_and_snapshot_physical_pages(&[(exact_pa, exact_len)])
+            .unwrap()
+            .is_none()
+    );
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
 /// `Back` drains a full write log and retries once instead of failing the GPU write
 /// (`write_bytes_draining_full_log`, FE NX2 QMD release stall).
 #[test]

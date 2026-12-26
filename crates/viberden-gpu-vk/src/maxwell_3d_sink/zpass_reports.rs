@@ -173,9 +173,16 @@ impl VkMaxwell3dSink {
         };
         let producer = ssbo_producer_id(page);
         if added.is_new_record {
-            // Register only the exact report bytes in `HostMemory` so sibling reads/watches on
-            // the same 4 KiB page remain unblocked (`producer_holds_page_bytes`).
-            bus.mark_gpu_image_producer_ranges(producer, &added.new_phys, work_seq)?;
+            if added.allow_whole_page {
+                let exact = (frame.saturating_add(start), end.saturating_sub(start));
+                let whole = bus.mark_report_page_or_exact(producer, frame, exact, work_seq)?;
+                if whole {
+                    self.dirty_ssbos.set_whole_page_report(page, true);
+                }
+            } else {
+                // Sibling reads/watches previously shared this 4 KiB page; keep bytes exact.
+                bus.mark_gpu_image_producer_ranges(producer, added.new_phys.as_slice(), work_seq)?;
+            }
             let _ = self.zpass_reports.should_advance_work_seq(
                 page,
                 true,
@@ -183,10 +190,14 @@ impl VkMaxwell3dSink {
                 self.dirty_ssbo_surface_overlap_gen,
             );
         } else {
-            if !added.new_phys.is_empty() {
-                // Extends the existing owner with exact sub-report bytes without bumping global
-                // write epochs when no RO stamp is invalidated.
-                bus.advance_gpu_image_producer_work_seq(producer, &added.new_phys, work_seq)?;
+            if !added.whole_page_registered && !added.new_phys.is_empty() {
+                // Extends the existing exact owner without bumping global write epochs when no RO
+                // stamp is invalidated.
+                bus.advance_gpu_image_producer_work_seq(
+                    producer,
+                    added.new_phys.as_slice(),
+                    work_seq,
+                )?;
             }
             if self.zpass_reports.should_advance_work_seq(
                 page,
@@ -195,10 +206,14 @@ impl VkMaxwell3dSink {
                 self.dirty_ssbo_surface_overlap_gen,
             ) {
                 let fallback = [(frame, PAGE_BYTES)];
-                let all = added.landing.as_deref().unwrap_or(&fallback);
-                let rest = others(all, &added.new_phys);
-                if !rest.is_empty() {
-                    bus.advance_gpu_image_producer_work_seq(producer, &rest, work_seq)?;
+                if added.whole_page_registered {
+                    bus.advance_gpu_image_producer_work_seq(producer, &fallback, work_seq)?;
+                } else {
+                    let all = added.landing.as_deref().unwrap_or(&fallback);
+                    let rest = others(all, added.new_phys.as_slice());
+                    if !rest.is_empty() {
+                        bus.advance_gpu_image_producer_work_seq(producer, &rest, work_seq)?;
+                    }
                 }
             }
         }

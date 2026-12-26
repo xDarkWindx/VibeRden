@@ -294,6 +294,56 @@ fn commit_image_landing_to_host(
     .map_err(|_| GpuExecError::InvalidSurface("commit_image_producer_landing_bytes_failed"))
 }
 
+fn narrow_whole_page_reports_on_handle(
+    host: &CliHostMemory,
+    handle: &VkMaxwell3dLandHandle,
+    phys_ranges: &[(u64, u64)],
+) {
+    if !handle.has_whole_page_reports() {
+        return;
+    }
+    for (producer_id, frame, exact) in handle.take_whole_page_reports_to_narrow(phys_ranges) {
+        let Some(img_handle) = image_handle_from_id(producer_id) else {
+            continue;
+        };
+        let exact_ranges: Vec<(GuestPAddr, ByteLen)> = exact
+            .iter()
+            .map(|&(s, l)| (GuestPAddr::new(s), ByteLen::new(l)))
+            .collect();
+        let _ = host.narrow_image_producer_page_extents(
+            img_handle,
+            GuestPAddr::new(frame),
+            &exact_ranges,
+        );
+    }
+}
+
+fn narrow_whole_page_reports_on_guards(
+    guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
+    handle: &VkMaxwell3dLandHandle,
+    phys_ranges: &[(u64, u64)],
+) {
+    if !handle.has_whole_page_reports() {
+        return;
+    }
+    for (producer_id, frame, exact) in handle.take_whole_page_reports_to_narrow(phys_ranges) {
+        let Some(img_handle) = image_handle_from_id(producer_id) else {
+            continue;
+        };
+        let exact_ranges: Vec<(GuestPAddr, ByteLen)> = exact
+            .iter()
+            .map(|&(s, l)| (GuestPAddr::new(s), ByteLen::new(l)))
+            .collect();
+        for guard in guards {
+            let _ = guard.host().narrow_image_producer_page_extents(
+                img_handle,
+                GuestPAddr::new(frame),
+                &exact_ranges,
+            );
+        }
+    }
+}
+
 fn rearm_landed_phys_ranges(
     host: &CliHostMemory,
     ranges: &[(u64, u64)],
@@ -530,6 +580,7 @@ impl DynamicGpuProducerLander {
                 if cb_handle.dirty_ssbo_count() > 0
                     && cb_handle.overlaps_dirty_ssbo_phys_ranges(&page_range)
                 {
+                    narrow_whole_page_reports_on_handle(&host, &cb_handle, &page_range);
                     let landed_ssbos = cb_handle
                         .readback_overlapping_dirty_ssbos("guest", &page_range, true)
                         .map_err(|err| fail("ssbo readback", &err))?;
@@ -2916,8 +2967,14 @@ impl GpuMemoryReader for CliGpuMemoryBus<'_, '_, '_> {
                 )
             };
             if let Some((phys_start, true, _, host_inval)) = span_hit {
+                let single = [(phys_start, len_u64)];
+                if let Some(h) = self.land_handle
+                    && h.has_whole_page_reports()
+                    && h.overlaps_dirty_ssbo_phys_ranges(&single)
+                {
+                    narrow_whole_page_reports_on_guards(self.guards, h, &single);
+                }
                 let needs_land = self.land_handle.as_ref().is_some_and(|h| {
-                    let single = [(phys_start, len_u64)];
                     (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
                         || (h.dirty_ssbo_count() > 0
                             && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
@@ -3032,8 +3089,14 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 )
             };
             if let Some((phys_start, true, _, host_inval)) = span_hit {
+                let single = [(phys_start, len_u64)];
+                if let Some(h) = self.land_handle
+                    && h.has_whole_page_reports()
+                    && h.overlaps_dirty_ssbo_phys_ranges(&single)
+                {
+                    narrow_whole_page_reports_on_guards(self.guards, h, &single);
+                }
                 let needs_land = self.land_handle.as_ref().is_some_and(|h| {
-                    let single = [(phys_start, len_u64)];
                     (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
                         || (h.dirty_ssbo_count() > 0
                             && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
@@ -3249,9 +3312,15 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 )
             };
             if let Some((phys_start, _, true, host_inval)) = span_hit {
+                let single = [(phys_start, len_u64)];
+                if let Some(h) = self.land_handle
+                    && h.has_whole_page_reports()
+                    && h.overlaps_dirty_ssbo_phys_ranges(&single)
+                {
+                    narrow_whole_page_reports_on_guards(self.guards, h, &single);
+                }
                 let (land_surfaces, land_ssbos) =
                     self.land_handle.as_ref().map_or((false, false), |h| {
-                        let single = [(phys_start, len_u64)];
                         (
                             h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single),
                             h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single),
@@ -3486,6 +3555,13 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         if len_u64 == 0 {
             return Some(true);
         }
+        let single = [(phys, len_u64)];
+        if let Some(h) = self.land_handle
+            && h.has_whole_page_reports()
+            && h.overlaps_dirty_ssbo_phys_ranges(&single)
+        {
+            narrow_whole_page_reports_on_guards(self.guards, h, &single);
+        }
         if self.owes_physical_range(phys, len_u64) {
             return None;
         }
@@ -3501,6 +3577,13 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         };
         if len_u64 == 0 {
             return true;
+        }
+        let single = [(phys, len_u64)];
+        if let Some(h) = self.land_handle
+            && h.has_whole_page_reports()
+            && h.overlaps_dirty_ssbo_phys_ranges(&single)
+        {
+            narrow_whole_page_reports_on_guards(self.guards, h, &single);
         }
         !self.owes_physical_range(phys, len_u64) && self.read_marked_physical_bytes(phys, dst)
     }
@@ -3565,6 +3648,12 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         let Some(primary) = self.guards.first() else {
             return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
         };
+        if let Some(h) = self.land_handle
+            && h.has_whole_page_reports()
+            && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges)
+        {
+            narrow_whole_page_reports_on_guards(self.guards, h, phys_ranges);
+        }
         match primary
             .host()
             .arm_ro_and_snapshot_physical_pages(epoch_ranges)
@@ -3829,6 +3918,34 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         work_seq: WorkSeq,
     ) -> Result<(), GpuExecError> {
         self.mark_gpu_image_producer_ranges_inner(image_id, phys_ranges, work_seq, true)
+    }
+
+    fn mark_report_page_or_exact(
+        &mut self,
+        image_id: u64,
+        page_paddr: u64,
+        exact_range: (u64, u64),
+        work_seq: WorkSeq,
+    ) -> Result<bool, GpuExecError> {
+        let handle = image_handle_from_id(image_id)
+            .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+        let fence_seq = GpuFenceSeq::new(work_seq.get());
+        let mut whole = true;
+        for guard in self.guards.iter() {
+            let marked_whole = guard
+                .host()
+                .try_mark_image_producer_whole_page_if_unwatched(
+                    handle,
+                    GuestPAddr::new(page_paddr),
+                    GuestPAddr::new(exact_range.0),
+                    ByteLen::new(exact_range.1),
+                    fence_seq,
+                    work_seq,
+                )
+                .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
+            whole &= marked_whole;
+        }
+        Ok(whole)
     }
 
     fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {
@@ -4225,6 +4342,17 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
     ) -> Result<(), GpuExecError> {
         self.inner
             .advance_gpu_image_producer_work_seq(image_id, phys_ranges, work_seq)
+    }
+
+    fn mark_report_page_or_exact(
+        &mut self,
+        image_id: u64,
+        page_paddr: u64,
+        exact_range: (u64, u64),
+        work_seq: WorkSeq,
+    ) -> Result<bool, GpuExecError> {
+        self.inner
+            .mark_report_page_or_exact(image_id, page_paddr, exact_range, work_seq)
     }
 
     fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {

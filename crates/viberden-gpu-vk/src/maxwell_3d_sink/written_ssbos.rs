@@ -252,7 +252,7 @@ impl VkMaxwell3dSink {
                 write_seq,
             )?;
         }
-        self.follow_dirty_ssbo_gen(added.index_gens);
+        self.follow_dirty_ssbo_gen((added.inval_gen, added.inval_gen));
         self.local_dirty_ssbo_spans.insert(content_id, added.held);
         if let Some(early) = early {
             early.ask(content_id, write_seq.get());
@@ -266,8 +266,8 @@ impl VkMaxwell3dSink {
         pages: (u64, u64),
         exact: (u64, u64),
     ) -> Unregistered {
-        if self.local_dirty_ssbo_gen != self.dirty_ssbos.mutation_gen() {
-            self.forget_dirty_ssbo_copies(self.dirty_ssbos.mutation_gen());
+        if self.local_dirty_ssbo_gen != self.dirty_ssbos.inval_gen() {
+            self.forget_dirty_ssbo_copies(self.dirty_ssbos.inval_gen());
         }
         let known = self.local_dirty_ssbo_spans.get(&content_id).is_some_and(
             |(known_pages, known_exact)| {
@@ -287,7 +287,7 @@ impl VkMaxwell3dSink {
             // It landed in between.
             return Unregistered::Pages(vec![pages]);
         };
-        self.follow_dirty_ssbo_gen(added.index_gens);
+        self.follow_dirty_ssbo_gen((added.inval_gen, added.inval_gen));
         self.local_dirty_ssbo_spans.insert(content_id, added.held);
         Unregistered::Bytes(added.new_phys)
     }

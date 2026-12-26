@@ -681,6 +681,20 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         self.mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)
     }
 
+    /// Marks the entire 4 KiB `page_paddr` for a report write when no watcher, sibling stamp, or
+    /// other producer shares the page; otherwise marks only `exact_range`. Returns `true` when
+    /// the whole page was registered.
+    fn mark_report_page_or_exact(
+        &mut self,
+        image_id: u64,
+        _page_paddr: u64,
+        exact_range: (u64, u64),
+        work_seq: WorkSeq,
+    ) -> Result<bool, GpuExecError> {
+        self.mark_gpu_image_producer_ranges(image_id, &[exact_range], work_seq)?;
+        Ok(false)
+    }
+
     /// Retires an unlanded GPU producer `image_id` whose backing pages were completely
     /// overwritten and discarded on the GPU, preventing zombie producer accumulation.
     fn discard_gpu_image_producer(&mut self, _image_id: u64) -> Result<(), GpuExecError> {

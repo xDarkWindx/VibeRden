@@ -2136,6 +2136,115 @@ impl PageLedger {
         self.mark_gpu_producer_at(owner, paddr, len, WritePos::new(work_seq, 0), fence_seq)
     }
 
+    /// Marks `page_paddr` as a whole-page GPU producer when no watcher, sibling `stamped_beside_producer`,
+    /// or other producer shares the 4 KiB page; otherwise falls back to exact `[exact_paddr, exact_paddr + exact_len)`.
+    /// Returns `(true, batch)` when the whole page was registered.
+    pub fn mark_gpu_producer_whole_page_if_unwatched(
+        &mut self,
+        owner: ProducerOwner,
+        page_paddr: GuestPAddr,
+        exact_paddr: GuestPAddr,
+        exact_len: ByteLen,
+        work_seq: WorkSeq,
+        fence_seq: GpuFenceSeq,
+    ) -> Result<(bool, ProtectionBatch), PageLedgerError> {
+        let page_start = page_paddr.get();
+        let page_end = page_start.saturating_add(GUEST_PAGE_SIZE);
+        let exact_end = exact_paddr.get().saturating_add(exact_len.get());
+        let valid_page = (page_start & (GUEST_PAGE_SIZE - 1)) == 0
+            && exact_paddr.get() >= page_start
+            && exact_end <= page_end;
+        if !valid_page {
+            let batch = self.mark_gpu_producer_batch_only(
+                owner,
+                exact_paddr,
+                exact_len,
+                work_seq,
+                fence_seq,
+            )?;
+            return Ok((false, batch));
+        }
+        let (page, _) = self.validate_byte_range(page_paddr, ByteLen::new(GUEST_PAGE_SIZE))?;
+        let rec = self.read_record_or_default(page);
+        let has_other_owner = self.page_producers.of(page).iter().any(|&o| o != owner);
+        let unwatched = !rec.has_any_watch()
+            && !self.stamped_beside_producer.contains(&page)
+            && !has_other_owner;
+        if unwatched {
+            let batch = self.mark_gpu_producer_batch_only(
+                owner,
+                page_paddr,
+                ByteLen::new(GUEST_PAGE_SIZE),
+                work_seq,
+                fence_seq,
+            )?;
+            Ok((true, batch))
+        } else {
+            let batch = self.mark_gpu_producer_batch_only(
+                owner,
+                exact_paddr,
+                exact_len,
+                work_seq,
+                fence_seq,
+            )?;
+            Ok((false, batch))
+        }
+    }
+
+    /// Narrows a previously whole-page producer extent for `owner` on `page_paddr` down to
+    /// `exact_ranges` clipped to that 4 KiB page. Protection state stays `Producer` (`NoAccess`).
+    pub fn narrow_gpu_producer_page_extents(
+        &mut self,
+        owner: ProducerOwner,
+        page_paddr: GuestPAddr,
+        exact_ranges: &[(GuestPAddr, ByteLen)],
+    ) -> Result<bool, PageLedgerError> {
+        let page_start = page_paddr.get();
+        if (page_start & (GUEST_PAGE_SIZE - 1)) != 0 || exact_ranges.is_empty() {
+            return Ok(false);
+        }
+        let _ = self.validate_byte_range(page_paddr, ByteLen::new(GUEST_PAGE_SIZE))?;
+        let page_end = page_start.saturating_add(GUEST_PAGE_SIZE);
+        let mut clipped: Vec<(u64, u64)> = Vec::with_capacity(exact_ranges.len());
+        for &(pa, len) in exact_ranges {
+            let s = pa.get().max(page_start);
+            let e = pa.get().saturating_add(len.get()).min(page_end);
+            if s < e {
+                clipped.push((s, e));
+            }
+        }
+        if clipped.is_empty() {
+            return Ok(false);
+        }
+        let Some(extents) = self.producer_extents.get_mut(&owner) else {
+            return Ok(false);
+        };
+        let Some(covering) = extents_on(extents, page_start, page_end)
+            .iter()
+            .find(|ext| ext.paddr.get() <= page_start && ext.end_paddr() >= page_end)
+            .copied()
+        else {
+            return Ok(false);
+        };
+        let (write_pos, fence_seq, arm_gen) =
+            (covering.write_pos, covering.fence_seq, covering.arm_gen);
+        subtract_extent_range(extents, page_start, page_end, |_| true);
+        for (s, e) in clipped {
+            put_extent(
+                extents,
+                ProducerExtent {
+                    owner,
+                    paddr: GuestPAddr::new(s),
+                    len: ByteLen::new(e.saturating_sub(s)),
+                    write_pos,
+                    fence_seq,
+                    arm_gen,
+                },
+            );
+        }
+        Ok(true)
+    }
+
     /// Marks `[paddr, paddr + len)` as a GPU producer for `owner` without allocating per-page
     /// [`ProducerArmToken`]s when the caller only needs the resulting [`ProtectionBatch`].
     pub fn mark_gpu_producer_batch_only(
@@ -9515,5 +9624,94 @@ mod tests {
         assert_eq!(rec.image_producer.active_count, 2);
         assert_eq!(rec.image_producer.latest_work_seq, WorkSeq::new(66));
         assert_eq!(rec.image_producer.latest_fence_seq, GpuFenceSeq::new(66));
+    }
+
+    #[test]
+    fn whole_page_report_narrows_for_sibling_watch_and_respects_existing_watch() {
+        let hp = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let mut ledger = PageLedger::new(8, hp, PageRewatchConfig::Always).unwrap();
+        let page_pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+        let page = PageIndex::new(1);
+        let report_owner = ProducerOwner::Image(ImageHandle::from_raw_parts(100, 1).unwrap());
+
+        // Unwatched page promotes to whole-page extent.
+        let (whole, _) = ledger
+            .mark_gpu_producer_whole_page_if_unwatched(
+                report_owner,
+                page_pa,
+                GuestPAddr::new(GUEST_PAGE_SIZE + 0x10),
+                ByteLen::new(0x10),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        assert!(whole);
+        assert_eq!(
+            ledger
+                .first_producer_of_bytes(&[(GuestPAddr::new(GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))])
+                .unwrap()
+                .map(|(p, _)| p),
+            Some(page)
+        );
+
+        // Narrowing frees sibling bytes while keeping exact report bytes blocked.
+        assert!(
+            ledger
+                .narrow_gpu_producer_page_extents(
+                    report_owner,
+                    page_pa,
+                    &[(GuestPAddr::new(GUEST_PAGE_SIZE + 0x10), ByteLen::new(0x10))],
+                )
+                .unwrap()
+        );
+        assert!(
+            ledger
+                .first_producer_of_bytes(&[(GuestPAddr::new(GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            ledger
+                .first_producer_of_bytes(&[(GuestPAddr::new(GUEST_PAGE_SIZE + 0x10), ByteLen::new(0x10))])
+                .unwrap()
+                .map(|(p, _)| p),
+            Some(page)
+        );
+        assert!(matches!(
+            ledger
+                .arm_ro_and_snapshot_pages(
+                    &[page],
+                    &[(GuestPAddr::new(GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))],
+                )
+                .unwrap(),
+            ArmRoPagesOutcome::Armed { .. }
+        ));
+
+        // Second page that is already watched must NOT promote to whole-page.
+        let watched_pa = GuestPAddr::new(2 * GUEST_PAGE_SIZE);
+        let watched_page = PageIndex::new(2);
+        let _ = ledger
+            .arm_ro_and_snapshot_pages(
+                &[watched_page],
+                &[(GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))],
+            )
+            .unwrap();
+        let (whole2, _) = ledger
+            .mark_gpu_producer_whole_page_if_unwatched(
+                report_owner,
+                watched_pa,
+                GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x10),
+                ByteLen::new(0x10),
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        assert!(!whole2);
+        assert!(
+            ledger
+                .first_producer_of_bytes(&[(GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))])
+                .unwrap()
+                .is_none()
+        );
     }
 }

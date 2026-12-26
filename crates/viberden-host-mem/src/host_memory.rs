@@ -2512,6 +2512,105 @@ impl<T, L> HostMemory<T, L> {
         Ok(())
     }
 
+    /// Registers a single 4 KiB report page as a whole-page GPU producer when unwatched, or only
+    /// `[exact_paddr, exact_paddr + exact_len)` otherwise. Returns `true` if registered whole-page.
+    pub fn try_mark_image_producer_whole_page_if_unwatched(
+        &self,
+        image_handle: ImageHandle,
+        page_paddr: GuestPAddr,
+        exact_paddr: GuestPAddr,
+        exact_len: ByteLen,
+        fence_seq: GpuFenceSeq,
+        work_seq: WorkSeq,
+    ) -> Result<bool, HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        if work_seq == WorkSeq::ZERO {
+            return Err(PageLedgerError::InvalidWritePos.into());
+        }
+        if exact_len.is_zero() {
+            return Ok(false);
+        }
+        let _ = self
+            .device_memory
+            .validate_physical_range(page_paddr, ByteLen::new(GUEST_PAGE_SIZE))?;
+        let _ = self
+            .device_memory
+            .validate_physical_range(exact_paddr, exact_len)?;
+        let mut state = self.lock_gate()?;
+        let owner = ProducerOwner::Image(image_handle);
+        let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
+        let stamps_before = state.ledger.armed_invalidation_epoch();
+        let (whole_page, batch) = state.ledger.mark_gpu_producer_whole_page_if_unwatched(
+            owner,
+            page_paddr,
+            exact_paddr,
+            exact_len,
+            work_seq,
+            fence_seq,
+        )?;
+        let mut changed_pages: Vec<PageIndex> = Vec::new();
+        for tr in batch.transitions() {
+            let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
+            let count = tr.host_page_count.saturating_mul(guest_per_host);
+            for idx in p0..p0.saturating_add(count) {
+                changed_pages.push(PageIndex::new(idx));
+            }
+        }
+        if !changed_pages.is_empty()
+            && let Some(binding) = &self.fastmem
+        {
+            changed_pages.sort_unstable();
+            changed_pages.dedup();
+            let reserved_pages = self.trapped_reservation_pages();
+            sync_shared_fastmem_for_physical_pages(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                &changed_pages,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            )?;
+        }
+        let _ = stamps_before;
+        if whole_page {
+            self.bump_region_write_epochs(page_paddr, ByteLen::new(GUEST_PAGE_SIZE));
+        } else {
+            self.bump_region_write_epochs(exact_paddr, exact_len);
+        }
+        self.sync_armed_invalidation_epoch(&mut state.ledger);
+        self.bump_all_write_epochs();
+        Ok(whole_page)
+    }
+
+    /// Narrows a previously whole-page report producer extent on `page_paddr` to `exact_ranges`.
+    pub fn narrow_image_producer_page_extents(
+        &self,
+        image_handle: ImageHandle,
+        page_paddr: GuestPAddr,
+        exact_ranges: &[(GuestPAddr, ByteLen)],
+    ) -> Result<bool, HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        if exact_ranges.is_empty() {
+            return Ok(false);
+        }
+        let _ = self
+            .device_memory
+            .validate_physical_range(page_paddr, ByteLen::new(GUEST_PAGE_SIZE))?;
+        let mut state = self.lock_gate()?;
+        Ok(state.ledger.narrow_gpu_producer_page_extents(
+            ProducerOwner::Image(image_handle),
+            page_paddr,
+            exact_ranges,
+        )?)
+    }
+
     /// Discards unlanded producer extents for an image that was completely overwritten on the GPU
     /// (typically called right after the superseding image has already armed the same pages).
     pub fn discard_image_producer_for_overwrite(

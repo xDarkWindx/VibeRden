@@ -364,6 +364,23 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.land_waits()
     }
 
+    /// Returns `true` if any ZPass report page is currently registered whole-page in `HostMemory`.
+    #[must_use]
+    pub fn has_whole_page_reports(&self) -> bool {
+        self.dirty_ssbos.has_whole_page_reports()
+    }
+
+    /// Transitions any whole-page ZPass report records overlapping `phys_ranges` to exact-byte
+    /// tracking and returns `(producer_id, page_paddr, exact_phys_ranges)` to narrow in `HostMemory`.
+    #[must_use]
+    pub fn take_whole_page_reports_to_narrow(
+        &self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Vec<(u64, u64, Arc<[(u64, u64)]>)> {
+        self.dirty_ssbos
+            .take_whole_page_reports_to_narrow(phys_ranges)
+    }
+
     /// Returns `true` if any GPU-dirty resident SSBO overlaps `phys_ranges` at 4 KiB page
     /// granularity (used for writes and host fault handling).
     #[must_use]

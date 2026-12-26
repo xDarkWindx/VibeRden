@@ -1041,6 +1041,7 @@ impl DirtySsboIndex {
     /// `copied` are the bytes there that the GPU wrote and that the copy has. A landing that
     /// somebody asked for may have taken some of them: then it brings them, and the copy is of no
     /// use.
+    #[cfg(test)]
     pub(super) fn begin_early_land(
         &self,
         content_id: u64,
@@ -1048,19 +1049,45 @@ impl DirtySsboIndex {
         part: &[(u64, u64)],
         copied: &[(u64, u64)],
     ) -> Option<EarlyLandTarget> {
-        let mut guard = self.records();
-        let rec = guard.get(content_id)?;
-        if rec.write_seq != expected_write_seq
-            || !rec.pending_overlays.is_empty()
-            || rec.lands_early()
-            || !spans::without(copied, rec.dirty_spans()).is_empty()
-        {
-            return None;
+        self.begin_early_land_batch(&[(content_id, expected_write_seq, part, copied)])
+            .into_iter()
+            .next()
+            .flatten()
+    }
+
+    /// Begins multiple early landings under a single records lock, bumping `inval_gen` at most
+    /// once if any entry succeeded.
+    pub(super) fn begin_early_land_batch(
+        &self,
+        items: &[(u64, u64, &[(u64, u64)], &[(u64, u64)])],
+    ) -> Vec<Option<EarlyLandTarget>> {
+        if items.is_empty() {
+            return Vec::new();
         }
-        let target = (rec.entry_base, rec.segments_of(part)?);
-        guard.set_lands_early(content_id, true);
-        self.inval_gen.fetch_add(1, Ordering::Release);
-        Some(target)
+        let mut guard = self.records();
+        let mut out = Vec::with_capacity(items.len());
+        let mut any_begun = false;
+        for &(content_id, expected_write_seq, part, copied) in items {
+            let target = guard.get(content_id).and_then(|rec| {
+                if rec.write_seq != expected_write_seq
+                    || !rec.pending_overlays.is_empty()
+                    || rec.lands_early()
+                    || !spans::without(copied, rec.dirty_spans()).is_empty()
+                {
+                    return None;
+                }
+                Some((rec.entry_base, rec.segments_of(part)?))
+            });
+            if target.is_some() {
+                guard.set_lands_early(content_id, true);
+                any_begun = true;
+            }
+            out.push(target);
+        }
+        if any_begun {
+            self.inval_gen.fetch_add(1, Ordering::Release);
+        }
+        out
     }
 
     #[cfg(test)]
@@ -1217,10 +1244,33 @@ impl DirtySsboIndex {
     ) -> Option<AddedReport> {
         let page_range = [(frame, REPORT_PAGE_BYTES)];
         let mut guard = self.records();
-        let whole_page_existing = guard
-            .get(content_id)
-            .is_some_and(|rec| rec.whole_page_registered);
-        if !whole_page_existing && guard.pages().any_other_on(&page_range, content_id) {
+        if let Some(rec) = guard.get_mut(content_id)
+            && rec.whole_page_registered
+        {
+            let mut cleared_overlay = false;
+            if self.has_pending_overlays_for(content_id) {
+                cut_overlays(&mut rec.pending_overlays, span);
+                cleared_overlay = rec.pending_overlays.is_empty();
+            }
+            rec.written_again(write_seq);
+            let early_landing = rec.lands_early();
+            let grew = rec.extend_report_exact_span_inline(span);
+            if grew {
+                guard.invalidate_overlay_cache();
+                let _ = self.next_mutation_gen();
+            }
+            if cleared_overlay {
+                self.publish_overlays(&guard);
+            }
+            return Some(AddedReport {
+                is_new_record: false,
+                allow_whole_page: false,
+                whole_page_registered: true,
+                new_phys: AddedReportPhys::Empty,
+                landing: early_landing.then(|| Arc::from([(frame, REPORT_PAGE_BYTES)])),
+            });
+        }
+        if guard.pages().any_other_on(&page_range, content_id) {
             return None;
         }
         if let Some(rec) = guard.get_mut(content_id) {
@@ -1231,37 +1281,23 @@ impl DirtySsboIndex {
             }
             rec.written_again(write_seq);
             let early_landing = rec.lands_early();
-            let whole_page_registered = rec.whole_page_registered;
             if cleared_overlay {
                 self.publish_overlays(&guard);
             }
-            let new_phys = if whole_page_registered {
-                let grew = guard.extend_report_exact_span_no_phys(content_id, span)?;
-                if grew {
-                    let _ = self.next_mutation_gen();
-                }
-                AddedReportPhys::Empty
-            } else {
-                let new_phys = guard.extend_report_exact_span(content_id, span)?;
-                if !new_phys.is_empty() {
-                    let _ = self.next_mutation_gen();
-                }
-                new_phys
-            };
+            let new_phys = guard.extend_report_exact_span(content_id, span)?;
+            if !new_phys.is_empty() {
+                let _ = self.next_mutation_gen();
+            }
             let landing = early_landing.then(|| {
-                if whole_page_registered {
-                    Arc::from([(frame, REPORT_PAGE_BYTES)])
-                } else {
-                    guard.get(content_id).map_or_else(
-                        || Arc::from(new_phys.as_slice()),
-                        |r| Arc::clone(r.exact_phys_ranges()),
-                    )
-                }
+                guard.get(content_id).map_or_else(
+                    || Arc::from(new_phys.as_slice()),
+                    |r| Arc::clone(r.exact_phys_ranges()),
+                )
             });
             return Some(AddedReport {
                 is_new_record: false,
                 allow_whole_page: false,
-                whole_page_registered,
+                whole_page_registered: false,
                 new_phys,
                 landing,
             });
@@ -2614,5 +2650,65 @@ mod tests {
         assert_eq!(idx.land_gen(), g0);
         idx.finish_early_land_batch(&[(77, 10, &[(0, 0x1000)], true)]);
         assert!(idx.land_gen() > g0);
+    }
+
+    #[test]
+    fn begin_early_land_batch_bumps_inval_gen_once_and_rejects_stale_seq() {
+        let idx = DirtySsboIndex::default();
+        let part = [(0, 0x1000)];
+        let rep_id = crate::maxwell_3d::report_page_id(4);
+        let rep = idx
+            .try_insert_report(rep_id, (0x10_0000, 0x20_0000), (0, 16), 5, false)
+            .expect("initial report insert");
+        assert!(rep.is_new_record);
+        idx.set_whole_page_report(rep_id, true);
+        let mut_before = idx.mutation_gen();
+        // Repeated covered span keeps mutation_gen unchanged; new span bumps it once.
+        let dup = idx
+            .try_insert_report(rep_id, (0x10_0000, 0x20_0000), (0, 16), 6, false)
+            .expect("covered whole-page report");
+        assert!(dup.whole_page_registered);
+        assert_eq!(idx.mutation_gen(), mut_before);
+        let grown = idx
+            .try_insert_report(rep_id, (0x10_0000, 0x20_0000), (16, 32), 7, false)
+            .expect("grown whole-page report");
+        assert!(grown.whole_page_registered);
+        assert_eq!(idx.mutation_gen(), mut_before + 1);
+
+        idx.insert_dirty_spans(
+            0x4_0000_0000,
+            101,
+            11,
+            &part,
+            &[(0, 64)],
+            &[(0, 0x40_0000, 0x1000)],
+        );
+        idx.insert_dirty_spans(
+            0x4_0001_0000,
+            102,
+            22,
+            &part,
+            &[(0, 64)],
+            &[(0, 0x41_0000, 0x1000)],
+        );
+
+        let inval0 = idx.inval_gen();
+        // Batch: 101 matches, 102 has stale seq (21 != 22), rep_id matches.
+        let targets = idx.begin_early_land_batch(&[
+            (101, 11, &part, &[(0, 64)]),
+            (102, 21, &part, &[(0, 64)]),
+            (rep_id, 7, &part, &[(0, 32)]),
+        ]);
+        assert_eq!(targets.len(), 3);
+        assert!(targets[0].is_some());
+        assert!(targets[1].is_none());
+        assert!(targets[2].is_some());
+        // Multiple begun entries bump `inval_gen` exactly once.
+        assert_eq!(idx.inval_gen(), inval0 + 1);
+
+        // Starting again while in flight returns None and does NOT bump `inval_gen`.
+        let again = idx.begin_early_land_batch(&[(101, 11, &part, &[(0, 64)])]);
+        assert_eq!(again, vec![None]);
+        assert_eq!(idx.inval_gen(), inval0 + 1);
     }
 }

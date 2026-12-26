@@ -412,6 +412,33 @@ impl DirtySsboRecord {
         self.parts_taken = 0;
     }
 
+    /// Extends `exact_dirty_spans` in place for a whole-page-registered report without computing
+    /// physical byte deltas; returns `true` only when the exact span grew.
+    pub(super) fn extend_report_exact_span_inline(&mut self, span: (u64, u64)) -> bool {
+        if span.0 >= span.1 || spans::covers(&self.exact_dirty_spans, span) {
+            return false;
+        }
+        if let &[(0, _frame, 0x1000)] = self.phys_segments.as_ref()
+            && let Some(last) = self.exact_dirty_spans.last_mut()
+            && span.0 >= last.1
+        {
+            if span.0 == last.1 {
+                last.1 = span.1;
+            } else {
+                self.exact_dirty_spans.push(span);
+            }
+            self.exact_phys_ranges = OnceCell::new();
+            return true;
+        }
+        let new_bytes = spans::without(&[span], &self.exact_dirty_spans);
+        if new_bytes.is_empty() {
+            return false;
+        }
+        spans::merge(&mut self.exact_dirty_spans, &new_bytes);
+        self.exact_phys_ranges = OnceCell::new();
+        true
+    }
+
     pub(super) const fn phys_segments(&self) -> &Arc<[Segment]> {
         &self.phys_segments
     }
@@ -873,41 +900,6 @@ impl DirtyRecords {
         let new_phys = clip_segments_to_spans(&record.phys_segments, &new_bytes);
         self.invalidate_overlay_cache();
         Some(AddedReportPhys::Multi(new_phys))
-    }
-
-    /// Updates exact dirty spans for a whole-page-registered report without computing or
-    /// allocating physical byte deltas; returns `Some(true)` only when the exact span grew.
-    pub(super) fn extend_report_exact_span_no_phys(
-        &mut self,
-        content_id: u64,
-        span: (u64, u64),
-    ) -> Option<bool> {
-        let place = self.place_of(content_id)?;
-        let record = self.list.get_mut(place)?;
-        if span.0 >= span.1 || spans::covers(&record.exact_dirty_spans, span) {
-            return Some(false);
-        }
-        if let &[(0, _frame, 0x1000)] = record.phys_segments.as_ref()
-            && let Some(last) = record.exact_dirty_spans.last_mut()
-            && span.0 >= last.1
-        {
-            if span.0 == last.1 {
-                last.1 = span.1;
-            } else {
-                record.exact_dirty_spans.push(span);
-            }
-            record.exact_phys_ranges = OnceCell::new();
-            self.invalidate_overlay_cache();
-            return Some(true);
-        }
-        let new_bytes = spans::without(&[span], &record.exact_dirty_spans);
-        if new_bytes.is_empty() {
-            return Some(false);
-        }
-        spans::merge(&mut record.exact_dirty_spans, &new_bytes);
-        record.exact_phys_ranges = OnceCell::new();
-        self.invalidate_overlay_cache();
-        Some(true)
     }
 
     /// The only record with the byte at `address` on its pages, with the offset of that byte in its

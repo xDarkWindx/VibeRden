@@ -2663,15 +2663,32 @@ impl WorkerState {
             phys_segments: Arc<[(u64, u64, u64)]>,
         }
         let report_page_span: [(u64, u64); 1] = [(0, REPORT_PAGE_BYTES)];
+        let report_written: Vec<Vec<(u64, u64)>> = ready_reports
+            .iter()
+            .map(|(_, _, runs)| {
+                runs.iter()
+                    .map(|(at, bytes)| (*at as u64, at.saturating_add(bytes.len()) as u64))
+                    .collect()
+            })
+            .collect();
+        let mut begin_reqs: Vec<(u64, u64, &[(u64, u64)], &[(u64, u64)])> =
+            Vec::with_capacity(ready_ssbos.len().saturating_add(ready_reports.len()));
+        for copy in &ready_ssbos {
+            begin_reqs.push((copy.content_id, copy.write_seq, &copy.part, &copy.copied));
+        }
+        for ((id, write_seq, _), written) in ready_reports.iter().zip(report_written.iter()) {
+            begin_reqs.push((*id, *write_seq, &report_page_span, written.as_slice()));
+        }
+        let begin_targets = dirty_ssbos.begin_early_land_batch(&begin_reqs);
+        let mut target_iter = begin_targets.into_iter();
+
         let mut ssbo_ok = vec![false; ready_ssbos.len()];
         let mut report_ok = vec![false; ready_reports.len()];
         let mut begun: Vec<BegunEntry> =
             Vec::with_capacity(ready_ssbos.len().saturating_add(ready_reports.len()));
 
         for (idx, copy) in ready_ssbos.iter().enumerate() {
-            if let Some((_entry_base, phys_segments)) =
-                dirty_ssbos.begin_early_land(copy.content_id, copy.write_seq, &copy.part, &copy.copied)
-            {
+            if let Some((_entry_base, phys_segments)) = target_iter.next().flatten() {
                 begun.push(BegunEntry {
                     kind: BegunKind::Ssbo { idx },
                     content_id: copy.content_id,
@@ -2681,14 +2698,8 @@ impl WorkerState {
                 });
             }
         }
-        for (idx, (id, write_seq, runs)) in ready_reports.iter().enumerate() {
-            let written: Vec<(u64, u64)> = runs
-                .iter()
-                .map(|(at, bytes)| (*at as u64, at.saturating_add(bytes.len()) as u64))
-                .collect();
-            if let Some((_entry_base, phys_segments)) =
-                dirty_ssbos.begin_early_land(*id, *write_seq, &report_page_span, &written)
-            {
+        for (idx, (id, write_seq, _runs)) in ready_reports.iter().enumerate() {
+            if let Some((_entry_base, phys_segments)) = target_iter.next().flatten() {
                 begun.push(BegunEntry {
                     kind: BegunKind::Report { idx },
                     content_id: *id,

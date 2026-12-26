@@ -221,8 +221,9 @@ impl VkMaxwell3dSink {
         if end > PAGE_BYTES {
             return Ok(false);
         }
-        let gmmu_gen = bus.gmmu_mapping_generation();
-        let host_epoch = bus.host_mapping_epoch();
+        let ep = bus.bus_epoch_snapshot(false);
+        let gmmu_gen = ep.gmmu_raw;
+        let host_epoch = ep.host_raw;
         let report_gen = self.dirty_ssbos.report_state_gen();
         let cur_dirty_surf_gen = self.dirty_surfaces.generation();
         let (frame, page, verified_surf_gen) = if let Some((cached_frame, cached_page, surf_gen)) =

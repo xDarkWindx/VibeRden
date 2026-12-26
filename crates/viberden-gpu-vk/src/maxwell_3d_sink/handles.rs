@@ -831,6 +831,18 @@ impl VkMaxwell3dLandHandle {
         self.perf.land_host_calls.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records a GPU-bus read hitting a dirty resident surface (Stage 0 `Dados ∥ Imagens` gate).
+    pub fn record_d2i_data_on_dirty_surf(&self, is_image_stage: bool) {
+        self.perf
+            .d2i_any_bus_on_dirty_surf
+            .fetch_add(1, Ordering::Relaxed);
+        if !is_image_stage {
+            self.perf
+                .d2i_data_on_dirty_surf
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Lands all dirty resident surfaces whose physical backing overlaps `phys_ranges`,
     /// committing guest writes via `commit(image_id, writes, still_current)`.
     pub fn land_overlapping_phys_ranges_with(

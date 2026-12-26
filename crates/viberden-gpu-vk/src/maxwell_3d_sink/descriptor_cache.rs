@@ -228,6 +228,7 @@ pub(super) struct DescriptorPoolCache {
     /// them was looked at. The epochs above do not count new mappings.
     unmapped: FxHashSet<(u64, usize)>,
     unmapped_at: (Option<u64>, Option<u64>),
+    pub(super) perf: Option<Arc<crate::maxwell_3d::Vk3dPerfAtomics>>,
 }
 
 impl DescriptorPoolCache {
@@ -301,9 +302,14 @@ impl DescriptorPoolCache {
         page_va: u64,
         epochs: DescPoolEpochs,
         dirty_ssbos: &DirtySsboIndex,
+        perf: Option<&crate::maxwell_3d::Vk3dPerfAtomics>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<ArmedDescPage> {
         if epochs.may_overlap_dirty_va(page_va, 4096) && dirty_ssbos.overlaps_va(page_va, 4096) {
+            if let Some(p) = perf {
+                p.d2i_img_on_dirty_ssbo_tex
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return None;
         }
         let writes_seen = WritesSeen::now(bus);
@@ -352,10 +358,14 @@ impl DescriptorPoolCache {
             return Ok(None);
         };
         let page_va = desc_va & !0xFFF;
-        if (desc_va & 0x1F) != 0
-            || (epochs.may_overlap_dirty_va(page_va, 4096)
-                && dirty_ssbos.overlaps_va(page_va, 4096))
-        {
+        if (desc_va & 0x1F) != 0 {
+            return Ok(None);
+        }
+        if epochs.may_overlap_dirty_va(page_va, 4096) && dirty_ssbos.overlaps_va(page_va, 4096) {
+            if let Some(ref p) = self.perf {
+                p.d2i_img_on_dirty_ssbo_tex
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok(None);
         }
         let slot_idx = ((desc_va & 0xFFF) >> 5) as usize;
@@ -438,7 +448,7 @@ impl DescriptorPoolCache {
                         page.armed_region_epoch = None;
                         page.region_epoch = region_epoch.unwrap_or(u64::MAX);
                     } else if let Some(armed) =
-                        Self::arm_desc_page(page_va, epochs, dirty_ssbos, bus)
+                        Self::arm_desc_page(page_va, epochs, dirty_ssbos, self.perf.as_deref(), bus)
                     {
                         page.region_idx = armed.reg_idx;
                         page.region_epoch = armed.reg_ep;
@@ -513,7 +523,9 @@ impl DescriptorPoolCache {
                 (GpuVAddr::new(desc_va), words),
             )));
         }
-        let Some(armed) = Self::arm_desc_page(page_va, epochs, dirty_ssbos, bus) else {
+        let Some(armed) =
+            Self::arm_desc_page(page_va, epochs, dirty_ssbos, self.perf.as_deref(), bus)
+        else {
             return Ok(None);
         };
         let words = read_descriptor_words(pool, sampler_id, bus)?;
@@ -580,10 +592,14 @@ impl DescriptorPoolCache {
             return Ok(None);
         };
         let page_va = desc_va & !0xFFF;
-        if (desc_va & 0x1F) != 0
-            || (epochs.may_overlap_dirty_va(page_va, 4096)
-                && dirty_ssbos.overlaps_va(page_va, 4096))
-        {
+        if (desc_va & 0x1F) != 0 {
+            return Ok(None);
+        }
+        if epochs.may_overlap_dirty_va(page_va, 4096) && dirty_ssbos.overlaps_va(page_va, 4096) {
+            if let Some(ref p) = self.perf {
+                p.d2i_img_on_dirty_ssbo_tex
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok(None);
         }
         let slot_idx = ((desc_va & 0xFFF) >> 5) as usize;
@@ -593,7 +609,9 @@ impl DescriptorPoolCache {
         }
         let page = match self.tic_pages.entry(page_va) {
             std::collections::hash_map::Entry::Vacant(vac) => {
-                let Some(armed) = Self::arm_desc_page(page_va, epochs, dirty_ssbos, bus) else {
+                let Some(armed) =
+                    Self::arm_desc_page(page_va, epochs, dirty_ssbos, self.perf.as_deref(), bus)
+                else {
                     return Ok(None);
                 };
                 let slots: Box<[Option<CachedTicSlot>]> = (0..128)
@@ -697,7 +715,7 @@ impl DescriptorPoolCache {
                             page.armed_region_epoch = None;
                             page.region_epoch = region_epoch.unwrap_or(u64::MAX);
                         } else if let Some(armed) =
-                            Self::arm_desc_page(page_va, epochs, dirty_ssbos, bus)
+                            Self::arm_desc_page(page_va, epochs, dirty_ssbos, self.perf.as_deref(), bus)
                         {
                             page.region_idx = armed.reg_idx;
                             page.region_epoch = armed.reg_ep;

@@ -331,11 +331,17 @@ impl VkMaxwell3dSink {
             if let Some(ref surface) = pre_color_key
                 && self.dirty_ssbos.overlaps_phys(&surface.key.phys_ranges)
             {
+                self.perf
+                    .d2i_img_on_dirty_ssbo_rt
+                    .fetch_add(1, Ordering::Relaxed);
                 ssbo_overlap_ranges.extend_from_slice(&surface.key.phys_ranges);
             }
             if let Some(ref surface) = pre_zeta_key
                 && self.dirty_ssbos.overlaps_phys(&surface.key.phys_ranges)
             {
+                self.perf
+                    .d2i_img_on_dirty_ssbo_rt
+                    .fetch_add(1, Ordering::Relaxed);
                 ssbo_overlap_ranges.extend_from_slice(&surface.key.phys_ranges);
             }
         }

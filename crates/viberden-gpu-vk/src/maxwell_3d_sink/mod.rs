@@ -531,6 +531,9 @@ impl VkMaxwell3dSink {
             TextureDecodeCache::with_residency_and_gob_swap(residency_mode, turing_gob_swap);
         texture_cache.gpu_astc_decode = config.policies.astc_decode_mode() == AstcDecodeMode::Gpu;
         texture_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
+        texture_cache.perf = Some(Arc::clone(&perf));
+        let mut descriptor_pool_cache = DescriptorPoolCache::default();
+        descriptor_pool_cache.perf = Some(Arc::clone(&perf));
         let worker_tx_shared = Arc::new(Mutex::new(None));
         let pending_async = Arc::new(PendingAsyncMsgs::default());
         let dirty_surfaces = Arc::new(DirtySurfaceIndex::default());
@@ -725,7 +728,7 @@ impl VkMaxwell3dSink {
             cpu_copies,
             drawn_for_cpu: DrawnForCpu::default(),
             local_read_history_gen: 0,
-            descriptor_pool_cache: DescriptorPoolCache::default(),
+            descriptor_pool_cache,
             submit_seq: 0,
             caches_used_since_sync: false,
             scratch_tex_handles: Vec::new(),

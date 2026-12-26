@@ -2651,6 +2651,9 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                 }
             }
             let op_tag = self.scratch.get_mut().exec_op_tag;
+            if !is_write && land_surfaces {
+                handle.record_d2i_data_on_dirty_surf(matches!(op_tag, "2d" | "clear" | "tex" | "rt"));
+            }
             let by = if is_write {
                 "gpu write"
             } else {
@@ -4970,7 +4973,7 @@ impl CliPerfTiming {
 
     fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
         format!(
-            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) img_dep=({}/{}) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1} wk_other=(clr={:.1} cp={:.1} ho={:.1} zp={:.1} lst={:.1} sub={:.1}) sub_by=[{}]",
+            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) img_dep=({}/{}) d2i=(ds:{} bs:{} is:{}/{} inl:{}/{}({}B) i2m:{}/{}({}B)) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1} wk_other=(clr={:.1} cp={:.1} ho={:.1} zp={:.1} lst={:.1} sub={:.1}) sub_by=[{}]",
             Millis(p.draw_ns),
             Millis(p.draw_pre_ns),
             Millis(p.draw_sh_ns),
@@ -5032,6 +5035,16 @@ impl CliPerfTiming {
             p.report_pages_left,
             p.img_dep_crossings,
             p.img_dep_draws,
+            p.d2i_data_on_dirty_surf,
+            p.d2i_any_bus_on_dirty_surf,
+            p.d2i_img_on_dirty_ssbo_tex,
+            p.d2i_img_on_dirty_ssbo_rt,
+            p.d2i_inline_on_tex,
+            p.d2i_inline_writes,
+            p.d2i_inline_on_tex_bytes,
+            p.d2i_i2m_on_tex,
+            p.d2i_i2m_writes,
+            p.d2i_i2m_on_tex_bytes,
             Millis(p.wk_draw_ns),
             Millis(p.wk_tex_ns),
             Millis(p.wk_surf_ns),
@@ -5833,6 +5846,12 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
     fn notify_inline_cbuf_writes(&mut self, writes: &[(u64, &[u8])]) {
         if let Ok(mut sink) = self.sink.try_borrow_mut() {
             sink.notify_inline_cbuf_writes(writes);
+        }
+    }
+
+    fn notify_i2m_writes(&mut self, writes: &[(u64, u64)]) {
+        if let Ok(mut sink) = self.sink.try_borrow_mut() {
+            sink.notify_i2m_writes(writes);
         }
     }
 
@@ -7501,6 +7520,9 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                     )
                 });
                 if land_surfaces || land_ssbos {
+                    if land_surfaces && let Some(h) = self.land_handle {
+                        h.record_d2i_data_on_dirty_surf(false);
+                    }
                     self.request_back_land(
                         by,
                         vec![(phys_start, len_u64)],
@@ -7543,6 +7565,9 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                 let land_ssbos = h.dirty_ssbo_count() > 0
                     && h.overlaps_dirty_ssbo_exact_phys_ranges(&self.scratch.phys_ranges);
                 if land_surfaces || land_ssbos {
+                    if land_surfaces {
+                        h.record_d2i_data_on_dirty_surf(false);
+                    }
                     let ranges = self.scratch.phys_ranges.clone();
                     self.request_back_land(by, ranges, land_surfaces, land_ssbos)?;
                 }
@@ -27352,6 +27377,16 @@ mod tests {
             wk_sub_ns: 2_250_000,
             img_dep_crossings: 3,
             img_dep_draws: 7,
+            d2i_data_on_dirty_surf: 1,
+            d2i_any_bus_on_dirty_surf: 2,
+            d2i_img_on_dirty_ssbo_tex: 4,
+            d2i_img_on_dirty_ssbo_rt: 5,
+            d2i_inline_on_tex: 6,
+            d2i_inline_writes: 10,
+            d2i_inline_on_tex_bytes: 256,
+            d2i_i2m_on_tex: 1,
+            d2i_i2m_writes: 3,
+            d2i_i2m_on_tex_bytes: 512,
             ..Default::default()
         });
         assert!(
@@ -27359,6 +27394,10 @@ mod tests {
             "{vk_line}"
         );
         assert!(vk_line.contains("img_dep=(3/7)"), "{vk_line}");
+        assert!(
+            vk_line.contains("d2i=(ds:1 bs:2 is:4/5 inl:6/10(256B) i2m:1/3(512B))"),
+            "{vk_line}"
+        );
         assert_eq!(super::Millis(40_000).to_string(), "0.0");
         let steps = |steps, ticks| super::GuestSteps { steps, ticks }.to_string();
         assert_eq!(steps(0, 100), "-");

@@ -4806,6 +4806,7 @@ impl MaxwellBackExecutor {
                         .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
                 res?;
+                notify_i2m_upload_phys(&upload, bus, sink_3d);
                 stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
                 Ok(())
             }
@@ -4923,6 +4924,7 @@ impl MaxwellBackExecutor {
                             self.limits.max_surface_bytes,
                             turing_gob_swap,
                         )?;
+                        notify_i2m_upload_phys(&upload, bus, sink_3d);
                         stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
                         if let Some(t) = t_cp {
                             stats.mcomp_ns = stats.mcomp_ns.saturating_add(
@@ -5556,6 +5558,82 @@ pub(super) fn execute_i2m_upload_on_bus(
                 turing_gob_swap,
             )?;
             bus.write_gpu(upload.dst_va, &tiled)
+        }
+    }
+}
+
+fn notify_i2m_upload_phys(
+    upload: &I2mUploadOp,
+    bus: &dyn GpuMemoryBus,
+    sink_3d: &mut dyn Maxwell3dDrawSink,
+) {
+    let mut phys = Vec::new();
+    match upload.layout {
+        I2mLayout::Linear {
+            pitch,
+            line_length,
+            line_count,
+        } => {
+            if line_length == 0 || line_count == 0 {
+                return;
+            }
+            if pitch == line_length {
+                let total = u64::from(line_length).saturating_mul(u64::from(line_count));
+                if total > 0
+                    && bus
+                        .resolve_gpu_physical_ranges(upload.dst_va, ByteLen::new(total), &mut phys)
+                        .is_ok()
+                    && !phys.is_empty()
+                {
+                    sink_3d.notify_i2m_writes(&phys);
+                }
+            } else {
+                let mut line_phys = Vec::new();
+                for line in 0..line_count {
+                    let Some(dst_off) = u64::from(line).checked_mul(u64::from(pitch)) else {
+                        break;
+                    };
+                    let Some(dst_va) = upload.dst_va.get().checked_add(dst_off) else {
+                        break;
+                    };
+                    line_phys.clear();
+                    if bus
+                        .resolve_gpu_physical_ranges(
+                            GpuVAddr::new(dst_va),
+                            ByteLen::new(u64::from(line_length)),
+                            &mut line_phys,
+                        )
+                        .is_ok()
+                    {
+                        phys.extend_from_slice(&line_phys);
+                    }
+                }
+                if !phys.is_empty() {
+                    sink_3d.notify_i2m_writes(&phys);
+                }
+            }
+        }
+        I2mLayout::BlockLinear {
+            block_size,
+            width,
+            height,
+            depth,
+            ..
+        } => {
+            if let Ok(footprint) = block_linear_footprint_bytes(
+                width,
+                height,
+                depth,
+                block_size.height_log2,
+                block_size.depth_log2,
+            ) && footprint.get() > 0
+                && bus
+                    .resolve_gpu_physical_ranges(upload.dst_va, footprint, &mut phys)
+                    .is_ok()
+                && !phys.is_empty()
+            {
+                sink_3d.notify_i2m_writes(&phys);
+            }
         }
     }
 }

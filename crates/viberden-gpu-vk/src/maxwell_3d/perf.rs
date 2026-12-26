@@ -192,6 +192,16 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) written_ssbo_empty_early_ns: AtomicU64,
     pub(crate) img_dep_draws: AtomicU64,
     pub(crate) img_dep_crossings: AtomicU64,
+    pub(crate) d2i_data_on_dirty_surf: AtomicU64,
+    pub(crate) d2i_any_bus_on_dirty_surf: AtomicU64,
+    pub(crate) d2i_img_on_dirty_ssbo_tex: AtomicU64,
+    pub(crate) d2i_img_on_dirty_ssbo_rt: AtomicU64,
+    pub(crate) d2i_inline_writes: AtomicU64,
+    pub(crate) d2i_inline_on_tex: AtomicU64,
+    pub(crate) d2i_inline_on_tex_bytes: AtomicU64,
+    pub(crate) d2i_i2m_writes: AtomicU64,
+    pub(crate) d2i_i2m_on_tex: AtomicU64,
+    pub(crate) d2i_i2m_on_tex_bytes: AtomicU64,
     _pad_worker: CacheLinePad,
     // --- vk-worker-written counters ---
     pub(crate) vk_submit_wait_ns: AtomicU64,
@@ -505,6 +515,16 @@ impl Vk3dPerfAtomics {
             written_ssbo_empty_early_ns: self.written_ssbo_empty_early_ns.load(Ordering::Relaxed),
             img_dep_draws: self.img_dep_draws.load(Ordering::Relaxed),
             img_dep_crossings: self.img_dep_crossings.load(Ordering::Relaxed),
+            d2i_data_on_dirty_surf: self.d2i_data_on_dirty_surf.load(Ordering::Relaxed),
+            d2i_any_bus_on_dirty_surf: self.d2i_any_bus_on_dirty_surf.load(Ordering::Relaxed),
+            d2i_img_on_dirty_ssbo_tex: self.d2i_img_on_dirty_ssbo_tex.load(Ordering::Relaxed),
+            d2i_img_on_dirty_ssbo_rt: self.d2i_img_on_dirty_ssbo_rt.load(Ordering::Relaxed),
+            d2i_inline_writes: self.d2i_inline_writes.load(Ordering::Relaxed),
+            d2i_inline_on_tex: self.d2i_inline_on_tex.load(Ordering::Relaxed),
+            d2i_inline_on_tex_bytes: self.d2i_inline_on_tex_bytes.load(Ordering::Relaxed),
+            d2i_i2m_writes: self.d2i_i2m_writes.load(Ordering::Relaxed),
+            d2i_i2m_on_tex: self.d2i_i2m_on_tex.load(Ordering::Relaxed),
+            d2i_i2m_on_tex_bytes: self.d2i_i2m_on_tex_bytes.load(Ordering::Relaxed),
         }
     }
 }
@@ -672,6 +692,16 @@ pub struct Vk3dPerfSnapshot {
     pub written_ssbo_empty_early_ns: u64,
     pub img_dep_draws: u64,
     pub img_dep_crossings: u64,
+    pub d2i_data_on_dirty_surf: u64,
+    pub d2i_any_bus_on_dirty_surf: u64,
+    pub d2i_img_on_dirty_ssbo_tex: u64,
+    pub d2i_img_on_dirty_ssbo_rt: u64,
+    pub d2i_inline_writes: u64,
+    pub d2i_inline_on_tex: u64,
+    pub d2i_inline_on_tex_bytes: u64,
+    pub d2i_i2m_writes: u64,
+    pub d2i_i2m_on_tex: u64,
+    pub d2i_i2m_on_tex_bytes: u64,
 }
 
 impl Vk3dPerfSnapshot {

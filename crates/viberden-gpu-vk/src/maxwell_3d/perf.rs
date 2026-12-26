@@ -177,6 +177,15 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) wk_ssbo_ns: AtomicU64,
     pub(crate) wk_simg_ns: AtomicU64,
     pub(crate) wk_dset_ns: AtomicU64,
+    pub(crate) linear_clear_fill_ok: AtomicU64,
+    pub(crate) linear_clear_reject_partial_ds: AtomicU64,
+    pub(crate) linear_clear_reject_fmt: AtomicU64,
+    pub(crate) linear_clear_reject_val: AtomicU64,
+    pub(crate) linear_clear_reject_size: AtomicU64,
+    pub(crate) linear_clear_reject_no_ssbo: AtomicU64,
+    pub(crate) linear_clear_reject_exists_drawn: AtomicU64,
+    pub(crate) linear_clear_reject_probe: AtomicU64,
+    pub(crate) linear_clear_bounced_to_draw: AtomicU64,
 }
 
 impl Vk3dPerfAtomics {
@@ -326,6 +335,21 @@ impl Vk3dPerfAtomics {
             wk_ssbo_ns: self.wk_ssbo_ns.load(Ordering::Relaxed),
             wk_simg_ns: self.wk_simg_ns.load(Ordering::Relaxed),
             wk_dset_ns: self.wk_dset_ns.load(Ordering::Relaxed),
+            linear_clear_fill_ok: self.linear_clear_fill_ok.load(Ordering::Relaxed),
+            linear_clear_reject_partial_ds: self
+                .linear_clear_reject_partial_ds
+                .load(Ordering::Relaxed),
+            linear_clear_reject_fmt: self.linear_clear_reject_fmt.load(Ordering::Relaxed),
+            linear_clear_reject_val: self.linear_clear_reject_val.load(Ordering::Relaxed),
+            linear_clear_reject_size: self.linear_clear_reject_size.load(Ordering::Relaxed),
+            linear_clear_reject_no_ssbo: self.linear_clear_reject_no_ssbo.load(Ordering::Relaxed),
+            linear_clear_reject_exists_drawn: self
+                .linear_clear_reject_exists_drawn
+                .load(Ordering::Relaxed),
+            linear_clear_reject_probe: self.linear_clear_reject_probe.load(Ordering::Relaxed),
+            linear_clear_bounced_to_draw: self
+                .linear_clear_bounced_to_draw
+                .load(Ordering::Relaxed),
         }
     }
 }
@@ -445,6 +469,15 @@ pub struct Vk3dPerfSnapshot {
     pub wk_ssbo_ns: u64,
     pub wk_simg_ns: u64,
     pub wk_dset_ns: u64,
+    pub linear_clear_fill_ok: u64,
+    pub linear_clear_reject_partial_ds: u64,
+    pub linear_clear_reject_fmt: u64,
+    pub linear_clear_reject_val: u64,
+    pub linear_clear_reject_size: u64,
+    pub linear_clear_reject_no_ssbo: u64,
+    pub linear_clear_reject_exists_drawn: u64,
+    pub linear_clear_reject_probe: u64,
+    pub linear_clear_bounced_to_draw: u64,
 }
 
 impl Vk3dPerfSnapshot {

@@ -99,6 +99,21 @@ impl Maxwell3dVkSession {
         self.resident_surfaces.dirty_count()
     }
 
+    /// Removes and asynchronously retires surfaces whose bytes are completely overwritten (e.g.
+    /// by a full-rect linear SSBO fill) without landing them back to guest RAM.
+    pub(crate) fn discard_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> Res<()> {
+        let mut retired = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = self.resident_surfaces.take_out(key) {
+                retired.push(entry);
+            }
+        }
+        if !retired.is_empty() {
+            self.retire_resident_surfaces(retired)?;
+        }
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "each argument is one property of the image it creates"

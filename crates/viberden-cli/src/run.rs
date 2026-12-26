@@ -18998,6 +18998,30 @@ fn finish_run_session_artifacts(
                 vk_perf.resolve_tic_calls,
             ))?;
         }
+        let lc_total = vk_perf
+            .linear_clear_fill_ok
+            .saturating_add(vk_perf.linear_clear_reject_partial_ds)
+            .saturating_add(vk_perf.linear_clear_reject_fmt)
+            .saturating_add(vk_perf.linear_clear_reject_val)
+            .saturating_add(vk_perf.linear_clear_reject_size)
+            .saturating_add(vk_perf.linear_clear_reject_no_ssbo)
+            .saturating_add(vk_perf.linear_clear_reject_exists_drawn)
+            .saturating_add(vk_perf.linear_clear_reject_probe)
+            .saturating_add(vk_perf.linear_clear_bounced_to_draw);
+        if lc_total != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] linear_clear: ok={} partial_ds={} fmt={} val={} size={} no_ssbo={} exists_drawn={} probe={} bounced={}",
+                vk_perf.linear_clear_fill_ok,
+                vk_perf.linear_clear_reject_partial_ds,
+                vk_perf.linear_clear_reject_fmt,
+                vk_perf.linear_clear_reject_val,
+                vk_perf.linear_clear_reject_size,
+                vk_perf.linear_clear_reject_no_ssbo,
+                vk_perf.linear_clear_reject_exists_drawn,
+                vk_perf.linear_clear_reject_probe,
+                vk_perf.linear_clear_bounced_to_draw,
+            ))?;
+        }
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Perf,
             viberden_policy::StatsLevel::Basic,

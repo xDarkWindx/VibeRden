@@ -3873,6 +3873,30 @@ impl VkMaxwell3dSink {
                     .is_some_and(|s| s.dirty_on_gpu)
             });
         self.scratch_active_write_ranges = active_write_ranges;
+        if !self.clear_only_surface_ids.is_empty() {
+            let surfaces = self.mirror.surfaces(&snapshots);
+            for target in rt_keys.iter().flatten() {
+                if let Some(snap) = surfaces.get(&target.surface.key) {
+                    self.clear_only_surface_ids.remove(&snap.image_id);
+                }
+            }
+        }
+        if !self.ssbo_filled_ranges.is_empty() {
+            let mut bounced = false;
+            for target in rt_keys.iter().flatten() {
+                if ranges_overlap(&self.ssbo_filled_ranges, &target.surface.key.phys_ranges) {
+                    self.ssbo_filled_ranges.retain(|&(s, l)| {
+                        !ranges_overlap(&[(s, l)], &target.surface.key.phys_ranges)
+                    });
+                    bounced = true;
+                }
+            }
+            if bounced {
+                self.perf
+                    .linear_clear_bounced_to_draw
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if has_any_resident_write && let Some(ref mut heap) = self.cached_bindless_heap {
             heap.mark_crop_dirty_for_ranges(&self.scratch_active_write_ranges);
             for phys in &writable_rsi_phys {

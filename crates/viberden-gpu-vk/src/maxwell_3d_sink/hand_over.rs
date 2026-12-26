@@ -235,6 +235,10 @@ impl VkMaxwell3dSink {
                 self.cached_mirror_epoch = 0;
                 return Err(err);
             }
+            self.clear_only_surface_ids.remove(&image_id);
+        }
+        for &id in &new_ids {
+            self.clear_only_surface_ids.remove(&id);
         }
         self.perf.hand_overs.fetch_add(1, Ordering::Relaxed);
         self.resident_write_seq = self.resident_write_seq.wrapping_add(1);

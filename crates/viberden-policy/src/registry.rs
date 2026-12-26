@@ -935,6 +935,57 @@ const IMAGE_ALIAS_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::LinearClearFill`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinearClearFillMode {
+    /// Routes exact full-rect 4-bpp linear clears overlapping cached SSBOs to `vkCmdFillBuffer`.
+    #[default]
+    Auto,
+    /// Disables SSBO fill routing and executes linear clears through resident `VkImage` targets.
+    Off,
+}
+
+impl LinearClearFillMode {
+    /// Every declared `linear_clear_fill` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Off];
+
+    /// Canonical lowercase mode token matching `PolicyId::LinearClearFill`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+        }
+    }
+
+    /// Parses a `linear_clear_fill` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for LinearClearFillMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const LINEAR_CLEAR_FILL_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(LinearClearFillMode::Auto.as_str());
+const LINEAR_CLEAR_FILL_SPEC: PolicySpec = PolicySpec {
+    name: "linear_clear_fill",
+    modes: &[
+        LINEAR_CLEAR_FILL_EXACT,
+        PolicyModeSpec::alternative(LinearClearFillMode::Off.as_str(), false),
+    ],
+    default_mode: LinearClearFillMode::Auto.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 /// Typed modes declared for `PolicyId::FastmemFaultSite` (`docs/architecture.md` §6.3 item 4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FastmemFaultSiteMode {
@@ -1482,6 +1533,8 @@ define_policy_ids! {
     GuestMemory => (guest_memory, GUEST_MEMORY_SPEC, GUEST_MEMORY_EXACT),
     /// How an image gets what a game drew to another one in the same memory (`land | gpu`).
     ImageAlias => (image_alias, IMAGE_ALIAS_SPEC, IMAGE_ALIAS_EXACT),
+    /// Whether exact full-rect 4-bpp linear clears overlapping cached SSBOs use `vkCmdFillBuffer`.
+    LinearClearFill => (linear_clear_fill, LINEAR_CLEAR_FILL_SPEC, LINEAR_CLEAR_FILL_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].
@@ -1740,6 +1793,13 @@ impl PolicySet {
     #[must_use]
     pub fn image_alias_mode(&self) -> ImageAliasMode {
         ImageAliasMode::from_mode_name(self.mode_name(PolicyId::ImageAlias)).unwrap_or_default()
+    }
+
+    /// Returns the typed [`LinearClearFillMode`] selected for `PolicyId::LinearClearFill`.
+    #[must_use]
+    pub fn linear_clear_fill_mode(&self) -> LinearClearFillMode {
+        LinearClearFillMode::from_mode_name(self.mode_name(PolicyId::LinearClearFill))
+            .unwrap_or_default()
     }
 
     /// Returns the typed [`FastmemFaultSiteMode`] selected for `PolicyId::FastmemFaultSite`.

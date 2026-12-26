@@ -383,6 +383,9 @@ impl VkMaxwell3dSink {
         self.mark_written_again([&req.dst_key], &snapshots, bus)?;
         if !is_verify && dst_already_dirty && src_already_present && superseded_image_ids.is_empty()
         {
+            if let Some(snap) = dst_snap {
+                self.clear_only_surface_ids.remove(&snap.image_id);
+            }
             self.check_async_error()?;
             self.send_async_worker_msg(WorkerMsg::ResidentBlit2dAsync {
                 req,
@@ -529,6 +532,7 @@ impl VkMaxwell3dSink {
                     return Err(err);
                 }
             }
+            self.clear_only_surface_ids.remove(&dst_img_id);
             for old_id in &superseded_image_ids {
                 if *old_id != dst_img_id && *old_id != src_img_id {
                     let _ = bus.discard_gpu_image_producer(*old_id);
@@ -599,6 +603,7 @@ impl VkMaxwell3dSink {
             let work_seq = self.next_work_seq();
             self.mark_written(dst_img_id, &dst_phys, work_seq, bus)?;
         }
+        self.clear_only_surface_ids.remove(&dst_img_id);
         for old_id in superseded_image_ids {
             if old_id != dst_img_id {
                 bus.discard_gpu_image_producer(old_id)?;

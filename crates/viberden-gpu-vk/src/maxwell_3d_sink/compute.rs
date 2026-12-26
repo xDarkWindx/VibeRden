@@ -1176,6 +1176,16 @@ impl VkMaxwell3dSink {
                 || storage_images.iter().all(|img| {
                     in_buffers.contains(&img.binding) || (img.promote.is_none() && !img.writable)
                 }));
+        if !self.clear_only_surface_ids.is_empty() {
+            let surfaces = self.mirror.surfaces(&snapshots);
+            for img in storage_images.iter().filter(|img| img.writable) {
+                if let Some(key) = img.resident_surface.as_ref()
+                    && let Some(snap) = surfaces.get(key)
+                {
+                    self.clear_only_surface_ids.remove(&snap.image_id);
+                }
+            }
+        }
         self.mark_written_again(
             storage_images
                 .iter()

@@ -73,7 +73,7 @@ use viberden_gpu_core::maxwell::{
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{
     AstcDecodeMode, FeedbackBarrierMode, GpuProfileConfig, GpuResidencyMode, ImageAliasMode,
-    PageRewatchMode, PolicySet, ReadbackEagerMode,
+    LinearClearFillMode, PageRewatchMode, PolicySet, ReadbackEagerMode,
 };
 use viberden_session::{DisplayConfig, ResolutionScale, VSyncMode};
 use viberden_shader::{
@@ -268,6 +268,12 @@ pub struct VkMaxwell3dSink {
     device_caps_synced: bool,
     /// Images take what others hold of the same guest memory without going through it.
     image_alias_on_gpu: bool,
+    /// Route exact full-rect 4-bpp linear clears overlapping cached SSBOs to `vkCmdFillBuffer`.
+    linear_clear_fill_enabled: bool,
+    /// Resident color surface IDs created solely by clears and never drawn/blitted/compute-written.
+    clear_only_surface_ids: FxHashSet<u64>,
+    /// Bounded recent physical ranges filled via `vkCmdFillBuffer` (for bounce-back diagnostics).
+    ssbo_filled_ranges: Vec<(u64, u64)>,
     synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
     synced_compute_limits: Arc<Mutex<Option<crate::kepler_compute_sink::ComputeDeviceLimits>>>,
     cached_compute_limits: Option<crate::kepler_compute_sink::ComputeDeviceLimits>,
@@ -482,6 +488,8 @@ impl VkMaxwell3dSink {
         let turing_gob_swap = config.turing_gob_swap;
         let image_alias_on_gpu = residency_mode == GpuResidencyMode::Resident
             && config.policies.image_alias_mode() == ImageAliasMode::Gpu;
+        let linear_clear_fill_enabled = residency_mode == GpuResidencyMode::Resident
+            && config.policies.linear_clear_fill_mode() == LinearClearFillMode::Auto;
         let has_window_present = config.window_present.is_some();
         let initial_vsync = config
             .window_present
@@ -544,6 +552,9 @@ impl VkMaxwell3dSink {
             translate_config,
             device_caps_synced: false,
             image_alias_on_gpu,
+            linear_clear_fill_enabled,
+            clear_only_surface_ids: FxHashSet::default(),
+            ssbo_filled_ranges: Vec::new(),
             synced_device_caps: Arc::new(Mutex::new(None)),
             synced_compute_limits: Arc::new(Mutex::new(None)),
             cached_compute_limits: None,

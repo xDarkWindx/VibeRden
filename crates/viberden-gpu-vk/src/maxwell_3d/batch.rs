@@ -406,9 +406,15 @@ impl Maxwell3dVkSession {
             &self.last_presented,
             LastPresentedSource::Resident { key, .. } if retired.iter().any(|r| r.key == *key)
         );
-        if hits_last_presented {
+        let hits_in_flight_present = self
+            .swapchain
+            .as_ref()
+            .is_some_and(|sc| retired.iter().any(|r| sc.references_in_flight_image(r.image)));
+        if hits_last_presented || hits_in_flight_present {
             self.wait_swapchain_idle()?;
-            self.last_presented = LastPresentedSource::None;
+            if hits_last_presented {
+                self.last_presented = LastPresentedSource::None;
+            }
         }
         self.retire(DrawTransient {
             retired_surfaces: retired,

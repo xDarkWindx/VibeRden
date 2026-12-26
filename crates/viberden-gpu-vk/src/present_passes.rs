@@ -29,6 +29,7 @@ use crate::shaders::{PRESENT_FULLSCREEN_VERT_SPV, PresentShaderKind, validate_sp
 type Res<T> = Result<T, E>;
 
 const MAX_CHAIN_STEPS: usize = 3;
+pub(crate) const MAX_PRESENT_FRAME_SLOTS: usize = 3;
 const PUSH_CONSTANT_BYTES: u32 = 16;
 
 const COLOR_SUBRESOURCE_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
@@ -626,22 +627,23 @@ impl PresentPassExecutor {
         guard.linear_sampler = Some(create_sampler(dev, vk::Filter::LINEAR)?);
         guard.nearest_sampler = Some(create_sampler(dev, vk::Filter::NEAREST)?);
 
+        let total_sets = MAX_PRESENT_FRAME_SLOTS.saturating_mul(MAX_CHAIN_STEPS);
         let pool_size = vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(u32::try_from(MAX_CHAIN_STEPS).unwrap_or(3));
+            .descriptor_count(u32::try_from(total_sets).unwrap_or(9));
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(u32::try_from(MAX_CHAIN_STEPS).unwrap_or(3))
+            .max_sets(u32::try_from(total_sets).unwrap_or(9))
             .pool_sizes(std::slice::from_ref(&pool_size));
-        // SAFETY: `dev` is live; creates pool for up to `MAX_CHAIN_STEPS` present sets.
+        // SAFETY: `dev` is live; creates pool for up to `MAX_PRESENT_FRAME_SLOTS * MAX_CHAIN_STEPS` present sets.
         let pool = unsafe { dev.create_descriptor_pool(&pool_info, None) }
             .map_err(|e| vk_err("vkCreateDescriptorPool", e))?;
         guard.descriptor_pool = Some(pool);
 
-        let layouts = [dsl; MAX_CHAIN_STEPS];
+        let layouts = [dsl; MAX_PRESENT_FRAME_SLOTS * MAX_CHAIN_STEPS];
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)
             .set_layouts(&layouts);
-        // SAFETY: `dev` and `pool` are live with capacity `MAX_CHAIN_STEPS`.
+        // SAFETY: `dev` and `pool` are live with capacity `MAX_PRESENT_FRAME_SLOTS * MAX_CHAIN_STEPS`.
         let descriptor_sets = unsafe { dev.allocate_descriptor_sets(&alloc_info) }
             .map_err(|e| vk_err("vkAllocateDescriptorSets", e))?;
 
@@ -911,6 +913,51 @@ impl PresentPassExecutor {
         background_rgba: [u8; 4],
         flip_v: bool,
     ) -> Res<()> {
+        self.record_chain_for_slot(
+            ctx,
+            cmd,
+            chain,
+            src_view,
+            src_w,
+            src_h,
+            dst_image,
+            dst_view,
+            dst_w,
+            dst_h,
+            dst_format,
+            background_rgba,
+            flip_v,
+            0,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Vulkan present chain recorder taking explicit source/destination handles, display config, and frame slot"
+    )]
+    pub(crate) fn record_chain_for_slot(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        cmd: vk::CommandBuffer,
+        chain: &PresentPassChain,
+        src_view: vk::ImageView,
+        src_w: u32,
+        src_h: u32,
+        dst_image: vk::Image,
+        dst_view: vk::ImageView,
+        dst_w: u32,
+        dst_h: u32,
+        dst_format: vk::Format,
+        background_rgba: [u8; 4],
+        flip_v: bool,
+        frame_slot: usize,
+    ) -> Res<()> {
+        if frame_slot >= MAX_PRESENT_FRAME_SLOTS {
+            return Err(E::RecorderStateViolation("present_frame_slot_oob"));
+        }
+        let slot_set_base = frame_slot
+            .checked_mul(MAX_CHAIN_STEPS)
+            .ok_or(E::RecorderStateViolation("present_frame_slot_oob"))?;
         self.ensure_owner_device(ctx)?;
         self.poll_pending_submission(ctx)?;
         validate_chain_extents(chain, src_w, src_h, dst_w, dst_h)?;
@@ -936,15 +983,20 @@ impl PresentPassExecutor {
             .zip(pipes.iter())
             .enumerate()
         {
+            let set_idx = slot_set_base
+                .checked_add(idx)
+                .ok_or(E::RecorderStateViolation("present_descriptor_set_oob"))?;
             let is_last = idx == last_idx;
             if is_last {
+                // `COLOR_ATTACHMENT_OUTPUT` matches `vkQueueSubmit`'s `image_available` wait stage
+                // so swapchain image acquisition synchronizes the layout transition cleanly.
                 transition_image(
                     dev,
                     cmd,
                     dst_image,
                     vk::ImageLayout::UNDEFINED,
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                     vk::AccessFlags::empty(),
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                     vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
@@ -952,7 +1004,7 @@ impl PresentPassExecutor {
                 self.record_single_pass(
                     dev,
                     cmd,
-                    idx,
+                    set_idx,
                     pipe,
                     recipe,
                     cur_view,
@@ -994,7 +1046,7 @@ impl PresentPassExecutor {
                 self.record_single_pass(
                     dev,
                     cmd,
-                    idx,
+                    set_idx,
                     pipe,
                     recipe,
                     cur_view,

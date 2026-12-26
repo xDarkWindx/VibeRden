@@ -19232,7 +19232,7 @@ fn finish_run_session_artifacts(
         let cd = summary.gpu_exec_diag.cbuf_diag;
         if cd != viberden_gpu_vk::CbufCacheDiag::default() {
             writer.write_config_line(&format!(
-                "[Stop] cbuf_diag: slow_hit={} unarm_eq={} unarm_eq_b={} unarm_chg={} arm_inval={} new={} dirty_ssbo={} evict={} arm_ok={} arm_decl={}",
+                "[Stop] cbuf_diag: slow_hit={} unarm_eq={} unarm_eq_b={} unarm_chg={} arm_inval={} new={} dirty_ssbo={} evict={} arm_ok={} arm_decl={} eq_cf=(0:{} 1:{} 2+:{} cs16:{} blk:{})",
                 cd.slow_l1_miss_epoch_hit,
                 cd.slow_unarmed_eq,
                 cd.unarmed_eq_bytes,
@@ -19243,6 +19243,11 @@ fn finish_run_session_artifacts(
                 cd.evictions,
                 cd.arm_ok,
                 cd.arm_declined,
+                cd.unarm_eq_cf0,
+                cd.unarm_eq_cf1,
+                cd.unarm_eq_cf2p,
+                cd.unarm_eq_cs16,
+                cd.unarm_eq_blocked,
             ))?;
         }
         if vk_perf.ssbo_ro_misses != 0 {

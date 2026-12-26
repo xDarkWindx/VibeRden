@@ -532,6 +532,18 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         None
     }
 
+    /// Compares physical guest memory `[phys, phys + expected.len())` against `expected` when no
+    /// dirty GPU producer overlaps it. Returns `Some(false)` without touching `dst` when equal,
+    /// `Some(true)` with `dst` populated when changed, or `None` when unsupported/dirty/OOB.
+    fn read_physical_if_changed(
+        &self,
+        _phys: u64,
+        _expected: &[u8],
+        _dst: &mut [u8],
+    ) -> Option<bool> {
+        None
+    }
+
     /// Checks whether every `(phys_addr, expected_32b)` descriptor word matches guest RAM in a
     /// single vtable call. Returns `None` if physical comparison is unsupported or any address
     /// owes unlanded GPU writes (caller falls back to `read_gpu`).

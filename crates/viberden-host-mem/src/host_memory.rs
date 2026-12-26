@@ -3518,6 +3518,23 @@ impl<T, L> HostMemory<T, L> {
         self.device_memory.bytes_equal_physical(paddr, expected)
     }
 
+    /// Fused compare-and-read of physical guest DRAM: returns `Ok(false)` without touching `dst`
+    /// when all bytes match `expected`; otherwise fills `dst` with the updated bytes and returns
+    /// `Ok(true)`.
+    pub fn read_physical_if_changed(
+        &self,
+        paddr: GuestPAddr,
+        expected: &[u8],
+        dst: &mut [u8],
+    ) -> Result<bool, HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        self.device_memory
+            .read_physical_if_changed(paddr, expected, dst)
+    }
+
     /// Fast direct-physical GPU inline write (e.g. `CONST_BUFFER_DATA`), with lock-free
     /// `CbEqualSkip` when `skip_if_equal` is set and bytes already match guest RAM.
     ///
@@ -5410,6 +5427,20 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
         self.host
             .device_memory
             .bytes_equal_physical(paddr, expected)
+    }
+
+    /// Fused compare-and-read of physical guest DRAM (see
+    /// [`HostMemory::read_physical_if_changed`]).
+    #[inline]
+    pub fn read_physical_if_changed(
+        &self,
+        paddr: GuestPAddr,
+        expected: &[u8],
+        dst: &mut [u8],
+    ) -> Result<bool, HostMemoryError> {
+        self.host
+            .device_memory
+            .read_physical_if_changed(paddr, expected, dst)
     }
 
     /// Direct-physical GPU inline write with optional `CbEqualSkip` (see

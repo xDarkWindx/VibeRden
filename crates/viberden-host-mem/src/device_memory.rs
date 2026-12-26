@@ -266,6 +266,63 @@ impl DeviceMemory {
         Ok(eq)
     }
 
+    /// Compares `[paddr, paddr + expected.len())` against `expected`.
+    /// Returns `Ok(false)` without writing `dst` when all bytes match.
+    /// When a difference is found, copies the equal prefix from `expected` and reads the
+    /// remaining suffix from backing memory into `dst`, returning `Ok(true)`.
+    pub(crate) fn read_physical_if_changed(
+        &self,
+        paddr: GuestPAddr,
+        expected: &[u8],
+        dst: &mut [u8],
+    ) -> Result<bool, HostMemoryError> {
+        let byte_len = expected.len();
+        if byte_len != dst.len() {
+            return Err(HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(u64::try_from(byte_len).unwrap_or(u64::MAX)),
+            });
+        }
+        if byte_len == 0 {
+            return Ok(false);
+        }
+        let len = ByteLen::new(u64::try_from(byte_len).map_err(|_| {
+            HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(u64::MAX),
+            }
+        })?);
+        let (start, end) = self.validate_physical_range(paddr, len)?;
+        let Some(src) = self.atomic_slice().get(start..end) else {
+            return Err(HostMemoryError::PhysicalRangeOverflow { paddr, len });
+        };
+        // SAFETY: `src` is a validated `start..end` subslice of `self.atomic_slice()` with
+        // length `byte_len`, and `expected` is a live `&[u8]` slice of the same length.
+        let diff_at = unsafe {
+            atomic_first_diff_chunk_backing(src.as_ptr(), expected.as_ptr(), byte_len)
+        };
+        if diff_at >= byte_len {
+            return Ok(false);
+        }
+        if diff_at > 0
+            && let (Some(dst_prefix), Some(exp_prefix)) =
+                (dst.get_mut(..diff_at), expected.get(..diff_at))
+        {
+            dst_prefix.copy_from_slice(exp_prefix);
+        }
+        let tail_len = byte_len.saturating_sub(diff_at);
+        // SAFETY: `diff_at < byte_len`, `src` and `dst` are non-overlapping validated slices of
+        // length `byte_len`, so offsetting both by `diff_at` leaves `tail_len` valid bytes.
+        unsafe {
+            atomic_copy_from_backing(
+                src.as_ptr().add(diff_at),
+                dst.as_mut_ptr().add(diff_at),
+                tail_len,
+            );
+        }
+        Ok(true)
+    }
+
     fn is_page_dirty_usize(&self, page: usize) -> bool {
         let word_idx = page.wrapping_shr(6);
         let bit_idx = u32::try_from(page & 63).unwrap_or(0);
@@ -870,6 +927,120 @@ unsafe fn atomic_bytes_equal_backing(src: *const AtomicU8, exp: *const u8, len: 
     }
 }
 
+/// Returns the byte offset of the first differing 64B/16B/8B/4B/1B chunk between relaxed-atomic
+/// `DeviceMemory` backing `src` and `exp`, or `len` when every byte matches.
+///
+/// # Safety
+///
+/// - `src` must be valid for reading `len` `AtomicU8` bytes (`start..end` validated by
+///   `validate_physical_range`).
+/// - `exp` must be valid for reading `len` bytes.
+unsafe fn atomic_first_diff_chunk_backing(src: *const AtomicU8, exp: *const u8, len: usize) -> usize {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        let src_ptr = src.cast::<u8>();
+        let exp_ptr = exp;
+        let mut rem = len;
+        // SAFETY: `src_ptr` and `exp_ptr` are valid, non-null for `rem` bytes (`start..end`
+        // validated by `validate_physical_range`); x86-64 SSE2/GPR loads perform relaxed
+        // byte-atomic loads without constructing `&[u8]` over `DeviceMemory` backing.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                "cmp {cnt}, 64",
+                "jb 3f",
+                "movdqu {v0}, [{src}]",
+                "movdqu {v1}, [{exp}]",
+                "pcmpeqb {v0}, {v1}",
+                "movdqu {v1}, [{src} + 16]",
+                "movdqu {v2}, [{exp} + 16]",
+                "pcmpeqb {v1}, {v2}",
+                "pand {v0}, {v1}",
+                "movdqu {v1}, [{src} + 32]",
+                "movdqu {v2}, [{exp} + 32]",
+                "pcmpeqb {v1}, {v2}",
+                "pand {v0}, {v1}",
+                "movdqu {v1}, [{src} + 48]",
+                "movdqu {v2}, [{exp} + 48]",
+                "pcmpeqb {v1}, {v2}",
+                "pand {v0}, {v1}",
+                "pmovmskb {a:e}, {v0}",
+                "cmp {a:e}, 0xffff",
+                "jne 8f",
+                "add {src}, 64",
+                "add {exp}, 64",
+                "sub {cnt}, 64",
+                "jmp 2b",
+                "3:",
+                "cmp {cnt}, 16",
+                "jb 4f",
+                "movdqu {v0}, [{src}]",
+                "movdqu {v1}, [{exp}]",
+                "pcmpeqb {v0}, {v1}",
+                "pmovmskb {a:e}, {v0}",
+                "cmp {a:e}, 0xffff",
+                "jne 8f",
+                "add {src}, 16",
+                "add {exp}, 16",
+                "sub {cnt}, 16",
+                "jmp 3b",
+                "4:",
+                "test {cnt}, 8",
+                "jz 5f",
+                "mov {a}, qword ptr [{src}]",
+                "cmp {a}, qword ptr [{exp}]",
+                "jne 8f",
+                "add {src}, 8",
+                "add {exp}, 8",
+                "sub {cnt}, 8",
+                "5:",
+                "test {cnt}, 4",
+                "jz 6f",
+                "mov {a:e}, dword ptr [{src}]",
+                "cmp {a:e}, dword ptr [{exp}]",
+                "jne 8f",
+                "add {src}, 4",
+                "add {exp}, 4",
+                "sub {cnt}, 4",
+                "6:",
+                "test {cnt}, {cnt}",
+                "jz 8f",
+                "7:",
+                "mov {a:l}, byte ptr [{src}]",
+                "cmp {a:l}, byte ptr [{exp}]",
+                "jne 8f",
+                "inc {src}",
+                "inc {exp}",
+                "dec {cnt}",
+                "jnz 7b",
+                "8:",
+                src = inout(reg) src_ptr => _,
+                exp = inout(reg) exp_ptr => _,
+                cnt = inout(reg) rem,
+                a = out(reg) _,
+                v0 = out(xmm_reg) _,
+                v1 = out(xmm_reg) _,
+                v2 = out(xmm_reg) _,
+                options(nostack, readonly),
+            );
+        }
+        len.saturating_sub(rem)
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        // SAFETY: Caller guarantees `src` is valid for `len` `AtomicU8` reads.
+        let src_slice = unsafe { slice::from_raw_parts(src, len) };
+        // SAFETY: Caller guarantees `exp` is valid for `len` `u8` reads.
+        let exp_slice = unsafe { slice::from_raw_parts(exp, len) };
+        src_slice
+            .iter()
+            .zip(exp_slice.iter())
+            .position(|(s, &e)| s.load(Ordering::Relaxed) != e)
+            .unwrap_or(len)
+    }
+}
+
 /// Compares and exchanges 2, 4 or 8 bytes wherever they are, in one step for all cores and for the
 /// generated code: the atomic types of Rust are for aligned addresses only.
 ///
@@ -1018,43 +1189,61 @@ unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usiz
         unsafe {
             core::arch::asm!(
                 "2:",
-                "cmp {cnt}, 16",
+                "cmp {cnt}, 64",
                 "jb 3f",
+                "movdqu {v}, [{src}]",
+                "movdqu {v1}, [{src} + 16]",
+                "movdqu {v2}, [{src} + 32]",
+                "movdqu {v3}, [{src} + 48]",
+                "movdqu [{dst}], {v}",
+                "movdqu [{dst} + 16], {v1}",
+                "movdqu [{dst} + 32], {v2}",
+                "movdqu [{dst} + 48], {v3}",
+                "add {src}, 64",
+                "add {dst}, 64",
+                "sub {cnt}, 64",
+                "jmp 2b",
+                "3:",
+                "cmp {cnt}, 16",
+                "jb 4f",
                 "movdqu {v}, [{src}]",
                 "movdqu [{dst}], {v}",
                 "add {src}, 16",
                 "add {dst}, 16",
                 "sub {cnt}, 16",
-                "jmp 2b",
-                "3:",
+                "jmp 3b",
+                "4:",
                 "test {cnt}, 8",
-                "jz 4f",
+                "jz 5f",
                 "mov {q}, qword ptr [{src}]",
                 "mov qword ptr [{dst}], {q}",
                 "add {src}, 8",
                 "add {dst}, 8",
-                "4:",
+                "5:",
                 "test {cnt}, 4",
-                "jz 5f",
+                "jz 6f",
                 "mov {q:e}, dword ptr [{src}]",
                 "mov dword ptr [{dst}], {q:e}",
                 "add {src}, 4",
                 "add {dst}, 4",
-                "5:",
-                "and {cnt}, 3",
-                "jz 7f",
                 "6:",
+                "and {cnt}, 3",
+                "jz 8f",
+                "7:",
                 "mov {q:l}, byte ptr [{src}]",
                 "mov byte ptr [{dst}], {q:l}",
                 "inc {src}",
                 "inc {dst}",
                 "dec {cnt}",
-                "jnz 6b",
-                "7:",
+                "jnz 7b",
+                "8:",
                 src = inout(reg) src_ptr => _,
                 dst = inout(reg) dst_ptr => _,
                 cnt = inout(reg) count => _,
                 v = out(xmm_reg) _,
+                v1 = out(xmm_reg) _,
+                v2 = out(xmm_reg) _,
+                v3 = out(xmm_reg) _,
                 q = out(reg) _,
                 options(nostack),
             );
@@ -1160,43 +1349,61 @@ unsafe fn atomic_copy_to_backing(src: *const u8, dst: *const AtomicU8, len: usiz
         unsafe {
             core::arch::asm!(
                 "2:",
-                "cmp {cnt}, 16",
+                "cmp {cnt}, 64",
                 "jb 3f",
+                "movdqu {v}, [{src}]",
+                "movdqu {v1}, [{src} + 16]",
+                "movdqu {v2}, [{src} + 32]",
+                "movdqu {v3}, [{src} + 48]",
+                "movdqu [{dst}], {v}",
+                "movdqu [{dst} + 16], {v1}",
+                "movdqu [{dst} + 32], {v2}",
+                "movdqu [{dst} + 48], {v3}",
+                "add {src}, 64",
+                "add {dst}, 64",
+                "sub {cnt}, 64",
+                "jmp 2b",
+                "3:",
+                "cmp {cnt}, 16",
+                "jb 4f",
                 "movdqu {v}, [{src}]",
                 "movdqu [{dst}], {v}",
                 "add {src}, 16",
                 "add {dst}, 16",
                 "sub {cnt}, 16",
-                "jmp 2b",
-                "3:",
+                "jmp 3b",
+                "4:",
                 "test {cnt}, 8",
-                "jz 4f",
+                "jz 5f",
                 "mov {q}, qword ptr [{src}]",
                 "mov qword ptr [{dst}], {q}",
                 "add {src}, 8",
                 "add {dst}, 8",
-                "4:",
+                "5:",
                 "test {cnt}, 4",
-                "jz 5f",
+                "jz 6f",
                 "mov {q:e}, dword ptr [{src}]",
                 "mov dword ptr [{dst}], {q:e}",
                 "add {src}, 4",
                 "add {dst}, 4",
-                "5:",
-                "and {cnt}, 3",
-                "jz 7f",
                 "6:",
+                "and {cnt}, 3",
+                "jz 8f",
+                "7:",
                 "mov {q:l}, byte ptr [{src}]",
                 "mov byte ptr [{dst}], {q:l}",
                 "inc {src}",
                 "inc {dst}",
                 "dec {cnt}",
-                "jnz 6b",
-                "7:",
+                "jnz 7b",
+                "8:",
                 src = inout(reg) src_ptr => _,
                 dst = inout(reg) dst_ptr => _,
                 cnt = inout(reg) count => _,
                 v = out(xmm_reg) _,
+                v1 = out(xmm_reg) _,
+                v2 = out(xmm_reg) _,
+                v3 = out(xmm_reg) _,
                 q = out(reg) _,
                 options(nostack),
             );
@@ -1591,6 +1798,43 @@ mod tests {
                         }
                     }
                     assert!(mem.bytes_equal_physical(pa, &data)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_physical_if_changed_copies_equal_prefix_and_tail_accurately()
+    -> Result<(), HostMemoryError> {
+        let mem = test_device_memory(2)?;
+        for &offset in &[0_u64, 1, 7, 64] {
+            for &len in &[0_usize, 1, 15, 16, 63, 64, 127, 128, 511, 512, 4096] {
+                let expected: Vec<u8> = (0..len)
+                    .map(|i| u8::try_from((i.wrapping_mul(31).wrapping_add(5)) & 0xFF).unwrap_or(0))
+                    .collect();
+                let pa = GuestPAddr::new(offset);
+                mem.write_physical(pa, &expected)?;
+
+                // Unchanged: must return false and leave `dst` untouched.
+                let mut dst = vec![0xA5_u8; len];
+                assert!(!mem.read_physical_if_changed(pa, &expected, &mut dst)?);
+                assert!(dst.iter().all(|&b| b == 0xA5));
+
+                if len > 0 {
+                    for &pos in &[0, 15, 63, 64, len / 2, len.saturating_sub(1)] {
+                        if pos >= len {
+                            continue;
+                        }
+                        let mut live = expected.clone();
+                        if let Some(b) = live.get_mut(pos) {
+                            *b ^= 0x5A;
+                        }
+                        mem.write_physical(pa, &live)?;
+                        dst.fill(0x55);
+                        assert!(mem.read_physical_if_changed(pa, &expected, &mut dst)?);
+                        assert_eq!(dst, live, "offset={offset} len={len} pos={pos}");
+                    }
                 }
             }
         }

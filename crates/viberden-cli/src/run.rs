@@ -3596,6 +3596,28 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .ok()
     }
 
+    fn read_physical_if_changed(
+        &self,
+        phys: u64,
+        expected: &[u8],
+        dst: &mut [u8],
+    ) -> Option<bool> {
+        if expected.len() != dst.len() {
+            return None;
+        }
+        let len_u64 = u64::try_from(expected.len()).ok()?;
+        if len_u64 == 0 {
+            return Some(false);
+        }
+        if self.owes_physical_range(phys, len_u64) {
+            return None;
+        }
+        self.guards
+            .first()?
+            .read_physical_if_changed(GuestPAddr::new(phys), expected, dst)
+            .ok()
+    }
+
     fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {
         let primary = self.guards.first()?;
         for (pa, expected) in words {
@@ -4364,6 +4386,15 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
         self.inner.bytes_equal_physical(phys, expected)
+    }
+
+    fn read_physical_if_changed(
+        &self,
+        phys: u64,
+        expected: &[u8],
+        dst: &mut [u8],
+    ) -> Option<bool> {
+        self.inner.read_physical_if_changed(phys, expected, dst)
     }
 
     fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {

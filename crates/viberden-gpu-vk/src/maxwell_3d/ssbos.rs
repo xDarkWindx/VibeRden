@@ -29,13 +29,20 @@ use crate::{VkBackendError as E, VkHeadlessContext};
 /// An eager SSBO readback once its staging buffer exists.
 pub(super) type StagedEagerReadback = (u64, PendingEagerSsboReadback);
 
+/// Flat buffer storing diff runs `(abs_off, data_off, len)` without per-run `Vec` allocations.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct FlatByteDiffs {
+    pub(crate) data: Vec<u8>,
+    pub(crate) runs: Vec<(usize, usize, usize)>,
+}
+
 /// Completed eager SSBO readback awaiting batched landing into `HostMemory`.
 pub(crate) struct PreparedEarlySsboCopy {
     pub(crate) content_id: u64,
     pub(crate) write_seq: u64,
     pub(crate) part: Vec<(u64, u64)>,
     pub(crate) copied: Vec<(u64, u64)>,
-    pub(crate) changes: Vec<(usize, Vec<u8>)>,
+    pub(crate) changes: FlatByteDiffs,
     eager: PendingEagerSsboReadback,
 }
 
@@ -91,6 +98,45 @@ pub(crate) fn diff_against_shadow(shadow: &[u8], live: &[u8]) -> Vec<(usize, Vec
         }
     }
     out
+}
+
+/// Appends runs of 32-bit words that differ between `shadow` and `live` into `out`, offsetting
+/// absolute positions by `base_off` and coalescing contiguous runs across page boundaries without
+/// per-run heap allocations.
+pub(crate) fn diff_against_shadow_flat_into(
+    shadow: &[u8],
+    live: &[u8],
+    base_off: usize,
+    out: &mut FlatByteDiffs,
+) {
+    const PAGE: usize = 4096;
+    for (page, (old, new)) in shadow.chunks(PAGE).zip(live.chunks(PAGE)).enumerate() {
+        let len = old.len().min(new.len());
+        let (Some(old), Some(new)) = (old.get(..len), new.get(..len)) else {
+            continue;
+        };
+        if old == new {
+            continue;
+        }
+        let page_start = base_off.saturating_add(page.saturating_mul(PAGE));
+        let mut at = 0;
+        while let Some(start) = next_word(old, new, at, false) {
+            at = next_word(old, new, start, true).unwrap_or(len);
+            let abs_start = page_start.saturating_add(start);
+            let bytes = new.get(start..at).unwrap_or_default();
+            let data_off = out.data.len();
+            out.data.extend_from_slice(bytes);
+            match out.runs.last_mut() {
+                Some((prev_abs, prev_data, prev_len))
+                    if prev_abs.saturating_add(*prev_len) == abs_start
+                        && prev_data.saturating_add(*prev_len) == data_off =>
+                {
+                    *prev_len = prev_len.saturating_add(bytes.len());
+                }
+                _ => out.runs.push((abs_start, data_off, bytes.len())),
+            }
+        }
+    }
 }
 
 /// Like [`diff_against_shadow`], and brings `shadow` up to date.
@@ -1020,7 +1066,7 @@ impl Maxwell3dVkSession {
                 {
                     shadow.resize(max_end, 0);
                 }
-                let mut shifted: Vec<(usize, Vec<u8>)> = Vec::new();
+                let mut changes = FlatByteDiffs::default();
                 let mut spans_ok = true;
                 for &(start, end) in &due {
                     let live = eager.place_of(start, end).and_then(|at| live_all.get(at));
@@ -1028,11 +1074,7 @@ impl Maxwell3dVkSession {
                         spans_ok = false;
                         break;
                     };
-                    let diffs = diff_against_shadow(shadow_slice, live);
-                    shifted.reserve(diffs.len());
-                    for (rel, bytes) in diffs {
-                        shifted.push((start.saturating_add(rel), bytes));
-                    }
+                    diff_against_shadow_flat_into(shadow_slice, live, start, &mut changes);
                 }
                 if spans_ok {
                     let place = |&(start, end): &(usize, usize)| (start as u64, end as u64);
@@ -1044,7 +1086,7 @@ impl Maxwell3dVkSession {
                         write_seq,
                         part,
                         copied,
-                        changes: shifted,
+                        changes,
                         eager,
                     });
                     continue;
@@ -1073,11 +1115,12 @@ impl Maxwell3dVkSession {
                 && let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid)
                 && let Some(ref mut shadow) = buf.shadow
             {
-                for (abs_off, bytes) in &changes {
-                    if let Some(dst) =
-                        shadow.get_mut(*abs_off..abs_off.saturating_add(bytes.len()))
-                    {
-                        dst.copy_from_slice(bytes);
+                for &(abs_off, data_off, len) in &changes.runs {
+                    if let (Some(src), Some(dst)) = (
+                        changes.data.get(data_off..data_off.saturating_add(len)),
+                        shadow.get_mut(abs_off..abs_off.saturating_add(len)),
+                    ) {
+                        dst.copy_from_slice(src);
                     }
                 }
                 buf.landed(&part);
@@ -1616,6 +1659,30 @@ mod tests {
         assert_eq!(updated, spans);
         assert_eq!(shadow, live);
         assert_eq!(diff_against_shadow(&shadow, &live), Vec::new());
+
+        let mut flat = super::FlatByteDiffs::default();
+        super::diff_against_shadow_flat_into(&shadow, &live, 0, &mut flat);
+        assert!(flat.runs.is_empty());
+        assert!(flat.data.is_empty());
+    }
+
+    #[test]
+    fn diff_against_shadow_flat_matches_owned_across_page_boundary() {
+        let shadow = vec![0x11_u8; 8192];
+        let mut live = shadow.clone();
+        live[4088..4104].fill(0x22);
+        live[4120..4128].fill(0x33);
+        let owned = diff_against_shadow(&shadow, &live);
+        let mut flat = super::FlatByteDiffs::default();
+        super::diff_against_shadow_flat_into(&shadow, &live, 128, &mut flat);
+        let reconstructed: Vec<(usize, Vec<u8>)> = flat
+            .runs
+            .iter()
+            .map(|&(abs_off, data_off, len)| {
+                (abs_off - 128, flat.data[data_off..data_off + len].to_vec())
+            })
+            .collect();
+        assert_eq!(reconstructed, owned);
     }
 }
 

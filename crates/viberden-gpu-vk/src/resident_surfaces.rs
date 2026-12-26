@@ -468,6 +468,29 @@ impl ChunkBloom {
     const BIT_MASK: u64 = Self::BITS - 1;
     const SHIFT: u32 = 19;
 
+    fn mark_bit_span_nowrap(words: &mut [u64; Self::WORDS], fb: u64, lb: u64) {
+        let fw = usize::try_from(fb >> 6).unwrap_or(0);
+        let lw = usize::try_from(lb >> 6).unwrap_or(0);
+        let fbit = fb & 63;
+        let lbit = lb & 63;
+        if fw == lw {
+            let mask = (u64::MAX >> 63_u64.saturating_sub(lb.saturating_sub(fb))) << fbit;
+            if let Some(slot) = words.get_mut(fw) {
+                *slot |= mask;
+            }
+            return;
+        }
+        if let Some(slot) = words.get_mut(fw) {
+            *slot |= u64::MAX << fbit;
+        }
+        if let Some(mid) = words.get_mut(fw.saturating_add(1)..lw) {
+            mid.fill(u64::MAX);
+        }
+        if let Some(slot) = words.get_mut(lw) {
+            *slot |= u64::MAX >> 63_u64.saturating_sub(lbit);
+        }
+    }
+
     fn mark_range_words(words: &mut [u64; Self::WORDS], start: u64, len: u64) {
         if len == 0 {
             return;
@@ -478,12 +501,13 @@ impl ChunkBloom {
             words.fill(u64::MAX);
             return;
         }
-        for blk in first..=last {
-            let bit = blk & Self::BIT_MASK;
-            let wi = usize::try_from(bit >> 6).unwrap_or(0);
-            if let Some(slot) = words.get_mut(wi) {
-                *slot |= 1_u64 << (bit & 63);
-            }
+        let fb = first & Self::BIT_MASK;
+        let lb = last & Self::BIT_MASK;
+        if fb <= lb {
+            Self::mark_bit_span_nowrap(words, fb, lb);
+        } else {
+            Self::mark_bit_span_nowrap(words, fb, Self::BIT_MASK);
+            Self::mark_bit_span_nowrap(words, 0, lb);
         }
     }
 
@@ -519,16 +543,28 @@ impl ChunkBloom {
     /// Replaces the bitmap contents under the owning `Mutex`, storing only words that changed.
     /// Wait-free and linearizable: any still-live range keeps its bit set in both old and new
     /// words.
+    pub(crate) fn insert_words(&self, words: &[u64; Self::WORDS]) {
+        for (dst, &src) in self.words.iter().zip(words.iter()) {
+            if src != 0 && (dst.load(Ordering::Relaxed) & src) != src {
+                dst.fetch_or(src, Ordering::Release);
+            }
+        }
+    }
+
+    pub(crate) fn store_words(&self, words: &[u64; Self::WORDS]) {
+        for (dst, &src) in self.words.iter().zip(words.iter()) {
+            if dst.load(Ordering::Relaxed) != src {
+                dst.store(src, Ordering::Release);
+            }
+        }
+    }
+
     pub(crate) fn rebuild_from_ranges(&self, ranges: impl Iterator<Item = (u64, u64)>) {
         let mut new_words = [0_u64; Self::WORDS];
         for (start, len) in ranges {
             Self::mark_range_words(&mut new_words, start, len);
         }
-        for (dst, &src) in self.words.iter().zip(new_words.iter()) {
-            if dst.load(Ordering::Relaxed) != src {
-                dst.store(src, Ordering::Release);
-            }
-        }
+        self.store_words(&new_words);
     }
 
     #[inline]
@@ -589,6 +625,8 @@ type PreMarkEntry = (u64, Arc<[(u64, u64)]>);
 struct DirtySurfaceState {
     /// Merged sorted disjoint intervals (`worker_ranges ∪ pending_pre_marks`).
     merged: Vec<(u64, u64)>,
+    /// Reusable scratch buffer for diffing rebuilt intervals against `merged`.
+    scratch_merged: Vec<(u64, u64)>,
     /// Latest sorted disjoint intervals published by `VulkanWorker`.
     worker_ranges: Vec<(u64, u64)>,
     /// Dirty surface count from the latest `VulkanWorker` publication.
@@ -611,29 +649,36 @@ pub(crate) struct DirtySurfaceIndex {
 
 impl DirtySurfaceIndex {
     fn rebuild_and_publish_locked(&self, st: &mut DirtySurfaceState) {
-        st.merged.clear();
-        st.merged.extend_from_slice(&st.worker_ranges);
+        st.scratch_merged.clear();
+        st.scratch_merged.extend_from_slice(&st.worker_ranges);
         for (_, ranges) in &st.pending_pre_marks {
-            st.merged.extend_from_slice(ranges);
+            st.scratch_merged.extend_from_slice(ranges);
         }
-        normalize_phys_ranges(&mut st.merged);
-        // Insert newly covered chunks before publishing `count`/`generation`, then rebuild under
-        // the seqlock so readers never observe a false negative during removals.
+        normalize_phys_ranges(&mut st.scratch_merged);
+        let total_count = st
+            .worker_count
+            .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
+        if st.scratch_merged == st.merged {
+            self.count.store(total_count, Ordering::Release);
+            return;
+        }
+        std::mem::swap(&mut st.merged, &mut st.scratch_merged);
+        let mut new_words = [0_u64; ChunkBloom::WORDS];
         for &(s, l) in &st.merged {
-            self.pa_bloom.insert_range(s, l);
+            ChunkBloom::mark_range_words(&mut new_words, s, l);
         }
+        // Insert newly covered chunks before publishing `min_start`/`max_end`/`count`/`generation`,
+        // then clear stale bits so readers never observe a false negative during removals.
+        self.pa_bloom.insert_words(&new_words);
         let (min_s, max_e) = match (st.merged.first(), st.merged.last()) {
             (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
             _ => (u64::MAX, 0),
         };
-        let total_count = st
-            .worker_count
-            .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
         self.min_start.store(min_s, Ordering::Release);
         self.max_end.store(max_e, Ordering::Release);
         self.count.store(total_count, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);
-        self.pa_bloom.rebuild_from_ranges(st.merged.iter().copied());
+        self.pa_bloom.store_words(&new_words);
     }
 
     /// Pre-marks `ranges` as dirty for an in-flight async worker op tagged with `seq`.
@@ -648,8 +693,30 @@ impl DirtySurfaceIndex {
         if seq <= st.retired_seq {
             return;
         }
-        st.pending_pre_marks.push((seq, ranges));
-        self.rebuild_and_publish_locked(&mut st);
+        // ALWAYS record the entry in `pending_pre_marks` even when `merged` already covers it so
+        // an earlier op retiring from `merged` cannot unmark these bytes.
+        let already_covered = ranges_cover(&st.merged, &ranges);
+        st.pending_pre_marks.push((seq, Arc::clone(&ranges)));
+        let total_count = st
+            .worker_count
+            .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
+        if already_covered {
+            self.count.store(total_count, Ordering::Release);
+            return;
+        }
+        st.merged.extend_from_slice(&ranges);
+        normalize_phys_ranges(&mut st.merged);
+        for &(s, l) in ranges.iter() {
+            self.pa_bloom.insert_range(s, l);
+        }
+        let (min_s, max_e) = match (st.merged.first(), st.merged.last()) {
+            (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
+            _ => (u64::MAX, 0),
+        };
+        self.min_start.store(min_s, Ordering::Release);
+        self.max_end.store(max_e, Ordering::Release);
+        self.count.store(total_count, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn publish(&self, surfaces: Option<&ResidentSurfaceTable>) {
@@ -2202,5 +2269,37 @@ pub(crate) mod tests {
         assert!(bloom.may_overlap_range(0x03_0000_0000, 0x1000));
         bloom.rebuild_from_ranges(std::iter::empty());
         assert!(!bloom.may_overlap_range(0x03_0000_0000, 0x1000));
+
+        // Range wrapping around the 4,096-bit boundary (blocks 4090..=4102 -> 4090..=4095 and 0..=6).
+        let mut words = [0_u64; ChunkBloom::WORDS];
+        ChunkBloom::mark_range_words(&mut words, 4090_u64 << 19, 13_u64 << 19);
+        assert_eq!(words[63], 0xFC00_0000_0000_0000);
+        assert_eq!(words[0], 0x0000_0000_0000_007F);
+        assert!(words[1..63].iter().all(|&w| w == 0));
+    }
+
+    #[test]
+    fn dirty_surface_index_pre_mark_retains_covered_entry_and_skips_noop_generation() {
+        let idx = DirtySurfaceIndex::default();
+        idx.pre_mark(1, Arc::from([(0x10_0000_u64, 0x2000_u64)]));
+        let gen1 = idx.generation();
+        assert_eq!(idx.count(), 1);
+        assert!(idx.overlaps(&[(0x10_0000, 0x1000)]));
+
+        // Already-covered pre_mark keeps generation unchanged, yet MUST stay in pending_pre_marks.
+        idx.pre_mark(2, Arc::from([(0x10_0000_u64, 0x1000_u64)]));
+        assert_eq!(idx.generation(), gen1);
+        assert_eq!(idx.count(), 2);
+
+        // Retiring seq 1 leaves seq 2 active and covering [0x10_0000, 0x10_1000).
+        idx.retire_pre_marks(1);
+        assert!(idx.generation() > gen1);
+        assert!(idx.overlaps(&[(0x10_0000, 0x1000)]));
+        assert!(!idx.overlaps(&[(0x10_1000, 0x1000)]));
+
+        // No-op publish with identical worker_ranges leaves generation unchanged.
+        let gen2 = idx.generation();
+        idx.publish_with_retire(None, None);
+        assert_eq!(idx.generation(), gen2);
     }
 }

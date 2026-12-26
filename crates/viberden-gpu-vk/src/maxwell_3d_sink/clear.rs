@@ -366,7 +366,7 @@ impl VkMaxwell3dSink {
                             super::handles::EarlySsboLandItem {
                                 producer_id: *producer_id,
                                 phys_segments: phys_segments.as_ref(),
-                                spans: spans.as_slice(),
+                                spans: super::handles::EarlySsboLandSpans::Owned(spans.as_slice()),
                                 max_work_seq: u64::MAX,
                             }
                         })

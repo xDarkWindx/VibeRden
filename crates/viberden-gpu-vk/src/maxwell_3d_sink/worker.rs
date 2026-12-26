@@ -23,7 +23,9 @@ use super::bindless_heap::{BindlessHeapFetch, heap_texture_uploads};
 use super::cpu_copies::CpuCopies;
 use super::dirty_ssbo::{DirtySsboIndex, REPORT_PAGE_BYTES, ssbo_producer_id};
 use super::exact_draw::ValidatedDrawContext;
-use super::handles::{EarlySsboBatchLandCallback, EarlySsboLandItem, QueuedFrames};
+use super::handles::{
+    EarlySsboBatchLandCallback, EarlySsboLandItem, EarlySsboLandSpans, QueuedFrames,
+};
 use super::residency::SurfaceEpochs;
 use super::shader_code::ShadersWithTables;
 use super::ssbos::{SsboBytes, merge_depth_fallback_logs};
@@ -2565,13 +2567,19 @@ impl WorkerState {
         if !begun.is_empty() {
             let mut items: Vec<EarlySsboLandItem<'_>> = Vec::with_capacity(begun.len());
             for b in &begun {
-                let spans: &[(usize, Vec<u8>)] = match b.kind {
-                    BegunKind::Ssbo { idx } => ready_ssbos
-                        .get(idx)
-                        .map_or(&[], |c| c.changes.as_slice()),
+                let spans = match b.kind {
+                    BegunKind::Ssbo { idx } => ready_ssbos.get(idx).map_or(
+                        EarlySsboLandSpans::Owned(&[]),
+                        |c| EarlySsboLandSpans::Flat {
+                            data: c.changes.data.as_slice(),
+                            runs: c.changes.runs.as_slice(),
+                        },
+                    ),
                     BegunKind::Report { idx } => ready_reports
                         .get(idx)
-                        .map_or(&[], |(_, _, runs)| runs.as_slice()),
+                        .map_or(EarlySsboLandSpans::Owned(&[]), |(_, _, runs)| {
+                            EarlySsboLandSpans::Owned(runs.as_slice())
+                        }),
                 };
                 items.push(EarlySsboLandItem {
                     producer_id: ssbo_producer_id(b.content_id),
@@ -2599,10 +2607,18 @@ impl WorkerState {
                     .unwrap_or_else(PoisonError::into_inner)
                     .get_or_insert(err);
             }
-            // ALWAYS call `finish_early_land` for every begun entry, even on error or short vec.
+            // ALWAYS complete every begun entry under one lock, even on error or short vec.
+            let finish_items: Vec<(u64, u64, &[(u64, u64)], bool)> = begun
+                .iter()
+                .enumerate()
+                .map(|(pos, b)| {
+                    let ok = outcomes.get(pos).copied().unwrap_or(false);
+                    (b.content_id, b.write_seq, b.part.as_slice(), ok)
+                })
+                .collect();
+            dirty_ssbos.finish_early_land_batch(&finish_items);
             for (pos, b) in begun.into_iter().enumerate() {
                 let ok = outcomes.get(pos).copied().unwrap_or(false);
-                dirty_ssbos.finish_early_land(b.content_id, b.write_seq, &b.part, ok);
                 match b.kind {
                     BegunKind::Ssbo { idx } => {
                         if let Some(slot) = ssbo_ok.get_mut(idx) {
@@ -3546,10 +3562,7 @@ where
         let mut end = start;
         let mut batch_bytes = 0usize;
         while let Some(item) = items.get(end) {
-            let item_bytes = item
-                .spans
-                .iter()
-                .fold(0usize, |acc, (_, bytes)| acc.saturating_add(bytes.len()));
+            let item_bytes = item.spans.total_bytes();
             if end > start && batch_bytes.saturating_add(item_bytes) > max_batch_bytes {
                 break;
             }
@@ -3592,25 +3605,25 @@ mod eager_end_tests {
             EarlySsboLandItem {
                 producer_id: 10,
                 phys_segments: &[],
-                spans: &s0,
+                spans: EarlySsboLandSpans::Owned(&s0),
                 max_work_seq: 1,
             },
             EarlySsboLandItem {
                 producer_id: 11,
                 phys_segments: &[],
-                spans: &s1,
+                spans: EarlySsboLandSpans::Owned(&s1),
                 max_work_seq: 2,
             },
             EarlySsboLandItem {
                 producer_id: 12,
                 phys_segments: &[],
-                spans: &s2,
+                spans: EarlySsboLandSpans::Owned(&s2),
                 max_work_seq: 3,
             },
             EarlySsboLandItem {
                 producer_id: 13,
                 phys_segments: &[],
-                spans: &s3,
+                spans: EarlySsboLandSpans::Owned(&s3),
                 max_work_seq: 4,
             },
         ];

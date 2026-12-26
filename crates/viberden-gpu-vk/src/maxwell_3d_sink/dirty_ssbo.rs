@@ -1051,6 +1051,7 @@ impl DirtySsboIndex {
         Some(target)
     }
 
+    #[cfg(test)]
     pub(super) fn finish_early_land(
         &self,
         content_id: u64,
@@ -1058,25 +1059,41 @@ impl DirtySsboIndex {
         part: &[(u64, u64)],
         landed: bool,
     ) {
-        let mut landed_sync: Option<(u64, Vec<usize>, Vec<viberden_types::PageIndex>)> = None;
+        self.finish_early_land_batch(&[(content_id, expected_write_seq, part, landed)]);
+    }
+
+    /// Completes multiple early landings under one lock, clearing `lands_early` for every entry
+    /// (including failed or superseded ones) and calling `publish` at most once.
+    pub(super) fn finish_early_land_batch(&self, items: &[(u64, u64, &[(u64, u64)], bool)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut landed_syncs: Vec<(u64, u64, Vec<usize>, Vec<viberden_types::PageIndex>)> =
+            Vec::new();
         {
             let mut guard = self.records();
-            guard.set_lands_early(content_id, false);
-            if landed
-                && (guard.get(content_id)).is_some_and(|rec| rec.write_seq == expected_write_seq)
-            {
-                if let Some(taken) = guard.take_part(content_id, part) {
-                    let regions = regions_from_segments(taken.phys_segments());
-                    let pages = pages_from_segments(taken.phys_segments());
-                    landed_sync = Some((taken.entry_base, regions, pages));
+            let mut any_published = false;
+            for &(content_id, expected_write_seq, part, landed) in items {
+                guard.set_lands_early(content_id, false);
+                if landed
+                    && (guard.get(content_id)).is_some_and(|rec| rec.write_seq == expected_write_seq)
+                {
+                    if let Some(taken) = guard.take_part(content_id, part)
+                        && !is_report_page_id(content_id)
+                    {
+                        let regions = regions_from_segments(taken.phys_segments());
+                        let pages = pages_from_segments(taken.phys_segments());
+                        landed_syncs.push((taken.entry_base, content_id, regions, pages));
+                    }
+                    any_published = true;
                 }
+            }
+            if any_published {
                 self.publish(&guard);
             }
         }
-        // A page of reports has no storage buffer of its own, only maybe one at the same address.
-        if let Some((entry_base, regions, pages)) = landed_sync
-            && !is_report_page_id(content_id)
-        {
+        // Push host syncs only AFTER `publish` releases the records lock.
+        for (entry_base, content_id, regions, pages) in landed_syncs {
             self.push_host_sync_regions(entry_base, content_id, regions, pages);
         }
     }
@@ -2386,5 +2403,51 @@ mod tests {
             .try_insert_report(report_id, (page, page), (0x10, 0x20), 4, false)
             .unwrap();
         assert!(rep4.allow_whole_page);
+    }
+
+    #[test]
+    fn finish_early_land_batch_checks_write_seq_clears_failed_and_publishes_once() {
+        use crate::maxwell_3d_sink::dirty_records::PIECE_BYTES;
+        let idx = DirtySsboIndex::default();
+        let part = [(0_u64, PIECE_BYTES)];
+        let _ = idx.insert_dirty_spans(
+            0x10_0000,
+            1,
+            10,
+            &part,
+            &[(0, 64)],
+            &[(0, 0x10_0000, PIECE_BYTES)],
+        );
+        let _ = idx.insert_dirty_spans(
+            0x20_0000,
+            2,
+            20,
+            &part,
+            &[(0, 64)],
+            &[(0, 0x20_0000, PIECE_BYTES)],
+        );
+        let _ = idx.insert_dirty_spans(
+            0x30_0000,
+            3,
+            30,
+            &part,
+            &[(0, 64)],
+            &[(0, 0x30_0000, PIECE_BYTES)],
+        );
+        assert!(idx.begin_early_land(1, 10, &part, &[(0, 64)]).is_some());
+        assert!(idx.begin_early_land(2, 20, &part, &[(0, 64)]).is_some());
+        assert!(idx.begin_early_land(3, 30, &part, &[(0, 64)]).is_some());
+        let gen_before = idx.mutation_gen();
+        // Item 1 lands cleanly; item 2 has stale write_seq; item 3 failed (`landed = false`).
+        idx.finish_early_land_batch(&[
+            (1, 10, &part, true),
+            (2, 19, &part, true),
+            (3, 30, &part, false),
+        ]);
+        assert!(!idx.lands_early(1));
+        assert!(!idx.lands_early(2));
+        assert!(!idx.lands_early(3));
+        assert_eq!(idx.mutation_gen(), gen_before.wrapping_add(1));
+        assert_eq!(idx.count(), 2);
     }
 }

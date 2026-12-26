@@ -113,9 +113,9 @@ use handles::QueuedFrames;
 pub use cbufs::CbufCacheDiag;
 pub use dirty_ssbo::ZPassNarrowReason;
 pub use handles::{
-    CPU_READ, EarlySsboBatchLandCallback, EarlySsboLandCallback, EarlySsboLandItem, LandedSsbo,
-    LandedSsbos, QueuedFrame, ResidentLandCommitFn, ResidentRearmFn, VkMaxwell3dLandHandle,
-    VkMaxwell3dPresentHandle,
+    CPU_READ, EarlySsboBatchLandCallback, EarlySsboLandCallback, EarlySsboLandItem,
+    EarlySsboLandSpans, LandedSsbo, LandedSsbos, QueuedFrame, ResidentLandCommitFn,
+    ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
 pub(crate) use landings::{BufferLandings, ImageLandings};
 use mesh_programs::MeshProgramCache;

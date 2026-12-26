@@ -406,9 +406,9 @@ fn commit_ssbo_landing_to_host_if_work_seq(
     }
 }
 
-fn commit_ssbo_landings_batch_to_host(
+fn commit_ssbo_landings_batch_to_host<'a>(
     host: &CliHostMemory,
-    items: &[viberden_gpu_vk::EarlySsboLandItem<'_>],
+    items: &[viberden_gpu_vk::EarlySsboLandItem<'a>],
 ) -> Result<Vec<bool>, GpuExecError> {
     if items.is_empty() {
         return Ok(Vec::new());
@@ -430,13 +430,13 @@ fn commit_ssbo_landings_batch_to_host(
             .filter(|&&(_, _, len)| len > 0)
             .map(|&(_, pa, len)| (GuestPAddr::new(pa), ByteLen::new(len)))
             .collect();
-        let mut writes: Vec<(GuestPAddr, &[u8])> = Vec::new();
-        for (off, data) in item.spans {
+        let mut writes: Vec<(GuestPAddr, &'a [u8])> = Vec::new();
+        item.spans.for_each(|off, data| {
             if data.is_empty() {
-                continue;
+                return;
             }
-            let mut cur_off = *off as u64;
-            let mut rem: &[u8] = data.as_slice();
+            let mut cur_off = off as u64;
+            let mut rem: &[u8] = data;
             for &(seg_start, seg_paddr, seg_len) in item.phys_segments {
                 let seg_end = seg_start.saturating_add(seg_len);
                 if cur_off >= seg_start && cur_off < seg_end && !rem.is_empty() {
@@ -454,7 +454,7 @@ fn commit_ssbo_landings_batch_to_host(
                     break;
                 }
             }
-        }
+        });
         prepared.push(Prepared {
             handle,
             full,
@@ -40107,7 +40107,7 @@ mod tests {
         let items = [viberden_gpu_vk::EarlySsboLandItem {
             producer_id: 0x1_0000_0001,
             phys_segments: &segs,
-            spans: &spans,
+            spans: viberden_gpu_vk::EarlySsboLandSpans::Owned(&spans),
             max_work_seq: 1,
         }];
         let outcomes = super::commit_ssbo_landings_batch_to_host(&host, &items).unwrap();

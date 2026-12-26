@@ -210,13 +210,55 @@ impl VkMaxwell3dPresentHandle {
     }
 }
 
+/// Payload spans for an [`EarlySsboLandItem`], supporting either owned per-run vectors or a flat
+/// contiguous byte buffer indexed by `(abs_off, data_off, len)`.
+#[derive(Debug, Clone, Copy)]
+pub enum EarlySsboLandSpans<'a> {
+    Owned(&'a [(usize, Vec<u8>)]),
+    Flat {
+        data: &'a [u8],
+        runs: &'a [(usize, usize, usize)],
+    },
+}
+
+impl<'a> EarlySsboLandSpans<'a> {
+    #[must_use]
+    pub fn total_bytes(self) -> usize {
+        match self {
+            Self::Owned(spans) => spans
+                .iter()
+                .fold(0usize, |acc, (_, bytes)| acc.saturating_add(bytes.len())),
+            Self::Flat { runs, .. } => runs
+                .iter()
+                .fold(0usize, |acc, &(_, _, len)| acc.saturating_add(len)),
+        }
+    }
+
+    pub fn for_each(self, mut f: impl FnMut(usize, &'a [u8])) {
+        match self {
+            Self::Owned(spans) => {
+                for (off, bytes) in spans {
+                    f(*off, bytes.as_slice());
+                }
+            }
+            Self::Flat { data, runs } => {
+                for &(abs_off, data_off, len) in runs {
+                    if let Some(slice) = data.get(data_off..data_off.saturating_add(len)) {
+                        f(abs_off, slice);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Thread-safe handle for on-demand landing of dirty resident GPU surfaces (`Lote 3C-1`).
 /// One early SSBO or ZPass report landing offered in a single batch to [`EarlySsboBatchLandCallback`].
 #[derive(Debug)]
 pub struct EarlySsboLandItem<'a> {
     pub producer_id: u64,
     pub phys_segments: &'a [(u64, u64, u64)],
-    pub spans: &'a [(usize, Vec<u8>)],
+    pub spans: EarlySsboLandSpans<'a>,
     pub max_work_seq: u64,
 }
 
@@ -320,10 +362,20 @@ impl VkMaxwell3dLandHandle {
         self.attach_early_ssbo_batch_lander(Arc::new(move |items| {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
+                let owned: Vec<(usize, Vec<u8>)>;
+                let spans: &[(usize, Vec<u8>)] = match item.spans {
+                    EarlySsboLandSpans::Owned(s) => s,
+                    EarlySsboLandSpans::Flat { .. } => {
+                        let mut tmp = Vec::new();
+                        item.spans.for_each(|off, bytes| tmp.push((off, bytes.to_vec())));
+                        owned = tmp;
+                        owned.as_slice()
+                    }
+                };
                 out.push(cb(
                     item.producer_id,
                     item.phys_segments,
-                    item.spans,
+                    spans,
                     item.max_work_seq,
                 )?);
             }

@@ -193,6 +193,8 @@ pub(crate) struct ZPassLedger {
     selected: Option<ChannelHandle>,
     /// Events of the command buffer being recorded.
     recording: Vec<CounterEvent>,
+    /// Reusable cleared event buffer recycled from `settle()` to avoid per-submit allocations.
+    recycled_events: Vec<CounterEvent>,
     /// Events of the submitted command buffers, oldest first.
     submitted: VecDeque<(u64, Vec<CounterEvent>)>,
     totals: FxHashMap<ChannelHandle, u64>,
@@ -232,7 +234,9 @@ impl ZPassLedger {
     /// Ties the events recorded so far to the submission that finishes them.
     pub(crate) fn seal(&mut self, fence: u64) {
         if !self.recording.is_empty() {
-            let events = std::mem::take(&mut self.recording);
+            let mut next_buf = std::mem::take(&mut self.recycled_events);
+            next_buf.clear();
+            let events = std::mem::replace(&mut self.recording, next_buf);
             self.submitted.push_back((fence, events));
         }
     }
@@ -255,10 +259,10 @@ impl ZPassLedger {
             .front()
             .is_some_and(|&(fence, _)| fence <= completed)
         {
-            let Some((_, events)) = self.submitted.pop_front() else {
+            let Some((_, mut events)) = self.submitted.pop_front() else {
                 break;
             };
-            for event in events {
+            for event in events.drain(..) {
                 match event {
                     CounterEvent::Samples(counter, query) => {
                         let total = self.totals.entry(counter).or_insert(0);
@@ -288,6 +292,9 @@ impl ZPassLedger {
                         }
                     }
                 }
+            }
+            if events.capacity() <= 16_384 && events.capacity() > self.recycled_events.capacity() {
+                self.recycled_events = events;
             }
         }
     }

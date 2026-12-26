@@ -211,6 +211,9 @@ pub(super) struct DirtySsboIndex {
     /// and `armed_invalidation_epoch`, both bumped by `HostMemory` whenever any GPU producer
     /// registers new bytes).
     pub(super) inval_gen: AtomicU64,
+    /// Monotonic generation bumped only when SSBO records are landed, removed, cleared, or synced
+    /// to host (not on unrelated dirty span or ZPass report insertions).
+    pub(super) land_gen: AtomicU64,
     whole_page_report_count: AtomicU64,
     whole_page_min: AtomicU64,
     whole_page_max: AtomicU64,
@@ -255,6 +258,7 @@ impl Default for DirtySsboIndex {
             count: AtomicU64::new(0),
             mutation_gen: AtomicU64::new(1),
             inval_gen: AtomicU64::new(1),
+            land_gen: AtomicU64::new(1),
             whole_page_report_count: AtomicU64::new(0),
             whole_page_min: AtomicU64::new(u64::MAX),
             whole_page_max: AtomicU64::new(0),
@@ -299,6 +303,10 @@ impl DirtySsboIndex {
 }
 
 impl DirtySsboIndex {
+    pub(super) fn land_gen(&self) -> u64 {
+        self.land_gen.load(Ordering::Acquire)
+    }
+
     pub(super) fn records(&self) -> MutexGuard<'_, DirtyRecords> {
         self.records.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1077,6 +1085,7 @@ impl DirtySsboIndex {
         {
             let mut guard = self.records();
             let mut any_published = false;
+            let mut landed_non_report = false;
             for &(content_id, expected_write_seq, part, landed) in items {
                 guard.set_lands_early(content_id, false);
                 if landed
@@ -1085,12 +1094,16 @@ impl DirtySsboIndex {
                     if let Some(taken) = guard.take_part(content_id, part)
                         && !is_report_page_id(content_id)
                     {
+                        landed_non_report = true;
                         let regions = regions_from_segments(taken.phys_segments());
                         let pages = pages_from_segments(taken.phys_segments());
                         landed_syncs.push((taken.entry_base, content_id, regions, pages));
                     }
                     any_published = true;
                 }
+            }
+            if landed_non_report {
+                self.land_gen.fetch_add(1, Ordering::Release);
             }
             if any_published {
                 self.publish(&guard);
@@ -1204,7 +1217,10 @@ impl DirtySsboIndex {
     ) -> Option<AddedReport> {
         let page_range = [(frame, REPORT_PAGE_BYTES)];
         let mut guard = self.records();
-        if guard.pages().any_other_on(&page_range, content_id) {
+        let whole_page_existing = guard
+            .get(content_id)
+            .is_some_and(|rec| rec.whole_page_registered);
+        if !whole_page_existing && guard.pages().any_other_on(&page_range, content_id) {
             return None;
         }
         if let Some(rec) = guard.get_mut(content_id) {
@@ -1483,6 +1499,7 @@ impl DirtySsboIndex {
             }
         }
         taken.in_flight = Some(self.begin_land(&taken.records));
+        self.land_gen.fetch_add(1, Ordering::Release);
         self.publish(&guard);
         taken
     }
@@ -1511,6 +1528,9 @@ impl DirtySsboIndex {
         let mut guard = self.records();
         let records = guard.take();
         let in_flight = (!records.is_empty()).then(|| self.begin_land(&records));
+        if !records.is_empty() {
+            self.land_gen.fetch_add(1, Ordering::Release);
+        }
         self.publish(&guard);
         TakenSsbos {
             records,
@@ -1551,6 +1571,7 @@ impl DirtySsboIndex {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard.push((entry_base, content_id, regions, pages));
+        self.land_gen.fetch_add(1, Ordering::Release);
         self.has_pending_syncs.store(true, Ordering::Release);
     }
 
@@ -2540,5 +2561,58 @@ mod tests {
         // Removing record 51 restores sole ownership of PA_BASE to record 50.
         let _ = idx.take_overlapping_phys(&[(PA_BASE, 0x1000)]);
         assert!(!idx.try_record_overlays(&[(PA_BASE + 0x108, &[9, 10, 11, 12])]));
+    }
+
+    #[test]
+    fn land_gen_ignores_begin_and_report_early_land_but_tracks_ssbo_landings() {
+        let idx = DirtySsboIndex::default();
+        let g0 = idx.land_gen();
+
+        // Inserting a report page and landing it early must NOT bump `land_gen`.
+        let rep_id = crate::maxwell_3d::report_page_id(0);
+        let rep = idx
+            .try_insert_report(rep_id, (0x10_0000, 0x20_0000), (0, 16), 1, false)
+            .expect("initial report insert");
+        assert!(rep.is_new_record);
+        idx.set_whole_page_report(rep_id, true);
+        // Whole-page fast path accepts repeated reports for the same `rep_id` on the same frame
+        // and still rejects a different `content_id` on the same physical frame.
+        let sub = idx
+            .try_insert_report(rep_id, (0x10_0000, 0x20_0000), (16, 32), 2, false)
+            .expect("repeated whole-page report");
+        assert!(!sub.is_new_record);
+        assert!(sub.whole_page_registered);
+        let other_rep = crate::maxwell_3d::report_page_id(1);
+        assert!(
+            idx.try_insert_report(other_rep, (0x11_0000, 0x20_0000), (0, 16), 3, false)
+                .is_none(),
+            "conflicting report page id on the same physical frame must be rejected"
+        );
+        assert!(
+            idx.begin_early_land(rep_id, 2, &[(0, 0x1000)], &[(0, 0x1000)])
+                .is_some()
+        );
+        assert_eq!(idx.land_gen(), g0);
+        idx.finish_early_land_batch(&[(rep_id, 2, &[(0, 0x1000)], true)]);
+        assert_eq!(idx.land_gen(), g0);
+
+        // Inserting an SSBO and starting early land must NOT bump `land_gen`, while finishing
+        // the non-report SSBO early land MUST bump `land_gen`.
+        idx.insert_dirty_spans(
+            0x4_0000_0000,
+            77,
+            10,
+            &[(0, 0x1000)],
+            &[(0, 0x1000)],
+            &[(0, 0x30_0000, 0x1000)],
+        );
+        assert_eq!(idx.land_gen(), g0);
+        assert!(
+            idx.begin_early_land(77, 10, &[(0, 0x1000)], &[(0, 0x1000)])
+                .is_some()
+        );
+        assert_eq!(idx.land_gen(), g0);
+        idx.finish_early_land_batch(&[(77, 10, &[(0, 0x1000)], true)]);
+        assert!(idx.land_gen() > g0);
     }
 }

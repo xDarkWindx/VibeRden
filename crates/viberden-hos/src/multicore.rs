@@ -1597,8 +1597,13 @@ fn run_core_worker<C, E, P, I, H>(
 
                 if std::mem::take(&mut core_is_lent) {
                     st.kernel.end_core_loan();
-                } else {
-                    core_is_lent = st.kernel.lend_core_during_request(imm, run_handle);
+                } else if imm == u16::from(SvcId::SendSyncRequest.as_u8())
+                    || imm == u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8())
+                {
+                    let post_svc_tick = clock.now_ticks();
+                    core_is_lent = st
+                        .kernel
+                        .lend_core_during_request_at(imm, run_handle, post_svc_tick);
                 }
 
                 let current_state = st

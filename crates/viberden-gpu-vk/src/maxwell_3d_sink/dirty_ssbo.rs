@@ -771,20 +771,6 @@ impl DirtySsboIndex {
         Some((added, (before, after)))
     }
 
-    /// Adds a report to its page, whose record may be gone.
-    #[cfg(test)]
-    fn grow_by_report(
-        &self,
-        content_id: u64,
-        span: (u64, u64),
-        write_seq: u64,
-    ) -> Option<AddedReport> {
-        let mut guard = self.records();
-        guard.get_mut(content_id)?.written_again(write_seq);
-        let grown = self.grow(&mut guard, content_id, &[], &[span], &[]);
-        grown.map(|(added, _)| added)
-    }
-
     /// Advances `rec.write_seq` to at least `write_seq` and returns `EarlyLandingActive(phys)`
     /// only when an asynchronous early landing is actively in flight (`block_overlays == true`),
     /// avoiding redundant `HostMemory` `PageLedger` page walks on repeated compute dispatches.
@@ -982,53 +968,6 @@ impl DirtySsboIndex {
         // A landing takes records, and gives them back, with the lock held.
         let guard = self.records();
         guard.get(content_id).is_some() || self.in_flight.holds(content_id)
-    }
-
-    /// Registers the bytes of a report on the page `(virtual, physical)`.
-    #[cfg(test)]
-    pub(super) fn insert_report(
-        &self,
-        content_id: u64,
-        (page, frame): (u64, u64),
-        span: (u64, u64),
-        write_seq: u64,
-    ) -> AddedReport {
-        self.drop_overlays_under(content_id, span);
-        if let Some(added) = self.grow_by_report(content_id, span, write_seq) {
-            return added;
-        }
-        let whole = (0, REPORT_PAGE_BYTES);
-        // The end of a landing frees the page from its producer, which must not undo this report.
-        self.in_flight
-            .wait_for_other_threads(&[(frame, REPORT_PAGE_BYTES)], false);
-        let added = self.insert_dirty_spans(
-            page,
-            content_id,
-            write_seq,
-            &[whole],
-            &[span],
-            &[(0, frame, REPORT_PAGE_BYTES)],
-        );
-        AddedReport {
-            new_phys: added.new_phys,
-            landing: added.landing,
-        }
-    }
-
-    /// Forgets what the CPU wrote under `span`, because the GPU writes there after it.
-    #[cfg(test)]
-    fn drop_overlays_under(&self, content_id: u64, (start, end): (u64, u64)) {
-        if !self.has_pending_overlays_for(content_id) {
-            return;
-        }
-        let mut guard = self.records();
-        let Some(rec) = guard.get_mut(content_id) else {
-            return;
-        };
-        cut_overlays(&mut rec.pending_overlays, (start, end));
-        if rec.pending_overlays.is_empty() {
-            self.publish_overlays(&guard);
-        }
     }
 
     /// Forgets what the CPU wrote at `written`, in memory, for the other buffers: `content_id` is
@@ -1346,7 +1285,11 @@ mod tests {
         let id = report_page_id(5);
         let whole = [(0, REPORT_PAGE_BYTES)];
         let copied = [(0x10, 0x20)];
-        let report = |span, number| index.insert_report(id, (VA, FRAME), span, number);
+        let report = |span, number| {
+            index
+                .try_insert_report(id, (VA, FRAME), span, number, false)
+                .expect("report inserted")
+        };
         let begin = |number| {
             let target = index.begin_early_land(id, number, &whole, &copied);
             target.map(|(base, segments)| (base, segments.to_vec()))

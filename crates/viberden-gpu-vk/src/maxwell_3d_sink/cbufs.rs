@@ -638,6 +638,7 @@ pub(super) struct CbufCacheEntry {
     phys_line_count: u8,
     phys_region_idx: Option<usize>,
     region_write_epoch: Option<u64>,
+    non_inline_region_write_epoch: Option<u64>,
     armed_invalidation_epoch: Option<u64>,
     armed_region_epoch: Option<u64>,
     page_stamps: Option<Arc<[(PageIndex, ContentEpoch)]>>,
@@ -677,6 +678,14 @@ impl CbufCacheEntry {
         } else {
             bus.region_write_epoch_for_gpu_range(address, len)
         }
+    }
+
+    fn non_inline_region_write_epoch_now(&self, read: usize, bus: &dyn GpuMemoryBus) -> Option<u64> {
+        if read == 0 {
+            return Some(0);
+        }
+        self.phys_region_idx
+            .and_then(|region| bus.physical_region_non_inline_write_epoch(region))
     }
 
     /// Whether the inline writes since the last check changed nothing that this check relies on: the
@@ -764,6 +773,15 @@ impl CbufEpochSnapshot {
     /// of yet: nobody would look for that afterwards.
     fn region_that_they_tell_of(self, region: usize, bus: &dyn GpuMemoryBus) -> Option<u64> {
         let written = bus.physical_region_write_epoch(region)?;
+        (bus.begun_write_epoch()? == self.settled?).then_some(written)
+    }
+
+    fn non_inline_region_that_they_tell_of(
+        self,
+        region: usize,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<u64> {
+        let written = bus.physical_region_non_inline_write_epoch(region)?;
         (bus.begun_write_epoch()? == self.settled?).then_some(written)
     }
 
@@ -1086,6 +1104,26 @@ impl CbufReadCache {
                                 false,
                             ));
                         }
+                        if let (Some(reg_idx), Some(saved_ni_reg)) = (
+                            entry.phys_region_idx,
+                            entry.non_inline_region_write_epoch,
+                        ) && bus.physical_region_non_inline_write_epoch(reg_idx)
+                            == Some(saved_ni_reg)
+                            && entry.is_away_from_inline_writes(&self.inline_page_epochs)
+                        {
+                            entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
+                            entry.global_write_epoch = global_ep;
+                            entry.inline_page_seq = cur_inline_seq;
+                            entry.submit_seq = cur_submit_seq;
+                            entry.consecutive_misses = 0;
+                            return Ok((
+                                entry.bytes.clone(),
+                                entry.cbuf_id,
+                                entry.zeroed_any,
+                                true,
+                                false,
+                            ));
+                        }
                         if is_armed
                             && let (Some(reg_idx), Some(saved_reg_armed)) =
                                 (entry.phys_region_idx, entry.armed_region_epoch)
@@ -1177,6 +1215,7 @@ impl CbufReadCache {
         let cur_submit_seq = self.submit_seq;
         let key = (address.get(), read_usize, len_usize);
         let mut checked_reg_ep: Option<Option<u64>> = None;
+        let mut checked_ni_reg_ep: Option<Option<u64>> = None;
 
         let existing_slot = if !overlaps_dirty_ssbo && cur_gmmu.is_some() && cur_global.is_some() {
             if l1_slot.is_some() {
@@ -1253,6 +1292,27 @@ impl CbufReadCache {
                     ));
                 }
                 if cur_non_inline == Some(entry.non_inline_write_epoch)
+                    && entry.is_away_from_inline_writes(&self.inline_page_epochs)
+                {
+                    entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
+                    entry.global_write_epoch = global_ep;
+                    entry.inline_page_seq = cur_inline_seq;
+                    entry.submit_seq = cur_submit_seq;
+                    entry.consecutive_misses = 0;
+                    self.diag.slow_l1_miss_epoch_hit =
+                        self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
+                    return Ok((
+                        entry.bytes.clone(),
+                        entry.cbuf_id,
+                        entry.zeroed_any,
+                        true,
+                        false,
+                    ));
+                }
+                if let (Some(reg_idx), Some(saved_ni_reg)) = (
+                    entry.phys_region_idx,
+                    entry.non_inline_region_write_epoch,
+                ) && bus.physical_region_non_inline_write_epoch(reg_idx) == Some(saved_ni_reg)
                     && entry.is_away_from_inline_writes(&self.inline_page_epochs)
                 {
                     entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
@@ -1352,6 +1412,9 @@ impl CbufReadCache {
                     let region_write_epoch = checked_reg_ep
                         .unwrap_or_else(|| entry.region_write_epoch_now(address, read_usize, bus));
                     checked_reg_ep = Some(region_write_epoch);
+                    let non_inline_region_write_epoch = checked_ni_reg_ep
+                        .unwrap_or_else(|| entry.non_inline_region_write_epoch_now(read_usize, bus));
+                    checked_ni_reg_ep = Some(non_inline_region_write_epoch);
                     if bus.validate_gpu_page_epochs(stamps) {
                         entry.global_write_epoch = global_ep;
                         if let Some(ni) = cur_non_inline {
@@ -1362,6 +1425,7 @@ impl CbufReadCache {
                         entry.armed_region_epoch = armed_region_epoch;
                         entry.submit_seq = cur_submit_seq;
                         entry.region_write_epoch = region_write_epoch;
+                        entry.non_inline_region_write_epoch = non_inline_region_write_epoch;
                         entry.consecutive_misses = 0;
                         self.diag.slow_l1_miss_epoch_hit =
                             self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
@@ -1400,6 +1464,8 @@ impl CbufReadCache {
                 // tells of it.
                 checked_reg_ep
                     .get_or_insert_with(|| entry.region_write_epoch_now(address, read_usize, bus));
+                checked_ni_reg_ep
+                    .get_or_insert_with(|| entry.non_inline_region_write_epoch_now(read_usize, bus));
                 let pre_arm_armed = bus.armed_invalidation_epoch();
                 let pre_arm_reg_armed = entry
                     .phys_region_idx
@@ -1431,6 +1497,8 @@ impl CbufReadCache {
             } else {
                 entry.region_write_epoch_now(address, read_usize, bus)
             };
+            let mut non_inline_region_write_epoch = checked_ni_reg_ep
+                .unwrap_or_else(|| entry.non_inline_region_write_epoch_now(read_usize, bus));
             // Zero-copy physical fast path when the entry's single-span mapping (full range or
             // mapped prefix + unmapped zero tail) is still valid: compares directly against
             // physical guest DRAM via `bytes_equal_physical` (skipping GMMU walks and
@@ -1804,6 +1872,7 @@ impl CbufReadCache {
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
                     entry.region_write_epoch = region_write_epoch;
+                    entry.non_inline_region_write_epoch = non_inline_region_write_epoch;
                     return Ok((
                         entry.bytes.clone(),
                         entry.cbuf_id,
@@ -1851,6 +1920,11 @@ impl CbufReadCache {
                     Some(0)
                 } else {
                     ridx.and_then(|region| epochs.region_that_they_tell_of(region, bus))
+                };
+                non_inline_region_write_epoch = if read_usize == 0 {
+                    Some(0)
+                } else {
+                    ridx.and_then(|region| epochs.non_inline_region_that_they_tell_of(region, bus))
                 };
             }
             if let Some(gmmu) = store_gmmu {
@@ -1910,6 +1984,7 @@ impl CbufReadCache {
                     entry.submit_seq = cur_submit_seq;
                     entry.consecutive_misses = 0;
                     entry.region_write_epoch = region_write_epoch;
+                    entry.non_inline_region_write_epoch = non_inline_region_write_epoch;
                     return Ok((
                         entry.bytes.clone(),
                         entry.cbuf_id,
@@ -1962,6 +2037,7 @@ impl CbufReadCache {
                 entry.non_inline_write_epoch = cur_non_inline;
                 entry.inline_page_seq = cur_inline_seq;
                 entry.region_write_epoch = region_write_epoch;
+                entry.non_inline_region_write_epoch = non_inline_region_write_epoch;
                 entry.armed_invalidation_epoch = None;
                 entry.armed_region_epoch = None;
                 entry.page_stamps = None;
@@ -2029,6 +2105,12 @@ impl CbufReadCache {
             } else {
                 phys_region_idx.and_then(|region| epochs.region_that_they_tell_of(region, bus))
             };
+            let non_inline_region_write_epoch = if has_no_memory {
+                Some(0)
+            } else {
+                phys_region_idx
+                    .and_then(|region| epochs.non_inline_region_that_they_tell_of(region, bus))
+            };
             let new_entry = CbufCacheEntry {
                 key,
                 alive: true,
@@ -2045,6 +2127,7 @@ impl CbufReadCache {
                 phys_line_count,
                 phys_region_idx,
                 region_write_epoch,
+                non_inline_region_write_epoch,
                 armed_invalidation_epoch: None,
                 armed_region_epoch: None,
                 page_stamps: None,
@@ -4432,6 +4515,7 @@ mod inline_coherence_tests {
             phys_line_count: 1,
             phys_region_idx: None,
             region_write_epoch: None,
+            non_inline_region_write_epoch: None,
             armed_invalidation_epoch: armed.then_some(1),
             armed_region_epoch: None,
             page_stamps: armed.then(|| Arc::from([(PageIndex::new(1), ContentEpoch::new(1))])),
@@ -4875,6 +4959,59 @@ mod inline_coherence_tests {
             .unwrap();
         assert_ne!(iid2, iid3);
         assert_eq!(i3.as_slice()[0], 0x55u8);
+    }
+
+    #[test]
+    fn non_inline_region_epoch_survives_cross_region_cpu_write_and_same_region_inline_write() {
+        use crate::maxwell_3d_sink::racing_bus::{self, RacingBus};
+
+        let mut bus = RacingBus::new(0);
+        bus.ram();
+        let va_r0 = GpuVAddr::new(racing_bus::VA);
+        let len = 64usize;
+        let mut cache = CbufReadCache::default();
+        cache.on_submit_boundary();
+
+        let ep1 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (first, id1, _) = cache
+            .read_cached_with_epochs(va_r0, len, len, ep1, Some(false), &mut bus)
+            .unwrap();
+        let looks_after_populate = bus.looks();
+        let init_byte = first.as_slice()[0];
+
+        // 1. Inline cbuf write to a different page inside the same 2 MiB region (region 0).
+        let same_region_other_page = racing_bus::PAGE;
+        bus.write_inline(same_region_other_page, &[0xAAu8; 16]);
+        let phys_other = racing_bus::VA + same_region_other_page as u64;
+        cache.on_inline_cbuf_writes(&[(phys_other, &[0xAAu8; 16])]);
+
+        // 2. Non-inline CPU write to region 1 (pages 4..8 cross the 2 MiB boundary in RacingBus).
+        // Keep the entry in the same submit so unarmed fastmem epoch validation is allowed.
+        bus.write(5 * racing_bus::PAGE, 0x77);
+
+        let ep2 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (second, id2, _) = cache
+            .read_cached_with_epochs(va_r0, len, len, ep2, Some(false), &mut bus)
+            .unwrap();
+        assert_eq!(
+            id1, id2,
+            "cross-region CPU write + same-region inline write must keep cached cbuf id"
+        );
+        assert_eq!(second.as_slice()[0], init_byte);
+        assert_eq!(
+            bus.looks(),
+            looks_after_populate,
+            "must not re-read guest RAM"
+        );
+
+        // 3. Non-inline CPU write to region 0 MUST invalidate and return the new byte.
+        bus.write(0, 0x5A);
+        let ep3 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (third, id3, _) = cache
+            .read_cached_with_epochs(va_r0, len, len, ep3, Some(false), &mut bus)
+            .unwrap();
+        assert_ne!(id1, id3);
+        assert_eq!(third.as_slice()[0], 0x5A);
     }
 
 }

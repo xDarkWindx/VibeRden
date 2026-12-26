@@ -662,6 +662,12 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         None
     }
 
+    /// Returns the monotonic non-inline write-epoch counter for 2 MiB physical region `region_idx`
+    /// (`page_index >> 9`), bumped only by non-inline writes (or inline writes marked non-inline).
+    fn physical_region_non_inline_write_epoch(&self, _region_idx: usize) -> Option<u64> {
+        None
+    }
+
     /// Validates whether `stamps` still matches both the exact physical `PageIndex` set currently
     /// backing `[gpu_va, gpu_va + len)` and every page's host-memory ledger epoch (`#378 [D1/D2]`).
     fn validate_gpu_page_epochs_for_range(

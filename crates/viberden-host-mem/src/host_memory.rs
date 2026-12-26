@@ -1253,6 +1253,9 @@ pub struct HostMemory<T, L> {
     armed_invalidation_epoch: AtomicU64,
     /// Per-2 MiB physical DRAM region write-epoch table (`[O1]`).
     region_write_epochs: Box<[AtomicU64]>,
+    /// Per-2 MiB physical DRAM region write-epoch table bumped only by non-inline writes
+    /// (CPU/HLE/DMA/overlay/landing/zero, or inline writes with `bump_non_inline = true`).
+    non_inline_region_write_epochs: Box<[AtomicU64]>,
     /// Per-2 MiB physical DRAM region armed-invalidation mirror of
     /// [`PageLedger::region_armed_invalidation_epoch`].
     region_armed_invalidation_epochs: Box<[AtomicU64]>,
@@ -1419,6 +1422,10 @@ impl<T, L> HostMemory<T, L> {
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let non_inline_region_write_epochs = (0..region_count)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let region_armed_invalidation_epochs = (0..region_count)
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
@@ -1490,6 +1497,7 @@ impl<T, L> HostMemory<T, L> {
             begun_armed_invalidation_epoch: AtomicU64::new(0),
             armed_invalidation_epoch: AtomicU64::new(0),
             region_write_epochs,
+            non_inline_region_write_epochs,
             region_armed_invalidation_epochs,
             page_stamp_mirror,
         })
@@ -1814,6 +1822,15 @@ impl<T, L> HostMemory<T, L> {
             .map(|slot| slot.load(Ordering::Acquire))
     }
 
+    /// Returns the monotonic non-inline write-epoch counter for 2 MiB physical region `region_idx`,
+    /// bumped only by non-inline writes (or inline writes with `bump_non_inline = true`).
+    #[must_use]
+    pub fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.non_inline_region_write_epochs
+            .get(region_idx)
+            .map(|slot| slot.load(Ordering::Acquire))
+    }
+
     /// Returns the monotonic armed-invalidation counter for 2 MiB physical region `region_idx`
     /// (`phys_page >> 9`), bumped only when an RO-armed page in that exact region is written,
     /// unwatched, or claimed by a GPU producer.
@@ -1949,6 +1966,16 @@ impl<T, L> HostMemory<T, L> {
         paddr: GuestPAddr,
         len: ByteLen,
     ) {
+        self.bump_region_write_epochs_with_kind(ledger, paddr, len, true);
+    }
+
+    fn bump_region_write_epochs_with_kind(
+        &self,
+        ledger: &mut PageLedger,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        is_non_inline: bool,
+    ) {
         sync_page_stamp_mirror_slice(ledger, &self.page_stamp_mirror);
         if len.get() == 0 || self.region_write_epochs.is_empty() {
             return;
@@ -1965,6 +1992,9 @@ impl<T, L> HostMemory<T, L> {
             .min(max_idx);
         self.begun_write_epoch.fetch_add(1, Ordering::Release);
         for idx in start_region..=end_region {
+            if is_non_inline && let Some(slot) = self.non_inline_region_write_epochs.get(idx) {
+                slot.fetch_add(1, Ordering::Release);
+            }
             if let Some(slot) = self.region_write_epochs.get(idx) {
                 slot.fetch_add(1, Ordering::Release);
             }
@@ -3870,7 +3900,7 @@ impl<T, L> HostMemory<T, L> {
         if !cleared_pages.is_empty() {
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         }
-        self.bump_region_write_epochs(&mut state.ledger, paddr, len);
+        self.bump_region_write_epochs_with_kind(&mut state.ledger, paddr, len, bump_non_inline);
         self.sync_armed_invalidation_epoch(&mut state.ledger);
         if bump_non_inline {
             self.bump_all_write_epochs();
@@ -4210,6 +4240,11 @@ impl<T, L> HostMemory<T, L> {
             if !regs.is_empty() {
                 self.begun_write_epoch.fetch_add(1, Ordering::Release);
                 for &idx in regs {
+                    if bump_non_inline
+                        && let Some(slot) = self.non_inline_region_write_epochs.get(idx)
+                    {
+                        slot.fetch_add(1, Ordering::Release);
+                    }
                     if let Some(slot) = self.region_write_epochs.get(idx) {
                         slot.fetch_add(1, Ordering::Release);
                     }

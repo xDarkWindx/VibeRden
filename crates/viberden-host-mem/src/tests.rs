@@ -8077,6 +8077,75 @@ fn inline_batch_bumps_each_region_epoch_once_after_writes() {
 }
 
 #[test]
+fn region_write_epoch_distinguishes_inline_and_non_inline_writes() {
+    let config = small_config(8, 4, 16, 2);
+    let host = HostMemory::new(config, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let writer = WriterId::HleService(1);
+    host.register_writer(writer).unwrap();
+
+    let reg0 = host.physical_region_write_epoch(0).unwrap();
+    let ni0 = host.physical_region_non_inline_write_epoch(0).unwrap();
+    let b1 = [0xAA_u8; 4];
+    let b2 = [0xBB_u8; 4];
+
+    // Pure inline cbuf write bumps region_write_epoch, NOT non_inline_region_write_epoch.
+    let done = host
+        .try_write_physical_gpu_inline_cbuf_batch(
+            &[(GuestPAddr::new(PAGE), &b1[..])],
+            writer,
+            true,
+            &mut [usize::MAX; 2],
+            || true,
+        )
+        .unwrap();
+    assert_eq!(done, Some(1));
+    assert_eq!(host.physical_region_write_epoch(0).unwrap(), reg0 + 1);
+    assert_eq!(host.physical_region_non_inline_write_epoch(0).unwrap(), ni0);
+
+    // Non-inline batch write bumps BOTH.
+    let done2 = host
+        .try_write_physical_gpu_inline_batch(
+            &[(GuestPAddr::new(PAGE + 0x100), &b2[..])],
+            writer,
+            true,
+            || true,
+        )
+        .unwrap();
+    assert!(done2);
+    assert_eq!(host.physical_region_write_epoch(0).unwrap(), reg0 + 2);
+    assert_eq!(
+        host.physical_region_non_inline_write_epoch(0).unwrap(),
+        ni0 + 1
+    );
+
+    // Normal CPU/HLE write bumps BOTH.
+    let map = FlatGuestMap::new();
+    let va = GuestVAddr::new(0x1000_0000);
+    let _ = map.prepare_map_pages(
+        va,
+        GuestPAddr::new(PAGE),
+        1,
+        GuestPagePerms::READ_WRITE,
+    )
+    .unwrap()
+    .commit();
+    let host2 = HostMemory::new(config, map, NoopProducerLander).unwrap();
+    host2.register_writer(writer).unwrap();
+    let r2 = host2.physical_region_write_epoch(0).unwrap();
+    let n2 = host2.physical_region_non_inline_write_epoch(0).unwrap();
+    host2
+        .open_producer_view(writer)
+        .unwrap()
+        .write_bytes(va, writer, &[0xCC; 4])
+        .unwrap();
+    assert_eq!(host2.physical_region_write_epoch(0).unwrap(), r2 + 1);
+    assert_eq!(
+        host2.physical_region_non_inline_write_epoch(0).unwrap(),
+        n2 + 1
+    );
+}
+
+#[test]
 fn drain_write_log_skips_lock_when_empty_and_still_detects_poisoned_gate() {
     let config = small_config(8, 4, 16, 2);
     let host = std::sync::Arc::new(

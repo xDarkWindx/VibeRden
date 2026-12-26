@@ -3899,6 +3899,13 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .physical_region_write_epoch(region_idx)
     }
 
+    fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.guards
+            .first()?
+            .host()
+            .physical_region_non_inline_write_epoch(region_idx)
+    }
+
     fn note_exec_op_tag(&mut self, tag: &'static str) {
         self.scratch.get_mut().exec_op_tag = tag;
     }
@@ -4577,6 +4584,10 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
         self.inner.physical_region_write_epoch(region_idx)
+    }
+
+    fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.inner.physical_region_non_inline_write_epoch(region_idx)
     }
 
     fn note_exec_op_tag(&mut self, tag: &'static str) {

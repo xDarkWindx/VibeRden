@@ -29,6 +29,7 @@ enum Step {
     Ledger(usize),
     BeginWrite,
     Region(usize),
+    NonInlineRegion(usize),
     BeginArmed,
     ArmedRegion(usize),
     Armed,
@@ -73,6 +74,7 @@ struct Memory {
     is_armed: [bool; PAGES],
     pages: [u64; PAGES],
     regions: [u64; 2],
+    non_inline_regions: [u64; 2],
     armed_regions: [u64; 2],
     armed: u64,
     global: u64,
@@ -95,7 +97,7 @@ impl Memory {
         }
         let region = page * 2 / PAGES;
         self.steps
-            .extend([Step::Region(region), Step::BeginWrite, Step::Ledger(page)]);
+            .extend([Step::Region(region), Step::NonInlineRegion(region), Step::BeginWrite, Step::Ledger(page)]);
         if let Some((at, value)) = bytes {
             self.steps.push(Step::Bytes(at, value));
         }
@@ -106,6 +108,7 @@ impl Memory {
             Step::Bytes(at, value) => self.ram[at] = value,
             Step::BeginWrite => self.begun_write += 1,
             Step::Region(region) => self.regions[region] += 1,
+            Step::NonInlineRegion(region) => self.non_inline_regions[region] += 1,
             Step::Ledger(page) => {
                 self.pages[page] += 1;
                 self.is_armed[page] = false;
@@ -211,6 +214,7 @@ impl RacingBus {
             is_armed: [false; PAGES],
             pages: [1; PAGES],
             regions: [1; 2],
+            non_inline_regions: [1; 2],
             armed_regions: [1; 2],
             armed: 1,
             global: 1,
@@ -305,11 +309,13 @@ impl RacingBus {
         memory.lock();
         memory.ram[at..at + bytes.len()].copy_from_slice(bytes);
         let non_inline = memory.non_inline;
+        let non_inline_regions = memory.non_inline_regions;
         let left = std::mem::take(&mut memory.steps);
         memory.publish(at / PAGE, None);
         memory.lock();
         memory.steps = left;
         memory.non_inline = non_inline;
+        memory.non_inline_regions = non_inline_regions;
     }
 
     fn now<T>(&self, read: impl FnOnce(&mut Memory) -> T) -> T {
@@ -400,6 +406,10 @@ impl GpuMemoryBus for RacingBus {
 
     fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
         Some(self.now(|memory| Self::number_of(region_idx, &memory.regions)))
+    }
+
+    fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        Some(self.now(|memory| Self::number_of(region_idx, &memory.non_inline_regions)))
     }
 
     /// One region after the other, as `HostMemory` reads them. The numbers only grow, so a sum

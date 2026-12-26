@@ -445,23 +445,15 @@ impl Maxwell3dVkSession {
     }
 
     /// Submits `pending_cb` asynchronously when the worker is about to block waiting for messages
-    /// and enough non-render-pass ops accumulated. Eager SSBO readbacks wait for the quiet poll
-    /// window in [`Self::maybe_submit_quiet_eager_batch`] so brief producer gaps do not split batches.
+    /// and either an eager SSBO readback is pending or enough non-render-pass ops accumulated.
     pub(crate) fn maybe_submit_idle_batch(&mut self) -> Res<()> {
         if self.pending_cb.is_none() {
             return Ok(());
         }
-        if self.pending_ops >= 256 && self.active_render_pass.is_none() {
-            self.submit_pending_batch_async_with_cause(SubmitCause::IdleOps)?;
-        }
-        Ok(())
-    }
-
-    /// Submits `pending_cb` asynchronously after a quiet interval when at least one dirty
-    /// history-predicted SSBO readback is waiting to be sent to the GPU.
-    pub(crate) fn maybe_submit_quiet_eager_batch(&mut self) -> Res<()> {
         if self.has_pending_eager_ssbo_readbacks() {
             self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
+        } else if self.pending_ops >= 256 && self.active_render_pass.is_none() {
+            self.submit_pending_batch_async_with_cause(SubmitCause::IdleOps)?;
         }
         Ok(())
     }

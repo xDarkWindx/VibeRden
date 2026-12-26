@@ -2867,6 +2867,7 @@ impl WorkerState {
                 force_flush,
                 reply,
             } => {
+                let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2883,6 +2884,7 @@ impl WorkerState {
                     res.is_err(),
                     None,
                 );
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_clear_ns, t0);
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentDraw {
@@ -2924,6 +2926,7 @@ impl WorkerState {
                 zeta,
                 optimistic_sync,
             } => {
+                let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -2946,6 +2949,7 @@ impl WorkerState {
                     is_err,
                     optimistic_sync,
                 );
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_clear_ns, t0);
             }
             WorkerMsg::ResidentDrawAsync {
                 mut req,
@@ -3005,6 +3009,7 @@ impl WorkerState {
                 req,
                 optimistic_sync,
             } => {
+                let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -3026,8 +3031,10 @@ impl WorkerState {
                     failed,
                     Some(optimistic_sync),
                 );
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ho_ns, t0);
             }
             WorkerMsg::ResidentCompute { target, req, reply } => {
+                let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -3042,6 +3049,7 @@ impl WorkerState {
                     None,
                 );
                 self.recycle_compute_req_local(req, true);
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_cp_ns, t0);
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentComputeAsync {
@@ -3049,6 +3057,7 @@ impl WorkerState {
                 req,
                 optimistic_sync,
             } => {
+                let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -3073,6 +3082,7 @@ impl WorkerState {
                     optimistic_sync,
                 );
                 self.recycle_compute_req_local(req, false);
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_cp_ns, t0);
             }
             WorkerMsg::PreloadTexturesAsync {
                 target,
@@ -3124,7 +3134,11 @@ impl WorkerState {
                     }
                 }
             }
-            WorkerMsg::ZPass(msg) => self.handle_zpass(msg),
+            WorkerMsg::ZPass(msg) => {
+                let t0 = self.perf.start_timer();
+                self.handle_zpass(msg);
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_zpass_ns, t0);
+            }
             WorkerMsg::SnapshotListWordsAsync {
                 target,
                 slot,
@@ -3133,10 +3147,12 @@ impl WorkerState {
                 draw_words,
                 ssbo_updates,
             } => {
+                let t0 = self.perf.start_timer();
                 let res = self.ensure_session_resident(&target).and_then(|session| {
                     session.snapshot_list_words(slot, &src, count, draw_words, &ssbo_updates)
                 });
                 self.note_async_error(res);
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_list_ns, t0);
             }
             WorkerMsg::LandListWordsAsync {
                 target,
@@ -3148,6 +3164,7 @@ impl WorkerState {
                 ssbo_updates,
                 early_copies,
             } => {
+                let t0 = self.perf.start_timer();
                 let res = self.ensure_session_resident(&target).and_then(|session| {
                     session.copy_list_words_to_ssbo(
                         slot,
@@ -3160,6 +3177,7 @@ impl WorkerState {
                     )
                 });
                 self.note_async_error(res);
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_list_ns, t0);
             }
             WorkerMsg::FillResidentSsbo {
                 target,

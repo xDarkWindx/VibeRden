@@ -234,6 +234,12 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) wk_ssbo_ns: AtomicU64,
     pub(crate) wk_simg_ns: AtomicU64,
     pub(crate) wk_dset_ns: AtomicU64,
+    pub(crate) wk_clear_ns: AtomicU64,
+    pub(crate) wk_cp_ns: AtomicU64,
+    pub(crate) wk_ho_ns: AtomicU64,
+    pub(crate) wk_zpass_ns: AtomicU64,
+    pub(crate) wk_list_ns: AtomicU64,
+    pub(crate) wk_sub_ns: AtomicU64,
 }
 
 impl Vk3dPerfAtomics {
@@ -435,6 +441,12 @@ impl Vk3dPerfAtomics {
             wk_ssbo_ns: self.wk_ssbo_ns.load(Ordering::Relaxed),
             wk_simg_ns: self.wk_simg_ns.load(Ordering::Relaxed),
             wk_dset_ns: self.wk_dset_ns.load(Ordering::Relaxed),
+            wk_clear_ns: self.wk_clear_ns.load(Ordering::Relaxed),
+            wk_cp_ns: self.wk_cp_ns.load(Ordering::Relaxed),
+            wk_ho_ns: self.wk_ho_ns.load(Ordering::Relaxed),
+            wk_zpass_ns: self.wk_zpass_ns.load(Ordering::Relaxed),
+            wk_list_ns: self.wk_list_ns.load(Ordering::Relaxed),
+            wk_sub_ns: self.wk_sub_ns.load(Ordering::Relaxed),
             linear_clear_fill_ok: self.linear_clear_fill_ok.load(Ordering::Relaxed),
             linear_clear_reject_partial_ds: self
                 .linear_clear_reject_partial_ds
@@ -613,6 +625,12 @@ pub struct Vk3dPerfSnapshot {
     pub wk_ssbo_ns: u64,
     pub wk_simg_ns: u64,
     pub wk_dset_ns: u64,
+    pub wk_clear_ns: u64,
+    pub wk_cp_ns: u64,
+    pub wk_ho_ns: u64,
+    pub wk_zpass_ns: u64,
+    pub wk_list_ns: u64,
+    pub wk_sub_ns: u64,
     pub linear_clear_fill_ok: u64,
     pub linear_clear_reject_partial_ds: u64,
     pub linear_clear_reject_fmt: u64,

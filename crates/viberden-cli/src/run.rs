@@ -4781,6 +4781,10 @@ struct CliPerfTiming {
     core_dma_i2m_ns: u64,
     core_2d_ns: u64,
     core_comp_ns: u64,
+    back_rep_ns: u64,
+    back_list_ns: u64,
+    back_sem_ns: u64,
+    back_dapp_ns: u64,
     async_flush_ns: u64,
     sink3d_ns: u64,
     compute_ns: u64,
@@ -4862,7 +4866,7 @@ impl std::fmt::Display for GuestSteps {
 impl CliPerfTiming {
     fn format_cli_line(&self) -> String {
         let mut line = format!(
-            "timing_ms: gpfifo={:.1} (calls={} ent={} sync={} acq={} mrd={} rc={}/{:.1} cull={} db={} dd={} pb_w={} cb_u={} i2m={} s3d={:.1} core=fe:{:.1}/3f:{:.1}/3o:{:.1}/cb:{:.1}/di:{:.1}/2d:{:.1}/cp:{:.1}/af:{:.1}) compute={:.1} (land={:.1}) blit2d={:.1} present={:.1} (vram={:.1} read={:.1} dec={:.1} upl={:.1}) fallback_why=(crop={} xform={} phys={} vram={})",
+            "timing_ms: gpfifo={:.1} (calls={} ent={} sync={} acq={} mrd={} rc={}/{:.1} cull={} db={} dd={} pb_w={} cb_u={} i2m={} s3d={:.1} core=fe:{:.1}/3f:{:.1}/3o:{:.1}/cb:{:.1}/di:{:.1}/2d:{:.1}/cp:{:.1}/af:{:.1}) b_other=(rep={:.1} lst={:.1} sem={:.1} dapp={:.1}) compute={:.1} (land={:.1}) blit2d={:.1} present={:.1} (vram={:.1} read={:.1} dec={:.1} upl={:.1}) fallback_why=(crop={} xform={} phys={} vram={})",
             Millis(self.gpfifo_ns),
             self.gpfifo_calls,
             self.gpfifo_entries,
@@ -4885,6 +4889,10 @@ impl CliPerfTiming {
             Millis(self.core_dma_i2m_ns),
             Millis(self.core_2d_ns),
             Millis(self.core_comp_ns),
+            Millis(self.back_rep_ns),
+            Millis(self.back_list_ns),
+            Millis(self.back_sem_ns),
+            Millis(self.back_dapp_ns),
             Millis(self.async_flush_ns),
             Millis(self.compute_ns),
             Millis(self.compute_land_ns),
@@ -4962,7 +4970,7 @@ impl CliPerfTiming {
 
     fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
         format!(
-            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1} sub_by=[{}]",
+            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1} wk_other=(clr={:.1} cp={:.1} ho={:.1} zp={:.1} lst={:.1} sub={:.1}) sub_by=[{}]",
             Millis(p.draw_ns),
             Millis(p.draw_pre_ns),
             Millis(p.draw_sh_ns),
@@ -5050,6 +5058,12 @@ impl CliPerfTiming {
             Millis(p.wk_blit_ns),
             Millis(p.wk_pres_ns),
             Millis(p.wk_retire_ns),
+            Millis(p.wk_clear_ns),
+            Millis(p.wk_cp_ns),
+            Millis(p.wk_ho_ns),
+            Millis(p.wk_zpass_ns),
+            Millis(p.wk_list_ns),
+            Millis(p.wk_sub_ns),
             p.format_vk_submits_by_cause(),
         )
     }
@@ -5360,6 +5374,22 @@ impl CliGpuExecDiagnostics {
         self.perf_timing.core_2d_ns = self.perf_timing.core_2d_ns.saturating_add(stats.m2d_ns);
         self.perf_timing.core_comp_ns =
             self.perf_timing.core_comp_ns.saturating_add(stats.mcomp_ns);
+        self.perf_timing.back_rep_ns = self
+            .perf_timing
+            .back_rep_ns
+            .saturating_add(stats.back_rep_ns);
+        self.perf_timing.back_list_ns = self
+            .perf_timing
+            .back_list_ns
+            .saturating_add(stats.back_list_ns);
+        self.perf_timing.back_sem_ns = self
+            .perf_timing
+            .back_sem_ns
+            .saturating_add(stats.back_sem_ns);
+        self.perf_timing.back_dapp_ns = self
+            .perf_timing
+            .back_dapp_ns
+            .saturating_add(stats.back_dapp_ns);
         self.compute_dispatches = self
             .compute_dispatches
             .saturating_add(stats.compute_dispatches);
@@ -16532,6 +16562,16 @@ const fn resolved_uses_fastmem(resolved: &ResolvedRunConfig) -> bool {
         )
 }
 
+fn fastmem_page_table_enabled(resolved: &ResolvedRunConfig) -> bool {
+    resolved_uses_fastmem(resolved)
+        && resolved.policies.cpu_accuracy_mode() != viberden_policy::CpuAccuracyMode::Exact
+        && matches!(
+            resolved.policies.fastmem_fault_site_mode(),
+            viberden_policy::FastmemFaultSiteMode::ByCause
+                | viberden_policy::FastmemFaultSiteMode::Recompile
+        )
+}
+
 const fn fastmem_label(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
 }
@@ -19993,13 +20033,7 @@ fn open_run_session_log(
         writer.write_config_line(&format!("[Log] title_profile=\"{}\"", path.display()))?;
     }
     writer.write_config_line(&format!("[Log] present_path={}", resolved.present_path))?;
-    let fastmem_page_table_on = resolved.policies.cpu_accuracy_mode()
-        != viberden_policy::CpuAccuracyMode::Exact
-        && matches!(
-            resolved.policies.fastmem_fault_site_mode(),
-            viberden_policy::FastmemFaultSiteMode::ByCause
-                | viberden_policy::FastmemFaultSiteMode::Recompile
-        );
+    let fastmem_page_table_on = fastmem_page_table_enabled(resolved);
     writer.write_config_line(&format!(
         "[Log] fastmem_page_table={}",
         if fastmem_page_table_on { "on" } else { "off" }
@@ -24352,6 +24386,7 @@ mod tests {
         // 1. Defaults: Switch1, Interp, Gb4, cpu_backend=interp(default).
         let def = resolve_run_config(&base_args, Ok(None)).unwrap();
         assert_eq!(def.cpu, CpuBackend::Interp);
+        assert!(!super::fastmem_page_table_enabled(&def));
         assert_eq!(def.platform, Platform::Switch1);
         assert_eq!(def.dram_layout, DramLayout::Gb4);
         assert!(
@@ -27270,6 +27305,16 @@ mod tests {
         .format_cli_line();
         assert!(line.contains("gpfifo=1.2 (calls=0"), "{line}");
         assert!(line.contains("s3d=- core=fe:-/3f:-"), "{line}");
+        assert!(line.contains("b_other=(rep=- lst=- sem=- dapp=-)"), "{line}");
+        let vk_line = super::CliPerfTiming::format_vk3d_line(&viberden_gpu_vk::Vk3dPerfSnapshot {
+            wk_clear_ns: 1_500_000,
+            wk_sub_ns: 2_250_000,
+            ..Default::default()
+        });
+        assert!(
+            vk_line.contains("wk_other=(clr=1.5 cp=- ho=- zp=- lst=- sub=2.2)"),
+            "{vk_line}"
+        );
         assert_eq!(super::Millis(40_000).to_string(), "0.0");
         let steps = |steps, ticks| super::GuestSteps { steps, ticks }.to_string();
         assert_eq!(steps(0, 100), "-");

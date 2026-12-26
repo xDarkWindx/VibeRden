@@ -1000,6 +1000,14 @@ pub struct SubmitStats {
     pub m2d_ns: u64,
     /// Wall time spent in Compute engine ops (ns).
     pub mcomp_ns: u64,
+    /// Wall time spent in `GPUBack` report and ZPass counter ops (ns).
+    pub back_rep_ns: u64,
+    /// Wall time spent in `GPUBack` indirect-list snapshot/land/release/patch ops (ns).
+    pub back_list_ns: u64,
+    /// Wall time spent in `GPUBack` semaphore, syncpoint, barrier, and CPU-memory-sync ops (ns).
+    pub back_sem_ns: u64,
+    /// Wall time spent building `DrawBase` snapshots and applying `DrawDelta` state before calling the 3D sink (ns).
+    pub back_dapp_ns: u64,
 }
 
 impl SubmitStats {
@@ -1074,6 +1082,10 @@ impl SubmitStats {
         self.dma_i2m_ns = self.dma_i2m_ns.saturating_add(other.dma_i2m_ns);
         self.m2d_ns = self.m2d_ns.saturating_add(other.m2d_ns);
         self.mcomp_ns = self.mcomp_ns.saturating_add(other.mcomp_ns);
+        self.back_rep_ns = self.back_rep_ns.saturating_add(other.back_rep_ns);
+        self.back_list_ns = self.back_list_ns.saturating_add(other.back_list_ns);
+        self.back_sem_ns = self.back_sem_ns.saturating_add(other.back_sem_ns);
+        self.back_dapp_ns = self.back_dapp_ns.saturating_add(other.back_dapp_ns);
     }
 
     const fn count_uncounted_report(&mut self, kind: u8) {
@@ -4385,6 +4397,7 @@ impl MaxwellBackExecutor {
                 };
                 bus.note_exec_op_tag("draw");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
+                let t_dapp = t_3o;
                 stats.draw_bases = stats.draw_bases.saturating_add(1);
                 let build_res = match base.kind {
                     BackDrawKind::Arrays {
@@ -4421,6 +4434,11 @@ impl MaxwellBackExecutor {
                             });
                         }
                         self.recycle_draw_state_box(base.state);
+                        if let Some(t) = t_dapp {
+                            stats.back_dapp_ns = stats.back_dapp_ns.saturating_add(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                        }
                         let done = if base.conditional && !self.render_condition {
                             stats.draws_culled = stats.draws_culled.saturating_add(1);
                             return Ok(());
@@ -4442,6 +4460,11 @@ impl MaxwellBackExecutor {
                     Err(err) => {
                         self.cached_draw_snap = None;
                         self.recycle_draw_state_box(base.state);
+                        if let Some(t) = t_dapp {
+                            stats.back_dapp_ns = stats.back_dapp_ns.saturating_add(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                        }
                         count_or_skip(Err(err), sink_3d, &mut stats.draws_3d)
                     }
                 };
@@ -4460,6 +4483,7 @@ impl MaxwellBackExecutor {
                 };
                 bus.note_exec_op_tag("draw");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
+                let t_dapp = t_3o;
                 let Some(ref mut cached) = self.cached_draw_snap else {
                     self.recycle_draw_delta_box(delta);
                     stats.draw_delta_missing_base_errors =
@@ -4548,6 +4572,11 @@ impl MaxwellBackExecutor {
                     }
                 }
                 stats.draw_deltas = stats.draw_deltas.saturating_add(1);
+                if let Some(t) = t_dapp {
+                    stats.back_dapp_ns = stats
+                        .back_dapp_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
                 if delta.conditional && !self.render_condition {
                     self.recycle_draw_delta_box(delta);
                     stats.draws_culled = stats.draws_culled.saturating_add(1);
@@ -4608,16 +4637,22 @@ impl MaxwellBackExecutor {
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 let res = sink_3d.barrier(method);
                 if let Some(t) = t_3o {
-                    stats.m3d_op_ns = stats
-                        .m3d_op_ns
-                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(ns);
+                    stats.back_sem_ns = stats.back_sem_ns.saturating_add(ns);
                 }
                 res
             }
 
             BackOp::SyncpointIncrement { id } => {
                 self.last_op_tag = "3d_syncpoint";
+                let t_sem = self.timing_enabled.then(std::time::Instant::now);
                 bus.increment_syncpoint(id)?;
+                if let Some(t) = t_sem {
+                    stats.back_sem_ns = stats
+                        .back_sem_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
                 stats.syncpoint_increments = stats.syncpoint_increments.saturating_add(1);
                 Ok(())
             }
@@ -4633,9 +4668,9 @@ impl MaxwellBackExecutor {
                 let res =
                     self.release_semaphore(bus, addr, payload, ByteLen::new(u64::from(byte_len)));
                 if let Some(t0) = t {
-                    stats.dma_i2m_ns = stats
-                        .dma_i2m_ns
-                        .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.dma_i2m_ns = stats.dma_i2m_ns.saturating_add(ns);
+                    stats.back_sem_ns = stats.back_sem_ns.saturating_add(ns);
                 }
                 res?;
                 stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
@@ -4657,9 +4692,9 @@ impl MaxwellBackExecutor {
                 };
                 let res = self.write_report(&report, sink_3d, bus);
                 if let Some(t) = t_3o {
-                    stats.m3d_op_ns = stats
-                        .m3d_op_ns
-                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(ns);
+                    stats.back_rep_ns = stats.back_rep_ns.saturating_add(ns);
                 }
                 res?;
                 stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
@@ -4668,13 +4703,20 @@ impl MaxwellBackExecutor {
 
             BackOp::ZPassCounter { channel, op } => {
                 self.last_op_tag = "3d_zpass_counter";
-                match op {
+                let t_rep = self.timing_enabled.then(std::time::Instant::now);
+                let res = match op {
                     Maxwell3dZPassCounterOp::Enable(enabled) => {
                         self.zpass_counter = enabled.then_some(channel);
                         Ok(())
                     }
                     Maxwell3dZPassCounterOp::Clear => sink_3d.clear_zpass_counter(channel),
+                };
+                if let Some(t) = t_rep {
+                    stats.back_rep_ns = stats
+                        .back_rep_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
+                res
             }
 
             BackOp::CounterReport {
@@ -4703,9 +4745,9 @@ impl MaxwellBackExecutor {
                 let done = self.write_report(&report, sink_3d, bus);
                 let res = count_or_skip(done, sink_3d, &mut stats.semaphore_releases);
                 if let Some(t) = t_3o {
-                    stats.m3d_op_ns = stats
-                        .m3d_op_ns
-                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(ns);
+                    stats.back_rep_ns = stats.back_rep_ns.saturating_add(ns);
                 }
                 res
             }
@@ -4727,15 +4769,21 @@ impl MaxwellBackExecutor {
                         }
                     });
                 if let Some(t) = t_3o {
-                    stats.m3d_op_ns = stats
-                        .m3d_op_ns
-                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(ns);
+                    stats.back_sem_ns = stats.back_sem_ns.saturating_add(ns);
                 }
                 res
             }
 
             BackOp::CpuMemorySync => {
+                let t_sem = self.timing_enabled.then(std::time::Instant::now);
                 sink_3d.on_cpu_memory_sync();
+                if let Some(t) = t_sem {
+                    stats.back_sem_ns = stats
+                        .back_sem_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
                 Ok(())
             }
 
@@ -4942,16 +4990,30 @@ impl MaxwellBackExecutor {
             } => {
                 self.last_op_tag = "list_snapshot";
                 bus.note_exec_op_tag("list");
+                let t_list = self.timing_enabled.then(std::time::Instant::now);
                 if let Some(ref table) = self.list_slots {
                     table.set_draw_words(u32::from(slot), draw_words);
                 }
-                sink_3d.snapshot_list_words(u32::from(slot), gpu_va, count, draw_words, bus)
+                let res =
+                    sink_3d.snapshot_list_words(u32::from(slot), gpu_va, count, draw_words, bus);
+                if let Some(t) = t_list {
+                    stats.back_list_ns = stats
+                        .back_list_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
+                res
             }
 
             BackOp::ReleaseListSlot { slot } => {
                 self.last_op_tag = "list_release";
+                let t_list = self.timing_enabled.then(std::time::Instant::now);
                 if let Some(ref table) = self.list_slots {
                     table.back_drop(u32::from(slot));
+                }
+                if let Some(t) = t_list {
+                    stats.back_list_ns = stats
+                        .back_list_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
                 Ok(())
             }
@@ -4964,13 +5026,26 @@ impl MaxwellBackExecutor {
             } => {
                 self.last_op_tag = "list_land_words";
                 bus.note_exec_op_tag("list");
-                sink_3d.land_list_words(dst_va, u32::from(slot), first_word, count, bus)
+                let t_list = self.timing_enabled.then(std::time::Instant::now);
+                let res = sink_3d.land_list_words(dst_va, u32::from(slot), first_word, count, bus);
+                if let Some(t) = t_list {
+                    stats.back_list_ns = stats
+                        .back_list_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
+                res
             }
 
             BackOp::PatchComputeListState(patches) => {
                 self.last_op_tag = "list_patch_compute";
+                let t_list = self.timing_enabled.then(std::time::Instant::now);
                 self.maxwell_compute.patch_list_state(&patches);
                 self.publish_compute_state_if_needed();
+                if let Some(t) = t_list {
+                    stats.back_list_ns = stats
+                        .back_list_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
                 Ok(())
             }
         }

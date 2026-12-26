@@ -873,6 +873,7 @@ impl Maxwell3dVkSession {
     }
 
     fn submit_async(&mut self, cb: vk::CommandBuffer, cause: SubmitCause) -> Res<GpuFenceSeq> {
+        let t0 = self.perf.start_timer();
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         let dev = dev.clone();
@@ -906,6 +907,7 @@ impl Maxwell3dVkSession {
         if let Some(counter) = self.perf.vk_submits_by_cause.get(cause as usize) {
             counter.fetch_add(1, Ordering::Relaxed);
         }
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_sub_ns, t0);
         Ok(next_fence)
     }
 

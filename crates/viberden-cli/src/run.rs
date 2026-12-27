@@ -42452,18 +42452,23 @@ mod tests {
             work_seq: WorkSeq::new(1),
             reason: DecisionReason::ActiveGpuProducer,
         };
-        let commands = backend.submit_gate.run_commands();
+        let gate = Arc::clone(&backend.submit_gate);
+        let commands = gate.run_commands();
         std::thread::scope(|scope| {
             let access = scope.spawn(|| host.lander().wait_and_land(req));
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            assert!(!access.is_finished());
+            // On a busy machine the other thread may take longer than any fixed sleep to get here.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !gate.has_waiting_access() {
+                assert!(!access.is_finished(), "the access did not wait");
+                assert!(std::time::Instant::now() < deadline, "no access came");
+                std::thread::yield_now();
+            }
             drop(commands);
             assert_eq!(
                 access.join().unwrap(),
                 Ok(viberden_host_mem::LandOutcome::Landed)
             );
         });
-        let gate = Arc::clone(&backend.submit_gate);
         assert_eq!(gate.waits().0, 1);
 
         // And the next commands wait for an access that is under way.

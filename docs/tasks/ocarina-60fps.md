@@ -10,8 +10,8 @@ Scene: saved world, standing still. Machine: Ryzen 7 5800X3D + RX 9070 XT, Windo
 **Mods, the same on both sides:** Vibeden runs this game with `Max Resolution` and `Dynamic FPS by Dark` on and
 `Texture Pool x2` off (`qt-config.ini`, `[DisabledAddOns]`). The shared runner (`E:\Temp\oot-60fps\routes\oot_gui_runner.py`)
 turned `Max Resolution` off for VibeRden until 2026-12-27, so every number before that date was taken at the lower dynamic
-resolution (864x480 3D targets instead of 2560x1440) and does not compare with Vibeden's. Run it with
-`VR_BENCH_DISABLE_MODS="Texture Pool x2"`.
+resolution (864x480 3D targets instead of 2560x1440) and does not compare with Vibeden's. Since that date the runner
+leaves out only `Texture Pool x2` by default; `VR_BENCH_DISABLE_MODS="Max Resolution;Texture Pool x2"` repeats the old runs.
 
 ## Where it stands (first run of a suite discarded as warm-up)
 
@@ -28,9 +28,29 @@ One run of the rows build fell to 5.19 FPS (guest core at 88%, `hos_lock svc` 10
 
 ## Frame model (Max Resolution on, frame 49.6 ms)
 
-- Front -> Data (`viberden-gpu-back`) -> Image (`viberden-gpu-image`) -> worker (`viberden-vk-maxwell3d`). CPU per frame:
-  Data 31-34 ms, worker 24-27 ms, Image 22-25 ms, Front 12-15 ms, busiest guest core 27-30 ms. No thread is full: the
-  pipeline is serialized by image landings that wait for the GPU, `vk_land` 12.9 ms per frame (2.3 landings).
+- Front -> Data (`viberden-gpu-back`) -> Image (`viberden-gpu-image`) -> worker (`viberden-vk-maxwell3d`). No thread is
+  full. CPU by thread times: Data 39-58% of a core (the sampler adds to it), Image 34%, worker 33%, Front 20%, guest
+  cores 28-58%. The `threads:` line of the stats counts waits inside an operation as busy (Data 31-34 ms, worker 24-27,
+  Image 22-25, Front 12-15, busiest guest core 27-30).
+- **What a millisecond is worth, measured** (`patches/tempexp-stage-delay.patch`: a busy delay of 4 us per draw in one
+  stage, or 25 us per guest submit; one run each, base 48.7 and 48.0 ms):
+
+  | Stage | work added per frame | median frame | frame per ms of work |
+  | --- | --- | --- | --- |
+  | Data | 10.5 ms | 58.9 ms | 1.0 |
+  | worker | 10.4 ms | 56.0 ms | 0.73 |
+  | Image | 10.4 ms | 54.0 ms | 0.54 |
+  | Front | 10.4 ms | 49.4 ms | 0.1 |
+  | guest (per submit) | 9.7 ms | 48.0 ms | 0 |
+
+  The three add up to more than 1: the stages run partly one after the other, because the Data stage and the guest
+  stop and wait for the worker several times a frame. Work saved in the Front or in the guest buys nothing now.
+- Data stage, % of wall (`sample.py e1 prof1`): waiting for input 15.5; blocked 22 (image landing at one address 8.4,
+  coherence gate 8.6, rule-2 wait for the Image stage 3.0, SSBO readback in `locate_ssbo` 2.2); draws 29.5 (cbufs 10.6,
+  SSBOs 4.4, geometry 2.6); compute 24.1 (window 12.0 with the landing inside, written SSBOs 4.8, `locate_ssbo` 2.3);
+  `write_inline_cbuf_batch` 11.8 (6.1 of it waiting for the gate); `prepare_zpass_report` 6.3.
+- Worker, % of wall: idle 48.6, draws 23.3 (descriptors 5.9), waits for the GPU 5.8, copy of landed surfaces 2.9.
+  Image stage: idle 49.2, draws 26.3, clears with hand-overs 7.3, end of compute 6.4.
 - Per frame: 2596 draws, 146 compute dispatches, 66 clears, 31.7 submits, 171 report pages, 50-56 hand-overs.
 - With Max Resolution off the frame is 39.6 ms and the Data stage is the limit (CPU 72%, blocked 13%, idle 12%); the
   budget below was taken there.
@@ -90,7 +110,10 @@ Compute costs 9.1 ms per frame here against 1.8 ms in Vibeden: the largest singl
    Image stage got. After it the window is made again from guest memory with 2.8 MB (`DATAREAD len=0x2af000`), every
    frame, because the next clear takes its memory. Nothing wrote to that address in those frames (no compute write,
    no release, no upload): the program may not even read the buffer. The other landing, `gpu write of 0x4 <-
-   4096x172 at=-0x2800` (0.9 per frame), is at another address and was not traced.
+   4096x172 at=-0x2800`, is the Image stage's release of a compute job writing 3 or 4 bytes at the same address
+   (`patches/tempexp-skip-small-landings.patch`). Ceiling: with both left unlanded the scene made 21.89 against 20.57
+   FPS (one run each) while the landing came back twice a frame as `cpu write of 0x1000 <- 4096x172`, so the exact fix
+   is worth more than 6%.
    **The reference does none of this** (Vibeden `e6822ae5`, verified): an image of another shape over an old one only
    links them, no copy and no download (`texture_cache.h:3805`); the buffer cache never asks the texture cache
    (`buffer_cache.h` has no call into it) and a compute write does not touch images. Images and buffers on the same
@@ -128,6 +151,22 @@ Compute costs 9.1 ms per frame here against 1.8 ms in Vibeden: the largest singl
   calls `image_writes.insert_unknown` for compute with writable storage images (rule-2 waits).
 - Agent Mail task `#253` (`agy-quarto`, thread `ocarina-60fps`): port the overlay fix onto `origin/dev` as one commit.
 - Deferred visual item: flickering fern leaf with `list_indirect=on` (`docs/status.md` keeps it off by default).
+
+## Coherence gate: who holds it (`patches/tempdiag-gate-timing.patch`, one run)
+
+| Thread | acquisitions | waited | held |
+| --- | --- | --- | --- |
+| guest cores | 136.4 M (1.2 M per second) | 72.7 s | 22.8 s |
+| Data | 4.9 M | 4.5 s | 3.6 s |
+| Image | 2.0 M | 1.1 s | 3.4 s |
+| worker | 15.8 k | 0.1 s | 1.0 s |
+
+The guest's are reads through the callback path (`read_bytes_internal`, 113 M), writes (`prepare_write_phase1`, 18.8 M)
+and atomic loads (4.5 M): instructions that faulted once and now ask the gate on every access. **Measured dead end for
+now:** letting a guest read skip the gate while the stamp mirror shows no GPU owner on its pages
+(`patches/tempexp-lockfree-guest-reads.patch`, 112.0 M of 112.1 M reads) gave 19.87 against 20.16 FPS (one run each):
+the guest has slack, so its waits are not in the frame. An exact version needs the beside-a-producer pages kept on
+the gated path (the mirror bit is clear for them); worth doing only when the guest phase becomes the limit.
 
 ## Measuring traps
 

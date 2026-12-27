@@ -43,8 +43,9 @@ compute espera o worker; textura do banco com só parte dos níveis desenhados m
 por até `2,8 ms` em `nvhost-nvdec`/`nvhost-vic`.
 
 **Fila de desempenho do Switch 2** (mundo salvo do Ocarina, 5800X3D + RX 9070 XT, com os mesmos mods do Vibeden, isto é,
-`Max Resolution` ligado: quadro de `49,6 ms`, `Data` com `31–34 ms` de CPU e `~13 ms` de espera pela placa nos pousos de
-imagem; números e método em [tasks/ocarina-60fps.md](tasks/ocarina-60fps.md)):
+`Max Resolution` ligado: quadro de `48–50 ms` sem nenhuma thread cheia. Medido com atraso conhecido por draw: `1 ms` no
+`Data` vale `1,0 ms` de quadro, no `worker` `0,73`, no `Image` `0,54`, no `Front` `0,1` e no guest `0`; números e método
+em [tasks/ocarina-60fps.md](tasks/ocarina-60fps.md)):
 
 0. Reuso da memória dos alvos de desenho: `56` passagens de imagem por quadro convertem `740 MB` na placa e deixam sobras
    de `9,3` e `2,8 MB` que pousam de forma síncrona; a placa gasta `16,6 ms` por quadro a meio clock (`~1550 MHz`) contra
@@ -52,8 +53,10 @@ imagem; números e método em [tasks/ocarina-60fps.md](tasks/ocarina-60fps.md)):
 
 1. Compute no `Data`: `9,1 ms` por quadro contra `1,8` do Vibeden; um pouso de imagem (`1,6–2,1 ms`) sempre que um
    buffer ocupa memória que uma imagem ainda deve, e `register_written_ssbos` (`2,7 ms`).
-2. Trava de coerência e `VirtualProtect`: `2,1` e `1,3 ms` por quadro só no `Data` (páginas de relatório e de SSBO escrito).
-3. Cbufs por draw (`5,1 ms`) e `write_inline_cbuf_batch` (`4,1 ms`); depois `worker` (`~21 ms`) e `Image` (`~18 ms`).
+2. Trava de coerência e `VirtualProtect`: `4,1` e `1,6 ms` por quadro só no `Data`; os núcleos do guest tomam a trava
+   `1,2 M` de vezes por segundo (leituras pelo caminho lento) e a seguram `20%` do tempo.
+3. Cbufs por draw (`5,1 ms`) e `write_inline_cbuf_batch` (`2,7 ms` fora a trava); depois `worker` (`~16 ms` de CPU, draws
+   `11 ms`) e `Image` (`~16 ms`, draws `12,7 ms`).
 4. `list_indirect` (listas de comandos escritas pela placa, architecture §5): desligado, porque a folhagem pisca depois de
    ~10 s.
 
@@ -150,5 +153,6 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | `exp:hos_fast_yield` (pulo sem trava de `SleepThread(0/-1)` e `GetCurrentProcessorNumber`) | Perdeu nos dois pares do A/B (`20,75/21,64` vs `19,47/21,12 FPS`, `-0,90 FPS`); pular `1,8M` travas baixou `ent` em `~7,2s`, mas elevou `svc` (`+5,2–6,5s`) e `irq` (`+1,3–1,5s`), mantendo a espera total empatada em `~115s` |
 | Ocarina: tirar do `Front` os limites de capacidade (runs inline `256`, overlays de QMD `32`, releases `256`) | Medido sem o yield do host: `24,66/24,36/24,50` contra `25,39/25,32 FPS`; o `Front` não é a parede enquanto o `Data` ocupa o quadro |
 | Ocarina: largar o que sobra das imagens antigas numa passagem (como o Vibeden faz, sem cópia nem pouso) | `13,5` contra `20,5 FPS` (1 rodada): as texturas passam a achar os bytes parte na RAM e parte na placa (`texture (mostly_in_memory)` 461 pousos, `target (memory_is_owed)` 259); aqui tudo depende de ficar na placa |
+| Ocarina: leitura do guest pelo caminho lento sem tomar o gate de coerência | `19,87` contra `20,16 FPS` (1 rodada cada) com `112 M` de leituras fora do gate: o guest tem folga (atraso de `9,7 ms/quadro` nos submits não muda o quadro) |
 | Ocarina: excluir o padding block-linear só das marcas de "desenhado" | `5%` mais lento e os pousos não mudam: quem prende a página é a sobra de `HandOver::plan`, que herda o padding |
 | Cinco atalhos de cache M11–M13 (`1de6a5ea`, `e4ce802b`, `6f9d1a3f`, `63bb9d9f`, `38ce2d7d`, 639 linhas) | A/B `N=3` + aquecimento neutro no Ocarina (`21,41` com vs `21,61 FPS` sem; `Back` `38,0` vs `38,1 ms/f`, `+0,29%`); revertidos em `b41e1c09` |

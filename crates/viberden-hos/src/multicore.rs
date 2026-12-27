@@ -1173,7 +1173,7 @@ fn run_core_worker<C, E, P, I, H>(
     let mut held = None;
 
     loop {
-        let (run_handle, budget, tick_now) = {
+        let (run_handle, budget, tick_now, traced_thread) = {
             let mut st = held
                 .take()
                 .unwrap_or_else(|| lock_shared_measured(shared, &lock_metrics.entry));
@@ -1377,7 +1377,15 @@ fn run_core_worker<C, E, P, I, H>(
                     st.config.quantum_ticks
                 };
                 let tick_now = clock.now_ticks();
-                break (next_handle, budget, tick_now);
+                // Id of the guest thread that this core runs next, looked up only while the frame
+                // trace records. Asking is also where a core hands over what it recorded once the
+                // window is over, like any thread at any of its points.
+                let traced_thread = viberden_frame_trace::is_recording().then(|| {
+                    (st.kernel.objects().get(next_handle).ok())
+                        .and_then(KObject::as_thread)
+                        .map_or(0, |thread| thread.thread_id)
+                });
+                break (next_handle, budget, tick_now, traced_thread);
             }
         };
 
@@ -1385,7 +1393,21 @@ fn run_core_worker<C, E, P, I, H>(
         let t_guest_enter = track_guest_thread_cpu.then(Instant::now);
         env.set_ticks_remaining(budget);
         env.set_cntpct_el0(tick_now);
+        let traced_run = traced_thread.map(viberden_frame_trace::guest_run);
         let halt = core.run(&mut env);
+        if let Some(run) = traced_run {
+            let call = if let HaltReason::Svc { imm } = halt {
+                Some(u32::from(imm))
+            } else {
+                None
+            };
+            // Only a call has an argument worth the copy of the registers.
+            run.halt(call, || {
+                (core.context().ok())
+                    .and_then(|ctx| ctx.gpr(0))
+                    .unwrap_or(0)
+            });
+        }
         let executed = env.ticks_executed();
         let local_icache = env.drain_icache_invalidation();
         let guest_elapsed_ns =

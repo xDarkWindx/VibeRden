@@ -3250,6 +3250,7 @@ dependencies = [
  "aes",
  "ruzstd",
  "ruzstd-zbic",
+ "viberden-frame-trace",
  "viberden-hw-spec",
  "viberden-memory-model",
  "viberden-types",

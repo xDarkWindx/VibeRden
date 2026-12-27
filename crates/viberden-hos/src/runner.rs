@@ -4080,6 +4080,110 @@ mod tests {
         assert_eq!(report.svc_histogram.get(&0x36).copied(), Some(1));
     }
 
+    /// The frame trace has one window for the whole process, and the machine with its stand-in
+    /// processor exists only inside this file's tests, so this cannot run in a process of its own:
+    /// the other tests here that run on parallel cores write into the same window while it is open,
+    /// under the same thread names. So this looks, in every file, for the run that only its own
+    /// guest program makes, and waits for it: a core hands its events over as its thread ends,
+    /// which may be a moment after the machine has returned.
+    #[test]
+    fn a_core_leaves_in_the_frame_trace_each_run_of_a_guest_thread_and_what_ended_it() {
+        use viberden_frame_trace::{Kind, NOT_A_CALL, Phase, halt_value};
+
+        const SLEEP_NS: u64 = 1_234_567;
+        let dir =
+            std::env::temp_dir().join(format!("viberden-hos-frame-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        viberden_frame_trace::arm(viberden_frame_trace::Config {
+            start: std::time::Duration::ZERO,
+            length: std::time::Duration::from_secs(600),
+            dir: dir.clone(),
+        })
+        .unwrap();
+
+        // `main` starts the other thread and spins; that one sleeps and then ends the process.
+        let (mut m, main_h, child) = two_thread_machine(
+            &[op_svc(0x09), OP_B_SELF],
+            &[op_svc(0x0B), op_svc(0x07)],
+            0,
+            1_000,
+        );
+        set_gprs(&mut m, child, &[(0, SLEEP_NS)]);
+        let id_of = |m: &TestMachine, handle| {
+            let thread = m.kernel().objects().get(handle).unwrap();
+            thread.as_thread().unwrap().thread_id
+        };
+        let (main_id, child_id) = (id_of(&m, main_h), id_of(&m, child));
+        assert_ne!(main_id, child_id);
+        let report = run_on_parallel_cores(m, main_h);
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+
+        // What the files so far tell: sleeps of that length, starts of a thread by `main`, and runs
+        // of `main` that its time slice ended.
+        let runs_found = || {
+            let (mut slept, mut started, mut ran_out) = (0, 0, 0);
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                // A file has its name only once it is whole.
+                if path.extension().is_none_or(|ext| ext != "vrft") {
+                    continue;
+                }
+                let trace = viberden_frame_trace::read(&path).unwrap();
+                let is = |at: usize, phase, kind: Kind| {
+                    (trace.events.get(at)).is_some_and(|e| e.phase == phase && e.kind == kind.id())
+                };
+                let mut running = None;
+                for (at, event) in trace.events.iter().enumerate() {
+                    if is(at, Phase::Begin, Kind::GuestRun) {
+                        running = Some((event.value, event.t_ns));
+                    }
+                    if !is(at, Phase::Point, Kind::GuestHalt) {
+                        continue;
+                    }
+                    // What ended a run names the thread that ran and is written at the run's end.
+                    let (thread, began_ns) = running.take().unwrap();
+                    assert_eq!(event.value >> 32, thread);
+                    let call = u32::try_from(event.value & 0xffff_ffff).unwrap();
+                    let end = if call == NOT_A_CALL { at + 1 } else { at + 2 };
+                    assert!(is(end, Phase::End, Kind::GuestRun), "{:?}", trace.events);
+                    assert_eq!(trace.events[end].t_ns, event.t_ns);
+                    assert!(event.t_ns >= began_ns);
+                    if call != NOT_A_CALL {
+                        assert!(is(at + 1, Phase::Point, Kind::GuestCallArg));
+                    }
+                    let arg = trace.events[at + 1].value;
+                    if event.value == halt_value(child_id, 0x0B) && arg == SLEEP_NS {
+                        slept += 1;
+                    }
+                    if event.value == halt_value(main_id, 0x09) {
+                        started += 1;
+                    }
+                    if event.value == halt_value(main_id, NOT_A_CALL) {
+                        ran_out += 1;
+                    }
+                }
+            }
+            (slept, started, ran_out)
+        };
+        let waiting = std::time::Instant::now();
+        let (slept, started, ran_out) = loop {
+            viberden_frame_trace::finish();
+            let found = runs_found();
+            if found.0 >= 1 || waiting.elapsed().as_secs() >= 10 {
+                break found;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        // The sleep of that length is this test's alone; the other two any such program leaves.
+        assert_eq!(slept, 1);
+        assert!(started >= 1);
+        assert!(
+            ran_out >= 1,
+            "a spinning thread is stopped by its time slice"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// On the console a thread that yields with nobody else to run is back in its code at once. Here
     /// it used to let go of the kernel lock and of its host processor after each yield, and the host
     /// gave that processor back as late as a timer tick later, with the other guest threads spinning

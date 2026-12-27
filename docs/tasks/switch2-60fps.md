@@ -24,7 +24,7 @@ leaves out only `Texture Pool x2` by default; `VR_BENCH_DISABLE_MODS="Max Resolu
 | `a15a097e` | Max Resolution off | 24.76 / 25.04 / 25.39 | 39.2-40.3 ms | 42.5-44.6 ms | 17.1-17.5 FPS |
 | + rows experiment | Max Resolution off | 25.07 / 24.60 / 24.67 | | 43.9-45.3 ms | 16.5-17.2 FPS |
 | `689f24cc`, base of the next two rows | as Vibeden | 20.34 / 19.60 | 48.5 / 50.6 ms | 56.7 / 57.4 ms | 14.3 / 13.9 FPS |
-| + storage buffers with their declared size (`exp/declared-window`) | as Vibeden | 19.73 / 19.98 | 50.0 / 49.4 ms | 57.6 / 57.0 ms | 11.2 / 14.0 FPS |
+| + storage buffers with their declared size (`9971d0cc`; its base in the same session: 19.02 / 19.22) | as Vibeden | 19.06 / 19.01 | 51.7 / 51.9 ms | 59.7 / 61.0 ms | 13.6 / 13.4 FPS |
 | + leftovers of at most 64 rows on top of it | as Vibeden | 19.97 / 19.84 | 49.0 / 49.7 ms | 58.1 / 57.0 ms | 9.7 / 13.8 FPS |
 | Vibeden, same machine, stats medium | its own | 59.8 capped, 59.4 uncapped | | | |
 
@@ -41,6 +41,7 @@ price of that one buffer, ~3 FPS (~7 ms per frame), which is a ceiling for doing
 **One run in a while falls to ~5 FPS** (seen twice, in two builds: rows, 5.19 FPS; declared window, 5.54 FPS on 2026-12-27),
 and the next one is normal. The GPU threads do their usual work per frame (back 34-41 ms); one guest core takes 95-135 ms per
 frame instead of ~27, so the game waits for its own CPU. Not investigated. Such a run is no measurement.
+
 60 FPS needs every stage under 16.6 ms per frame and no wait for the GPU inside the frame.
 
 ## Frame model (Max Resolution on; `VIBERDEN_FRAME_TRACE=105:800`, read with `tools/frame-trace/frame_trace.py`)
@@ -225,6 +226,23 @@ waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The lengt
 
 1. The buffer at `0x8102fef000` on the card: designs (a) and (b) of finding 1. Its bytes go image -> guest memory -> buffer
    with a wait in each frame, and come back the same way. Ceiling ~7 ms per frame.
+   **Design, not built** (second opinion asked and given on 2026-12-27; V = read in the code, H = hypothesis). The Data stage sends the
+   Image stage an operation at its place in the stream: "fill these ranges of this window with what the surfaces owe there".
+   It marks the window as the owner at once and does not wait. The Image stage moves the bytes on the card, or lands the
+   surfaces and patches the window from memory when it cannot.
+   - First case: only a surface of plain bytes (the `4096x172` leftover), one `vkCmdCopyImageToBuffer`. The contract between the
+     stages does not depend on how the bytes are copied, so tiled and depth surfaces come later without changing it.
+   - Fill a window that exists: `LeftOutPages` already knows which pages a surface owes. Making a new one goes through
+     `bus.read_gpu` (V, `ssbo_cache.rs`), which lands the surface, the wait that this removes.
+   - Order: the window's `WritePos` has to be above that of every surface it takes from, or the page ledger refuses it
+     (V, `check_write_order_after`). So only from surfaces already marked when the operation is sent.
+   - A guest fault waits for the operation (V, `wait_images_for_dirty_ssbos`). It must have left the batch by then: `push_immediate`.
+   - The Image stage lands buffers without a cutoff (V, `run.rs` `is_image_stage_thread`, `None`): at an earlier operation it
+     would read the window before it is filled. It has to pass its own position.
+   - A refusal patches only the ranges of the surfaces, through `UndoJournal::apply_undo_after`, or bytes written later in the
+     stream get into it (H).
+   - Off with `exact` and `verify`: the CPU copy of the window would not see the late patch (H).
+   - Tests first: a fault while the operation is on its way, and a landing in the Image stage before it.
 2. Finding 8, the pages opened on the first access.
 3. Constants: what a draw reads again although nothing wrote it. Vibeden skips a binding that is already resolved
    (`buffer_cache.h` `UpdateUniformBuffers`) and copies an inline write straight to its pool.

@@ -1,8 +1,7 @@
 //! Pure Layer 1 multi-thread guest execution loop (`GuestMachine`), boundary traits, and
 //! deterministic `RunReport`.
 //!
-//! Pure Layer 1 module (`#![forbid(unsafe_code)]`) implementing `docs/tasks/fase1-r2-runner-cli.md`
-//! §4:
+//! Pure Layer 1 module (`#![forbid(unsafe_code)]`):
 //! - Static dispatch (`C: CpuCore<E>`, `E: GuestRunnerEnv`, `P: MappingPublisher`, `I: IpcBridge`)
 //!   with zero `dyn CpuCore` on the hot path.
 //! - Deterministic round-robin core selection, `clear_exclusive_state` on context switch and `SVC`,

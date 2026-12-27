@@ -1,5 +1,5 @@
 //! Layer 3 `viberden-cli run` execution engine: `interp`, `dynarmic`, and single-kernel dual-CPU
-//! `verify-base` (`docs/tasks/fase1-r2-runner-cli.md` §5.3, `#47 [B4]/[B5]`, `#48 [B2]/[B3]`).
+//! `verify-base`.
 //!
 //! Glues pure Layer 1 (`viberden-hos`, `viberden-cpu-interp`, `viberden-cpu-oracle`,
 //! `viberden-hw-spec`, `viberden-policy`) with Layer 2 (`viberden-host-mem`, optional

@@ -1,7 +1,6 @@
 //! Horizon OS `hbloader` `ConfigEntry` ABI and initial homebrew NRO process layout.
 //!
-//! Pure Layer 1 module (`#![forbid(unsafe_code)]`) implementing `docs/tasks/fase1-r2-runner-cli.md`
-//! §2:
+//! Pure Layer 1 module (`#![forbid(unsafe_code)]`):
 //! - Exact 24-byte little-endian [`ConfigEntry`] serialization ([`GuestPod`]) and verified
 //!   [`ConfigEntryKey`] discriminants (`#48 [B1]`).
 //! - Exit trampoline encoding (`svc #0x07` = `svcExitProcess` followed by `brk #0`).

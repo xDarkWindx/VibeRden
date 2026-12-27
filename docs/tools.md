@@ -619,7 +619,9 @@ Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
   - `guest`: ms rodando e ms fora depois de cada tipo de chamada, por thread do guest, e o sono pedido contra
     o tempo fora (com `--speed-limit` acima de `100` o relógio do guest corre mais que o do host).
 - **Interferência:** nunca armado, antes da janela, ou depois que toda thread entregou seus eventos: uma leitura
-  atômica por ponto. Dentro da janela:
+  atômica por ponto (medido, Ocarina no mundo salvo, A/B alternado `N=3` na mesma máquina: `19,94 FPS` sem os
+  pontos em `a334b58f` contra `20,03 FPS` com eles em `689f24cc`, ruído entre rodadas de `±0,5`). Dentro da
+  janela:
   - uma leitura de relógio e um `push` por evento, perto de `40 ns`: um estágio com dezenas de milhares de
     operações por quadro fica alguns por cento mais lento (Ocarina: `49–50 ms` para `53–55 ms`), e classes de
     muitas operações pequenas leem maiores do que são;

@@ -62,13 +62,20 @@ impl WindowEnd {
         }
     }
 
-    /// The reason for a joined window that ends at `end` with a window that ended there for this
-    /// reason when it was made. What is mapped behind it may be different since.
-    pub(super) fn of_joined(self, end: u64, bus: &dyn GpuMemoryBus) -> Self {
-        match self {
-            _ if !ssbo_tail_extended(end, None, bus) => Self::Unmapped,
-            Self::Unmapped => Self::DrawnSurface,
-            Self::DrawnSurface | Self::Cap => self,
+    /// The reason for a window of `len` bytes, made of others, that ends at `end` now. Theirs may be
+    /// out of date: a window that took one over would never serve the buffer that it was made for.
+    pub(super) fn of_joined(
+        len: u64,
+        end: u64,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        bus: &dyn GpuMemoryBus,
+    ) -> Self {
+        if !ssbo_tail_extended(end, None, bus) {
+            Self::Unmapped
+        } else if len >= MAX_SSBO_BIND_RANGE && ssbo_tail_extended(end, dirty_surfaces, bus) {
+            Self::Cap
+        } else {
+            Self::DrawnSurface
         }
     }
 }

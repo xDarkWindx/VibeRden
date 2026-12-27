@@ -1602,7 +1602,7 @@ impl SsboContentCache {
     /// read never disagree, so they are left alone.
     fn plan_join(
         &self,
-        (base, len, window_end): (u64, u64, WindowEnd),
+        (base, len): (u64, u64),
         writable: bool,
         min_offset_align: u64,
         dirty_surfaces: Option<&DirtySurfaceIndex>,
@@ -1611,7 +1611,6 @@ impl SsboContentCache {
         let align = min_offset_align.max(16);
         let mut start = base;
         let mut end = base.checked_add(len)?;
-        let mut window_end = window_end;
         let mut host_cached = writable;
         let mut members: Vec<u64> = Vec::new();
         loop {
@@ -1627,9 +1626,6 @@ impl SsboContentCache {
                     || new_end.saturating_sub(new_start) > SSBO_MAX_JOINED_BYTES
                 {
                     continue;
-                }
-                if other_end >= end {
-                    window_end = entry.end;
                 }
                 host_cached |= entry.host_cached;
                 members.push(other);
@@ -1653,7 +1649,7 @@ impl SsboContentCache {
         Some(JoinedWindow {
             base: start,
             len,
-            end: window_end.of_joined(end, bus),
+            end: WindowEnd::of_joined(len, end, dirty_surfaces, bus),
             host_cached,
             members,
         })
@@ -3436,7 +3432,7 @@ impl SsboContentCache {
         };
         let joined = if fallback_bytes.is_none() {
             self.plan_join(
-                (probe_base, len_u64, window_end),
+                (probe_base, len_u64),
                 need_host_cached,
                 min_offset_align,
                 dirty_surfaces,
@@ -5083,6 +5079,54 @@ mod joined_window_tests {
         }
     }
 
+    /// Binds a buffer without a declared size at `off`.
+    fn bind_undeclared(
+        cache: &mut SsboContentCache,
+        bus: &mut FlatBus,
+        off: u64,
+        surfaces: &DirtySurfaceIndex,
+    ) -> (u64, u64) {
+        let four = BindingReach::declared(4, None);
+        let (bytes, _) = cache
+            .get_or_probe_for_access(VA + off, four, 256, true, Some(surfaces), None, bus)
+            .unwrap();
+        (bytes.content_id, bytes.len() as u64)
+    }
+
+    #[test]
+    fn a_joined_window_knows_of_a_surface_drawn_behind_it_since() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let _ = bind_undeclared(&mut cache, &mut bus, 0, &surfaces);
+        assert_eq!(windows(&cache), [(0, 16 * MIB)]);
+        surfaces.pre_mark(1, Arc::from([(VA + 16 * MIB, 0x1000)]));
+        // The two buffers of one dispatch, looked up again until neither replaces the other's window.
+        let _ = bind_undeclared(&mut cache, &mut bus, 12 * MIB, &surfaces);
+        let misses = cache.misses;
+        let start = bind_undeclared(&mut cache, &mut bus, 0, &surfaces);
+        let late = bind_undeclared(&mut cache, &mut bus, 12 * MIB, &surfaces);
+        assert_eq!((start.0, late.1), (late.0, 4 * MIB));
+        assert_eq!(cache.misses, misses);
+        assert!(!cache.any_retired([start.0, late.0].into_iter()));
+    }
+
+    #[test]
+    fn a_joined_window_knows_of_the_memory_mapped_behind_it_since() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let none = DirtySurfaceIndex::default();
+        let _ = bind_undeclared(&mut cache, &mut bus, 12 * MIB, &none);
+        assert_eq!(windows(&cache), [(12 * MIB, 8 * MIB)]);
+        bus.ram.resize(usize::try_from(28 * MIB).unwrap(), 0);
+        bus.mapping += 1;
+        let _ = bind_undeclared(&mut cache, &mut bus, 0, &none);
+        assert_eq!(windows(&cache), [(0, 20 * MIB)]);
+        // One near its end gets what follows, not just the rest of it.
+        let (_, len) = bind_undeclared(&mut cache, &mut bus, 19 * MIB, &none);
+        assert_eq!(len, 9 * MIB);
+    }
+
     #[test]
     fn a_buffer_gets_the_drawn_memory_that_was_mapped_behind_its_window() {
         let mut bus = FlatBus::new(8);
@@ -5117,8 +5161,12 @@ mod joined_window_tests {
     fn a_draw_without_the_cache_reports_the_cap_only_for_a_buffer_that_it_cuts() {
         use super::super::ssbos::{StageSsboAcc, fetch_stage_ssbos};
         use viberden_shader::{ShaderStage, SsboBinding, SsboWriteExtent};
-        let mut bus = FlatBus::new(20);
-        for (size_follows, len) in [(false, 16 * MIB), (true, 0x100)] {
+        for (mapped, size_follows, len, is_cut) in [
+            (20, false, 16 * MIB, true),
+            (20, true, 0x100, false),
+            (8, false, 8 * MIB, false),
+        ] {
+            let mut bus = FlatBus::new(mapped);
             let ssbo = SsboBinding {
                 binding: 160,
                 cbuf_binding: 0,
@@ -5142,7 +5190,7 @@ mod joined_window_tests {
             )
             .unwrap();
             let bound = (acc.slices[0].2.len() as u64, acc.any_cap_hit);
-            assert_eq!(bound, (len, !size_follows));
+            assert_eq!(bound, (len, is_cut));
         }
     }
 

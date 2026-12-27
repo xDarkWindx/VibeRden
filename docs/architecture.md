@@ -591,8 +591,7 @@ os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `fa
 - **O caminho quente do kernel entra no orçamento do quadro.** O jogo limitado pela própria thread
   principal (FE, §8.5) paga SVC e wake a cada quadro: 33 mil SVCs/s medidos, `Kernel::Svc` em 25,5%
   do núcleo 0 e ~11 µs por wake de worker (as duas últimas são medidas do `Vibeden`,
-  `docs/tasks/perf-round-handoff.md` e `docs/status.md`, não refeitas aqui). Fixado agora, por ser
-  barato: (a) histograma por SVC e por comando IPC — contagem e tempo, incluindo a saída e a volta
+  não refeitas aqui). Fixado agora, por ser barato: (a) histograma por SVC e por comando IPC — contagem e tempo, incluindo a saída e a volta
   ao JIT — no nível `Frame` da telemetria; (b) a trava do kernel é detalhe interno de
   `viberden-hos`: handler de SVC recebe o estado travado por parâmetro e nunca toma trava por conta
   própria, de modo que estreitar a trava depois não reescreve handlers. **Aberto até medir aqui:**
@@ -600,10 +599,11 @@ os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `fa
   `ArbitrateLock`/`Unlock`, `WaitProcessWideKeyAtomic`, `SignalProcessWideKey`) e espera ativa
   limitada antes de dormir. O caminho de referência é a trava única.
 
-### 5.4 Divisão do `Back` em `Dados` e `Imagens` (proposta, não implementada)
+### 5.4 Divisão do `Back` em `Dados` e `Imagens` (implementada, atrás de `gpu_data_image`)
 
-Motivo, teto medido e ordem das etapas: `docs/tasks/vibeden-parity.md` §9. Até a promoção, vale a
-matriz de §5.2 com um `Back` só.
+Motivo: o `Back` estava no caminho crítico quase 1 para 1 (`+9,4 ms` de CPU nele deram `+9,6 ms` no
+quadro da Praça do FE). Medidas e plano em `docs/tasks/switch2-60fps.md`. A chave é experimental: até a
+promoção, o padrão é a matriz de §5.2 com um `Back` só.
 
 ```text
 Front ──BackOp──► Dados ──ImageOp──► Imagens ──WorkerMsg──► VulkanWorker
@@ -1611,6 +1611,12 @@ estourar o L2 em `e7713307` → `346935d1`):
     bounds reais** (`VK_KHR_buffer_device_address` / `VK_EXT_descriptor_indexing` no Vulkan 1.3+),
     **descritores bindless carregados de buffer ou memória (incluindo `clamp`/`select`/`phi` de
     handle)**, **estágios mesh/task** e **descritores nulos tipados**.
+  - **Banco de texturas (`BINDLESS_HEAP_*`, `ir/mod.rs`):** handle que não se rastreia até uma palavra de
+    constante vira acesso ao banco quando `DeviceCaps::supports_bindless_texture_heap`; sem ele, erro
+    explícito. Conjunto `1`: binding `0` com `4096` amostradores, `1..=7` com `32768` imagens por tipo de
+    alvo e `8` com a posição de cada slot do pool do guest. Posição sem textura válida lê zero, como um
+    TIC de outro tipo. Alvo multiamostrado ou de buffer por ali é recusado. Pipeline que não usa o banco
+    não paga nada.
   - **Zero teto fixo arbitrário silencioso** (ex.: 16 slots estáticos quebrando ponteiros fora de
     ordem na RE Engine / PRAGMATA — relato de sessão local no `Vibeden`, 2026-12-09): limites reais
     de hardware são escalados ou contados/logados, nunca truncados ou zerados em silêncio.
@@ -1902,8 +1908,8 @@ storage e extensões de amostragem (Wave 22B/22C).
   incrementos os comandos farão: sobe o valor prometido (`max`), nunca o alcançado (`min`). Submissão sem
   comandos entra na fila atrás das anteriores. O driver do Switch 2 é que incrementa por conta própria.
   Contar duas vezes adiantava todas as esperas e mostrava quadros vazios (*Pokémon Shield*).
-- O mesmo contrato vale para `NVDEC` (quando implementado): memória de bitstream e frames
-  decodificados nunca são liberados ao guest enquanto o decodificador ou compositor ainda os lê.
+- O mesmo contrato vale para o vídeo (§8.4.1): memória de bitstream e frames decodificados nunca são
+  liberados ao guest enquanto o decodificador ou compositor ainda os lê.
 - **Abstração mínima de destino (`PresentTarget`):**
   - `WindowSurface(NativeWindowHandle)` — swapchain Vulkan na janela/slot do frontend;
   - `HeadlessTarget` (prefere `VK_EXT_headless_surface` onde exposto — ex.: Mesa/llvmpipe na nuvem
@@ -1928,6 +1934,28 @@ storage e extensões de amostragem (Wave 22B/22C).
     o compositor do sistema operacional).
   - Na suíte Vulkan e no replay com validação, as Validation Layers habilitam explicitamente
     `SYNCHRONIZATION_VALIDATION` via `VkValidationFeaturesEXT` e falham fechado se ausente.
+
+#### 8.4.1 Vídeo (NVDEC/VIC no Switch 1, `INativeVideoCodec` no Switch 2)
+
+`viberden-video-core` (Camada 1) tem a sessão, as filas, as imagens e as fences; `viberden-video-dec` (Camada 2)
+decodifica com FFmpeg (`libavcodec` + `libdav1d`, `docs/tools.md` §8). A sessão é uma máquina de estados pura: quem chama aplica
+os incrementos de syncpoint e as escritas que ela devolve. Hoje a decodificação é síncrona, no passo de IPC que escreve a
+memória do guest, e segura a trava do kernel (`PendingVideo::execute` recebe `&mut KernelState`); esse é o caminho de
+referência.
+
+As regras nasceram de defeitos que o `Vibeden` corrigiu um codec e um jogo por vez (`21064159`, `db1bbf87`, `e75ce0c2`,
+`141643e8`, `1207e2b7`, `8a5a9c61`, `e8674d5d`):
+
+- Fence só nasce com caminho real de conclusão. `Stop` e `Finalize` alcançam todas as que foram entregues.
+- Devolver uma imagem que o decodificador já tem devolve a fence que ela tem, sem valor novo. Devolver com a sessão
+  parada, ou depois do fim do fluxo sem nada na fila, conclui na hora. Nenhuma variável de ambiente muda isso.
+- Imagem cuja fence de devolução ainda não passou nunca é escrita: a sessão espera. Nenhum prazo vira "escreve assim mesmo".
+- `Flush` descarta entrada e quadros prontos e devolve ao decodificador as imagens que o cliente não buscou.
+- O fim do fluxo vai na última imagem de verdade. As filas têm limite, e fila cheia devolve `Busy`.
+
+**Aberto:** decodificar numa thread própria, que também tira esse tempo da trava do kernel. Nela, todo `Start` depois de `Configure`, `Flush` ou `Stop` sobe uma geração que
+entradas, quadros e fim de fluxo carregam, e o que for de geração velha é descartado e contado, nunca publicado. A espera
+pela fence do guest fica nessa thread, nunca na de IPC. O FFmpeg fixado não traz HEVC nem MPEG-4 Parte 2.
 
 ### 8.5 Carga e gargalos medidos no `Vibeden` (entrada do desenho, não meta)
 

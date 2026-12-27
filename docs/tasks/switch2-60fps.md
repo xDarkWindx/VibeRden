@@ -1,8 +1,10 @@
-# Ocarina of Time (`0400486024DEC000`) — 60 FPS cross-session handoff
+# Switch 2 at 60 FPS: Ocarina and Fire Emblem (the one live plan)
 
-Branch: `perf/ocarina-60fps`. Remove this file (`git rm docs/tasks/ocarina-60fps.md`) when the milestone closes.
+Branch: `perf/ocarina-60fps`. Ocarina of Time (`0400486024DEC000`) first, then Fire Emblem (`04007EF01F8AE000`, last
+section). Any redesign has to leave room for save states (architecture §3.1, §9.2), Android (§15) and native guest code,
+where a page fault is the only notice of an access. `git rm` this file when both scenes hold 60 FPS.
 
-Scene: saved world, standing still. Machine: Ryzen 7 5800X3D + RX 9070 XT, Windows 11. Policies:
+Ocarina's scene: saved world, standing still. Machine: Ryzen 7 5800X3D + RX 9070 XT, Windows 11. Policies:
 `gpu_threading=split,cpu_threading=multicore,image_alias=gpu,gpu_front_back=on,list_indirect=on,fastmem_fault_site=by-cause,gpu_data_image=on`,
 `--vsync immediate --speed-limit 1000 --audio off`, stats medium, no LTO. Scratch tooling, builds and logs (outside git):
 `E:\Temp\oot-60fps\cl\` (`build.ps1` under `pwsh`, `run.py`, `sample.py`, `gprof.py`, `adlmon.py`, `gpuutil.ps1`).
@@ -21,7 +23,21 @@ leaves out only `Texture Pool x2` by default; `VR_BENCH_DISABLE_MODS="Max Resolu
 | + rows experiment (`exp/surface-rows`) | as Vibeden | 20.85 / 20.79 | 47.7-47.8 ms | 52.1-53.1 ms | 13.9-15.4 FPS |
 | `a15a097e` | Max Resolution off | 24.76 / 25.04 / 25.39 | 39.2-40.3 ms | 42.5-44.6 ms | 17.1-17.5 FPS |
 | + rows experiment | Max Resolution off | 25.07 / 24.60 / 24.67 | | 43.9-45.3 ms | 16.5-17.2 FPS |
+| `689f24cc`, base of the next row | as Vibeden | 19.81 / 19.97 | 50.1 / 49.6 ms | 57.5 / 57.8 ms | 13.0 / 13.9 FPS |
+| + leftovers of at most 64 rows (`exp/plain-max-rows`, **not proven exact**) | as Vibeden | 23.45 / 23.11 | 42.4 / 42.8 ms | 46.6 / 49.1 ms | 15.7 / 15.8 FPS |
 | Vibeden, same machine, stats medium | its own | 59.8 capped, 59.4 uncapped | | | |
+
+The 64-row limit cuts what is left of an old image into surfaces of 1 MiB, so a read of a few bytes lands one of them:
+landings per run 4567 / 4749 -> 2268 / 2367, waits for a command 3929 / 4108 -> 1790 / 1793, video memory 7.8 -> 7.6 GiB
+(median, one run each), the two comparable screenshots equal. **Not promoted: part of the gain may be work left out.**
+Verified in the code, by the review:
+- a storage buffer window ends at the first surface that still owes memory (`ssbos.rs` `probe_contiguous_mapped_len`), so
+  the compute buffer of finding 1 gets ~1 MiB where the whole landing gave 2.8 MiB, and the program reads zero past it.
+  The hole is older than the change (before any landing the window is just the bytes asked for); the change widens it;
+- a place of the texture heap is filled only when one surface has exactly the texture's memory
+  (`resident_textures.rs`, `through_memory = "heap"`), so a texture over a cut leftover stays empty.
+Also owed: a landing of many pieces waits for the GPU once per piece (`maxwell_3d/surfaces.rs`). The frame model and the
+profile below were taken without the limit.
 
 One run of the rows build fell to 5.19 FPS (guest core at 88%, `hos_lock svc` 103 s waited); two repeats were normal.
 60 FPS needs every stage under 16.6 ms per frame and no wait for the GPU inside the frame.
@@ -116,18 +132,20 @@ speed, and VibeRden's frame costs the GPU about twice Vibeden's. GPU timestamps 
 Passes end mostly for a submit (83 per frame, 3.7 draws each), a list slot (38), SSBO patch copies (35) and a change of
 targets (19); breaking them is not where the GPU time goes.
 
-## Data stage budget (Max Resolution off, % of wall, frame 39.6 ms; `sample.py y1 ... --names viberden-gpu-back`)
+## Data stage profile (Max Resolution on, without the 64-row limit; `sample.py t8 ... --names viberden-gpu-back`, 30 s)
 
-| Item | % | Notes |
+| Item | % of wall | Notes |
 | --- | --- | --- |
-| draws | 34.7 | cbufs 13.0 (`CbufReadCache::read_cached_tracked_slow` 7.7), SSBOs 5.4, geometry 2.8 |
-| compute | 23.0 | `prepare_resident_compute_data` 19.2: window probe 8.2, `register_written_ssbos` 6.9, `locate_ssbo` 1.9 |
-| `write_inline_cbuf_batch` | 10.4 | 2.8 of it waiting on the coherence gate |
-| `prepare_zpass_report` | 6.3 | `VirtualProtect` 1.6 |
-| blocked, all callers | 13.3 | surface landing 4.5, coherence gate 5.3, rule-2 image wait 2.1, SSBO readback 1.4 |
-| `VirtualProtect`, all callers | 3.3 | report pages 1.6, written SSBO pages 1.7 |
+| draws | 29.9 | cbufs 11.4 (`read_cached_tracked_slow` 6.6), SSBOs 4.4, geometry 2.2, `arm_ro_gpu_range` 1.5, texture handles 1.2 |
+| compute | 22.5 | image landing inside `get_or_probe_window` 9.3, `register_written_ssbos` 5.2, SSBO readback in `locate_ssbo` 2.6, `refresh_gpu_dirty_clean_pages` 2.0 |
+| `write_inline_cbuf_batch` | 11.1 | 6.0 of it waiting on the coherence gate |
+| `prepare_zpass_report` | 6.6 | page marks 3.4 |
+| page protection, all callers | 4.3 | report pages 2.2, written SSBO pages 2.1 |
+| idle | 13.0 | |
 
-Compute costs 9.1 ms per frame here against 1.8 ms in Vibeden: the largest single gap on the CPU side.
+No single function has more than about 3% of its own. **Per operation the gap to Vibeden is compute**: 8.7 ms plus 4.9 ms of
+waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The length probe of a buffer
+(`probe_contiguous_mapped_len`) is not the cost: it runs only when a window is missing.
 
 ## Verified findings waiting for a design
 
@@ -181,7 +199,37 @@ Compute costs 9.1 ms per frame here against 1.8 ms in Vibeden: the largest singl
 6. **Kernel lock** (for when the guest phase is the limit): `hos_lock svc=` 9.25M acquires, 4.0M contended, 92 s waited
    per run summed over the cores; the timer thread is not starved (1.28-1.34 s per run).
 7. **Front capacity cliffs**: `QueuedWrites::recent_inline_runs` (256), `front_qmd_overlays` (32), `QueuedReleases` (256)
-   and the 64-slot Front queue filling with `ResumeParked`. No gain until the Data stage is faster.
+   and the 64-slot Front queue filling with `ResumeParked`. No gain until the Data stage is faster. About two failed
+   non-blocking QMD reads per frame leave the Front without its copy of the compute scheduler for a third of the
+   signals, and it parks at acquires. Most failures are the 256-run overflow (1.16 M of 1.22 M refused reads in one
+   instrumented run); letting DMA block only the bytes that it writes changed nothing. Taking the scheduler back while only
+   `CpuMemorySync` is queued broke the scene twice with `gpu_coherence_fault_write_readback`, as did never parking:
+   no ceiling was measured, and why that error appears is open.
+8. **Pages closed and opened again every frame for data that the CPU never reads.** The GPU's write takes the page from the
+   guest (2.2 ms per frame on the Data stage, under the gate) and the landing gives it back. Idea, not built: the landing
+   leaves the page closed and the first CPU access opens it. Being closed for longer is always safe. Verified in
+   `read_bytes_internal`: a slow read of such a page gives the right bytes but never opens it, so today each later access
+   would stay slow. The opening has to be one function, called by the slow path and by the fault handler (native code has
+   only the fault), and decided per host page (16 KiB on Android). RAM gets its bytes as before, so save states see no
+   difference.
+
+## Live experiments (branches, local)
+
+| Branch | What it makes possible | Waits for |
+| --- | --- | --- |
+| `exp/plain-max-rows` | 23.3 against 19.9 FPS if it proves exact | whether the program reads past the short window, the heap rule over several surfaces, one wait per landing |
+| `exp/surface-rows` | padding after the last row is not owned nor zeroed: one landing less per frame with Max Resolution off | the tests of finding 2, A/B on top of the 64-row limit |
+| `exp/front-inline-pieces` | no 256-run limit in the Front: failed QMD reads 686 -> 367 in the same span of the log, FPS unchanged | a faster Data stage, a test that fails without it, review |
+
+## Next, in this order
+
+1. How long a storage buffer window has to be: log, for each window cut at a surface, what was asked for, what it got and
+   the program, and read in the program how far it goes. It decides `exp/plain-max-rows` and is the same contract as
+   designs (a) to (c) of finding 1.
+2. Finding 8, the pages opened on the first access.
+3. Constants: what a draw reads again although nothing wrote it. Vibeden skips a binding that is already resolved
+   (`buffer_cache.h` `UpdateUniformBuffers`) and copies an inline write straight to its pool.
+4. Report pages (`prepare_zpass_report`), then the gate held 40-60 us by the image marks.
 
 ## Not re-verified this round (from the earlier handoff)
 
@@ -224,3 +272,26 @@ left the Data stage's waits at 4.19 against 4.80 ms per frame.
 - `cargo xtask check` is red on this branch since the Stage 3 checkpoint: the format step is fixed, the clippy step fails
   (`viberden-host-mem` 11 errors, `viberden-gpu-core` 5, `viberden-gpu-vk` at least 2 in `maxwell_3d/hand_over.rs`).
   Nothing here goes to `dev` before that is paid.
+
+## Fire Emblem, the plaza
+
+`43.8 FPS` (one run, 2026-12-25) against `60.2` of Vibeden, both with the 60 FPS mod. Goal beyond parity: 20% over Vibeden on
+equal terms. Image equal to the reference.
+
+| Thread, ms per frame | Vibeden `bbee4246` (59.3 FPS) | VibeRden `85346907` (32.0 FPS, dirty tree) |
+| --- | --- | --- |
+| front | 10.8 | 10.5-13 |
+| back | 14.8 (4.07 us per draw, 3737 draws) | 23-27 |
+| render + worker | 8.9 + 8.1 | ~19 in one thread |
+| guest core 0 | 11.8 | 17-20 |
+
+- In Vibeden compute is 1.25 ms per frame for ~204 dispatches; here it was ~5 ms for ~200. The same gap as in Ocarina.
+- How Vibeden avoids the work there: 99.7% of its buffer syncs and 99.6% of its storage syncs are skipped, 85.8% of the
+  geometry bindings kept, 56.5% of the constant writes dropped as equal, 236 M macro calls answered without running them.
+- A frame was its slowest stage plus ~8 ms, once per frame with every GPU stage stopped ~5 ms while guest core 0 ran alone
+  (hypothesis: the game starts that part only when the emulated GPU ends the frame before).
+- The image fixes of 2026-12-23 cost ~7 FPS; one part was a defect and is fixed, the rest is 3-4 ms of CPU in the back
+  (largest step `fa74c811`, the CPU copy of an SSBO window) and guest reads of the current report page (~1500 landings).
+- `dk_probe` serves for the cost per draw (10,000 draws in ~21 ms). `TegraBurn` counts dispatches that were refused, so its GPU
+  numbers are false. `Furmark-NX` PathTracing shows a flat screen (`2D blit source rect empty or exceeds surface bounds`).
+- `--stats perf` takes the plaza from ~32 to 27.2 FPS: good to split cost, never to compare FPS.

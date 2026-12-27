@@ -4,8 +4,10 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-25 · branch `dev` · `cargo xtask check` GREEN no Windows com a RX 9070 XT em `f31857f7`: `3576` testes em
+Atualizado: 2026-12-27 · `dev`: `cargo xtask check` GREEN no Windows com a RX 9070 XT em `f31857f7`: `3576` testes em
 `57` suítes, com tela virtual ParsecVDD. Ainda não rodaram neste lote: a porta NVIDIA e a biblioteca de Switch 1 inteira.
+`perf/ocarina-60fps` (desempenho do Switch 2) está à frente da `dev` e com o passo de clippy do check vermelho: só entra
+na `dev` depois de pago.
 
 ---
 
@@ -35,6 +37,11 @@ Atualizado: 2026-12-25 · branch `dev` · `cargo xtask check` GREEN no Windows c
 - *Switch Sports*: o vídeo é copiado por cima de uma profundidade desenhada (~26 esperas de 14 ms por segundo). Caminhos:
   escrever só os bytes da cópia em `MaxwellBackExecutor::write_dma_operand`, ou um gancho no `Maxwell3dDrawSink` com
   `image_alias=gpu`.
+- *Enter the Gungeon*: sprites espalhados ou repetidos, causa não investigada. *Into the Breach*: tela preta por alvo de cor
+  vazio no meio da lista; `06cab5d1` passou a aceitar esses alvos, e o jogo não foi visto de novo depois disso.
+- Vídeo em HEVC e MPEG-4 Parte 2 (NVDEC do Switch 1): falta recompilar o FFmpeg fixado com os dois.
+- *Fire Emblem*: disco vermelho no painel "Commoner", nunca conferido com a referência. O QMD v3.0 devolve `0` para a parte
+  alta da memória local (`decode_qmd_v3_0_fields`), sem contador: conferir com o cabeçalho da NVIDIA.
 - *Little Nightmares*: a janela de 64 KiB da constante 1 cai em cima do mapa de sombras; só some com conversão na placa.
 
 **Esperas que ainda sobram:** draws indiretos lidos na CPU (*Rune Factory Guardians*, 27 por segundo; *Switch Sports*, 60 por
@@ -47,19 +54,22 @@ por até `2,8 ms` em `nvhost-nvdec`/`nvhost-vic`.
 por `35 mil` operações: `40–42 ms` ocupado, `~6 ms` preso no pouso de imagem e `~3 ms` parado à espera do `Front`, que fica
 `17 ms` num dreno da fila inteira; o guest está adiantado e espera o pipeline. Com atraso conhecido por draw, `1 ms` no
 `Data` vale `1,0 ms` de quadro, no `worker` `0,73`, no `Image` `0,54` e no `Front` `0,1`; números e método em
-[tasks/ocarina-60fps.md](tasks/ocarina-60fps.md)):
+[tasks/switch2-60fps.md](tasks/switch2-60fps.md)):
 
-0. Reuso da memória dos alvos de desenho: `56` passagens de imagem por quadro convertem `740 MB` na placa e deixam sobras
+0. **Tamanho da janela de um buffer de *storage*** sobre memória que uma imagem ainda deve: hoje ela termina na primeira
+   superfície, e o programa lê zero dali em diante. Decide se `exp/plain-max-rows` (`23,3` contra `19,9 FPS`) é exata.
+
+1. Reuso da memória dos alvos de desenho: `56` passagens de imagem por quadro convertem `740 MB` na placa e deixam sobras
    de `9,3` e `2,8 MB` que pousam de forma síncrona; a placa gasta `16,6 ms` por quadro a meio clock (`~1550 MHz`) contra
    `~7,8` do Vibeden.
 
-1. Compute no `Data`: `9,1 ms` por quadro contra `1,8` do Vibeden; um pouso de imagem (`1,6–2,1 ms`) sempre que um
+2. Compute no `Data`: `8,7 ms` por quadro mais `4,9` de esperas, contra `1,8` do Vibeden; um pouso de imagem (`1,6–2,1 ms`) sempre que um
    buffer ocupa memória que uma imagem ainda deve, e `register_written_ssbos` (`2,7 ms`).
-2. Trava de coerência e `VirtualProtect`: `4,1` e `1,6 ms` por quadro só no `Data`; os núcleos do guest tomam a trava
+3. Trava de coerência e `VirtualProtect`: `4,1` e `1,6 ms` por quadro só no `Data`; os núcleos do guest tomam a trava
    `1,2 M` de vezes por segundo (leituras pelo caminho lento) e a seguram `20%` do tempo.
-3. Cbufs por draw (`5,1 ms`) e `write_inline_cbuf_batch` (`2,7 ms` fora a trava); depois `worker` (`~16 ms` de CPU, draws
+4. Cbufs por draw (`5,1 ms`) e `write_inline_cbuf_batch` (`2,7 ms` fora a trava); depois `worker` (`~16 ms` de CPU, draws
    `11 ms`) e `Image` (`~16 ms`, draws `12,7 ms`).
-4. `list_indirect` (listas de comandos escritas pela placa, architecture §5): desligado, porque a folhagem pisca depois de
+5. `list_indirect` (listas de comandos escritas pela placa, architecture §5): desligado, porque a folhagem pisca depois de
    ~10 s.
 
 **Próximas ideias para o Switch 1 (hipóteses):** lista de blocos traduzidos guardada entre partidas (`PrecompileShared` já
@@ -135,7 +145,7 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | --- | --- | --- | --- |
 | **Pokopia** (`0400A3A01EE4C000`) | Cena leve (primeiro alvo NX2) | A fixar após abrir em `exact` | 60 FPS estáveis, imagem certa |
 | **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `20,2 FPS` (`N=4`: `20,21/20,33/19,98/20,14`; `1% low` `14–15`) com `gpu_threading=split`, `image_alias=gpu`, `gpu_front_back=on`, `gpu_data_image=on`, `list_indirect=on` e os mods do Vibeden (`Max Resolution` ligado), contra `59,4` do Vibeden na mesma máquina; os `25,1 FPS` anteriores eram com `Max Resolution` desligado só no VibeRden. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
-| **FE** (`04007EF01F8AE000`) | Praça | `43,8 FPS` (uma rodada) com as mesmas políticas (era `26,5–27,5`; [histórico](tasks/vibeden-parity.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; 60 FPS |
+| **FE** (`04007EF01F8AE000`) | Praça | `43,8 FPS` (uma rodada) com as mesmas políticas (era `26,5–27,5`; [régua por thread](tasks/switch2-60fps.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; 60 FPS |
 | **Bananza** (`040074A01BF12000`) | Caverna | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
 
 ---

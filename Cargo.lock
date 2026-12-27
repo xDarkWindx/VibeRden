@@ -3145,6 +3145,7 @@ dependencies = [
  "viberden-cpu-dynarmic",
  "viberden-cpu-interp",
  "viberden-cpu-oracle",
+ "viberden-frame-trace",
  "viberden-gpu-core",
  "viberden-gpu-vk",
  "viberden-hos",

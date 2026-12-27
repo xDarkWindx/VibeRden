@@ -19,6 +19,7 @@ viberden-control = { path = "../viberden-control" }
 viberden-cpu-dynarmic = { path = "../viberden-cpu-dynarmic", optional = true }
 viberden-cpu-interp = { path = "../viberden-cpu-interp" }
 viberden-cpu-oracle = { path = "../viberden-cpu-oracle" }
+viberden-frame-trace = { path = "../viberden-frame-trace" }
 viberden-gpu-core = { path = "../viberden-gpu-core" }
 viberden-gpu-vk = { path = "../viberden-gpu-vk" }
 viberden-hos = { path = "../viberden-hos" }

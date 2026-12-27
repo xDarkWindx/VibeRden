@@ -7157,6 +7157,8 @@ struct AsyncGpuPullerBackend {
     thread: Option<std::thread::JoinHandle<()>>,
     pending_resume: Arc<Mutex<PendingResumeQueue>>,
     resume_queue_full_retries: Arc<std::sync::atomic::AtomicU64>,
+    /// Submits handed to the puller so far: the number that the frame trace gives the next one.
+    submits_handed: u64,
 }
 
 impl AsyncGpuPullerBackend {
@@ -7273,9 +7275,15 @@ impl AsyncGpuPullerBackend {
                     }
                 };
 
+                let mut submits_taken = 0_u64;
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         PullerMsg::Submit(job) => {
+                            viberden_frame_trace::point(
+                                viberden_frame_trace::Kind::FrontTake,
+                                submits_taken,
+                            );
+                            submits_taken = submits_taken.wrapping_add(1);
                             let mut local = SyncpointTable::new();
                             let at_work = syncpoint_notify.gpu_at_work();
                             let res = if use_persistent {
@@ -7358,6 +7366,7 @@ impl AsyncGpuPullerBackend {
             thread: Some(thread),
             pending_resume,
             resume_queue_full_retries,
+            submits_handed: 0,
         })
     }
 
@@ -7390,6 +7399,9 @@ impl NvGpuChannelBackend for AsyncGpuPullerBackend {
         let Some(ref tx) = self.tx else {
             return NvResult::InvalidState;
         };
+        // The queue keeps the order of these calls, so the taker counts the same numbers.
+        viberden_frame_trace::point(viberden_frame_trace::Kind::GuestSubmit, self.submits_handed);
+        self.submits_handed = self.submits_handed.wrapping_add(1);
         if tx.send(PullerMsg::Submit(Box::new(job))).is_ok() {
             NvResult::Success
         } else {
@@ -10244,6 +10256,8 @@ struct AsyncGpuPipelineBackend {
     image_thread: Option<std::thread::JoinHandle<()>>,
     pending_resume: Arc<Mutex<PendingResumeQueue>>,
     resume_queue_full_retries: Arc<std::sync::atomic::AtomicU64>,
+    /// Submits handed to the front so far: the number that the frame trace gives the next one.
+    submits_handed: u64,
 }
 
 impl AsyncGpuPipelineBackend {
@@ -10410,6 +10424,7 @@ impl AsyncGpuPipelineBackend {
                                 Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
                             }
                         }
+                        let _idle = viberden_frame_trace::span(viberden_frame_trace::Kind::Idle, 0);
                         image_rx.recv().ok()
                     };
 
@@ -10782,6 +10797,7 @@ impl AsyncGpuPipelineBackend {
                                                 pending_commit_seq = 0;
                                             }
                                             BatchedImageOp::SyncpointIncrement { op_seq, id } => {
+                                                viberden_frame_trace::point(viberden_frame_trace::Kind::Syncpoint, u64::from(id));
                                                 executed_ops = true;
                                                 if current_error.is_none() {
                                                     if current_local.increment_sync(id, 1).is_none()
@@ -10864,6 +10880,7 @@ impl AsyncGpuPipelineBackend {
                                 }
                             }
                             ImageStageMsg::BatchEnd { end_seq } => {
+                                viberden_frame_trace::point(viberden_frame_trace::Kind::BackBatchEnd, end_seq);
                                 img_back_progress.advance_to(end_seq);
                                 if img_back_progress.take_told() {
                                     let _ = img_told_tx.try_send(PullerMsg::ResumeReleased);
@@ -11372,6 +11389,7 @@ impl AsyncGpuPipelineBackend {
                                 Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
                             }
                         }
+                        let _idle = viberden_frame_trace::span(viberden_frame_trace::Kind::Idle, 0);
                         back_rx.recv().ok()
                     };
 
@@ -11471,6 +11489,7 @@ impl AsyncGpuPipelineBackend {
                                             for op in ops.drain(..) {
                                                 let prev_emitted_op =
                                                     split_data.last_sent_op_seq();
+                                                let _traced = viberden_frame_trace::labelled(viberden_frame_trace::Kind::Op, op.kind_name());
                                                 let mut forward_err: Option<(GpuExecError, &'static str)> = None;
                                                 match op {
                                                     BackOp::DmaCopy {
@@ -11950,6 +11969,7 @@ impl AsyncGpuPipelineBackend {
                                 }
                                 ops.clear();
                                 let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));
+                                viberden_frame_trace::point(viberden_frame_trace::Kind::DataBatchEnd, end_seq);
                                 let _ = image_tx.send(ImageStageMsg::BatchEnd { end_seq });
                             }
                             BackStageMsg::GpuVisibleForRange {
@@ -12165,6 +12185,7 @@ impl AsyncGpuPipelineBackend {
                                 Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
                             }
                         }
+                        let _idle = viberden_frame_trace::span(viberden_frame_trace::Kind::Idle, 0);
                         back_rx.recv().ok()
                     };
 
@@ -12274,6 +12295,10 @@ impl AsyncGpuPipelineBackend {
                                                     blit2d_ns: 0,
                                                 };
                                                 for op in ops.drain(..) {
+                                                    let _traced = viberden_frame_trace::labelled(
+                                                        viberden_frame_trace::Kind::Op,
+                                                        op.kind_name(),
+                                                    );
                                                     if let Err(err) = back_exec.execute_op(
                                                         op,
                                                         &mut bus,
@@ -12343,6 +12368,10 @@ impl AsyncGpuPipelineBackend {
                                 }
                                 ops.clear();
                                 let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));
+                                viberden_frame_trace::point(
+                                    viberden_frame_trace::Kind::BackBatchEnd,
+                                    end_seq,
+                                );
                                 back_progress.advance_to(end_seq);
                                 // A full queue needs no message: the front looks after each one.
                                 if back_progress.take_told() {
@@ -12930,9 +12959,18 @@ impl AsyncGpuPipelineBackend {
                         }
                     };
 
-                while let Ok(msg) = front_rx.recv() {
+                let mut submits_taken = 0_u64;
+                while let Ok(msg) = {
+                    let _idle = viberden_frame_trace::span(viberden_frame_trace::Kind::Idle, 0);
+                    front_rx.recv()
+                } {
                     match msg {
                         PullerMsg::Submit(job) => {
+                            viberden_frame_trace::point(
+                                viberden_frame_trace::Kind::FrontTake,
+                                submits_taken,
+                            );
+                            submits_taken = submits_taken.wrapping_add(1);
                             let setup_res: Result<(), NvResult> = if front_executors
                                 .contains_key(&job.channel_fd)
                             {
@@ -13073,6 +13111,10 @@ impl AsyncGpuPipelineBackend {
                                         front_land_requests: 0,
                                     };
                                     let (front_error, front_stats, front_diag) = {
+                                        viberden_frame_trace::point(
+                                            viberden_frame_trace::Kind::FrontSubmit,
+                                            seq,
+                                        );
                                         let mut sink = QueuedBackOpSink::new(
                                             &mut bridge,
                                             &mut pools,
@@ -13344,6 +13386,7 @@ impl AsyncGpuPipelineBackend {
             image_thread,
             pending_resume,
             resume_queue_full_retries,
+            submits_handed: 0,
         })
     }
 }
@@ -13378,6 +13421,9 @@ impl NvGpuChannelBackend for AsyncGpuPipelineBackend {
         let Some(ref tx) = self.front_tx else {
             return NvResult::InvalidState;
         };
+        // The queue keeps the order of these calls, so the taker counts the same numbers.
+        viberden_frame_trace::point(viberden_frame_trace::Kind::GuestSubmit, self.submits_handed);
+        self.submits_handed = self.submits_handed.wrapping_add(1);
         if tx.send(PullerMsg::Submit(Box::new(job))).is_ok() {
             NvResult::Success
         } else {
@@ -23745,6 +23791,19 @@ fn log_run_stop_with_swapchain(
         }
     }
     let mut write_res = writer.write_config_line(&line);
+    // The reason is in the log before anything waits for the trace's files, and nobody who logs
+    // meanwhile waits for them either.
+    drop(writer);
+    viberden_frame_trace::finish();
+    let Ok(mut writer) = log_arc.lock() else {
+        return;
+    };
+    if let Some(trace_line) = crate::frame_trace::word_stop(
+        viberden_frame_trace::stats(),
+        viberden_frame_trace::first_write_error(),
+    ) {
+        write_res = write_res.and_then(|()| writer.write_config_line(&trace_line));
+    }
     if write_res.is_ok()
         && let Some(report) = report
     {
@@ -24125,6 +24184,7 @@ fn finish_run_session_artifacts(
             summary.build_benchmark_clean,
         );
         apply_frame_stream_benchmark_gate(&mut health, args.log.frame_tcp.is_some());
+        crate::frame_trace::gate_benchmark(&mut health, viberden_frame_trace::armed().is_some());
         if health.exit_marker == Some(ExitMarker::Unclean) {
             writer.record_critical_error("stop", &stop_reason_label(summary.report.stop_reason))?;
             write_unclean_crash_diagnostics(&mut writer, summary)?;
@@ -24594,6 +24654,11 @@ fn open_run_session_log(
         ctx.vk_validation,
     )?;
     writer.write_pl_shared_font(ctx.meta.font_source(args))?;
+    if let (Some(config), Some(trace_run)) =
+        (viberden_frame_trace::armed(), viberden_frame_trace::run())
+    {
+        writer.write_config_line(&crate::frame_trace::word_header(config, trace_run))?;
+    }
     if let Some(firmware) = &ctx.meta.firmware {
         writer.write_config_line(&format!("[Log] firmware: {firmware:?}"))?;
     }
@@ -24749,6 +24814,7 @@ fn spawn_run_control_server(
     selection: viberden_policy::LogSelection,
     build_info: &viberden_build_info::BuildIdentity,
     vk_validation: bool,
+    frame_trace_armed: bool,
     live_log: Option<Arc<Mutex<SessionLogWriter>>>,
 ) -> Result<Option<ActiveControlServer>, String> {
     let Some(pipe_path) = args.log.control_pipe.as_deref() else {
@@ -24761,7 +24827,8 @@ fn spawn_run_control_server(
         build_info.is_benchmark_clean()
             && !vk_validation
             && selection.benchmark_valid()
-            && args.log.frame_tcp.is_none(),
+            && args.log.frame_tcp.is_none()
+            && !frame_trace_armed,
         Ordering::Release,
     );
     live.log_tail_attached
@@ -25444,6 +25511,7 @@ fn run_guest_image_with_meta(
         selection,
         build_info,
         vk_validation,
+        viberden_frame_trace::armed().is_some(),
         args.log
             .log_file
             .is_some()
@@ -33783,6 +33851,7 @@ mod tests {
                 sel,
                 build,
                 vk_val,
+                false,
                 None,
             )
             .unwrap()
@@ -36197,12 +36266,48 @@ mod tests {
             sel,
             &clean_build,
             false,
+            false,
             None,
         )
         .unwrap()
         .unwrap();
         assert!(!active.live.benchmark_valid.load(Ordering::Acquire));
         active.server.shutdown();
+
+        // 4. And an armed frame trace alone: every event in its window costs the run time.
+        for (trace_armed, pipe_tag) in [(false, "clean"), (true, "trace")] {
+            let pipe_path = if cfg!(windows) {
+                PathBuf::from(format!(
+                    r"\\.\pipe\viberden-w20b-{pipe_tag}-{}",
+                    std::process::id()
+                ))
+            } else {
+                tmp.0.join(format!("ctrl-{pipe_tag}.sock"))
+            };
+            let args_ctrl = RunArgs {
+                log: crate::args::RunLogArgs {
+                    control_pipe: Some(pipe_path),
+                    ..crate::args::RunLogArgs::default()
+                },
+                ..args_ctrl_stream.clone()
+            };
+            let mut active = super::spawn_run_control_server(
+                &args_ctrl,
+                &resolved,
+                sel,
+                &clean_build,
+                false,
+                trace_armed,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                active.live.benchmark_valid.load(Ordering::Acquire),
+                !trace_armed
+            );
+            active.server.shutdown();
+        }
     }
 
     #[expect(

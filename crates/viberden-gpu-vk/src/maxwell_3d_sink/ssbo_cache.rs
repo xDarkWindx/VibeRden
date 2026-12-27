@@ -5200,6 +5200,19 @@ mod joined_window_tests {
     }
 
     #[test]
+    fn a_buffer_that_needs_half_a_window_starts_its_own() {
+        for (needed, start) in [(8 * MIB - 4, 0), (8 * MIB, MIB)] {
+            let mut bus = FlatBus::new(20);
+            let mut cache = SsboContentCache::default();
+            let reach = BindingReach::declared(needed, None);
+            let _ = cache
+                .get_or_probe_for_access(VA + MIB, reach, 256, false, None, None, &mut bus)
+                .unwrap();
+            assert_eq!(windows(&cache), [(start, 16 * MIB)]);
+        }
+    }
+
+    #[test]
     fn a_buffer_that_cannot_be_watched_is_read_once() {
         let mut bus = FlatBus::new(4);
         bus.ram[0x100] = 7;

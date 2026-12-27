@@ -56,7 +56,8 @@ pub use device_policy::{
 pub use fermi_2d_sink::{VkFermi2dSink, VkFermi2dSinkConfig};
 pub use headless::{HeadlessRenderSummary, RenderedFrame, VkHeadlessRenderer};
 pub use kepler_compute_sink::{
-    ComputePerfSnapshot, VkKeplerComputeSink, VkKeplerComputeSinkConfig,
+    ComputeImageContext, ComputeImageContextPerf, ComputePerfSnapshot, VkKeplerComputeSink,
+    VkKeplerComputeSinkConfig,
 };
 pub use maxwell_3d::{
     AsyncPipelineCompileMode, Maxwell3dClearColor, Maxwell3dDeviceLimits, Maxwell3dDrawDesc,
@@ -74,12 +75,14 @@ pub use maxwell_3d_pool::{
     ShaderBuildSnapshot, VramUsageCounters, VramUsageSnapshot,
 };
 pub use maxwell_3d_sink::{
-    CPU_READ, CbufCacheDiag, EarlySsboBatchLandCallback, EarlySsboLandCallback, EarlySsboLandItem,
-    EarlySsboLandSpans, LandedSsbo, ZPassNarrowReason,
-    LandedSsbos, MAX_ASTC_DECODED_SURFACE_BYTES,
-    MAX_SHADER_CODE_BYTES, QueuedFrame, ShaderDumpTarget, VkMaxwell3dLandHandle,
-    VkMaxwell3dPresentHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
-    VkMaxwell3dWindowPresentConfig, fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d,
+    CPU_READ, CbufCacheDiag, DataOpSeqGuard, EarlySsboBatchLandCallback, EarlySsboLandCallback,
+    EarlySsboLandItem, EarlySsboLandSpans, ImageOp, ImageOpSeqGuard, ImageWritesInFlight,
+    SharedImageWrites,
+    LandedSsbo, LandedSsbos, MAX_ASTC_DECODED_SURFACE_BYTES, MAX_SHADER_CODE_BYTES, QueuedFrame,
+    ShaderDumpTarget, SplitDataStage, SplitImageStage, UndoJournal, UndoJournalDiag,
+    VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
+    VkMaxwell3dWindowPresentConfig, ZPassNarrowReason, enter_data_op_seq, enter_image_op_seq,
+    fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d,
     map_maxwell_blend_factor, map_maxwell_blend_op, map_maxwell_compare_op, map_maxwell_cull_face,
     map_maxwell_front_face, map_maxwell_rt_format, map_maxwell_stencil_op, map_maxwell_topology,
     map_maxwell_vertex_format, map_maxwell_vertex_layout, map_maxwell_viewport,

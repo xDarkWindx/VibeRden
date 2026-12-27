@@ -329,6 +329,20 @@ pub trait KeplerComputeSink {
             op: "list_indirect_read_slots",
         })
     }
+
+    /// Optional hook for split `DataStage || ImageStage` sinks to defer a QMD semaphore release
+    /// onto `ImageStage` in stream order after the compute dispatch. Returns `Ok(true)` when
+    /// deferred, `Ok(false)` to execute synchronously on `bus`.
+    fn defer_compute_semaphore_release(
+        &mut self,
+        _addr: GpuVAddr,
+        _payload: u32,
+        _is_add: bool,
+        _waiters: &AcquireWaiters,
+        _bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        Ok(false)
+    }
 }
 
 /// Default fail-closed compute sink used when no compute backend is attached.
@@ -1711,8 +1725,24 @@ impl MaxwellComputeEngine {
                 }
                 true
             },
-            |(bus_ref, _, _), dest_addr, payload, is_add| {
+            |(bus_ref, sink_ref, fatal_err), dest_addr, payload, is_add| {
                 let va = GpuVAddr::new(dest_addr);
+                match sink_ref.defer_compute_semaphore_release(
+                    va,
+                    payload,
+                    is_add,
+                    &self.waiters,
+                    *bus_ref,
+                ) {
+                    Ok(true) => return true,
+                    Ok(false) => {}
+                    Err(err) => {
+                        if fatal_err.is_none() {
+                            *fatal_err = Some(err);
+                        }
+                        return false;
+                    }
+                }
                 let word = if is_add {
                     let mut cur_bytes = [0_u8; 4];
                     if bus_ref.read_gpu(va, &mut cur_bytes).is_err() {

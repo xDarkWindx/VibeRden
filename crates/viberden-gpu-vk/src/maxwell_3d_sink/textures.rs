@@ -1511,7 +1511,7 @@ pub(super) fn resolve_tic_texture(
             normalized_coords: tic.normalized_coords,
             sample_grid,
             guest_range: None,
-            guest_ranges: Arc::from([]),
+            guest_ranges: super::tic::empty_gpu_va_ranges(),
             content_id: 0,
             pixels: Arc::from([]),
             astc_gpu_block_dims: None,

@@ -613,11 +613,13 @@ impl Maxwell3dVkSession {
                 // SAFETY: `vk_buf` and `stg.buffer` are live and all copy ranges are bounds-checked.
                 unsafe { dev.cmd_copy_buffer(cb, vk_buf, stg.buffer, &regions) };
                 self.pending_reads.copy_buffer(cid);
+                let applied_overlay_patch_seq = self.last_applied_overlay_patch_seq();
                 let early = PendingEagerSsboReadback {
                     plan,
                     // Known once it is submitted.
                     fence: u64::MAX,
                     staging: stg,
+                    applied_overlay_patch_seq,
                     refused: false,
                 };
                 staged_eager.push((cid, early));

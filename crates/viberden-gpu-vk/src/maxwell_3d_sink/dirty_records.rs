@@ -68,6 +68,8 @@ pub(super) struct OverlayRuns {
     data: Vec<u8>,
     /// `(rel_off, data_off, len)` in chronological write order.
     runs: Vec<(u64, u32, u32)>,
+    /// Parallel `DataStage` command `op_seq` (`0` for guest CPU overlays).
+    start_ops: Vec<u64>,
 }
 
 impl OverlayRuns {
@@ -89,7 +91,7 @@ impl OverlayRuns {
     /// Clips all stored runs to `spans`.
     pub(super) fn on_spans(&self, spans: &[(u64, u64)]) -> Self {
         let mut kept = Self::default();
-        for (offset, bytes) in self.iter() {
+        for (offset, bytes, start_op) in self.iter_with_op() {
             let end = offset.saturating_add(bytes.len() as u64);
             let there = spans::within(&[(offset, end)], spans);
             for (start, end) in there {
@@ -98,7 +100,7 @@ impl OverlayRuns {
                     usize::try_from(end.saturating_sub(offset)),
                 ) && let Some(slice) = bytes.get(from..to)
                 {
-                    let _ = kept.push(start, slice);
+                    let _ = kept.push_with_op(start, slice, start_op);
                 }
             }
         }
@@ -124,10 +126,34 @@ impl OverlayRuns {
         })
     }
 
+    #[inline]
+    pub(super) fn iter_with_op(&self) -> impl Iterator<Item = (u64, &[u8], u64)> + '_ {
+        self.runs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(off, d_off, len))| {
+                let start = d_off as usize;
+                let end = start.saturating_add(len as usize);
+                let op = self.start_ops.get(idx).copied().unwrap_or(0);
+                self.data.get(start..end).map(|bytes| (off, bytes, op))
+            })
+    }
+
     /// Coalesces a sequential tail append or exact-range overwrite within the last 4 runs
     /// (stopping at any newer overlapping run so write order is never reordered).
     /// Returns `true` if `bytes` was absorbed into an existing run.
+    #[cfg(test)]
     pub(super) fn try_coalesce(&mut self, rel_off: u64, bytes: &[u8], max_coalesced: usize) -> bool {
+        self.try_coalesce_with_op(rel_off, bytes, 0, max_coalesced)
+    }
+
+    pub(super) fn try_coalesce_with_op(
+        &mut self,
+        rel_off: u64,
+        bytes: &[u8],
+        start_op: u64,
+        max_coalesced: usize,
+    ) -> bool {
         let len_u32 = match u32::try_from(bytes.len()) {
             Ok(v) => v,
             Err(_) => return false,
@@ -142,14 +168,16 @@ impl OverlayRuns {
             let prev_data_start = prev_data_off as usize;
             let prev_data_end = prev_data_start.saturating_add(prev_len_usize);
             let prev_end = prev_off.saturating_add(u64::from(prev_len));
-            if prev_off == rel_off && prev_len == len_u32 {
+            let prev_op = self.start_ops.get(rev_idx).copied().unwrap_or(0);
+            if prev_op == start_op && prev_off == rel_off && prev_len == len_u32 {
                 if let Some(dst) = self.data.get_mut(prev_data_start..prev_data_end) {
                     dst.copy_from_slice(bytes);
                     return true;
                 }
                 return false;
             }
-            if rev_idx == run_count.saturating_sub(1)
+            if prev_op == start_op
+                && rev_idx == run_count.saturating_sub(1)
                 && prev_end == rel_off
                 && prev_data_end == data_len
                 && prev_len_usize.saturating_add(bytes.len()) <= max_coalesced
@@ -161,7 +189,8 @@ impl OverlayRuns {
                 }
                 return true;
             }
-            if prev_end == rel_off
+            if prev_op == start_op
+                && prev_end == rel_off
                 && prev_len_usize <= 256
                 && prev_len_usize.saturating_add(bytes.len()) <= max_coalesced
                 && data_len
@@ -188,6 +217,10 @@ impl OverlayRuns {
 
     /// Appends a new run without coalescing. Returns `false` if offsets/lengths exceed `u32`.
     pub(super) fn push(&mut self, rel_off: u64, bytes: &[u8]) -> bool {
+        self.push_with_op(rel_off, bytes, 0)
+    }
+
+    pub(super) fn push_with_op(&mut self, rel_off: u64, bytes: &[u8], start_op: u64) -> bool {
         let Ok(d_off) = u32::try_from(self.data.len()) else {
             return false;
         };
@@ -196,6 +229,7 @@ impl OverlayRuns {
         };
         self.data.extend_from_slice(bytes);
         self.runs.push((rel_off, d_off, len));
+        self.start_ops.push(start_op);
         true
     }
 
@@ -207,23 +241,24 @@ impl OverlayRuns {
         let mut kept = Self {
             data: Vec::with_capacity(self.data.len()),
             runs: Vec::with_capacity(self.runs.len()),
+            start_ops: Vec::with_capacity(self.start_ops.len()),
         };
-        for (off, bytes) in self.iter() {
+        for (off, bytes, start_op) in self.iter_with_op() {
             let overlay_end = off.saturating_add(bytes.len() as u64);
             if overlay_end <= start || off >= end {
-                let _ = kept.push(off, bytes);
+                let _ = kept.push_with_op(off, bytes, start_op);
                 continue;
             }
             if overlay_end > end {
                 let from = usize::try_from(end.saturating_sub(off)).unwrap_or(usize::MAX);
                 if let Some(tail) = bytes.get(from..) {
-                    let _ = kept.push(end, tail);
+                    let _ = kept.push_with_op(end, tail, start_op);
                 }
             }
             if off < start {
                 let to = usize::try_from(start.saturating_sub(off)).unwrap_or(0);
                 if let Some(head) = bytes.get(..to) {
-                    let _ = kept.push(off, head);
+                    let _ = kept.push_with_op(off, head, start_op);
                 }
             }
         }
@@ -238,13 +273,17 @@ impl OverlayRuns {
         let base = self.data.len();
         self.data.extend_from_slice(&other.data);
         self.runs.reserve(other.runs.len());
-        for &(off, d_off, len) in &other.runs {
+        self.start_ops.reserve(other.runs.len());
+        for (idx, &(off, d_off, len)) in other.runs.iter().enumerate() {
             if let Ok(new_d_off) = u32::try_from(base.saturating_add(d_off as usize)) {
                 self.runs.push((off, new_d_off, len));
+                self.start_ops
+                    .push(other.start_ops.get(idx).copied().unwrap_or(0));
             }
         }
         other.data.clear();
         other.runs.clear();
+        other.start_ops.clear();
     }
 
     /// Converts all runs into owned `(rel_off, Vec<u8>)` pairs for worker patch delivery.
@@ -291,6 +330,10 @@ pub(super) struct DirtySsboRecord {
     pub(super) in_flight_overlays: VecDeque<(u64, OverlayRuns)>,
     /// Landings that took a part of it since the last write.
     parts_taken: u32,
+    /// Frame index when the GPU last registered a write on this record.
+    pub(super) written_frame: u64,
+    /// Number of CPU write overlays absorbed since the last GPU write on this record.
+    pub(super) overlay_hit_count: u32,
     /// `true` while `HostMemory` tracks the full 4 KiB page for this ZPass report owner.
     pub(super) whole_page_registered: bool,
     /// `true` while every registered write overlapping this record had a proven bounded extent.
@@ -343,6 +386,8 @@ impl DirtySsboRecord {
             pending_overlays: OverlayRuns::default(),
             in_flight_overlays: VecDeque::new(),
             parts_taken: 0,
+            written_frame: 0,
+            overlay_hit_count: 0,
             whole_page_registered: false,
             write_bounded: true,
             first_op_seq: 0,
@@ -650,6 +695,8 @@ impl DirtySsboRecord {
         );
         part.block_overlays = self.block_overlays;
         part.parts_taken = self.parts_taken;
+        part.written_frame = self.written_frame;
+        part.overlay_hit_count = self.overlay_hit_count;
         part.write_bounded = self.write_bounded;
         part.first_op_seq = self.first_op_seq;
         part.last_op_seq = Arc::new(AtomicU64::new(self.last_op_seq()));
@@ -695,6 +742,96 @@ impl DirtySsboRecord {
     #[inline]
     pub(super) fn has_undelivered_overlays(&self) -> bool {
         !self.pending_overlays.is_empty() || !self.in_flight_overlays.is_empty()
+    }
+
+    /// Returns sorted disjoint `[start, end)` spans covered by CPU overlays that were NOT yet
+    /// applied to the GPU buffer when `applied_overlay_patch_seq` was captured (all pending
+    /// overlays plus in-flight overlays with `patch_seq > applied_overlay_patch_seq`).
+    /// Classifies undelivered overlays at landing position `cutoff_op_seq` (`P`) per
+    /// `docs/architecture.md` §5.4 Rule 3:
+    /// - `discard_le_unapplied`: unapplied overlays (`pending` or `in_flight` with
+    ///   `patch_seq > applied_overlay_patch_seq`) with `start_op <= P` (GPU bytes dropped; RAM
+    ///   already holds the newer value).
+    /// - `gt_only`: overlays with `start_op > P` not already covered by `discard_le_unapplied`
+    ///   (GPU bytes routed into `UndoJournal::patch_first_after(P, ...)` instead of RAM).
+    pub(super) fn classify_overlays_at(
+        &self,
+        applied_overlay_patch_seq: u64,
+        cutoff_op_seq: Option<u64>,
+    ) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+        if !self.has_undelivered_overlays() {
+            return (Vec::new(), Vec::new());
+        }
+        let Some(cutoff) = cutoff_op_seq else {
+            return (self.unapplied_overlay_spans(applied_overlay_patch_seq), Vec::new());
+        };
+        let mut raw_le = Vec::new();
+        let mut raw_gt = Vec::new();
+        for (off, bytes, start_op) in self.pending_overlays.iter_with_op() {
+            if bytes.is_empty() {
+                continue;
+            }
+            let span = (off, off.saturating_add(bytes.len() as u64));
+            if start_op > cutoff {
+                raw_gt.push(span);
+            } else {
+                raw_le.push(span);
+            }
+        }
+        for (patch_seq, runs) in &self.in_flight_overlays {
+            let applied = *patch_seq <= applied_overlay_patch_seq;
+            for (off, bytes, start_op) in runs.iter_with_op() {
+                if bytes.is_empty() {
+                    continue;
+                }
+                let span = (off, off.saturating_add(bytes.len() as u64));
+                if start_op > cutoff {
+                    raw_gt.push(span);
+                } else if !applied {
+                    raw_le.push(span);
+                }
+            }
+        }
+        let mut merged_le = Vec::with_capacity(raw_le.len());
+        if !raw_le.is_empty() {
+            spans::merge(&mut merged_le, &raw_le);
+        }
+        let mut merged_gt = Vec::with_capacity(raw_gt.len());
+        if !raw_gt.is_empty() {
+            spans::merge(&mut merged_gt, &raw_gt);
+            if !merged_le.is_empty() {
+                merged_gt = spans::without(&merged_gt, &merged_le);
+            }
+        }
+        (merged_le, merged_gt)
+    }
+
+    pub(super) fn unapplied_overlay_spans(&self, applied_overlay_patch_seq: u64) -> Vec<(u64, u64)> {
+        if !self.has_undelivered_overlays() {
+            return Vec::new();
+        }
+        let mut raw = Vec::new();
+        for (off, bytes) in self.pending_overlays.iter() {
+            if !bytes.is_empty() {
+                raw.push((off, off.saturating_add(bytes.len() as u64)));
+            }
+        }
+        for (patch_seq, runs) in &self.in_flight_overlays {
+            if *patch_seq <= applied_overlay_patch_seq {
+                continue;
+            }
+            for (off, bytes) in runs.iter() {
+                if !bytes.is_empty() {
+                    raw.push((off, off.saturating_add(bytes.len() as u64)));
+                }
+            }
+        }
+        if raw.is_empty() {
+            return raw;
+        }
+        let mut merged = Vec::with_capacity(raw.len());
+        spans::merge(&mut merged, &raw);
+        merged
     }
 
     /// Returns `true` when any un-taken or in-flight CPU overlay overlaps `[start, end)`.
@@ -869,6 +1006,13 @@ impl DirtySsboRecord {
             self.write_seq = write_seq;
         }
         self.parts_taken = 0;
+        self.overlay_hit_count = 0;
+    }
+
+    /// The GPU wrote to it again during `frame_seq`.
+    pub(super) const fn written_again_at(&mut self, write_seq: u64, frame_seq: u64) {
+        self.written_again(write_seq);
+        self.written_frame = frame_seq;
     }
 
     /// Extends `exact_dirty_spans` in place for a whole-page-registered report without computing
@@ -1758,7 +1902,11 @@ mod tests {
         };
         let index = write(&[(0, 5 * LARGE, LARGE), (LARGE, 9 * LARGE, 2 * LARGE)]);
         let part = [(LARGE, 2 * LARGE)];
-        let (base, segments) = index.begin_early_land(7, 1, &part, &part).unwrap();
+        let crate::maxwell_3d_sink::dirty_ssbo::EarlyLandTarget {
+            entry_base: base,
+            phys_segments: segments,
+            ..
+        } = index.begin_early_land(7, 1, &part, &part).unwrap();
         assert_eq!(
             (base, &segments[..]),
             (0x10_0000, &[(LARGE, 9 * LARGE, LARGE)][..])

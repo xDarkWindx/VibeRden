@@ -133,8 +133,15 @@ pub(super) fn mapped_parts(
     Some(parts)
 }
 
-const MAX_PHYS_RANGE_CACHE_ENTRIES: usize = 16_384;
-const PHYS_RANGE_MRU_SLOTS: usize = 4;
+const MAX_PHYS_RANGE_CACHE_ENTRIES: usize = 65_536;
+const PHYS_RANGE_L1_SLOTS: usize = 16;
+const PHYS_RANGE_L1_MASK: usize = PHYS_RANGE_L1_SLOTS - 1;
+const PHYS_RANGE_HIT_FLUSH_MASK: u64 = 255;
+
+#[inline]
+const fn phys_range_l1_idx(va: u64, len: u64) -> usize {
+    (((va >> 12) ^ (len >> 12) ^ (va >> 20)) as usize) & PHYS_RANGE_L1_MASK
+}
 
 pub(super) type PhysRangeList = Arc<[(u64, u64)]>;
 
@@ -143,7 +150,8 @@ pub(super) struct PhysRangeCache {
     gmmu_gen: Option<u64>,
     host_epoch: Option<u64>,
     entries: FxHashMap<(u64, u64), PhysRangeList>,
-    mru: [Option<((u64, u64), PhysRangeList)>; PHYS_RANGE_MRU_SLOTS],
+    l1: [Option<((u64, u64), PhysRangeList)>; PHYS_RANGE_L1_SLOTS],
+    local_hits: u64,
     untracked_scratch: PhysRangeList,
     scratch_inval_vas: Vec<(u64, u64)>,
     scratch_inval_phys: Vec<(u64, u64)>,
@@ -154,12 +162,36 @@ pub(super) struct PhysRangeCache {
     perf: Option<Arc<Vk3dPerfAtomics>>,
 }
 
+impl Drop for PhysRangeCache {
+    fn drop(&mut self) {
+        self.flush_local_hits();
+    }
+}
+
 impl PhysRangeCache {
-    pub(super) fn with_perf(perf: Arc<Vk3dPerfAtomics>) -> Self {
-        Self {
-            perf: Some(perf),
-            ..Self::default()
+    #[inline]
+    fn flush_local_hits(&mut self) {
+        let pending = self.local_hits;
+        if pending != 0 {
+            self.local_hits = 0;
+            if let Some(perf) = &self.perf {
+                perf.phys_range_hits.fetch_add(pending, Ordering::Relaxed);
+            }
         }
+    }
+
+    #[inline]
+    fn record_hit(&mut self) {
+        self.local_hits = self.local_hits.wrapping_add(1);
+        if (self.local_hits & PHYS_RANGE_HIT_FLUSH_MASK) == 0 {
+            self.flush_local_hits();
+        }
+    }
+
+    pub(super) fn with_perf(perf: Arc<Vk3dPerfAtomics>) -> Self {
+        let mut cache = Self::default();
+        cache.perf = Some(perf);
+        cache
     }
 
     /// Physical ranges of a block-linear surface, without the other slices of its volume.
@@ -215,6 +247,7 @@ impl PhysRangeCache {
     fn sync_epochs(&mut self, bus: &dyn GpuMemoryBus) -> (Option<u64>, Option<u64>) {
         let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
         if self.gmmu_gen != cur_gmmu || self.host_epoch != cur_host {
+            self.flush_local_hits();
             let mut incrementally_retained = false;
             if let Some(prev_gmmu) = self.gmmu_gen
                 && !self.entries.is_empty()
@@ -247,7 +280,7 @@ impl PhysRangeCache {
                         };
                         self.entries
                             .retain(|&(va, entry_len), phys| !invalidated(va, entry_len, phys));
-                        for slot in &mut self.mru {
+                        for slot in &mut self.l1 {
                             if slot
                                 .as_ref()
                                 .is_some_and(|((va, entry_len), phys)| invalidated(*va, *entry_len, phys))
@@ -260,7 +293,7 @@ impl PhysRangeCache {
                             !va_range_overlaps_any(va, entry_len, &inval_vas)
                                 && !phys_len_ranges_overlap_end_ranges(phys, &inval_phys)
                         });
-                        for slot in &mut self.mru {
+                        for slot in &mut self.l1 {
                             if slot.as_ref().is_some_and(|((va, entry_len), phys)| {
                                 va_range_overlaps_any(*va, *entry_len, &inval_vas)
                                     || phys_len_ranges_overlap_end_ranges(phys, &inval_phys)
@@ -281,7 +314,7 @@ impl PhysRangeCache {
                     perf.phys_range_clears.fetch_add(1, Ordering::Relaxed);
                 }
                 self.entries.clear();
-                self.mru = [const { None }; PHYS_RANGE_MRU_SLOTS];
+                self.l1 = [const { None }; PHYS_RANGE_L1_SLOTS];
             }
             self.gmmu_gen = cur_gmmu;
             self.host_epoch = cur_host;
@@ -289,10 +322,10 @@ impl PhysRangeCache {
         (cur_gmmu, cur_host)
     }
 
-    fn insert_mru(&mut self, key: (u64, u64), list: PhysRangeList) {
-        self.mru.rotate_right(1);
-        if let Some(first) = self.mru.first_mut() {
-            *first = Some((key, list));
+    #[inline]
+    fn insert_l1(&mut self, idx: usize, key: (u64, u64), list: PhysRangeList) {
+        if let Some(slot) = self.l1.get_mut(idx) {
+            *slot = Some((key, list));
         }
     }
 
@@ -304,49 +337,27 @@ impl PhysRangeCache {
     ) -> Result<&[(u64, u64)], GpuExecError> {
         let (cur_gmmu, cur_host) = self.sync_epochs(bus);
         let key = (gpu_va.get(), len.get());
+        let idx = phys_range_l1_idx(key.0, key.1);
         if self
-            .mru
-            .first()
+            .l1
+            .get(idx)
             .and_then(Option::as_ref)
             .is_some_and(|(k, _)| *k == key)
         {
-            if let Some(perf) = &self.perf {
-                perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
-            }
+            self.record_hit();
             return Ok(self
-                .mru
-                .first()
-                .and_then(Option::as_ref)
-                .map_or(&[], |(_, a)| a.as_ref()));
-        }
-        if let Some(pos) = self
-            .mru
-            .iter()
-            .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key))
-        {
-            if pos > 0
-                && let Some(prefix) = self.mru.get_mut(..=pos)
-            {
-                prefix.rotate_right(1);
-            }
-            if let Some(perf) = &self.perf {
-                perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
-            }
-            return Ok(self
-                .mru
-                .first()
+                .l1
+                .get(idx)
                 .and_then(Option::as_ref)
                 .map_or(&[], |(_, a)| a.as_ref()));
         }
         let map_hit = self.entries.get(&key).map(Arc::clone);
         if let Some(cloned) = map_hit {
-            self.insert_mru(key, cloned);
-            if let Some(perf) = &self.perf {
-                perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
-            }
+            self.insert_l1(idx, key, cloned);
+            self.record_hit();
             return Ok(self
-                .mru
-                .first()
+                .l1
+                .get(idx)
                 .and_then(Option::as_ref)
                 .map_or(&[], |(_, a)| a.as_ref()));
         }
@@ -361,17 +372,17 @@ impl PhysRangeCache {
                     perf.phys_range_clears.fetch_add(1, Ordering::Relaxed);
                 }
                 self.entries.clear();
-                self.mru = [const { None }; PHYS_RANGE_MRU_SLOTS];
+                self.l1 = [const { None }; PHYS_RANGE_L1_SLOTS];
             }
             self.entries.insert(key, Arc::clone(&arc));
-            self.insert_mru(key, arc);
+            self.insert_l1(idx, key, arc);
             if let Some(perf) = &self.perf {
                 perf.phys_range_misses.fetch_add(1, Ordering::Relaxed);
                 Vk3dPerfAtomics::add_ns_opt(&perf.phys_range_ns, t0);
             }
             Ok(self
-                .mru
-                .first()
+                .l1
+                .get(idx)
                 .and_then(Option::as_ref)
                 .map_or(&[], |(_, a)| a.as_ref()))
         } else {
@@ -392,37 +403,18 @@ impl PhysRangeCache {
     ) -> Result<Arc<[(u64, u64)]>, GpuExecError> {
         let (cur_gmmu, cur_host) = self.sync_epochs(bus);
         let key = (gpu_va.get(), len.get());
-        if let Some(Some((k, cached))) = self.mru.first()
+        let idx = phys_range_l1_idx(key.0, key.1);
+        if let Some(Some((k, cached))) = self.l1.get(idx)
             && *k == key
         {
-            if let Some(perf) = &self.perf {
-                perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
-            }
-            return Ok(Arc::clone(cached));
-        }
-        if let Some(pos) = self
-            .mru
-            .iter()
-            .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key))
-        {
-            if pos > 0
-                && let Some(prefix) = self.mru.get_mut(..=pos)
-            {
-                prefix.rotate_right(1);
-            }
-            if let Some(Some((_, cached))) = self.mru.first() {
-                if let Some(perf) = &self.perf {
-                    perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
-                }
-                return Ok(Arc::clone(cached));
-            }
+            let arc = Arc::clone(cached);
+            self.record_hit();
+            return Ok(arc);
         }
         if let Some(cached) = self.entries.get(&key) {
             let arc = Arc::clone(cached);
-            self.insert_mru(key, Arc::clone(&arc));
-            if let Some(perf) = &self.perf {
-                perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
-            }
+            self.insert_l1(idx, key, Arc::clone(&arc));
+            self.record_hit();
             return Ok(arc);
         }
         let t0 = self.perf.as_ref().and_then(|p| p.start_timer());
@@ -436,10 +428,10 @@ impl PhysRangeCache {
                     perf.phys_range_clears.fetch_add(1, Ordering::Relaxed);
                 }
                 self.entries.clear();
-                self.mru = [const { None }; PHYS_RANGE_MRU_SLOTS];
+                self.l1 = [const { None }; PHYS_RANGE_L1_SLOTS];
             }
             self.entries.insert(key, Arc::clone(&arc));
-            self.insert_mru(key, Arc::clone(&arc));
+            self.insert_l1(idx, key, Arc::clone(&arc));
         }
         if let Some(perf) = &self.perf {
             perf.phys_range_misses.fetch_add(1, Ordering::Relaxed);
@@ -731,5 +723,41 @@ mod tests {
         let r3 = cache.resolve(va, len, &bus).expect("resolve after slice");
         assert_eq!(&*r3, &[(0x20_2000, 0x1000)]);
         assert_eq!(bus.resolve_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn l1_hits_invalidation_and_batched_perf_counter_flush_on_drop() {
+        let perf = Arc::new(Vk3dPerfAtomics::default());
+        let mut bus = TestRangeBus {
+            gmmu: 1,
+            resolve_calls: AtomicUsize::new(0),
+            inval_vas: Vec::new(),
+            inval_phys: Vec::new(),
+        };
+        let va = GpuVAddr::new(0x4000);
+        let len = ByteLen::new(0x1000);
+        {
+            let mut cache = PhysRangeCache::with_perf(Arc::clone(&perf));
+            let _ = cache.resolve_slice(va, len, &bus).expect("miss");
+            for _ in 0..300 {
+                let slice = cache.resolve_slice(va, len, &bus).expect("l1 hit");
+                assert_eq!(slice, &[(0x10_4000, 0x1000)]);
+            }
+            assert_eq!(bus.resolve_calls.load(Ordering::Relaxed), 1);
+            // Only the 256-hit batch should have flushed before epoch change or drop.
+            assert_eq!(perf.phys_range_hits.load(Ordering::Relaxed), 256);
+
+            // Invalidation clears L1 slot and flushes pending hits.
+            bus.gmmu = 2;
+            bus.inval_vas.push((0x4000, 0x5000));
+            let _ = cache.resolve_slice(va, len, &bus).expect("post-inval");
+            assert_eq!(bus.resolve_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(perf.phys_range_hits.load(Ordering::Relaxed), 300);
+
+            for _ in 0..5 {
+                let _ = cache.resolve_slice(va, len, &bus).expect("post-inval hit");
+            }
+        }
+        assert_eq!(perf.phys_range_hits.load(Ordering::Relaxed), 305);
     }
 }

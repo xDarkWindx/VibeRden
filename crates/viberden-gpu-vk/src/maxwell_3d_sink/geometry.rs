@@ -200,6 +200,9 @@ pub(super) struct GeomBufferEntry {
     gmmu_mapping_gen: u64,
     host_mapping_epoch: Option<u64>,
     page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    phys_meta: Option<(u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS])>,
+    phys_ranges_cached: Vec<(u64, u64)>,
+    phys_index_wide: bool,
     rearm_strikes: FxHashMap<PageIndex, u8>,
     hot_pages: Vec<GeomHotPage>,
     hot_submit_seq: u64,
@@ -241,6 +244,8 @@ pub(super) struct GeomBufferCache {
     pub(super) pending_updates: Vec<ResidentSsboUpdate>,
     pub(super) pinned_draw_cids: Vec<u64>,
     pub(super) deferred_evictions: Vec<u64>,
+    pub(super) phys_index: super::image_writes::PhysChunkIndex<u64>,
+    pub(super) inval_scratch: Vec<u64>,
 }
 
 impl Default for GeomBufferCache {
@@ -265,6 +270,8 @@ impl Default for GeomBufferCache {
             pending_updates: Vec::new(),
             pinned_draw_cids: Vec::new(),
             deferred_evictions: Vec::new(),
+            phys_index: super::image_writes::PhysChunkIndex::new(),
+            inval_scratch: Vec::new(),
         }
     }
 }
@@ -283,16 +290,40 @@ impl GeomBufferCache {
         self.mutation_gen = self.mutation_gen.wrapping_add(1).max(1);
     }
 
-    fn insert_entry(&mut self, base: u64, entry: GeomBufferEntry) {
+    /// Monotonic counter bumped whenever an entry is inserted or re-indexed in `phys_index`.
+    #[inline]
+    pub(super) fn phys_insert_gen(&self) -> u64 {
+        self.phys_index.insert_gen()
+    }
+
+    fn build_phys_ranges_from_stamps_and_hot(
+        page_stamps: &[(PageIndex, ContentEpoch)],
+        hot_pages: &[GeomHotPage],
+    ) -> Vec<(u64, u64)> {
+        let mut ranges = Vec::with_capacity(page_stamps.len().saturating_add(hot_pages.len()));
+        for &(pg, _) in page_stamps {
+            ranges.push((pg.get() << 12, 0x1000));
+        }
+        for hp in hot_pages {
+            ranges.push((hp.phys_addr, hp.len as u64));
+        }
+        super::image_writes::coalesce_pa_len_ranges(&mut ranges);
+        ranges
+    }
+
+    fn insert_entry(&mut self, base: u64, mut entry: GeomBufferEntry) {
         if let Some(old_slot) = self.base_to_slot.remove(&base)
             && let Some(old) = self.slab.get_mut(old_slot).and_then(Option::take)
         {
+            self.phys_index
+                .remove_ranges(base, &old.phys_ranges_cached, old.phys_index_wide);
             self.free_slots.push(old_slot);
             self.total_bytes = self
                 .total_bytes
                 .saturating_sub(u64::try_from(old.byte_len).unwrap_or(0));
             self.queue_evict(old.content_id);
         }
+        entry.phys_index_wide = self.phys_index.insert_ranges(base, &entry.phys_ranges_cached);
         let slot = if let Some(free) = self.free_slots.pop() {
             free
         } else {
@@ -307,9 +338,81 @@ impl GeomBufferCache {
         self.bump_mutation_gen();
     }
 
+    /// Evicts any cached geometry buffer whose tracked pages overlap `sorted_pa_len`
+    /// (`docs/architecture.md` §5.4 Rule 2).
+    pub(super) fn invalidate_phys_ranges(
+        &mut self,
+        sorted_pa_len: &[(u64, u64)],
+        mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
+    ) -> bool {
+        if sorted_pa_len.is_empty() || self.base_to_slot.is_empty() {
+            return false;
+        }
+        let mut candidates = std::mem::take(&mut self.inval_scratch);
+        self.phys_index
+            .collect_candidates(sorted_pa_len, mask, &mut candidates);
+        if candidates.is_empty() {
+            self.inval_scratch = candidates;
+            return false;
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut to_remove = Vec::new();
+        for &base in &candidates {
+            let Some(&slot) = self.base_to_slot.get(&base) else {
+                continue;
+            };
+            let Some(entry) = self.slab.get(slot).and_then(Option::as_ref) else {
+                continue;
+            };
+            if let Some(em) = entry.phys_meta
+                && !super::image_writes::phys_masks_overlap(em, mask)
+            {
+                continue;
+            }
+            let hit = if !entry.page_stamps.is_empty() || !entry.hot_pages.is_empty() {
+                entry.page_stamps.iter().any(|&(pg, _)| {
+                    let pa0 = pg.get() << 12;
+                    let pa1 = pa0.saturating_add(0x1000);
+                    super::image_writes::sorted_ranges_overlap(sorted_pa_len, pa0, pa1)
+                }) || entry.hot_pages.iter().any(|hp| {
+                    super::image_writes::sorted_ranges_overlap(
+                        sorted_pa_len,
+                        hp.phys_addr,
+                        hp.phys_addr.saturating_add(hp.len as u64),
+                    )
+                })
+            } else if !entry.phys_ranges_cached.is_empty() {
+                entry.phys_ranges_cached.iter().any(|&(pa, len)| {
+                    super::image_writes::sorted_ranges_overlap(
+                        sorted_pa_len,
+                        pa,
+                        pa.saturating_add(len),
+                    )
+                })
+            } else {
+                true
+            };
+            if hit {
+                to_remove.push(base);
+            }
+        }
+        candidates.clear();
+        self.inval_scratch = candidates;
+        if to_remove.is_empty() {
+            return false;
+        }
+        for base in to_remove {
+            let _ = self.remove_entry(base);
+        }
+        true
+    }
+
     fn remove_entry(&mut self, base: u64) -> Option<GeomBufferEntry> {
         let slot = self.base_to_slot.remove(&base)?;
         let removed = self.slab.get_mut(slot).and_then(Option::take)?;
+        self.phys_index
+            .remove_ranges(base, &removed.phys_ranges_cached, removed.phys_index_wide);
         self.free_slots.push(slot);
         self.bump_mutation_gen();
         self.total_bytes = self
@@ -855,6 +958,51 @@ impl GeomBufferCache {
                                                     }
                                                     entry.hot_pages.extend(new_hot_entries);
                                                 }
+                                                if !entry.page_stamps.is_empty()
+                                                    || !entry.hot_pages.is_empty()
+                                                {
+                                                    let mut pm =
+                                                        super::image_writes::phys_mask_for_pages(
+                                                            &entry.page_stamps,
+                                                        );
+                                                    if !entry.hot_pages.is_empty() {
+                                                        let mut hp_ranges =
+                                                            Vec::with_capacity(entry.hot_pages.len());
+                                                        for hp in &entry.hot_pages {
+                                                            hp_ranges.push((
+                                                                hp.phys_addr,
+                                                                hp.len as u64,
+                                                            ));
+                                                        }
+                                                        let hm =
+                                                            super::image_writes::phys_mask_for_ranges(
+                                                                &hp_ranges,
+                                                            );
+                                                        pm.0 = pm.0.min(hm.0);
+                                                        pm.1 = pm.1.max(hm.1);
+                                                        pm.2[0] |= hm.2[0];
+                                                        pm.2[1] |= hm.2[1];
+                                                        pm.2[2] |= hm.2[2];
+                                                        pm.2[3] |= hm.2[3];
+                                                    }
+                                                    entry.phys_meta = Some(pm);
+                                                    let new_ranges =
+                                                        Self::build_phys_ranges_from_stamps_and_hot(
+                                                            &entry.page_stamps,
+                                                            &entry.hot_pages,
+                                                        );
+                                                    if new_ranges != entry.phys_ranges_cached {
+                                                        self.phys_index.remove_ranges(
+                                                            base.get(),
+                                                            &entry.phys_ranges_cached,
+                                                            entry.phys_index_wide,
+                                                        );
+                                                        entry.phys_index_wide = self
+                                                            .phys_index
+                                                            .insert_ranges(base.get(), &new_ranges);
+                                                        entry.phys_ranges_cached = new_ranges;
+                                                    }
+                                                }
                                                 let pre_patch_regions =
                                                     if entry.page_stamps.is_empty() {
                                                         ArmedRegionEpochs::NONE
@@ -933,6 +1081,42 @@ impl GeomBufferCache {
                                             .then_some(pre_arm_armed)
                                             .flatten();
                                         entry.page_stamps = new_stamps;
+                                        let mut new_ranges =
+                                            Self::build_phys_ranges_from_stamps_and_hot(
+                                                &entry.page_stamps,
+                                                &[],
+                                            );
+                                        if new_ranges.is_empty() {
+                                            let mut tmp = Vec::new();
+                                            if bus
+                                                .resolve_gpu_physical_ranges(
+                                                    base,
+                                                    full_len_bl,
+                                                    &mut tmp,
+                                                )
+                                                .is_ok()
+                                                && !tmp.is_empty()
+                                            {
+                                                super::image_writes::coalesce_pa_len_ranges(
+                                                    &mut tmp,
+                                                );
+                                                new_ranges = tmp;
+                                            }
+                                        }
+                                        entry.phys_meta = (!new_ranges.is_empty()).then(|| {
+                                            super::image_writes::phys_mask_for_ranges(&new_ranges)
+                                        });
+                                        if new_ranges != entry.phys_ranges_cached {
+                                            self.phys_index.remove_ranges(
+                                                base.get(),
+                                                &entry.phys_ranges_cached,
+                                                entry.phys_index_wide,
+                                            );
+                                            entry.phys_index_wide = self
+                                                .phys_index
+                                                .insert_ranges(base.get(), &new_ranges);
+                                            entry.phys_ranges_cached = new_ranges;
+                                        }
                                         entry.hot_pages.clear();
                                         entry.hot_region_epochs = RegionEpochs::None;
                                         entry.global_write_epoch = cur_global;
@@ -1273,6 +1457,25 @@ impl GeomBufferCache {
             };
             max_index_cache.insert((start_byte, slice_bytes, fmt_b, restart), val);
         }
+        let mut phys_ranges_cached =
+            Self::build_phys_ranges_from_stamps_and_hot(&page_stamps, &[]);
+        if phys_ranges_cached.is_empty() {
+            let mut tmp = Vec::new();
+            if bus
+                .resolve_gpu_physical_ranges(
+                    GpuVAddr::new(gpu_va),
+                    ByteLen::new(promote_len),
+                    &mut tmp,
+                )
+                .is_ok()
+                && !tmp.is_empty()
+            {
+                super::image_writes::coalesce_pa_len_ranges(&mut tmp);
+                phys_ranges_cached = tmp;
+            }
+        }
+        let phys_meta = (!phys_ranges_cached.is_empty())
+            .then(|| super::image_writes::phys_mask_for_ranges(&phys_ranges_cached));
         let content_id = self.alloc_content_id();
         let byte_len = promote_buf.len();
         self.pending_updates.push(ResidentSsboUpdate::Upload {
@@ -1294,6 +1497,9 @@ impl GeomBufferCache {
                 gmmu_mapping_gen: cur_gmmu,
                 host_mapping_epoch: cur_host,
                 page_stamps,
+                phys_meta,
+                phys_ranges_cached,
+                phys_index_wide: false,
                 rearm_strikes: FxHashMap::default(),
                 hot_pages: Vec::new(),
                 hot_submit_seq: self.submit_seq,

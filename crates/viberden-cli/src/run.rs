@@ -186,6 +186,8 @@ const GPU_WRITER_ID: WriterId = WriterId::HleService(1);
 const GPU_PULLER_WRITER_ID: WriterId = WriterId::HleService(2);
 /// Dedicated read-only `HostMemory` producer-view ID for `viberden-gpu-front` (`P16`).
 const GPU_FRONT_WRITER_ID: WriterId = WriterId::HleService(3);
+/// Dedicated `HostMemory` writer ID for `viberden-gpu-image` (`gpu_data_image=on`, §5.4).
+const GPU_IMAGE_WRITER_ID: WriterId = WriterId::HleService(4);
 /// Maximum concurrent Maxwell GPU channels tracked per session (prevents guest OOM).
 const MAX_GPU_CHANNELS: usize = 64;
 /// Default `sm:` named port session limit.
@@ -552,44 +554,155 @@ impl DynamicGpuProducerLander {
                     return Err(fail("page", &"physical address overflow"));
                 };
                 let page_range = [(paddr.get(), GUEST_PAGE_SIZE)];
-                if !cb_gate.is_in_commands() {
-                    cb_handle.wait_for_dirty_ssbos(&page_range);
+                if is_image_stage_thread() {
+                    let surf_n = cb_handle
+                        .land_overlapping_phys_ranges_with_rearm(
+                            match req.reason {
+                                DecisionReason::ActiveGpuProducer => CPU_READ,
+                                DecisionReason::WatchArmProducer => "watch",
+                                _ => "cpu write",
+                            },
+                            &page_range,
+                            &mut |image_id, writes, still_current| {
+                                commit_image_landing_to_host(&host, image_id, writes, still_current)
+                            },
+                            &mut |ranges| rearm_landed_phys_ranges(&host, ranges),
+                        )
+                        .map_err(|err| fail("surface", &err))?;
+                    if surf_n > 0 {
+                        cb_handle.record_host_land_call();
+                    }
+                    if cb_handle.dirty_ssbo_count() > 0
+                        && cb_handle.overlaps_dirty_ssbo_phys_ranges(&page_range)
+                    {
+                        let landed_ssbos = cb_handle
+                            .readback_overlapping_dirty_ssbos_at("gpu read", &page_range, false, false, None)
+                            .map_err(|err| fail("ssbo readback", &err))?;
+                        landed_ssbos
+                            .commit(|entry| {
+                                commit_ssbo_landing_to_host(
+                                    &host,
+                                    entry.producer_id,
+                                    &entry.phys_segments,
+                                    &entry.spans,
+                                    entry.keep_producer,
+                                )
+                            })
+                            .map_err(|err| fail("ssbo commit", &err))?;
+                    }
+                    return Ok(LandOutcome::Landed);
                 }
-                let _access = cb_gate.access_results();
-                let surf_n = cb_handle
-                    .land_overlapping_phys_ranges_with_rearm(
-                        match req.reason {
-                            DecisionReason::ActiveGpuProducer => CPU_READ,
-                            DecisionReason::WatchArmProducer => "watch",
-                            _ => "cpu write",
-                        },
-                        &page_range,
-                        &mut |image_id, writes, still_current| {
-                            commit_image_landing_to_host(&host, image_id, writes, still_current)
-                        },
-                        &mut |ranges| rearm_landed_phys_ranges(&host, ranges),
-                    )
-                    .map_err(|err| fail("surface", &err))?;
-                if surf_n > 0 {
-                    cb_handle.record_host_land_call();
-                }
-                if cb_handle.dirty_ssbo_count() > 0
-                    && cb_handle.overlaps_dirty_ssbo_phys_ranges(&page_range)
-                {
-                    let landed_ssbos = cb_handle
-                        .readback_overlapping_dirty_ssbos("guest", &page_range, true)
-                        .map_err(|err| fail("ssbo readback", &err))?;
-                    landed_ssbos
-                        .commit(|entry| {
-                            commit_ssbo_landing_to_host(
-                                &host,
-                                entry.producer_id,
-                                &entry.phys_segments,
-                                &entry.spans,
-                                entry.keep_producer,
+                if cb_gate.is_in_commands() {
+                    // `DataStage` overlay fallback: leave `CommandsRun` around the image wait.
+                    let reenter = cb_gate.temporarily_leave_commands();
+                    let cutoff = cb_handle
+                        .wait_images_for_dirty_ssbos(&page_range, false, false, None)
+                        .map_err(|err| fail("ssbo image wait", &err))?;
+                    drop(reenter);
+                    let surf_n = cb_handle
+                        .land_overlapping_phys_ranges_with_rearm(
+                            match req.reason {
+                                DecisionReason::ActiveGpuProducer => CPU_READ,
+                                DecisionReason::WatchArmProducer => "watch",
+                                _ => "cpu write",
+                            },
+                            &page_range,
+                            &mut |image_id, writes, still_current| {
+                                commit_image_landing_to_host(&host, image_id, writes, still_current)
+                            },
+                            &mut |ranges| rearm_landed_phys_ranges(&host, ranges),
+                        )
+                        .map_err(|err| fail("surface", &err))?;
+                    if surf_n > 0 {
+                        cb_handle.record_host_land_call();
+                    }
+                    if cb_handle.dirty_ssbo_count() > 0
+                        && cb_handle.overlaps_dirty_ssbo_phys_ranges(&page_range)
+                    {
+                        let landed_ssbos = cb_handle
+                            .readback_overlapping_dirty_ssbos_at(
+                                "gpu write",
+                                &page_range,
+                                false,
+                                false,
+                                cutoff,
                             )
-                        })
-                        .map_err(|err| fail("ssbo commit", &err))?;
+                            .map_err(|err| fail("ssbo readback", &err))?;
+                        landed_ssbos
+                            .commit(|entry| {
+                                commit_ssbo_landing_to_host(
+                                    &host,
+                                    entry.producer_id,
+                                    &entry.phys_segments,
+                                    &entry.spans,
+                                    entry.keep_producer,
+                                )
+                            })
+                            .map_err(|err| fail("ssbo commit", &err))?;
+                    }
+                    return Ok(LandOutcome::Landed);
+                }
+                // Guest CPU fault: wait outside `access_results()` for `ImageStage` and retry
+                // up to 4 times if `DataStage` kept advancing the producer (Rule 5).
+                for attempt in 0..4 {
+                    let cutoff = if cb_gate.is_keeping_producers_away() {
+                        cb_handle
+                            .wait_images_drain_sent(&page_range, true)
+                            .map_err(|err| fail("ssbo image drain", &err))?
+                    } else {
+                        cb_handle
+                            .wait_images_for_dirty_ssbos(&page_range, false, true, None)
+                            .map_err(|err| fail("ssbo image wait", &err))?
+                    };
+                    cb_handle.wait_for_dirty_ssbos(&page_range);
+                    let access = cb_gate.access_results();
+                    let surf_n = cb_handle
+                        .land_overlapping_phys_ranges_with_rearm(
+                            match req.reason {
+                                DecisionReason::ActiveGpuProducer => CPU_READ,
+                                DecisionReason::WatchArmProducer => "watch",
+                                _ => "cpu write",
+                            },
+                            &page_range,
+                            &mut |image_id, writes, still_current| {
+                                commit_image_landing_to_host(&host, image_id, writes, still_current)
+                            },
+                            &mut |ranges| rearm_landed_phys_ranges(&host, ranges),
+                        )
+                        .map_err(|err| fail("surface", &err))?;
+                    if surf_n > 0 {
+                        cb_handle.record_host_land_call();
+                    }
+                    let mut any_kept = false;
+                    if cb_handle.dirty_ssbo_count() > 0
+                        && cb_handle.overlaps_dirty_ssbo_phys_ranges(&page_range)
+                    {
+                        let landed_ssbos = cb_handle
+                            .readback_overlapping_dirty_ssbos_at(
+                                "guest",
+                                &page_range,
+                                true,
+                                false,
+                                cutoff,
+                            )
+                            .map_err(|err| fail("ssbo readback", &err))?;
+                        landed_ssbos
+                            .commit(|entry| {
+                                any_kept |= entry.keep_producer;
+                                commit_ssbo_landing_to_host(
+                                    &host,
+                                    entry.producer_id,
+                                    &entry.phys_segments,
+                                    &entry.spans,
+                                    entry.keep_producer,
+                                )
+                            })
+                            .map_err(|err| fail("ssbo commit", &err))?;
+                    }
+                    drop(access);
+                    if !any_kept || attempt == 3 {
+                        break;
+                    }
                 }
                 Ok(LandOutcome::Landed)
             }));
@@ -1601,11 +1714,16 @@ struct HostThreadPlacement {
     gpu_back: usize,
     vk_worker: usize,
     gpu_front: usize,
+    gpu_image: usize,
     guest_cpu_pool: usize,
 }
 
 impl HostThreadPlacement {
     fn from_topology(topo: &PhysicalCoreTopology) -> Self {
+        Self::from_topology_for_split(topo, false)
+    }
+
+    fn from_topology_for_split(topo: &PhysicalCoreTopology, data_image_split: bool) -> Self {
         let cores = &topo.primary_core_masks;
         let n = cores.len();
         if n < 4 {
@@ -1614,7 +1732,12 @@ impl HostThreadPlacement {
         let gpu_back = cores.get(n.saturating_sub(1)).copied().unwrap_or(0);
         let vk_worker = cores.get(n.saturating_sub(2)).copied().unwrap_or(0);
         let gpu_front = cores.get(n.saturating_sub(3)).copied().unwrap_or(0);
-        let gpu_union = gpu_back | vk_worker | gpu_front;
+        let gpu_image = if data_image_split && n >= 8 {
+            cores.get(n.saturating_sub(4)).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let gpu_union = gpu_back | vk_worker | gpu_front | gpu_image;
         let guest_cpu_pool = if n >= 7 {
             topo.all_primary_mask & !gpu_union
         } else {
@@ -1624,12 +1747,17 @@ impl HostThreadPlacement {
             gpu_back,
             vk_worker,
             gpu_front,
+            gpu_image,
             guest_cpu_pool,
         }
     }
 
     fn current_host() -> Self {
         Self::from_topology(&probe_physical_core_topology())
+    }
+
+    fn current_host_for_split(data_image_split: bool) -> Self {
+        Self::from_topology_for_split(&probe_physical_core_topology(), data_image_split)
     }
 }
 
@@ -1839,6 +1967,8 @@ fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
         .map_err(|err| format!("failed to register HleService(2) GPU puller writer: {err}"))?;
     host.register_writer(GPU_FRONT_WRITER_ID)
         .map_err(|err| format!("failed to register HleService(3) GPU front reader: {err}"))?;
+    host.register_writer(GPU_IMAGE_WRITER_ID)
+        .map_err(|err| format!("failed to register HleService(4) GPU image writer: {err}"))?;
     Ok(host)
 }
 
@@ -1924,6 +2054,8 @@ fn create_host_memory_with_fastmem_for_cores_bits(
         .map_err(|err| format!("failed to register HleService(2) GPU puller writer: {err}"))?;
     host.register_writer(GPU_FRONT_WRITER_ID)
         .map_err(|err| format!("failed to register HleService(3) GPU front reader: {err}"))?;
+    host.register_writer(GPU_IMAGE_WRITER_ID)
+        .map_err(|err| format!("failed to register HleService(4) GPU image writer: {err}"))?;
     // Single-host fastmem runs never consume `CpuWriteLogBank` (verify mode uses `create_host_memory`).
     host.set_write_log_discard(true);
     Ok(host)
@@ -1951,6 +2083,8 @@ fn teardown_host_memory_for_cores(host: &CliHostMemory, cpu_core_count: u8) -> R
         .map_err(|err| format!("failed to unregister HleService(2) GPU puller writer: {err}"))?;
     host.unregister_writer(GPU_FRONT_WRITER_ID)
         .map_err(|err| format!("failed to unregister HleService(3) GPU front reader: {err}"))?;
+    host.unregister_writer(GPU_IMAGE_WRITER_ID)
+        .map_err(|err| format!("failed to unregister HleService(4) GPU image writer: {err}"))?;
     host.begin_shutdown();
     host.drain_and_close();
     Ok(())
@@ -2449,7 +2583,7 @@ struct CliGpuMemoryBus<'a, 'h, 'g> {
     published_syncpoints: Option<&'a PublishedSyncpoints>,
     gpu_ticks: u64,
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
-    scratch: RefCell<CliBusScratch>,
+    scratch: &'a RefCell<CliBusScratch>,
 }
 
 fn resolve_backing_ranges_into(
@@ -2608,7 +2742,8 @@ impl CliGpuMemoryBus<'_, '_, '_> {
             });
         };
         let to_land: Option<LandingRequest> = {
-            let scratch = self.scratch.get_mut();
+            let mut scratch = self.scratch.borrow_mut();
+            let scratch = &mut *scratch;
             scratch.phys_ranges.clear();
             if resolve_backing_ranges_cached(
                 self.guards,
@@ -2678,7 +2813,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                     }
                 }
             }
-            let op_tag = self.scratch.get_mut().exec_op_tag;
+            let op_tag = self.scratch.borrow().exec_op_tag;
             if !is_write && land_surfaces {
                 handle.record_d2i_data_on_dirty_surf(matches!(op_tag, "2d" | "clear" | "tex" | "rt"));
             }
@@ -2922,7 +3057,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
             let mut common_host_inval: Option<u64> = None;
             let mut fast_ok = true;
             {
-                let scratch = self.scratch.get_mut();
+                let mut scratch = self.scratch.borrow_mut();
                 for &(gpu_va, src) in writes {
                     if src.is_empty() {
                         continue;
@@ -3039,7 +3174,7 @@ impl GpuMemoryReader for CliGpuMemoryBus<'_, '_, '_> {
         // guest DRAM directly via relaxed byte atomics, re-verifying `host_epoch` lock-free.
         if let Ok(len_u64) = u64::try_from(dst.len()) {
             let span_hit = {
-                let scratch = self.scratch.get_mut();
+                let mut scratch = self.scratch.borrow_mut();
                 lookup_or_fill_span_tlb(
                     self.guards,
                     self.as_space,
@@ -3155,7 +3290,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         // Fast path: full range covered by a single readable span TLB entry.
         if let Ok(len_u64) = u64::try_from(dst.len()) {
             let span_hit = {
-                let scratch = self.scratch.get_mut();
+                let mut scratch = self.scratch.borrow_mut();
                 lookup_or_fill_span_tlb(
                     self.guards,
                     self.as_space,
@@ -3263,7 +3398,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             let mut common_host_inval: Option<u64> = None;
             let mut fast_ok = true;
             {
-                let scratch = self.scratch.get_mut();
+                let mut scratch = self.scratch.borrow_mut();
                 for &(gpu_va, src) in writes {
                     if src.is_empty() {
                         continue;
@@ -3372,7 +3507,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             && len_u64 > 0
         {
             let span_hit = {
-                let scratch = self.scratch.get_mut();
+                let mut scratch = self.scratch.borrow_mut();
                 lookup_or_fill_span_tlb(
                     self.guards,
                     self.as_space,
@@ -3759,11 +3894,15 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 viberden_gpu_vk::ZPassNarrowReason::Watch,
             );
         }
+        // Optional RO watch arming must never force-land live GPU producers (which would pull
+        // sibling surfaces back across `SubmitGate`). `read_gpu*` already lands exact bytes
+        // when needed; `try_arm_ro_and_snapshot_physical_pages` still arms pages whose live
+        // producer occupies disjoint bytes on the same 4 KiB page.
         match primary
             .host()
-            .arm_ro_and_snapshot_physical_pages(epoch_ranges)
+            .try_arm_ro_and_snapshot_physical_pages(epoch_ranges)
         {
-            Ok(stamps) if !stamps.is_empty() => Ok(Some(stamps)),
+            Ok(Some(stamps)) if !stamps.is_empty() => Ok(Some(stamps)),
             Ok(_) | Err(_) => Ok(None),
         }
     }
@@ -3939,7 +4078,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
     }
 
     fn note_exec_op_tag(&mut self, tag: &'static str) {
-        self.scratch.get_mut().exec_op_tag = tag;
+        self.scratch.borrow_mut().exec_op_tag = tag;
     }
 
     fn bus_epoch_snapshot(
@@ -5002,7 +5141,7 @@ impl CliPerfTiming {
 
     fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
         format!(
-            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) img_dep=({}/{}) d2i=(ds:{} bs:{} is:{}(ovl:{})/{}/{} inl:{}/{}/{}({}B/{}B) i2m:{}/{}/{}({}B/{}B)) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1} wk_other=(clr={:.1} cp={:.1} ho={:.1} zp={:.1} lst={:.1} sub={:.1}) sub_by=[{}]",
+            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} gm={:.1} rt={:.1} snd={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={} gpu={}) reports=(early={} left={}) img_dep=({}/{}) d2i=(ds:{} bs:{} is:{}(ovl:{})/{}/{} inl:{}/{}/{}({}B/{}B) i2m:{}/{}/{}({}B/{}B)) d_ph={:.1} i_ph={:.1} d2i_split=(dlw:{}/{} cf:{}/{:.1} iw:{}/{:.1}) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} surf_made={} fb={:.1} n={} made={} kept={}/{}M mc={}/{}/{}/{}/{} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1} wk_other=(clr={:.1} cp={:.1} ho={:.1} zp={:.1} lst={:.1} sub={:.1}) sub_by=[{}]",
             Millis(p.draw_ns),
             Millis(p.draw_pre_ns),
             Millis(p.draw_sh_ns),
@@ -5080,6 +5219,14 @@ impl CliPerfTiming {
             p.d2i_i2m_writes,
             p.d2i_i2m_on_tex_bytes,
             p.d2i_i2m_on_desc_bytes,
+            Millis(p.data_phase_ns),
+            Millis(p.image_phase_ns),
+            p.d2i_data_land_waits,
+            p.d2i_data_land_dist_sum,
+            p.d2i_cpu_fault_img_waits,
+            Millis(p.d2i_cpu_fault_img_wait_ns),
+            p.d2i_img_write_waits,
+            Millis(p.d2i_img_write_wait_ns),
             Millis(p.wk_draw_ns),
             Millis(p.wk_tex_ns),
             Millis(p.wk_surf_ns),
@@ -6123,8 +6270,12 @@ struct CliMaxwellGpuBackend {
     resume_went_on: bool,
     /// Whether lists that the card wrote reach draws without a wait: the key `list_indirect`.
     carries_lists: bool,
+    /// Whether `viberden-gpu-back` splits into concurrent `DataStage || ImageStage` (`gpu_data_image=on`).
+    data_image_split: bool,
+    /// Set once `sink_3d` / `sink_compute` have been moved out into `SplitDataStage` / `SplitImageStage`.
+    split_taken: bool,
     perf_timing_enabled: bool,
-    bus_scratch: CliBusScratch,
+    bus_scratch: RefCell<CliBusScratch>,
 }
 
 /// Resolves `path` to `(resolved_path, containment_key)` by canonicalizing the deepest existing
@@ -6406,12 +6557,14 @@ impl CliMaxwellGpuBackend {
             live_control,
             trace_recorder,
             carries_lists: false,
+            data_image_split: false,
+            split_taken: false,
             nvdrv_state_weak: None,
             published_syncpoints: None,
             next_work_seq: 0,
             resume_went_on: false,
             perf_timing_enabled,
-            bus_scratch: CliBusScratch::default(),
+            bus_scratch: RefCell::new(CliBusScratch::default()),
         })
     }
 
@@ -6444,6 +6597,9 @@ impl CliMaxwellGpuBackend {
 
 impl Drop for CliMaxwellGpuBackend {
     fn drop(&mut self) {
+        if self.split_taken {
+            return;
+        }
         if let Some(ref handle) = self.land_handle {
             handle.detach_early_ssbo_lander();
         }
@@ -6552,7 +6708,7 @@ impl CliMaxwellGpuBackend {
                 published_syncpoints: self.published_syncpoints.as_deref(),
                 gpu_ticks,
                 land_handle: self.land_handle.as_ref(),
-                scratch: RefCell::new(std::mem::take(&mut self.bus_scratch)),
+                scratch: &self.bus_scratch,
             },
             recorder: self.trace_recorder.as_ref(),
         };
@@ -6612,7 +6768,6 @@ impl CliMaxwellGpuBackend {
                 sink_2d.blit2d_ns,
             )
         };
-        self.bus_scratch = bus.inner.scratch.into_inner();
         if let Ok(mut d) = self.diag.lock() {
             d.record_parked(channel_fd, executor.parked_acquire(), Instant::now());
         }
@@ -6921,9 +7076,33 @@ struct PendingResumeQueue {
 
 thread_local! {
     /// Marks any dedicated GPU pipeline stage thread (`viberden-gpu-puller`, `viberden-gpu-front`,
-    /// `viberden-gpu-back`) so host-memory landing triggered from inside a GPU stage never attempts
-    /// to drain the GPU pipeline and deadlock waiting on itself (`P16`).
+    /// `viberden-gpu-back`, `viberden-gpu-image`) so host-memory landing triggered from inside a GPU
+    /// stage never attempts to drain the GPU pipeline and deadlock waiting on itself (`P16`).
     static IN_GPU_STAGE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Marks `viberden-gpu-image` so its fault-time landing skips waiting on `images_op_progress`.
+    static IN_IMAGE_STAGE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ImageStageThreadGuard {
+    prev: bool,
+}
+
+impl ImageStageThreadGuard {
+    fn enter() -> Self {
+        let prev = IN_IMAGE_STAGE_THREAD.with(|flag| flag.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for ImageStageThreadGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        IN_IMAGE_STAGE_THREAD.with(|flag| flag.set(prev));
+    }
+}
+
+fn is_image_stage_thread() -> bool {
+    IN_IMAGE_STAGE_THREAD.with(std::cell::Cell::get)
 }
 
 struct GpuStageThreadGuard {
@@ -7780,14 +7959,2286 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
     }
 }
 
-/// 3-stage asynchronous GPU pipeline backend (`P16`):
-/// `viberden-gpu-front` (GPFIFO/puller/MME/3D state) `||` `viberden-gpu-back` (DMA/I2M/cbuf/2D/compute/3D
-/// snapshot & Vk frontend) `||` `viberden-vk-worker` (Vulkan recording & submission).
+/// Rule 3 write size threshold above which `DataStage` waits for `prev_emitted_op` instead of
+/// buffering pre-write bytes in `UndoJournal`.
+const DATA_STAGE_UNDO_LARGE_WRITE_BYTES: usize = 256 * 1024;
+
+/// Maximum buffered messages between `viberden-gpu-back` (`DataStage`) and `viberden-gpu-image`.
+const DATA_IMAGE_QUEUE_CAP: usize = 2048;
+/// Maximum ops coalesced into a single `ImageStageMsg::OpBatch`.
+const IMAGE_BATCH_LIMIT: usize = 32;
+/// Ops accumulated before sending a one-shot primer batch when `ImageStage` is idle.
+const IMAGE_PRIMER_THRESHOLD: usize = 4;
+/// Maximum recycled `Vec<BatchedImageOp>` buffers returned from `ImageStage` to `DataStage`.
+const IMAGE_BATCH_RETURN_CAP: usize = 512;
+
+/// Diagnostics snapshot captured on `DataStage` for hot per-submit sync on `ImageStage`.
+#[derive(Debug, Clone)]
+struct SplitDataDiagHot {
+    ssbo_probed_bytes: u64,
+    ssbo_alias_rejects: u64,
+    zero_cbuf_bindings: u64,
+    list_indirect: ListSlotStatsSnapshot,
+    vk3d_perf: viberden_gpu_vk::Vk3dPerfSnapshot,
+    compute_perf_data: viberden_gpu_vk::ComputePerfSnapshot,
+    compute_ssbo_probed_bytes: u64,
+    compute_ssbo_alias_rejects: u64,
+    compute_null_texture_bindings: u64,
+    compute_zero_cbuf_bindings: u64,
+    shader_watchdog_reports: u64,
+    shaders_ignoring_shading_rate: u64,
+    last_shader_watchdog: Option<String>,
+    failed_shader_dump_errors: u64,
+    last_failed_shader_dump_error: Option<String>,
+    last_vk_error: Option<String>,
+    compute_last_vk_error: Option<String>,
+}
+
+/// Full stop-time diagnostics captured on `DataStage` for merging into `CliGpuExecDiagnostics`.
+#[derive(Debug, Clone)]
+struct SplitDataDiagFull {
+    hot: SplitDataDiagHot,
+    overlay_targets: Vec<((u64, bool), u64)>,
+    early_land_blocked_in_flight_overlay: u64,
+    zpass_narrowed: u64,
+    zpass_narrow_counts: (u64, u64, u64),
+    cbuf_diag: viberden_gpu_vk::CbufCacheDiag,
+}
+
+impl SplitDataDiagHot {
+    fn from_data(data: &viberden_gpu_vk::SplitDataStage) -> Self {
+        let cs = data.compute_sink();
+        Self {
+            ssbo_probed_bytes: data.ssbo_probed_bytes(),
+            ssbo_alias_rejects: data.ssbo_alias_rejects(),
+            zero_cbuf_bindings: data.zero_cbuf_bindings(),
+            list_indirect: data.list_slots().stats(),
+            vk3d_perf: data.perf_snapshot(),
+            compute_perf_data: cs.perf_snapshot(),
+            compute_ssbo_probed_bytes: cs.ssbo_probed_bytes(),
+            compute_ssbo_alias_rejects: cs.ssbo_alias_rejects(),
+            compute_null_texture_bindings: cs.null_texture_bindings(),
+            compute_zero_cbuf_bindings: cs.zero_cbuf_bindings(),
+            shader_watchdog_reports: data.shader_watchdog_reports(),
+            shaders_ignoring_shading_rate: data.shaders_ignoring_shading_rate(),
+            last_shader_watchdog: data.last_shader_watchdog().map(str::to_owned),
+            failed_shader_dump_errors: data.failed_shader_dump_errors(),
+            last_failed_shader_dump_error: data.last_failed_shader_dump_error().map(str::to_owned),
+            last_vk_error: data.last_vk_error().map(str::to_owned),
+            compute_last_vk_error: cs.last_vk_error().map(str::to_owned),
+        }
+    }
+}
+
+impl SplitDataDiagFull {
+    fn from_data(data: &viberden_gpu_vk::SplitDataStage) -> Self {
+        Self {
+            hot: SplitDataDiagHot::from_data(data),
+            overlay_targets: data.overlay_targets(8),
+            early_land_blocked_in_flight_overlay: data.early_land_blocked_in_flight_overlay(),
+            zpass_narrowed: data.zpass_narrowed(),
+            zpass_narrow_counts: data.zpass_narrow_counts(),
+            cbuf_diag: data.cbuf_diag(),
+        }
+    }
+}
+
+impl CliGpuExecDiagnostics {
+    fn sync_split_diag_hot(
+        &mut self,
+        data: &SplitDataDiagHot,
+        image: &viberden_gpu_vk::SplitImageStage,
+    ) {
+        let cp_img = image.compute_perf_snapshot();
+        self.pipelines_evicted = image.pipelines_evicted();
+        self.pipeline_cache_loaded = image.pipeline_cache_loaded();
+        self.pipeline_cache_rebuilt = image.pipeline_cache_rebuilt();
+        self.pipeline_cache_saved = image.pipeline_cache_saved();
+        let save_errors = image.pipeline_cache_save_errors();
+        if save_errors != self.pipeline_cache_save_errors
+            || (self.last_pipeline_cache_save_error.is_none() && save_errors > 0)
+        {
+            self.last_pipeline_cache_save_error = image.last_pipeline_cache_save_error();
+        }
+        self.pipeline_cache_save_errors = save_errors;
+        self.shader_watchdog_reports = data.shader_watchdog_reports;
+        self.shaders_ignoring_shading_rate = data.shaders_ignoring_shading_rate;
+        if data.last_shader_watchdog.is_some() {
+            self.last_shader_watchdog.clone_from(&data.last_shader_watchdog);
+        }
+        self.failed_shader_dump_errors = data.failed_shader_dump_errors;
+        if data.last_failed_shader_dump_error.is_some() {
+            self.last_failed_shader_dump_error
+                .clone_from(&data.last_failed_shader_dump_error);
+        }
+        self.ssbo_probed_bytes = data
+            .ssbo_probed_bytes
+            .saturating_add(data.compute_ssbo_probed_bytes);
+        self.ssbo_alias_rejects = data
+            .ssbo_alias_rejects
+            .saturating_add(data.compute_ssbo_alias_rejects)
+            .saturating_add(cp_img.ssbo_alias_rejects);
+        self.null_texture_bindings = image
+            .null_texture_bindings()
+            .saturating_add(data.compute_null_texture_bindings)
+            .saturating_add(cp_img.null_texture_bindings);
+        (
+            self.bindless_heap_draws,
+            self.bindless_heap_textures,
+            self.bindless_heap_null_slots,
+        ) = image.bindless_heap_stats();
+        self.zero_cbuf_bindings = data
+            .zero_cbuf_bindings
+            .saturating_add(data.compute_zero_cbuf_bindings);
+        self.oob_vertex_index_draws = image.oob_vertex_index_draws();
+        self.volatile_promotions = image.volatile_promotions();
+        self.epoch_fast_hits = image.epoch_fast_hits();
+        self.epoch_fallback_hits = image.epoch_fallback_hits();
+        self.resident_rt_hits = image.resident_rt_hits();
+        self.resident_rt_misses = image.resident_rt_misses();
+        self.resident_rt_landings = image.resident_rt_landings();
+        self.resident_rt_as_tex_hits = image.resident_rt_as_tex_hits();
+        self.resident_rt_feedback_copies = image.resident_rt_feedback_copies();
+        self.resident_2d_blits = image.resident_2d_blits();
+        self.cpu_copies = image.cpu_copy_counts();
+        self.list_indirect = data.list_indirect;
+        self.vk3d_perf = data.vk3d_perf;
+        let mut merged_cp = data.compute_perf_data;
+        merged_cp.dispatches = cp_img.perf.dispatches;
+        merged_cp.simg_ns = cp_img.perf.simg_ns;
+        merged_cp.simg_bytes = cp_img.perf.simg_bytes;
+        merged_cp.tex_ns = cp_img.perf.tex_ns;
+        merged_cp.tex_bytes = cp_img.perf.tex_bytes;
+        merged_cp.alias_ns = cp_img.perf.alias_ns;
+        merged_cp.wk_ns = cp_img.perf.wk_ns;
+        merged_cp.wb_ns = cp_img.perf.wb_ns;
+        merged_cp.wb_ssbo_bytes = cp_img.perf.wb_ssbo_bytes;
+        merged_cp.wb_img_bytes = cp_img.perf.wb_img_bytes;
+        merged_cp.deferred_dispatches = cp_img.perf.deferred_dispatches;
+        merged_cp.sync_wr_ssbo_dispatches = cp_img.perf.sync_wr_ssbo_dispatches;
+        merged_cp.sync_wr_simg_dispatches = cp_img.perf.sync_wr_simg_dispatches;
+        merged_cp.sync_other_dispatches = cp_img.perf.sync_other_dispatches;
+        merged_cp.bus_ssbo_lands = cp_img.perf.bus_ssbo_lands;
+        merged_cp.host_ssbo_lands = cp_img.perf.host_ssbo_lands;
+        self.compute_perf = merged_cp;
+    }
+
+    fn sync_split_diag_full(
+        &mut self,
+        data: &SplitDataDiagFull,
+        image: &viberden_gpu_vk::SplitImageStage,
+    ) {
+        self.sync_split_diag_hot(&data.hot, image);
+        self.last_pipeline_cache_save_error = image.last_pipeline_cache_save_error();
+        self.last_shader_watchdog.clone_from(&data.hot.last_shader_watchdog);
+        self.last_failed_shader_dump_error
+            .clone_from(&data.hot.last_failed_shader_dump_error);
+        self.image_landings = image.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
+        self.rblit_shapes = image.rblit_shapes(8);
+        self.overlay_targets.clone_from(&data.overlay_targets);
+        self.early_land_blocked_in_flight_overlay = data.early_land_blocked_in_flight_overlay;
+        self.zpass_narrowed = data.zpass_narrowed;
+        self.zpass_narrow_counts = data.zpass_narrow_counts;
+        self.cbuf_diag = data.cbuf_diag;
+        self.buffer_landings = image.buffer_landings(MAX_IMAGE_LANDINGS_IN_LOG);
+    }
+}
+
+struct UndoJournalDisconnectGuard {
+    journal: Arc<viberden_gpu_vk::UndoJournal>,
+}
+
+impl Drop for UndoJournalDisconnectGuard {
+    fn drop(&mut self) {
+        self.journal.mark_disconnected();
+    }
+}
+
+enum BatchedImageOp {
+    Op(viberden_gpu_vk::ImageOp),
+    DmaCopy {
+        op_seq: u64,
+        copy: Box<viberden_gpu_core::maxwell::DmaCopyOp>,
+        turing_gob_swap: bool,
+    },
+    DmaClear {
+        op_seq: u64,
+        clear: Box<viberden_gpu_core::maxwell::DmaClearOp>,
+        turing_gob_swap: bool,
+    },
+    SemaphoreRelease {
+        op_seq: u64,
+        channel_fd: i32,
+        addr: GpuVAddr,
+        payload: u32,
+        byte_len: ByteLen,
+    },
+    ComputeSemaphoreRelease {
+        op_seq: u64,
+        channel_fd: i32,
+        addr: GpuVAddr,
+        payload: u32,
+        is_add: bool,
+    },
+    ReportReleaseWake {
+        op_seq: u64,
+        channel_fd: i32,
+        op: viberden_gpu_vk::ImageOp,
+        wake: Option<(GpuVAddr, u32)>,
+    },
+    SyncpointIncrement {
+        op_seq: u64,
+        id: u32,
+    },
+    ReleaseListSlot {
+        op_seq: u64,
+        slot: u16,
+    },
+    PruneFence {
+        op_seq: u64,
+    },
+    DataError {
+        err: GpuExecError,
+        site: &'static str,
+        data_last_vk_err: Option<String>,
+        compute_last_vk_err: Option<String>,
+    },
+}
+
+impl BatchedImageOp {
+    #[inline]
+    const fn op_seq(&self) -> u64 {
+        match self {
+            Self::Op(op) => op.op_seq(),
+            Self::DmaCopy { op_seq, .. }
+            | Self::DmaClear { op_seq, .. }
+            | Self::SemaphoreRelease { op_seq, .. }
+            | Self::ComputeSemaphoreRelease { op_seq, .. }
+            | Self::ReportReleaseWake { op_seq, .. }
+            | Self::SyncpointIncrement { op_seq, .. }
+            | Self::ReleaseListSlot { op_seq, .. }
+            | Self::PruneFence { op_seq } => *op_seq,
+            Self::DataError { .. } => 0,
+        }
+    }
+}
+
+struct ImageStageOpBatch {
+    as_view: Option<Arc<OwnedNvGpuAsView>>,
+    gpu_ticks: u64,
+    max_op_seq: u64,
+    ops: Vec<BatchedImageOp>,
+}
+
+enum ImageStageMsg {
+    EnsureChannel {
+        channel_fd: i32,
+        waiters: AcquireWaiters,
+    },
+    Op {
+        op: viberden_gpu_vk::ImageOp,
+        as_view: Arc<OwnedNvGpuAsView>,
+        gpu_ticks: u64,
+    },
+    OpBatch(ImageStageOpBatch),
+    DataError {
+        err: GpuExecError,
+        site: &'static str,
+        data_last_vk_err: Option<String>,
+        compute_last_vk_err: Option<String>,
+    },
+    BatchEnd {
+        end_seq: u64,
+    },
+    GpuVisibleForRange {
+        by: FrontRead,
+        phys_ranges: Vec<(u64, u64)>,
+        land_surfaces: bool,
+        land_ssbos: bool,
+        reply: std::sync::mpsc::SyncSender<Result<(), GpuExecError>>,
+    },
+    ReadSyncpointShim {
+        id: u32,
+        reply: std::sync::mpsc::SyncSender<Option<u32>>,
+    },
+    SubmitEnd {
+        end: Box<BackSubmitEnd>,
+        data_stats: SubmitStats,
+        data_back_ns: u64,
+        data_sink3d_ns: u64,
+        data_compute_ns: u64,
+        data_blit2d_ns: u64,
+        data_diag_hot: Option<Box<SplitDataDiagHot>>,
+        data_diag_full: Option<Box<SplitDataDiagFull>>,
+    },
+    ResumeChannelEnd {
+        end: Box<BackResumeChannelEnd>,
+        data_stats: SubmitStats,
+        data_back_ns: u64,
+        data_sink3d_ns: u64,
+        data_compute_ns: u64,
+        data_blit2d_ns: u64,
+        data_diag_hot: Option<Box<SplitDataDiagHot>>,
+        data_diag_full: Option<Box<SplitDataDiagFull>>,
+    },
+    ResumeBatchCommit {
+        tokens: usize,
+    },
+    CloseChannel {
+        channel_fd: i32,
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
+    Drain {
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
+    Shutdown(Box<SplitDataDiagFull>),
+}
+
+fn image_stage_msg_op_seq(msg: &ImageStageMsg) -> u64 {
+    match msg {
+        ImageStageMsg::Op { op, .. } => op.op_seq(),
+        ImageStageMsg::OpBatch(batch) => batch.max_op_seq,
+        _ => 0,
+    }
+}
+
+/// Coalesces consecutive `ImageStage` operations into recycled `ImageStageMsg::OpBatch` messages
+/// so `as_view` is cloned once per batch and `image_thread` wakes once per batch instead of per op.
+struct ImageStageBatchSender<'a, 's> {
+    tx: &'a std::sync::mpsc::SyncSender<ImageStageMsg>,
+    ret_rx: &'a std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
+    last_sent_op: &'a std::sync::atomic::AtomicU64,
+    images_op_progress: &'a BackStageProgress,
+    submit_gate: &'s SubmitGate,
+    commands_run: &'a RefCell<Option<crate::submit_gate::CommandsRun<'s>>>,
+    as_view: &'a Arc<OwnedNvGpuAsView>,
+    gpu_ticks: u64,
+    pending: Vec<BatchedImageOp>,
+    max_op_seq: u64,
+    last_flushed_op: u64,
+    primer_sent: bool,
+}
+
+impl<'a, 's> ImageStageBatchSender<'a, 's> {
+    fn new(
+        tx: &'a std::sync::mpsc::SyncSender<ImageStageMsg>,
+        ret_rx: &'a std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
+        last_sent_op: &'a std::sync::atomic::AtomicU64,
+        images_op_progress: &'a BackStageProgress,
+        submit_gate: &'s SubmitGate,
+        commands_run: &'a RefCell<Option<crate::submit_gate::CommandsRun<'s>>>,
+        as_view: &'a Arc<OwnedNvGpuAsView>,
+        gpu_ticks: u64,
+    ) -> Self {
+        let pending = ret_rx
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(IMAGE_BATCH_LIMIT));
+        Self {
+            tx,
+            ret_rx,
+            last_sent_op,
+            images_op_progress,
+            submit_gate,
+            commands_run,
+            as_view,
+            gpu_ticks,
+            pending,
+            max_op_seq: 0,
+            last_flushed_op: 0,
+            primer_sent: false,
+        }
+    }
+
+    #[inline]
+    fn take_recycled_vec(&self) -> Vec<BatchedImageOp> {
+        self.ret_rx
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(IMAGE_BATCH_LIMIT))
+    }
+
+    fn push(&mut self, op: BatchedImageOp) -> Result<(), GpuExecError> {
+        let seq = op.op_seq();
+        if seq > self.max_op_seq {
+            self.max_op_seq = seq;
+        }
+        self.pending.push(op);
+        let len = self.pending.len();
+        if len >= IMAGE_BATCH_LIMIT {
+            self.flush()
+        } else if !self.primer_sent
+            && len >= IMAGE_PRIMER_THRESHOLD
+            && self.images_op_progress.consumed_seq() >= self.last_flushed_op
+        {
+            self.primer_sent = true;
+            self.flush()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn push_immediate(&mut self, op: BatchedImageOp) -> Result<(), GpuExecError> {
+        let seq = op.op_seq();
+        if seq > self.max_op_seq {
+            self.max_op_seq = seq;
+        }
+        self.pending.push(op);
+        self.flush()
+    }
+
+    fn flush(&mut self) -> Result<(), GpuExecError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let next_buf = self.take_recycled_vec();
+        let ops = std::mem::replace(&mut self.pending, next_buf);
+        let batch_max = std::mem::replace(&mut self.max_op_seq, 0);
+        if batch_max != 0 {
+            self.last_flushed_op = self.last_flushed_op.max(batch_max);
+        }
+        let msg = ImageStageMsg::OpBatch(ImageStageOpBatch {
+            as_view: Some(Arc::clone(self.as_view)),
+            gpu_ticks: self.gpu_ticks,
+            max_op_seq: batch_max,
+            ops,
+        });
+        let mut cmd = self
+            .commands_run
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("data_commands_run_reentrant"))?;
+        send_image_msg_dropping_gate(self.tx, self.last_sent_op, self.submit_gate, &mut cmd, msg)
+    }
+
+    /// Flushes when called from inside a path that already holds a mutable borrow on `commands_run`
+    /// (e.g., `UndoJournal` callback after releasing `CommandsRun`).
+    fn flush_without_gate_borrow(&mut self) -> Result<(), GpuExecError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let next_buf = self.take_recycled_vec();
+        let ops = std::mem::replace(&mut self.pending, next_buf);
+        let batch_max = std::mem::replace(&mut self.max_op_seq, 0);
+        if batch_max != 0 {
+            self.last_flushed_op = self.last_flushed_op.max(batch_max);
+        }
+        send_image_msg_tracked(
+            self.tx,
+            self.last_sent_op,
+            ImageStageMsg::OpBatch(ImageStageOpBatch {
+                as_view: Some(Arc::clone(self.as_view)),
+                gpu_ticks: self.gpu_ticks,
+                max_op_seq: batch_max,
+                ops,
+            }),
+        );
+        Ok(())
+    }
+}
+
+fn send_image_msg_tracked(
+    tx: &std::sync::mpsc::SyncSender<ImageStageMsg>,
+    last_sent_op: &std::sync::atomic::AtomicU64,
+    msg: ImageStageMsg,
+) {
+    let op_seq = image_stage_msg_op_seq(&msg);
+    if op_seq != 0 {
+        last_sent_op.fetch_max(op_seq, std::sync::atomic::Ordering::Release);
+    }
+    let _ = tx.send(msg);
+}
+
+/// Sends `msg` to `ImageStage`, dropping `CommandsRun` only when the bounded channel is full
+/// so `SubmitGate` can never deadlock with a guest CPU access waiting on `ImageStage`.
+fn send_image_msg_dropping_gate<'s>(
+    tx: &std::sync::mpsc::SyncSender<ImageStageMsg>,
+    last_sent_op: &std::sync::atomic::AtomicU64,
+    gate: &'s SubmitGate,
+    commands_run: &mut Option<crate::submit_gate::CommandsRun<'s>>,
+    msg: ImageStageMsg,
+) -> Result<(), GpuExecError> {
+    let op_seq = image_stage_msg_op_seq(&msg);
+    match tx.try_send(msg) {
+        Ok(()) => {
+            if op_seq != 0 {
+                last_sent_op.fetch_max(op_seq, std::sync::atomic::Ordering::Release);
+            }
+            Ok(())
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            Err(GpuExecError::InvalidSurface("gpu_image_stage_disconnected"))
+        }
+        Err(std::sync::mpsc::TrySendError::Full(msg)) => {
+            let had_gate = commands_run.take().is_some();
+            if op_seq != 0 {
+                last_sent_op.fetch_max(op_seq, std::sync::atomic::Ordering::Release);
+            }
+            let res = tx
+                .send(msg)
+                .map_err(|_| GpuExecError::InvalidSurface("gpu_image_stage_disconnected"));
+            if had_gate {
+                *commands_run = Some(gate.run_commands());
+            }
+            res
+        }
+    }
+}
+
+/// `ImageStage` bus wrapper enforcing Rule 3 read-time undo replay and preventing RO watch
+/// arming or fast-compare caching across future `DataStage` writes.
+struct ImageGpuMemoryBus<'a, 'h, 'g> {
+    inner: CliGpuMemoryBus<'a, 'h, 'g>,
+    undo_journal: &'a viberden_gpu_vk::UndoJournal,
+    current_op_seq: u64,
+    undo_reverted: std::cell::Cell<bool>,
+}
+
+impl ImageGpuMemoryBus<'_, '_, '_> {
+    fn replay_undo_for_gpu_slice(&self, gpu_va: GpuVAddr, dst: &mut [u8]) {
+        if dst.is_empty() || self.undo_journal.is_empty() {
+            return;
+        }
+        let mut ranges = Vec::new();
+        if self
+            .inner
+            .resolve_gpu_physical_ranges(gpu_va, ByteLen::new(dst.len() as u64), &mut ranges)
+            .is_err()
+        {
+            return;
+        }
+        let mut off = 0_usize;
+        for (pa, len) in ranges {
+            let Ok(chunk) = usize::try_from(len) else {
+                break;
+            };
+            let end = off.saturating_add(chunk).min(dst.len());
+            if let Some(slice) = dst.get_mut(off..end)
+                && self
+                    .undo_journal
+                    .apply_undo_after(self.current_op_seq, pa, slice)
+            {
+                self.undo_reverted.set(true);
+            }
+            off = end;
+            if off >= dst.len() {
+                break;
+            }
+        }
+    }
+}
+
+impl GpuMemoryReader for ImageGpuMemoryBus<'_, '_, '_> {
+    fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        self.inner.read_gpu(gpu_va, dst)?;
+        self.replay_undo_for_gpu_slice(gpu_va, dst);
+        Ok(())
+    }
+
+    fn defers_render_conditions(&self) -> bool {
+        self.inner.defers_render_conditions()
+    }
+
+    fn render_condition(&mut self) -> Result<bool, GpuExecError> {
+        self.inner.render_condition()
+    }
+
+    fn read_list_slots(
+        &mut self,
+        slots: &[u32],
+        out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        self.inner.read_list_slots(slots, out_words)
+    }
+}
+
+impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
+    fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+        self.inner.write_gpu(gpu_va, src)
+    }
+
+    fn write_gpu_batch(&mut self, writes: &[(GpuVAddr, &[u8])]) -> Result<(), GpuExecError> {
+        self.inner.write_gpu_batch(writes)
+    }
+
+    fn read_gpu_zero_unmapped(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+    ) -> Result<u64, GpuExecError> {
+        let zeroed = self.inner.read_gpu_zero_unmapped(gpu_va, dst)?;
+        if !self.undo_journal.is_empty() && !dst.is_empty() {
+            let mut va = gpu_va.get();
+            let mut rem = dst;
+            while !rem.is_empty() {
+                match self.inner.dma_segment(GpuVAddr::new(va), rem.len()) {
+                    Some((chunk, mapped)) if chunk > 0 => {
+                        let (head, tail) = rem.split_at_mut(chunk.min(rem.len()));
+                        if mapped {
+                            self.replay_undo_for_gpu_slice(GpuVAddr::new(va), head);
+                        }
+                        va = va.wrapping_add(head.len() as u64);
+                        rem = tail;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Ok(zeroed)
+    }
+
+    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+        self.inner.dma_segment(va, len)
+    }
+
+    fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+        self.inner.increment_syncpoint(id)
+    }
+
+    fn gpu_ticks(&self) -> u64 {
+        self.inner.gpu_ticks()
+    }
+
+    fn resolve_backing_ranges(
+        &self,
+        gpu_va: GpuVAddr,
+        len: u64,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), GpuExecError> {
+        self.inner.resolve_backing_ranges(gpu_va, len, out)
+    }
+
+    fn global_write_epoch(&self) -> Option<u64> {
+        self.inner.global_write_epoch()
+    }
+
+    fn non_inline_write_epoch(&self) -> Option<u64> {
+        self.inner.non_inline_write_epoch()
+    }
+
+    fn begun_write_epoch(&self) -> Option<u64> {
+        self.inner.begun_write_epoch()
+    }
+
+    fn settled_write_epoch(&self) -> Option<u64> {
+        self.inner.settled_write_epoch()
+    }
+
+    fn bus_epoch_snapshot(
+        &self,
+        with_effective: bool,
+    ) -> viberden_gpu_core::maxwell::BusEpochSnapshot {
+        self.inner.bus_epoch_snapshot(with_effective)
+    }
+
+    fn all_physical_region_armed_epochs_match(&self, pairs: &[(usize, u64)]) -> Option<bool> {
+        self.inner.all_physical_region_armed_epochs_match(pairs)
+    }
+
+    fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
+        self.inner.begun_armed_invalidation_epoch()
+    }
+
+    fn note_exec_op_tag(&mut self, tag: &'static str) {
+        self.inner.note_exec_op_tag(tag);
+    }
+
+    fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+        self.inner.resolve_single_span_phys(gpu_va, len)
+    }
+
+    fn resolve_single_span_phys_mapped_prefix(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Option<(u64, usize)> {
+        self.inner.resolve_single_span_phys_mapped_prefix(gpu_va, len)
+    }
+
+    fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+        if !expected.is_empty()
+            && self
+                .undo_journal
+                .overlaps_after(self.current_op_seq, &[(phys, expected.len() as u64)])
+        {
+            return None;
+        }
+        self.inner.bytes_equal_physical(phys, expected)
+    }
+
+    fn read_physical_if_changed(
+        &self,
+        phys: u64,
+        expected: &[u8],
+        dst: &mut [u8],
+    ) -> Option<bool> {
+        if !expected.is_empty()
+            && self
+                .undo_journal
+                .overlaps_after(self.current_op_seq, &[(phys, expected.len() as u64)])
+        {
+            return None;
+        }
+        self.inner.read_physical_if_changed(phys, expected, dst)
+    }
+
+    fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {
+        if !self.undo_journal.is_empty() {
+            for &(pa, _) in words {
+                if self
+                    .undo_journal
+                    .overlaps_after(self.current_op_seq, &[(pa, 32)])
+                {
+                    return None;
+                }
+            }
+        }
+        self.inner.all_physical_desc_words_equal(words)
+    }
+
+    fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+        if !self.inner.read_physical_bytes(phys, dst) {
+            return false;
+        }
+        if self
+            .undo_journal
+            .apply_undo_after(self.current_op_seq, phys, dst)
+        {
+            self.undo_reverted.set(true);
+        }
+        true
+    }
+
+    fn owes_physical_range(&self, phys: u64, len: u64) -> bool {
+        self.inner.owes_physical_range(phys, len)
+            || self
+                .undo_journal
+                .overlaps_after(self.current_op_seq, &[(phys, len)])
+    }
+
+    fn read_marked_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+        if !self.inner.read_marked_physical_bytes(phys, dst) {
+            return false;
+        }
+        if self
+            .undo_journal
+            .apply_undo_after(self.current_op_seq, phys, dst)
+        {
+            self.undo_reverted.set(true);
+        }
+        true
+    }
+
+    fn armed_invalidation_epoch(&self) -> Option<u64> {
+        self.inner.armed_invalidation_epoch()
+    }
+
+    fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.inner
+            .physical_region_armed_invalidation_epoch(region_idx)
+    }
+
+    fn arm_ro_gpu_range(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+        if !len.is_zero() && !self.undo_journal.is_empty() {
+            let mut ranges = Vec::new();
+            self.inner
+                .resolve_gpu_physical_ranges(gpu_va, len, &mut ranges)?;
+            if self
+                .undo_journal
+                .overlaps_after(self.current_op_seq, &ranges)
+            {
+                self.undo_reverted.set(true);
+                return Ok(None);
+            }
+        }
+        self.inner.arm_ro_gpu_range(gpu_va, len)
+    }
+
+    fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+        self.inner.validate_gpu_page_epochs(stamps)
+    }
+
+    fn gmmu_mapping_generation(&self) -> Option<u64> {
+        self.inner.gmmu_mapping_generation()
+    }
+
+    fn host_mapping_epoch(&self) -> Option<u64> {
+        self.inner.host_mapping_epoch()
+    }
+
+    fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+        self.inner.mapping_invalidation_epoch()
+    }
+
+    fn invalidated_ranges_since(
+        &self,
+        prev_gmmu_inval: u64,
+        prev_host_inval: u64,
+        out_gpu_vas: &mut Vec<(u64, u64)>,
+        out_phys: &mut Vec<(u64, u64)>,
+    ) -> bool {
+        self.inner
+            .invalidated_ranges_since(prev_gmmu_inval, prev_host_inval, out_gpu_vas, out_phys)
+    }
+
+    fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+        self.inner.region_write_epoch_for_gpu_range(gpu_va, len)
+    }
+
+    fn region_write_epoch_for_gpu_range_mapped(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Option<u64> {
+        self.inner
+            .region_write_epoch_for_gpu_range_mapped(gpu_va, len)
+    }
+
+    fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.inner.physical_region_write_epoch(region_idx)
+    }
+
+    fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.inner.physical_region_non_inline_write_epoch(region_idx)
+    }
+
+    fn validate_gpu_page_epochs_for_range(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        stamps: &[(PageIndex, ContentEpoch)],
+    ) -> bool {
+        self.inner
+            .validate_gpu_page_epochs_for_range(gpu_va, len, stamps)
+    }
+
+    fn validate_gpu_page_mapping(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        stamps: &[(PageIndex, ContentEpoch)],
+    ) -> bool {
+        self.inner.validate_gpu_page_mapping(gpu_va, len, stamps)
+    }
+
+    fn find_dirty_gpu_pages(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        self.inner.find_dirty_gpu_pages(stamps, out_dirty_pages)
+    }
+
+    fn find_dirty_gpu_pages_in_regions(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        regions: &[usize],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        self.inner
+            .find_dirty_gpu_pages_in_regions(stamps, regions, out_dirty_pages)
+    }
+
+    fn refresh_dirty_gpu_page_epochs(
+        &self,
+        stamps: &mut [(PageIndex, ContentEpoch)],
+        out_dirty_indices: &mut Vec<usize>,
+    ) -> bool {
+        self.inner
+            .refresh_dirty_gpu_page_epochs(stamps, out_dirty_indices)
+    }
+
+    fn resolve_gpu_physical_ranges(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), GpuExecError> {
+        self.inner.resolve_gpu_physical_ranges(gpu_va, len, out)
+    }
+
+    fn mark_gpu_image_producer_ranges(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner
+            .mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)
+    }
+
+    fn mark_gpu_image_producer_ranges_with_armed_epochs(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<Option<(u64, u64)>, GpuExecError> {
+        self.inner
+            .mark_gpu_image_producer_ranges_with_armed_epochs(image_id, phys_ranges, work_seq)
+    }
+
+    fn advance_gpu_image_producer_work_seq(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner
+            .advance_gpu_image_producer_work_seq(image_id, phys_ranges, work_seq)
+    }
+
+    fn mark_report_page_or_exact(
+        &mut self,
+        image_id: u64,
+        page_paddr: u64,
+        exact_range: (u64, u64),
+        work_seq: WorkSeq,
+    ) -> Result<bool, GpuExecError> {
+        self.inner
+            .mark_report_page_or_exact(image_id, page_paddr, exact_range, work_seq)
+    }
+
+    fn mark_gpu_image_producers_batch(
+        &mut self,
+        items: &[(u64, &[(u64, u64)], bool)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner.mark_gpu_image_producers_batch(items, work_seq)
+    }
+
+    fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {
+        self.inner.discard_gpu_image_producer(image_id)
+    }
+
+    fn discard_gpu_image_producers_batch(&mut self, image_ids: &[u64]) -> Result<(), GpuExecError> {
+        self.inner.discard_gpu_image_producers_batch(image_ids)
+    }
+
+    fn land_gpu_image_producer_ranges(
+        &mut self,
+        image_id: u64,
+        writes: &[(u64, &[u8])],
+        still_current: bool,
+    ) -> Result<bool, GpuExecError> {
+        self.inner
+            .land_gpu_image_producer_ranges(image_id, writes, still_current)
+    }
+
+    fn was_undo_reverted(&self) -> bool {
+        self.undo_reverted.get()
+    }
+
+    fn clear_undo_reverted(&mut self) {
+        self.undo_reverted.set(false);
+    }
+
+    fn take_undo_reverted(&mut self) -> bool {
+        self.undo_reverted.replace(false)
+    }
+}
+
+/// `DataStage` bus wrapper enforcing Rules 2, 3, and 5 (`docs/architecture.md` §5.4).
+struct DataGpuMemoryBus<'a, 'b, 't, 'h, 'g, 's> {
+    inner: CliGpuMemoryBus<'a, 'h, 'g>,
+    batch_tx: &'b RefCell<ImageStageBatchSender<'t, 's>>,
+    image_writes: &'a viberden_gpu_vk::SharedImageWrites,
+    undo_journal: &'a viberden_gpu_vk::UndoJournal,
+    images_op_progress: &'a BackStageProgress,
+    submit_gate: &'s SubmitGate,
+    commands_run: &'t RefCell<Option<crate::submit_gate::CommandsRun<'s>>>,
+    current_write_op: u64,
+    prev_emitted_op: u64,
+}
+
+impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
+    #[inline]
+    fn flush_image_batch(&self) -> Result<(), GpuExecError> {
+        self.batch_tx
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("image_batch_reentrant_borrow"))?
+            .flush()
+    }
+
+    fn syncpoint_shim_id(&self, va: GpuVAddr, len: usize) -> Option<u32> {
+        if len != 4 {
+            return None;
+        }
+        let shim = self.inner.as_space.syncpoint_shim_va()?;
+        if va.get() < shim || va.get().wrapping_sub(shim).trailing_zeros() < 2 {
+            return None;
+        }
+        let id_u32 = u32::try_from(va.get().wrapping_sub(shim) >> 2).ok()?;
+        self.inner.syncpoints.slot(id_u32).map(|_| id_u32)
+    }
+
+    fn take_gate(&self) -> bool {
+        self.commands_run
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut g| g.take())
+            .is_some()
+    }
+
+    fn restore_gate(&self, had_gate: bool) {
+        if had_gate
+            && let Ok(mut g) = self.commands_run.try_borrow_mut()
+        {
+            *g = Some(self.submit_gate.run_commands());
+        }
+    }
+
+    fn wait_images_dropping_gate(&mut self, target_op: u64) -> Result<(), GpuExecError> {
+        if target_op == 0 || self.images_op_progress.consumed_seq() >= target_op {
+            return Ok(());
+        }
+        // Flush any buffered ops first so `image_thread` can reach `target_op`.
+        self.flush_image_batch()?;
+        let had_gate = self.take_gate();
+        let res = self.images_op_progress.wait_for(target_op);
+        self.restore_gate(had_gate);
+        res
+    }
+
+    fn wait_rule2_for_phys(&mut self, phys_ranges: &[(u64, u64)]) -> Result<(), GpuExecError> {
+        if phys_ranges.is_empty() {
+            return Ok(());
+        }
+        let consumed = self.images_op_progress.consumed_seq();
+        let overlap = self.image_writes.overlap_op_seq(phys_ranges, consumed);
+        if let Some(target_op) = overlap {
+            let t0 = Instant::now();
+            self.wait_images_dropping_gate(target_op)?;
+            if let Some(h) = self.inner.land_handle {
+                h.record_d2i_img_write_wait(
+                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_read_ready_for_phys(&mut self, phys_ranges: &[(u64, u64)]) -> Result<(), GpuExecError> {
+        if phys_ranges.is_empty() {
+            return Ok(());
+        }
+        self.wait_rule2_for_phys(phys_ranges)?;
+        let Some(h) = self.inner.land_handle else {
+            return Ok(());
+        };
+        let land_surf = h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(phys_ranges);
+        let land_ssbo =
+            h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(phys_ranges);
+        if land_ssbo {
+            self.flush_image_batch()?;
+            let had_gate = self.take_gate();
+            let cutoff_res = h.wait_images_for_dirty_ssbos(
+                phys_ranges,
+                true,
+                false,
+                Some(self.current_write_op),
+            );
+            self.restore_gate(had_gate);
+            let cutoff = cutoff_res?;
+            if land_surf {
+                land_phys_ranges_with_guards(
+                    "gpu read",
+                    self.inner.guards,
+                    h,
+                    phys_ranges,
+                    true,
+                    false,
+                    true,
+                )?;
+            }
+            let landed = h.readback_overlapping_dirty_ssbos_at(
+                "gpu read",
+                phys_ranges,
+                false,
+                true,
+                cutoff,
+            )?;
+            landed.commit(|entry| {
+                for guard in self.inner.guards.iter() {
+                    let _ = commit_ssbo_landing_to_host(
+                        guard.host(),
+                        entry.producer_id,
+                        &entry.phys_segments,
+                        &entry.spans,
+                        entry.keep_producer,
+                    )?;
+                }
+                Ok::<(), GpuExecError>(())
+            })?;
+        } else if land_surf {
+            land_phys_ranges_with_guards(
+                "gpu read",
+                self.inner.guards,
+                h,
+                phys_ranges,
+                true,
+                false,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn prepare_write_phys(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+        total_bytes: usize,
+    ) -> Result<(), GpuExecError> {
+        if phys_ranges.is_empty() || total_bytes == 0 {
+            return Ok(());
+        }
+        self.wait_rule2_for_phys(phys_ranges)?;
+        if total_bytes > DATA_STAGE_UNDO_LARGE_WRITE_BYTES {
+            self.wait_images_dropping_gate(self.prev_emitted_op)?;
+        }
+        if let Some(h) = self.inner.land_handle {
+            let land_surf =
+                h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(phys_ranges);
+            if land_surf {
+                land_phys_ranges_with_guards(
+                    "gpu write",
+                    self.inner.guards,
+                    h,
+                    phys_ranges,
+                    true,
+                    false,
+                    false,
+                )?;
+            }
+            let use_overlay = self
+                .inner
+                .guards
+                .first()
+                .is_some_and(|g| g.host().producer_cpu_write_overlay());
+            let land_ssbo = !use_overlay
+                && h.dirty_ssbo_count() > 0
+                && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges);
+            if land_ssbo {
+                self.flush_image_batch()?;
+                let had_gate = self.take_gate();
+                let cutoff_res = h.wait_images_for_dirty_ssbos(
+                    phys_ranges,
+                    false,
+                    false,
+                    Some(self.current_write_op),
+                );
+                self.restore_gate(had_gate);
+                let cutoff = cutoff_res?;
+                let landed = h.readback_overlapping_dirty_ssbos_at(
+                    "gpu write",
+                    phys_ranges,
+                    false,
+                    false,
+                    cutoff,
+                )?;
+                landed.commit(|entry| {
+                    for guard in self.inner.guards.iter() {
+                        let _ = commit_ssbo_landing_to_host(
+                            guard.host(),
+                            entry.producer_id,
+                            &entry.phys_segments,
+                            &entry.spans,
+                            entry.keep_producer,
+                        )?;
+                    }
+                    Ok::<(), GpuExecError>(())
+                })?;
+            }
+        }
+        if total_bytes <= DATA_STAGE_UNDO_LARGE_WRITE_BYTES {
+            let needs_undo = self.prev_emitted_op > self.images_op_progress.consumed_seq()
+                || self.inner.land_handle.is_some_and(|h| {
+                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges)
+                });
+            if needs_undo {
+                let had_gate = std::cell::Cell::new(false);
+                let guards = &self.inner.guards;
+                let submit_gate = self.submit_gate;
+                let commands_run = self.commands_run;
+                let batch_tx = self.batch_tx;
+                let images_op_progress = self.images_op_progress;
+                let undo_journal = self.undo_journal;
+                let prune_target = self.current_write_op;
+                let mut stack_undo = [(0_u64, 0_usize); 64];
+                let mut heap_undo: Vec<(u64, usize)> = Vec::new();
+                let undo_ranges: &[(u64, usize)] = if phys_ranges.len() <= stack_undo.len() {
+                    let mut n = 0_usize;
+                    for &(pa, len) in phys_ranges {
+                        if let Ok(l) = usize::try_from(len)
+                            && let Some(slot) = stack_undo.get_mut(n)
+                        {
+                            *slot = (pa, l);
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    stack_undo.get(..n).unwrap_or(&[])
+                } else {
+                    heap_undo.reserve(phys_ranges.len());
+                    for &(pa, len) in phys_ranges {
+                        if let Ok(l) = usize::try_from(len) {
+                            heap_undo.push((pa, l));
+                        }
+                    }
+                    heap_undo.as_slice()
+                };
+                self.undo_journal.record_batch_before_write(
+                    self.current_write_op,
+                    undo_ranges,
+                    |pa, dst| {
+                        let Some(primary) = guards.first() else {
+                            dst.fill(0);
+                            return Ok(());
+                        };
+                        primary
+                            .read_physical_bytes(GuestPAddr::new(pa), dst)
+                            .map_err(|_| GpuExecError::InvalidSurface("undo_read_prev_failed"))
+                    },
+                    || {
+                        had_gate.set(
+                            commands_run
+                                .try_borrow_mut()
+                                .ok()
+                                .and_then(|mut g| g.take())
+                                .is_some(),
+                        );
+                        // Ensure ImageStage can prune entries pushed at `current_write_op` even
+                        // when no ImageOp carrying that op_seq has been emitted yet.
+                        if let Ok(mut btx) = batch_tx.try_borrow_mut() {
+                            if prune_target > btx.last_sent_op.load(std::sync::atomic::Ordering::Acquire) {
+                                if prune_target > btx.max_op_seq {
+                                    btx.max_op_seq = prune_target;
+                                }
+                                btx.pending.push(BatchedImageOp::PruneFence {
+                                    op_seq: prune_target,
+                                });
+                                let _ = btx.flush_without_gate_borrow();
+                            } else if images_op_progress.consumed_seq() >= prune_target {
+                                undo_journal.prune_up_to(prune_target);
+                            } else {
+                                let _ = btx.flush_without_gate_borrow();
+                            }
+                        }
+                    },
+                    || {
+                        if had_gate.replace(false)
+                            && let Ok(mut g) = commands_run.try_borrow_mut()
+                        {
+                            *g = Some(submit_gate.run_commands());
+                        }
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_mapped_phys_for_read(&self, gpu_va: GpuVAddr, len: usize) -> Vec<(u64, u64)> {
+        let mut ranges = Vec::new();
+        let mut va = gpu_va.get();
+        let mut rem = len;
+        while rem > 0 {
+            match self.inner.dma_segment(GpuVAddr::new(va), rem) {
+                Some((chunk, mapped)) if chunk > 0 => {
+                    let take = chunk.min(rem);
+                    if mapped {
+                        let _ = self.inner.resolve_gpu_physical_ranges(
+                            GpuVAddr::new(va),
+                            ByteLen::new(take as u64),
+                            &mut ranges,
+                        );
+                    }
+                    va = va.wrapping_add(take as u64);
+                    rem = rem.saturating_sub(take);
+                }
+                _ => break,
+            }
+        }
+        ranges
+    }
+}
+
+impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
+    fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        if !dst.is_empty() && self.syncpoint_shim_id(gpu_va, dst.len()).is_none() {
+            let len_bl = ByteLen::new(dst.len() as u64);
+            let host_inval = self
+                .inner
+                .guards
+                .first()
+                .map(|p| p.host().translator().invalidation_epoch());
+            if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len_bl) {
+                let single = [(pa, len_bl.get())];
+                self.ensure_read_ready_for_phys(&single)?;
+                if let Some(primary) = self.inner.guards.first()
+                    && primary
+                        .read_physical_bytes(GuestPAddr::new(pa), dst)
+                        .is_ok()
+                    && Some(primary.host().translator().invalidation_epoch()) == host_inval
+                {
+                    return Ok(());
+                }
+            } else {
+                let mut ranges = Vec::new();
+                if self
+                    .inner
+                    .resolve_gpu_physical_ranges(gpu_va, len_bl, &mut ranges)
+                    .is_ok()
+                {
+                    self.ensure_read_ready_for_phys(&ranges)?;
+                }
+            }
+        }
+        self.inner.read_gpu(gpu_va, dst)
+    }
+
+    fn defers_render_conditions(&self) -> bool {
+        self.inner.defers_render_conditions()
+    }
+
+    fn render_condition(&mut self) -> Result<bool, GpuExecError> {
+        self.inner.render_condition()
+    }
+
+    fn read_list_slots(
+        &mut self,
+        slots: &[u32],
+        out_words: &mut [u32],
+    ) -> Result<(), GpuExecError> {
+        self.inner.read_list_slots(slots, out_words)
+    }
+}
+
+impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
+    fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+        if let Some(id) = self.syncpoint_shim_id(gpu_va, src.len()) {
+            return self.increment_syncpoint(id);
+        }
+        if !src.is_empty() {
+            let len_bl = ByteLen::new(src.len() as u64);
+            if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len_bl) {
+                let single = [(pa, len_bl.get())];
+                self.prepare_write_phys(&single, src.len())?;
+            } else {
+                let mut ranges = Vec::new();
+                if self
+                    .inner
+                    .resolve_gpu_physical_ranges(gpu_va, len_bl, &mut ranges)
+                    .is_ok()
+                {
+                    self.prepare_write_phys(&ranges, src.len())?;
+                }
+            }
+        }
+        let _data_op = viberden_gpu_vk::enter_data_op_seq(self.current_write_op);
+        self.inner.write_gpu(gpu_va, src)
+    }
+
+    fn write_gpu_batch(&mut self, writes: &[(GpuVAddr, &[u8])]) -> Result<(), GpuExecError> {
+        if writes
+            .iter()
+            .any(|&(va, src)| self.syncpoint_shim_id(va, src.len()).is_some())
+        {
+            for &(va, src) in writes {
+                self.write_gpu(va, src)?;
+            }
+            return Ok(());
+        }
+        let mut stack_ranges = [(0_u64, 0_u64); 64];
+        let mut stack_n = 0_usize;
+        let mut heap_ranges: Option<Vec<(u64, u64)>> = None;
+        let mut total_bytes = 0_usize;
+        for &(va, src) in writes {
+            if src.is_empty() {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(src.len());
+            let len_bl = ByteLen::new(src.len() as u64);
+            if let Some(ref mut vec) = heap_ranges {
+                let _ = self.inner.resolve_gpu_physical_ranges(va, len_bl, vec);
+            } else if stack_n < stack_ranges.len()
+                && let Some(pa) = self.inner.resolve_single_span_phys(va, len_bl)
+                && let Some(slot) = stack_ranges.get_mut(stack_n)
+            {
+                *slot = (pa, len_bl.get());
+                stack_n = stack_n.saturating_add(1);
+            } else {
+                let mut vec = Vec::with_capacity(writes.len());
+                vec.extend_from_slice(stack_ranges.get(..stack_n).unwrap_or(&[]));
+                let _ = self.inner.resolve_gpu_physical_ranges(va, len_bl, &mut vec);
+                heap_ranges = Some(vec);
+            }
+        }
+        if total_bytes > 0 {
+            let slice = heap_ranges
+                .as_deref()
+                .unwrap_or_else(|| stack_ranges.get(..stack_n).unwrap_or(&[]));
+            self.prepare_write_phys(slice, total_bytes)?;
+        }
+        let _data_op = viberden_gpu_vk::enter_data_op_seq(self.current_write_op);
+        self.inner.write_gpu_batch(writes)
+    }
+
+    fn write_inline_cbuf_batch<'a>(
+        &mut self,
+        writes: &[(GpuVAddr, &'a [u8])],
+        out_written_phys: &mut [(u64, &'a [u8])],
+    ) -> Result<Option<usize>, GpuExecError> {
+        if writes
+            .iter()
+            .any(|&(va, src)| self.syncpoint_shim_id(va, src.len()).is_some())
+        {
+            for &(va, src) in writes {
+                self.write_gpu(va, src)?;
+            }
+            return Ok(None);
+        }
+        let mut stack_ranges = [(0_u64, 0_u64); 64];
+        let mut stack_n = 0_usize;
+        let mut heap_ranges: Option<Vec<(u64, u64)>> = None;
+        let mut total_bytes = 0_usize;
+        for &(va, src) in writes {
+            if src.is_empty() {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(src.len());
+            let len_bl = ByteLen::new(src.len() as u64);
+            if let Some(ref mut vec) = heap_ranges {
+                let _ = self.inner.resolve_gpu_physical_ranges(va, len_bl, vec);
+            } else if stack_n < stack_ranges.len()
+                && let Some(pa) = self.inner.resolve_single_span_phys(va, len_bl)
+                && let Some(slot) = stack_ranges.get_mut(stack_n)
+            {
+                *slot = (pa, len_bl.get());
+                stack_n = stack_n.saturating_add(1);
+            } else {
+                let mut vec = Vec::with_capacity(writes.len());
+                vec.extend_from_slice(stack_ranges.get(..stack_n).unwrap_or(&[]));
+                let _ = self.inner.resolve_gpu_physical_ranges(va, len_bl, &mut vec);
+                heap_ranges = Some(vec);
+            }
+        }
+        if total_bytes > 0 {
+            let slice = heap_ranges
+                .as_deref()
+                .unwrap_or_else(|| stack_ranges.get(..stack_n).unwrap_or(&[]));
+            self.prepare_write_phys(slice, total_bytes)?;
+        }
+        let _data_op = viberden_gpu_vk::enter_data_op_seq(self.current_write_op);
+        self.inner.write_inline_cbuf_batch(writes, out_written_phys)
+    }
+
+    fn read_gpu_zero_unmapped(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+    ) -> Result<u64, GpuExecError> {
+        if !dst.is_empty() && self.syncpoint_shim_id(gpu_va, dst.len()).is_none() {
+            let len_bl = ByteLen::new(dst.len() as u64);
+            let host_inval = self
+                .inner
+                .guards
+                .first()
+                .map(|p| p.host().translator().invalidation_epoch());
+            if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len_bl) {
+                let single = [(pa, len_bl.get())];
+                self.ensure_read_ready_for_phys(&single)?;
+                if let Some(primary) = self.inner.guards.first()
+                    && primary
+                        .read_physical_bytes(GuestPAddr::new(pa), dst)
+                        .is_ok()
+                    && Some(primary.host().translator().invalidation_epoch()) == host_inval
+                {
+                    return Ok(0);
+                }
+            } else if let Some((pa, mapped_len)) =
+                self.inner.resolve_single_span_phys_mapped_prefix(gpu_va, len_bl)
+            {
+                if mapped_len == 0 {
+                    dst.fill(0);
+                    return Ok(dst.len() as u64);
+                }
+                let single = [(pa, mapped_len as u64)];
+                self.ensure_read_ready_for_phys(&single)?;
+                if let Some(primary) = self.inner.guards.first()
+                    && let Some((head, tail)) = dst.split_at_mut_checked(mapped_len)
+                    && primary
+                        .read_physical_bytes(GuestPAddr::new(pa), head)
+                        .is_ok()
+                    && Some(primary.host().translator().invalidation_epoch()) == host_inval
+                {
+                    tail.fill(0);
+                    return Ok(tail.len() as u64);
+                }
+            } else {
+                let ranges = self.resolve_mapped_phys_for_read(gpu_va, dst.len());
+                self.ensure_read_ready_for_phys(&ranges)?;
+            }
+        }
+        self.inner.read_gpu_zero_unmapped(gpu_va, dst)
+    }
+
+    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+        self.inner.dma_segment(va, len)
+    }
+
+    fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+        if self.inner.syncpoints.slot(id).is_none() {
+            return Err(GpuExecError::InvalidSurface("syncpoint id out of range"));
+        }
+        self.batch_tx
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("image_batch_reentrant_borrow"))?
+            .push(BatchedImageOp::SyncpointIncrement { op_seq: 0, id })
+    }
+
+    fn gpu_ticks(&self) -> u64 {
+        self.inner.gpu_ticks()
+    }
+
+    fn resolve_backing_ranges(
+        &self,
+        gpu_va: GpuVAddr,
+        len: u64,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), GpuExecError> {
+        self.inner.resolve_backing_ranges(gpu_va, len, out)
+    }
+
+    fn global_write_epoch(&self) -> Option<u64> {
+        self.inner.global_write_epoch()
+    }
+
+    fn non_inline_write_epoch(&self) -> Option<u64> {
+        self.inner.non_inline_write_epoch()
+    }
+
+    fn begun_write_epoch(&self) -> Option<u64> {
+        self.inner.begun_write_epoch()
+    }
+
+    fn settled_write_epoch(&self) -> Option<u64> {
+        self.inner.settled_write_epoch()
+    }
+
+    fn bus_epoch_snapshot(
+        &self,
+        with_effective: bool,
+    ) -> viberden_gpu_core::maxwell::BusEpochSnapshot {
+        self.inner.bus_epoch_snapshot(with_effective)
+    }
+
+    fn all_physical_region_armed_epochs_match(&self, pairs: &[(usize, u64)]) -> Option<bool> {
+        self.inner.all_physical_region_armed_epochs_match(pairs)
+    }
+
+    fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
+        self.inner.begun_armed_invalidation_epoch()
+    }
+
+    fn note_exec_op_tag(&mut self, tag: &'static str) {
+        self.inner.note_exec_op_tag(tag);
+    }
+
+    fn resolve_single_span_phys(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+        self.inner.resolve_single_span_phys(gpu_va, len)
+    }
+
+    fn resolve_single_span_phys_mapped_prefix(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Option<(u64, usize)> {
+        self.inner.resolve_single_span_phys_mapped_prefix(gpu_va, len)
+    }
+
+    fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+        if !expected.is_empty()
+            && self.image_writes.overlaps_after(
+                &[(phys, expected.len() as u64)],
+                self.images_op_progress.consumed_seq(),
+            )
+        {
+            return None;
+        }
+        self.inner.bytes_equal_physical(phys, expected)
+    }
+
+    fn read_physical_if_changed(
+        &self,
+        phys: u64,
+        expected: &[u8],
+        dst: &mut [u8],
+    ) -> Option<bool> {
+        if !expected.is_empty()
+            && self.image_writes.overlaps_after(
+                &[(phys, expected.len() as u64)],
+                self.images_op_progress.consumed_seq(),
+            )
+        {
+            return None;
+        }
+        self.inner.read_physical_if_changed(phys, expected, dst)
+    }
+
+    fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {
+        let consumed = self.images_op_progress.consumed_seq();
+        for &(pa, _) in words {
+            if self.image_writes.overlaps_after(&[(pa, 32)], consumed) {
+                return None;
+            }
+        }
+        self.inner.all_physical_desc_words_equal(words)
+    }
+
+    fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+        if !dst.is_empty()
+            && self.image_writes.overlaps_after(
+                &[(phys, dst.len() as u64)],
+                self.images_op_progress.consumed_seq(),
+            )
+        {
+            return false;
+        }
+        self.inner.read_physical_bytes(phys, dst)
+    }
+
+    fn owes_physical_range(&self, phys: u64, len: u64) -> bool {
+        self.inner.owes_physical_range(phys, len)
+            || self
+                .image_writes
+                .overlaps_after(&[(phys, len)], self.images_op_progress.consumed_seq())
+    }
+
+    fn read_marked_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
+        self.inner.read_marked_physical_bytes(phys, dst)
+    }
+
+    fn armed_invalidation_epoch(&self) -> Option<u64> {
+        self.inner.armed_invalidation_epoch()
+    }
+
+    fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.inner
+            .physical_region_armed_invalidation_epoch(region_idx)
+    }
+
+    fn arm_ro_gpu_range(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+        if !len.is_zero() {
+            if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len) {
+                let single = [(pa, len.get())];
+                self.wait_rule2_for_phys(&single)?;
+            } else {
+                let mut ranges = Vec::new();
+                self.inner
+                    .resolve_gpu_physical_ranges(gpu_va, len, &mut ranges)?;
+                self.wait_rule2_for_phys(&ranges)?;
+            }
+        }
+        self.inner.arm_ro_gpu_range(gpu_va, len)
+    }
+
+    fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+        self.inner.validate_gpu_page_epochs(stamps)
+    }
+
+    fn gmmu_mapping_generation(&self) -> Option<u64> {
+        self.inner.gmmu_mapping_generation()
+    }
+
+    fn host_mapping_epoch(&self) -> Option<u64> {
+        self.inner.host_mapping_epoch()
+    }
+
+    fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+        self.inner.mapping_invalidation_epoch()
+    }
+
+    fn invalidated_ranges_since(
+        &self,
+        prev_gmmu_inval: u64,
+        prev_host_inval: u64,
+        out_gpu_vas: &mut Vec<(u64, u64)>,
+        out_phys: &mut Vec<(u64, u64)>,
+    ) -> bool {
+        self.inner
+            .invalidated_ranges_since(prev_gmmu_inval, prev_host_inval, out_gpu_vas, out_phys)
+    }
+
+    fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+        self.inner.region_write_epoch_for_gpu_range(gpu_va, len)
+    }
+
+    fn region_write_epoch_for_gpu_range_mapped(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Option<u64> {
+        self.inner
+            .region_write_epoch_for_gpu_range_mapped(gpu_va, len)
+    }
+
+    fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.inner.physical_region_write_epoch(region_idx)
+    }
+
+    fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.inner.physical_region_non_inline_write_epoch(region_idx)
+    }
+
+    fn validate_gpu_page_epochs_for_range(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        stamps: &[(PageIndex, ContentEpoch)],
+    ) -> bool {
+        self.inner
+            .validate_gpu_page_epochs_for_range(gpu_va, len, stamps)
+    }
+
+    fn validate_gpu_page_mapping(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        stamps: &[(PageIndex, ContentEpoch)],
+    ) -> bool {
+        self.inner.validate_gpu_page_mapping(gpu_va, len, stamps)
+    }
+
+    fn find_dirty_gpu_pages(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        self.inner.find_dirty_gpu_pages(stamps, out_dirty_pages)
+    }
+
+    fn find_dirty_gpu_pages_in_regions(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        regions: &[usize],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        self.inner
+            .find_dirty_gpu_pages_in_regions(stamps, regions, out_dirty_pages)
+    }
+
+    fn refresh_dirty_gpu_page_epochs(
+        &self,
+        stamps: &mut [(PageIndex, ContentEpoch)],
+        out_dirty_indices: &mut Vec<usize>,
+    ) -> bool {
+        self.inner
+            .refresh_dirty_gpu_page_epochs(stamps, out_dirty_indices)
+    }
+
+    fn resolve_gpu_physical_ranges(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), GpuExecError> {
+        self.inner.resolve_gpu_physical_ranges(gpu_va, len, out)
+    }
+
+    fn mark_gpu_image_producer_ranges(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner
+            .mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)
+    }
+
+    fn mark_gpu_image_producer_ranges_with_armed_epochs(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<Option<(u64, u64)>, GpuExecError> {
+        self.inner
+            .mark_gpu_image_producer_ranges_with_armed_epochs(image_id, phys_ranges, work_seq)
+    }
+
+    fn advance_gpu_image_producer_work_seq(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner
+            .advance_gpu_image_producer_work_seq(image_id, phys_ranges, work_seq)
+    }
+
+    fn mark_report_page_or_exact(
+        &mut self,
+        image_id: u64,
+        page_paddr: u64,
+        exact_range: (u64, u64),
+        work_seq: WorkSeq,
+    ) -> Result<bool, GpuExecError> {
+        self.inner
+            .mark_report_page_or_exact(image_id, page_paddr, exact_range, work_seq)
+    }
+
+    fn mark_gpu_image_producers_batch(
+        &mut self,
+        items: &[(u64, &[(u64, u64)], bool)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner.mark_gpu_image_producers_batch(items, work_seq)
+    }
+
+    fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {
+        self.inner.discard_gpu_image_producer(image_id)
+    }
+
+    fn discard_gpu_image_producers_batch(&mut self, image_ids: &[u64]) -> Result<(), GpuExecError> {
+        self.inner.discard_gpu_image_producers_batch(image_ids)
+    }
+
+    fn land_gpu_image_producer_ranges(
+        &mut self,
+        image_id: u64,
+        writes: &[(u64, &[u8])],
+        still_current: bool,
+    ) -> Result<bool, GpuExecError> {
+        self.inner
+            .land_gpu_image_producer_ranges(image_id, writes, still_current)
+    }
+}
+
+struct DataMaxwell3dSink<'a, 'b, 't, 's> {
+    data: &'a RefCell<&'a mut viberden_gpu_vk::SplitDataStage>,
+    batch_tx: &'b RefCell<ImageStageBatchSender<'t, 's>>,
+    submit_gate: &'s SubmitGate,
+    commands_run: &'t RefCell<Option<crate::submit_gate::CommandsRun<'s>>>,
+    skipped: &'t SkippedGpuOps<'t>,
+    timing_enabled: bool,
+    sink3d_ns: u64,
+}
+
+impl DataMaxwell3dSink<'_, '_, '_, '_> {
+    fn emit_op(&self, op: viberden_gpu_vk::ImageOp) -> Result<(), GpuExecError> {
+        self.batch_tx
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("image_batch_reentrant_borrow"))?
+            .push(BatchedImageOp::Op(op))
+    }
+
+    fn drop_gate_around(&self, f: &mut dyn FnMut()) {
+        if let Ok(mut btx) = self.batch_tx.try_borrow_mut() {
+            let _ = btx.flush();
+        }
+        let Ok(mut cmd) = self.commands_run.try_borrow_mut() else {
+            f();
+            return;
+        };
+        let had = cmd.take().is_some();
+        f();
+        if had {
+            *cmd = Some(self.submit_gate.run_commands());
+        }
+    }
+}
+
+impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
+    fn clear(
+        &mut self,
+        cmd: &Maxwell3dClearSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let t0 = self.timing_enabled.then(Instant::now);
+        let (inl_op, maybe_op) = {
+            let mut data = self
+                .data
+                .try_borrow_mut()
+                .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?;
+            let inl = data.take_pending_inline_cbuf_op();
+            let op = data.prepare_clear(cmd, bus)?;
+            (inl, op)
+        };
+        if let Some(inl) = inl_op {
+            self.emit_op(inl)?;
+        }
+        if let Some(op) = maybe_op {
+            self.emit_op(op)?;
+        }
+        if let Some(t) = t0 {
+            self.sink3d_ns = self
+                .sink3d_ns
+                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        Ok(())
+    }
+
+    fn draw(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.draw_with_state_epoch(cmd, 0, bus)
+    }
+
+    fn draw_with_state_epoch(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        state_epoch: u64,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let t0 = self.timing_enabled.then(Instant::now);
+        let op = {
+            let mut data = self
+                .data
+                .try_borrow_mut()
+                .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?;
+            data.prepare_draw(
+                cmd,
+                state_epoch,
+                &mut |op| self.emit_op(op),
+                &mut |f| self.drop_gate_around(f),
+                bus,
+            )?
+        };
+        self.emit_op(op)?;
+        if let Some(t) = t0 {
+            self.sink3d_ns = self
+                .sink3d_ns
+                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        Ok(())
+    }
+
+    fn skip_failed(&mut self, err: &GpuExecError) -> bool {
+        let vk_err = self
+            .data
+            .try_borrow()
+            .ok()
+            .and_then(|s| s.last_vk_error().map(str::to_owned));
+        let label = format_gpu_exec_error_label(err, vk_err.as_deref(), None, None);
+        let label = if matches!(err, GpuExecError::UnmappedGpuVa { .. }) {
+            format!("{label} [sink=3d]")
+        } else {
+            label
+        };
+        self.skipped.record(label)
+    }
+
+    fn barrier(&mut self, method: u16) -> Result<(), GpuExecError> {
+        let op = self
+            .data
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
+            .prepare_barrier(method);
+        self.emit_op(op)
+    }
+
+    fn select_zpass_counter(&mut self, counter: Option<ChannelHandle>) -> Result<(), GpuExecError> {
+        let op = self
+            .data
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
+            .prepare_select_zpass(counter);
+        self.emit_op(op)
+    }
+
+    fn clear_zpass_counter(&mut self, counter: ChannelHandle) -> Result<(), GpuExecError> {
+        let op = self
+            .data
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
+            .prepare_clear_zpass(counter);
+        self.emit_op(op)
+    }
+
+    fn write_report(
+        &mut self,
+        report: &Maxwell3dReportWrite,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let op = self
+            .data
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
+            .prepare_zpass_report(report, bus)?;
+        self.emit_op(op)
+    }
+
+    fn notify_inline_cbuf_writes(&mut self, writes: &[(u64, &[u8])]) {
+        if let Ok(mut data) = self.data.try_borrow_mut()
+            && let Some(op) = data.notify_inline_cbuf_writes(writes)
+        {
+            let _ = self.emit_op(op);
+        }
+    }
+
+    fn on_cpu_memory_sync(&mut self) {
+        if let Ok(mut data) = self.data.try_borrow_mut()
+            && let Some(op) = data.on_cpu_memory_sync()
+        {
+            let _ = self.emit_op(op);
+        }
+    }
+
+    fn snapshot_list_words(
+        &mut self,
+        slot: u32,
+        gpu_va: GpuVAddr,
+        count: u8,
+        draw_words: Option<ListDrawWords>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let op = self
+            .data
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
+            .prepare_snapshot_list_words(slot, gpu_va, count, draw_words, bus)?;
+        self.emit_op(op)
+    }
+
+    fn land_list_words(
+        &mut self,
+        dst_va: GpuVAddr,
+        slot: u32,
+        first_word: u8,
+        count: u8,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let maybe_op = self
+            .data
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
+            .prepare_land_list_words(
+                dst_va,
+                slot,
+                first_word,
+                count,
+                &mut |op| self.emit_op(op),
+                &mut |f| self.drop_gate_around(f),
+                bus,
+            )?;
+        if let Some(op) = maybe_op {
+            self.emit_op(op)?;
+        }
+        Ok(())
+    }
+}
+
+struct DataComputeSink<'a, 'b, 't, 's> {
+    data: &'a RefCell<&'a mut viberden_gpu_vk::SplitDataStage>,
+    batch_tx: &'b RefCell<ImageStageBatchSender<'t, 's>>,
+    channel_fd: i32,
+    submit_gate: &'s SubmitGate,
+    commands_run: &'t RefCell<Option<crate::submit_gate::CommandsRun<'s>>>,
+    skipped: &'t SkippedGpuOps<'t>,
+    timing_enabled: bool,
+    compute_ns: u64,
+}
+
+impl DataComputeSink<'_, '_, '_, '_> {
+    fn emit_batched(&self, op: BatchedImageOp) -> Result<(), GpuExecError> {
+        self.batch_tx
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("image_batch_reentrant_borrow"))?
+            .push(op)
+    }
+
+    fn drop_gate_around(&self, f: &mut dyn FnMut()) {
+        if let Ok(mut btx) = self.batch_tx.try_borrow_mut() {
+            let _ = btx.flush();
+        }
+        let Ok(mut cmd) = self.commands_run.try_borrow_mut() else {
+            f();
+            return;
+        };
+        let had = cmd.take().is_some();
+        f();
+        if had {
+            *cmd = Some(self.submit_gate.run_commands());
+        }
+    }
+}
+
+impl KeplerComputeSink for DataComputeSink<'_, '_, '_, '_> {
+    fn dispatch(
+        &mut self,
+        snapshot: &KeplerComputeDispatchSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let t0 = self.timing_enabled.then(Instant::now);
+        let op = {
+            let mut data = self
+                .data
+                .try_borrow_mut()
+                .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?;
+            data.prepare_compute(
+                snapshot,
+                &mut |op| self.emit_batched(BatchedImageOp::Op(op)),
+                &mut |f| self.drop_gate_around(f),
+                bus,
+            )?
+        };
+        self.emit_batched(BatchedImageOp::Op(op))?;
+        if let Some(t) = t0 {
+            self.compute_ns = self
+                .compute_ns
+                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        Ok(())
+    }
+
+    fn skip_failed(&mut self, err: &GpuExecError) -> bool {
+        let (e3d, ec) = self
+            .data
+            .try_borrow()
+            .ok()
+            .map_or((None, None), |d| {
+                (
+                    d.last_vk_error().map(str::to_owned),
+                    d.compute_sink().last_vk_error().map(str::to_owned),
+                )
+            });
+        let label = format_gpu_exec_error_label(err, e3d.as_deref(), ec.as_deref(), None);
+        let label = if matches!(err, GpuExecError::UnmappedGpuVa { .. }) {
+            format!("{label} [sink=compute]")
+        } else {
+            label
+        };
+        self.skipped.record(label)
+    }
+
+    fn defer_compute_semaphore_release(
+        &mut self,
+        addr: GpuVAddr,
+        payload: u32,
+        is_add: bool,
+        _waiters: &AcquireWaiters,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        let op_seq = {
+            let mut data = self
+                .data
+                .try_borrow_mut()
+                .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?;
+            let seq = data.allocate_op_seq();
+            let mut phys = Vec::new();
+            if bus
+                .resolve_gpu_physical_ranges(addr, ByteLen::new(4), &mut phys)
+                .is_ok()
+                && !phys.is_empty()
+            {
+                data.note_image_writes_with_bus(seq, &phys, bus);
+            } else {
+                data.note_unknown_image_write(seq);
+            }
+            seq
+        };
+        self.emit_batched(BatchedImageOp::ComputeSemaphoreRelease {
+            op_seq,
+            channel_fd: self.channel_fd,
+            addr,
+            payload,
+            is_add,
+        })?;
+        Ok(true)
+    }
+}
+
+struct DataFermi2dSink<'a, 'b, 't, 's> {
+    data: &'a RefCell<&'a mut viberden_gpu_vk::SplitDataStage>,
+    batch_tx: &'b RefCell<ImageStageBatchSender<'t, 's>>,
+    turing_gob_swap: bool,
+    skipped: &'t SkippedGpuOps<'t>,
+    timing_enabled: bool,
+    blit2d_ns: u64,
+}
+
+impl Fermi2dBlitSink for DataFermi2dSink<'_, '_, '_, '_> {
+    fn can_execute_2d_blit(&self, _op: &Maxwell2dBlitOp) -> bool {
+        true
+    }
+
+    fn blit_2d(
+        &mut self,
+        op: &Maxwell2dBlitOp,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let t0 = self.timing_enabled.then(Instant::now);
+        let (inl_op, img_op) = {
+            let mut data = self
+                .data
+                .try_borrow_mut()
+                .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?;
+            let inl = data.take_pending_inline_cbuf_op();
+            let op = data.prepare_blit_2d(op, self.turing_gob_swap, bus)?;
+            (inl, op)
+        };
+        let mut btx = self
+            .batch_tx
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("image_batch_reentrant_borrow"))?;
+        if let Some(inl) = inl_op {
+            btx.push(BatchedImageOp::Op(inl))?;
+        }
+        btx.push(BatchedImageOp::Op(img_op))?;
+        drop(btx);
+        if let Some(t) = t0 {
+            self.blit2d_ns = self
+                .blit2d_ns
+                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        Ok(())
+    }
+
+    fn skip_failed(&mut self, err: &GpuExecError) -> bool {
+        let label = format_gpu_exec_error_label(err, None, None, None);
+        let label = if matches!(err, GpuExecError::UnmappedGpuVa { .. }) {
+            format!("{label} [sink=2d]")
+        } else {
+            label
+        };
+        self.skipped.record(label)
+    }
+}
+
+fn note_dma_dst_write(
+    data: &mut viberden_gpu_vk::SplitDataStage,
+    op_seq: u64,
+    dst_va: GpuVAddr,
+    dst_len: ByteLen,
+    bus: &dyn GpuMemoryBus,
+) {
+    let mut phys = Vec::new();
+    if !dst_len.is_zero()
+        && bus
+            .resolve_gpu_physical_ranges(dst_va, dst_len, &mut phys)
+            .is_ok()
+        && !phys.is_empty()
+    {
+        data.note_image_writes_with_bus(op_seq, &phys, bus);
+    } else {
+        data.note_unknown_image_write(op_seq);
+    }
+}
+
+/// 3-stage / 4-stage asynchronous GPU pipeline backend (`P16` / M15 Stage 3):
+/// `viberden-gpu-front` `||` `viberden-gpu-back` (`DataStage`) `||` optional `viberden-gpu-image`
+/// (`ImageStage`) `||` `viberden-vk-worker`.
 struct AsyncGpuPipelineBackend {
     hosts: Vec<Arc<CliHostMemory>>,
     front_tx: Option<std::sync::mpsc::SyncSender<PullerMsg>>,
     front_thread: Option<std::thread::JoinHandle<()>>,
     back_thread: Option<std::thread::JoinHandle<()>>,
+    image_thread: Option<std::thread::JoinHandle<()>>,
     pending_resume: Arc<Mutex<PendingResumeQueue>>,
     resume_queue_full_retries: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -7864,10 +10315,1808 @@ impl AsyncGpuPipelineBackend {
             let _ = wake_tx.try_send(PullerMsg::ResumeReleased);
         });
 
-        let placement = HostThreadPlacement::current_host();
-        let back_thread = std::thread::Builder::new()
-            .name(String::from("viberden-gpu-back"))
-            .spawn(move || {
+        let placement = HostThreadPlacement::current_host_for_split(inner.data_image_split);
+        let (back_thread, image_thread) = if inner.data_image_split {
+            let undo_journal = Arc::new(viberden_gpu_vk::UndoJournal::new());
+            let images_op_progress = Arc::new(BackStageProgress::new());
+            inner.split_taken = true;
+            let sink_3d_owned = std::mem::replace(
+                &mut inner.sink_3d,
+                VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default()),
+            );
+            let sink_compute_owned = std::mem::replace(
+                &mut inner.sink_compute,
+                VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default()),
+            );
+            let (mut split_data, mut split_image) = sink_3d_owned.split_into_data_image(
+                sink_compute_owned,
+                Arc::clone(&undo_journal),
+                Arc::clone(&images_op_progress),
+            );
+            let (image_tx, image_rx) =
+                std::sync::mpsc::sync_channel::<ImageStageMsg>(DATA_IMAGE_QUEUE_CAP);
+            let (img_ret_tx, img_ret_rx) =
+                std::sync::mpsc::sync_channel::<Vec<BatchedImageOp>>(IMAGE_BATCH_RETURN_CAP);
+
+            let img_hosts = back_hosts.clone();
+            let img_submit_gate = Arc::clone(&inner.submit_gate);
+            let img_land_handle = inner.land_handle.clone();
+            let img_published_syncpoints = inner.published_syncpoints.clone();
+            let img_diag = Arc::clone(&inner.diag);
+            let img_live_control = inner.live_control.clone();
+            let img_nvdrv_weak = inner.nvdrv_state_weak.clone();
+            let img_perf_timing = inner.perf_timing_enabled;
+            let img_back_progress = Arc::clone(&back_progress);
+            let img_op_progress = Arc::clone(&images_op_progress);
+            let img_undo = Arc::clone(&undo_journal);
+            let img_notify = Arc::clone(&back_notify);
+            let img_told_tx = told_tx.clone();
+            let img_sink2d_err_hint: Option<String> = inner.sink_2d.last_vk_error().map(str::to_owned);
+            let img_list_slots = back_list_slots.clone();
+            let img_mask = placement.gpu_image;
+
+            let image_thread = std::thread::Builder::new()
+                .name(String::from("viberden-gpu-image"))
+                .spawn(move || {
+                    if img_mask != 0 {
+                        let _ = pin_current_thread_to_mask(img_mask);
+                    }
+                    let _gpu_stage_guard = GpuStageThreadGuard::enter();
+                    let _img_stage_guard = ImageStageThreadGuard::enter();
+                    let _front_disconnect = BackProgressDisconnectGuard {
+                        progress: Arc::clone(&img_back_progress),
+                    };
+                    let _img_disconnect = BackProgressDisconnectGuard {
+                        progress: Arc::clone(&img_op_progress),
+                    };
+                    let _undo_disconnect = UndoJournalDisconnectGuard {
+                        journal: Arc::clone(&img_undo),
+                    };
+                    let mut persistent_guards = Vec::with_capacity(img_hosts.len());
+                    for host in &img_hosts {
+                        if let Ok(guard) = host.open_producer_view(GPU_IMAGE_WRITER_ID) {
+                            persistent_guards.push(guard);
+                        }
+                    }
+                    let use_persistent = persistent_guards.len() == img_hosts.len();
+                    if !use_persistent {
+                        persistent_guards.clear();
+                    }
+                    let mut current_local = SyncpointTable::new();
+                    let mut channel_waiters: BTreeMap<i32, AcquireWaiters> = BTreeMap::new();
+                    let mut image_stats = SubmitStats::default();
+                    let mut current_error: Option<(GpuExecError, &'static str, Option<String>, Option<String>)> = None;
+                    let mut executed_ops = false;
+                    let mut pending_resume_outcomes: Vec<(
+                        i32,
+                        SyncpointTable,
+                        Result<usize, NvResult>,
+                    )> = Vec::new();
+                    let bus_scratch = RefCell::new(CliBusScratch::default());
+                    let mut final_data_diag: Option<Box<SplitDataDiagFull>> = None;
+                    let mut held_img_gate: Option<crate::submit_gate::ImageCommandsRun<'_>> = None;
+                    let mut held_at_work = None;
+
+                    let recv_img_msg = || -> Option<ImageStageMsg> {
+                        const IMAGE_RECV_SPIN_ITERS: usize = 16;
+                        for _ in 0..IMAGE_RECV_SPIN_ITERS {
+                            match image_rx.try_recv() {
+                                Ok(msg) => return Some(msg),
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                                Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                            }
+                        }
+                        image_rx.recv().ok()
+                    };
+
+                    macro_rules! with_img_bus {
+                        ($op_seq:expr, $as_view:expr, $gpu_ticks:expr, |$bus:ident| $body:block) => {{
+                            let mut temp_guards = Vec::new();
+                            let guards_ok = if use_persistent {
+                                true
+                            } else {
+                                for host in &img_hosts {
+                                    if let Ok(g) = host.open_producer_view(GPU_IMAGE_WRITER_ID) {
+                                        temp_guards.push(g);
+                                    }
+                                }
+                                temp_guards.len() == img_hosts.len()
+                            };
+                            if guards_ok {
+                                if held_img_gate.is_none() {
+                                    held_img_gate = Some(img_submit_gate.run_image_commands());
+                                }
+                                if held_at_work.is_none() {
+                                    held_at_work = Some(img_notify.gpu_at_work());
+                                }
+                                let active_guards = if use_persistent {
+                                    persistent_guards.as_mut_slice()
+                                } else {
+                                    temp_guards.as_mut_slice()
+                                };
+                                let mut $bus = ImageGpuMemoryBus {
+                                    inner: CliGpuMemoryBus {
+                                        guards: active_guards,
+                                        as_space: $as_view,
+                                        syncpoints: &mut current_local,
+                                        published_syncpoints: img_published_syncpoints.as_deref(),
+                                        gpu_ticks: $gpu_ticks,
+                                        land_handle: img_land_handle.as_ref(),
+                                        scratch: &bus_scratch,
+                                    },
+                                    undo_journal: &img_undo,
+                                    current_op_seq: $op_seq,
+                                    undo_reverted: std::cell::Cell::new(false),
+                                };
+                                let r = $body;
+                                if img_submit_gate.has_waiting_access() {
+                                    held_img_gate = None;
+                                }
+                                r
+                            } else {
+                                Err(GpuExecError::InvalidSurface("open_image_producer_view_failed"))
+                            }
+                        }};
+                    }
+
+                    loop {
+                        let msg = match image_rx.try_recv() {
+                            Ok(msg) => {
+                                if img_submit_gate.has_waiting_access() {
+                                    held_img_gate = None;
+                                }
+                                msg
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                held_img_gate = None;
+                                held_at_work = None;
+                                let Some(msg) = recv_img_msg() else {
+                                    break;
+                                };
+                                msg
+                            }
+                        };
+                        match msg {
+                            ImageStageMsg::EnsureChannel {
+                                channel_fd,
+                                waiters,
+                            } => {
+                                let _ = channel_waiters.insert(channel_fd, waiters);
+                            }
+                            ImageStageMsg::Op {
+                                op,
+                                as_view,
+                                gpu_ticks,
+                            } => {
+                                executed_ops = true;
+                                let op_seq = op.op_seq();
+                                if current_error.is_none() {
+                                    let res = if op.needs_bus() {
+                                        with_img_bus!(op_seq, &as_view, gpu_ticks, |bus| {
+                                            split_image.execute_op(op, &mut bus)
+                                        })
+                                    } else {
+                                        split_image.execute_op_no_bus(op)
+                                    };
+                                    if let Err(err) = res {
+                                        current_error = Some((
+                                            err,
+                                            "image_op",
+                                            split_image.last_vk_error().map(str::to_owned),
+                                            split_image.compute_perf_snapshot().last_vk_error,
+                                        ));
+                                    }
+                                } else if op_seq != 0 {
+                                    img_op_progress.advance_to(op_seq);
+                                    img_undo.prune_up_to(op_seq);
+                                }
+                            }
+                            ImageStageMsg::OpBatch(mut batch) => {
+                                let gpu_ticks = batch.gpu_ticks;
+                                let as_view_opt = batch.as_view.take();
+                                let mut pending_commit_seq = 0_u64;
+                                if let Some(as_view) = as_view_opt.as_ref() {
+                                    for item in batch.ops.drain(..) {
+                                        match item {
+                                            BatchedImageOp::Op(op) => {
+                                                executed_ops = true;
+                                                let op_seq = op.op_seq();
+                                                if current_error.is_none() {
+                                                    let res = if op.needs_bus() {
+                                                        with_img_bus!(
+                                                            op_seq,
+                                                            as_view,
+                                                            gpu_ticks,
+                                                            |bus| {
+                                                                split_image
+                                                                    .execute_op_deferred_progress(
+                                                                        op, &mut bus,
+                                                                    )
+                                                            }
+                                                        )
+                                                    } else {
+                                                        split_image
+                                                            .execute_op_no_bus_deferred_progress(op)
+                                                    };
+                                                    if let Err(err) = res {
+                                                        if pending_commit_seq != 0 {
+                                                            split_image
+                                                                .commit_progress(pending_commit_seq);
+                                                            pending_commit_seq = 0;
+                                                        }
+                                                        split_image.commit_progress(op_seq);
+                                                        current_error = Some((
+                                                            err,
+                                                            "image_op",
+                                                            split_image
+                                                                .last_vk_error()
+                                                                .map(str::to_owned),
+                                                            split_image
+                                                                .compute_perf_snapshot()
+                                                                .last_vk_error,
+                                                        ));
+                                                    } else if op_seq > pending_commit_seq {
+                                                        pending_commit_seq = op_seq;
+                                                    }
+                                                } else if op_seq > pending_commit_seq {
+                                                    pending_commit_seq = op_seq;
+                                                }
+                                            }
+                                            BatchedImageOp::DmaCopy {
+                                                op_seq,
+                                                copy,
+                                                turing_gob_swap,
+                                            } => {
+                                                executed_ops = true;
+                                                if current_error.is_none() {
+                                                    let _g = viberden_gpu_vk::enter_image_op_seq(
+                                                        op_seq,
+                                                    );
+                                                    let res = with_img_bus!(
+                                                        op_seq,
+                                                        as_view,
+                                                        gpu_ticks,
+                                                        |bus| {
+                                                            viberden_gpu_core::maxwell::execute_dma_copy_on_bus(
+                                                                &copy,
+                                                                turing_gob_swap,
+                                                                viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES,
+                                                                &mut bus,
+                                                            )
+                                                        }
+                                                    );
+                                                    if let Err(err) = res {
+                                                        current_error = Some((
+                                                            err,
+                                                            "image_dma_copy",
+                                                            None,
+                                                            None,
+                                                        ));
+                                                    }
+                                                }
+                                                pending_commit_seq = pending_commit_seq.max(op_seq);
+                                                split_image.commit_progress(pending_commit_seq);
+                                                pending_commit_seq = 0;
+                                            }
+                                            BatchedImageOp::DmaClear {
+                                                op_seq,
+                                                clear,
+                                                turing_gob_swap,
+                                            } => {
+                                                executed_ops = true;
+                                                if current_error.is_none() {
+                                                    let _g = viberden_gpu_vk::enter_image_op_seq(
+                                                        op_seq,
+                                                    );
+                                                    let res = with_img_bus!(
+                                                        op_seq,
+                                                        as_view,
+                                                        gpu_ticks,
+                                                        |bus| {
+                                                            viberden_gpu_core::maxwell::execute_dma_clear_on_bus(
+                                                                &clear,
+                                                                turing_gob_swap,
+                                                                viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES,
+                                                                &mut bus,
+                                                            )
+                                                        }
+                                                    );
+                                                    if let Err(err) = res {
+                                                        current_error = Some((
+                                                            err,
+                                                            "image_dma_clear",
+                                                            None,
+                                                            None,
+                                                        ));
+                                                    }
+                                                }
+                                                pending_commit_seq = pending_commit_seq.max(op_seq);
+                                                split_image.commit_progress(pending_commit_seq);
+                                                pending_commit_seq = 0;
+                                            }
+                                            BatchedImageOp::SemaphoreRelease {
+                                                op_seq,
+                                                channel_fd,
+                                                addr,
+                                                payload,
+                                                byte_len,
+                                            } => {
+                                                executed_ops = true;
+                                                if current_error.is_none() {
+                                                    let _g = viberden_gpu_vk::enter_image_op_seq(
+                                                        op_seq,
+                                                    );
+                                                    let waiters = channel_waiters
+                                                        .get(&channel_fd)
+                                                        .cloned()
+                                                        .unwrap_or_default();
+                                                    let res = with_img_bus!(
+                                                        op_seq,
+                                                        as_view,
+                                                        gpu_ticks,
+                                                        |bus| {
+                                                            viberden_gpu_core::maxwell::release_semaphore_on_bus(
+                                                                &mut bus, addr, payload, byte_len,
+                                                                &waiters,
+                                                            )
+                                                        }
+                                                    );
+                                                    if let Err(err) = res {
+                                                        current_error = Some((
+                                                            err,
+                                                            "image_sem_release",
+                                                            None,
+                                                            None,
+                                                        ));
+                                                    } else {
+                                                        image_stats.semaphore_releases =
+                                                            image_stats
+                                                                .semaphore_releases
+                                                                .saturating_add(1);
+                                                    }
+                                                }
+                                                pending_commit_seq = pending_commit_seq.max(op_seq);
+                                                split_image.commit_progress(pending_commit_seq);
+                                                pending_commit_seq = 0;
+                                            }
+                                            BatchedImageOp::ComputeSemaphoreRelease {
+                                                op_seq,
+                                                channel_fd,
+                                                addr,
+                                                payload,
+                                                is_add,
+                                            } => {
+                                                executed_ops = true;
+                                                if current_error.is_none() {
+                                                    let _g = viberden_gpu_vk::enter_image_op_seq(
+                                                        op_seq,
+                                                    );
+                                                    let waiters = channel_waiters
+                                                        .get(&channel_fd)
+                                                        .cloned()
+                                                        .unwrap_or_default();
+                                                    let res = with_img_bus!(
+                                                        op_seq,
+                                                        as_view,
+                                                        gpu_ticks,
+                                                        |bus| {
+                                                            (|| -> Result<(), GpuExecError> {
+                                                                let val = if is_add {
+                                                                    let mut old = [0_u8; 4];
+                                                                    bus.read_gpu(addr, &mut old)?;
+                                                                    u32::from_le_bytes(old)
+                                                                        .wrapping_add(payload)
+                                                                } else {
+                                                                    payload
+                                                                };
+                                                                viberden_gpu_core::maxwell::release_semaphore_on_bus(
+                                                                    &mut bus,
+                                                                    addr,
+                                                                    val,
+                                                                    ByteLen::new(4),
+                                                                    &waiters,
+                                                                )
+                                                            })()
+                                                        }
+                                                    );
+                                                    if let Err(err) = res {
+                                                        current_error = Some((
+                                                            err,
+                                                            "image_compute_sem_release",
+                                                            None,
+                                                            None,
+                                                        ));
+                                                    } else {
+                                                        image_stats.semaphore_releases =
+                                                            image_stats
+                                                                .semaphore_releases
+                                                                .saturating_add(1);
+                                                    }
+                                                }
+                                                pending_commit_seq = pending_commit_seq.max(op_seq);
+                                                split_image.commit_progress(pending_commit_seq);
+                                                pending_commit_seq = 0;
+                                            }
+                                            BatchedImageOp::ReportReleaseWake {
+                                                op_seq,
+                                                channel_fd,
+                                                op,
+                                                wake,
+                                            } => {
+                                                executed_ops = true;
+                                                if current_error.is_none() {
+                                                    let res = with_img_bus!(
+                                                        op_seq,
+                                                        as_view,
+                                                        gpu_ticks,
+                                                        |bus| {
+                                                            split_image
+                                                                .execute_op_deferred_progress(
+                                                                    op, &mut bus,
+                                                                )
+                                                        }
+                                                    );
+                                                    if let Err(err) = res {
+                                                        current_error = Some((
+                                                            err,
+                                                            "image_report_release",
+                                                            split_image
+                                                                .last_vk_error()
+                                                                .map(str::to_owned),
+                                                            None,
+                                                        ));
+                                                    } else if let Some((addr, val)) = wake
+                                                        && let Some(waiters) =
+                                                            channel_waiters.get(&channel_fd)
+                                                    {
+                                                        waiters.landed(addr, val);
+                                                    }
+                                                }
+                                                pending_commit_seq = pending_commit_seq.max(op_seq);
+                                                split_image.commit_progress(pending_commit_seq);
+                                                pending_commit_seq = 0;
+                                            }
+                                            BatchedImageOp::SyncpointIncrement { op_seq, id } => {
+                                                executed_ops = true;
+                                                if current_error.is_none() {
+                                                    if current_local.increment_sync(id, 1).is_none()
+                                                    {
+                                                        current_error = Some((
+                                                            GpuExecError::InvalidSurface(
+                                                                "syncpoint id out of range",
+                                                            ),
+                                                            "image_syncpoint",
+                                                            None,
+                                                            None,
+                                                        ));
+                                                    } else {
+                                                        image_stats.syncpoint_increments =
+                                                            image_stats
+                                                                .syncpoint_increments
+                                                                .saturating_add(1);
+                                                    }
+                                                }
+                                                if op_seq != 0 {
+                                                    pending_commit_seq =
+                                                        pending_commit_seq.max(op_seq);
+                                                    split_image.commit_progress(pending_commit_seq);
+                                                    pending_commit_seq = 0;
+                                                }
+                                            }
+                                            BatchedImageOp::ReleaseListSlot { op_seq, slot } => {
+                                                if let Some(ref table) = img_list_slots {
+                                                    table.back_drop(u32::from(slot));
+                                                }
+                                                pending_commit_seq = pending_commit_seq.max(op_seq);
+                                                split_image.commit_progress(pending_commit_seq);
+                                                pending_commit_seq = 0;
+                                            }
+                                            BatchedImageOp::PruneFence { op_seq } => {
+                                                if op_seq != 0 {
+                                                    pending_commit_seq =
+                                                        pending_commit_seq.max(op_seq);
+                                                    split_image.commit_progress(pending_commit_seq);
+                                                    pending_commit_seq = 0;
+                                                }
+                                            }
+                                            BatchedImageOp::DataError {
+                                                err,
+                                                site,
+                                                data_last_vk_err,
+                                                compute_last_vk_err,
+                                            } => {
+                                                if pending_commit_seq != 0 {
+                                                    split_image.commit_progress(pending_commit_seq);
+                                                    pending_commit_seq = 0;
+                                                }
+                                                if current_error.is_none() {
+                                                    current_error = Some((
+                                                        err,
+                                                        site,
+                                                        data_last_vk_err,
+                                                        compute_last_vk_err,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if pending_commit_seq != 0 {
+                                    split_image.commit_progress(pending_commit_seq);
+                                }
+                                drop(as_view_opt);
+                                let _ = img_ret_tx.try_send(batch.ops);
+                            }
+                            ImageStageMsg::DataError {
+                                err,
+                                site,
+                                data_last_vk_err,
+                                compute_last_vk_err,
+                            } => {
+                                if current_error.is_none() {
+                                    current_error =
+                                        Some((err, site, data_last_vk_err, compute_last_vk_err));
+                                }
+                            }
+                            ImageStageMsg::BatchEnd { end_seq } => {
+                                img_back_progress.advance_to(end_seq);
+                                if img_back_progress.take_told() {
+                                    let _ = img_told_tx.try_send(PullerMsg::ResumeReleased);
+                                }
+                            }
+                            ImageStageMsg::GpuVisibleForRange {
+                                by,
+                                phys_ranges,
+                                land_surfaces,
+                                land_ssbos,
+                                reply,
+                            } => {
+                                held_img_gate = None;
+                                held_at_work = None;
+                                let _at_work = img_notify.gpu_at_work();
+                                let res = if let Some(ref handle) = img_land_handle {
+                                    if use_persistent {
+                                        land_phys_ranges_with_guards(
+                                            by.name(),
+                                            &persistent_guards,
+                                            handle,
+                                            &phys_ranges,
+                                            land_surfaces,
+                                            land_ssbos,
+                                            true,
+                                        )
+                                    } else {
+                                        let mut temp_guards = Vec::with_capacity(img_hosts.len());
+                                        for host in &img_hosts {
+                                            if let Ok(g) =
+                                                host.open_producer_view(GPU_IMAGE_WRITER_ID)
+                                            {
+                                                temp_guards.push(g);
+                                            }
+                                        }
+                                        if temp_guards.len() == img_hosts.len() {
+                                            land_phys_ranges_with_guards(
+                                                by.name(),
+                                                &temp_guards,
+                                                handle,
+                                                &phys_ranges,
+                                                land_surfaces,
+                                                land_ssbos,
+                                                true,
+                                            )
+                                        } else {
+                                            Err(GpuExecError::InvalidSurface(
+                                                "open_image_producer_view_failed",
+                                            ))
+                                        }
+                                    }
+                                } else {
+                                    Ok(())
+                                };
+                                let _ = reply.send(res);
+                            }
+                            ImageStageMsg::ReadSyncpointShim { id, reply } => {
+                                let val = current_local.slot(id).map(|slot| {
+                                    let global = img_published_syncpoints
+                                        .as_deref()
+                                        .and_then(|published| published.read(id))
+                                        .unwrap_or(0);
+                                    global.wrapping_add(slot.min_val)
+                                });
+                                let _ = reply.send(val);
+                            }
+                            ImageStageMsg::SubmitEnd {
+                                end,
+                                data_stats,
+                                data_back_ns,
+                                data_sink3d_ns,
+                                data_compute_ns,
+                                data_blit2d_ns,
+                                data_diag_hot,
+                                data_diag_full,
+                            } => {
+                                held_img_gate = None;
+                                let _at_work = held_at_work.take().or_else(|| {
+                                    std::mem::take(&mut executed_ops)
+                                        .then(|| img_notify.gpu_at_work())
+                                });
+                                executed_ops = false;
+                                if let Ok(mut d) = img_diag.lock() {
+                                    d.record_parked(end.channel_fd, end.parked_on, Instant::now());
+                                }
+                                let t_af = img_perf_timing.then(Instant::now);
+                                let flush_res = split_image.flush_pending_async_msgs();
+                                let async_flush_ns = t_af.map_or(0, |t0| {
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                                });
+                                let local =
+                                    std::mem::replace(&mut current_local, SyncpointTable::new());
+                                let mut stats = end.front_stats;
+                                stats.merge_from(&data_stats);
+                                stats.merge_from(&std::mem::take(&mut image_stats));
+                                let img_err = current_error.take();
+                                let (setup_err, front_err) = match end.front_error {
+                                    Some(FrontSubmitFailure::Setup(nv_err)) => (Some(nv_err), None),
+                                    Some(FrontSubmitFailure::Exec(err, site)) => {
+                                        (None, Some((err, site)))
+                                    }
+                                    None => (None, None),
+                                };
+                                let hot_vk_err = data_diag_hot
+                                    .as_deref()
+                                    .and_then(|h| h.last_vk_error.as_deref());
+                                let hot_cp_err = data_diag_hot
+                                    .as_deref()
+                                    .and_then(|h| h.compute_last_vk_error.as_deref());
+                                let first_failure: Option<(NvResult, Option<String>)> = match (
+                                    setup_err,
+                                    front_err,
+                                    img_err,
+                                    flush_res,
+                                ) {
+                                    (Some(nv_err), _, _, _) => Some((nv_err, None)),
+                                    (None, Some((err, site)), _, _) => {
+                                        let label = format!(
+                                            "{} [site={site}]",
+                                            format_gpu_exec_error_label(
+                                                &err,
+                                                split_image.last_vk_error().or(hot_vk_err),
+                                                hot_cp_err,
+                                                img_sink2d_err_hint.as_deref(),
+                                            )
+                                        );
+                                        Some((map_gpu_exec_error(err), Some(label)))
+                                    }
+                                    (None, None, Some((err, site, e3d, ec)), _) => {
+                                        let label = format!(
+                                            "{} [site={site}]",
+                                            format_gpu_exec_error_label(
+                                                &err,
+                                                e3d.as_deref()
+                                                    .or_else(|| split_image.last_vk_error())
+                                                    .or(hot_vk_err),
+                                                ec.as_deref().or(hot_cp_err),
+                                                img_sink2d_err_hint.as_deref(),
+                                            )
+                                        );
+                                        Some((map_gpu_exec_error(err), Some(label)))
+                                    }
+                                    (None, None, None, Err(err)) => {
+                                        let label = format_gpu_exec_error_label(
+                                            &err,
+                                            split_image.last_vk_error().or(hot_vk_err),
+                                            hot_cp_err,
+                                            img_sink2d_err_hint.as_deref(),
+                                        );
+                                        Some((map_gpu_exec_error(err), Some(label)))
+                                    }
+                                    (None, None, None, Ok(())) => None,
+                                };
+                                if let Some((nv_err, label_opt)) = first_failure {
+                                    if let Ok(mut d) = img_diag.lock() {
+                                        d.perf_timing.sink3d_ns =
+                                            d.perf_timing.sink3d_ns.saturating_add(data_sink3d_ns);
+                                        d.perf_timing.compute_ns =
+                                            d.perf_timing.compute_ns.saturating_add(data_compute_ns);
+                                        d.perf_timing.blit2d_ns =
+                                            d.perf_timing.blit2d_ns.saturating_add(data_blit2d_ns);
+                                        d.perf_timing.async_flush_ns =
+                                            d.perf_timing.async_flush_ns.saturating_add(async_flush_ns);
+                                        d.record_front_diag(
+                                            end.front_ns,
+                                            end.front_diag,
+                                            end.front_land_requests,
+                                        );
+                                        if let Some(label) = label_opt {
+                                            d.record_err(label);
+                                        }
+                                        if let Some(ref full) = data_diag_full {
+                                            d.sync_split_diag_full(full, &split_image);
+                                        } else if let Some(ref hot) = data_diag_hot {
+                                            d.sync_split_diag_hot(hot, &split_image);
+                                        }
+                                    }
+                                    if let Some(live) = &img_live_control {
+                                        live.record_gpu_device_error();
+                                    }
+                                    if let Ok(mut st) = end.nvdrv_state.lock() {
+                                        st.record_async_submit_failure(end.num_entries, nv_err);
+                                    }
+                                } else {
+                                    if let Ok(mut d) = img_diag.lock() {
+                                        d.perf_timing.gpfifo_ns =
+                                            d.perf_timing.gpfifo_ns.saturating_add(data_back_ns);
+                                        d.perf_timing.gpfifo_calls =
+                                            d.perf_timing.gpfifo_calls.saturating_add(1);
+                                        d.perf_timing.sink3d_ns =
+                                            d.perf_timing.sink3d_ns.saturating_add(data_sink3d_ns);
+                                        d.perf_timing.compute_ns =
+                                            d.perf_timing.compute_ns.saturating_add(data_compute_ns);
+                                        d.perf_timing.blit2d_ns =
+                                            d.perf_timing.blit2d_ns.saturating_add(data_blit2d_ns);
+                                        d.perf_timing.async_flush_ns =
+                                            d.perf_timing.async_flush_ns.saturating_add(async_flush_ns);
+                                        d.record_ok(&stats);
+                                        d.record_front_diag(
+                                            end.front_ns,
+                                            end.front_diag,
+                                            end.front_land_requests,
+                                        );
+                                        if let Some(ref hot) = data_diag_hot {
+                                            d.sync_split_diag_hot(hot, &split_image);
+                                        }
+                                    }
+                                    if let Ok(mut st) = end.nvdrv_state.lock() {
+                                        st.record_async_submit_outcome(
+                                            end.channel_fd,
+                                            end.channel_syncpoint,
+                                            end.fence_delta,
+                                            &local,
+                                            end.parked,
+                                        );
+                                    }
+                                }
+                                img_notify.end_in_flight();
+                                img_notify.bump_and_notify();
+                            }
+                            ImageStageMsg::ResumeChannelEnd {
+                                end,
+                                data_stats,
+                                data_back_ns,
+                                data_sink3d_ns,
+                                data_compute_ns,
+                                data_blit2d_ns,
+                                data_diag_hot,
+                                data_diag_full,
+                            } => {
+                                held_img_gate = None;
+                                let _at_work = held_at_work.take().or_else(|| {
+                                    std::mem::take(&mut executed_ops)
+                                        .then(|| img_notify.gpu_at_work())
+                                });
+                                executed_ops = false;
+                                if let Ok(mut d) = img_diag.lock() {
+                                    d.record_parked(end.channel_fd, end.parked_on, Instant::now());
+                                }
+                                let t_af = img_perf_timing.then(Instant::now);
+                                let flush_res = split_image.flush_pending_async_msgs();
+                                let async_flush_ns = t_af.map_or(0, |t0| {
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                                });
+                                let local =
+                                    std::mem::replace(&mut current_local, SyncpointTable::new());
+                                let mut stats = end.front_stats;
+                                stats.merge_from(&data_stats);
+                                stats.merge_from(&std::mem::take(&mut image_stats));
+                                let img_err = current_error.take();
+                                let hot_vk_err = data_diag_hot
+                                    .as_deref()
+                                    .and_then(|h| h.last_vk_error.as_deref());
+                                let hot_cp_err = data_diag_hot
+                                    .as_deref()
+                                    .and_then(|h| h.compute_last_vk_error.as_deref());
+                                let outcome = match (end.front_completed, img_err, flush_res) {
+                                    (Err((err, site)), _, _) => {
+                                        let label = format!(
+                                            "{} [site={site}]",
+                                            format_gpu_exec_error_label(
+                                                &err,
+                                                split_image.last_vk_error().or(hot_vk_err),
+                                                hot_cp_err,
+                                                img_sink2d_err_hint.as_deref(),
+                                            )
+                                        );
+                                        if let Ok(mut d) = img_diag.lock() {
+                                            d.perf_timing.sink3d_ns = d
+                                                .perf_timing
+                                                .sink3d_ns
+                                                .saturating_add(data_sink3d_ns);
+                                            d.perf_timing.compute_ns = d
+                                                .perf_timing
+                                                .compute_ns
+                                                .saturating_add(data_compute_ns);
+                                            d.perf_timing.blit2d_ns = d
+                                                .perf_timing
+                                                .blit2d_ns
+                                                .saturating_add(data_blit2d_ns);
+                                            d.perf_timing.async_flush_ns = d
+                                                .perf_timing
+                                                .async_flush_ns
+                                                .saturating_add(async_flush_ns);
+                                            d.record_front_diag(
+                                                end.front_ns,
+                                                end.front_diag,
+                                                end.front_land_requests,
+                                            );
+                                            d.record_err(label);
+                                            if let Some(ref full) = data_diag_full {
+                                                d.sync_split_diag_full(full, &split_image);
+                                            } else if let Some(ref hot) = data_diag_hot {
+                                                d.sync_split_diag_hot(hot, &split_image);
+                                            }
+                                        }
+                                        if let Some(live) = &img_live_control {
+                                            live.record_gpu_device_error();
+                                        }
+                                        Err(map_gpu_exec_error(err))
+                                    }
+                                    (Ok(_), Some((err, site, e3d, ec)), _) => {
+                                        let label = format!(
+                                            "{} [site={site}]",
+                                            format_gpu_exec_error_label(
+                                                &err,
+                                                e3d.as_deref()
+                                                    .or_else(|| split_image.last_vk_error())
+                                                    .or(hot_vk_err),
+                                                ec.as_deref().or(hot_cp_err),
+                                                img_sink2d_err_hint.as_deref(),
+                                            )
+                                        );
+                                        if let Ok(mut d) = img_diag.lock() {
+                                            d.perf_timing.sink3d_ns = d
+                                                .perf_timing
+                                                .sink3d_ns
+                                                .saturating_add(data_sink3d_ns);
+                                            d.perf_timing.compute_ns = d
+                                                .perf_timing
+                                                .compute_ns
+                                                .saturating_add(data_compute_ns);
+                                            d.perf_timing.blit2d_ns = d
+                                                .perf_timing
+                                                .blit2d_ns
+                                                .saturating_add(data_blit2d_ns);
+                                            d.perf_timing.async_flush_ns = d
+                                                .perf_timing
+                                                .async_flush_ns
+                                                .saturating_add(async_flush_ns);
+                                            d.record_front_diag(
+                                                end.front_ns,
+                                                end.front_diag,
+                                                end.front_land_requests,
+                                            );
+                                            d.record_err(label);
+                                            if let Some(ref full) = data_diag_full {
+                                                d.sync_split_diag_full(full, &split_image);
+                                            } else if let Some(ref hot) = data_diag_hot {
+                                                d.sync_split_diag_hot(hot, &split_image);
+                                            }
+                                        }
+                                        if let Some(live) = &img_live_control {
+                                            live.record_gpu_device_error();
+                                        }
+                                        Err(map_gpu_exec_error(err))
+                                    }
+                                    (Ok(_), None, Err(err)) => {
+                                        let label = format_gpu_exec_error_label(
+                                            &err,
+                                            split_image.last_vk_error().or(hot_vk_err),
+                                            hot_cp_err,
+                                            img_sink2d_err_hint.as_deref(),
+                                        );
+                                        if let Ok(mut d) = img_diag.lock() {
+                                            d.record_err(label);
+                                            if let Some(ref hot) = data_diag_hot {
+                                                d.sync_split_diag_hot(hot, &split_image);
+                                            }
+                                        }
+                                        if let Some(live) = &img_live_control {
+                                            live.record_gpu_device_error();
+                                        }
+                                        Err(map_gpu_exec_error(err))
+                                    }
+                                    (Ok(done), None, Ok(())) => {
+                                        if let Ok(mut d) = img_diag.lock() {
+                                            d.perf_timing.gpfifo_ns = d
+                                                .perf_timing
+                                                .gpfifo_ns
+                                                .saturating_add(data_back_ns);
+                                            d.perf_timing.gpfifo_calls =
+                                                d.perf_timing.gpfifo_calls.saturating_add(1);
+                                            d.perf_timing.sink3d_ns = d
+                                                .perf_timing
+                                                .sink3d_ns
+                                                .saturating_add(data_sink3d_ns);
+                                            d.perf_timing.compute_ns = d
+                                                .perf_timing
+                                                .compute_ns
+                                                .saturating_add(data_compute_ns);
+                                            d.perf_timing.blit2d_ns = d
+                                                .perf_timing
+                                                .blit2d_ns
+                                                .saturating_add(data_blit2d_ns);
+                                            d.perf_timing.async_flush_ns = d
+                                                .perf_timing
+                                                .async_flush_ns
+                                                .saturating_add(async_flush_ns);
+                                            d.record_ok(&stats);
+                                            d.record_front_diag(
+                                                end.front_ns,
+                                                end.front_diag,
+                                                end.front_land_requests,
+                                            );
+                                            if let Some(ref hot) = data_diag_hot {
+                                                d.sync_split_diag_hot(hot, &split_image);
+                                            }
+                                        }
+                                        Ok(done)
+                                    }
+                                };
+                                pending_resume_outcomes.push((end.channel_fd, local, outcome));
+                            }
+                            ImageStageMsg::ResumeBatchCommit { tokens } => {
+                                held_img_gate = None;
+                                held_at_work = None;
+                                if let Some(nv_arc) =
+                                    img_nvdrv_weak.as_ref().and_then(std::sync::Weak::upgrade)
+                                    && let Ok(mut st) = nv_arc.lock()
+                                {
+                                    for (fd, local, outcome) in pending_resume_outcomes.drain(..) {
+                                        st.commit_async_resumed_channel(fd, &local, outcome);
+                                    }
+                                } else {
+                                    pending_resume_outcomes.clear();
+                                }
+                                for _ in 0..tokens {
+                                    img_notify.end_in_flight();
+                                }
+                                img_notify.bump_and_notify();
+                            }
+                            ImageStageMsg::CloseChannel { channel_fd, reply } => {
+                                held_img_gate = None;
+                                held_at_work = None;
+                                let _ = channel_waiters.remove(&channel_fd);
+                                let _ = reply.send(());
+                            }
+                            ImageStageMsg::Drain { reply } => {
+                                held_img_gate = None;
+                                held_at_work = None;
+                                let _ = split_image.flush_pending_async_msgs();
+                                let _ = reply.send(());
+                            }
+                            ImageStageMsg::Shutdown(full) => {
+                                drop(held_img_gate.take());
+                                drop(held_at_work.take());
+                                final_data_diag = Some(full);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(ref full) = final_data_diag
+                        && let Ok(mut d) = img_diag.lock()
+                    {
+                        d.sync_split_diag_full(full, &split_image);
+                    }
+                    if let Some(ref handle) = img_land_handle {
+                        handle.detach_early_ssbo_lander();
+                    }
+                    split_image.shutdown_worker();
+                    for host in &img_hosts {
+                        host.lander().detach();
+                    }
+                    drop(persistent_guards);
+                    drop(split_image);
+                })
+                .map_err(|err| format!("failed to spawn viberden-gpu-image thread: {err}"))?;
+
+            let data_submit_gate = Arc::clone(&inner.submit_gate);
+            let data_land_handle = inner.land_handle.clone();
+            let data_published_syncpoints = inner.published_syncpoints.clone();
+            let data_diag = Arc::clone(&inner.diag);
+            let data_live_control = inner.live_control.clone();
+            let data_perf_timing = inner.perf_timing_enabled;
+            let data_bus_scratch = RefCell::new(inner.bus_scratch.take());
+            let data_mask = placement.gpu_back;
+
+            let back_thread = std::thread::Builder::new()
+                .name(String::from("viberden-gpu-back"))
+                .spawn(move || {
+                    if data_mask != 0 {
+                        let _ = pin_current_thread_to_mask(data_mask);
+                    }
+                    let _gpu_stage_guard = GpuStageThreadGuard::enter();
+                    let mut persistent_guards = Vec::with_capacity(back_hosts.len());
+                    for host in &back_hosts {
+                        if let Ok(guard) = host.open_producer_view(GPU_PULLER_WRITER_ID) {
+                            persistent_guards.push(guard);
+                        }
+                    }
+                    let use_persistent = persistent_guards.len() == back_hosts.len();
+                    if !use_persistent {
+                        persistent_guards.clear();
+                    }
+
+                    let mut back_executors: BTreeMap<i32, Box<MaxwellBackExecutor>> =
+                        BTreeMap::new();
+                    let mut dummy_local = SyncpointTable::new();
+                    let mut current_stats = SubmitStats::default();
+                    let mut data_failed = false;
+                    let mut current_back_ns = 0_u64;
+                    let mut current_submit_start: Option<Instant> = None;
+                    let mut current_sink3d_ns = 0_u64;
+                    let mut current_compute_ns = 0_u64;
+                    let mut current_blit2d_ns = 0_u64;
+                    let mut split_submit_count = 0_u64;
+                    let data_last_sent_op = Arc::clone(split_data.last_sent_op_seq_arc());
+
+                    let recv_back_msg = || -> Option<BackStageMsg> {
+                        const BACK_RECV_SPIN_ITERS: usize = 32;
+                        for _ in 0..BACK_RECV_SPIN_ITERS {
+                            match back_rx.try_recv() {
+                                Ok(msg) => return Some(msg),
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                                Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                            }
+                        }
+                        back_rx.recv().ok()
+                    };
+
+                    while let Some(msg) = recv_back_msg() {
+                        match msg {
+                            BackStageMsg::EnsureChannel {
+                                channel_fd,
+                                turing_ctx,
+                                qmd_sched,
+                                compute_state,
+                                waiters,
+                            } => {
+                                if let Ok(mut exec) = MaxwellBackExecutor::with_shared_contexts(
+                                    GpuExecLimits::default(),
+                                    turing_ctx,
+                                    qmd_sched,
+                                    true,
+                                ) {
+                                    exec.set_timing_enabled(data_perf_timing);
+                                    exec.set_acquire_waiters(waiters.clone());
+                                    exec.set_back_compute_state(compute_state);
+                                    if let Some(ref table) = back_list_slots {
+                                        exec.set_list_slots(Arc::clone(table));
+                                    }
+                                    let _ = back_executors.insert(channel_fd, Box::new(exec));
+                                }
+                                let _ = image_tx.send(ImageStageMsg::EnsureChannel {
+                                    channel_fd,
+                                    waiters,
+                                });
+                            }
+                            BackStageMsg::OpBatch {
+                                channel_fd,
+                                mut ops,
+                                end_seq,
+                                as_view,
+                                gpu_ticks,
+                            } => {
+                                #[cfg(test)]
+                                if !back_batch_delay.is_zero() {
+                                    std::thread::sleep(back_batch_delay);
+                                }
+                                if !data_failed {
+                                    if let Some(back_exec) = back_executors.get_mut(&channel_fd) {
+                                        let t_batch = data_perf_timing.then(Instant::now);
+                                        if !data_perf_timing && current_submit_start.is_none() {
+                                            current_submit_start = Some(Instant::now());
+                                        }
+                                        let mut temp_guards = Vec::new();
+                                        let guards_ok = if use_persistent {
+                                            true
+                                        } else {
+                                            for host in &back_hosts {
+                                                if let Ok(g) =
+                                                    host.open_producer_view(GPU_PULLER_WRITER_ID)
+                                                {
+                                                    temp_guards.push(g);
+                                                }
+                                            }
+                                            temp_guards.len() == back_hosts.len()
+                                        };
+                                        if guards_ok {
+                                            let mut commands_run =
+                                                Some(data_submit_gate.run_commands());
+                                            let active_guards = if use_persistent {
+                                                persistent_guards.as_mut_slice()
+                                            } else {
+                                                temp_guards.as_mut_slice()
+                                            };
+                                            let skipped = SkippedGpuOps {
+                                                diag: &data_diag,
+                                                live: data_live_control.as_deref(),
+                                            };
+                                            let mut sink3d_ns = 0_u64;
+                                            let mut compute_ns = 0_u64;
+                                            let mut blit2d_ns = 0_u64;
+                                            let image_writes_arc =
+                                                Arc::clone(split_data.image_writes());
+                                            let undo_ref = Arc::clone(split_data.undo_journal());
+                                            let prog_ref =
+                                                Arc::clone(split_data.images_op_progress());
+                                            let turing_gob_swap = split_data.turing_gob_swap();
+                                            let commands_cell =
+                                                RefCell::new(commands_run.take());
+                                            let batch_tx_cell = RefCell::new(
+                                                ImageStageBatchSender::new(
+                                                    &image_tx,
+                                                    &img_ret_rx,
+                                                    &data_last_sent_op,
+                                                    &prog_ref,
+                                                    &data_submit_gate,
+                                                    &commands_cell,
+                                                    &as_view,
+                                                    gpu_ticks,
+                                                ),
+                                            );
+                                            for op in ops.drain(..) {
+                                                let prev_emitted_op =
+                                                    split_data.last_sent_op_seq();
+                                                let mut forward_err: Option<(GpuExecError, &'static str)> = None;
+                                                match op {
+                                                    BackOp::DmaCopy {
+                                                        copy,
+                                                        turing_gob_swap,
+                                                    } => {
+                                                        let op_seq = split_data.allocate_op_seq();
+                                                        let bus = CliGpuMemoryBus {
+                                                            guards: active_guards,
+                                                            as_space: &as_view,
+                                                            syncpoints: &mut dummy_local,
+                                                            published_syncpoints:
+                                                                data_published_syncpoints
+                                                                    .as_deref(),
+                                                            gpu_ticks,
+                                                            land_handle: data_land_handle.as_ref(),
+                                                            scratch: &data_bus_scratch,
+                                                        };
+                                                        if matches!(
+                                                            copy.dst_layout,
+                                                            viberden_gpu_core::maxwell::DmaOperandLayout::Pitch2D {
+                                                                pitch
+                                                            } if pitch < 0
+                                                        ) {
+                                                            split_data
+                                                                .note_unknown_image_write(op_seq);
+                                                        } else {
+                                                            note_dma_dst_write(
+                                                                &mut split_data,
+                                                                op_seq,
+                                                                copy.dst_va,
+                                                                copy.dst_byte_len,
+                                                                &bus,
+                                                            );
+                                                        }
+                                                        current_stats.dma_copies =
+                                                            current_stats
+                                                                .dma_copies
+                                                                .saturating_add(1);
+                                                        if let Err(err) = batch_tx_cell
+                                                            .borrow_mut()
+                                                            .push(BatchedImageOp::DmaCopy {
+                                                                op_seq,
+                                                                copy,
+                                                                turing_gob_swap,
+                                                            })
+                                                        {
+                                                            forward_err = Some((err, "dma_copy"));
+                                                        }
+                                                    }
+                                                    BackOp::DmaClear {
+                                                        clear,
+                                                        turing_gob_swap,
+                                                    } => {
+                                                        let op_seq = split_data.allocate_op_seq();
+                                                        let bus = CliGpuMemoryBus {
+                                                            guards: active_guards,
+                                                            as_space: &as_view,
+                                                            syncpoints: &mut dummy_local,
+                                                            published_syncpoints:
+                                                                data_published_syncpoints
+                                                                    .as_deref(),
+                                                            gpu_ticks,
+                                                            land_handle: data_land_handle.as_ref(),
+                                                            scratch: &data_bus_scratch,
+                                                        };
+                                                        if matches!(
+                                                            clear.dst_layout,
+                                                            viberden_gpu_core::maxwell::DmaOperandLayout::Pitch2D {
+                                                                pitch
+                                                            } if pitch < 0
+                                                        ) {
+                                                            split_data
+                                                                .note_unknown_image_write(op_seq);
+                                                        } else {
+                                                            note_dma_dst_write(
+                                                                &mut split_data,
+                                                                op_seq,
+                                                                clear.dst_va,
+                                                                clear.byte_len,
+                                                                &bus,
+                                                            );
+                                                        }
+                                                        current_stats.dma_clears =
+                                                            current_stats
+                                                                .dma_clears
+                                                                .saturating_add(1);
+                                                        if let Err(err) = batch_tx_cell
+                                                            .borrow_mut()
+                                                            .push(BatchedImageOp::DmaClear {
+                                                                op_seq,
+                                                                clear,
+                                                                turing_gob_swap,
+                                                            })
+                                                        {
+                                                            forward_err = Some((err, "dma_clear"));
+                                                        }
+                                                    }
+                                                    BackOp::DmaQueryReport(report) => {
+                                                        let op_seq = split_data.allocate_op_seq();
+                                                        let bus = CliGpuMemoryBus {
+                                                            guards: active_guards,
+                                                            as_space: &as_view,
+                                                            syncpoints: &mut dummy_local,
+                                                            published_syncpoints:
+                                                                data_published_syncpoints
+                                                                    .as_deref(),
+                                                            gpu_ticks,
+                                                            land_handle: data_land_handle.as_ref(),
+                                                            scratch: &data_bus_scratch,
+                                                        };
+                                                        note_dma_dst_write(
+                                                            &mut split_data,
+                                                            op_seq,
+                                                            report.addr,
+                                                            report.byte_len,
+                                                            &bus,
+                                                        );
+                                                        if let Err(err) = batch_tx_cell
+                                                            .borrow_mut()
+                                                            .push(BatchedImageOp::SemaphoreRelease {
+                                                                op_seq,
+                                                                channel_fd,
+                                                                addr: report.addr,
+                                                                payload: report.payload,
+                                                                byte_len: report.byte_len,
+                                                            })
+                                                        {
+                                                            forward_err =
+                                                                Some((err, "dma_query_report"));
+                                                        }
+                                                    }
+                                                    BackOp::SemaphoreRelease {
+                                                        addr,
+                                                        payload,
+                                                        byte_len,
+                                                    } => {
+                                                        let op_seq = split_data.allocate_op_seq();
+                                                        let len = ByteLen::new(u64::from(byte_len));
+                                                        let bus = CliGpuMemoryBus {
+                                                            guards: active_guards,
+                                                            as_space: &as_view,
+                                                            syncpoints: &mut dummy_local,
+                                                            published_syncpoints:
+                                                                data_published_syncpoints
+                                                                    .as_deref(),
+                                                            gpu_ticks,
+                                                            land_handle: data_land_handle.as_ref(),
+                                                            scratch: &data_bus_scratch,
+                                                        };
+                                                        note_dma_dst_write(
+                                                            &mut split_data,
+                                                            op_seq,
+                                                            addr,
+                                                            len,
+                                                            &bus,
+                                                        );
+                                                        if let Err(err) = batch_tx_cell
+                                                            .borrow_mut()
+                                                            .push(BatchedImageOp::SemaphoreRelease {
+                                                                op_seq,
+                                                                channel_fd,
+                                                                addr,
+                                                                payload,
+                                                                byte_len: len,
+                                                            })
+                                                        {
+                                                            forward_err = Some((
+                                                                err,
+                                                                "puller_semaphore_release",
+                                                            ));
+                                                        }
+                                                    }
+                                                    BackOp::SemaphoreReportRelease {
+                                                        addr,
+                                                        payload,
+                                                        byte_len,
+                                                    } => {
+                                                        let report = Maxwell3dReportWrite {
+                                                            value: viberden_gpu_core::Maxwell3dReportValue::Known(payload),
+                                                            addr,
+                                                            byte_len,
+                                                        };
+                                                        let mut bus = CliGpuMemoryBus {
+                                                            guards: active_guards,
+                                                            as_space: &as_view,
+                                                            syncpoints: &mut dummy_local,
+                                                            published_syncpoints:
+                                                                data_published_syncpoints
+                                                                    .as_deref(),
+                                                            gpu_ticks,
+                                                            land_handle: data_land_handle.as_ref(),
+                                                            scratch: &data_bus_scratch,
+                                                        };
+                                                        let prep = split_data
+                                                            .prepare_zpass_report(&report, &mut bus);
+                                                        match prep {
+                                                            Ok(img_op) => {
+                                                                let op_seq = img_op.op_seq();
+                                                                if let Err(err) = batch_tx_cell
+                                                                    .borrow_mut()
+                                                                    .push(
+                                                                        BatchedImageOp::ReportReleaseWake {
+                                                                            op_seq,
+                                                                            channel_fd,
+                                                                            op: img_op,
+                                                                            wake: Some((addr, payload)),
+                                                                        },
+                                                                    )
+                                                                {
+                                                                    forward_err = Some((err, "3d_semaphore_report"));
+                                                                }
+                                                            }
+                                                            Err(err) => {
+                                                                forward_err = Some((err, "3d_semaphore_report"));
+                                                            }
+                                                        }
+                                                    }
+                                                    BackOp::CounterReport {
+                                                        channel,
+                                                        counter,
+                                                        addr,
+                                                        byte_len,
+                                                    } => {
+                                                        let (value, wake) = match counter {
+                                                            viberden_gpu_core::maxwell::Maxwell3dCounter::ZPassPixelCount => (
+                                                                viberden_gpu_core::Maxwell3dReportValue::ZPass(channel),
+                                                                None,
+                                                            ),
+                                                            viberden_gpu_core::maxwell::Maxwell3dCounter::Other(kind) => {
+                                                                current_stats.count_uncounted_report(kind);
+                                                                (
+                                                                    viberden_gpu_core::Maxwell3dReportValue::Known(0),
+                                                                    Some((addr, 0)),
+                                                                )
+                                                            }
+                                                        };
+                                                        let report = Maxwell3dReportWrite {
+                                                            value,
+                                                            addr,
+                                                            byte_len,
+                                                        };
+                                                        let mut bus = CliGpuMemoryBus {
+                                                            guards: active_guards,
+                                                            as_space: &as_view,
+                                                            syncpoints: &mut dummy_local,
+                                                            published_syncpoints:
+                                                                data_published_syncpoints
+                                                                    .as_deref(),
+                                                            gpu_ticks,
+                                                            land_handle: data_land_handle.as_ref(),
+                                                            scratch: &data_bus_scratch,
+                                                        };
+                                                        let prep = split_data
+                                                            .prepare_zpass_report(&report, &mut bus);
+                                                        match prep {
+                                                            Ok(img_op) => {
+                                                                let op_seq = img_op.op_seq();
+                                                                if let Err(err) = batch_tx_cell
+                                                                    .borrow_mut()
+                                                                    .push(
+                                                                        BatchedImageOp::ReportReleaseWake {
+                                                                            op_seq,
+                                                                            channel_fd,
+                                                                            op: img_op,
+                                                                            wake,
+                                                                        },
+                                                                    )
+                                                                {
+                                                                    forward_err = Some((err, "3d_counter_report"));
+                                                                }
+                                                            }
+                                                            Err(err) => {
+                                                                forward_err = Some((err, "3d_counter_report"));
+                                                            }
+                                                        }
+                                                    }
+                                                    BackOp::SyncpointIncrement { id } => {
+                                                        let op_seq = split_data.allocate_op_seq();
+                                                        if let Err(err) = batch_tx_cell
+                                                            .borrow_mut()
+                                                            .push(
+                                                                BatchedImageOp::SyncpointIncrement {
+                                                                    op_seq,
+                                                                    id,
+                                                                },
+                                                            )
+                                                        {
+                                                            forward_err = Some((err, "3d_syncpoint"));
+                                                        }
+                                                    }
+                                                    BackOp::ReleaseListSlot { slot } => {
+                                                        let op_seq = split_data.allocate_op_seq();
+                                                        if let Err(err) = batch_tx_cell
+                                                            .borrow_mut()
+                                                            .push(BatchedImageOp::ReleaseListSlot {
+                                                                op_seq,
+                                                                slot,
+                                                            })
+                                                        {
+                                                            forward_err =
+                                                                Some((err, "list_release"));
+                                                        }
+                                                    }
+                                                    other => {
+                                                        let current_write_op = if matches!(
+                                                            other,
+                                                            BackOp::InlineCbufBatch(_)
+                                                                | BackOp::I2mUpload { .. }
+                                                                | BackOp::ComputeMethod { .. }
+                                                        ) {
+                                                            split_data.allocate_op_seq()
+                                                        } else {
+                                                            prev_emitted_op
+                                                        };
+                                                        let split_data_cell =
+                                                            RefCell::new(&mut split_data);
+                                                        let mut data_bus = DataGpuMemoryBus {
+                                                            inner: CliGpuMemoryBus {
+                                                                guards: active_guards,
+                                                                as_space: &as_view,
+                                                                syncpoints: &mut dummy_local,
+                                                                published_syncpoints:
+                                                                    data_published_syncpoints
+                                                                        .as_deref(),
+                                                                gpu_ticks,
+                                                                land_handle: data_land_handle
+                                                                    .as_ref(),
+                                                                scratch: &data_bus_scratch,
+                                                            },
+                                                            batch_tx: &batch_tx_cell,
+                                                            image_writes: &image_writes_arc,
+                                                            undo_journal: &undo_ref,
+                                                            images_op_progress: &prog_ref,
+                                                            submit_gate: &data_submit_gate,
+                                                            commands_run: &commands_cell,
+                                                            current_write_op,
+                                                            prev_emitted_op,
+                                                        };
+                                                        let mut data_sink_3d = DataMaxwell3dSink {
+                                                            data: &split_data_cell,
+                                                            batch_tx: &batch_tx_cell,
+                                                            submit_gate: &data_submit_gate,
+                                                            commands_run: &commands_cell,
+                                                            skipped: &skipped,
+                                                            timing_enabled: data_perf_timing,
+                                                            sink3d_ns: 0,
+                                                        };
+                                                        let mut data_sink_compute =
+                                                            DataComputeSink {
+                                                                data: &split_data_cell,
+                                                                batch_tx: &batch_tx_cell,
+                                                                channel_fd,
+                                                                submit_gate: &data_submit_gate,
+                                                                commands_run: &commands_cell,
+                                                                skipped: &skipped,
+                                                                timing_enabled: data_perf_timing,
+                                                                compute_ns: 0,
+                                                            };
+                                                        let mut data_sink_2d = DataFermi2dSink {
+                                                            data: &split_data_cell,
+                                                            batch_tx: &batch_tx_cell,
+                                                            turing_gob_swap,
+                                                            skipped: &skipped,
+                                                            timing_enabled: data_perf_timing,
+                                                            blit2d_ns: 0,
+                                                        };
+                                                        let exec_res = back_exec.execute_op(
+                                                            other,
+                                                            &mut data_bus,
+                                                            &mut data_sink_3d,
+                                                            Some(&mut data_sink_compute),
+                                                            Some(&mut data_sink_2d),
+                                                            &mut current_stats,
+                                                        );
+                                                        sink3d_ns = sink3d_ns
+                                                            .saturating_add(data_sink_3d.sink3d_ns);
+                                                        compute_ns = compute_ns.saturating_add(
+                                                            data_sink_compute.compute_ns,
+                                                        );
+                                                        blit2d_ns = blit2d_ns
+                                                            .saturating_add(data_sink_2d.blit2d_ns);
+                                                        if let Err(err) = exec_res {
+                                                            forward_err =
+                                                                Some((err, back_exec.last_op_tag()));
+                                                        }
+                                                    }
+                                                }
+                                                if let Some((err, site)) = forward_err {
+                                                    let data_last_vk_err = split_data
+                                                        .last_vk_error()
+                                                        .map(str::to_owned);
+                                                    let compute_last_vk_err = split_data
+                                                        .compute_sink()
+                                                        .last_vk_error()
+                                                        .map(str::to_owned);
+                                                    data_failed = true;
+                                                    let _ = batch_tx_cell
+                                                        .borrow_mut()
+                                                        .push_immediate(
+                                                            BatchedImageOp::DataError {
+                                                                err,
+                                                                site,
+                                                                data_last_vk_err,
+                                                                compute_last_vk_err,
+                                                            },
+                                                        );
+                                                    break;
+                                                }
+                                            }
+                                            if let Err(err) = batch_tx_cell.borrow_mut().flush()
+                                                && !data_failed
+                                            {
+                                                data_failed = true;
+                                                let _ = image_tx.send(ImageStageMsg::DataError {
+                                                    err,
+                                                    site: "image_batch_flush",
+                                                    data_last_vk_err: None,
+                                                    compute_last_vk_err: None,
+                                                });
+                                            }
+                                            drop(batch_tx_cell);
+                                            commands_run = commands_cell.into_inner();
+                                            drop(commands_run);
+                                            while let Some(s) =
+                                                back_exec.take_recycled_draw_state()
+                                            {
+                                                let _ = ret_tx
+                                                    .try_send(BackReturnItem::DrawState(s));
+                                            }
+                                            while let Some(d) =
+                                                back_exec.take_recycled_draw_delta()
+                                            {
+                                                let _ = ret_tx
+                                                    .try_send(BackReturnItem::DrawDelta(d));
+                                            }
+                                            while let Some(c) =
+                                                back_exec.take_recycled_cbuf_batch()
+                                            {
+                                                let _ = ret_tx
+                                                    .try_send(BackReturnItem::CbufBatch(c));
+                                            }
+                                            if let Some(t0) = t_batch {
+                                                current_back_ns = current_back_ns.saturating_add(
+                                                    u64::try_from(t0.elapsed().as_nanos())
+                                                        .unwrap_or(u64::MAX),
+                                                );
+                                            }
+                                            current_sink3d_ns =
+                                                current_sink3d_ns.saturating_add(sink3d_ns);
+                                            current_compute_ns =
+                                                current_compute_ns.saturating_add(compute_ns);
+                                            current_blit2d_ns =
+                                                current_blit2d_ns.saturating_add(blit2d_ns);
+                                        } else {
+                                            data_failed = true;
+                                            let _ = image_tx.send(ImageStageMsg::DataError {
+                                                err: GpuExecError::InvalidSurface(
+                                                    "open_back_producer_view_failed",
+                                                ),
+                                                site: "back_guards",
+                                                data_last_vk_err: None,
+                                                compute_last_vk_err: None,
+                                            });
+                                        }
+                                    } else {
+                                        data_failed = true;
+                                        let _ = image_tx.send(ImageStageMsg::DataError {
+                                            err: GpuExecError::InvalidSurface(
+                                                "missing_back_channel_executor",
+                                            ),
+                                            site: "back_dispatch",
+                                            data_last_vk_err: None,
+                                            compute_last_vk_err: None,
+                                        });
+                                    }
+                                }
+                                ops.clear();
+                                let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));
+                                let _ = image_tx.send(ImageStageMsg::BatchEnd { end_seq });
+                            }
+                            BackStageMsg::GpuVisibleForRange {
+                                by,
+                                phys_ranges,
+                                land_surfaces,
+                                land_ssbos,
+                                reply,
+                            } => {
+                                let _ = image_tx.send(ImageStageMsg::GpuVisibleForRange {
+                                    by,
+                                    phys_ranges,
+                                    land_surfaces,
+                                    land_ssbos,
+                                    reply,
+                                });
+                            }
+                            BackStageMsg::ReadSyncpointShim { id, reply } => {
+                                let _ =
+                                    image_tx.send(ImageStageMsg::ReadSyncpointShim { id, reply });
+                            }
+                            BackStageMsg::ReadRenderCondition { channel_fd, reply } => {
+                                let paints = back_executors
+                                    .get(&channel_fd)
+                                    .filter(|_| !data_failed)
+                                    .map(|exec| exec.render_condition());
+                                let _ = reply.send(paints);
+                            }
+                            BackStageMsg::ReadListSlots { slots, reply } => {
+                                let op = split_data.prepare_read_list_slots(slots, reply);
+                                send_image_msg_tracked(
+                                    &image_tx,
+                                    &data_last_sent_op,
+                                    ImageStageMsg::Op {
+                                        op,
+                                        as_view: Arc::new(OwnedNvGpuAsView::default()),
+                                        gpu_ticks: 0,
+                                    },
+                                );
+                            }
+                            BackStageMsg::SubmitEnd(end) => {
+                                if let Some(inl) = split_data.take_pending_inline_cbuf_op() {
+                                    send_image_msg_tracked(
+                                        &image_tx,
+                                        &data_last_sent_op,
+                                        ImageStageMsg::Op {
+                                            op: inl,
+                                            as_view: Arc::new(OwnedNvGpuAsView::default()),
+                                            gpu_ticks: 0,
+                                        },
+                                    );
+                                }
+                                let end_op = split_data.on_end_submit();
+                                send_image_msg_tracked(
+                                    &image_tx,
+                                    &data_last_sent_op,
+                                    ImageStageMsg::Op {
+                                        op: end_op,
+                                        as_view: Arc::new(OwnedNvGpuAsView::default()),
+                                        gpu_ticks: 0,
+                                    },
+                                );
+                                let submit_wall_ns = current_submit_start.take().map_or(0, |t0| {
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                                });
+                                let data_back_ns = if data_perf_timing {
+                                    std::mem::take(&mut current_back_ns)
+                                } else {
+                                    current_back_ns = 0;
+                                    submit_wall_ns
+                                };
+                                split_submit_count = split_submit_count.wrapping_add(1);
+                                let want_hot_diag = (split_submit_count & 63) == 0
+                                    || end.front_error.is_some()
+                                    || data_failed;
+                                let data_diag_hot = want_hot_diag
+                                    .then(|| Box::new(SplitDataDiagHot::from_data(&split_data)));
+                                let data_diag_full = (end.front_error.is_some() || data_failed)
+                                    .then(|| Box::new(SplitDataDiagFull::from_data(&split_data)));
+                                data_failed = false;
+                                let _ = image_tx.send(ImageStageMsg::SubmitEnd {
+                                    end,
+                                    data_stats: std::mem::take(&mut current_stats),
+                                    data_back_ns,
+                                    data_sink3d_ns: std::mem::take(&mut current_sink3d_ns),
+                                    data_compute_ns: std::mem::take(&mut current_compute_ns),
+                                    data_blit2d_ns: std::mem::take(&mut current_blit2d_ns),
+                                    data_diag_hot,
+                                    data_diag_full,
+                                });
+                            }
+                            BackStageMsg::ResumeChannelEnd(end) => {
+                                if let Some(inl) = split_data.take_pending_inline_cbuf_op() {
+                                    send_image_msg_tracked(
+                                        &image_tx,
+                                        &data_last_sent_op,
+                                        ImageStageMsg::Op {
+                                            op: inl,
+                                            as_view: Arc::new(OwnedNvGpuAsView::default()),
+                                            gpu_ticks: 0,
+                                        },
+                                    );
+                                }
+                                let end_op = split_data.on_end_submit();
+                                send_image_msg_tracked(
+                                    &image_tx,
+                                    &data_last_sent_op,
+                                    ImageStageMsg::Op {
+                                        op: end_op,
+                                        as_view: Arc::new(OwnedNvGpuAsView::default()),
+                                        gpu_ticks: 0,
+                                    },
+                                );
+                                let submit_wall_ns = current_submit_start.take().map_or(0, |t0| {
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                                });
+                                let data_back_ns = if data_perf_timing {
+                                    std::mem::take(&mut current_back_ns)
+                                } else {
+                                    current_back_ns = 0;
+                                    submit_wall_ns
+                                };
+                                split_submit_count = split_submit_count.wrapping_add(1);
+                                let want_hot_diag = (split_submit_count & 63) == 0
+                                    || end.front_completed.is_err()
+                                    || data_failed;
+                                let data_diag_hot = want_hot_diag
+                                    .then(|| Box::new(SplitDataDiagHot::from_data(&split_data)));
+                                let data_diag_full = (end.front_completed.is_err() || data_failed)
+                                    .then(|| Box::new(SplitDataDiagFull::from_data(&split_data)));
+                                data_failed = false;
+                                let _ = image_tx.send(ImageStageMsg::ResumeChannelEnd {
+                                    end,
+                                    data_stats: std::mem::take(&mut current_stats),
+                                    data_back_ns,
+                                    data_sink3d_ns: std::mem::take(&mut current_sink3d_ns),
+                                    data_compute_ns: std::mem::take(&mut current_compute_ns),
+                                    data_blit2d_ns: std::mem::take(&mut current_blit2d_ns),
+                                    data_diag_hot,
+                                    data_diag_full,
+                                });
+                            }
+                            BackStageMsg::ResumeBatchCommit { tokens } => {
+                                let _ =
+                                    image_tx.send(ImageStageMsg::ResumeBatchCommit { tokens });
+                            }
+                            BackStageMsg::CloseChannel { channel_fd, reply } => {
+                                let _ = back_executors.remove(&channel_fd);
+                                let _ = image_tx
+                                    .send(ImageStageMsg::CloseChannel { channel_fd, reply });
+                            }
+                            BackStageMsg::Drain { reply } => {
+                                let _ = image_tx.send(ImageStageMsg::Drain { reply });
+                            }
+                            BackStageMsg::Shutdown => {
+                                break;
+                            }
+                        }
+                    }
+                    let final_diag = Box::new(SplitDataDiagFull::from_data(&split_data));
+                    let _ = image_tx.send(ImageStageMsg::Shutdown(final_diag));
+                    drop(persistent_guards);
+                    drop(back_executors);
+                    drop(split_data);
+                })
+                .map_err(|err| format!("failed to spawn viberden-gpu-back thread: {err}"))?;
+            (back_thread, Some(image_thread))
+        } else {
+            let back_thread = std::thread::Builder::new()
+                .name(String::from("viberden-gpu-back"))
+                .spawn(move || {
                 if placement.gpu_back != 0 {
                     let _ = pin_current_thread_to_mask(placement.gpu_back);
                 }
@@ -7987,9 +12236,7 @@ impl AsyncGpuPipelineBackend {
                                                 .as_deref(),
                                             gpu_ticks,
                                             land_handle: inner.land_handle.as_ref(),
-                                            scratch: RefCell::new(std::mem::take(
-                                                &mut inner.bus_scratch,
-                                            )),
+                                            scratch: &inner.bus_scratch,
                                         };
                                         let skipped = SkippedGpuOps {
                                             diag: &inner.diag,
@@ -8055,7 +12302,6 @@ impl AsyncGpuPipelineBackend {
                                                 sink_2d.blit2d_ns,
                                             )
                                         };
-                                        inner.bus_scratch = bus.scratch.into_inner();
                                         if let Some(t0) = t_batch {
                                             let batch_ns = u64::try_from(t0.elapsed().as_nanos())
                                                 .unwrap_or(u64::MAX);
@@ -8459,6 +12705,8 @@ impl AsyncGpuPipelineBackend {
                 drop(inner);
             })
             .map_err(|err| format!("failed to spawn viberden-gpu-back thread: {err}"))?;
+            (back_thread, None)
+        };
 
         let front_thread = std::thread::Builder::new()
             .name(String::from("viberden-gpu-front"))
@@ -9075,6 +13323,7 @@ impl AsyncGpuPipelineBackend {
             front_tx: Some(front_tx),
             front_thread: Some(front_thread),
             back_thread: Some(back_thread),
+            image_thread,
             pending_resume,
             resume_queue_full_retries,
         })
@@ -9083,7 +13332,7 @@ impl AsyncGpuPipelineBackend {
 
 impl Drop for AsyncGpuPipelineBackend {
     fn drop(&mut self) {
-        // Strict LIFO teardown: Front -> Back -> VulkanWorker (joined inside Back's Drop).
+        // Strict LIFO teardown: Front -> Back (DataStage) -> ImageStage -> VulkanWorker.
         if let Some(tx) = self.front_tx.take() {
             let _ = tx.send(PullerMsg::Shutdown);
         }
@@ -9091,6 +13340,9 @@ impl Drop for AsyncGpuPipelineBackend {
             let _ = thread.join();
         }
         if let Some(thread) = self.back_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.image_thread.take() {
             let _ = thread.join();
         }
     }
@@ -9272,6 +13524,8 @@ fn attach_maxwell_gpu_backend_with_options(
     let boxed: Box<dyn NvGpuChannelBackend> = if front_back_split {
         backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
         backend.carries_lists = policies.experiment_enabled(viberden_policy::EXP_LIST_INDIRECT);
+        backend.data_image_split =
+            policies.experiment_enabled(viberden_policy::EXP_GPU_DATA_IMAGE);
         let async_backend = AsyncGpuPipelineBackend::spawn(backend, syncpoint_notify)?;
         let drain_cb = build_gpu_stage_drain_callback(nvdrv_state);
         for host in &hosts_for_drain {
@@ -14507,7 +18761,10 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     ));
     let raw_cores = make_cores(platform_facts, core_count)?;
     let mut core_pairs = Vec::with_capacity(usize::from(core_count));
-    let guest_cpu_mask = HostThreadPlacement::current_host().guest_cpu_pool;
+    let guest_cpu_mask = HostThreadPlacement::current_host_for_split(
+        policies.experiment_enabled(viberden_policy::EXP_GPU_DATA_IMAGE),
+    )
+    .guest_cpu_pool;
     for (idx, core) in raw_cores.into_iter().enumerate() {
         let core_id = u8::try_from(idx).unwrap_or(0);
         let env = HostMultiCoreCpuEnv::new(
@@ -16387,6 +20644,16 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
         policies.disable_experiment(
             viberden_policy::EXP_LIST_INDIRECT,
             "only gpu_threading=split,gpu_front_back=on carries lists",
+        );
+    }
+    if args.log.record_trace.is_some()
+        || policies.mode_name(PolicyId::GpuThreading) != "split"
+        || !policies.experiment_enabled(viberden_policy::EXP_GPU_FRONT_BACK)
+        || policies.mode_name(PolicyId::GpuResidency) != "resident"
+    {
+        policies.disable_experiment(
+            viberden_policy::EXP_GPU_DATA_IMAGE,
+            "requires gpu_threading=split,gpu_front_back=on,gpu_residency=resident without record_trace",
         );
     }
 
@@ -28171,6 +32438,7 @@ mod tests {
         let unbound_as = OwnedNvGpuAsView::unbound();
         let mut sp = SyncpointTable::new();
         let mut empty_guards = Vec::new();
+        let empty_scratch = RefCell::new(super::CliBusScratch::default());
         let empty_bus = super::CliGpuMemoryBus {
             guards: &mut empty_guards,
             as_space: &unbound_as,
@@ -28178,7 +32446,7 @@ mod tests {
             published_syncpoints: None,
             gpu_ticks: 0,
             land_handle: None,
-            scratch: RefCell::new(super::CliBusScratch::default()),
+            scratch: &empty_scratch,
         };
         let mut out = Vec::new();
         assert!(matches!(
@@ -28187,6 +32455,7 @@ mod tests {
         ));
         drop(empty_bus);
         let mut live_guards = vec![host.open_producer_view(WriterId::HleService(1)).unwrap()];
+        let live_scratch = RefCell::new(super::CliBusScratch::default());
         let live_bus = super::CliGpuMemoryBus {
             guards: &mut live_guards,
             as_space: &unbound_as,
@@ -28194,7 +32463,7 @@ mod tests {
             published_syncpoints: None,
             gpu_ticks: 0,
             land_handle: None,
-            scratch: RefCell::new(super::CliBusScratch::default()),
+            scratch: &live_scratch,
         };
         assert!(matches!(
             live_bus.resolve_backing_ranges(GpuVAddr::new(va_a), 0, &mut out),
@@ -34109,6 +38378,7 @@ mod tests {
         let as_space = super::OwnedNvGpuAsView::default();
         let mut syncpoints = SyncpointTable::new();
         let mut empty_guards = Vec::new();
+        let empty_scratch = RefCell::new(super::CliBusScratch::default());
         let bus_empty = super::RecordingGpuBus {
             inner: super::CliGpuMemoryBus {
                 guards: &mut empty_guards,
@@ -34117,7 +38387,7 @@ mod tests {
                 published_syncpoints: None,
                 gpu_ticks: 0,
                 land_handle: None,
-                scratch: RefCell::new(super::CliBusScratch::default()),
+                scratch: &empty_scratch,
             },
             recorder: Some(&recorder),
         };
@@ -34135,6 +38405,7 @@ mod tests {
 
         // 2. RecordingGpuBus with unmapped GPU VA records a capture drop.
         let mut unmapped_guards = vec![host.open_producer_view(super::GPU_WRITER_ID).unwrap()];
+        let unmapped_scratch = RefCell::new(super::CliBusScratch::default());
         let bus_unmapped = super::RecordingGpuBus {
             inner: super::CliGpuMemoryBus {
                 guards: &mut unmapped_guards,
@@ -34143,7 +38414,7 @@ mod tests {
                 published_syncpoints: None,
                 gpu_ticks: 0,
                 land_handle: None,
-                scratch: RefCell::new(super::CliBusScratch::default()),
+                scratch: &unmapped_scratch,
             },
             recorder: Some(&recorder),
         };
@@ -38212,6 +42483,7 @@ mod tests {
 
         {
             let mut empty_guards = Vec::new();
+            let empty_scratch = RefCell::new(super::CliBusScratch::default());
             let mut empty_bus = super::CliGpuMemoryBus {
                 guards: &mut empty_guards,
                 as_space: &unbound_as,
@@ -38219,7 +42491,7 @@ mod tests {
                 published_syncpoints: None,
                 gpu_ticks: 0,
                 land_handle: None,
-                scratch: RefCell::new(super::CliBusScratch::default()),
+                scratch: &empty_scratch,
             };
             assert!(!empty_bus.validate_gpu_page_epochs_for_range(
                 GpuVAddr::new(0x1000),
@@ -38233,6 +42505,7 @@ mod tests {
         }
 
         let mut rec_guards = vec![host.open_producer_view(WriterId::HleService(1)).unwrap()];
+        let rec_scratch = RefCell::new(super::CliBusScratch::default());
         let mut rec_bus = super::RecordingGpuBus {
             inner: super::CliGpuMemoryBus {
                 guards: &mut rec_guards,
@@ -38241,7 +42514,7 @@ mod tests {
                 published_syncpoints: None,
                 gpu_ticks: 0,
                 land_handle: None,
-                scratch: RefCell::new(super::CliBusScratch::default()),
+                scratch: &rec_scratch,
             },
             recorder: None,
         };
@@ -39422,6 +43695,7 @@ mod tests {
         let mut local = SyncpointTable::new();
         {
             let mut guards = vec![host.open_producer_view(WriterId::HleService(1)).unwrap()];
+            let scratch = RefCell::new(super::CliBusScratch::default());
             let mut bus = super::CliGpuMemoryBus {
                 guards: &mut guards,
                 as_space: &as_view,
@@ -39429,7 +43703,7 @@ mod tests {
                 published_syncpoints: Some(published.as_ref()),
                 gpu_ticks: 0,
                 land_handle: None,
-                scratch: RefCell::new(super::CliBusScratch::default()),
+                scratch: &scratch,
             };
             let sp_va = GpuVAddr::new(shim_va + u64::from(sp) * 4);
             let mut buf = [0u8; 4];

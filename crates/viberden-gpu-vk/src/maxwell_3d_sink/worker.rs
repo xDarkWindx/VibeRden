@@ -21,7 +21,9 @@ use viberden_types::{ChannelHandle, ContentEpoch, PageIndex, WorkSeq};
 
 use super::bindless_heap::{BindlessHeapFetch, heap_texture_uploads};
 use super::cpu_copies::CpuCopies;
-use super::dirty_ssbo::{DirtySsboIndex, REPORT_PAGE_BYTES, ssbo_producer_id};
+use super::dirty_ssbo::{
+    DirtySsboIndex, EarlyLandRequest, EarlyLandTarget, REPORT_PAGE_BYTES, ssbo_producer_id,
+};
 use super::exact_draw::ValidatedDrawContext;
 use super::handles::{
     EarlySsboBatchLandCallback, EarlySsboLandItem, EarlySsboLandSpans, QueuedFrames,
@@ -565,6 +567,8 @@ pub(super) enum ResidentDrawInputs {
         fs: CachedStageTranslation,
         opt_stages: Option<OptionalDrawStages>,
         vertex_layout: Maxwell3dVertexLayout,
+        base_rasterizer_state: RasterizerState,
+        depth_bias: DepthBiasParams,
     },
     Cached {
         payload: Arc<CachedDrawPreamblePayload>,
@@ -606,7 +610,7 @@ pub(super) struct LastDrawPreambleCache {
     pub(super) last_guest_blends:
         [viberden_gpu_core::Maxwell3dBlendState; viberden_gpu_core::maxwell::NUM_RENDER_TARGETS],
     pub(super) override_blends: Vec<BlendState>,
-    pub(super) ctx: ValidatedDrawContext,
+    pub(super) ctx: Arc<ValidatedDrawContext>,
     pub(super) viewport: Maxwell3dViewport,
     pub(super) scissor: Maxwell3dScissor,
     pub(super) depth_state: DepthState,
@@ -921,6 +925,11 @@ pub(super) enum WorkerMsg {
     CaptureWindowScreenshot {
         reply: SyncSender<Result<PresentedScreenshot, VkBackendError>>,
     },
+    /// Attaches the shared [`UndoJournal`] and `images_op_progress` for Rule 3 early landings.
+    AttachDataImageSync {
+        undo_journal: Arc<super::undo_journal::UndoJournal>,
+        images_op_progress: Arc<viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress>,
+    },
     /// Signals end of a GPFIFO submit that wrote a history-predicted SSBO so the worker submits
     /// one eager DMA copy and arms asynchronous early landing on fence retirement.
     EndSubmitEagerLand,
@@ -1150,6 +1159,9 @@ pub(super) struct WorkerState {
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboBatchLandCallback>>>>,
     pub(super) has_early_ssbo_lander: Arc<AtomicBool>,
+    pub(super) undo_journal: Arc<Mutex<Option<Arc<super::undo_journal::UndoJournal>>>>,
+    pub(super) images_op_progress:
+        Arc<Mutex<Option<Arc<viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress>>>>,
     pub(super) cpu_copies: Arc<CpuCopies>,
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     pub(super) queued_frames: Arc<QueuedFrames>,
@@ -1219,6 +1231,64 @@ fn make_tex(tex: &DecodedTexture2d) -> (ShaderStage, u32, Maxwell3dTextureUpload
 }
 
 const EAGER_END_SUBMIT_MIN_OPS: u32 = 256;
+
+/// Subtracts sorted disjoint `[ov_start, ov_end)` unapplied CPU overlay spans from flat GPU diff
+/// runs `(abs_off, data_off, len)` so early landings preserve newer CPU writes already in RAM.
+fn subtract_overlay_spans_from_runs(
+    runs: &[(usize, usize, usize)],
+    masked: &[(u64, u64)],
+) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::with_capacity(runs.len());
+    let mut m_idx = 0_usize;
+    for &(abs_off, data_off, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        let mut cur = abs_off as u64;
+        let end = cur.saturating_add(len as u64);
+        let mut cur_data = data_off;
+        while let Some(&(_, ov_end)) = masked.get(m_idx) {
+            if ov_end <= cur {
+                m_idx = m_idx.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let mut scan = m_idx;
+        while cur < end {
+            let Some(&(ov_start, ov_end)) = masked.get(scan) else {
+                break;
+            };
+            if ov_start >= end {
+                break;
+            }
+            if ov_start > cur {
+                if let (Ok(seg_abs), Ok(seg_len)) =
+                    (usize::try_from(cur), usize::try_from(ov_start.saturating_sub(cur)))
+                {
+                    out.push((seg_abs, cur_data, seg_len));
+                }
+            }
+            let next_cur = ov_end.min(end);
+            if let Ok(skip) = usize::try_from(next_cur.saturating_sub(cur)) {
+                cur_data = cur_data.saturating_add(skip);
+            }
+            cur = next_cur;
+            if ov_end <= end {
+                scan = scan.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if cur < end
+            && let (Ok(seg_abs), Ok(seg_len)) =
+                (usize::try_from(cur), usize::try_from(end.saturating_sub(cur)))
+        {
+            out.push((seg_abs, cur_data, seg_len));
+        }
+    }
+    out
+}
 
 #[inline]
 const fn should_submit_eager_end(pending_ops: u32) -> bool {
@@ -2694,6 +2764,8 @@ impl WorkerState {
             write_seq: u64,
             part: Vec<(u64, u64)>,
             phys_segments: Arc<[(u64, u64, u64)]>,
+            masked_runs: Option<Vec<(usize, usize, usize)>>,
+            keep_producer: bool,
         }
         let report_page_span: [(u64, u64); 1] = [(0, REPORT_PAGE_BYTES)];
         let report_written: Vec<Vec<(u64, u64)>> = ready_reports
@@ -2704,13 +2776,39 @@ impl WorkerState {
                     .collect()
             })
             .collect();
-        let mut begin_reqs: Vec<(u64, u64, &[(u64, u64)], &[(u64, u64)])> =
+        let cutoff_op_seq = self
+            .images_op_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|p| p.consumed_seq());
+        let undo_journal = cutoff_op_seq.and_then(|_| {
+            self.undo_journal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        });
+        let mut begin_reqs: Vec<EarlyLandRequest<'_>> =
             Vec::with_capacity(ready_ssbos.len().saturating_add(ready_reports.len()));
         for copy in &ready_ssbos {
-            begin_reqs.push((copy.content_id, copy.write_seq, &copy.part, &copy.copied));
+            begin_reqs.push(EarlyLandRequest {
+                content_id: copy.content_id,
+                expected_write_seq: copy.write_seq,
+                part: &copy.part,
+                copied: &copy.copied,
+                applied_overlay_patch_seq: copy.applied_overlay_patch_seq,
+                cutoff_op_seq,
+            });
         }
         for ((id, write_seq, _), written) in ready_reports.iter().zip(report_written.iter()) {
-            begin_reqs.push((*id, *write_seq, &report_page_span, written.as_slice()));
+            begin_reqs.push(EarlyLandRequest {
+                content_id: *id,
+                expected_write_seq: *write_seq,
+                part: &report_page_span,
+                copied: written.as_slice(),
+                applied_overlay_patch_seq: 0,
+                cutoff_op_seq: None,
+            });
         }
         let begin_targets = dirty_ssbos.begin_early_land_batch(&begin_reqs);
         let mut target_iter = begin_targets.into_iter();
@@ -2721,24 +2819,95 @@ impl WorkerState {
             Vec::with_capacity(ready_ssbos.len().saturating_add(ready_reports.len()));
 
         for (idx, copy) in ready_ssbos.iter().enumerate() {
-            if let Some((_entry_base, phys_segments)) = target_iter.next().flatten() {
+            if let Some(EarlyLandTarget {
+                phys_segments,
+                masked_overlays,
+                gt_overlays,
+                keep_producer,
+                ..
+            }) = target_iter.next().flatten()
+            {
+                let mut masked_runs = if !masked_overlays.is_empty() {
+                    subtract_overlay_spans_from_runs(&copy.changes.runs, &masked_overlays)
+                } else {
+                    copy.changes.runs.clone()
+                };
+                let has_mask = !masked_overlays.is_empty() || !gt_overlays.is_empty();
+                if !gt_overlays.is_empty() {
+                    if let (Some(cutoff), Some(journal)) = (cutoff_op_seq, undo_journal.as_deref()) {
+                        let data = copy.changes.data.as_slice();
+                        let segs = phys_segments.as_ref();
+                        let kept = subtract_overlay_spans_from_runs(&masked_runs, &gt_overlays);
+                        // Route GPU bytes covered by `gt_overlays` (`start_op > cutoff`) to
+                        // `UndoJournal::patch_first_after(cutoff, pa, sub)`.
+                        let mut g_idx = 0_usize;
+                        for &(abs_off, data_off, len) in &masked_runs {
+                            if len == 0 {
+                                continue;
+                            }
+                            let cur = abs_off as u64;
+                            let end = cur.saturating_add(len as u64);
+                            while let Some(&(_, oe)) = gt_overlays.get(g_idx) {
+                                if oe <= cur {
+                                    g_idx = g_idx.saturating_add(1);
+                                } else {
+                                    break;
+                                }
+                            }
+                            let mut scan = g_idx;
+                            while let Some(&(os, oe)) = gt_overlays.get(scan) {
+                                if os >= end {
+                                    break;
+                                }
+                                let ov_s = cur.max(os);
+                                let ov_e = end.min(oe);
+                                if ov_s < ov_e
+                                    && let (Ok(d_s), Ok(d_e)) = (
+                                        usize::try_from(ov_s.saturating_sub(cur))
+                                            .map(|r| data_off.saturating_add(r)),
+                                        usize::try_from(ov_e.saturating_sub(cur))
+                                            .map(|r| data_off.saturating_add(r)),
+                                    )
+                                    && let Some(slice) = data.get(d_s..d_e)
+                                {
+                                    super::dirty_ssbo::for_each_segment_slice(
+                                        segs,
+                                        ov_s,
+                                        slice,
+                                        |pa, sub| journal.patch_first_after(cutoff, pa, sub),
+                                    );
+                                }
+                                if oe <= end {
+                                    scan = scan.saturating_add(1);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        masked_runs = kept;
+                    }
+                }
                 begun.push(BegunEntry {
                     kind: BegunKind::Ssbo { idx },
                     content_id: copy.content_id,
                     write_seq: copy.write_seq,
                     part: copy.part.clone(),
                     phys_segments,
+                    masked_runs: has_mask.then_some(masked_runs),
+                    keep_producer,
                 });
             }
         }
         for (idx, (id, write_seq, _runs)) in ready_reports.iter().enumerate() {
-            if let Some((_entry_base, phys_segments)) = target_iter.next().flatten() {
+            if let Some(EarlyLandTarget { phys_segments, .. }) = target_iter.next().flatten() {
                 begun.push(BegunEntry {
                     kind: BegunKind::Report { idx },
                     content_id: *id,
                     write_seq: *write_seq,
                     part: report_page_span.to_vec(),
                     phys_segments,
+                    masked_runs: None,
+                    keep_producer: false,
                 });
             }
         }
@@ -2751,7 +2920,10 @@ impl WorkerState {
                         EarlySsboLandSpans::Owned(&[]),
                         |c| EarlySsboLandSpans::Flat {
                             data: c.changes.data.as_slice(),
-                            runs: c.changes.runs.as_slice(),
+                            runs: b
+                                .masked_runs
+                                .as_deref()
+                                .unwrap_or(c.changes.runs.as_slice()),
                         },
                     ),
                     BegunKind::Report { idx } => ready_reports
@@ -2765,7 +2937,7 @@ impl WorkerState {
                     phys_segments: b.phys_segments.as_ref(),
                     spans,
                     max_work_seq: b.write_seq,
-                    keep_producer: false,
+                    keep_producer: b.keep_producer,
                 });
             }
             let mut batch_err: Option<String> = None;
@@ -2792,7 +2964,7 @@ impl WorkerState {
                 .iter()
                 .enumerate()
                 .map(|(pos, b)| {
-                    let ok = outcomes.get(pos).copied().unwrap_or(false);
+                    let ok = outcomes.get(pos).copied().unwrap_or(false) && !b.keep_producer;
                     (b.content_id, b.write_seq, b.part.as_slice(), ok)
                 })
                 .collect();
@@ -3470,6 +3642,19 @@ impl WorkerState {
                 self.waiting_captures.push_back(reply);
                 self.serve_waiting_captures();
             }
+            WorkerMsg::AttachDataImageSync {
+                undo_journal,
+                images_op_progress,
+            } => {
+                *self
+                    .undo_journal
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(undo_journal);
+                *self
+                    .images_op_progress
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(images_op_progress);
+            }
             WorkerMsg::EndSubmitEagerLand => {
                 if let Some(session) = self.session.as_mut()
                     && should_submit_eager_end(session.pending_ops())
@@ -3815,6 +4000,16 @@ mod eager_end_tests {
         assert!(!should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS - 1));
         assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS));
         assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS + 100));
+    }
+
+    #[test]
+    fn subtract_overlay_spans_splits_and_trims_flat_runs() {
+        // Run covers [0x10..0x50) starting at data_off = 100.
+        let runs = [(0x10usize, 100usize, 0x40usize)];
+        // Mask head [0x00..0x18), middle [0x28..0x38), and tail [0x48..0x60).
+        let masked = [(0x00u64, 0x18u64), (0x28u64, 0x38u64), (0x48u64, 0x60u64)];
+        let kept = subtract_overlay_spans_from_runs(&runs, &masked);
+        assert_eq!(kept, vec![(0x18, 108, 0x10), (0x38, 140, 0x10)]);
     }
 
     #[test]

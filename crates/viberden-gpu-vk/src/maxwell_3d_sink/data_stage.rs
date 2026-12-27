@@ -82,6 +82,8 @@ pub(super) struct DataStage {
     pub(super) config: VkMaxwell3dSinkConfig,
     pub(super) translate_config: TranslateConfig,
     pub(super) device_caps_synced: bool,
+    pub(super) last_device_local_bytes: u64,
+    pub(super) rt_alias_valid_cache: Vec<super::exact_draw::RtAliasValidKey>,
     /// Route exact full-rect 4-bpp linear clears overlapping cached SSBOs to `vkCmdFillBuffer`.
     pub(super) linear_clear_fill_enabled: bool,
     pub(super) ssbo_probed_bytes: u64,
@@ -175,6 +177,77 @@ impl ImageWorkSeqBudget {
         let seq = WorkSeq::new(self.next);
         self.next = self.next.saturating_add(1);
         Ok(seq)
+    }
+}
+
+/// Optional descriptor/root-table bindings retained on [`PreparedDrawImageCmd`] only when a draw
+/// has optional shader stages (`TCS`/`TES`/`GS`/`Mesh`) or graphics storage images.
+pub(super) struct DrawImageExtraBindings {
+    pub(super) const_buffers: [
+        [Option<viberden_gpu_core::maxwell::Maxwell3dConstBufferBinding>;
+            viberden_gpu_core::maxwell::MAX_CONST_BUFFER_SLOTS];
+        viberden_gpu_core::maxwell::NUM_BIND_GROUP_STAGES
+    ],
+    pub(super) native_root_tables: Option<Box<NativeRootTables>>,
+}
+
+/// Minimal draw command subset needed by [`super::image_stage::ImageStage::resident_draw`].
+/// Avoids cloning full `Maxwell3dDrawSnapshot`s across `DataStage || ImageStage`.
+pub(super) struct PreparedDrawImageCmd {
+    pub(super) first_stage: ShaderStage,
+    pub(super) base_instance: u32,
+    pub(super) bindless_texture_cb_slot: u32,
+    pub(super) blend_color_bits: [u32; 4],
+    pub(super) draw_instance_offset: u32,
+    pub(super) instance_count: u32,
+    pub(super) tic_pool: viberden_gpu_core::maxwell::Maxwell3dDescriptorPool,
+    pub(super) tsc_pool: viberden_gpu_core::maxwell::Maxwell3dDescriptorPool,
+    pub(super) zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+    pub(super) extra_bindings: Option<Box<DrawImageExtraBindings>>,
+}
+
+impl PreparedDrawImageCmd {
+    /// Captures the minimal Image-phase view of `cmd`.
+    /// `need_extra` must be `true` whenever `opt_stages.is_some()` or any stage binds storage
+    /// images (the only Image-phase paths that inspect `const_buffers` or `native_root_tables`).
+    #[inline]
+    pub(super) fn from_snapshot(cmd: &Maxwell3dDrawSnapshot, need_extra: bool) -> Self {
+        let extra_bindings = need_extra.then(|| {
+            Box::new(DrawImageExtraBindings {
+                const_buffers: cmd.const_buffers,
+                native_root_tables: cmd.native_root_tables.clone(),
+            })
+        });
+        Self {
+            first_stage: first_stage(cmd),
+            base_instance: cmd.base_instance,
+            bindless_texture_cb_slot: cmd.bindless_texture_cb_slot,
+            blend_color_bits: cmd.blend_color_bits,
+            draw_instance_offset: cmd.draw_instance_offset,
+            instance_count: cmd.instance_count,
+            tic_pool: cmd.tic_pool,
+            tsc_pool: cmd.tsc_pool,
+            zeta: cmd.zeta,
+            extra_bindings,
+        }
+    }
+
+    #[inline]
+    pub(super) fn stage_const_buffers(
+        &self,
+        stage: usize,
+    ) -> &[Option<viberden_gpu_core::maxwell::Maxwell3dConstBufferBinding>] {
+        self.extra_bindings
+            .as_deref()
+            .and_then(|e| e.const_buffers.get(stage))
+            .map_or(&[], |slots| slots.as_slice())
+    }
+
+    #[inline]
+    pub(super) fn native_root_tables(&self) -> Option<&NativeRootTables> {
+        self.extra_bindings
+            .as_deref()
+            .and_then(|e| e.native_root_tables.as_deref())
     }
 }
 
@@ -929,6 +1002,15 @@ impl DataStage {
         report: &Maxwell3dReportWrite,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<PreparedZPassReport, GpuExecError> {
+        self.prepare_zpass_report_at(report, 0, bus)
+    }
+
+    pub(super) fn prepare_zpass_report_at(
+        &mut self,
+        report: &Maxwell3dReportWrite,
+        op_seq: u64,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<PreparedZPassReport, GpuExecError> {
         if self.config.residency_mode != GpuResidencyMode::Resident {
             return Ok(PreparedZPassReport::Immediate);
         }
@@ -1006,12 +1088,13 @@ impl DataStage {
             write_seq: work_seq.get(),
             gpu_ticks: bus.gpu_ticks(),
         };
-        let Some(added) = self.dirty_ssbos.try_insert_report(
+        let Some(added) = self.dirty_ssbos.try_insert_report_with_op(
             page,
             (page_va, frame),
             (start, end),
             work_seq.get(),
             must_be_there,
+            op_seq,
         ) else {
             return Ok(PreparedZPassReport::Immediate);
         };

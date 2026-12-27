@@ -956,6 +956,11 @@ impl TextureDecodeCache {
         self.budget = CacheBudget::textures_from_device_local(device_local_bytes);
     }
 
+    #[cfg(test)]
+    pub(super) const fn budget(&self) -> CacheBudget {
+        self.budget
+    }
+
     /// Recompress decoded ASTC textures to BC3 in `Resident` mode (`4x` VRAM reduction, matching
     /// Vibeden `AstcRecompression::Bc3`, required so large bindless heaps with 6k+ ASTC textures
     /// stay comfortably inside 8–16 GiB VRAM budgets).
@@ -1436,7 +1441,10 @@ impl TextureDecodeCache {
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        if allow_resident_fast_path && let Some(decoded) = self.find_watched(&key, seq, bus) {
+        if allow_resident_fast_path
+            && !bus.was_undo_reverted()
+            && let Some(decoded) = self.find_watched(&key, seq, bus)
+        {
             return Ok(decoded);
         }
         if let Some(footprint) = compute_tic_cache_footprint(tic)
@@ -1456,7 +1464,9 @@ impl TextureDecodeCache {
                     watch,
                     written,
                 };
-                if let Some(decoded) = self.find_same_bytes(&mut read) {
+                if !bus.was_undo_reverted()
+                    && let Some(decoded) = self.find_same_bytes(&mut read)
+                {
                     return Ok(decoded);
                 }
                 let base = tic.address.get();
@@ -1471,7 +1481,9 @@ impl TextureDecodeCache {
                     &mut |va, dst| read_from_snapshot(base, raw_guest, va, dst),
                 )?;
                 self.misses = self.misses.saturating_add(1);
-                self.insert_entry(read, &mut decoded);
+                if !bus.was_undo_reverted() {
+                    self.insert_entry(read, &mut decoded);
+                }
                 return Ok(decoded);
             }
         }
@@ -1524,7 +1536,10 @@ impl TextureDecodeCache {
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        if !force_no_fast_path && let Some(decoded) = self.find_watched(&key, seq, bus) {
+        if !force_no_fast_path
+            && !bus.was_undo_reverted()
+            && let Some(decoded) = self.find_watched(&key, seq, bus)
+        {
             return Ok(BatchTexPrepare::Hit(decoded));
         }
         let Some(footprint) = compute_tic_cache_footprint(tic) else {
@@ -1543,6 +1558,9 @@ impl TextureDecodeCache {
             bus.read_gpu_zero_unmapped(tic.address, &mut raw_guest)?;
         } else {
             bus.read_gpu(tic.address, &mut raw_guest)?;
+        }
+        if bus.was_undo_reverted() {
+            return Ok(BatchTexPrepare::Uncacheable);
         }
         let mut read = TextureRead {
             key,

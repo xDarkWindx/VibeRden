@@ -838,6 +838,25 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     ) -> Result<bool, GpuExecError> {
         Ok(true)
     }
+
+    /// Returns `true` if any read through this bus since the last clear replayed bytes from the
+    /// `UndoJournal` (`docs/architecture.md` §5.4 Rule 3). Results built from undo-replayed bytes
+    /// are valid only for the current command and must not be cached with an armed page watch.
+    fn was_undo_reverted(&self) -> bool {
+        false
+    }
+
+    /// Clears the sticky undo-reverted flag on this bus.
+    fn clear_undo_reverted(&mut self) {}
+
+    /// Returns and clears the sticky undo-reverted flag on this bus.
+    fn take_undo_reverted(&mut self) -> bool {
+        let was = self.was_undo_reverted();
+        if was {
+            self.clear_undo_reverted();
+        }
+        was
+    }
 }
 
 /// Batched coherence epochs snapshot from [`GpuMemoryBus::bus_epoch_snapshot`].
@@ -1088,7 +1107,8 @@ impl SubmitStats {
         self.back_dapp_ns = self.back_dapp_ns.saturating_add(other.back_dapp_ns);
     }
 
-    const fn count_uncounted_report(&mut self, kind: u8) {
+    /// Records a report of an unimplemented counter kind (`0..32`).
+    pub const fn count_uncounted_report(&mut self, kind: u8) {
         self.uncounted_reports = self.uncounted_reports.saturating_add(1);
         // The number has 5 bits.
         self.uncounted_report_kinds |= 1_u32.wrapping_shl(kind as u32);
@@ -4253,9 +4273,7 @@ impl MaxwellBackExecutor {
         payload: u32,
         byte_len: ByteLen,
     ) -> Result<(), GpuExecError> {
-        write_semaphore_release(bus, addr, payload, byte_len)?;
-        self.waiters.landed(addr, payload);
-        Ok(())
+        release_semaphore_on_bus(bus, addr, payload, byte_len, &self.waiters)
     }
 
     /// Writes a report of the 3D engine and meets the acquires that wait for its value.
@@ -5056,22 +5074,6 @@ impl MaxwellBackExecutor {
             }
         }
     }
-
-    fn check_surface_cap(&self, bytes: u64) -> Result<usize, GpuExecError> {
-        let len = usize::try_from(bytes).map_err(|_| GpuExecError::LimitExceeded {
-            field: "max_surface_bytes",
-            actual: usize::MAX,
-            limit: self.limits.max_surface_bytes,
-        })?;
-        if len > self.limits.max_surface_bytes {
-            return Err(GpuExecError::LimitExceeded {
-                field: "max_surface_bytes",
-                actual: len,
-                limit: self.limits.max_surface_bytes,
-            });
-        }
-        Ok(len)
-    }
 }
 
 struct DirectBackOpSink<'a, 'b> {
@@ -5642,6 +5644,399 @@ fn notify_i2m_upload_phys(
     }
 }
 
+/// Writes a semaphore release to `bus` and wakes any acquires waiting for its value.
+pub fn release_semaphore_on_bus(
+    bus: &mut dyn GpuMemoryBus,
+    addr: GpuVAddr,
+    payload: u32,
+    byte_len: ByteLen,
+    waiters: &AcquireWaiters,
+) -> Result<(), GpuExecError> {
+    write_semaphore_release(bus, addr, payload, byte_len)?;
+    waiters.landed(addr, payload);
+    Ok(())
+}
+
+fn check_dma_surface_cap(bytes: u64, max_surface_bytes: usize) -> Result<usize, GpuExecError> {
+    let len = usize::try_from(bytes).map_err(|_| GpuExecError::LimitExceeded {
+        field: "max_surface_bytes",
+        actual: usize::MAX,
+        limit: max_surface_bytes,
+    })?;
+    if len > max_surface_bytes {
+        return Err(GpuExecError::LimitExceeded {
+            field: "max_surface_bytes",
+            actual: len,
+            limit: max_surface_bytes,
+        });
+    }
+    Ok(len)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "DMA operand read helper carries layout geometry and row dimensions"
+)]
+fn read_dma_operand_on_bus(
+    bus: &mut dyn GpuMemoryBus,
+    stats: &mut SubmitStats,
+    max_surface_bytes: usize,
+    va: GpuVAddr,
+    layout: DmaOperandLayout,
+    elem_bpp: u32,
+    row_bytes: u32,
+    line_count: u32,
+    turing_gob_swap: bool,
+    dst_tight: &mut [u8],
+) -> Result<(), GpuExecError> {
+    match layout {
+        DmaOperandLayout::Linear1D => dma_read(bus, stats, va, dst_tight),
+        DmaOperandLayout::Pitch2D { pitch } => {
+            let row_len = usize::try_from(row_bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
+            for line in 0..line_count {
+                let row_va = offset_signed_va(va, pitch, line)?;
+                let dst_off = usize::try_from(line)
+                    .ok()
+                    .and_then(|l| l.checked_mul(row_len))
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight offset overflow"))?;
+                let dst_end = dst_off
+                    .checked_add(row_len)
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight end overflow"))?;
+                let slice = dst_tight
+                    .get_mut(dst_off..dst_end)
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
+                dma_read(bus, stats, row_va, slice)?;
+            }
+            Ok(())
+        }
+        DmaOperandLayout::BlockLinear {
+            block_size,
+            width,
+            height,
+            depth,
+            layer,
+            origin_x,
+            origin_y,
+        } => {
+            let width_bytes = width
+                .checked_mul(elem_bpp)
+                .ok_or(GpuExecError::InvalidSurface("BL width_bytes overflow"))?;
+            let origin_x_bytes = u32::from(origin_x)
+                .checked_mul(elem_bpp)
+                .ok_or(GpuExecError::InvalidSurface("BL origin_x_bytes overflow"))?;
+            let footprint = block_linear_footprint_bytes(
+                width_bytes,
+                height,
+                depth,
+                block_size.height_log2,
+                block_size.depth_log2,
+            )?;
+            let surf_len = check_dma_surface_cap(footprint.get(), max_surface_bytes)?;
+            let mut tiled = vec![0u8; surf_len];
+            dma_read(bus, stats, va, &mut tiled)?;
+            unswizzle_subrect_with_gob_swap(
+                dst_tight,
+                &tiled,
+                BlockLinearSubrect {
+                    surface: BlockLinearSurfaceDesc {
+                        width_bytes,
+                        height,
+                        depth,
+                        block_height_log2: block_size.height_log2,
+                        block_depth_log2: block_size.depth_log2,
+                    },
+                    origin_x_bytes,
+                    origin_y: u32::from(origin_y),
+                    origin_z: layer,
+                    extent_x_bytes: row_bytes,
+                    num_lines: line_count,
+                    pitch_linear: row_bytes,
+                    reverse_linear_rows: false,
+                },
+                turing_gob_swap,
+            )
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "DMA operand write helper carries layout geometry and row dimensions"
+)]
+fn write_dma_operand_on_bus(
+    bus: &mut dyn GpuMemoryBus,
+    stats: &mut SubmitStats,
+    max_surface_bytes: usize,
+    va: GpuVAddr,
+    layout: DmaOperandLayout,
+    elem_bpp: u32,
+    row_bytes: u32,
+    line_count: u32,
+    turing_gob_swap: bool,
+    src_tight: &[u8],
+) -> Result<(), GpuExecError> {
+    match layout {
+        DmaOperandLayout::Linear1D => dma_write(bus, stats, va, src_tight),
+        DmaOperandLayout::Pitch2D { pitch } => {
+            let row_len = usize::try_from(row_bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
+            for line in 0..line_count {
+                let row_va = offset_signed_va(va, pitch, line)?;
+                let src_off = usize::try_from(line)
+                    .ok()
+                    .and_then(|l| l.checked_mul(row_len))
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight offset overflow"))?;
+                let src_end = src_off
+                    .checked_add(row_len)
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight end overflow"))?;
+                let slice = src_tight
+                    .get(src_off..src_end)
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
+                dma_write(bus, stats, row_va, slice)?;
+            }
+            Ok(())
+        }
+        DmaOperandLayout::BlockLinear {
+            block_size,
+            width,
+            height,
+            depth,
+            layer,
+            origin_x,
+            origin_y,
+        } => {
+            let width_bytes = width
+                .checked_mul(elem_bpp)
+                .ok_or(GpuExecError::InvalidSurface("BL width_bytes overflow"))?;
+            let origin_x_bytes = u32::from(origin_x)
+                .checked_mul(elem_bpp)
+                .ok_or(GpuExecError::InvalidSurface("BL origin_x_bytes overflow"))?;
+            let footprint = block_linear_footprint_bytes(
+                width_bytes,
+                height,
+                depth,
+                block_size.height_log2,
+                block_size.depth_log2,
+            )?;
+            let surf_len = check_dma_surface_cap(footprint.get(), max_surface_bytes)?;
+            let mut tiled = vec![0u8; surf_len];
+            dma_read(bus, stats, va, &mut tiled)?;
+            swizzle_subrect_with_gob_swap(
+                &mut tiled,
+                src_tight,
+                BlockLinearSubrect {
+                    surface: BlockLinearSurfaceDesc {
+                        width_bytes,
+                        height,
+                        depth,
+                        block_height_log2: block_size.height_log2,
+                        block_depth_log2: block_size.depth_log2,
+                    },
+                    origin_x_bytes,
+                    origin_y: u32::from(origin_y),
+                    origin_z: layer,
+                    extent_x_bytes: row_bytes,
+                    num_lines: line_count,
+                    pitch_linear: row_bytes,
+                    reverse_linear_rows: false,
+                },
+                turing_gob_swap,
+            )?;
+            dma_write(bus, stats, va, &tiled)
+        }
+    }
+}
+
+/// Executes a Maxwell DMA copy operation directly against `bus`.
+pub fn execute_dma_copy_on_bus(
+    copy: &DmaCopyOp,
+    turing_gob_swap: bool,
+    max_surface_bytes: usize,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    let mut stats = SubmitStats::default();
+    execute_dma_copy_inner(copy, turing_gob_swap, max_surface_bytes, bus, &mut stats)
+}
+
+fn execute_dma_copy_inner(
+    copy: &DmaCopyOp,
+    turing_gob_swap: bool,
+    max_surface_bytes: usize,
+    bus: &mut dyn GpuMemoryBus,
+    stats: &mut SubmitStats,
+) -> Result<(), GpuExecError> {
+    let (src_bpp, dst_bpp) = match copy.remap {
+        Some(remap) => {
+            let comp = u32::from(remap.control.component_size_bytes);
+            (
+                comp.wrapping_mul(u32::from(remap.control.src_component_count)),
+                comp.wrapping_mul(u32::from(remap.control.dst_component_count)),
+            )
+        }
+        None => (1u32, 1u32),
+    };
+
+    let src_row_bytes = copy
+        .line_length_in
+        .checked_mul(src_bpp)
+        .ok_or(GpuExecError::InvalidSurface("DMA src row bytes overflow"))?;
+    let dst_row_bytes = copy
+        .line_length_in
+        .checked_mul(dst_bpp)
+        .ok_or(GpuExecError::InvalidSurface("DMA dst row bytes overflow"))?;
+
+    let src_total = u64::from(src_row_bytes)
+        .checked_mul(u64::from(copy.line_count))
+        .ok_or(GpuExecError::InvalidSurface("DMA src linear size overflow"))?;
+    let dst_total = u64::from(dst_row_bytes)
+        .checked_mul(u64::from(copy.line_count))
+        .ok_or(GpuExecError::InvalidSurface("DMA dst linear size overflow"))?;
+
+    let src_lin_len = check_dma_surface_cap(src_total, max_surface_bytes)?;
+    let dst_lin_len = check_dma_surface_cap(dst_total, max_surface_bytes)?;
+
+    let mut src_linear = vec![0u8; src_lin_len];
+    read_dma_operand_on_bus(
+        bus,
+        stats,
+        max_surface_bytes,
+        copy.src_va,
+        copy.src_layout,
+        src_bpp,
+        src_row_bytes,
+        copy.line_count,
+        turing_gob_swap,
+        &mut src_linear,
+    )?;
+
+    let dst_linear = if let Some(remap) = copy.remap {
+        let needs_dst_read = remap
+            .control
+            .dst_components
+            .iter()
+            .take(usize::from(remap.control.dst_component_count))
+            .any(|&sw| sw == DmaRemapSwizzle::NoWrite);
+        let mut out = vec![0u8; dst_lin_len];
+        if needs_dst_read {
+            read_dma_operand_on_bus(
+                bus,
+                stats,
+                max_surface_bytes,
+                copy.dst_va,
+                copy.dst_layout,
+                dst_bpp,
+                dst_row_bytes,
+                copy.line_count,
+                turing_gob_swap,
+                &mut out,
+            )?;
+        }
+        apply_dma_remap(
+            &src_linear,
+            &mut out,
+            copy.line_length_in,
+            copy.line_count,
+            remap,
+        )?;
+        out
+    } else {
+        src_linear
+    };
+
+    write_dma_operand_on_bus(
+        bus,
+        stats,
+        max_surface_bytes,
+        copy.dst_va,
+        copy.dst_layout,
+        dst_bpp,
+        dst_row_bytes,
+        copy.line_count,
+        turing_gob_swap,
+        &dst_linear,
+    )
+}
+
+/// Executes a Maxwell DMA constant-fill clear operation directly against `bus`.
+pub fn execute_dma_clear_on_bus(
+    clear: &DmaClearOp,
+    turing_gob_swap: bool,
+    max_surface_bytes: usize,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    let mut stats = SubmitStats::default();
+    execute_dma_clear_inner(clear, turing_gob_swap, max_surface_bytes, bus, &mut stats)
+}
+
+fn execute_dma_clear_inner(
+    clear: &DmaClearOp,
+    turing_gob_swap: bool,
+    max_surface_bytes: usize,
+    bus: &mut dyn GpuMemoryBus,
+    stats: &mut SubmitStats,
+) -> Result<(), GpuExecError> {
+    let comp = u32::from(clear.remap.component_size_bytes);
+    let dst_bpp = comp.wrapping_mul(u32::from(clear.remap.dst_component_count));
+    let dst_row_bytes = clear
+        .line_length_in
+        .checked_mul(dst_bpp)
+        .ok_or(GpuExecError::InvalidSurface("DMA clear row bytes overflow"))?;
+    let dst_total = u64::from(dst_row_bytes)
+        .checked_mul(u64::from(clear.line_count))
+        .ok_or(GpuExecError::InvalidSurface(
+            "DMA clear total size overflow",
+        ))?;
+    let dst_lin_len = check_dma_surface_cap(dst_total, max_surface_bytes)?;
+
+    let needs_dst_read = clear
+        .remap
+        .dst_components
+        .iter()
+        .take(usize::from(clear.remap.dst_component_count))
+        .any(|&sw| sw == DmaRemapSwizzle::NoWrite);
+    let mut dst_linear = vec![0u8; dst_lin_len];
+    if needs_dst_read {
+        read_dma_operand_on_bus(
+            bus,
+            stats,
+            max_surface_bytes,
+            clear.dst_va,
+            clear.dst_layout,
+            dst_bpp,
+            dst_row_bytes,
+            clear.line_count,
+            turing_gob_swap,
+            &mut dst_linear,
+        )?;
+    }
+
+    let payload = DmaRemapPayload {
+        control: clear.remap,
+        const_a: clear.const_a,
+        const_b: clear.const_b,
+    };
+    apply_dma_clear(
+        &mut dst_linear,
+        clear.line_length_in,
+        clear.line_count,
+        payload,
+    )?;
+
+    write_dma_operand_on_bus(
+        bus,
+        stats,
+        max_surface_bytes,
+        clear.dst_va,
+        clear.dst_layout,
+        dst_bpp,
+        dst_row_bytes,
+        clear.line_count,
+        turing_gob_swap,
+        &dst_linear,
+    )
+}
+
 impl MaxwellBackExecutor {
     fn execute_dma_copy(
         &self,
@@ -5650,93 +6045,7 @@ impl MaxwellBackExecutor {
         bus: &mut dyn GpuMemoryBus,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
-        let (src_bpp, dst_bpp) = match copy.remap {
-            Some(remap) => {
-                let comp = u32::from(remap.control.component_size_bytes);
-                (
-                    comp.wrapping_mul(u32::from(remap.control.src_component_count)),
-                    comp.wrapping_mul(u32::from(remap.control.dst_component_count)),
-                )
-            }
-            None => (1u32, 1u32),
-        };
-
-        let src_row_bytes = copy
-            .line_length_in
-            .checked_mul(src_bpp)
-            .ok_or(GpuExecError::InvalidSurface("DMA src row bytes overflow"))?;
-        let dst_row_bytes = copy
-            .line_length_in
-            .checked_mul(dst_bpp)
-            .ok_or(GpuExecError::InvalidSurface("DMA dst row bytes overflow"))?;
-
-        let src_total = u64::from(src_row_bytes)
-            .checked_mul(u64::from(copy.line_count))
-            .ok_or(GpuExecError::InvalidSurface("DMA src linear size overflow"))?;
-        let dst_total = u64::from(dst_row_bytes)
-            .checked_mul(u64::from(copy.line_count))
-            .ok_or(GpuExecError::InvalidSurface("DMA dst linear size overflow"))?;
-
-        let src_lin_len = self.check_surface_cap(src_total)?;
-        let dst_lin_len = self.check_surface_cap(dst_total)?;
-
-        let mut src_linear = vec![0u8; src_lin_len];
-        self.read_dma_operand(
-            bus,
-            stats,
-            copy.src_va,
-            copy.src_layout,
-            src_bpp,
-            src_row_bytes,
-            copy.line_count,
-            turing_gob_swap,
-            &mut src_linear,
-        )?;
-
-        let dst_linear = if let Some(remap) = copy.remap {
-            let needs_dst_read = remap
-                .control
-                .dst_components
-                .iter()
-                .take(usize::from(remap.control.dst_component_count))
-                .any(|&sw| sw == DmaRemapSwizzle::NoWrite);
-            let mut out = vec![0u8; dst_lin_len];
-            if needs_dst_read {
-                self.read_dma_operand(
-                    bus,
-                    stats,
-                    copy.dst_va,
-                    copy.dst_layout,
-                    dst_bpp,
-                    dst_row_bytes,
-                    copy.line_count,
-                    turing_gob_swap,
-                    &mut out,
-                )?;
-            }
-            apply_dma_remap(
-                &src_linear,
-                &mut out,
-                copy.line_length_in,
-                copy.line_count,
-                remap,
-            )?;
-            out
-        } else {
-            src_linear
-        };
-
-        self.write_dma_operand(
-            bus,
-            stats,
-            copy.dst_va,
-            copy.dst_layout,
-            dst_bpp,
-            dst_row_bytes,
-            copy.line_count,
-            turing_gob_swap,
-            &dst_linear,
-        )
+        execute_dma_copy_inner(copy, turing_gob_swap, self.limits.max_surface_bytes, bus, stats)
     }
 
     fn execute_dma_clear(
@@ -5746,238 +6055,7 @@ impl MaxwellBackExecutor {
         bus: &mut dyn GpuMemoryBus,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
-        let comp = u32::from(clear.remap.component_size_bytes);
-        let dst_bpp = comp.wrapping_mul(u32::from(clear.remap.dst_component_count));
-        let dst_row_bytes = clear
-            .line_length_in
-            .checked_mul(dst_bpp)
-            .ok_or(GpuExecError::InvalidSurface("DMA clear row bytes overflow"))?;
-        let dst_total = u64::from(dst_row_bytes)
-            .checked_mul(u64::from(clear.line_count))
-            .ok_or(GpuExecError::InvalidSurface(
-                "DMA clear total size overflow",
-            ))?;
-        let dst_lin_len = self.check_surface_cap(dst_total)?;
-
-        let needs_dst_read = clear
-            .remap
-            .dst_components
-            .iter()
-            .take(usize::from(clear.remap.dst_component_count))
-            .any(|&sw| sw == DmaRemapSwizzle::NoWrite);
-        let mut dst_linear = vec![0u8; dst_lin_len];
-        if needs_dst_read {
-            self.read_dma_operand(
-                bus,
-                stats,
-                clear.dst_va,
-                clear.dst_layout,
-                dst_bpp,
-                dst_row_bytes,
-                clear.line_count,
-                turing_gob_swap,
-                &mut dst_linear,
-            )?;
-        }
-
-        let payload = DmaRemapPayload {
-            control: clear.remap,
-            const_a: clear.const_a,
-            const_b: clear.const_b,
-        };
-        apply_dma_clear(
-            &mut dst_linear,
-            clear.line_length_in,
-            clear.line_count,
-            payload,
-        )?;
-
-        self.write_dma_operand(
-            bus,
-            stats,
-            clear.dst_va,
-            clear.dst_layout,
-            dst_bpp,
-            dst_row_bytes,
-            clear.line_count,
-            turing_gob_swap,
-            &dst_linear,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "DMA operand read helper carries layout geometry and row dimensions"
-    )]
-    fn read_dma_operand(
-        &self,
-        bus: &mut dyn GpuMemoryBus,
-        stats: &mut SubmitStats,
-        va: GpuVAddr,
-        layout: DmaOperandLayout,
-        elem_bpp: u32,
-        row_bytes: u32,
-        line_count: u32,
-        turing_gob_swap: bool,
-        dst_tight: &mut [u8],
-    ) -> Result<(), GpuExecError> {
-        match layout {
-            DmaOperandLayout::Linear1D => dma_read(bus, stats, va, dst_tight),
-            DmaOperandLayout::Pitch2D { pitch } => {
-                let row_len = usize::try_from(row_bytes)
-                    .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
-                for line in 0..line_count {
-                    let row_va = offset_signed_va(va, pitch, line)?;
-                    let dst_off = usize::try_from(line)
-                        .ok()
-                        .and_then(|l| l.checked_mul(row_len))
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight offset overflow"))?;
-                    let dst_end = dst_off
-                        .checked_add(row_len)
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight end overflow"))?;
-                    let slice = dst_tight
-                        .get_mut(dst_off..dst_end)
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
-                    dma_read(bus, stats, row_va, slice)?;
-                }
-                Ok(())
-            }
-            DmaOperandLayout::BlockLinear {
-                block_size,
-                width,
-                height,
-                depth,
-                layer,
-                origin_x,
-                origin_y,
-            } => {
-                let width_bytes = width
-                    .checked_mul(elem_bpp)
-                    .ok_or(GpuExecError::InvalidSurface("BL width_bytes overflow"))?;
-                let origin_x_bytes = u32::from(origin_x)
-                    .checked_mul(elem_bpp)
-                    .ok_or(GpuExecError::InvalidSurface("BL origin_x_bytes overflow"))?;
-                let footprint = block_linear_footprint_bytes(
-                    width_bytes,
-                    height,
-                    depth,
-                    block_size.height_log2,
-                    block_size.depth_log2,
-                )?;
-                let surf_len = self.check_surface_cap(footprint.get())?;
-                let mut tiled = vec![0u8; surf_len];
-                dma_read(bus, stats, va, &mut tiled)?;
-                unswizzle_subrect_with_gob_swap(
-                    dst_tight,
-                    &tiled,
-                    BlockLinearSubrect {
-                        surface: BlockLinearSurfaceDesc {
-                            width_bytes,
-                            height,
-                            depth,
-                            block_height_log2: block_size.height_log2,
-                            block_depth_log2: block_size.depth_log2,
-                        },
-                        origin_x_bytes,
-                        origin_y: u32::from(origin_y),
-                        origin_z: layer,
-                        extent_x_bytes: row_bytes,
-                        num_lines: line_count,
-                        pitch_linear: row_bytes,
-                        reverse_linear_rows: false,
-                    },
-                    turing_gob_swap,
-                )
-            }
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "DMA operand write helper carries layout geometry and row dimensions"
-    )]
-    fn write_dma_operand(
-        &self,
-        bus: &mut dyn GpuMemoryBus,
-        stats: &mut SubmitStats,
-        va: GpuVAddr,
-        layout: DmaOperandLayout,
-        elem_bpp: u32,
-        row_bytes: u32,
-        line_count: u32,
-        turing_gob_swap: bool,
-        src_tight: &[u8],
-    ) -> Result<(), GpuExecError> {
-        match layout {
-            DmaOperandLayout::Linear1D => dma_write(bus, stats, va, src_tight),
-            DmaOperandLayout::Pitch2D { pitch } => {
-                let row_len = usize::try_from(row_bytes)
-                    .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
-                for line in 0..line_count {
-                    let row_va = offset_signed_va(va, pitch, line)?;
-                    let src_off = usize::try_from(line)
-                        .ok()
-                        .and_then(|l| l.checked_mul(row_len))
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight offset overflow"))?;
-                    let src_end = src_off
-                        .checked_add(row_len)
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight end overflow"))?;
-                    let slice = src_tight
-                        .get(src_off..src_end)
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
-                    dma_write(bus, stats, row_va, slice)?;
-                }
-                Ok(())
-            }
-            DmaOperandLayout::BlockLinear {
-                block_size,
-                width,
-                height,
-                depth,
-                layer,
-                origin_x,
-                origin_y,
-            } => {
-                let width_bytes = width
-                    .checked_mul(elem_bpp)
-                    .ok_or(GpuExecError::InvalidSurface("BL width_bytes overflow"))?;
-                let origin_x_bytes = u32::from(origin_x)
-                    .checked_mul(elem_bpp)
-                    .ok_or(GpuExecError::InvalidSurface("BL origin_x_bytes overflow"))?;
-                let footprint = block_linear_footprint_bytes(
-                    width_bytes,
-                    height,
-                    depth,
-                    block_size.height_log2,
-                    block_size.depth_log2,
-                )?;
-                let surf_len = self.check_surface_cap(footprint.get())?;
-                let mut tiled = vec![0u8; surf_len];
-                dma_read(bus, stats, va, &mut tiled)?;
-                swizzle_subrect_with_gob_swap(
-                    &mut tiled,
-                    src_tight,
-                    BlockLinearSubrect {
-                        surface: BlockLinearSurfaceDesc {
-                            width_bytes,
-                            height,
-                            depth,
-                            block_height_log2: block_size.height_log2,
-                            block_depth_log2: block_size.depth_log2,
-                        },
-                        origin_x_bytes,
-                        origin_y: u32::from(origin_y),
-                        origin_z: layer,
-                        extent_x_bytes: row_bytes,
-                        num_lines: line_count,
-                        pitch_linear: row_bytes,
-                        reverse_linear_rows: false,
-                    },
-                    turing_gob_swap,
-                )?;
-                dma_write(bus, stats, va, &tiled)
-            }
-        }
+        execute_dma_clear_inner(clear, turing_gob_swap, self.limits.max_surface_bytes, bus, stats)
     }
 
     fn execute_blit2d(
@@ -5986,38 +6064,38 @@ impl MaxwellBackExecutor {
         turing_gob_swap: bool,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let src_bpp = render_target_format_bpp(blit.src.format).ok_or(
-            GpuExecError::InvalidSurface("unsupported Fermi 2D src format"),
-        )?;
-        let dst_bpp = render_target_format_bpp(blit.dst.format).ok_or(
-            GpuExecError::InvalidSurface("unsupported Fermi 2D dst format"),
-        )?;
-        let src_pixels = read_fermi2d_surface_linear(
-            bus,
-            blit.src,
-            src_bpp,
-            self.limits.max_surface_bytes,
-            turing_gob_swap,
-        )?;
-        let mut dst_pixels = read_fermi2d_surface_linear(
-            bus,
-            blit.dst,
-            dst_bpp,
-            self.limits.max_surface_bytes,
-            turing_gob_swap,
-        )?;
-
-        blit_linear_buffers_fixed(&src_pixels, &mut dst_pixels, blit, src_bpp, dst_bpp)?;
-
-        write_fermi2d_surface_linear(
-            bus,
-            blit.dst,
-            dst_bpp,
-            &dst_pixels,
-            self.limits.max_surface_bytes,
-            turing_gob_swap,
-        )
+        execute_blit2d_on_bus(blit, turing_gob_swap, self.limits.max_surface_bytes, bus)
     }
+}
+
+/// Executes a [`Maxwell2dBlitOp`] directly against `bus` using CPU pitch/block-linear conversion.
+pub fn execute_blit2d_on_bus(
+    blit: &Maxwell2dBlitOp,
+    turing_gob_swap: bool,
+    max_surface_bytes: usize,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    let src_bpp = render_target_format_bpp(blit.src.format).ok_or(
+        GpuExecError::InvalidSurface("unsupported Fermi 2D src format"),
+    )?;
+    let dst_bpp = render_target_format_bpp(blit.dst.format).ok_or(
+        GpuExecError::InvalidSurface("unsupported Fermi 2D dst format"),
+    )?;
+    let src_pixels =
+        read_fermi2d_surface_linear(bus, blit.src, src_bpp, max_surface_bytes, turing_gob_swap)?;
+    let mut dst_pixels =
+        read_fermi2d_surface_linear(bus, blit.dst, dst_bpp, max_surface_bytes, turing_gob_swap)?;
+
+    blit_linear_buffers_fixed(&src_pixels, &mut dst_pixels, blit, src_bpp, dst_bpp)?;
+
+    write_fermi2d_surface_linear(
+        bus,
+        blit.dst,
+        dst_bpp,
+        &dst_pixels,
+        max_surface_bytes,
+        turing_gob_swap,
+    )
 }
 
 fn blit_linear_buffers_fixed(

@@ -559,6 +559,23 @@ impl DescriptorPoolCache {
                 )));
             }
             let words = read_descriptor_words(pool, sampler_id, bus)?;
+            if bus.was_undo_reverted() {
+                page.dirty_mask |= slot_bit;
+                *sampler = None;
+                let cfg = if words == [0u32; 8] {
+                    Maxwell3dSamplerConfig::default()
+                } else {
+                    let tsc = TscDescriptor::decode(words)
+                        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tsc"))?;
+                    build_sampler_from_tsc(&tsc)?
+                };
+                return Ok(Some((
+                    cfg,
+                    (page.region_idx, page.region_epoch),
+                    page.page_stamp,
+                    (GpuVAddr::new(desc_va), words),
+                )));
+            }
             page.dirty_mask &= !slot_bit;
             if let Some((cfg, prev_words)) = *sampler
                 && prev_words == words
@@ -600,6 +617,14 @@ impl DescriptorPoolCache {
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tsc"))?;
             build_sampler_from_tsc(&tsc)?
         };
+        if bus.was_undo_reverted() {
+            return Ok(Some((
+                cfg,
+                (armed.reg_idx, armed.reg_ep),
+                armed.stamp,
+                (GpuVAddr::new(desc_va), words),
+            )));
+        }
         if self.tsc_pages.len() >= Self::MAX_TSC_PAGES {
             self.tsc_pages.clear();
             self.rebuild_desc_pages();
@@ -838,6 +863,11 @@ impl DescriptorPoolCache {
                     // Unchanged in guest DRAM without a GMMU walk.
                 } else {
                     let words = read_descriptor_words(pool, header_id, bus)?;
+                    if bus.was_undo_reverted() {
+                        page.dirty_mask |= slot_bit;
+                        *slot = None;
+                        return Ok(None);
+                    }
                     if prev_words != words {
                         *slot = None;
                         fresh_words = Some(words);
@@ -851,6 +881,11 @@ impl DescriptorPoolCache {
                 Some(w) => w,
                 None => read_descriptor_words(pool, header_id, bus)?,
             };
+            if bus.was_undo_reverted() {
+                page.dirty_mask |= slot_bit;
+                *slot = None;
+                return Ok(None);
+            }
             let nothing = CachedTicSlot::Null {
                 header_words: words,
             };

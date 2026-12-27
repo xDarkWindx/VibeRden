@@ -29,7 +29,7 @@ impl MappedMemory {
         let mut physical = Vec::with_capacity(parts.len());
         for &(address, len) in parts {
             addresses.push(stretch(address.get(), len.get()));
-            let found = cache.resolve(address, len, bus).ok()?;
+            let found = cache.resolve_slice(address, len, bus).ok()?;
             physical.extend(found.iter().map(|&(start, len)| stretch(start, len)));
         }
         let joined = |parts: &[(u64, u64)]| {

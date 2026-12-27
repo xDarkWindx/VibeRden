@@ -1,7 +1,7 @@
 //! Maxwell 3D sink entry points and the exact draw path.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use viberden_gpu_core::Maxwell3dReportWrite;
 use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, placeholder};
@@ -13,7 +13,8 @@ use viberden_gpu_core::maxwell::{
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::{
-    MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderBytecodeDigest, ShaderStage, XfbConfig, XfbVarying,
+    DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderBytecodeDigest,
+    ShaderStage, XfbConfig, XfbVarying,
 };
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 
@@ -81,7 +82,72 @@ pub(super) struct ValidatedDrawContext {
     pub(super) rasterizer_state: RasterizerState,
     pub(super) stencil_state: StencilState,
     /// The depth buffer, when the draw tests or writes it.
-    zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+    pub(super) zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+}
+
+/// Prepared resident draw ready for [`super::image_stage::ImageStage::resident_draw`].
+pub(super) struct PreparedResidentDraw {
+    pub(super) cmd: super::data_stage::PreparedDrawImageCmd,
+    pub(super) ctx: Arc<ValidatedDrawContext>,
+    pub(super) cached_preamble_slot: Option<Box<LastDrawPreambleCache>>,
+    pub(super) topology: Maxwell3dTopology,
+    pub(super) viewport: crate::maxwell_3d::Maxwell3dViewport,
+    pub(super) scissor: crate::maxwell_3d::Maxwell3dScissor,
+    pub(super) depth_state: crate::maxwell_3d_state::DepthState,
+    pub(super) inputs: ResidentDrawInputs,
+    pub(super) lower_left_frag_coord_height_bits: Option<u32>,
+    pub(super) fixed_point_size_bits: Option<u32>,
+    pub(super) invert_point_coord_y: bool,
+    pub(super) alpha_test: Option<viberden_shader::AlphaTestConfig>,
+    pub(super) cbufs: Vec<(ShaderStage, u32, super::worker::CbufData)>,
+    pub(super) fetched_ssbos: super::ssbos::FetchedDrawSsbos,
+    pub(super) geom: super::data_stage::PreparedDrawGeometry,
+    pub(super) ext_si_formats: bool,
+    pub(super) xfb_config: Option<Arc<XfbConfig>>,
+    pub(super) xfb_targets: Vec<CaptureTarget>,
+}
+
+/// Prepared non-resident draw (used in `Exact` mode or rare scattered RT/ZETA draws).
+pub(super) struct PreparedExactDraw {
+    pub(super) cmd: Box<Maxwell3dDrawSnapshot>,
+    pub(super) ctx: ValidatedDrawContext,
+    pub(super) topology: Maxwell3dTopology,
+    pub(super) viewport: crate::maxwell_3d::Maxwell3dViewport,
+    pub(super) scissor: crate::maxwell_3d::Maxwell3dScissor,
+    pub(super) depth_state: crate::maxwell_3d_state::DepthState,
+    pub(super) blend_states: Vec<BlendState>,
+    pub(super) vs: super::worker::CachedStageTranslation,
+    pub(super) fs: super::worker::CachedStageTranslation,
+    pub(super) opt_stages: Option<OptionalDrawStages>,
+    pub(super) vertex_layout: crate::maxwell_3d::Maxwell3dVertexLayout,
+    pub(super) lower_left_frag_coord_height_bits: Option<u32>,
+    pub(super) fixed_point_size_bits: Option<u32>,
+    pub(super) invert_point_coord_y: bool,
+    pub(super) alpha_test: Option<viberden_shader::AlphaTestConfig>,
+    pub(super) cbufs: Vec<(ShaderStage, u32, super::worker::CbufData)>,
+    pub(super) fetched_ssbos: super::ssbos::FetchedDrawSsbos,
+    pub(super) ext_si_formats: bool,
+    pub(super) xfb_config: Option<Arc<XfbConfig>>,
+    pub(super) xfb_targets: Vec<CaptureTarget>,
+}
+
+/// Result of [`super::data_stage::DataStage::prepare_draw_with_state_epoch`].
+pub(super) enum PreparedDrawOutcome {
+    Resident(Box<PreparedResidentDraw>),
+    Exact(Box<PreparedExactDraw>),
+}
+
+/// Shared read-only capabilities and sync callbacks passed into
+/// [`super::data_stage::DataStage::prepare_draw_with_state_epoch`].
+pub(super) struct DataDrawEnv<'a> {
+    pub(super) device_local_bytes: u64,
+    pub(super) demote_supported: bool,
+    pub(super) dual_src_blend_supported: bool,
+    pub(super) ext_si_formats: bool,
+    pub(super) host_list_restart: crate::maxwell_3d_state::ListRestart,
+    pub(super) synced_device_caps: &'a Mutex<Option<ShaderDeviceCaps>>,
+    pub(super) sync_caps: &'a mut dyn FnMut(&ActiveSessionKey) -> Result<ShaderDeviceCaps, GpuExecError>,
+    pub(super) read_list_slots: &'a mut dyn FnMut(&[u32], &mut [u32]) -> Result<(), GpuExecError>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -697,32 +763,223 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         clippy::too_many_lines,
         reason = "orchestrates full Maxwell 3D draw validation, shader cache, resource fetch, and worker submit"
     )]
-    #[expect(
-        clippy::similar_names,
-        reason = "stage prefixes vs, tcs, tes, gs and fs are the names used across the backend"
-    )]
     fn draw_with_state_epoch(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
         state_epoch: u64,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let t_draw_entry = self.image.perf.start_timer();
+        let t_data_ph = self.image.perf.start_timer();
         self.image.step_rdc_capture();
-        self.data.caches_used_since_sync = true;
-        let device_local_bytes = self.image.device_local_bytes.load(Ordering::Acquire);
-        if device_local_bytes != self.image.last_device_local_bytes {
-            self.image.last_device_local_bytes = device_local_bytes;
-            self.image
-                .texture_cache
-                .set_device_local_bytes(device_local_bytes);
-            self.data.ssbo_content_cache.budget =
-                CacheBudget::ssbos_from_device_local(device_local_bytes);
-            self.data.geom_buffer_cache.budget =
-                CacheBudget::geom_from_device_local(device_local_bytes);
+        let device_local_bytes = self.image.sync_device_local_bytes();
+        // Handle rare `sync_device_caps` before worker spawn cleanly (never spawn eagerly on
+        // failing preconditions or before the first draw chooses its depth format).
+        if cmd.transform_feedback.is_some() && !self.data.device_caps_synced {
+            let target_key = ActiveSessionKey::from_slice(
+                1,
+                1,
+                &[MaxwellRtFormat::A8B8G8R8Unorm],
+                None,
+                Maxwell3dSampleCount::S1,
+            );
+            self.sync_device_caps(&target_key)?;
         }
-        if !self.data.device_caps_synced {
-            self.try_pull_cached_device_caps();
+        let demote_supported = self.image.demote_supported.load(Ordering::Acquire);
+        let dual_src_blend_supported = self.image.dual_src_blend_supported.load(Ordering::Acquire);
+        let ext_si_formats = self
+            .image
+            .storage_image_extended_formats_supported
+            .load(Ordering::Acquire);
+        let host_list_restart = self.host_list_restart();
+        let outcome = {
+            let mut result = None;
+            for attempt in 0..2 {
+                let pending_caps_target = std::cell::Cell::new(None::<ActiveSessionKey>);
+                let synced_caps = Arc::clone(&self.image.synced_device_caps);
+                let worker_tx_shared = Arc::clone(&self.image.worker_tx_shared);
+                let image_device_caps_synced = &mut self.image.device_caps_synced;
+                let image_last_vk_error = &mut self.image.last_vk_error;
+                let mut sync_caps =
+                    |target: &ActiveSessionKey| -> Result<ShaderDeviceCaps, GpuExecError> {
+                        if let Some(caps) = *synced_caps
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        {
+                            *image_device_caps_synced = true;
+                            return Ok(caps);
+                        }
+                        if let Some(tx) = worker_tx_shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
+                        {
+                            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                            tx.send(WorkerMsg::QueryDeviceCaps {
+                                target: *target,
+                                reply: reply_tx,
+                            })
+                            .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
+                            let caps = reply_rx
+                                .recv()
+                                .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
+                                .map_err(|e| super::vk_err_to_exec_err(&e))?;
+                            *image_device_caps_synced = true;
+                            return Ok(caps);
+                        }
+                        pending_caps_target.set(Some(*target));
+                        Err(GpuExecError::InvalidSurface("vk_caps_need_worker_spawn"))
+                    };
+                let list_slots_for_read = self.image.worker.as_ref().map(|w| w.tx.clone());
+                let pending_async_for_read = Arc::clone(&self.image.pending_async);
+                let mut read_list_slots =
+                    |slots: &[u32], out_words: &mut [u32]| -> Result<(), GpuExecError> {
+                        let need = slots
+                            .len()
+                            .saturating_mul(viberden_gpu_core::maxwell::SLOT_WORDS as usize);
+                        if out_words.len() < need {
+                            return Err(GpuExecError::InvalidSurface(
+                                "list_slot_readback_buffer_too_small",
+                            ));
+                        }
+                        if slots.is_empty() {
+                            return Ok(());
+                        }
+                        let Some(ref tx) = list_slots_for_read else {
+                            return Err(GpuExecError::InvalidSurface("vk_worker_unavailable"));
+                        };
+                        pending_async_for_read.flush_with_tx(tx)?;
+                        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                        tx.send(WorkerMsg::ReadListSlots {
+                            slots: slots.to_vec(),
+                            reply: reply_tx,
+                        })
+                        .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
+                        let words = reply_rx
+                            .recv()
+                            .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
+                            .map_err(|e| super::vk_err_to_exec_err(&e))?;
+                        let (Some(out), Some(words)) =
+                            (out_words.get_mut(..need), words.get(..need))
+                        else {
+                            return Err(GpuExecError::InvalidSurface("list_slot_readback_short"));
+                        };
+                        out.copy_from_slice(words);
+                        Ok(())
+                    };
+                let mut env = DataDrawEnv {
+                    device_local_bytes,
+                    demote_supported,
+                    dual_src_blend_supported,
+                    ext_si_formats,
+                    host_list_restart,
+                    synced_device_caps: &synced_caps,
+                    sync_caps: &mut sync_caps,
+                    read_list_slots: &mut read_list_slots,
+                };
+                match self
+                    .data
+                    .prepare_draw_with_state_epoch(cmd, state_epoch, &mut env, bus)
+                {
+                    Ok(o) => {
+                        result = Some(o);
+                        break;
+                    }
+                    Err(err) => {
+                        if attempt == 0
+                            && let Some(target_key) = pending_caps_target.get()
+                        {
+                            self.sync_device_caps(&target_key)?;
+                            continue;
+                        }
+                        *image_last_vk_error = None;
+                        return Err(err);
+                    }
+                }
+            }
+            match result {
+                Some(o) => o,
+                None => return Err(GpuExecError::InvalidSurface("vk_caps_need_worker_spawn")),
+            }
+        };
+        Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
+        let t_img_ph = self.image.perf.start_timer();
+        let res = match outcome {
+            PreparedDrawOutcome::Resident(op) => {
+                let mut recycled = RecycledDrawScratch::default();
+                let res = self.image.resident_draw(
+                    &op.cmd,
+                    &op.ctx,
+                    op.topology,
+                    op.viewport,
+                    op.scissor,
+                    op.depth_state,
+                    op.inputs,
+                    op.lower_left_frag_coord_height_bits,
+                    op.fixed_point_size_bits,
+                    op.invert_point_coord_y,
+                    op.alpha_test,
+                    op.cbufs,
+                    op.fetched_ssbos,
+                    op.geom,
+                    op.ext_si_formats,
+                    op.xfb_config,
+                    &op.xfb_targets,
+                    &mut recycled,
+                    bus,
+                );
+                self.data.recycle_draw_scratch(&mut recycled);
+                res
+            }
+            PreparedDrawOutcome::Exact(op) => {
+                if self.image.config.residency_mode != GpuResidencyMode::Exact {
+                    self.image
+                        .cached_land_handle
+                        .land_all_dirty_surfaces(bus)?;
+                }
+                let res = self.image.run_exact_draw(*op, bus);
+                res
+            }
+        };
+        Vk3dPerfAtomics::add_ns_opt(&self.image.perf.image_phase_ns, t_img_ph);
+        if res.is_ok() && self.image.last_vk_error.is_none() {
+            self.data.last_vk_error = None;
+        }
+        res
+    }
+}
+
+impl super::data_stage::DataStage {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates full Maxwell 3D draw validation, shader cache, and Data-phase resource prep"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "stage prefixes vs, tcs, tes, gs and fs are the names used across the backend"
+    )]
+    pub(super) fn prepare_draw_with_state_epoch(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        state_epoch: u64,
+        env: &mut DataDrawEnv<'_>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<PreparedDrawOutcome, GpuExecError> {
+        let t_draw_entry = self.perf.start_timer();
+        self.caches_used_since_sync = true;
+        if env.device_local_bytes != self.last_device_local_bytes {
+            self.last_device_local_bytes = env.device_local_bytes;
+            self.ssbo_content_cache.budget =
+                CacheBudget::ssbos_from_device_local(env.device_local_bytes);
+            self.geom_buffer_cache.budget =
+                CacheBudget::geom_from_device_local(env.device_local_bytes);
+        }
+        if !self.device_caps_synced
+            && let Some(caps) = *env
+                .synced_device_caps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            self.apply_device_caps(caps);
         }
         // SL-5: check indirect draw eligibility on the raw snapshot *before* `mesh_draw_command`
         // zeroes `vertex_first`. If non-indexed draw parameters carry placeholders that cannot
@@ -730,12 +987,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         // or mixed/unheld slot), read the slot(s) back once and substitute concrete values.
         let concretized_cmd;
         let cmd = if cmd.index_buffer.is_none()
-            && let Some(slot) = (self.data.list_slots).draw_slot(cmd.vertex_count, cmd.vertex_first)
+            && let Some(slot) = self.list_slots.draw_slot(cmd.vertex_count, cmd.vertex_first)
         {
             let is_mesh = cmd.mesh.is_some();
-            let can_indirect = self.data.config.residency_mode == GpuResidencyMode::Resident
-                && self.data.list_slots.is_held(slot)
-                && self.data.list_slots.draw_words(slot).is_some_and(|dw| {
+            let can_indirect = self.config.residency_mode == GpuResidencyMode::Resident
+                && self.list_slots.is_held(slot)
+                && self.list_slots.draw_words(slot).is_some_and(|dw| {
                     cmd.vertex_count == placeholder(slot, u32::from(dw.count))
                         && cmd.vertex_first == placeholder(slot, u32::from(dw.first))
                 })
@@ -743,11 +1000,26 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 && (is_mesh
                     || (cmd.instance_count == 1
                         && cmd.base_instance == 0
-                        && !draw_rewrites_indices(cmd, self.host_list_restart())));
+                        && !draw_rewrites_indices(cmd, env.host_list_restart)));
             if can_indirect {
                 cmd
             } else {
-                concretized_cmd = self.draw_with_list_words(cmd)?;
+                let mut patched = cmd.clone();
+                for parameter in [&mut patched.vertex_count, &mut patched.vertex_first] {
+                    if viberden_gpu_core::maxwell::list_indirect::is_placeholder(*parameter) {
+                        let mut words = [0_u32; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
+                        (env.read_list_slots)(
+                            &[viberden_gpu_core::maxwell::list_indirect::placeholder_slot(*parameter)],
+                            &mut words,
+                        )?;
+                        let word = words.get(
+                            viberden_gpu_core::maxwell::list_indirect::placeholder_word(*parameter) as usize,
+                        );
+                        *parameter = *word.ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
+                    }
+                }
+                self.list_slots.readbacks_back.fetch_add(1, Ordering::Relaxed);
+                concretized_cmd = patched;
                 &concretized_cmd
             }
         } else {
@@ -777,11 +1049,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         if !has_opt_stages
             && !has_xfb
             && state_epoch != 0
-            && self.data.config.residency_mode == GpuResidencyMode::Resident
-            && let Some(mut cached) = self.data.draw_preambles.take(state_epoch)
+            && self.config.residency_mode == GpuResidencyMode::Resident
+            && let Some(mut cached) = self.draw_preambles.take(state_epoch)
         {
-            let cur_demote = self.image.demote_supported.load(Ordering::Acquire);
-            let cur_dual_src_sup = self.image.dual_src_blend_supported.load(Ordering::Acquire);
+            let cur_demote = env.demote_supported;
+            let cur_dual_src_sup = env.dual_src_blend_supported;
             let ep = bus.bus_epoch_snapshot(false);
             let mapping_ok = if ep.gmmu_raw.is_some()
                 && ep.gmmu_raw == cached.last_raw_gmmu
@@ -799,7 +1071,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             };
             let hit = mapping_ok
                 && cached.is_ampere == cmd.is_ampere_shader
-                && cached.device_caps_synced == self.data.device_caps_synced
+                && cached.device_caps_synced == self.device_caps_synced
                 && cached.demote == cur_demote
                 && cached.dual_src_supported == cur_dual_src_sup;
             let mem_ok = if hit {
@@ -841,7 +1113,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 false
             };
             if mem_ok
-                && self.data.has_jump_tables(cmd, &cached.with_tables, bus)
+                && self.has_jump_tables(cmd, &cached.with_tables, bus)
                 && let Some(payload_arc) = cached.payload.as_ref().map(Arc::clone)
             {
                 let mut blend_override: Option<Vec<BlendState>> = None;
@@ -850,7 +1122,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     if cmd.blend_states == cached.last_guest_blends
                         && !cached.override_blends.is_empty()
                     {
-                        let mut bo = std::mem::take(&mut self.data.scratch_blend_states);
+                        let mut bo = std::mem::take(&mut self.scratch_blend_states);
                         bo.clear();
                         bo.extend_from_slice(&cached.override_blends);
                         blend_override = Some(bo);
@@ -865,7 +1137,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                                 (cur.color_write_mask == 0) == (base.color_write_mask == 0)
                             });
                         if write_mask_zero_same {
-                            let mut mapped = std::mem::take(&mut self.data.scratch_blend_states);
+                            let mut mapped = std::mem::take(&mut self.scratch_blend_states);
                             mapped.clear();
                             let map_res = if cached.ctx.rts.is_empty() {
                                 mapped.push(BlendState {
@@ -900,13 +1172,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                                         cached.override_blends.extend_from_slice(&mapped);
                                         blend_override = Some(mapped);
                                     } else {
-                                        self.data.scratch_blend_states = mapped;
+                                        self.scratch_blend_states = mapped;
                                         blend_compatible = false;
                                     }
                                 }
                                 Err(e) => {
-                                    self.data.scratch_blend_states = mapped;
-                                    self.data.keep_draw_preamble(cached);
+                                    self.scratch_blend_states = mapped;
+                                    self.keep_draw_preamble(cached);
                                     return Err(e);
                                 }
                             }
@@ -918,24 +1190,24 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 if blend_compatible {
                     if cmd.instance_count == 0 {
                         if let Some(bo) = blend_override {
-                            self.data.scratch_blend_states = bo;
+                            self.scratch_blend_states = bo;
                         }
-                        self.data.keep_draw_preamble(cached);
+                        self.keep_draw_preamble(cached);
                         return Err(GpuExecError::InvalidSurface("maxwell3d_zero_instances"));
                     }
                     let topology = match draw_topology(cmd) {
                         Ok(t) => t,
                         Err(e) => {
                             if let Some(bo) = blend_override {
-                                self.data.scratch_blend_states = bo;
+                                self.scratch_blend_states = bo;
                             }
-                            self.data.keep_draw_preamble(cached);
+                            self.keep_draw_preamble(cached);
                             return Err(e);
                         }
                     };
                     // The restart follows the draw, not the register state the preamble is keyed on:
                     // it depends on whether the draw is indexed and on the guest's own topology.
-                    let host_restart = self.host_list_restart();
+                    let host_restart = env.host_list_restart;
                     if topology != cached.last_topology
                         || resolve_draw_primitive_restart(cmd, host_restart)
                             != Ok(cached.base_rasterizer_state.primitive_restart_mode)
@@ -963,19 +1235,19 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                             }
                             Err(e) => {
                                 if let Some(bo) = blend_override {
-                                    self.data.scratch_blend_states = bo;
+                                    self.scratch_blend_states = bo;
                                 }
-                                self.data.keep_draw_preamble(cached);
+                                self.keep_draw_preamble(cached);
                                 return Err(e);
                             }
                         }
                     }
-                    self.data.perf.shader_tr_hits.fetch_add(2, Ordering::Relaxed);
-                    let t_cbuf = self.data.perf.start_timer();
-                    self.data.ssbo_content_cache.sync_landed_ssbos(bus);
-                    let mut cbufs = std::mem::take(&mut self.data.scratch_cbufs);
-                    let mut cbuf_ids = std::mem::take(&mut self.data.scratch_cbuf_ids);
-                    let mut resident_ubos = std::mem::take(&mut self.data.scratch_resident_ubos);
+                    self.perf.shader_tr_hits.fetch_add(2, Ordering::Relaxed);
+                    let t_cbuf = self.perf.start_timer();
+                    self.ssbo_content_cache.sync_landed_ssbos(bus);
+                    let mut cbufs = std::mem::take(&mut self.scratch_cbufs);
+                    let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
+                    let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
                     let vs_cpu_mask = resolve_cpu_read_cbuf_mask(
                         payload_arc.vs_cpu_read_cbuf_fixed,
                         payload_arc.vs_cpu_read_uses_bindless,
@@ -994,28 +1266,28 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         vs_cpu_mask,
                         fs_cpu_mask,
                         bus,
-                        &mut self.data.cbuf_read_cache,
+                        &mut self.cbuf_read_cache,
                         Some((
-                            &mut self.data.ssbo_content_cache,
-                            &self.data.dirty_surfaces,
+                            &mut self.ssbo_content_cache,
+                            &self.dirty_surfaces,
                             &mut resident_ubos,
                         )),
-                        &self.data.zero_cbuf_bindings,
+                        &self.zero_cbuf_bindings,
                         &mut cbufs,
                         &mut cbuf_ids,
                     );
-                    self.data.scratch_cbuf_ids = cbuf_ids;
-                    self.data.scratch_resident_ubos = resident_ubos;
-                    Vk3dPerfAtomics::add_ns_opt(&self.data.perf.draw_cbuf_ns, t_cbuf);
+                    self.scratch_cbuf_ids = cbuf_ids;
+                    self.scratch_resident_ubos = resident_ubos;
+                    Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
                     if let Err(e) = cbuf_res {
-                        self.data.scratch_cbufs = cbufs;
+                        self.scratch_cbufs = cbufs;
                         if let Some(bo) = blend_override {
-                            self.data.scratch_blend_states = bo;
+                            self.scratch_blend_states = bo;
                         }
-                        self.data.keep_draw_preamble(cached);
+                        self.keep_draw_preamble(cached);
                         return Err(e);
                     }
-                    let mut fetched_ssbos = match self.data.fetch_draw_ssbos_recorded(
+                    let mut fetched_ssbos = match self.fetch_draw_ssbos_recorded(
                         payload_arc.vs_tr.stage,
                         &payload_arc.vs_tr.resources.ssbos,
                         &payload_arc.fs_tr.resources.ssbos,
@@ -1027,26 +1299,23 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     ) {
                         Ok(s) => s,
                         Err(e) => {
-                            self.image.last_vk_error = None;
-                            self.data.scratch_cbufs = cbufs;
+                            
+                            self.scratch_cbufs = cbufs;
                             if let Some(bo) = blend_override {
-                                self.data.scratch_blend_states = bo;
+                                self.scratch_blend_states = bo;
                             }
-                            self.data.keep_draw_preamble(cached);
+                            self.keep_draw_preamble(cached);
                             return Err(e);
                         }
                     };
                     record_ssbo_bind_range_cap_hit(
                         fetched_ssbos.any_cap_hit,
-                        &mut self.data.ssbo_bind_range_cap_hits,
-                        &mut self.data.ssbo_cap_logs,
+                        &mut self.ssbo_bind_range_cap_hits,
+                        &mut self.ssbo_cap_logs,
                     );
-                    let ext_si_formats = self
-                        .image
-                        .storage_image_extended_formats_supported
-                        .load(Ordering::Acquire);
-                    Vk3dPerfAtomics::add_ns_opt(&self.data.perf.draw_pre_ns, t_draw_entry);
-                    let mut geom = match self.data.prepare_resident_draw_geometry(
+                    let ext_si_formats = env.ext_si_formats;
+                    Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
+                    let mut geom = match self.prepare_resident_draw_geometry(
                         cmd,
                         &payload_arc.vertex_layout,
                         Some(&payload_arc.stream_attr_ends),
@@ -1055,16 +1324,16 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     ) {
                         Ok(g) => g,
                         Err(e) => {
-                            self.data.scratch_cbufs = cbufs;
-                            self.data.recycle_fetched_ssbos(fetched_ssbos);
+                            self.scratch_cbufs = cbufs;
+                            self.recycle_fetched_ssbos(fetched_ssbos);
                             if let Some(bo) = blend_override {
-                                self.data.scratch_blend_states = bo;
+                                self.scratch_blend_states = bo;
                             }
-                            self.data.keep_draw_preamble(cached);
+                            self.keep_draw_preamble(cached);
                             return Err(e);
                         }
                     };
-                    if let Err(e) = self.data.prepare_resident_draw_tex_handles(
+                    if let Err(e) = self.prepare_resident_draw_tex_handles(
                         cmd,
                         cached.ctx.via_header_index,
                         &payload_arc.vs_tr.resources.textures_2d,
@@ -1073,17 +1342,17 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         &mut geom.tex_handles,
                         bus,
                     ) {
-                        self.data.scratch_vertex_buffers = geom.vertex_buffers;
-                        self.data.scratch_resident_vbs = geom.resident_vbs;
-                        self.data.scratch_cbufs = cbufs;
-                        self.data.recycle_fetched_ssbos(fetched_ssbos);
+                        self.scratch_vertex_buffers = geom.vertex_buffers;
+                        self.scratch_resident_vbs = geom.resident_vbs;
+                        self.scratch_cbufs = cbufs;
+                        self.recycle_fetched_ssbos(fetched_ssbos);
                         if let Some(bo) = blend_override {
-                            self.data.scratch_blend_states = bo;
+                            self.scratch_blend_states = bo;
                         }
-                        self.data.keep_draw_preamble(cached);
+                        self.keep_draw_preamble(cached);
                         return Err(e);
                     }
-                    if let Err(e) = self.data.finalize_resident_draw_data(
+                    if let Err(e) = self.finalize_resident_draw_data(
                         cmd,
                         &cached.ctx,
                         cached.depth_state,
@@ -1092,59 +1361,67 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         &mut geom,
                         bus,
                     ) {
-                        self.data.scratch_tex_handles_vs = geom.tex_handles.vs;
-                        self.data.scratch_tex_handles_fs = geom.tex_handles.fs;
-                        self.data.scratch_vertex_buffers = geom.vertex_buffers;
-                        self.data.scratch_resident_vbs = geom.resident_vbs;
-                        self.data.scratch_cbufs = cbufs;
-                        self.data.recycle_fetched_ssbos(fetched_ssbos);
+                        self.scratch_tex_handles_vs = geom.tex_handles.vs;
+                        self.scratch_tex_handles_fs = geom.tex_handles.fs;
+                        self.scratch_vertex_buffers = geom.vertex_buffers;
+                        self.scratch_resident_vbs = geom.resident_vbs;
+                        self.scratch_cbufs = cbufs;
+                        self.recycle_fetched_ssbos(fetched_ssbos);
                         if let Some(bo) = blend_override {
-                            self.data.scratch_blend_states = bo;
+                            self.scratch_blend_states = bo;
                         }
-                        self.data.keep_draw_preamble(cached);
+                        self.keep_draw_preamble(cached);
                         return Err(e);
                     }
-                    let mut recycled = RecycledDrawScratch::default();
-                    let res = self.image.resident_draw(
+                    let img_cmd = super::data_stage::PreparedDrawImageCmd::from_snapshot(
                         cmd,
-                        &cached.ctx,
+                        !payload_arc.vs_tr.resources.storage_images.is_empty()
+                            || !payload_arc.fs_tr.resources.storage_images.is_empty(),
+                    );
+                    let ctx_arc = Arc::clone(&cached.ctx);
+                    let viewport_c = cached.viewport;
+                    let scissor_c = cached.scissor;
+                    let depth_state_c = cached.depth_state;
+                    let base_rs_c = cached.base_rasterizer_state;
+                    let depth_bias_c = cached.depth_bias;
+                    let ll_h_c = cached.lower_left_frag_coord_height_bits;
+                    let fp_c = cached.fixed_point_size_bits;
+                    let inv_pc_c = cached.invert_point_coord_y;
+                    let alpha_c = cached.alpha_test;
+                    self.keep_draw_preamble(cached);
+                    return Ok(PreparedDrawOutcome::Resident(Box::new(PreparedResidentDraw {
+                        cmd: img_cmd,
+                        ctx: ctx_arc,
+                        cached_preamble_slot: None,
                         topology,
-                        cached.viewport,
-                        cached.scissor,
-                        cached.depth_state,
-                        ResidentDrawInputs::Cached {
+                        viewport: viewport_c,
+                        scissor: scissor_c,
+                        depth_state: depth_state_c,
+                        inputs: ResidentDrawInputs::Cached {
                             payload: payload_arc,
                             blend_override,
-                            base_rasterizer_state: cached.base_rasterizer_state,
-                            depth_bias: cached.depth_bias,
+                            base_rasterizer_state: base_rs_c,
+                            depth_bias: depth_bias_c,
                         },
-                        cached.lower_left_frag_coord_height_bits,
-                        cached.fixed_point_size_bits,
-                        cached.invert_point_coord_y,
-                        cached.alpha_test,
+                        lower_left_frag_coord_height_bits: ll_h_c,
+                        fixed_point_size_bits: fp_c,
+                        invert_point_coord_y: inv_pc_c,
+                        alpha_test: alpha_c,
                         cbufs,
                         fetched_ssbos,
                         geom,
                         ext_si_formats,
-                        None,
-                        &[],
-                        &mut recycled,
-                        bus,
-                    );
-                    self.data.recycle_draw_scratch(&mut recycled);
-                    self.data.keep_draw_preamble(cached);
-                    if res.is_ok() && self.image.last_vk_error.is_none() {
-                        self.data.last_vk_error = None;
-                    }
-                    return res;
+                        xfb_config: None,
+                        xfb_targets: Vec::new(),
+                    })));
                 }
             }
-            self.data.recycle_missed_preamble(cached);
+            self.recycle_missed_preamble(cached);
         }
         let mut ctx = validate_draw_preconditions_into(
             cmd,
-            std::mem::take(&mut self.data.scratch_ctx_rts),
-            std::mem::take(&mut self.data.scratch_ctx_formats),
+            std::mem::take(&mut self.scratch_ctx_rts),
+            std::mem::take(&mut self.scratch_ctx_formats),
         )?;
 
         let topology = draw_topology(cmd)?;
@@ -1158,7 +1435,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             ctx.height,
         )?;
         let depth_state = map_draw_depth_state(cmd.depth_state)?;
-        let mut blend_states = std::mem::take(&mut self.data.scratch_blend_states);
+        let mut blend_states = std::mem::take(&mut self.scratch_blend_states);
         blend_states.clear();
         if ctx.rts.is_empty() {
             blend_states.push(BlendState {
@@ -1177,17 +1454,22 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             }
         }
 
-        let t_sh = self.data.perf.start_timer();
+        let t_sh = self.perf.start_timer();
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
         let alpha_test = map_draw_alpha_test(cmd.alpha_test)?;
         let wants_dual_src = blend_states
             .iter()
             .copied()
             .any(crate::maxwell_3d::blend_state_uses_dual_source);
-        if !self.data.device_caps_synced {
-            self.try_pull_cached_device_caps();
+        if !self.device_caps_synced
+            && let Some(caps) = *env
+                .synced_device_caps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            self.apply_device_caps(caps);
         }
-        if xfb_config.is_some() && !self.data.device_caps_synced {
+        if xfb_config.is_some() && !self.device_caps_synced {
             let target_key = ActiveSessionKey::from_slice(
                 ctx.pixel_width,
                 ctx.height,
@@ -1195,11 +1477,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 None,
                 Maxwell3dSampleCount::S1,
             );
-            self.sync_device_caps(&target_key)?;
+            let caps = (env.sync_caps)(&target_key)?;
+            self.apply_device_caps(caps);
         }
         let y_negate = cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft;
-        let cur_demote = self.image.demote_supported.load(Ordering::Acquire);
-        let cur_dual_src_sup = self.image.dual_src_blend_supported.load(Ordering::Acquire);
+        let cur_demote = env.demote_supported;
+        let cur_dual_src_sup = env.dual_src_blend_supported;
         let (cur_sh_gmmu, cur_sh_host) = effective_mapping_epochs(bus);
         let sh_writes_seen = WritesSeen::now(bus);
         let cur_sh_global = bus.global_write_epoch();
@@ -1233,7 +1516,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         };
         let sh_mru_hit = if !has_opt_stages
             && let Some(gmmu_gen) = cur_sh_gmmu
-            && let Some(m) = self.data.draw_shaders_cache.get_mut(&sh_pair_key)
+            && let Some(m) = self.draw_shaders_cache.get_mut(&sh_pair_key)
             && m.vs_va == cmd.vertex_program.gpu_va.get()
             && m.fs_enabled == cmd.fragment_program.enabled
             && (!m.fs_enabled || m.fs_va == cmd.fragment_program.gpu_va.get())
@@ -1253,7 +1536,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             && m.linked_tsc == ctx.via_header_index
             && m.demote == cur_demote
             && m.dual_src_supported == cur_dual_src_sup
-            && m.device_caps_synced == self.data.device_caps_synced
+            && m.device_caps_synced == self.device_caps_synced
             && m.vertex_input_types == vertex_input_types
             && m.xfb_config == xfb_config
         {
@@ -1296,8 +1579,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 }
             };
             let (vs, fs, with_tables) = (m.vs.clone(), m.fs.clone(), m.with_tables.clone());
-            if mem_ok && self.data.has_jump_tables(cmd, &with_tables, bus) {
-                self.data.perf.shader_tr_hits.fetch_add(2, Ordering::Relaxed);
+            if mem_ok && self.has_jump_tables(cmd, &with_tables, bus) {
+                self.perf.shader_tr_hits.fetch_add(2, Ordering::Relaxed);
                 Some((vs, fs))
             } else {
                 None
@@ -1312,33 +1595,28 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             } else {
                 // The new shaders may not be kept, and nobody may take these for them.
                 if !has_opt_stages {
-                    self.data.draw_shaders_cache.remove(&sh_pair_key);
+                    self.draw_shaders_cache.remove(&sh_pair_key);
                 }
                 let (vs_bc, vs_d, fs_bc, fs_d) = {
-                    let (vs, vs_d) = self
-                        .data
-                        .shader_bytecode_cache
-                        .fetch_graphics_with_jump_tables(
-                            cmd.vertex_program.gpu_va,
-                            ShaderStage::Vertex,
-                            cmd.is_ampere_shader,
-                            &cmd.const_buffers[0],
-                            cmd.native_root_tables.as_deref(),
-                            &self.data.dirty_ssbos,
-                            bus,
-                        )?;
+                    let (vs, vs_d) = self.shader_bytecode_cache.fetch_graphics_with_jump_tables(
+                        cmd.vertex_program.gpu_va,
+                        ShaderStage::Vertex,
+                        cmd.is_ampere_shader,
+                        &cmd.const_buffers[0],
+                        cmd.native_root_tables.as_deref(),
+                        &self.dirty_ssbos,
+                        bus,
+                    )?;
                     let (fs, fs_d) = if cmd.fragment_program.enabled {
-                        self.data
-                            .shader_bytecode_cache
-                            .fetch_graphics_with_jump_tables(
-                                cmd.fragment_program.gpu_va,
-                                ShaderStage::Fragment,
-                                cmd.is_ampere_shader,
-                                &cmd.const_buffers[4],
-                                cmd.native_root_tables.as_deref(),
-                                &self.data.dirty_ssbos,
-                                bus,
-                            )?
+                        self.shader_bytecode_cache.fetch_graphics_with_jump_tables(
+                            cmd.fragment_program.gpu_va,
+                            ShaderStage::Fragment,
+                            cmd.is_ampere_shader,
+                            &cmd.const_buffers[4],
+                            cmd.native_root_tables.as_deref(),
+                            &self.dirty_ssbos,
+                            bus,
+                        )?
                     } else if cmd.is_ampere_shader {
                         static EMPTY_AMPERE_FS: std::sync::OnceLock<(
                             Arc<[u8]>,
@@ -1370,7 +1648,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     };
                     mesh_state = MeshDrawState::read(cmd, &fs, bus)?;
                     let (vs, vs_d) = match mesh_state.as_ref() {
-                        Some(state) => self.data.mesh_programs.attach(
+                        Some(state) => self.mesh_programs.attach(
                             cmd.vertex_program.gpu_va.get(),
                             &vs,
                             first_stage(cmd),
@@ -1391,20 +1669,23 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     wants_dual_src,
                     xfb_config.as_ref(),
                     mesh_state.as_ref(),
+                    env.demote_supported,
+                    env.dual_src_blend_supported,
+                    env.sync_caps,
                 )?;
                 if !has_opt_stages
                     && let Some(gmmu_gen) = cur_sh_gmmu
                     && ctx.formats.len() <= MAX_COLOR_ATTACHMENTS
                     && let Ok(fmt_len) = u8::try_from(ctx.formats.len())
                     && let Some((vs_len, vs_reg_ep, vs_has_tables)) =
-                        self.data.shader_bytecode_cache.cached_meta(
+                        self.shader_bytecode_cache.cached_meta(
                             cmd.vertex_program.gpu_va,
                             ShaderStage::Vertex,
                             cmd.is_ampere_shader,
                         )
                 {
                     let fs_meta_ok = if cmd.fragment_program.enabled {
-                        self.data.shader_bytecode_cache.cached_meta(
+                        self.shader_bytecode_cache.cached_meta(
                             cmd.fragment_program.gpu_va,
                             ShaderStage::Fragment,
                             cmd.is_ampere_shader,
@@ -1440,12 +1721,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         for (dst, &src) in formats.iter_mut().zip(ctx.formats.iter()) {
                             *dst = src;
                         }
-                        if self.data.draw_shaders_cache.len() >= 512
-                            && !self.data.draw_shaders_cache.contains_key(&sh_pair_key)
+                        if self.draw_shaders_cache.len() >= 512
+                            && !self.draw_shaders_cache.contains_key(&sh_pair_key)
                         {
-                            self.data.draw_shaders_cache.clear();
+                            self.draw_shaders_cache.clear();
                         }
-                        self.data.draw_shaders_cache.insert(
+                        self.draw_shaders_cache.insert(
                             sh_pair_key,
                             LastDrawShadersCache {
                                 vs_va: cmd.vertex_program.gpu_va.get(),
@@ -1473,12 +1754,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                                 user_clip_enable: cmd.user_clip_enable,
                                 wants_dual_src,
                                 linked_tsc: ctx.via_header_index,
-                                demote: self.image.demote_supported.load(Ordering::Acquire),
-                                dual_src_supported: self
-                                    .image
-                                    .dual_src_blend_supported
-                                    .load(Ordering::Acquire),
-                                device_caps_synced: self.data.device_caps_synced,
+                                demote: env.demote_supported,
+                                dual_src_supported: env.dual_src_blend_supported,
+                                device_caps_synced: self.device_caps_synced,
                                 vertex_input_types,
                                 xfb_config: xfb_config.clone(),
                                 with_tables: [
@@ -1502,11 +1780,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 mesh_state.as_ref(),
                 &vs_tr.resources.output_attrs,
                 bus,
+                env.sync_caps,
             )?)
         } else {
             None
         };
-        Vk3dPerfAtomics::add_ns_opt(&self.data.perf.draw_sh_ns, t_sh);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_sh_ns, t_sh);
         // On Maxwell hardware, an RT slot whose fragment shader emits no color output
         // (`SPH.omap.target[slot] == 0`) or whose `color_write_mask == 0` (or when rasterizer
         // discard is active) is never modified by the ROP (matching Vibeden's
@@ -1553,12 +1832,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &ctx.rts,
             ctx.zeta,
             Some((
-                &mut self.image.rt_alias_valid_cache,
-                &mut self.image.phys_range_cache,
+                &mut self.rt_alias_valid_cache,
+                &mut self.phys_range_cache,
             )),
             bus,
         )?;
-        let mut vertex_layout = std::mem::take(&mut self.data.scratch_vertex_layout);
+        let mut vertex_layout = std::mem::take(&mut self.scratch_vertex_layout);
         map_maxwell_vertex_layout_for_inputs_into(
             &cmd.vertex_streams,
             &cmd.vertex_attribs,
@@ -1584,18 +1863,16 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             || ctx.stencil_state.enable;
         let scattered = ctx.rts.iter().flatten().any(is_scattered_rt)
             || (uses_zeta && cmd.zeta.as_ref().is_some_and(is_scattered_zeta));
-        let on_gpu = self.data.config.residency_mode != GpuResidencyMode::Exact && !scattered;
-        if scattered && self.data.config.residency_mode != GpuResidencyMode::Exact {
-            self.land_handle().land_all_dirty_surfaces(bus)?;
-        }
-        let t_cbuf = self.data.perf.start_timer();
-        let allow_res_ubos = on_gpu && self.data.config.residency_mode == GpuResidencyMode::Resident;
+        let on_gpu = self.config.residency_mode != GpuResidencyMode::Exact && !scattered;
+        // Scattered RT/ZETA falls back to PreparedDrawOutcome::Exact; caller lands dirty surfaces.
+        let t_cbuf = self.perf.start_timer();
+        let allow_res_ubos = on_gpu && self.config.residency_mode == GpuResidencyMode::Resident;
         if allow_res_ubos {
-            self.data.ssbo_content_cache.sync_landed_ssbos(bus);
+            self.ssbo_content_cache.sync_landed_ssbos(bus);
         }
-        let mut cbufs = std::mem::take(&mut self.data.scratch_cbufs);
-        let mut cbuf_ids = std::mem::take(&mut self.data.scratch_cbuf_ids);
-        let mut resident_ubos = std::mem::take(&mut self.data.scratch_resident_ubos);
+        let mut cbufs = std::mem::take(&mut self.scratch_cbufs);
+        let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
+        let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
         resident_ubos.clear();
         let (vs_cpu_read_cbuf_fixed, vs_cpu_read_uses_bindless) =
             split_draw_stage_cpu_read_cbuf_mask(&vs_tr.resources);
@@ -1619,24 +1896,24 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             vs_cpu_mask,
             fs_cpu_mask,
             bus,
-            &mut self.data.cbuf_read_cache,
+            &mut self.cbuf_read_cache,
             allow_res_ubos.then_some((
-                &mut self.data.ssbo_content_cache,
-                &self.data.dirty_surfaces,
+                &mut self.ssbo_content_cache,
+                &self.dirty_surfaces,
                 &mut resident_ubos,
             )),
-            &self.data.zero_cbuf_bindings,
+            &self.zero_cbuf_bindings,
             &mut cbufs,
             &mut cbuf_ids,
         );
-        self.data.scratch_cbuf_ids = cbuf_ids;
-        self.data.scratch_resident_ubos = resident_ubos;
-        Vk3dPerfAtomics::add_ns_opt(&self.data.perf.draw_cbuf_ns, t_cbuf);
+        self.scratch_cbuf_ids = cbuf_ids;
+        self.scratch_resident_ubos = resident_ubos;
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
         cbuf_res?;
         if allow_res_ubos {
-            self.data.keep_captures(&mut xfb_targets, bus);
+            self.keep_captures(&mut xfb_targets, bus);
         }
-        let mut fetched_ssbos = match self.data.fetch_draw_ssbos_recorded(
+        let mut fetched_ssbos = match self.fetch_draw_ssbos_recorded(
             vs_tr.stage,
             &vs_tr.resources.ssbos,
             &fs_tr.resources.ssbos,
@@ -1648,31 +1925,28 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         ) {
             Ok(s) => s,
             Err(e) => {
-                self.image.last_vk_error = None;
+                
                 return Err(e);
             }
         };
-        self.data.check_captures(&mut xfb_targets);
-        if self.data.config.residency_mode == GpuResidencyMode::Exact {
+        self.check_captures(&mut xfb_targets);
+        if self.config.residency_mode == GpuResidencyMode::Exact {
             // Every draw of this mode carries its bytes, so no buffer of the worker waits for these.
-            drop(self.data.ssbo_content_cache.take_pending_updates());
+            drop(self.ssbo_content_cache.take_pending_updates());
         }
         record_ssbo_bind_range_cap_hit(
             fetched_ssbos.any_cap_hit,
-            &mut self.data.ssbo_bind_range_cap_hits,
-            &mut self.data.ssbo_cap_logs,
+            &mut self.ssbo_bind_range_cap_hits,
+            &mut self.ssbo_cap_logs,
         );
-        let ext_si_formats = self
-            .image
-            .storage_image_extended_formats_supported
-            .load(Ordering::Acquire);
+        let ext_si_formats = env.ext_si_formats;
         if on_gpu {
-            let host_restart = self.host_list_restart();
+            let host_restart = env.host_list_restart;
             if !has_opt_stages
                 && !has_xfb
                 && state_epoch != 0
-                && self.data.config.residency_mode == GpuResidencyMode::Resident
-                && let Some(sh_mru) = self.data.draw_shaders_cache.get(&sh_pair_key)
+                && self.config.residency_mode == GpuResidencyMode::Resident
+                && let Some(sh_mru) = self.draw_shaders_cache.get(&sh_pair_key)
                 && sh_mru.vs_va == cmd.vertex_program.gpu_va.get()
                 && sh_mru.fs_enabled == cmd.fragment_program.enabled
                 && (!sh_mru.fs_enabled || sh_mru.fs_va == cmd.fragment_program.gpu_va.get())
@@ -1706,7 +1980,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 let sh_dual_src_supported = sh_mru.dual_src_supported;
                 let with_tables = sh_mru.with_tables.clone();
                 let stream_attr_ends = compute_stream_attr_ends(&vertex_layout)?;
-                let payload = if let Some(mut arc) = self.data.take_recycled_preamble_arc()
+                let payload = if let Some(mut arc) = self.take_recycled_preamble_arc()
                     && let Some(p) = Arc::get_mut(&mut arc)
                 {
                     p.vs_key = vs_key;
@@ -1723,9 +1997,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     p.fs_cpu_read_cbuf_fixed = fs_cpu_read_cbuf_fixed;
                     p.fs_cpu_read_uses_bindless = fs_cpu_read_uses_bindless;
                     std::mem::swap(&mut p.vertex_layout, &mut vertex_layout);
-                    self.data.scratch_vertex_layout = vertex_layout;
+                    self.scratch_vertex_layout = vertex_layout;
                     std::mem::swap(&mut p.blend_states, &mut blend_states);
-                    self.data.scratch_blend_states = blend_states;
+                    self.scratch_blend_states = blend_states;
                     arc
                 } else {
                     Arc::new(CachedDrawPreamblePayload {
@@ -1773,7 +2047,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     base_guest_blends: cmd.blend_states,
                     last_guest_blends: cmd.blend_states,
                     override_blends: Vec::new(),
-                    ctx,
+                    ctx: Arc::new(ctx),
                     viewport,
                     scissor,
                     depth_state,
@@ -1786,7 +2060,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     depth_bias,
                     payload: Some(payload),
                 };
-                let cached = if let Some(mut slot) = self.data.recycled_preamble_box.take() {
+                let cached = if let Some(mut slot) = self.recycled_preamble_box.take() {
                     let prev_override = std::mem::take(&mut slot.override_blends);
                     *slot = new_cache;
                     slot.override_blends = prev_override;
@@ -1795,8 +2069,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 } else {
                     Box::new(new_cache)
                 };
-                Vk3dPerfAtomics::add_ns_opt(&self.data.perf.draw_pre_ns, t_draw_entry);
-                let mut geom = match self.data.prepare_resident_draw_geometry(
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
+                let mut geom = match self.prepare_resident_draw_geometry(
                     cmd,
                     &payload_for_draw.vertex_layout,
                     Some(&payload_for_draw.stream_attr_ends),
@@ -1805,13 +2079,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 ) {
                     Ok(g) => g,
                     Err(e) => {
-                        self.data.scratch_cbufs = cbufs;
-                        self.data.recycle_fetched_ssbos(fetched_ssbos);
-                        self.data.keep_draw_preamble(cached);
+                        self.scratch_cbufs = cbufs;
+                        self.recycle_fetched_ssbos(fetched_ssbos);
+                        self.keep_draw_preamble(cached);
                         return Err(e);
                     }
                 };
-                if let Err(e) = self.data.prepare_resident_draw_tex_handles(
+                if let Err(e) = self.prepare_resident_draw_tex_handles(
                     cmd,
                     cached.ctx.via_header_index,
                     &payload_for_draw.vs_tr.resources.textures_2d,
@@ -1820,14 +2094,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     &mut geom.tex_handles,
                     bus,
                 ) {
-                    self.data.scratch_vertex_buffers = geom.vertex_buffers;
-                    self.data.scratch_resident_vbs = geom.resident_vbs;
-                    self.data.scratch_cbufs = cbufs;
-                    self.data.recycle_fetched_ssbos(fetched_ssbos);
-                    self.data.keep_draw_preamble(cached);
+                    self.scratch_vertex_buffers = geom.vertex_buffers;
+                    self.scratch_resident_vbs = geom.resident_vbs;
+                    self.scratch_cbufs = cbufs;
+                    self.recycle_fetched_ssbos(fetched_ssbos);
+                    self.keep_draw_preamble(cached);
                     return Err(e);
                 }
-                if let Err(e) = self.data.finalize_resident_draw_data(
+                if let Err(e) = self.finalize_resident_draw_data(
                     cmd,
                     &cached.ctx,
                     cached.depth_state,
@@ -1836,51 +2110,59 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     &mut geom,
                     bus,
                 ) {
-                    self.data.scratch_tex_handles_vs = geom.tex_handles.vs;
-                    self.data.scratch_tex_handles_fs = geom.tex_handles.fs;
-                    self.data.scratch_vertex_buffers = geom.vertex_buffers;
-                    self.data.scratch_resident_vbs = geom.resident_vbs;
-                    self.data.scratch_cbufs = cbufs;
-                    self.data.recycle_fetched_ssbos(fetched_ssbos);
-                    self.data.keep_draw_preamble(cached);
+                    self.scratch_tex_handles_vs = geom.tex_handles.vs;
+                    self.scratch_tex_handles_fs = geom.tex_handles.fs;
+                    self.scratch_vertex_buffers = geom.vertex_buffers;
+                    self.scratch_resident_vbs = geom.resident_vbs;
+                    self.scratch_cbufs = cbufs;
+                    self.recycle_fetched_ssbos(fetched_ssbos);
+                    self.keep_draw_preamble(cached);
                     return Err(e);
                 }
-                let mut recycled = RecycledDrawScratch::default();
-                let res = self.image.resident_draw(
+                let img_cmd = super::data_stage::PreparedDrawImageCmd::from_snapshot(
                     cmd,
-                    &cached.ctx,
+                    !payload_for_draw.vs_tr.resources.storage_images.is_empty()
+                        || !payload_for_draw.fs_tr.resources.storage_images.is_empty(),
+                );
+                let ctx_arc = Arc::clone(&cached.ctx);
+                let viewport_c = cached.viewport;
+                let scissor_c = cached.scissor;
+                let depth_state_c = cached.depth_state;
+                let base_rs_c = cached.base_rasterizer_state;
+                let depth_bias_c = cached.depth_bias;
+                let ll_h_c = cached.lower_left_frag_coord_height_bits;
+                let fp_c = cached.fixed_point_size_bits;
+                let inv_pc_c = cached.invert_point_coord_y;
+                let alpha_c = cached.alpha_test;
+                self.keep_draw_preamble(cached);
+                return Ok(PreparedDrawOutcome::Resident(Box::new(PreparedResidentDraw {
+                    cmd: img_cmd,
+                    ctx: ctx_arc,
+                    cached_preamble_slot: None,
                     topology,
-                    cached.viewport,
-                    cached.scissor,
-                    cached.depth_state,
-                    ResidentDrawInputs::Cached {
+                    viewport: viewport_c,
+                    scissor: scissor_c,
+                    depth_state: depth_state_c,
+                    inputs: ResidentDrawInputs::Cached {
                         payload: payload_for_draw,
                         blend_override: None,
-                        base_rasterizer_state: cached.base_rasterizer_state,
-                        depth_bias: cached.depth_bias,
+                        base_rasterizer_state: base_rs_c,
+                        depth_bias: depth_bias_c,
                     },
-                    cached.lower_left_frag_coord_height_bits,
-                    cached.fixed_point_size_bits,
-                    cached.invert_point_coord_y,
-                    cached.alpha_test,
+                    lower_left_frag_coord_height_bits: ll_h_c,
+                    fixed_point_size_bits: fp_c,
+                    invert_point_coord_y: inv_pc_c,
+                    alpha_test: alpha_c,
                     cbufs,
                     fetched_ssbos,
                     geom,
                     ext_si_formats,
-                    None,
-                    &[],
-                    &mut recycled,
-                    bus,
-                );
-                self.data.recycle_draw_scratch(&mut recycled);
-                self.data.keep_draw_preamble(cached);
-                if res.is_ok() && self.image.last_vk_error.is_none() {
-                    self.data.last_vk_error = None;
-                }
-                return res;
+                    xfb_config: None,
+                    xfb_targets: Vec::new(),
+                })));
             }
-            Vk3dPerfAtomics::add_ns_opt(&self.data.perf.draw_pre_ns, t_draw_entry);
-            let mut geom = match self.data.prepare_resident_draw_geometry(
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
+            let mut geom = match self.prepare_resident_draw_geometry(
                 cmd,
                 &vertex_layout,
                 None,
@@ -1889,16 +2171,16 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             ) {
                 Ok(g) => g,
                 Err(e) => {
-                    self.data.scratch_cbufs = cbufs;
-                    self.data.recycle_fetched_ssbos(fetched_ssbos);
-                    self.data.scratch_vertex_layout = vertex_layout;
-                    self.data.scratch_blend_states = blend_states;
-                    self.data.scratch_ctx_rts = ctx.rts;
-                    self.data.scratch_ctx_formats = ctx.formats;
+                    self.scratch_cbufs = cbufs;
+                    self.recycle_fetched_ssbos(fetched_ssbos);
+                    self.scratch_vertex_layout = vertex_layout;
+                    self.scratch_blend_states = blend_states;
+                    self.scratch_ctx_rts = ctx.rts;
+                    self.scratch_ctx_formats = ctx.formats;
                     return Err(e);
                 }
             };
-            if let Err(e) = self.data.prepare_resident_draw_tex_handles(
+            if let Err(e) = self.prepare_resident_draw_tex_handles(
                 cmd,
                 ctx.via_header_index,
                 &vs_tr.resources.textures_2d,
@@ -1907,17 +2189,42 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 &mut geom.tex_handles,
                 bus,
             ) {
-                self.data.scratch_vertex_buffers = geom.vertex_buffers;
-                self.data.scratch_resident_vbs = geom.resident_vbs;
-                self.data.scratch_cbufs = cbufs;
-                self.data.recycle_fetched_ssbos(fetched_ssbos);
-                self.data.scratch_vertex_layout = vertex_layout;
-                self.data.scratch_blend_states = blend_states;
-                self.data.scratch_ctx_rts = ctx.rts;
-                self.data.scratch_ctx_formats = ctx.formats;
+                self.scratch_vertex_buffers = geom.vertex_buffers;
+                self.scratch_resident_vbs = geom.resident_vbs;
+                self.scratch_cbufs = cbufs;
+                self.recycle_fetched_ssbos(fetched_ssbos);
+                self.scratch_vertex_layout = vertex_layout;
+                self.scratch_blend_states = blend_states;
+                self.scratch_ctx_rts = ctx.rts;
+                self.scratch_ctx_formats = ctx.formats;
                 return Err(e);
             }
-            if let Err(e) = self.data.finalize_resident_draw_data(
+            let (base_rasterizer_state, depth_bias) = match resolve_draw_rasterizer_and_bias(
+                cmd,
+                topology,
+                &ctx.rasterizer_state,
+                fixed_point_size_bits,
+                invert_point_coord_y,
+                alpha_test,
+                lower_left_frag_coord_height_bits,
+                host_restart,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.scratch_tex_handles_vs = geom.tex_handles.vs;
+                    self.scratch_tex_handles_fs = geom.tex_handles.fs;
+                    self.scratch_vertex_buffers = geom.vertex_buffers;
+                    self.scratch_resident_vbs = geom.resident_vbs;
+                    self.scratch_cbufs = cbufs;
+                    self.recycle_fetched_ssbos(fetched_ssbos);
+                    self.scratch_vertex_layout = vertex_layout;
+                    self.scratch_blend_states = blend_states;
+                    self.scratch_ctx_rts = ctx.rts;
+                    self.scratch_ctx_formats = ctx.formats;
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.finalize_resident_draw_data(
                 cmd,
                 &ctx,
                 depth_state,
@@ -1926,32 +2233,40 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 &mut geom,
                 bus,
             ) {
-                self.data.scratch_tex_handles_vs = geom.tex_handles.vs;
-                self.data.scratch_tex_handles_fs = geom.tex_handles.fs;
-                self.data.scratch_vertex_buffers = geom.vertex_buffers;
-                self.data.scratch_resident_vbs = geom.resident_vbs;
-                self.data.scratch_cbufs = cbufs;
-                self.data.recycle_fetched_ssbos(fetched_ssbos);
-                self.data.scratch_vertex_layout = vertex_layout;
-                self.data.scratch_blend_states = blend_states;
-                self.data.scratch_ctx_rts = ctx.rts;
-                self.data.scratch_ctx_formats = ctx.formats;
+                self.scratch_tex_handles_vs = geom.tex_handles.vs;
+                self.scratch_tex_handles_fs = geom.tex_handles.fs;
+                self.scratch_vertex_buffers = geom.vertex_buffers;
+                self.scratch_resident_vbs = geom.resident_vbs;
+                self.scratch_cbufs = cbufs;
+                self.recycle_fetched_ssbos(fetched_ssbos);
+                self.scratch_vertex_layout = vertex_layout;
+                self.scratch_blend_states = blend_states;
+                self.scratch_ctx_rts = ctx.rts;
+                self.scratch_ctx_formats = ctx.formats;
                 return Err(e);
             }
-            let mut recycled = RecycledDrawScratch::default();
-            let res = self.image.resident_draw(
+            let img_cmd = super::data_stage::PreparedDrawImageCmd::from_snapshot(
                 cmd,
-                &ctx,
+                opt_stages.is_some()
+                    || !vs_tr.resources.storage_images.is_empty()
+                    || !fs_tr.resources.storage_images.is_empty(),
+            );
+            return Ok(PreparedDrawOutcome::Resident(Box::new(PreparedResidentDraw {
+                cmd: img_cmd,
+                ctx: Arc::new(ctx),
+                cached_preamble_slot: None,
                 topology,
                 viewport,
                 scissor,
                 depth_state,
-                ResidentDrawInputs::Owned {
+                inputs: ResidentDrawInputs::Owned {
                     blend_states,
                     vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
                     fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
                     opt_stages,
                     vertex_layout,
+                    base_rasterizer_state,
+                    depth_bias,
                 },
                 lower_left_frag_coord_height_bits,
                 fixed_point_size_bits,
@@ -1962,18 +2277,72 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 geom,
                 ext_si_formats,
                 xfb_config,
-                &xfb_targets,
-                &mut recycled,
-                bus,
-            );
-            self.data.recycle_draw_scratch(&mut recycled);
-            self.data.scratch_ctx_rts = ctx.rts;
-            self.data.scratch_ctx_formats = ctx.formats;
-            if res.is_ok() && self.image.last_vk_error.is_none() {
-                self.data.last_vk_error = None;
-            }
-            return res;
+                xfb_targets,
+            })));
         }
+        Ok(PreparedDrawOutcome::Exact(Box::new(PreparedExactDraw {
+            cmd: Box::new(cmd.clone()),
+            ctx,
+            topology,
+            viewport,
+            scissor,
+            depth_state,
+            blend_states,
+            vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
+            fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
+            opt_stages,
+            vertex_layout,
+            lower_left_frag_coord_height_bits,
+            fixed_point_size_bits,
+            invert_point_coord_y,
+            alpha_test,
+            cbufs,
+            fetched_ssbos,
+            ext_si_formats,
+            xfb_config,
+            xfb_targets,
+        })))
+    }
+}
+
+impl super::image_stage::ImageStage {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "executes non-resident exact draw fallback from pre-prepared Data-phase payload"
+    )]
+    pub(super) fn run_exact_draw(
+        &mut self,
+        op: PreparedExactDraw,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let PreparedExactDraw {
+            cmd,
+            ctx,
+            topology,
+            viewport,
+            scissor,
+            depth_state,
+            blend_states,
+            vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
+            fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
+            opt_stages,
+            vertex_layout,
+            lower_left_frag_coord_height_bits,
+            fixed_point_size_bits,
+            invert_point_coord_y,
+            alpha_test,
+            cbufs,
+            mut fetched_ssbos,
+            ext_si_formats,
+            xfb_config,
+            xfb_targets,
+        } = op;
+        let _ = (vs_digest, fs_digest);
+        let cmd = cmd.as_ref();
+        let t_draw_entry = self.perf.start_timer();
+        let host_restart = crate::maxwell_3d_state::ListRestart::from_bits(
+            self.list_restart.load(Ordering::Acquire),
+        );
         let drawn = DrawnLayers::of(&vs_tr, opt_stages.as_ref());
         if ctx.rts.iter().flatten().any(|rt| drawn.in_rt(rt) > 1)
             || match &ctx.zeta {
@@ -1985,32 +2354,32 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 op: "maxwell3d_layered_target_without_residency",
             });
         }
-        let t_simg = self.image.perf.start_timer();
+        let t_simg = self.perf.start_timer();
         let (storage_images, storage_img_writebacks, storage_img_ranges) =
             fetch_all_draw_storage_images_with_gob_swap(
                 &vs_tr.resources.storage_images,
                 &fs_tr.resources.storage_images,
                 opt_stages.as_ref(),
                 cmd,
-                self.image.config.turing_gob_swap,
+                self.config.turing_gob_swap,
                 ext_si_formats,
                 bus,
-                Some(&mut self.image.last_vk_error),
+                Some(&mut self.last_vk_error),
             )?;
-        Vk3dPerfAtomics::add_ns_opt(&self.image.perf.draw_simg_ns, t_simg);
-        Vk3dPerfAtomics::add_ns_opt(&self.image.perf.draw_pre_ns, t_draw_entry);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_simg_ns, t_simg);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
         let textures_2d = fetch_all_draw_textures_2d(
             &vs_tr.resources.textures_2d,
             &fs_tr.resources.textures_2d,
             opt_stages.as_ref(),
             cmd,
             ctx.via_header_index,
-            self.image.config.turing_gob_swap,
+            self.config.turing_gob_swap,
             bus,
-            &mut self.image.texture_cache,
-            &self.image.null_texture_bindings,
-            &mut self.image.scratch_buffers,
-            Some(&mut self.image.last_vk_error),
+            &mut self.texture_cache,
+            &self.null_texture_bindings,
+            &mut self.scratch_buffers,
+            Some(&mut self.last_vk_error),
         )?;
         let opt_heap_bindings = opt_stages
             .as_ref()
@@ -2021,25 +2390,23 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             != 0
         {
             // The heap gets the places of this fetch.
-            self.image.cached_bindless_heap = None;
+            self.cached_bindless_heap = None;
             let fetch = fetch_bindless_heap(
                 cmd.tic_pool,
                 cmd.tsc_pool,
                 ctx.via_header_index,
-                self.image.config.turing_gob_swap,
+                self.config.turing_gob_swap,
                 bus,
-                Some(&mut self.image.texture_cache),
-                Some(&mut self.image.scratch_buffers),
+                Some(&mut self.texture_cache),
+                Some(&mut self.scratch_buffers),
                 None,
                 None,
+                &[],
             )?;
-            self.image
-                .bindless_heap_null_slots
+            self.bindless_heap_null_slots
                 .fetch_add(fetch.skipped, Ordering::Relaxed);
-            self.image
-                .bindless_heap_draws
-                .fetch_add(1, Ordering::Relaxed);
-            self.image.bindless_heap_textures.fetch_add(
+            self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
+            self.bindless_heap_textures.fetch_add(
                 u64::try_from(fetch.textures.len().saturating_add(fetch.resident.len()))
                     .unwrap_or(u64::MAX),
                 Ordering::Relaxed,
@@ -2055,9 +2422,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 ctx.stencil_state.enable,
                 ctx.pixel_width,
                 ctx.height,
-                self.image.config.turing_gob_swap,
+                self.config.turing_gob_swap,
                 bus,
-                &mut self.image.scratch_buffers,
+                &mut self.scratch_buffers,
             )?;
         if !fetched_ssbos.ranges.is_empty() {
             let mut non_ssbo_ranges = Vec::new();
@@ -2086,11 +2453,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 zeta_state.as_ref().map(|(z, _, _, _)| *z),
                 bus,
                 &mut alias_rejects,
-                Some(&mut self.image.last_vk_error),
+                Some(&mut self.last_vk_error),
             );
             if alias_rejects != 0 {
-                self.image
-                    .ssbo_alias_rejects
+                self.ssbo_alias_rejects
                     .fetch_add(alias_rejects, Ordering::Relaxed);
             }
             alias_res?;
@@ -2103,14 +2469,37 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let exact_concretized_cmd;
         let cmd = if cmd.index_buffer.is_none()
-            && (self.data.list_slots).stands_in(&[cmd.vertex_count, cmd.vertex_first])
+            && self.list_slots.stands_in(&[cmd.vertex_count, cmd.vertex_first])
         {
-            exact_concretized_cmd = self.draw_with_list_words(cmd)?;
+            let mut patched = cmd.clone();
+            for parameter in [&mut patched.vertex_count, &mut patched.vertex_first] {
+                if viberden_gpu_core::maxwell::list_indirect::is_placeholder(*parameter) {
+                    let mut words = [0_u32; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
+                    let slot = viberden_gpu_core::maxwell::list_indirect::placeholder_slot(*parameter);
+                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                    let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::ReadListSlots {
+                        slots: vec![slot],
+                        reply: reply_tx,
+                    });
+                    if send_res.is_err() {
+                        self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                        return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+                    }
+                    let got = self.finish_worker_reply(reply_rx.recv())?;
+                    let n = got.len().min(words.len());
+                    if let (Some(dst), Some(src)) = (words.get_mut(..n), got.get(..n)) {
+                        dst.copy_from_slice(src);
+                    }
+                    let wi = viberden_gpu_core::maxwell::list_indirect::placeholder_word(*parameter) as usize;
+                    *parameter = *words.get(wi).ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
+                }
+            }
+            self.list_slots.readbacks_back.fetch_add(1, Ordering::Relaxed);
+            exact_concretized_cmd = patched;
             &exact_concretized_cmd
         } else {
             cmd
         };
-        let host_restart = self.host_list_restart();
         let kind = resolve_worker_draw_kind(cmd, host_restart, bus)?;
         let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, cmd, &kind, bus)?;
         let (mut full_rt_pixels, mut initial_rt_pixels, mut swizzled_rt_pixels) =
@@ -2119,9 +2508,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 &ctx.formats,
                 ctx.pixel_width,
                 ctx.height,
-                self.image.config.turing_gob_swap,
+                self.config.turing_gob_swap,
                 bus,
-                &mut self.image.scratch_buffers,
+                &mut self.scratch_buffers,
             )?;
         if initial_rt_pixels.is_empty() {
             let dummy_len = usize::try_from(ctx.pixel_width)
@@ -2172,15 +2561,15 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         rasterizer_state.gs_sampled_buffer_tex_mask = gs_sb;
         rasterizer_state.fs_sampled_buffer_tex_mask = fs_sb;
         let readback_rt_bufs = (0..usize::from(target.format_len))
-            .map(|_| self.image.scratch_buffers.take_rt_linear_uninit())
+            .map(|_| self.scratch_buffers.take_rt_linear_uninit())
             .collect();
         let readback_depth_buf = if depth_state.write_enable {
-            Some(self.image.scratch_buffers.take_depth_readback())
+            Some(self.scratch_buffers.take_depth_readback())
         } else {
             None
         };
         let readback_stencil_buf = if ctx.stencil_state.enable {
-            Some(self.image.scratch_buffers.take_stencil_readback())
+            Some(self.scratch_buffers.take_stencil_readback())
         } else {
             None
         };
@@ -2233,12 +2622,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         });
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self.image.ensure_worker_flushed()?.send(WorkerMsg::Draw {
+        let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::Draw {
             req,
             reply: reply_tx,
         });
         if send_res.is_err() {
-            self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
         let (
@@ -2248,8 +2637,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             ssbo_readbacks,
             storage_img_readbacks,
             xfb_readbacks,
-        ) = self.image.finish_worker_reply(reply_rx.recv())?;
-        self.data.last_vk_error = None;
+        ) = self.finish_worker_reply(reply_rx.recv())?;
+        
         let has_target_overlap = {
             let mut spans: Vec<(u64, u64)> = Vec::with_capacity(ctx.rts.len().saturating_add(1));
             for (opt_rt, swiz_opt) in ctx.rts.iter().zip(swizzled_rt_pixels.iter()) {
@@ -2279,13 +2668,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         if !ssbo_writebacks.is_empty() || !storage_img_writebacks.is_empty() || has_target_overlap {
             for slot in &mut swizzled_rt_pixels {
                 if let Some(swiz) = slot.take() {
-                    self.image.scratch_buffers.return_rt_swizzled(swiz);
+                    self.scratch_buffers.return_rt_swizzled(swiz);
                 }
             }
             if let Some((_, _, _, swizzled_zeta)) = zeta_state.as_mut()
                 && let Some(swiz) = swizzled_zeta.take()
             {
-                self.image.scratch_buffers.return_zeta_swizzled(swiz);
+                self.scratch_buffers.return_zeta_swizzled(swiz);
             }
         }
         write_draw_readbacks_to_bus_gob_swap(
@@ -2297,14 +2686,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             zeta_state,
             &ssbo_writebacks,
             (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks),
-            self.image.config.turing_gob_swap,
+            self.config.turing_gob_swap,
             bus,
-            &mut self.image.scratch_buffers,
+            &mut self.scratch_buffers,
         )?;
         write_storage_image_readbacks_to_bus_gob_swap(
             &storage_img_writebacks,
             &storage_img_readbacks,
-            self.image.config.turing_gob_swap,
+            self.config.turing_gob_swap,
             bus,
         )?;
         for (slot, bytes) in xfb_readbacks {

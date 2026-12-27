@@ -722,13 +722,15 @@ impl DataStage {
     }
 
     pub(super) fn recycle_missed_preamble(&mut self, mut cached: Box<LastDrawPreambleCache>) {
-        cached.ctx.rts.clear();
-        if cached.ctx.rts.capacity() > self.scratch_ctx_rts.capacity() {
-            std::mem::swap(&mut self.scratch_ctx_rts, &mut cached.ctx.rts);
-        }
-        cached.ctx.formats.clear();
-        if cached.ctx.formats.capacity() > self.scratch_ctx_formats.capacity() {
-            std::mem::swap(&mut self.scratch_ctx_formats, &mut cached.ctx.formats);
+        if let Some(ctx) = Arc::get_mut(&mut cached.ctx) {
+            ctx.rts.clear();
+            if ctx.rts.capacity() > self.scratch_ctx_rts.capacity() {
+                std::mem::swap(&mut self.scratch_ctx_rts, &mut ctx.rts);
+            }
+            ctx.formats.clear();
+            if ctx.formats.capacity() > self.scratch_ctx_formats.capacity() {
+                std::mem::swap(&mut self.scratch_ctx_formats, &mut ctx.formats);
+            }
         }
         cached.override_blends.clear();
         if let Some(mut arc) = cached.payload.take()

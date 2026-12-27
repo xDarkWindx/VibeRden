@@ -208,6 +208,14 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) d2i_i2m_on_tex_bytes: AtomicU64,
     pub(crate) d2i_i2m_on_desc: AtomicU64,
     pub(crate) d2i_i2m_on_desc_bytes: AtomicU64,
+    pub(crate) data_phase_ns: AtomicU64,
+    pub(crate) image_phase_ns: AtomicU64,
+    pub(crate) d2i_data_land_waits: AtomicU64,
+    pub(crate) d2i_data_land_dist_sum: AtomicU64,
+    pub(crate) d2i_cpu_fault_img_waits: AtomicU64,
+    pub(crate) d2i_cpu_fault_img_wait_ns: AtomicU64,
+    pub(crate) d2i_img_write_waits: AtomicU64,
+    pub(crate) d2i_img_write_wait_ns: AtomicU64,
     _pad_worker: CacheLinePad,
     // --- vk-worker-written counters ---
     pub(crate) vk_submit_wait_ns: AtomicU64,
@@ -539,6 +547,14 @@ impl Vk3dPerfAtomics {
             d2i_i2m_on_tex_bytes: self.d2i_i2m_on_tex_bytes.load(Ordering::Relaxed),
             d2i_i2m_on_desc: self.d2i_i2m_on_desc.load(Ordering::Relaxed),
             d2i_i2m_on_desc_bytes: self.d2i_i2m_on_desc_bytes.load(Ordering::Relaxed),
+            data_phase_ns: self.data_phase_ns.load(Ordering::Relaxed),
+            image_phase_ns: self.image_phase_ns.load(Ordering::Relaxed),
+            d2i_data_land_waits: self.d2i_data_land_waits.load(Ordering::Relaxed),
+            d2i_data_land_dist_sum: self.d2i_data_land_dist_sum.load(Ordering::Relaxed),
+            d2i_cpu_fault_img_waits: self.d2i_cpu_fault_img_waits.load(Ordering::Relaxed),
+            d2i_cpu_fault_img_wait_ns: self.d2i_cpu_fault_img_wait_ns.load(Ordering::Relaxed),
+            d2i_img_write_waits: self.d2i_img_write_waits.load(Ordering::Relaxed),
+            d2i_img_write_wait_ns: self.d2i_img_write_wait_ns.load(Ordering::Relaxed),
         }
     }
 }
@@ -722,6 +738,14 @@ pub struct Vk3dPerfSnapshot {
     pub d2i_i2m_on_tex_bytes: u64,
     pub d2i_i2m_on_desc: u64,
     pub d2i_i2m_on_desc_bytes: u64,
+    pub data_phase_ns: u64,
+    pub image_phase_ns: u64,
+    pub d2i_data_land_waits: u64,
+    pub d2i_data_land_dist_sum: u64,
+    pub d2i_cpu_fault_img_waits: u64,
+    pub d2i_cpu_fault_img_wait_ns: u64,
+    pub d2i_img_write_waits: u64,
+    pub d2i_img_write_wait_ns: u64,
 }
 
 impl Vk3dPerfSnapshot {

@@ -501,6 +501,9 @@ struct CachedShaderBytecode {
     global_write_epoch: Option<u64>,
     region_write_epoch: u64,
     page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    phys_meta: Option<(u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS])>,
+    phys_ranges_cached: Vec<(u64, u64)>,
+    phys_index_wide: bool,
     has_brx: bool,
     brx_variants: Vec<CachedBrxVariant>,
 }
@@ -537,6 +540,8 @@ fn maxwell_code_has_brx(code: &[u8]) -> bool {
 #[derive(Default)]
 pub(crate) struct ShaderBytecodeCache {
     entries: FxHashMap<ShaderBytecodeCacheKey, CachedShaderBytecode>,
+    phys_index: super::image_writes::PhysChunkIndex<ShaderBytecodeCacheKey>,
+    inval_scratch: Vec<ShaderBytecodeCacheKey>,
     scratch: Vec<u8>,
 }
 
@@ -556,6 +561,76 @@ impl ShaderBytecodeCache {
             ShaderStage::Task => 6,
             ShaderStage::Mesh => 7,
         }
+    }
+
+    /// Monotonic counter bumped whenever a shader entry is inserted into `phys_index`.
+    #[inline]
+    pub(super) fn phys_insert_gen(&self) -> u64 {
+        self.phys_index.insert_gen()
+    }
+
+    /// Evicts any cached shader bytecode whose physical pages overlap `sorted_pa_len`
+    /// (`docs/architecture.md` §5.4 Rule 2). Returns `true` when at least one entry was evicted.
+    pub(super) fn invalidate_phys_ranges(
+        &mut self,
+        sorted_pa_len: &[(u64, u64)],
+        mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
+    ) -> bool {
+        if sorted_pa_len.is_empty() || self.entries.is_empty() {
+            return false;
+        }
+        let mut candidates = std::mem::take(&mut self.inval_scratch);
+        self.phys_index
+            .collect_candidates(sorted_pa_len, mask, &mut candidates);
+        if candidates.is_empty() {
+            self.inval_scratch = candidates;
+            return false;
+        }
+        candidates.sort_unstable_by_key(|k| (k.gpu_va, k.stage_tag, k.is_ampere));
+        candidates.dedup();
+        let mut to_remove = Vec::new();
+        for &key in &candidates {
+            let Some(entry) = self.entries.get(&key) else {
+                continue;
+            };
+            if let Some(em) = entry.phys_meta
+                && !super::image_writes::phys_masks_overlap(em, mask)
+            {
+                continue;
+            }
+            let hit = if !entry.page_stamps.is_empty() {
+                entry.page_stamps.iter().any(|&(pg, _)| {
+                    let pa0 = pg.get() << 12;
+                    let pa1 = pa0.saturating_add(0x1000);
+                    super::image_writes::sorted_ranges_overlap(sorted_pa_len, pa0, pa1)
+                })
+            } else if !entry.phys_ranges_cached.is_empty() {
+                entry.phys_ranges_cached.iter().any(|&(pa, len)| {
+                    super::image_writes::sorted_ranges_overlap(
+                        sorted_pa_len,
+                        pa,
+                        pa.saturating_add(len),
+                    )
+                })
+            } else {
+                true
+            };
+            if hit {
+                to_remove.push(key);
+            }
+        }
+        candidates.clear();
+        self.inval_scratch = candidates;
+        if to_remove.is_empty() {
+            return false;
+        }
+        for key in to_remove {
+            if let Some(old) = self.entries.remove(&key) {
+                self.phys_index
+                    .remove_ranges(key, &old.phys_ranges_cached, old.phys_index_wide);
+            }
+        }
+        true
     }
 
     pub(super) fn cached_meta(
@@ -579,7 +654,18 @@ impl ShaderBytecodeCache {
 
     #[cfg(test)]
     pub(super) fn forget(&mut self, gpu_va: u64) {
-        self.entries.retain(|key, _| key.gpu_va != gpu_va);
+        let keys: Vec<ShaderBytecodeCacheKey> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|k| k.gpu_va == gpu_va)
+            .collect();
+        for key in keys {
+            if let Some(old) = self.entries.remove(&key) {
+                self.phys_index
+                    .remove_ranges(key, &old.phys_ranges_cached, old.phys_index_wide);
+            }
+        }
     }
 
     /// The shader that is still in memory. One that may not be is forgotten, with its variants:
@@ -591,8 +677,11 @@ impl ShaderBytecodeCache {
         bus: &dyn GpuMemoryBus,
     ) -> Option<VerifiedShaderBytecode> {
         let found = self.find_valid(key, gpu_va, bus);
-        if found.is_none() {
-            self.entries.remove(&key);
+        if found.is_none()
+            && let Some(old) = self.entries.remove(&key)
+        {
+            self.phys_index
+                .remove_ranges(key, &old.phys_ranges_cached, old.phys_index_wide);
         }
         found
     }
@@ -706,11 +795,40 @@ impl ShaderBytecodeCache {
         if !read(bus).is_ok_and(|now| *now == *bytecode) {
             return;
         }
+        let mut phys_ranges_cached = Vec::new();
+        let phys_meta = if !page_stamps.is_empty() {
+            for &(pg, _) in page_stamps.iter() {
+                phys_ranges_cached.push((pg.get() << 12, 0x1000));
+            }
+            super::image_writes::coalesce_pa_len_ranges(&mut phys_ranges_cached);
+            Some(super::image_writes::phys_mask_for_pages(&page_stamps))
+        } else {
+            let mut tmp = Vec::new();
+            let ok = bus
+                .resolve_gpu_physical_ranges(gpu_va, len, &mut tmp)
+                .ok()
+                .filter(|()| !tmp.is_empty())
+                .is_some();
+            if ok {
+                super::image_writes::coalesce_pa_len_ranges(&mut tmp);
+                let pm = super::image_writes::phys_mask_for_ranges(&tmp);
+                phys_ranges_cached = tmp;
+                Some(pm)
+            } else {
+                None
+            }
+        };
         if self.entries.len() >= MAX_SHADER_BYTECODE_CACHE_ENTRIES
             && !self.entries.contains_key(&key)
         {
             self.entries.clear();
+            self.phys_index.clear();
         }
+        if let Some(old) = self.entries.remove(&key) {
+            self.phys_index
+                .remove_ranges(key, &old.phys_ranges_cached, old.phys_index_wide);
+        }
+        let phys_index_wide = self.phys_index.insert_ranges(key, &phys_ranges_cached);
         self.entries.insert(
             key,
             CachedShaderBytecode {
@@ -723,6 +841,9 @@ impl ShaderBytecodeCache {
                 global_write_epoch,
                 region_write_epoch,
                 page_stamps,
+                phys_meta,
+                phys_ranges_cached,
+                phys_index_wide,
                 has_brx,
                 brx_variants: Vec::new(),
             },

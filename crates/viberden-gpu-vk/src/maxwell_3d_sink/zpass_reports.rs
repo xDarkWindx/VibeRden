@@ -162,8 +162,13 @@ impl VkMaxwell3dSink {
         report: &Maxwell3dReportWrite,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        let t_data_ph = self.data.perf.start_timer();
         let prepared = self.data.prepare_zpass_report(report, bus)?;
-        self.image.finish_zpass_report(prepared, report, bus)
+        crate::maxwell_3d::Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
+        let t_img_ph = self.image.perf.start_timer();
+        let res = self.image.finish_zpass_report(prepared, report, bus);
+        crate::maxwell_3d::Vk3dPerfAtomics::add_ns_opt(&self.image.perf.image_phase_ns, t_img_ph);
+        res
     }
 }
 

@@ -686,7 +686,7 @@ impl TicDecodedData {
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
             mip_regions: Arc::from([]),
             guest_footprint: len as u64,
-            guest_ranges: Arc::from([]),
+            guest_ranges: empty_gpu_va_ranges(),
             content_id: 0,
             pixels: Arc::from(vec![0u8; len]),
             astc_gpu_block_dims: None,
@@ -1295,7 +1295,7 @@ pub(crate) fn decode_tic_metadata_only(
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
         mip_regions: Arc::from([]),
         guest_footprint: 0,
-        guest_ranges: Arc::from([]),
+        guest_ranges: empty_gpu_va_ranges(),
         content_id: 0,
         pixels: Arc::from([]),
         astc_gpu_block_dims: None,
@@ -1681,6 +1681,13 @@ pub(super) fn compute_tic_cache_footprint(tic: &TicDescriptor) -> Option<u64> {
     }
 }
 
+#[inline]
+pub(crate) fn empty_gpu_va_ranges() -> Arc<[viberden_gpu_core::GpuVAddrRange]> {
+    static EMPTY_GUEST_RANGES: std::sync::OnceLock<Arc<[viberden_gpu_core::GpuVAddrRange]>> =
+        std::sync::OnceLock::new();
+    Arc::clone(EMPTY_GUEST_RANGES.get_or_init(|| Arc::from([])))
+}
+
 pub(super) fn make_null_decoded_texture_2d(
     stage: ShaderStage,
     slot: u32,
@@ -1690,8 +1697,6 @@ pub(super) fn make_null_decoded_texture_2d(
     static NULL_PIXELS_1: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
     static NULL_PIXELS_6: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
     static NULL_MIP_REGIONS: std::sync::OnceLock<Arc<[Maxwell3dMipCopyRegion]>> =
-        std::sync::OnceLock::new();
-    static EMPTY_GUEST_RANGES: std::sync::OnceLock<Arc<[viberden_gpu_core::GpuVAddrRange]>> =
         std::sync::OnceLock::new();
     let target = target.on_sample_grid();
     let (array_layers, pixels) = match target {
@@ -1715,7 +1720,7 @@ pub(super) fn make_null_decoded_texture_2d(
             buffer_image_height: 0,
         }])
     }));
-    let guest_ranges = Arc::clone(EMPTY_GUEST_RANGES.get_or_init(|| Arc::from([])));
+    let guest_ranges = empty_gpu_va_ranges();
     DecodedTexture2d {
         stage,
         slot,

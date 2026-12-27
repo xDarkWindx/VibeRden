@@ -12,6 +12,7 @@ use viberden_policy::GpuResidencyMode;
 use viberden_shader::{ShaderStage, TexTarget};
 
 use super::VkMaxwell3dSink;
+use crate::maxwell_3d::Vk3dPerfAtomics;
 use super::data_stage::PreparedComputeData;
 use super::hand_over::{HandedOver, NextSurface, drawn_snapshot};
 use super::image_stage::{ImageStage, RecycledComputeScratch};
@@ -265,10 +266,13 @@ impl VkMaxwell3dSink {
             }
         };
         compute_sink.sync_caps_from_3d(self.data.translate_config.device_caps, synced_cl);
+        let t_data_ph = self.data.perf.start_timer();
         let prepared = self
             .data
             .prepare_resident_compute_data(snapshot, compute_sink, bus)?;
+        Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
         let mut recycled = RecycledComputeScratch::default();
+        let t_img_ph = self.image.perf.start_timer();
         let res = self.image.finish_resident_compute_images(
             prepared,
             snapshot,
@@ -276,6 +280,7 @@ impl VkMaxwell3dSink {
             &mut recycled,
             bus,
         );
+        Vk3dPerfAtomics::add_ns_opt(&self.image.perf.image_phase_ns, t_img_ph);
         self.data.recycle_compute_scratch(&mut recycled);
         if res.is_ok() && self.image.last_vk_error.is_none() {
             self.data.last_vk_error = None;
@@ -407,11 +412,12 @@ impl ImageStage {
         &mut self,
         mut prepared: PreparedComputeData,
         snapshot: &viberden_gpu_core::KeplerComputeDispatchSnapshot,
-        compute_sink: &mut crate::kepler_compute_sink::VkKeplerComputeSink,
+        compute_sink: &mut impl crate::kepler_compute_sink::ComputeImageHost,
         recycled: &mut RecycledComputeScratch,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
         let op_seq = prepared.op_seq;
+        self.sync_device_local_bytes();
         let target = prepared.target;
         let mut pending_buffer_updates = Some((
             std::mem::take(&mut prepared.ssbo_updates),
@@ -449,7 +455,7 @@ impl ImageStage {
         &mut self,
         prepared: PreparedComputeData,
         snapshot: &viberden_gpu_core::KeplerComputeDispatchSnapshot,
-        compute_sink: &mut crate::kepler_compute_sink::VkKeplerComputeSink,
+        compute_sink: &mut impl crate::kepler_compute_sink::ComputeImageHost,
         pending_buffer_updates: &mut Option<(
             Vec<crate::maxwell_3d::ResidentSsboUpdate>,
             Vec<EarlyCopy>,

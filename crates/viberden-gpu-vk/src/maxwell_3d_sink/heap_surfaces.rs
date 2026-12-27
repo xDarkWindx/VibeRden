@@ -292,7 +292,7 @@ impl CachedBindlessHeapState {
         for surface in surfaces.iter().filter(|surface| !surface.dirty_on_gpu) {
             if self.is_under_a_texture(surface) {
                 follows = true;
-                if self.followed_clean_keys.len() < 128 {
+                if self.followed_clean_keys.len() < 512 {
                     self.followed_clean_keys.push(surface.key.clone());
                 } else {
                     overflow_keys = true;

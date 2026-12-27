@@ -8,8 +8,7 @@ use std::sync::{Arc, mpsc};
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
 use viberden_gpu_core::maxwell::{
-    GpuExecError, GpuMemoryBus, Maxwell3dDescriptorPool, Maxwell3dDrawSnapshot,
-    Maxwell3dRenderTarget,
+    GpuExecError, GpuMemoryBus, Maxwell3dDescriptorPool, Maxwell3dRenderTarget,
 };
 use viberden_hw_spec::maxwell::{
     MaxwellRtFormat, MsaaMode, TextureType, TicDescriptor, TscDescriptor,
@@ -25,7 +24,6 @@ use super::bindless_heap::{
     fetch_bindless_heap, finalize_heap_decoded_tex, flush_heap_decode_batch, heap_tic_target,
     try_build_heap_mip_chain_candidate,
 };
-use super::cbufs::stage_const_buffers;
 use super::exact_draw::{ValidatedDrawContext, span_to_gpu_range};
 use super::hand_over::NextSurface;
 use super::heap_candidates::HeapCandidates;
@@ -38,7 +36,6 @@ use super::ssbos::{
     FetchedDrawSsbos, for_each_changed_byte_span, trim_greedy_draw_ssbos_against_non_ssbos,
 };
 use super::stage_memory::{MappedMemory, MappingCounts, MappingEpochs};
-use super::state::{first_stage, resolve_draw_rasterizer_and_bias};
 use super::storage_images::{
     ResidentStorageImageAcc, check_cross_class_storage_image_aliases_with_extra_tex,
     fetch_stage_graphics_storage_images_resident, write_storage_image_readbacks_to_bus_gob_swap,
@@ -520,7 +517,7 @@ impl ImageStage {
     )]
     pub(super) fn resident_draw(
         &mut self,
-        cmd: &Maxwell3dDrawSnapshot,
+        cmd: &super::data_stage::PreparedDrawImageCmd,
         ctx: &ValidatedDrawContext,
         topology: Maxwell3dTopology,
         viewport: Maxwell3dViewport,
@@ -541,6 +538,7 @@ impl ImageStage {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let op_seq = geom.op_seq;
+        self.sync_device_local_bytes();
         let fallback_target = self.compute_dummy_target;
         let mut pending_buffer_updates = Some((
             std::mem::take(&mut geom.ssbo_updates),
@@ -591,17 +589,17 @@ impl ImageStage {
     #[inline(always)]
     fn resident_draw_inner(
         &mut self,
-        cmd: &Maxwell3dDrawSnapshot,
+        cmd: &super::data_stage::PreparedDrawImageCmd,
         ctx: &ValidatedDrawContext,
         topology: Maxwell3dTopology,
         viewport: Maxwell3dViewport,
         scissor: Maxwell3dScissor,
         depth_state: DepthState,
         inputs: ResidentDrawInputs,
-        lower_left_frag_coord_height_bits: Option<u32>,
-        fixed_point_size_bits: Option<u32>,
-        invert_point_coord_y: bool,
-        alpha_test: Option<viberden_shader::AlphaTestConfig>,
+        _lower_left_frag_coord_height_bits: Option<u32>,
+        _fixed_point_size_bits: Option<u32>,
+        _invert_point_coord_y: bool,
+        _alpha_test: Option<viberden_shader::AlphaTestConfig>,
         mut cbufs: Vec<(ShaderStage, u32, CbufData)>,
         mut fetched_ssbos: FetchedDrawSsbos,
         geom: super::data_stage::PreparedDrawGeometry,
@@ -622,7 +620,7 @@ impl ImageStage {
             cached_max_index,
             mut vertex_buffers,
             mut resident_vbs,
-            host_restart,
+            host_restart: _,
             tex_handles,
             op_seq,
             mut work_seqs,
@@ -853,11 +851,11 @@ impl ImageStage {
             || !fs_tr_ref.resources.storage_images.is_empty()
             || opt_stages_ref.is_some_and(OptionalDrawStages::has_storage_images)
         {
-            let root_tables = cmd.native_root_tables.as_deref();
+            let root_tables = cmd.native_root_tables();
             fetch_stage_graphics_storage_images_resident(
-                first_stage(cmd),
+                cmd.first_stage,
                 &vs_tr_ref.resources.storage_images,
-                &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
+                cmd.stage_const_buffers(BIND_GROUP_STAGE_VERTEX),
                 root_tables,
                 cmd.bindless_texture_cb_slot,
                 cmd.tic_pool,
@@ -876,7 +874,7 @@ impl ImageStage {
                     fetch_stage_graphics_storage_images_resident(
                         stage,
                         &tr.resources.storage_images,
-                        stage_const_buffers(cmd, bg_stage),
+                        cmd.stage_const_buffers(bg_stage),
                         root_tables,
                         cmd.bindless_texture_cb_slot,
                         cmd.tic_pool,
@@ -895,7 +893,7 @@ impl ImageStage {
             fetch_stage_graphics_storage_images_resident(
                 ShaderStage::Fragment,
                 &fs_tr_ref.resources.storage_images,
-                &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
+                cmd.stage_const_buffers(BIND_GROUP_STAGE_FRAGMENT),
                 root_tables,
                 cmd.bindless_texture_cb_slot,
                 cmd.tic_pool,
@@ -991,7 +989,7 @@ impl ImageStage {
             perf: Some(&self.perf),
         };
         let t_tex = self.perf.start_timer();
-        let root_tables = cmd.native_root_tables.as_deref();
+        let root_tables = cmd.native_root_tables();
         let cur_global_tex = bus.global_write_epoch();
         let cur_non_inline_tex = bus.non_inline_write_epoch();
         let cur_inline_seq_tex = self.image_inline_page_epochs.seq();
@@ -1032,10 +1030,10 @@ impl ImageStage {
                 &mut vs_bank,
                 vs_bank_memo,
                 vs_bank_seen,
-                first_stage(cmd),
+                cmd.first_stage,
                 &vs_tr_ref.resources.textures_2d,
                 vs_key_ref,
-                &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
+                cmd.stage_const_buffers(BIND_GROUP_STAGE_VERTEX),
                 tex_handles.vs.as_slice(),
             ),
             (
@@ -1045,7 +1043,7 @@ impl ImageStage {
                 ShaderStage::Fragment,
                 &fs_tr_ref.resources.textures_2d,
                 fs_key_ref,
-                &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
+                cmd.stage_const_buffers(BIND_GROUP_STAGE_FRAGMENT),
                 tex_handles.fs.as_slice(),
             ),
         ] {
@@ -1944,13 +1942,13 @@ impl ImageStage {
                         })
                         .collect();
                     let (vs_u, fs_u) =
-                        compute_unnormalized_tex_masks(&stripped_norm, first_stage(cmd));
+                        compute_unnormalized_tex_masks(&stripped_norm, cmd.first_stage);
                     let (vs_ui, vs_si, fs_ui, fs_si) =
-                        compute_integer_tex_masks(&stripped_norm, first_stage(cmd));
+                        compute_integer_tex_masks(&stripped_norm, cmd.first_stage);
                     let (vs_sb, _, _, _, fs_sb) =
-                        compute_sampled_buffer_tex_masks(&stripped_norm, first_stage(cmd));
+                        compute_sampled_buffer_tex_masks(&stripped_norm, cmd.first_stage);
                     let (unnorm_mask, uint_mask, sint_mask, sampled_buffer_mask) =
-                        if stage == first_stage(cmd) {
+                        if stage == cmd.first_stage {
                             (vs_u, vs_ui, vs_si, vs_sb)
                         } else {
                             (fs_u, fs_ui, fs_si, fs_sb)
@@ -2178,6 +2176,7 @@ impl ImageStage {
                     };
                     if let Some(mh) = stage_memo_hash
                         && !has_guest_levels
+                        && !bus.was_undo_reverted()
                     {
                         if bank_memo.len() >= 32_768 && !bank_memo.contains_key(&mh) {
                             bank_memo.retain(|_, v| {
@@ -2206,7 +2205,7 @@ impl ImageStage {
                 let fetched_opt = fetch_maxwell_textures_2d_inner_diag(
                     stage,
                     &tr.resources.textures_2d,
-                    stage_const_buffers(cmd, bg_stage),
+                    cmd.stage_const_buffers(bg_stage),
                     root_tables,
                     cmd.bindless_texture_cb_slot,
                     ctx.via_header_index,
@@ -2807,6 +2806,13 @@ impl ImageStage {
                         if let Some(tx) = heap_preload_tx {
                             self.pending_async.flush_with_tx(tx)?;
                         }
+                        let draw_pinned_cids: Vec<u64> = [&vs_bank.textures, &fs_bank.textures]
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|b| b.iter())
+                            .chain(normal_textures.iter())
+                            .filter_map(|t| (t.content_id != 0).then_some(t.content_id))
+                            .collect();
                         let fetch = fetch_bindless_heap(
                             cmd.tic_pool,
                             cmd.tsc_pool,
@@ -2817,6 +2823,7 @@ impl ImageStage {
                             Some(&mut self.scratch_buffers),
                             Some(&mut res_tex_ctx),
                             heap_preload_tx.map(|tx| (tx, &target)),
+                            &draw_pinned_cids,
                         )?;
                         let tex_count = u64::try_from(
                             fetch.textures.len().saturating_add(fetch.resident.len()),
@@ -2914,6 +2921,13 @@ impl ImageStage {
                     if let Some(tx) = heap_preload_tx {
                         self.pending_async.flush_with_tx(tx)?;
                     }
+                    let draw_pinned_cids: Vec<u64> = [&vs_bank.textures, &fs_bank.textures]
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|b| b.iter())
+                        .chain(normal_textures.iter())
+                        .filter_map(|t| (t.content_id != 0).then_some(t.content_id))
+                        .collect();
                     let mut fetch = fetch_bindless_heap(
                         cmd.tic_pool,
                         cmd.tsc_pool,
@@ -2924,6 +2938,7 @@ impl ImageStage {
                         Some(&mut self.scratch_buffers),
                         Some(&mut res_tex_ctx),
                         heap_preload_tx.map(|tx| (tx, &target)),
+                        &draw_pinned_cids,
                     )?;
                     let tex_count =
                         u64::try_from(fetch.textures.len().saturating_add(fetch.resident.len()))
@@ -3182,7 +3197,11 @@ impl ImageStage {
                                     .unwrap_or(u64::MAX),
                                 Ordering::Relaxed,
                             );
-                            self.cached_bindless_heap = Some(cached_state);
+                            if !bus.was_undo_reverted() {
+                                self.cached_bindless_heap = Some(cached_state);
+                            } else {
+                                self.cached_bindless_heap = None;
+                            }
                         } else {
                             self.cached_bindless_heap = None;
                         }
@@ -3268,22 +3287,17 @@ impl ImageStage {
                 base_rasterizer_state,
                 depth_bias,
                 ..
+            }
+            | ResidentDrawInputs::Owned {
+                base_rasterizer_state,
+                depth_bias,
+                ..
             } => (*base_rasterizer_state, *depth_bias),
-            ResidentDrawInputs::Owned { .. } => resolve_draw_rasterizer_and_bias(
-                cmd,
-                topology,
-                &ctx.rasterizer_state,
-                fixed_point_size_bits,
-                invert_point_coord_y,
-                alpha_test,
-                lower_left_frag_coord_height_bits,
-                host_restart,
-            )?,
         };
         let (mut vs_unnorm, mut fs_unnorm) = if normal_textures.is_empty() {
             (vs_bank.unnorm_mask, fs_bank.unnorm_mask)
         } else {
-            let (vu, fu) = compute_unnormalized_tex_masks(&normal_textures, first_stage(cmd));
+            let (vu, fu) = compute_unnormalized_tex_masks(&normal_textures, cmd.first_stage);
             (vu | vs_bank.unnorm_mask, fu | fs_bank.unnorm_mask)
         };
         let (mut vs_unsigned_tex, mut vs_signed_tex, mut fs_unsigned_tex, mut fs_signed_tex) =
@@ -3296,7 +3310,7 @@ impl ImageStage {
                 )
             } else {
                 let (vui, vsi, fui, fsi) =
-                    compute_integer_tex_masks(&normal_textures, first_stage(cmd));
+                    compute_integer_tex_masks(&normal_textures, cmd.first_stage);
                 (
                     vui | vs_bank.uint_mask,
                     vsi | vs_bank.sint_mask,
@@ -3309,7 +3323,7 @@ impl ImageStage {
                 let bit = 1u128 << binding.slot;
                 if !*normalized_coords {
                     match binding.stage {
-                        s if s == first_stage(cmd) => vs_unnorm |= bit,
+                        s if s == cmd.first_stage => vs_unnorm |= bit,
                         ShaderStage::Fragment => fs_unnorm |= bit,
                         _ => {}
                     }
@@ -3327,13 +3341,13 @@ impl ImageStage {
                 };
                 if is_uint_vk_format(vk_fmt) || aspect == vk::ImageAspectFlags::STENCIL {
                     match binding.stage {
-                        s if s == first_stage(cmd) => vs_unsigned_tex |= bit,
+                        s if s == cmd.first_stage => vs_unsigned_tex |= bit,
                         ShaderStage::Fragment => fs_unsigned_tex |= bit,
                         _ => {}
                     }
                 } else if is_sint_vk_format(vk_fmt) {
                     match binding.stage {
-                        s if s == first_stage(cmd) => vs_signed_tex |= bit,
+                        s if s == cmd.first_stage => vs_signed_tex |= bit,
                         ShaderStage::Fragment => fs_signed_tex |= bit,
                         _ => {}
                     }
@@ -3350,7 +3364,7 @@ impl ImageStage {
             )
         } else {
             let (vs, tcs, tes, gs, fs) =
-                compute_sampled_buffer_tex_masks(&normal_textures, first_stage(cmd));
+                compute_sampled_buffer_tex_masks(&normal_textures, cmd.first_stage);
             (
                 vs | vs_bank.sampled_buffer_mask,
                 tcs,
@@ -3708,6 +3722,7 @@ impl ImageStage {
                 fs: (ref v_fs_key, ref v_fs_tr, ref v_fs_bc, _),
                 opt_stages: ref v_opt_stages,
                 vertex_layout: ref v_vlayout,
+                ..
             } = inputs
             else {
                 return Err(GpuExecError::InvalidSurface(
@@ -3925,6 +3940,7 @@ impl ImageStage {
                     fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
                     opt_stages,
                     mut vertex_layout,
+                    ..
                 } => {
                     let (tcs_bc, tes_bc, gs_bc) = opt_stages
                         .as_ref()
@@ -4030,6 +4046,7 @@ impl ImageStage {
                     fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
                     opt_stages,
                     vertex_layout,
+                    ..
                 } => {
                     let (tcs_bc, tes_bc, gs_bc) = opt_stages
                         .as_ref()
@@ -4581,7 +4598,7 @@ impl ImageStage {
                 normalized_coords: *normalized_coords,
                 sample_grid: rtex.sample_grid,
                 guest_range: None,
-                guest_ranges: Arc::from([]),
+                guest_ranges: super::tic::empty_gpu_va_ranges(),
                 content_id: 0,
                 pixels: Arc::from(primary_bytes),
                 astc_gpu_block_dims: None,

@@ -345,7 +345,7 @@ impl DataStage {
         let write_seq = self.next_work_seq();
         let mut segments: Vec<(u64, u64, u64)> = Vec::new();
         for &(start, end) in &missing {
-            let Ok(phys) = self.phys_range_cache.resolve(
+            let Ok(phys) = self.phys_range_cache.resolve_slice(
                 GpuVAddr::new(entry_base.saturating_add(start)),
                 ByteLen::new(end.saturating_sub(start)),
                 bus,

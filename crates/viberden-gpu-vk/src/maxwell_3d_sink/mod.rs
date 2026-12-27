@@ -16,6 +16,7 @@ mod clear;
 mod compute;
 mod compute_ssbos;
 mod cpu_copies;
+mod data_image_split;
 mod data_stage;
 mod descriptor_cache;
 mod dirty_records;
@@ -29,6 +30,7 @@ mod heap_candidates;
 mod heap_places;
 mod heap_surfaces;
 mod image_stage;
+mod image_writes;
 mod landings;
 mod lands_in_flight;
 mod left_out;
@@ -54,6 +56,7 @@ mod texture_watch;
 mod textures;
 mod tic;
 mod translate;
+mod undo_journal;
 mod worker;
 mod written_ssbos;
 mod zpass_reports;
@@ -101,12 +104,17 @@ pub(crate) use exact_draw::span_to_gpu_range;
 use geometry::GeomBufferCache;
 use image_stage::ImageStage;
 pub use cbufs::CbufCacheDiag;
-pub use dirty_ssbo::ZPassNarrowReason;
+pub use data_image_split::{ImageOp, SplitDataStage, SplitImageStage};
+pub use dirty_ssbo::{
+    DataOpSeqGuard, ImageOpSeqGuard, ZPassNarrowReason, enter_data_op_seq, enter_image_op_seq,
+};
 pub use handles::{
     CPU_READ, EarlySsboBatchLandCallback, EarlySsboLandCallback, EarlySsboLandItem,
     EarlySsboLandSpans, LandedSsbo, LandedSsbos, QueuedFrame, ResidentLandCommitFn,
     ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
+pub use image_writes::{ImageWritesInFlight, SharedImageWrites};
+pub use undo_journal::{UndoJournal, UndoJournalDiag};
 pub(crate) use landings::{BufferLandings, ImageLandings};
 use mesh_programs::MeshProgramCache;
 use ranges::PhysRangeCache;
@@ -333,6 +341,9 @@ impl VkMaxwell3dSink {
         let early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboBatchLandCallback>>>> =
             Arc::new(Mutex::new(None));
         let has_early_ssbo_lander = Arc::new(AtomicBool::new(false));
+        let undo_journal = Arc::new(Mutex::new(None));
+        let images_op_progress = Arc::new(Mutex::new(None));
+        let last_sent_image_op = Arc::new(Mutex::new(None));
         let resident_rt_landings = Arc::new(AtomicU64::new(0));
         let copies_early = config.policies.readback_eager_mode() == ReadbackEagerMode::History;
         let cpu_copies = Arc::new(CpuCopies::new(copies_early));
@@ -347,6 +358,9 @@ impl VkMaxwell3dSink {
             turing_gob_swap,
             perf: Arc::clone(&perf),
             cpu_copies: Arc::clone(&cpu_copies),
+            undo_journal: Arc::clone(&undo_journal),
+            images_op_progress: Arc::clone(&images_op_progress),
+            last_sent_image_op,
         };
         let preamble_arc_pool =
             Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_PREAMBLE_ARCS)));
@@ -365,6 +379,8 @@ impl VkMaxwell3dSink {
             config: config.clone(),
             translate_config,
             device_caps_synced: false,
+            last_device_local_bytes: u64::MAX,
+            rt_alias_valid_cache: Vec::with_capacity(8),
             linear_clear_fill_enabled,
             ssbo_probed_bytes: 0,
             ssbo_alias_rejects: Arc::clone(&ssbo_alias_rejects),
@@ -1198,47 +1214,10 @@ impl VkMaxwell3dSink {
     /// The worker takes everything the GPU wrote and did not land yet with it, sample counters
     /// included, so the sink refuses work from here on instead of starting another one.
     pub fn shutdown_worker(&mut self) {
-        self.image.shut_down = true;
-        *self
-            .image
-            .worker_tx_shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        self.image.cached_mirror_epoch = 0;
-        self.image.last_pre_land_mirror_epoch = 0;
-        self.image.last_pre_land_topology_epoch = 0;
-        self.image.last_pre_land_land_epoch = 0;
-        self.image.pre_land_under_budget = false;
-        self.image.pre_land_clean_keys.clear();
-        self.image.has_optimistic_snapshots = false;
-        self.image.mirror = SurfaceMirror::default();
-        self.image.cached_bindless_heap = None;
-        self.image.last_rt_zeta = None;
-        self.image.rt_zeta_memo.clear();
-        self.image.stage_tex_bank_memo[0].clear();
-        self.image.stage_tex_bank_memo[1].clear();
         self.data.draw_shaders_cache.clear();
         self.data.draw_preambles = ByDrawState::default();
         self.data.zpass_reports.on_worker_reset();
-        self.image.selected_zpass_counter = None;
-        if let Some(mut verify_sink) = self.image.verify_blit_sink.take() {
-            let _ = verify_sink.finish();
-        }
-        self.image.dirty_surfaces.publish(None);
-        if let Some(mut worker) = self.image.worker.take() {
-            let _ = self.image.pending_async.flush_with_tx(&worker.tx);
-            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            if worker
-                .tx
-                .send(WorkerMsg::Shutdown { reply: reply_tx })
-                .is_ok()
-            {
-                let _ = reply_rx.recv();
-            }
-            if let Some(handle) = worker.join.take() {
-                let _ = handle.join();
-            }
-        }
+        self.image.shutdown_worker();
     }
 
     /// Returns cumulative bytes conservatively marked dirty by `ReadWrite` SSBO readbacks (`#241`).
@@ -1479,12 +1458,6 @@ impl VkMaxwell3dSink {
             let _ = handle.join();
         }
         report
-    }
-}
-
-impl Drop for VkMaxwell3dSink {
-    fn drop(&mut self) {
-        self.shutdown_worker();
     }
 }
 

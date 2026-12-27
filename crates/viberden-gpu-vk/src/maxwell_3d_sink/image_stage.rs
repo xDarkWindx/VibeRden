@@ -422,6 +422,17 @@ impl ImageStage {
         Ok(())
     }
 
+    /// Synchronizes `texture_cache`'s budget once the worker has reported `device_local_bytes`.
+    pub(super) fn sync_device_local_bytes(&mut self) -> u64 {
+        let device_local_bytes = self.device_local_bytes.load(Ordering::Acquire);
+        if device_local_bytes != self.last_device_local_bytes {
+            self.last_device_local_bytes = device_local_bytes;
+            self.texture_cache
+                .set_device_local_bytes(device_local_bytes);
+        }
+        device_local_bytes
+    }
+
     /// Synchronizes `ImageStage`'s device capabilities and compute limits from the worker session.
     /// Returns the synced `(ShaderDeviceCaps, Option<ComputeDeviceLimits>)` when newly fetched.
     pub(super) fn sync_image_caps(
@@ -429,6 +440,7 @@ impl ImageStage {
         target: &ActiveSessionKey,
     ) -> Result<Option<(ShaderDeviceCaps, Option<ComputeDeviceLimits>)>, GpuExecError> {
         if self.device_caps_synced {
+            self.sync_device_local_bytes();
             return Ok(None);
         }
         let maybe_caps = self
@@ -463,6 +475,7 @@ impl ImageStage {
             self.cached_compute_limits = Some(cl);
         }
         self.device_caps_synced = true;
+        self.sync_device_local_bytes();
         Ok(Some((caps, compute_limits)))
     }
 
@@ -527,6 +540,8 @@ impl ImageStage {
             let worker_early_ssbo_lander = Arc::clone(&self.early_ssbo_lander);
             let worker_cpu_copies = Arc::clone(&self.cpu_copies);
             let worker_has_early_ssbo_lander = Arc::clone(&self.has_early_ssbo_lander);
+            let worker_undo_journal = Arc::clone(&self.cached_land_handle.undo_journal);
+            let worker_images_op_progress = Arc::clone(&self.cached_land_handle.images_op_progress);
             let worker_swapchain_stats = Arc::clone(&self.swapchain_stats);
             let worker_queued_frames = Arc::clone(&self.queued_frames);
             let worker_perf = Arc::clone(&self.perf);
@@ -581,6 +596,8 @@ impl ImageStage {
                         early_ssbo_lander: worker_early_ssbo_lander,
                         cpu_copies: worker_cpu_copies,
                         has_early_ssbo_lander: worker_has_early_ssbo_lander,
+                        undo_journal: worker_undo_journal,
+                        images_op_progress: worker_images_op_progress,
                         swapchain_stats: worker_swapchain_stats,
                         queued_frames: worker_queued_frames,
                         waiting_captures: VecDeque::new(),
@@ -639,5 +656,51 @@ impl ImageStage {
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
         self.finish_worker_reply(reply_rx.recv())
+    }
+
+    pub(super) fn shutdown_worker(&mut self) {
+        self.shut_down = true;
+        *self
+            .worker_tx_shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.cached_mirror_epoch = 0;
+        self.last_pre_land_mirror_epoch = 0;
+        self.last_pre_land_topology_epoch = 0;
+        self.last_pre_land_land_epoch = 0;
+        self.pre_land_under_budget = false;
+        self.pre_land_clean_keys.clear();
+        self.has_optimistic_snapshots = false;
+        self.mirror = SurfaceMirror::default();
+        self.cached_bindless_heap = None;
+        self.last_rt_zeta = None;
+        self.rt_zeta_memo.clear();
+        self.stage_tex_bank_memo[0].clear();
+        self.stage_tex_bank_memo[1].clear();
+        self.selected_zpass_counter = None;
+        if let Some(mut verify_sink) = self.verify_blit_sink.take() {
+            let _ = verify_sink.finish();
+        }
+        self.dirty_surfaces.publish(None);
+        if let Some(mut worker) = self.worker.take() {
+            let _ = self.pending_async.flush_with_tx(&worker.tx);
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if worker
+                .tx
+                .send(WorkerMsg::Shutdown { reply: reply_tx })
+                .is_ok()
+            {
+                let _ = reply_rx.recv();
+            }
+            if let Some(handle) = worker.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for ImageStage {
+    fn drop(&mut self) {
+        self.shutdown_worker();
     }
 }

@@ -761,6 +761,7 @@ pub(super) fn fetch_bindless_heap(
     mut scratch: Option<&mut DrawScratchBuffers>,
     mut resident_ctx: Option<&mut ResidentTexLookupCtx<'_>>,
     preload_target: Option<(&SyncSender<WorkerMsg>, &ActiveSessionKey)>,
+    extra_pinned_cids: &[u64],
 ) -> Result<BindlessHeapFetch, GpuExecError> {
     const PRELOAD_BATCH_COUNT: usize = 64;
     const PRELOAD_BATCH_BYTES: usize = 48 * 1024 * 1024;
@@ -772,6 +773,9 @@ pub(super) fn fetch_bindless_heap(
         && let Some(c) = cache.as_deref_mut()
     {
         c.clear_pinned_content_ids();
+        for &cid in extra_pinned_cids {
+            c.pin_content_id(cid);
+        }
     }
     let mut preload_batch: Vec<DecodedTexture2d> = Vec::new();
     let mut preload_bytes: usize = 0;
@@ -1964,6 +1968,37 @@ impl CachedBindlessHeapState {
             } else {
                 false
             }
+        } else if !mapping_changed
+            && is_unarmed_known
+            && !self.unarmed_watch_regions_dirty
+            && self.global_write_epoch.is_some()
+            && cur_global == self.global_write_epoch
+            && (self.watched_ranges.is_empty()
+                || (self.watched_armed_epoch.is_some() && cur_armed == self.watched_armed_epoch))
+            && (header_pool.address.get() == 0
+                || (self.tic_page_stamps.is_empty()
+                    && submit_seq != 0
+                    && self.tic_checked_submit_seq == submit_seq
+                    && self.tic_checked_global == cur_global)
+                || (self.tic_armed_epoch.is_some()
+                    && cur_armed == self.tic_armed_epoch
+                    && (self.tic_unarmed_pages.is_empty()
+                        || (submit_seq != 0
+                            && self.tic_checked_submit_seq == submit_seq
+                            && self.tic_checked_global == cur_global))))
+            && (sampler_pool.address.get() == 0
+                || (self.tsc_page_stamps.is_empty()
+                    && submit_seq != 0
+                    && self.tsc_checked_submit_seq == submit_seq
+                    && self.tsc_checked_global == cur_global)
+                || (self.tsc_armed_epoch.is_some()
+                    && cur_armed == self.tsc_armed_epoch
+                    && (self.tsc_unarmed_pages.is_empty()
+                        || (submit_seq != 0
+                            && self.tsc_checked_submit_seq == submit_seq
+                            && self.tsc_checked_global == cur_global))))
+        {
+            true
         } else {
             // Even if the TIC/TSC pool or a watched slot is unarmed, when write epochs (ignoring
             // disjoint inline cbuf writes) plus armed watches are unchanged, nothing static changed.
@@ -2112,10 +2147,26 @@ impl CachedBindlessHeapState {
             && self.land_epoch == land_epoch
             && (!self.follows_mirror || self.mirror_epoch == mirror_epoch)
             && general_feedback
-            && dirty_deferred_ok
         {
-            self.last_drawn.clear();
-            return HeapCacheOutcome::HitNone;
+            if dirty_deferred_ok {
+                self.last_drawn.clear();
+                return HeapCacheOutcome::HitNone;
+            }
+            let rematched = self.no_rematched_slots();
+            let bindings = self.owed_bindings(&rematched, active_write_ranges);
+            if bindings.is_empty()
+                && (!self.dirty_crop_slots.is_empty() || !self.dirty_mip_chain_slots.is_empty())
+            {
+                self.deferred_dirty_writes.clear();
+                self.deferred_dirty_writes
+                    .extend_from_slice(active_write_ranges);
+                return HeapCacheOutcome::HitNone;
+            }
+            self.deferred_dirty_writes.clear();
+            if bindings.is_empty() {
+                return HeapCacheOutcome::HitNone;
+            }
+            return HeapCacheOutcome::HitResidentOnly(bindings);
         }
         let writes_seen = WritesSeen::now(bus);
         let mut inval_gpu_vas: Vec<(u64, u64)> = Vec::new();

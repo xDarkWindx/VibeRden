@@ -420,9 +420,9 @@ pub(super) fn fetch_stage_graphics_storage_images_resident(
             let mut all_phys: Vec<(u64, u64)> = Vec::new();
             let mut phys_ok = !layout.slice_ranges.is_empty();
             for &sr in &layout.slice_ranges {
-                match phys_range_cache.resolve(sr.gpu_va(), sr.len(), bus) {
+                match phys_range_cache.resolve_slice(sr.gpu_va(), sr.len(), bus) {
                     Ok(pr) if !pr.is_empty() => {
-                        all_phys.extend_from_slice(&pr);
+                        all_phys.extend_from_slice(pr);
                         layer_phys_ranges.push(pr.to_vec());
                     }
                     _ => {

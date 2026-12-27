@@ -633,7 +633,7 @@ pub struct CbufCacheDiag {
     pub unarm_eq_blocked: u64,
 }
 
-const CBUF_SLAB_CAPACITY: usize = 16_384;
+const CBUF_SLAB_CAPACITY: usize = 65_536;
 
 pub(crate) struct CbufReadCache {
     /// Reads past the range of a uniform descriptor give zero (`robustBufferAccess2`).
@@ -662,6 +662,8 @@ pub(crate) struct CbufReadCache {
     pub(super) shared_arc_pool: Option<CbufArcPool>,
     pub(super) local_arc_pool: FxHashMap<usize, Vec<Arc<[u8]>>>,
     pub(super) local_arc_count: usize,
+    pub(super) phys_index: super::image_writes::PhysChunkIndex<u32>,
+    pub(super) inval_scratch: Vec<u32>,
     pub(super) diag: CbufCacheDiag,
 }
 
@@ -686,6 +688,8 @@ impl Default for CbufReadCache {
             shared_arc_pool: None,
             local_arc_pool: FxHashMap::default(),
             local_arc_count: 0,
+            phys_index: super::image_writes::PhysChunkIndex::new(),
+            inval_scratch: Vec::new(),
             diag: CbufCacheDiag::default(),
         }
     }
@@ -711,6 +715,7 @@ pub(super) struct CbufCacheEntry {
     armed_invalidation_epoch: Option<u64>,
     armed_region_epoch: Option<u64>,
     page_stamps: Option<Arc<[(PageIndex, ContentEpoch)]>>,
+    phys_index_wide: bool,
     gmmu_mapping_gen: u64,
     host_mapping_epoch: Option<u64>,
     submit_seq: u64,
@@ -868,6 +873,184 @@ impl CbufEpochSnapshot {
 }
 
 impl CbufReadCache {
+    /// Monotonic counter bumped whenever a slot is inserted or re-indexed in `phys_index`.
+    #[inline]
+    pub(super) fn phys_insert_gen(&self) -> u64 {
+        self.phys_index.insert_gen()
+    }
+
+    fn index_cbuf_slot(
+        phys_index: &mut super::image_writes::PhysChunkIndex<u32>,
+        idx: usize,
+        entry: &mut CbufCacheEntry,
+    ) {
+        let Ok(k) = u32::try_from(idx) else {
+            return;
+        };
+        match &entry.phys_map {
+            CbufPhysMapping::Single { phys, len } => {
+                entry.phys_index_wide = phys_index.insert_ranges(k, &[(*phys, *len as u64)]);
+            }
+            CbufPhysMapping::Multi { spans, .. } => {
+                let mut stack = [(0_u64, 0_u64); 16];
+                let mut heap: Vec<(u64, u64)> = Vec::new();
+                let ranges: &[(u64, u64)] = if spans.len() <= stack.len() {
+                    let mut n = 0_usize;
+                    for &(pa, len) in spans.iter() {
+                        if let Some(slot) = stack.get_mut(n) {
+                            *slot = (pa, len as u64);
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    stack.get(..n).unwrap_or(&[])
+                } else {
+                    heap.extend(spans.iter().map(|&(pa, len)| (pa, len as u64)));
+                    heap.as_slice()
+                };
+                entry.phys_index_wide = phys_index.insert_ranges(k, ranges);
+            }
+            CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable => {
+                if let Some(stamps) = entry.page_stamps.as_deref()
+                    && !stamps.is_empty()
+                {
+                    let mut ranges = Vec::with_capacity(stamps.len());
+                    for &(pg, _) in stamps {
+                        ranges.push((pg.get() << 12, 0x1000));
+                    }
+                    entry.phys_index_wide = phys_index.insert_ranges(k, &ranges);
+                } else {
+                    entry.phys_index_wide = false;
+                }
+            }
+            CbufPhysMapping::ZeroUnmapped => {
+                entry.phys_index_wide = false;
+            }
+        }
+    }
+
+    fn unindex_cbuf_slot(
+        phys_index: &mut super::image_writes::PhysChunkIndex<u32>,
+        idx: usize,
+        entry: &CbufCacheEntry,
+    ) {
+        let Ok(k) = u32::try_from(idx) else {
+            return;
+        };
+        if entry.phys_index_wide {
+            phys_index.remove_wide(k);
+            return;
+        }
+        match &entry.phys_map {
+            CbufPhysMapping::Single { phys, len } => {
+                phys_index.remove_ranges(k, &[(*phys, *len as u64)], false);
+            }
+            CbufPhysMapping::Multi { spans, .. } => {
+                let mut stack = [(0_u64, 0_u64); 16];
+                let mut heap: Vec<(u64, u64)> = Vec::new();
+                let ranges: &[(u64, u64)] = if spans.len() <= stack.len() {
+                    let mut n = 0_usize;
+                    for &(pa, len) in spans.iter() {
+                        if let Some(slot) = stack.get_mut(n) {
+                            *slot = (pa, len as u64);
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    stack.get(..n).unwrap_or(&[])
+                } else {
+                    heap.extend(spans.iter().map(|&(pa, len)| (pa, len as u64)));
+                    heap.as_slice()
+                };
+                phys_index.remove_ranges(k, ranges, false);
+            }
+            CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable => {
+                if let Some(stamps) = entry.page_stamps.as_deref()
+                    && !stamps.is_empty()
+                {
+                    let mut ranges = Vec::with_capacity(stamps.len());
+                    for &(pg, _) in stamps {
+                        ranges.push((pg.get() << 12, 0x1000));
+                    }
+                    phys_index.remove_ranges(k, &ranges, false);
+                }
+            }
+            CbufPhysMapping::ZeroUnmapped => {}
+        }
+    }
+
+    /// Evicts any alive slab entry whose physical backing overlaps `sorted_pa_len`
+    /// (`docs/architecture.md` §5.4 Rule 2).
+    pub(super) fn invalidate_phys_ranges(
+        &mut self,
+        sorted_pa_len: &[(u64, u64)],
+        mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
+    ) -> bool {
+        if sorted_pa_len.is_empty() || self.slab.is_empty() {
+            return false;
+        }
+        let mut candidates = std::mem::take(&mut self.inval_scratch);
+        self.phys_index
+            .collect_candidates(sorted_pa_len, mask, &mut candidates);
+        if candidates.is_empty() {
+            self.inval_scratch = candidates;
+            return false;
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut to_evict = Vec::new();
+        for &slot_u32 in &candidates {
+            let idx = slot_u32 as usize;
+            let Some(entry) = self.slab.get(idx) else {
+                continue;
+            };
+            if !entry.alive {
+                continue;
+            }
+            let hit = match &entry.phys_map {
+                CbufPhysMapping::Single { phys, len } => {
+                    let e_end = phys.saturating_add(*len as u64);
+                    e_end > mask.0
+                        && *phys < mask.1
+                        && super::image_writes::sorted_ranges_overlap(sorted_pa_len, *phys, e_end)
+                }
+                CbufPhysMapping::Multi { spans, .. } => spans.iter().any(|&(phys, len)| {
+                    let e_end = phys.saturating_add(len as u64);
+                    e_end > mask.0
+                        && phys < mask.1
+                        && super::image_writes::sorted_ranges_overlap(sorted_pa_len, phys, e_end)
+                }),
+                CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable => entry
+                    .page_stamps
+                    .as_deref()
+                    .is_some_and(|stamps| {
+                        stamps.iter().any(|&(pg, _)| {
+                            let pa0 = pg.get() << 12;
+                            let pa1 = pa0.saturating_add(0x1000);
+                            pa1 > mask.0
+                                && pa0 < mask.1
+                                && super::image_writes::sorted_ranges_overlap(
+                                    sorted_pa_len,
+                                    pa0,
+                                    pa1,
+                                )
+                        })
+                    }),
+                CbufPhysMapping::ZeroUnmapped => false,
+            };
+            if hit {
+                to_evict.push(idx);
+            }
+        }
+        candidates.clear();
+        self.inval_scratch = candidates;
+        if to_evict.is_empty() {
+            return false;
+        }
+        for idx in to_evict {
+            self.evict_slot(idx);
+        }
+        true
+    }
+
     pub(crate) const fn diag(&self) -> CbufCacheDiag {
         self.diag
     }
@@ -879,7 +1062,15 @@ impl CbufReadCache {
         if !entry.alive {
             return;
         }
+        let d_idx = cbuf_direct_index(entry.key.0, entry.key.1);
+        if let Some(ds) = self.direct_cache.get_mut(d_idx)
+            && u32::try_from(idx).is_ok_and(|i| ds.slab_idx == i)
+        {
+            *ds = CbufDirectSlot::default();
+        }
+        Self::unindex_cbuf_slot(&mut self.phys_index, idx, entry);
         entry.alive = false;
+        entry.phys_index_wide = false;
         entry.page_stamps = None;
         self.key_to_slot.remove(&entry.key);
         let prev = std::mem::replace(
@@ -910,7 +1101,7 @@ impl CbufReadCache {
             self.evict_slot(idx);
             freed = freed.saturating_add(1);
         }
-        if freed < 4_096 {
+        if freed < 8_192 {
             let mut unarmed: Vec<(u64, u64, usize)> = self
                 .slab
                 .iter()
@@ -925,7 +1116,7 @@ impl CbufReadCache {
                 freed = freed.saturating_add(1);
             }
         }
-        if freed < 2_048 {
+        if freed < 4_096 {
             let mut armed: Vec<(u64, u64, usize)> = self
                 .slab
                 .iter()
@@ -1109,6 +1300,7 @@ impl CbufReadCache {
             l1_slot = Some(slot_idx);
             if let Some(entry) = self.slab.get_mut(slot_idx)
                 && entry.alive
+                && entry.key == (va, read_usize, len_usize)
             {
                 let cur_submit_seq = self.submit_seq;
                 let cur_frame = self.dirty_ssbos.frame_seq();
@@ -1897,12 +2089,32 @@ impl CbufReadCache {
                 if direct_eq == Some(true) {
                     Self::record_clean_observation(entry, same_submit, cur_frame);
                     if let Some((stamps, pre_arm_armed, pre_arm_reg_armed)) = newly_armed {
+                        let reindex = matches!(
+                            entry.phys_map,
+                            CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable
+                        );
+                        if reindex {
+                            Self::unindex_cbuf_slot(&mut self.phys_index, slot_idx, entry);
+                        }
                         entry.page_stamps = Some(stamps);
+                        if reindex {
+                            Self::index_cbuf_slot(&mut self.phys_index, slot_idx, entry);
+                        }
                         entry.armed_invalidation_epoch = pre_arm_armed;
                         entry.armed_region_epoch = pre_arm_reg_armed;
                     } else if is_armed {
                         self.diag.slow_armed_inval = self.diag.slow_armed_inval.saturating_add(1);
+                        let reindex = matches!(
+                            entry.phys_map,
+                            CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable
+                        );
+                        if reindex {
+                            Self::unindex_cbuf_slot(&mut self.phys_index, slot_idx, entry);
+                        }
                         entry.page_stamps = None;
+                        if reindex {
+                            entry.phys_index_wide = false;
+                        }
                         entry.armed_invalidation_epoch = None;
                         entry.armed_region_epoch = None;
                         Self::reset_clean_observations(entry);
@@ -1978,7 +2190,11 @@ impl CbufReadCache {
             {
                 let (phys_map, spg, pcnt, sln, lcnt, ridx) =
                     resolve_cbuf_phys_span(bus, address, read_usize, zeroed_any);
-                entry.phys_map = phys_map;
+                if entry.phys_map != phys_map {
+                    Self::unindex_cbuf_slot(&mut self.phys_index, slot_idx, entry);
+                    entry.phys_map = phys_map;
+                    Self::index_cbuf_slot(&mut self.phys_index, slot_idx, entry);
+                }
                 entry.phys_start_pg = spg;
                 entry.phys_page_count = pcnt;
                 entry.phys_start_line = sln;
@@ -2007,14 +2223,34 @@ impl CbufReadCache {
                     if let Some((stamps, pre_arm_armed, pre_arm_reg_armed)) = newly_armed
                         && !zeroed_any
                     {
+                        let reindex = matches!(
+                            entry.phys_map,
+                            CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable
+                        );
+                        if reindex {
+                            Self::unindex_cbuf_slot(&mut self.phys_index, slot_idx, entry);
+                        }
                         entry.page_stamps = Some(stamps);
+                        if reindex {
+                            Self::index_cbuf_slot(&mut self.phys_index, slot_idx, entry);
+                        }
                         entry.armed_invalidation_epoch = pre_arm_armed;
                         entry.armed_region_epoch = pre_arm_reg_armed;
                     } else if is_armed {
                         self.diag.slow_armed_inval = self.diag.slow_armed_inval.saturating_add(1);
                         // Armed pages were invalidated/disarmed even though bytes ended up equal:
                         // count a strike toward the 3-strike cooldown instead of permanent block.
+                        let reindex = matches!(
+                            entry.phys_map,
+                            CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable
+                        );
+                        if reindex {
+                            Self::unindex_cbuf_slot(&mut self.phys_index, slot_idx, entry);
+                        }
                         entry.page_stamps = None;
+                        if reindex {
+                            entry.phys_index_wide = false;
+                        }
                         entry.armed_invalidation_epoch = None;
                         entry.armed_region_epoch = None;
                         Self::reset_clean_observations(entry);
@@ -2125,9 +2361,19 @@ impl CbufReadCache {
                 entry.inline_page_seq = cur_inline_seq;
                 entry.region_write_epoch = region_write_epoch;
                 entry.non_inline_region_write_epoch = non_inline_region_write_epoch;
+                let reindex = matches!(
+                    entry.phys_map,
+                    CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable
+                );
+                if reindex {
+                    Self::unindex_cbuf_slot(&mut self.phys_index, slot_idx, entry);
+                }
                 entry.armed_invalidation_epoch = None;
                 entry.armed_region_epoch = None;
                 entry.page_stamps = None;
+                if reindex {
+                    entry.phys_index_wide = false;
+                }
                 entry.gmmu_mapping_gen = gmmu;
                 entry.host_mapping_epoch = store_host;
                 entry.submit_seq = cur_submit_seq;
@@ -2218,6 +2464,7 @@ impl CbufReadCache {
                 armed_invalidation_epoch: None,
                 armed_region_epoch: None,
                 page_stamps: None,
+                phys_index_wide: false,
                 gmmu_mapping_gen: gmmu,
                 host_mapping_epoch: store_host,
                 submit_seq: cur_submit_seq,
@@ -2231,7 +2478,11 @@ impl CbufReadCache {
             };
             let stored_idx = if let Some(&existing_idx) = self.key_to_slot.get(&key) {
                 if let Some(slot) = self.slab.get_mut(existing_idx) {
+                    if slot.alive {
+                        Self::unindex_cbuf_slot(&mut self.phys_index, existing_idx, slot);
+                    }
                     let prev = std::mem::replace(slot, new_entry);
+                    Self::index_cbuf_slot(&mut self.phys_index, existing_idx, slot);
                     if let CbufData::Shared(arc) = prev.bytes {
                         self.recycle_local_arc(arc);
                     }
@@ -2241,6 +2492,7 @@ impl CbufReadCache {
                 let idx = if let Some(free_idx) = self.free_slots.pop() {
                     if let Some(slot) = self.slab.get_mut(free_idx) {
                         *slot = new_entry;
+                        Self::index_cbuf_slot(&mut self.phys_index, free_idx, slot);
                     }
                     free_idx
                 } else {
@@ -2250,11 +2502,15 @@ impl CbufReadCache {
                     if let Some(free_idx) = self.free_slots.pop() {
                         if let Some(slot) = self.slab.get_mut(free_idx) {
                             *slot = new_entry;
+                            Self::index_cbuf_slot(&mut self.phys_index, free_idx, slot);
                         }
                         free_idx
                     } else {
                         let idx = self.slab.len();
                         self.slab.push(new_entry);
+                        if let Some(slot) = self.slab.get_mut(idx) {
+                            Self::index_cbuf_slot(&mut self.phys_index, idx, slot);
+                        }
                         idx
                     }
                 };
@@ -4606,6 +4862,7 @@ mod inline_coherence_tests {
             armed_invalidation_epoch: armed.then_some(1),
             armed_region_epoch: None,
             page_stamps: armed.then(|| Arc::from([(PageIndex::new(1), ContentEpoch::new(1))])),
+            phys_index_wide: false,
             gmmu_mapping_gen: 1,
             host_mapping_epoch: Some(1),
             submit_seq: 1,
@@ -5566,5 +5823,199 @@ mod inline_coherence_tests {
             assert!(!tbl.line_span_clean(31, 1, after_wrap));
             assert!(!tbl.line_span_clean(32, 1, after_wrap));
         }
+    }
+
+    #[test]
+    fn invalidate_phys_ranges_clears_only_evicted_l1_direct_cache_slot() {
+        struct TwoPageCbufBus {
+            ram: Vec<u8>,
+            va_base: u64,
+            pa_base: u64,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for TwoPageCbufBus {
+            fn read_gpu(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                let off = (va.get() - self.va_base) as usize;
+                dst.copy_from_slice(&self.ram[off..off + dst.len()]);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for TwoPageCbufBus {
+            fn read_gpu_zero_unmapped(
+                &mut self,
+                va: GpuVAddr,
+                dst: &mut [u8],
+            ) -> Result<u64, GpuExecError> {
+                self.read_gpu(va, dst)?;
+                Ok(0)
+            }
+            fn write_gpu(&mut self, _: GpuVAddr, _: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn resolve_single_span_phys_mapped_prefix(
+                &self,
+                va: GpuVAddr,
+                len: ByteLen,
+            ) -> Option<(u64, usize)> {
+                let off = va.get().checked_sub(self.va_base)?;
+                let avail = (self.ram.len() as u64).checked_sub(off)?;
+                Some((self.pa_base + off, avail.min(len.get()) as usize))
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                let off = va.get() - self.va_base;
+                out.push((self.pa_base + off, len.get()));
+                Ok(())
+            }
+        }
+
+        let va_base = 0x10_0000_u64;
+        let pa_base = 0x40_0000_u64;
+        let mut ram = vec![0_u8; 2 * 4096];
+        ram[..64].fill(0xAA);
+        ram[4096..4096 + 64].fill(0xBB);
+        let mut bus = TwoPageCbufBus {
+            ram,
+            va_base,
+            pa_base,
+        };
+        let mut cache = CbufReadCache::default();
+        let va_a = GpuVAddr::new(va_base);
+        let va_b = GpuVAddr::new(va_base + 4096);
+        let ep = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let _ = cache
+            .read_cached_tracked_with_epochs(va_a, 64, 64, ep, Some(false), &mut bus)
+            .unwrap();
+        let _ = cache
+            .read_cached_tracked_with_epochs(va_b, 64, 64, ep, Some(false), &mut bus)
+            .unwrap();
+        let slot_a = cbuf_direct_index(va_a.get(), 64);
+        let slot_b = cbuf_direct_index(va_b.get(), 64);
+        assert_ne!(slot_a, slot_b);
+        assert_ne!(cache.direct_cache[slot_a].slab_idx, u32::MAX);
+        assert_ne!(cache.direct_cache[slot_b].slab_idx, u32::MAX);
+
+        let clear_gen_before = cache.clear_gen;
+        let inval = [(pa_base, 4096)];
+        let mask = crate::maxwell_3d_sink::image_writes::phys_mask_for_ranges(&inval);
+        assert!(cache.invalidate_phys_ranges(&inval, mask));
+        assert_eq!(cache.clear_gen, clear_gen_before);
+        assert_eq!(cache.direct_cache[slot_a].slab_idx, u32::MAX);
+        assert_ne!(cache.direct_cache[slot_b].slab_idx, u32::MAX);
+
+        let slow_before = cache.diag.slow_l1_miss_epoch_hit;
+        let (b_data, _, _, hit_b, _) = cache
+            .read_cached_tracked_with_epochs(va_b, 64, 64, ep, Some(false), &mut bus)
+            .unwrap();
+        assert!(hit_b);
+        assert_eq!(b_data.as_slice()[0], 0xBB);
+        assert_eq!(cache.diag.slow_l1_miss_epoch_hit, slow_before);
+    }
+
+    #[test]
+    fn unchanged_phys_span_on_mapping_epoch_bump_skips_reindex() {
+        struct BumpEpochCbufBus {
+            ram: Vec<u8>,
+            va_base: u64,
+            pa_base: u64,
+            gmmu_gen: u64,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for BumpEpochCbufBus {
+            fn read_gpu(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                let off = (va.get() - self.va_base) as usize;
+                dst.copy_from_slice(&self.ram[off..off + dst.len()]);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for BumpEpochCbufBus {
+            fn write_gpu(&mut self, _va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(self.gmmu_gen)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn resolve_single_span_phys(&self, va: GpuVAddr, len: ByteLen) -> Option<u64> {
+                let off = va.get().checked_sub(self.va_base)?;
+                let avail = (self.ram.len() as u64).checked_sub(off)?;
+                (avail >= len.get()).then_some(self.pa_base + off)
+            }
+            fn resolve_single_span_phys_mapped_prefix(
+                &self,
+                va: GpuVAddr,
+                len: ByteLen,
+            ) -> Option<(u64, usize)> {
+                let off = va.get().checked_sub(self.va_base)?;
+                let avail = (self.ram.len() as u64).checked_sub(off)?;
+                Some((self.pa_base + off, avail.min(len.get()) as usize))
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                let off = va.get() - self.va_base;
+                out.push((self.pa_base + off, len.get()));
+                Ok(())
+            }
+        }
+
+        let mut bus = BumpEpochCbufBus {
+            ram: vec![0x3C_u8; 4096],
+            va_base: 0x20_0000,
+            pa_base: 0x80_0000,
+            gmmu_gen: 1,
+        };
+        let mut cache = CbufReadCache::default();
+        let va = GpuVAddr::new(0x20_0000);
+        let ep1 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let _ = cache
+            .read_cached_tracked_with_epochs(va, 64, 64, ep1, Some(false), &mut bus)
+            .unwrap();
+        let gen_after_insert = cache.phys_insert_gen();
+
+        // Bump mapping generation while keeping the physical span identical: no reindex needed.
+        bus.gmmu_gen = 2;
+        let ep2 = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
+        let (data, _, _, _hit_after_bump, _) = cache
+            .read_cached_tracked_with_epochs(va, 64, 64, ep2, Some(false), &mut bus)
+            .unwrap();
+        assert_eq!(data.as_slice()[0], 0x3C);
+        assert_eq!(cache.phys_insert_gen(), gen_after_insert);
+        // Subsequent lookup at the new generation hits cleanly.
+        let (_, _, _, hit2, _) = cache
+            .read_cached_tracked_with_epochs(va, 64, 64, ep2, Some(false), &mut bus)
+            .unwrap();
+        assert!(hit2);
     }
 }

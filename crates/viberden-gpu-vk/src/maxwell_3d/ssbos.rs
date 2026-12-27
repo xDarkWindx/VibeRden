@@ -40,6 +40,7 @@ pub(crate) struct FlatByteDiffs {
 pub(crate) struct PreparedEarlySsboCopy {
     pub(crate) content_id: u64,
     pub(crate) write_seq: u64,
+    pub(crate) applied_overlay_patch_seq: u64,
     pub(crate) part: Vec<(u64, u64)>,
     pub(crate) copied: Vec<(u64, u64)>,
     pub(crate) changes: FlatByteDiffs,
@@ -306,6 +307,8 @@ pub(super) struct PendingEagerSsboReadback {
     pub(super) plan: EarlyCopyPlan,
     pub(super) fence: u64,
     pub(super) staging: VkBufferEntry,
+    /// Highest global `overlay_patch_seq` already recorded on resident buffers before this copy.
+    pub(super) applied_overlay_patch_seq: u64,
     /// It was finished and memory did not take it. It stays for whoever asks for the bytes.
     pub(super) refused: bool,
 }
@@ -1090,9 +1093,11 @@ impl Maxwell3dVkSession {
                     let part = eager.plan.part.clone();
                     let copied = due.iter().map(place).collect();
                     let write_seq = eager.plan.puller_write_seq;
+                    let applied_overlay_patch_seq = eager.applied_overlay_patch_seq;
                     prepared.push(PreparedEarlySsboCopy {
                         content_id: cid,
                         write_seq,
+                        applied_overlay_patch_seq,
                         part,
                         copied,
                         changes,

@@ -23,21 +23,20 @@ leaves out only `Texture Pool x2` by default; `VR_BENCH_DISABLE_MODS="Max Resolu
 | + rows experiment (`exp/surface-rows`) | as Vibeden | 20.85 / 20.79 | 47.7-47.8 ms | 52.1-53.1 ms | 13.9-15.4 FPS |
 | `a15a097e` | Max Resolution off | 24.76 / 25.04 / 25.39 | 39.2-40.3 ms | 42.5-44.6 ms | 17.1-17.5 FPS |
 | + rows experiment | Max Resolution off | 25.07 / 24.60 / 24.67 | | 43.9-45.3 ms | 16.5-17.2 FPS |
-| `689f24cc`, base of the next row | as Vibeden | 19.81 / 19.97 | 50.1 / 49.6 ms | 57.5 / 57.8 ms | 13.0 / 13.9 FPS |
-| + leftovers of at most 64 rows (`exp/plain-max-rows`, **not proven exact**) | as Vibeden | 23.45 / 23.11 | 42.4 / 42.8 ms | 46.6 / 49.1 ms | 15.7 / 15.8 FPS |
+| `689f24cc`, base of the next two rows | as Vibeden | 20.34 / 19.60 | 48.5 / 50.6 ms | 56.7 / 57.4 ms | 14.3 / 13.9 FPS |
+| + storage buffers with their declared size (`exp/declared-window`) | as Vibeden | 19.73 / 19.98 | 50.0 / 49.4 ms | 57.6 / 57.0 ms | 11.2 / 14.0 FPS |
+| + leftovers of at most 64 rows on top of it | as Vibeden | 19.97 / 19.84 | 49.0 / 49.7 ms | 58.1 / 57.0 ms | 9.7 / 13.8 FPS |
 | Vibeden, same machine, stats medium | its own | 59.8 capped, 59.4 uncapped | | | |
 
-The 64-row limit cuts what is left of an old image into surfaces of 1 MiB, so a read of a few bytes lands one of them:
-landings per run 4567 / 4749 -> 2268 / 2367, waits for a command 3929 / 4108 -> 1790 / 1793, video memory 7.8 -> 7.6 GiB
-(median, one run each), the two comparable screenshots equal. **Not promoted: part of the gain may be work left out.**
-Verified in the code, by the review:
-- a storage buffer window ends at the first surface that still owes memory (`ssbos.rs` `probe_contiguous_mapped_len`), so
-  the compute buffer of finding 1 gets ~1 MiB where the whole landing gave 2.8 MiB, and the program reads zero past it.
-  The hole is older than the change (before any landing the window is just the bytes asked for); the change widens it;
-- a place of the texture heap is filled only when one surface has exactly the texture's memory
-  (`resident_textures.rs`, `through_memory = "heap"`), so a texture over a cut leftover stays empty.
-Also owed: a landing of many pieces waits for the GPU once per piece (`maxwell_3d/surfaces.rs`). The frame model and the
-profile below were taken without the limit.
+**A buffer of the scene was never written.** A dispatch writes, and the next one reads, a buffer at `0x8102fef000` that the
+game declares with `0x1c2000` bytes (1280x720 at 2 bytes, inside the tail of finding 1). Its window ended at the first
+surface that still owed memory, so the writer had 4 bytes in 694 of 694 dispatches and the reader old memory. Fixed: a
+window has all that the guest declared (architecture §7.4.4), with FPS unchanged. No difference is visible in the standing
+view (one picture each).
+
+**The 64-row limit is dead.** Cutting what is left of an old image into surfaces of 1 MiB read 23.45 / 23.11 against 19.81 /
+19.97 FPS only because the reader then had 4 bytes too: with the declared size it gives nothing. What it does show is the
+price of that one buffer, ~3 FPS (~7 ms per frame), which is a ceiling for doing its hand-over on the card.
 
 One run of the rows build fell to 5.19 FPS (guest core at 88%, `hos_lock svc` 103 s waited); two repeats were normal.
 60 FPS needs every stage under 16.6 ms per frame and no wait for the GPU inside the frame.
@@ -132,7 +131,7 @@ speed, and VibeRden's frame costs the GPU about twice Vibeden's. GPU timestamps 
 Passes end mostly for a submit (83 per frame, 3.7 draws each), a list slot (38), SSBO patch copies (35) and a change of
 targets (19); breaking them is not where the GPU time goes.
 
-## Data stage profile (Max Resolution on, without the 64-row limit; `sample.py t8 ... --names viberden-gpu-back`, 30 s)
+## Data stage profile (Max Resolution on, before the declared window; `sample.py t8 ... --names viberden-gpu-back`, 30 s)
 
 | Item | % of wall | Notes |
 | --- | --- | --- |
@@ -180,8 +179,8 @@ waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The lengt
    owing them (architecture §7.4.4 sends them through memory today; `ssbo_cache.rs` is built on bytes that the CPU
    has, so this is a contract change and not a patch); (b) the same for a write, with the window as the target of a
    `HandOver`; (c) leave what is left of an old image in that image until somebody reads it (ownership per entry and
-   not per key), which would also end the 740 MB of conversions. Open question before (a): the size that the game
-   declared for that buffer (`declared_size`) and whether the program reads it at all.
+   not per key), which would also end the 740 MB of conversions. The game declares `0x1c2000` bytes for that buffer; one dispatch writes it and the
+   next reads it.
 2. **Rows experiment** (`exp/surface-rows` `c34a5697`, not promoted): `ResidentSurfaceKey::rows()` is the memory that
    holds rows, `phys_ranges` stays the place; every owner mark, `HandOver::plan` and the landing writes use rows. The
    padding after the last row is no longer owned nor zeroed (the console writes only rows), and image landings fall from
@@ -217,15 +216,13 @@ waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The lengt
 
 | Branch | What it makes possible | Waits for |
 | --- | --- | --- |
-| `exp/plain-max-rows` | 23.3 against 19.9 FPS if it proves exact | whether the program reads past the short window, the heap rule over several surfaces, one wait per landing |
-| `exp/surface-rows` | padding after the last row is not owned nor zeroed: one landing less per frame with Max Resolution off | the tests of finding 2, A/B on top of the 64-row limit |
+| `exp/surface-rows` | padding after the last row is not owned nor zeroed: one landing less per frame with Max Resolution off | the tests of finding 2, a clean A/B |
 | `exp/front-inline-pieces` | no 256-run limit in the Front: failed QMD reads 686 -> 367 in the same span of the log, FPS unchanged | a faster Data stage, a test that fails without it, review |
 
 ## Next, in this order
 
-1. How long a storage buffer window has to be: log, for each window cut at a surface, what was asked for, what it got and
-   the program, and read in the program how far it goes. It decides `exp/plain-max-rows` and is the same contract as
-   designs (a) to (c) of finding 1.
+1. The buffer at `0x8102fef000` on the card: designs (a) and (b) of finding 1. Its bytes go image -> guest memory -> buffer
+   with a wait in each frame, and come back the same way. Ceiling ~7 ms per frame.
 2. Finding 8, the pages opened on the first access.
 3. Constants: what a draw reads again although nothing wrote it. Vibeden skips a binding that is already resolved
    (`buffer_cache.h` `UpdateUniformBuffers`) and copies an inline write straight to its pool.

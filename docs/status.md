@@ -59,8 +59,8 @@ por `35 mil` operações: `40–42 ms` ocupado, `~6 ms` preso no pouso de imagem
 `Data` vale `1,0 ms` de quadro, no `worker` `0,73`, no `Image` `0,54` e no `Front` `0,1`; números e método em
 [tasks/switch2-60fps.md](tasks/switch2-60fps.md)):
 
-0. **Tamanho da janela de um buffer de *storage*** sobre memória que uma imagem ainda deve: hoje ela termina na primeira
-   superfície, e o programa lê zero dali em diante. Decide se `exp/plain-max-rows` (`23,3` contra `19,9 FPS`) é exata.
+0. **O buffer de 1280x720 que ocupa a sobra de um alvo de profundidade** volta à RAM e à placa a cada quadro: fazer a troca
+   na própria placa vale até `~7 ms` por quadro (teto medido: a cena vai a `~23 FPS` sem esse trabalho).
 
 1. Reuso da memória dos alvos de desenho: `56` passagens de imagem por quadro convertem `740 MB` na placa e deixam sobras
    de `9,3` e `2,8 MB` que pousam de forma síncrona; a placa gasta `16,6 ms` por quadro a meio clock (`~1550 MHz`) contra
@@ -157,6 +157,7 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 
 | Ideia tentada | Por que não serviu |
 | --- | --- |
+| Sobras de imagem em superfícies de até 64 linhas (Ocarina, `19,9` para `23,3 FPS`) | O ganho era um buffer que o jogo escreve e lê e que ficava com 4 bytes; com o tamanho declarado, o limite não rende nada |
 | `sokdak/NX-MemTest` como suíte da Fase 1 | Só repete ~6 instruções triviais (NEON load/store + XOR/shift/mul 64-bit), pula `svcGetInfo`, sem GPU/DMA e sem CLI; `nxdiag` + `amberlith` + `viberden-cpu-oracle` cobrem muito mais |
 | Botões extras na UI (`"Copiar Log"`) ou `.console.log` separado para contornar log incompleto | Mascara sintoma e polui a UI; a causa raiz foi corrigida no único `.log` (`[Host]` + `[Stop]` pré-teardown + `[Crash]` + `[Process]` + `[Panic]`) |
 | Criar worktree fria do zero por micro-lote + `cargo-mutants` sem filtro em `viberden-cli` | Paga ~12 min de recompilação C++20 do `dynarmic` + ~10 min rodando todos os 194 testes por mutante; reaproveitar worktree quente e filtrar testes (`--no-default-features` quando `dynarmic` não muda) |

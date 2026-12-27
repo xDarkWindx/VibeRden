@@ -70,6 +70,12 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
   (`-Gpu default|nvidia|amd|both` via `VK_LOADER_DRIVERS_SELECT`), gravando todos os logs, binários
   controlados e relatórios (`report.txt`) fora do repositório git (`%LOCALAPPDATA%\VibeRden\runs`
   ou `-OutDir`). Para atualizar, compilar e abrir a GUI na `dev`: `.\tools\windows\viberden.ps1 gui -Update`.
+- **PowerShell no Windows:** além do Windows PowerShell 5.1 (`powershell`), o PC de teste tem o
+  PowerShell 7 (`pwsh`; 7.7 conferido). Prefira `pwsh` para script que encadeia comando nativo com
+  `2>&1` sob `$ErrorActionPreference = 'Stop'`: no 5.1 a primeira linha que o `cargo` escreve em
+  stderr vira `NativeCommandError` e o script para com a compilação pela metade (visto em
+  `Compiling ...`); no 7 a mesma linha é só saída. Os exemplos deste guia marcados como 5.1 rodam
+  nos dois.
 
 ### 1.1 Worktree quente e mutação rápida (`cargo-mutants`)
 

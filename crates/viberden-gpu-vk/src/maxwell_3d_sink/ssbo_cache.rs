@@ -86,6 +86,53 @@ fn covering_entry_matches(
         && entry_len >= MAX_SSBO_BIND_RANGE
         && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2))
 }
+
+/// What tells a new window of the writes to its memory, taken before its bytes are read.
+struct NewWindowWatch {
+    write_epoch: Option<u64>,
+    /// Of the GPU's mappings and of the host's.
+    mapping: (Option<u64>, Option<u64>),
+    armed: Option<u64>,
+    /// `None` while the card owes some of the bytes, or where no memory is mapped.
+    stamps: Option<Vec<(PageIndex, ContentEpoch)>>,
+    regions: ArmedRegionEpochs,
+}
+
+impl NewWindowWatch {
+    fn begin(
+        base: GpuVAddr,
+        len: ByteLen,
+        is_capped: bool,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<Self, GpuExecError> {
+        let writes_seen = WritesSeen::now(bus);
+        let write_epoch = bus
+            .region_write_epoch_for_gpu_range(base, len)
+            .or_else(|| bus.global_write_epoch());
+        let mapping = if is_capped {
+            effective_mapping_epochs(bus)
+        } else {
+            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+        };
+        let armed = bus.armed_invalidation_epoch();
+        let stamps = match bus.arm_ro_gpu_range(base, len) {
+            Ok(stamps) => stamps,
+            Err(GpuExecError::UnmappedGpuVa { .. }) => None,
+            Err(err) => return Err(err),
+        };
+        let regions = stamps.as_deref().map_or(ArmedRegionEpochs::NONE, |st| {
+            ArmedRegionEpochs::capture(bus, st).read_since(writes_seen, bus)
+        });
+        Ok(Self {
+            write_epoch,
+            mapping,
+            armed,
+            stamps,
+            regions,
+        })
+    }
+}
+
 /// Longest window that joining may create. Its pages stay far below what `ArmedRegionEpochs` can
 /// track, so a joined window is still validated by region and not page by page.
 const SSBO_MAX_JOINED_BYTES: u64 = 4 * MAX_SSBO_BIND_RANGE;
@@ -3450,31 +3497,30 @@ impl SsboContentCache {
         let prefix_u64 = aligned_base.saturating_sub(probe_base);
         let base = GpuVAddr::new(probe_base);
         let len = ByteLen::new(len_u64);
-        let writes_seen = WritesSeen::now(bus);
-        let pre_epoch = bus
-            .region_write_epoch_for_gpu_range(base, len)
-            .or_else(|| bus.global_write_epoch());
-        let (pre_gen, pre_host_epoch) = if cap_hit {
-            effective_mapping_epochs(bus)
-        } else {
-            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
-        };
-        let pre_armed = bus.armed_invalidation_epoch();
-        let stamps = match bus.arm_ro_gpu_range(base, len) {
-            Ok(stamps) => stamps,
-            Err(GpuExecError::UnmappedGpuVa { .. }) => None,
-            Err(err) => return Err(err),
-        };
-        let pre_region_epochs = stamps.as_deref().map_or(ArmedRegionEpochs::NONE, |st| {
-            ArmedRegionEpochs::capture(bus, st).read_since(writes_seen, bus)
-        });
+        let mut watch = NewWindowWatch::begin(base, len, cap_hit, bus)?;
         let total_usize = usize::try_from(len_u64)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
         let rel_off = usize::try_from(prefix_u64)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
         let avail_len = total_usize.saturating_sub(rel_off);
-        let (Some(write_epoch), Some(gmmu_mapping_gen), Some(page_stamps)) =
-            (pre_epoch, pre_gen, stamps)
+        let mut room = None;
+        if watch.stamps.is_none() && fallback_bytes.is_none() {
+            // The card owes some of these bytes. They come to memory here in any case, and then the
+            // window can be watched like any other. Without one, a dispatch that writes the buffer
+            // waits for the card, and whoever reads it next makes a window again.
+            let mut landed = vec![0u8; total_usize];
+            bus.read_gpu(base, &mut landed)?;
+            self.sync_landed_ssbos(bus);
+            watch = NewWindowWatch::begin(base, len, cap_hit, bus)?;
+            room = Some(landed);
+        }
+        let NewWindowWatch {
+            write_epoch: Some(write_epoch),
+            mapping: (Some(gmmu_mapping_gen), pre_host_epoch),
+            armed: pre_armed,
+            stamps: Some(page_stamps),
+            regions: pre_region_epochs,
+        } = watch
         else {
             if self.retire(probe_base) {
                 self.rebuild_hot_pages_bloom();
@@ -3491,10 +3537,9 @@ impl SsboContentCache {
                 cap_hit,
             ));
         };
-        let mut kept = match fallback_bytes {
-            Some(b) => b,
-            None => vec![0u8; total_usize],
-        };
+        let mut kept = fallback_bytes
+            .or(room)
+            .unwrap_or_else(|| vec![0u8; total_usize]);
         bus.read_gpu(base, &mut kept)?;
         self.sync_landed_ssbos(bus);
         let byte_len = kept.len();
@@ -4534,6 +4579,10 @@ mod joined_window_tests {
         ram: Vec<u8>,
         split_at: Option<u64>,
         mapping: u64,
+        /// Where the card has a newer byte, and which. Reading it brings it to memory.
+        owed: Option<(u64, u8)>,
+        /// How often that happened.
+        landings: u32,
     }
 
     impl FlatBus {
@@ -4542,7 +4591,14 @@ mod joined_window_tests {
                 ram: vec![0; usize::try_from(mib * MIB).unwrap()],
                 split_at: None,
                 mapping: 1,
+                owed: None,
+                landings: 0,
             }
+        }
+
+        fn owes(&self, gpu_va: GpuVAddr, len: u64) -> bool {
+            let start = gpu_va.get() - VA;
+            (self.owed).is_some_and(|(at, _)| (start..start + len).contains(&at))
         }
 
         /// The guest unmaps what is at `at`.
@@ -4555,6 +4611,12 @@ mod joined_window_tests {
     impl GpuMemoryReader for FlatBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let off = usize::try_from(gpu_va.get() - VA).unwrap();
+            if self.owes(gpu_va, dst.len() as u64)
+                && let Some((at, value)) = self.owed.take()
+            {
+                self.ram[usize::try_from(at).unwrap()] = value;
+                self.landings += 1;
+            }
             dst.copy_from_slice(&self.ram[off..off + dst.len()]);
             Ok(())
         }
@@ -4613,6 +4675,9 @@ mod joined_window_tests {
             gpu_va: GpuVAddr,
             len: ByteLen,
         ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+            if self.owes(gpu_va, len.get()) {
+                return Ok(None);
+            }
             let pages = gpu_va.get() >> 12..=(gpu_va.get() + len.get() - 1) >> 12;
             Ok(Some(
                 pages
@@ -4987,6 +5052,25 @@ mod joined_window_tests {
             let _ = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
             assert_eq!(windows(&cache), [(0, end)], "{drawn_at:#x}");
         }
+    }
+
+    #[test]
+    fn a_buffer_over_drawn_memory_gets_a_window_that_the_next_one_finds() {
+        let mut bus = FlatBus::new(4);
+        bus.owed = Some((0x100, 7));
+        let mut cache = SsboContentCache::default();
+        let (written, _) = bind(&mut cache, &mut bus, 0, 16, true);
+        // A copy of its own would make the dispatch wait for what it writes.
+        assert_ne!(written.content_id, 0);
+        let uploads = cache.take_pending_updates();
+        let uploaded = uploads.iter().find_map(|update| match update {
+            ResidentSsboUpdate::Upload { bytes, .. } => bytes.get(0x100),
+            _ => None,
+        });
+        assert_eq!(uploaded, Some(&7));
+        let (read, _) = bind(&mut cache, &mut bus, 0, 16, false);
+        assert_eq!(read.content_id, written.content_id);
+        assert_eq!((cache.misses, bus.landings), (1, 1));
     }
 
     #[test]

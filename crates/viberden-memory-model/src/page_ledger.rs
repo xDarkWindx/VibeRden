@@ -1355,7 +1355,9 @@ impl PageLedger {
                                 let packed = if rec.is_gpu_dirty()
                                     && !(p >= bmin
                                         && p <= bmax
-                                        && self.stamped_beside_producer.contains(&PageIndex::new(p)))
+                                        && self
+                                            .stamped_beside_producer
+                                            .contains(&PageIndex::new(p)))
                                 {
                                     ep | PAGE_STAMP_GPU_DIRTY_BIT
                                 } else {
@@ -1384,7 +1386,10 @@ impl PageLedger {
                         if let Ok(idx) = usize::try_from(p)
                             && let Some(slot) = mirror.get(idx)
                         {
-                            slot.store(self.packed_page_stamp(PageIndex::new(p)), Ordering::Release);
+                            slot.store(
+                                self.packed_page_stamp(PageIndex::new(p)),
+                                Ordering::Release,
+                            );
                         }
                     }
                 }
@@ -2441,9 +2446,7 @@ impl PageLedger {
         let (page, _) = self.validate_byte_range(page_paddr, ByteLen::new(GUEST_PAGE_SIZE))?;
         let rec = self.read_record_or_default(page);
         let has_other_owner = self.page_producers.of(page).iter().any(|&o| o != owner);
-        let unwatched = !rec.has_any_watch()
-            && !self.is_stamped_beside(page)
-            && !has_other_owner;
+        let unwatched = !rec.has_any_watch() && !self.is_stamped_beside(page) && !has_other_owner;
         if unwatched {
             let batch = self.mark_gpu_producer_batch_only(
                 owner,
@@ -10006,7 +10009,10 @@ mod tests {
         assert!(whole);
         assert_eq!(
             ledger
-                .first_producer_of_bytes(&[(GuestPAddr::new(GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))])
+                .first_producer_of_bytes(&[(
+                    GuestPAddr::new(GUEST_PAGE_SIZE + 0x200),
+                    ByteLen::new(0x10)
+                )])
                 .unwrap()
                 .map(|(p, _)| p),
             Some(page)
@@ -10024,13 +10030,19 @@ mod tests {
         );
         assert!(
             ledger
-                .first_producer_of_bytes(&[(GuestPAddr::new(GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))])
+                .first_producer_of_bytes(&[(
+                    GuestPAddr::new(GUEST_PAGE_SIZE + 0x200),
+                    ByteLen::new(0x10)
+                )])
                 .unwrap()
                 .is_none()
         );
         assert_eq!(
             ledger
-                .first_producer_of_bytes(&[(GuestPAddr::new(GUEST_PAGE_SIZE + 0x10), ByteLen::new(0x10))])
+                .first_producer_of_bytes(&[(
+                    GuestPAddr::new(GUEST_PAGE_SIZE + 0x10),
+                    ByteLen::new(0x10)
+                )])
                 .unwrap()
                 .map(|(p, _)| p),
             Some(page)
@@ -10051,7 +10063,10 @@ mod tests {
         let _ = ledger
             .arm_ro_and_snapshot_pages(
                 &[watched_page],
-                &[(GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))],
+                &[(
+                    GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x200),
+                    ByteLen::new(0x10),
+                )],
             )
             .unwrap();
         let (whole2, _) = ledger
@@ -10067,7 +10082,10 @@ mod tests {
         assert!(!whole2);
         assert!(
             ledger
-                .first_producer_of_bytes(&[(GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))])
+                .first_producer_of_bytes(&[(
+                    GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x200),
+                    ByteLen::new(0x10)
+                )])
                 .unwrap()
                 .is_none()
         );
@@ -10121,7 +10139,10 @@ mod tests {
         let _ = ledger
             .arm_ro_and_snapshot_pages(
                 &[p2],
-                &[(GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))],
+                &[(
+                    GuestPAddr::new(2 * GUEST_PAGE_SIZE + 0x200),
+                    ByteLen::new(0x10),
+                )],
             )
             .unwrap();
         let _ = ledger
@@ -10136,7 +10157,10 @@ mod tests {
         let _ = ledger
             .arm_ro_and_snapshot_pages(
                 &[p4],
-                &[(GuestPAddr::new(4 * GUEST_PAGE_SIZE + 0x200), ByteLen::new(0x10))],
+                &[(
+                    GuestPAddr::new(4 * GUEST_PAGE_SIZE + 0x200),
+                    ByteLen::new(0x10),
+                )],
             )
             .unwrap();
         assert_eq!(ledger.packed_page_stamp(p2) & PAGE_STAMP_GPU_DIRTY_BIT, 0);

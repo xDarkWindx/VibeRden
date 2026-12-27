@@ -281,10 +281,9 @@ impl PhysRangeCache {
                         self.entries
                             .retain(|&(va, entry_len), phys| !invalidated(va, entry_len, phys));
                         for slot in &mut self.l1 {
-                            if slot
-                                .as_ref()
-                                .is_some_and(|((va, entry_len), phys)| invalidated(*va, *entry_len, phys))
-                            {
+                            if slot.as_ref().is_some_and(|((va, entry_len), phys)| {
+                                invalidated(*va, *entry_len, phys)
+                            }) {
                                 *slot = None;
                             }
                         }
@@ -663,9 +662,7 @@ mod tests {
         // Single-range VA invalidation evicts matching entry from both map and MRU.
         bus.gmmu = 3;
         bus.inval_vas.push((0x2000, 0x3000));
-        let r4 = cache
-            .resolve_slice(va, len, &bus)
-            .expect("post-inval miss");
+        let r4 = cache.resolve_slice(va, len, &bus).expect("post-inval miss");
         assert_eq!(&*r1, r4);
         assert_eq!(bus.resolve_calls.load(Ordering::Relaxed), 2);
     }

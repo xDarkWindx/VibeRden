@@ -327,7 +327,8 @@ impl LandedSsbos {
             let content_id = entry.producer_id & 0xFFFF_FFFF;
             // A page of reports has no storage buffer of its own, only maybe one at the same address.
             if !is_report_page_id(content_id) {
-                self.dirty_ssbos.push_host_sync(entry.entry_base, content_id);
+                self.dirty_ssbos
+                    .push_host_sync(entry.entry_base, content_id);
             }
         }
         Ok(())
@@ -395,7 +396,8 @@ impl VkMaxwell3dLandHandle {
                     EarlySsboLandSpans::Owned(s) => s,
                     EarlySsboLandSpans::Flat { .. } => {
                         let mut tmp = Vec::new();
-                        item.spans.for_each(|off, bytes| tmp.push((off, bytes.to_vec())));
+                        item.spans
+                            .for_each(|off, bytes| tmp.push((off, bytes.to_vec())));
                         owned = tmp;
                         owned.as_slice()
                     }
@@ -475,7 +477,9 @@ impl VkMaxwell3dLandHandle {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map_or(0, |a| a.load(Ordering::Acquire));
-        let ssbo_last = self.dirty_ssbos.max_op_seq_overlapping_phys(phys_ranges, false);
+        let ssbo_last = self
+            .dirty_ssbos
+            .max_op_seq_overlapping_phys(phys_ranges, false);
         let target = sent.max(ssbo_last);
         if target > 0 && progress.consumed_seq() < target {
             let t0 = from_host.then(Instant::now);
@@ -509,7 +513,9 @@ impl VkMaxwell3dLandHandle {
         let Some(progress) = progress else {
             return Ok(None);
         };
-        let last_op = self.dirty_ssbos.max_op_seq_overlapping_phys(phys_ranges, exact);
+        let last_op = self
+            .dirty_ssbos
+            .max_op_seq_overlapping_phys(phys_ranges, exact);
         if last_op == 0 {
             return Ok(Some(progress.consumed_seq()));
         }
@@ -606,8 +612,11 @@ impl VkMaxwell3dLandHandle {
         only_for_sibling_bytes: bool,
         reason: super::dirty_ssbo::ZPassNarrowReason,
     ) -> Vec<(u64, u64, Arc<[(u64, u64)]>)> {
-        self.dirty_ssbos
-            .take_whole_page_reports_to_narrow(phys_ranges, only_for_sibling_bytes, reason)
+        self.dirty_ssbos.take_whole_page_reports_to_narrow(
+            phys_ranges,
+            only_for_sibling_bytes,
+            reason,
+        )
     }
 
     /// Returns `true` if any GPU-dirty resident SSBO overlaps `phys_ranges` at 4 KiB page
@@ -858,7 +867,8 @@ impl VkMaxwell3dLandHandle {
             self.dirty_ssbos.bus_lands.fetch_add(1, Ordering::Relaxed);
         }
         if let Err(err) = self.pending_async.flush_with_shared_tx(&self.worker_tx) {
-            self.dirty_ssbos.restore_taken_records(matched, &keep_producer);
+            self.dirty_ssbos
+                .restore_taken_records(matched, &keep_producer);
             return Err(err);
         }
         let tx = {
@@ -869,7 +879,8 @@ impl VkMaxwell3dLandHandle {
             guard.clone()
         };
         let Some(tx) = tx else {
-            self.dirty_ssbos.restore_taken_records(matched, &keep_producer);
+            self.dirty_ssbos
+                .restore_taken_records(matched, &keep_producer);
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -880,7 +891,8 @@ impl VkMaxwell3dLandHandle {
             })
             .is_err()
         {
-            self.dirty_ssbos.restore_taken_records(matched, &keep_producer);
+            self.dirty_ssbos
+                .restore_taken_records(matched, &keep_producer);
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
         let super::worker::DirtySsbosReadback {
@@ -889,11 +901,13 @@ impl VkMaxwell3dLandHandle {
         } = match reply_rx.recv() {
             Ok(Ok(reply)) => reply,
             Ok(Err(err)) => {
-                self.dirty_ssbos.restore_taken_records(matched, &keep_producer);
+                self.dirty_ssbos
+                    .restore_taken_records(matched, &keep_producer);
                 return Err(vk_err_to_exec_err(&err));
             }
             Err(_) => {
-                self.dirty_ssbos.restore_taken_records(matched, &keep_producer);
+                self.dirty_ssbos
+                    .restore_taken_records(matched, &keep_producer);
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
             }
         };
@@ -1022,7 +1036,9 @@ impl VkMaxwell3dLandHandle {
 
     /// Records a `DataStage` wait on an in-flight `ImageStage` write (Rule 2).
     pub fn record_d2i_img_write_wait(&self, waited_ns: u64) {
-        self.perf.d2i_img_write_waits.fetch_add(1, Ordering::Relaxed);
+        self.perf
+            .d2i_img_write_waits
+            .fetch_add(1, Ordering::Relaxed);
         self.perf
             .d2i_img_write_wait_ns
             .fetch_add(waited_ns, Ordering::Relaxed);

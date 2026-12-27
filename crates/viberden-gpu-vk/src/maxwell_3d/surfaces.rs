@@ -940,10 +940,9 @@ impl Maxwell3dVkSession {
                             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                             let (h, dev) = dev_handles(ctx)?;
                             // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
-                            let completed = unsafe {
-                                dev.get_semaphore_counter_value(h.timeline_semaphore)
-                            }
-                            .unwrap_or(0);
+                            let completed =
+                                unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
+                                    .unwrap_or(0);
                             if completed >= f {
                                 self.perf
                                     .rest_copy_hit_done
@@ -958,7 +957,9 @@ impl Maxwell3dVkSession {
                     }
                     let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                     let bytes = ready.staging.read_host(ctx, ready.byte_len)?;
-                    if self.ready_rest_staging_pool.len() < super::hand_over::MAX_READY_REST_STAGING_POOL {
+                    if self.ready_rest_staging_pool.len()
+                        < super::hand_over::MAX_READY_REST_STAGING_POOL
+                    {
                         self.ready_rest_staging_pool.push(ready.staging);
                     } else {
                         ready.staging.destroy(ctx);
@@ -1210,10 +1211,8 @@ impl Maxwell3dVkSession {
         let keys = self.resident_surfaces.find_dirty_keys(phys_ranges);
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            let Some((image_id, producer_gen, packing_meta, origin)) = self
-                .resident_surfaces
-                .get(&key)
-                .map(|e| {
+            let Some((image_id, producer_gen, packing_meta, origin)) =
+                self.resident_surfaces.get(&key).map(|e| {
                     (
                         e.image_id,
                         e.content.producer_gen(),

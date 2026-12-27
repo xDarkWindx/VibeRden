@@ -12,7 +12,6 @@ use viberden_policy::GpuResidencyMode;
 use viberden_shader::{ShaderStage, TexTarget};
 
 use super::VkMaxwell3dSink;
-use crate::maxwell_3d::Vk3dPerfAtomics;
 use super::data_stage::PreparedComputeData;
 use super::hand_over::{HandedOver, NextSurface, drawn_snapshot};
 use super::image_stage::{ImageStage, RecycledComputeScratch};
@@ -28,6 +27,7 @@ use crate::kepler_compute_sink::{
     ComputeMipAssembleReq, ComputeStorageImageReq, ComputeTextureSource, DrawnTexture,
     DrawnTextureImage,
 };
+use crate::maxwell_3d::Vk3dPerfAtomics;
 use crate::maxwell_3d::{
     EarlyCopy, MipChainSlice, ResidentComputeReq, ResidentComputeSsboSlice, ResidentComputeUbo,
     ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, SCRATCH_SSBO_CONTENT_ID,

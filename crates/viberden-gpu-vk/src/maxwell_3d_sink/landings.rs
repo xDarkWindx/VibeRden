@@ -65,7 +65,9 @@ impl ImageLandings {
             .fold(0_u64, |sum, &(_, len)| sum.saturating_add(len));
         self.record(
             format!("{by} of 0x{len:x}"),
-            surfaces.into_iter().map(|(key, origin)| (key, None, origin)),
+            surfaces
+                .into_iter()
+                .map(|(key, origin)| (key, None, origin)),
             phys_ranges,
         );
     }

@@ -192,7 +192,11 @@ impl SubmitGate {
     fn leave_producers_away(&self) {
         let me = thread::current().id();
         let mut inside = self.inside();
-        if let Some(pos) = inside.producers_away_threads.iter().position(|&id| id == me) {
+        if let Some(pos) = inside
+            .producers_away_threads
+            .iter()
+            .position(|&id| id == me)
+        {
             let _ = inside.producers_away_threads.swap_remove(pos);
         }
         drop(inside);

@@ -199,19 +199,21 @@ impl OwnersByPage {
         let chunk_idx = page_usize / PAGE_LEDGER_CHUNK_PAGES;
         let in_chunk = page_usize % PAGE_LEDGER_CHUNK_PAGES;
         let rem_in_chunk = PAGE_LEDGER_CHUNK_PAGES.saturating_sub(in_chunk);
-        let rem_in_range = usize::try_from(end_page.saturating_sub(start_page)).unwrap_or(usize::MAX);
+        let rem_in_range =
+            usize::try_from(end_page.saturating_sub(start_page)).unwrap_or(usize::MAX);
         let count = rem_in_chunk.min(rem_in_range).min(out.len());
         if count == 0 {
             return 0;
         }
         if self.chunks.len() <= chunk_idx {
-            self.chunks.resize_with(chunk_idx.saturating_add(1), || None);
+            self.chunks
+                .resize_with(chunk_idx.saturating_add(1), || None);
         }
         let Some(slot) = self.chunks.get_mut(chunk_idx) else {
             return 0;
         };
-        let chunk = slot
-            .get_or_insert_with(|| vec![PageOwners::None; PAGE_LEDGER_CHUNK_PAGES].into());
+        let chunk =
+            slot.get_or_insert_with(|| vec![PageOwners::None; PAGE_LEDGER_CHUNK_PAGES].into());
         let Some(slice) = chunk.get_mut(in_chunk..in_chunk.saturating_add(count)) else {
             return 0;
         };

@@ -576,13 +576,15 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
     sink.apply_device_caps(custom_caps);
     assert!(sink.data.device_caps_synced);
     assert_eq!(
-        sink.data.translate_config
+        sink.data
+            .translate_config
             .device_caps
             .effective_ssbo_offset_align(),
         32
     );
     assert!(
-        sink.data.translate_config
+        sink.data
+            .translate_config
             .device_caps
             .supports_buffer_f32_atomic_add
     );
@@ -604,7 +606,8 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
         &[],
         &[ssbo],
         &[(ShaderStage::Fragment, 0, cbuf32)],
-        sink.data.translate_config
+        sink.data
+            .translate_config
             .device_caps
             .effective_ssbo_offset_align(),
         &mut bus32,
@@ -1174,7 +1177,8 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     // 1b) Same/overlapping GPU VA RW+RW and RW+RO coalesce into ONE shared-backing group
     //     (#286(a)) without incrementing ssbo_alias_rejects.
     let coalesced_rw = sink
-        .data.fetch_draw_ssbos_recorded(
+        .data
+        .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
             &ssbo_pair(true, true),
@@ -1192,7 +1196,8 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     assert_eq!(sink.ssbo_alias_rejects(), 2);
 
     let coalesced_rw_ro = sink
-        .data.fetch_draw_ssbos_recorded(
+        .data
+        .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
             &ssbo_pair(true, false),
@@ -1210,7 +1215,8 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
 
     // 2) Physically aliased RO+RO succeeds without incrementing ssbo_alias_rejects.
     let ro_fetched = sink
-        .data.fetch_draw_ssbos_recorded(
+        .data
+        .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
             &ssbo_pair(false, false),
@@ -1229,7 +1235,8 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     // 3) Disjoint RW+RW (64 B + 32 B) succeeds and streams changed spans cleanly to guest RAM.
     let both_writable = ssbo_pair(true, true);
     let disjoint_fetched = sink
-        .data.fetch_draw_ssbos_recorded(
+        .data
+        .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
             &both_writable,

@@ -2323,12 +2323,18 @@ pub(crate) mod tests {
         let k1 = dummy_key(0x10_0000, 4096, false);
         let k3 = dummy_key(0x30_0000, 4096, false);
 
-        let (h1, _) =
-            table.insert_or_replace_with_handles(dummy_entry(0x10_0000, 4096, 4096, false, 1, false), &[]);
-        let (h2, _) =
-            table.insert_or_replace_with_handles(dummy_entry(0x20_0000, 4096, 4096, false, 2, false), &[]);
-        let (h3, _) =
-            table.insert_or_replace_with_handles(dummy_entry(0x30_0000, 4096, 4096, true, 3, false), &[]);
+        let (h1, _) = table.insert_or_replace_with_handles(
+            dummy_entry(0x10_0000, 4096, 4096, false, 1, false),
+            &[],
+        );
+        let (h2, _) = table.insert_or_replace_with_handles(
+            dummy_entry(0x20_0000, 4096, 4096, false, 2, false),
+            &[],
+        );
+        let (h3, _) = table.insert_or_replace_with_handles(
+            dummy_entry(0x30_0000, 4096, 4096, true, 3, false),
+            &[],
+        );
         let (h1, h2, h3) = (h1.unwrap(), h2.unwrap(), h3.unwrap());
         assert_eq!(table.clean_lru.len(), 2);
 

@@ -754,7 +754,11 @@ impl CbufCacheEntry {
         }
     }
 
-    fn non_inline_region_write_epoch_now(&self, read: usize, bus: &dyn GpuMemoryBus) -> Option<u64> {
+    fn non_inline_region_write_epoch_now(
+        &self,
+        read: usize,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<u64> {
         if read == 0 {
             return Some(0);
         }
@@ -1018,10 +1022,8 @@ impl CbufReadCache {
                         && phys < mask.1
                         && super::image_writes::sorted_ranges_overlap(sorted_pa_len, phys, e_end)
                 }),
-                CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable => entry
-                    .page_stamps
-                    .as_deref()
-                    .is_some_and(|stamps| {
+                CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable => {
+                    entry.page_stamps.as_deref().is_some_and(|stamps| {
                         stamps.iter().any(|&(pg, _)| {
                             let pa0 = pg.get() << 12;
                             let pa1 = pa0.saturating_add(0x1000);
@@ -1033,7 +1035,8 @@ impl CbufReadCache {
                                     pa1,
                                 )
                         })
-                    }),
+                    })
+                }
                 CbufPhysMapping::ZeroUnmapped => false,
             };
             if hit {
@@ -1365,11 +1368,10 @@ impl CbufReadCache {
                                 false,
                             ));
                         }
-                        if let (Some(reg_idx), Some(saved_ni_reg)) = (
-                            entry.phys_region_idx,
-                            entry.non_inline_region_write_epoch,
-                        ) && bus.physical_region_non_inline_write_epoch(reg_idx)
-                            == Some(saved_ni_reg)
+                        if let (Some(reg_idx), Some(saved_ni_reg)) =
+                            (entry.phys_region_idx, entry.non_inline_region_write_epoch)
+                            && bus.physical_region_non_inline_write_epoch(reg_idx)
+                                == Some(saved_ni_reg)
                             && entry.is_away_from_inline_writes(&self.inline_page_epochs)
                         {
                             entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
@@ -1570,10 +1572,9 @@ impl CbufReadCache {
                         false,
                     ));
                 }
-                if let (Some(reg_idx), Some(saved_ni_reg)) = (
-                    entry.phys_region_idx,
-                    entry.non_inline_region_write_epoch,
-                ) && bus.physical_region_non_inline_write_epoch(reg_idx) == Some(saved_ni_reg)
+                if let (Some(reg_idx), Some(saved_ni_reg)) =
+                    (entry.phys_region_idx, entry.non_inline_region_write_epoch)
+                    && bus.physical_region_non_inline_write_epoch(reg_idx) == Some(saved_ni_reg)
                     && entry.is_away_from_inline_writes(&self.inline_page_epochs)
                 {
                     entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
@@ -1673,8 +1674,9 @@ impl CbufReadCache {
                     let region_write_epoch = checked_reg_ep
                         .unwrap_or_else(|| entry.region_write_epoch_now(address, read_usize, bus));
                     checked_reg_ep = Some(region_write_epoch);
-                    let non_inline_region_write_epoch = checked_ni_reg_ep
-                        .unwrap_or_else(|| entry.non_inline_region_write_epoch_now(read_usize, bus));
+                    let non_inline_region_write_epoch = checked_ni_reg_ep.unwrap_or_else(|| {
+                        entry.non_inline_region_write_epoch_now(read_usize, bus)
+                    });
                     checked_ni_reg_ep = Some(non_inline_region_write_epoch);
                     if bus.validate_gpu_page_epochs(stamps) {
                         entry.global_write_epoch = global_ep;
@@ -1725,8 +1727,9 @@ impl CbufReadCache {
                 // tells of it.
                 checked_reg_ep
                     .get_or_insert_with(|| entry.region_write_epoch_now(address, read_usize, bus));
-                checked_ni_reg_ep
-                    .get_or_insert_with(|| entry.non_inline_region_write_epoch_now(read_usize, bus));
+                checked_ni_reg_ep.get_or_insert_with(|| {
+                    entry.non_inline_region_write_epoch_now(read_usize, bus)
+                });
                 let pre_arm_armed = bus.armed_invalidation_epoch();
                 let pre_arm_reg_armed = entry
                     .phys_region_idx
@@ -1790,12 +1793,13 @@ impl CbufReadCache {
                                         } else {
                                             direct_phys_changed = true;
                                             direct_phys_zeroed = entry.zeroed_any;
-                                            direct_data = u16::try_from(len_usize).ok().map(|len| {
-                                                CbufData::Inline {
-                                                    len,
-                                                    data: inline_buf,
-                                                }
-                                            });
+                                            direct_data =
+                                                u16::try_from(len_usize).ok().map(|len| {
+                                                    CbufData::Inline {
+                                                        len,
+                                                        data: inline_buf,
+                                                    }
+                                                });
                                             direct_eq = Some(false);
                                         }
                                     }
@@ -1859,8 +1863,11 @@ impl CbufReadCache {
                                         }
                                     }
                                 } else if data_len == cached_head.len() {
-                                    match bus.read_physical_if_changed(*phys, cached_head, data_part)
-                                    {
+                                    match bus.read_physical_if_changed(
+                                        *phys,
+                                        cached_head,
+                                        data_part,
+                                    ) {
                                         Some(false) => direct_eq = Some(true),
                                         Some(true) => {
                                             tail_part.fill(0);
@@ -1869,7 +1876,8 @@ impl CbufReadCache {
                                             direct_eq = Some(false);
                                         }
                                         None => {
-                                            direct_eq = bus.bytes_equal_physical(*phys, cached_head);
+                                            direct_eq =
+                                                bus.bytes_equal_physical(*phys, cached_head);
                                             if direct_eq == Some(false) {
                                                 tail_part.fill(0);
                                                 if bus.read_physical_bytes(*phys, data_part) {
@@ -1919,12 +1927,13 @@ impl CbufReadCache {
                                             tail_part.fill(0);
                                             direct_phys_changed = true;
                                             direct_phys_zeroed = entry.zeroed_any;
-                                            direct_data = u16::try_from(len_usize).ok().map(|len| {
-                                                CbufData::Inline {
-                                                    len,
-                                                    data: inline_buf,
-                                                }
-                                            });
+                                            direct_data =
+                                                u16::try_from(len_usize).ok().map(|len| {
+                                                    CbufData::Inline {
+                                                        len,
+                                                        data: inline_buf,
+                                                    }
+                                                });
                                             direct_eq = Some(false);
                                         }
                                     }
@@ -2016,68 +2025,71 @@ impl CbufReadCache {
                                         }
                                     }
                                 } else if data_len == cached_head.len() {
-                                let mut off = 0usize;
-                                let mut diff_idx: Option<usize> = None;
-                                let mut all_ok = true;
-                                for (i, &(pa, slen)) in spans.iter().enumerate() {
-                                    let end = off.saturating_add(slen);
-                                    let (Some(exp_s), Some(dst_s)) =
-                                        (cached_head.get(off..end), data_part.get_mut(off..end))
-                                    else {
-                                        all_ok = false;
-                                        break;
-                                    };
-                                    match bus.read_physical_if_changed(pa, exp_s, dst_s) {
-                                        Some(false) => off = end,
-                                        Some(true) => {
-                                            diff_idx = Some(i);
-                                            off = end;
-                                            break;
-                                        }
-                                        None => {
+                                    let mut off = 0usize;
+                                    let mut diff_idx: Option<usize> = None;
+                                    let mut all_ok = true;
+                                    for (i, &(pa, slen)) in spans.iter().enumerate() {
+                                        let end = off.saturating_add(slen);
+                                        let (Some(exp_s), Some(dst_s)) = (
+                                            cached_head.get(off..end),
+                                            data_part.get_mut(off..end),
+                                        ) else {
                                             all_ok = false;
                                             break;
-                                        }
-                                    }
-                                }
-                                if all_ok {
-                                    if let Some(d_i) = diff_idx {
-                                        let prefix_end = spans
-                                            .iter()
-                                            .take(d_i)
-                                            .fold(0usize, |acc, &(_, s)| acc.saturating_add(s));
-                                        if prefix_end > 0
-                                            && let (Some(dp), Some(ep)) = (
-                                                data_part.get_mut(..prefix_end),
-                                                cached_head.get(..prefix_end),
-                                            )
-                                        {
-                                            dp.copy_from_slice(ep);
-                                        }
-                                        let mut rem_ok = true;
-                                        for &(pa, slen) in spans.iter().skip(d_i.saturating_add(1))
-                                        {
-                                            let end = off.saturating_add(slen);
-                                            let Some(dst_s) = data_part.get_mut(off..end) else {
-                                                rem_ok = false;
-                                                break;
-                                            };
-                                            if !bus.read_physical_bytes(pa, dst_s) {
-                                                rem_ok = false;
+                                        };
+                                        match bus.read_physical_if_changed(pa, exp_s, dst_s) {
+                                            Some(false) => off = end,
+                                            Some(true) => {
+                                                diff_idx = Some(i);
+                                                off = end;
                                                 break;
                                             }
-                                            off = end;
+                                            None => {
+                                                all_ok = false;
+                                                break;
+                                            }
                                         }
-                                        if rem_ok {
-                                            tail_part.fill(0);
-                                            direct_phys_changed = true;
-                                            direct_phys_zeroed = entry.zeroed_any;
-                                            direct_eq = Some(false);
-                                        }
-                                    } else {
-                                        direct_eq = Some(true);
                                     }
-                                }
+                                    if all_ok {
+                                        if let Some(d_i) = diff_idx {
+                                            let prefix_end = spans
+                                                .iter()
+                                                .take(d_i)
+                                                .fold(0usize, |acc, &(_, s)| acc.saturating_add(s));
+                                            if prefix_end > 0
+                                                && let (Some(dp), Some(ep)) = (
+                                                    data_part.get_mut(..prefix_end),
+                                                    cached_head.get(..prefix_end),
+                                                )
+                                            {
+                                                dp.copy_from_slice(ep);
+                                            }
+                                            let mut rem_ok = true;
+                                            for &(pa, slen) in
+                                                spans.iter().skip(d_i.saturating_add(1))
+                                            {
+                                                let end = off.saturating_add(slen);
+                                                let Some(dst_s) = data_part.get_mut(off..end)
+                                                else {
+                                                    rem_ok = false;
+                                                    break;
+                                                };
+                                                if !bus.read_physical_bytes(pa, dst_s) {
+                                                    rem_ok = false;
+                                                    break;
+                                                }
+                                                off = end;
+                                            }
+                                            if rem_ok {
+                                                tail_part.fill(0);
+                                                direct_phys_changed = true;
+                                                direct_phys_zeroed = entry.zeroed_any;
+                                                direct_eq = Some(false);
+                                            }
+                                        } else {
+                                            direct_eq = Some(true);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2127,16 +2139,13 @@ impl CbufReadCache {
                         let cs = entry.clean_submits;
                         let st = entry.arm_strikes;
                         self.diag.slow_unarmed_eq = self.diag.slow_unarmed_eq.saturating_add(1);
-                        self.diag.unarmed_eq_bytes = self
-                            .diag
-                            .unarmed_eq_bytes
-                            .saturating_add(mapped_len as u64);
+                        self.diag.unarmed_eq_bytes =
+                            self.diag.unarmed_eq_bytes.saturating_add(mapped_len as u64);
                         match cf {
                             0 => self.diag.unarm_eq_cf0 = self.diag.unarm_eq_cf0.saturating_add(1),
                             1 => self.diag.unarm_eq_cf1 = self.diag.unarm_eq_cf1.saturating_add(1),
                             _ => {
-                                self.diag.unarm_eq_cf2p =
-                                    self.diag.unarm_eq_cf2p.saturating_add(1);
+                                self.diag.unarm_eq_cf2p = self.diag.unarm_eq_cf2p.saturating_add(1);
                             }
                         }
                         if cs >= 16 {
@@ -2271,8 +2280,7 @@ impl CbufReadCache {
                             0 => self.diag.unarm_eq_cf0 = self.diag.unarm_eq_cf0.saturating_add(1),
                             1 => self.diag.unarm_eq_cf1 = self.diag.unarm_eq_cf1.saturating_add(1),
                             _ => {
-                                self.diag.unarm_eq_cf2p =
-                                    self.diag.unarm_eq_cf2p.saturating_add(1);
+                                self.diag.unarm_eq_cf2p = self.diag.unarm_eq_cf2p.saturating_add(1);
                             }
                         }
                         if cs >= 16 {
@@ -2615,7 +2623,9 @@ pub(super) fn collect_compute_cbuf_cpu_spans(
         if start >= read_len {
             return;
         }
-        let end = start.saturating_add(usize::try_from(len).unwrap_or(0)).min(read_len);
+        let end = start
+            .saturating_add(usize::try_from(len).unwrap_or(0))
+            .min(read_len);
         if end > start {
             spans.push((start, end));
         }
@@ -2922,10 +2932,8 @@ fn fetch_stage_cbufs_cached(
             })?;
             let len = min_usize.max(NativeRootTables::SIZE_BYTES);
             let words_opt = native_root_tables.and_then(|rt| rt.data(cbuf.binding));
-            let rt_slot_idx = usize::try_from(
-                cbuf.binding.saturating_sub(NativeRootTables::FIRST_BANK),
-            )
-            .ok();
+            let rt_slot_idx =
+                usize::try_from(cbuf.binding.saturating_sub(NativeRootTables::FIRST_BANK)).ok();
             if let Some(words) = words_opt
                 && let Some(slot_idx) = rt_slot_idx
                 && let Some((l, w, cached, cid)) = cbuf_cache
@@ -4566,11 +4574,15 @@ mod inline_coherence_tests {
         cache.dirty_ssbos.on_frame_presented();
         for _ in 0..200 {
             cache.on_submit_boundary();
-            let _ = cache.read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus).unwrap();
+            let _ = cache
+                .read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus)
+                .unwrap();
         }
         let looks_frame1 = bus.looks();
         cache.on_submit_boundary();
-        let _ = cache.read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus).unwrap();
+        let _ = cache
+            .read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus)
+            .unwrap();
         assert!(
             bus.looks() > looks_frame1,
             "cbuf must not arm within frame 1 regardless of submit count"
@@ -4580,12 +4592,20 @@ mod inline_coherence_tests {
         for _ in 0..4 {
             cache.dirty_ssbos.on_frame_presented();
             cache.on_submit_boundary();
-            let _ = cache.read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus).unwrap();
+            let _ = cache
+                .read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus)
+                .unwrap();
         }
         let looks_armed = bus.looks();
         cache.on_submit_boundary();
-        let _ = cache.read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus).unwrap();
-        assert_eq!(bus.looks(), looks_armed, "static cbuf must arm after 3 clean frames");
+        let _ = cache
+            .read_cached_span_fast(GpuVAddr::new(VA), 64, &mut bus)
+            .unwrap();
+        assert_eq!(
+            bus.looks(),
+            looks_armed,
+            "static cbuf must arm after 3 clean frames"
+        );
     }
 
     #[test]
@@ -4650,14 +4670,15 @@ mod inline_coherence_tests {
             fn read_gpu(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
                 let base = 0x1_0000_0000_u64;
                 let off = usize::try_from(va.get().saturating_sub(base)).unwrap_or(usize::MAX);
-                self.reads.borrow_mut().push((va.get().saturating_sub(base), dst.len()));
-                let src = self
-                    .ram
-                    .get(off..off.saturating_add(dst.len()))
-                    .ok_or(GpuExecError::UnmappedGpuVa {
+                self.reads
+                    .borrow_mut()
+                    .push((va.get().saturating_sub(base), dst.len()));
+                let src = self.ram.get(off..off.saturating_add(dst.len())).ok_or(
+                    GpuExecError::UnmappedGpuVa {
                         gpu_va: va,
                         len: ByteLen::new(dst.len() as u64),
-                    })?;
+                    },
+                )?;
                 dst.copy_from_slice(src);
                 Ok(())
             }
@@ -4690,9 +4711,10 @@ mod inline_coherence_tests {
                 len: ByteLen,
                 out: &mut Vec<(u64, u64)>,
             ) -> Result<(), GpuExecError> {
-                let off = gpu_va.get().checked_sub(0x1_0000_0000).ok_or(
-                    GpuExecError::UnmappedGpuVa { gpu_va, len },
-                )?;
+                let off = gpu_va
+                    .get()
+                    .checked_sub(0x1_0000_0000)
+                    .ok_or(GpuExecError::UnmappedGpuVa { gpu_va, len })?;
                 if off.saturating_add(len.get()) > self.ram.len() as u64 {
                     return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
                 }
@@ -4823,7 +4845,10 @@ mod inline_coherence_tests {
         // Must read ONLY the 16-byte SSBO pointer span [0x00..0x10), never [0x40..0x4C)!
         assert_eq!(*bus.reads.borrow(), vec![(0x00, 0x10)]);
         assert_eq!(out_res_ubos.len(), 1);
-        assert_eq!(out_res_ubos.first().map(|r| (r.0, r.1, r.2)), Some((2, cid, 0)));
+        assert_eq!(
+            out_res_ubos.first().map(|r| (r.0, r.1, r.2)),
+            Some((2, cid, 0))
+        );
         assert_eq!(out_cbufs.len(), 1);
         let parsed = out_cbufs
             .first()
@@ -4839,41 +4864,42 @@ mod inline_coherence_tests {
         let armed_key = (0x10_0000_u64, 64, 64);
         let unarmed_stale_key = (0x20_0000_u64, 64, 64);
         let unarmed_recent_key = (0x30_0000_u64, 64, 64);
-        let make_entry = |key: (u64, usize, usize), last_used_frame: u64, armed: bool| CbufCacheEntry {
-            key,
-            alive: true,
-            bytes: CbufData::from_slice(&[0u8; 64]),
-            cbuf_id: 1,
-            zeroed_any: false,
-            global_write_epoch: 1,
-            non_inline_write_epoch: 1,
-            inline_page_seq: 0,
-            phys_map: CbufPhysMapping::Single {
-                phys: key.0,
-                len: 64,
-            },
-            phys_start_pg: key.0 >> 12,
-            phys_page_count: 1,
-            phys_start_line: key.0 >> 8,
-            phys_line_count: 1,
-            phys_region_idx: None,
-            region_write_epoch: None,
-            non_inline_region_write_epoch: None,
-            armed_invalidation_epoch: armed.then_some(1),
-            armed_region_epoch: None,
-            page_stamps: armed.then(|| Arc::from([(PageIndex::new(1), ContentEpoch::new(1))])),
-            phys_index_wide: false,
-            gmmu_mapping_gen: 1,
-            host_mapping_epoch: Some(1),
-            submit_seq: 1,
-            last_used_frame,
-            consecutive_misses: 0,
-            clean_submits: 0,
-            last_clean_frame: 0,
-            clean_frames: 0,
-            arm_strikes: 0,
-            last_arm_inval_frame: 0,
-        };
+        let make_entry =
+            |key: (u64, usize, usize), last_used_frame: u64, armed: bool| CbufCacheEntry {
+                key,
+                alive: true,
+                bytes: CbufData::from_slice(&[0u8; 64]),
+                cbuf_id: 1,
+                zeroed_any: false,
+                global_write_epoch: 1,
+                non_inline_write_epoch: 1,
+                inline_page_seq: 0,
+                phys_map: CbufPhysMapping::Single {
+                    phys: key.0,
+                    len: 64,
+                },
+                phys_start_pg: key.0 >> 12,
+                phys_page_count: 1,
+                phys_start_line: key.0 >> 8,
+                phys_line_count: 1,
+                phys_region_idx: None,
+                region_write_epoch: None,
+                non_inline_region_write_epoch: None,
+                armed_invalidation_epoch: armed.then_some(1),
+                armed_region_epoch: None,
+                page_stamps: armed.then(|| Arc::from([(PageIndex::new(1), ContentEpoch::new(1))])),
+                phys_index_wide: false,
+                gmmu_mapping_gen: 1,
+                host_mapping_epoch: Some(1),
+                submit_seq: 1,
+                last_used_frame,
+                consecutive_misses: 0,
+                clean_submits: 0,
+                last_clean_frame: 0,
+                clean_frames: 0,
+                arm_strikes: 0,
+                last_arm_inval_frame: 0,
+            };
         cache.slab.push(make_entry(armed_key, 1, true));
         cache.key_to_slot.insert(armed_key, 0);
         cache.slab.push(make_entry(unarmed_stale_key, 1, false));
@@ -5502,7 +5528,10 @@ mod inline_coherence_tests {
                 &mut bus,
             )
             .unwrap();
-        assert_ne!(id_eq, id_race, "racing write must invalidate cached pre-read epoch");
+        assert_ne!(
+            id_eq, id_race,
+            "racing write must invalidate cached pre-read epoch"
+        );
         assert_eq!(d_race.as_slice()[0], 0x7E);
     }
 
@@ -5597,7 +5626,10 @@ mod inline_coherence_tests {
                 .unwrap();
         }
         assert!(worker_hold.as_slice().iter().all(|&b| b == 0x10));
-        assert_eq!(cache.local_arc_count, 0, "held Arc must never be recycled into pool");
+        assert_eq!(
+            cache.local_arc_count, 0,
+            "held Arc must never be recycled into pool"
+        );
     }
 
     #[test]

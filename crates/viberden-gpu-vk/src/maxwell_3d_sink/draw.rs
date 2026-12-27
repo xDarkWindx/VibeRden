@@ -28,6 +28,7 @@ use super::exact_draw::{ValidatedDrawContext, span_to_gpu_range};
 use super::hand_over::NextSurface;
 use super::heap_candidates::HeapCandidates;
 use super::heap_surfaces::SeenSurfaces;
+use super::image_stage::{ImageStage, RecycledDrawScratch};
 use super::ranges::effective_mapping_epochs;
 use super::residency::{TargetSurface, build_rt_resident_key, build_zeta_resident_key};
 use super::resident_textures::try_resolve_resident_tex_binding;
@@ -48,8 +49,7 @@ use super::textures::{
     ResidentTexLookupCtx, StageWatchedEpochs, WatchedDescWord, common_sample_grid,
     compute_integer_tex_masks, compute_sampled_buffer_tex_masks, compute_unnormalized_tex_masks,
     fetch_maxwell_textures_2d_inner_diag, is_sint_vk_format, is_uint_vk_format,
-    resolve_tic_texture, tic_dirty_overlap_phys_ranges,
-    validate_desc_words,
+    resolve_tic_texture, tic_dirty_overlap_phys_ranges, validate_desc_words,
 };
 use super::tic::{
     DecodedTexture2d, build_sampler_from_tsc, compute_tic_cache_footprint, tic_host_swizzle,
@@ -60,7 +60,6 @@ use super::worker::{
     OptimisticSurfaceSync, OptionalDrawStages, ResidentDrawInputs, WorkerDrawKind, WorkerDrawReq,
     WorkerMsg, WorkerResidentDrawReq, WorkerSsboSlice, empty_bytes_arc, empty_page_stamps,
 };
-use super::image_stage::{ImageStage, RecycledDrawScratch};
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
 use crate::maxwell_3d::{
     EarlyCopy, MAX_COLOR_ATTACHMENTS, Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexLayout,
@@ -301,7 +300,9 @@ fn desc_pages_cooled_down(
         match desc_page_strikes.get(&page_va) {
             None => true,
             Some(state) if state.strikes < 4 => true,
-            Some(state) => state.strikes < u8::MAX && cur_frame.saturating_sub(state.last_frame) >= 60,
+            Some(state) => {
+                state.strikes < u8::MAX && cur_frame.saturating_sub(state.last_frame) >= 60
+            }
         }
     })
 }
@@ -360,7 +361,10 @@ fn try_rearm_desc_pages(
                     .unwrap_or(ContentEpoch::ZERO);
                 if let Some(state) = desc_page_strikes.get_mut(&page_va) {
                     if state.last_epoch != page_ep {
-                        state.strikes = state.strikes.saturating_add(1).min(u8::MAX.saturating_sub(1));
+                        state.strikes = state
+                            .strikes
+                            .saturating_add(1)
+                            .min(u8::MAX.saturating_sub(1));
                         state.last_epoch = page_ep;
                         state.last_frame = cur_frame;
                     }
@@ -833,14 +837,13 @@ impl ImageStage {
             if let Some((ref zeta, _)) = zeta_key_info {
                 target_keys.push(zeta.next(false));
             }
-            let landed =
-                self.pre_land_for_resident_keys(
-                    &target_keys,
-                    &mut snapshots,
-                    &target,
-                    &mut work_seqs,
-                    bus,
-                )?;
+            let landed = self.pre_land_for_resident_keys(
+                &target_keys,
+                &mut snapshots,
+                &target,
+                &mut work_seqs,
+                bus,
+            )?;
             // Nothing after this point names the surfaces that gave their bytes away.
             cur_topology_for_memo = cur_topology_for_memo.wrapping_add(landed.handed_over);
         }
@@ -1233,33 +1236,32 @@ impl ImageStage {
                             if self.validated_clean_surfaces.len() > 1024 {
                                 self.validated_clean_surfaces.clear();
                             }
-                            let mut validate_one = |img_id: u64,
-                                                    stamps: &Arc<[(PageIndex, ContentEpoch)]>|
-                             -> bool {
-                                if let Some((c_stamps, c_armed, c_regs)) =
-                                    self.validated_clean_surfaces.get_mut(&img_id)
-                                    && Arc::ptr_eq(c_stamps, stamps)
-                                {
-                                    if *c_armed == armed {
-                                        return true;
+                            let mut validate_one =
+                                |img_id: u64, stamps: &Arc<[(PageIndex, ContentEpoch)]>| -> bool {
+                                    if let Some((c_stamps, c_armed, c_regs)) =
+                                        self.validated_clean_surfaces.get_mut(&img_id)
+                                        && Arc::ptr_eq(c_stamps, stamps)
+                                    {
+                                        if *c_armed == armed {
+                                            return true;
+                                        }
+                                        if !c_regs.is_empty() && c_regs.is_valid(bus) {
+                                            *c_armed = armed;
+                                            return true;
+                                        }
                                     }
-                                    if !c_regs.is_empty() && c_regs.is_valid(bus) {
-                                        *c_armed = armed;
-                                        return true;
+                                    any_slow_validated = true;
+                                    let pre_surf_armed = bus.armed_invalidation_epoch();
+                                    let pre_surf_regs = ArmedRegionEpochs::capture(bus, stamps);
+                                    if !bus.validate_gpu_page_epochs(stamps) {
+                                        return false;
                                     }
-                                }
-                                any_slow_validated = true;
-                                let pre_surf_armed = bus.armed_invalidation_epoch();
-                                let pre_surf_regs = ArmedRegionEpochs::capture(bus, stamps);
-                                if !bus.validate_gpu_page_epochs(stamps) {
-                                    return false;
-                                }
-                                if let Some(a) = pre_surf_armed {
-                                    self.validated_clean_surfaces
-                                        .insert(img_id, (Arc::clone(stamps), a, pre_surf_regs));
-                                }
-                                true
-                            };
+                                    if let Some(a) = pre_surf_armed {
+                                        self.validated_clean_surfaces
+                                            .insert(img_id, (Arc::clone(stamps), a, pre_surf_regs));
+                                    }
+                                    true
+                                };
                             for (img_id, stamps) in inline_ids
                                 .iter()
                                 .take(inline_len)
@@ -1301,8 +1303,9 @@ impl ImageStage {
                             )
                             .read_since(writes_seen, bus)
                         } else {
-                            let mut all_stamps =
-                                Vec::with_capacity(inline_len.saturating_add(overflow_stamps.len()));
+                            let mut all_stamps = Vec::with_capacity(
+                                inline_len.saturating_add(overflow_stamps.len()),
+                            );
                             all_stamps.extend_from_slice(
                                 inline_stamps.get(..inline_len).unwrap_or_default(),
                             );
@@ -1467,27 +1470,26 @@ impl ImageStage {
                             m.inline_page_seq = cur_inline_seq_tex;
                             true
                         } else {
-                        self.perf
-                            .tex_memo_slow_coherent
-                            .fetch_add(1, Ordering::Relaxed);
-                        let tex_ok = validate_tex_ok(m, &mut self.texture_cache, bus);
-                        let desc_ok = m.desc_words_valid
-                            && (((same_submit || cur_armed_tex.is_none())
-                                && !m.desc_region_epochs.is_empty()
-                                && ((non_inline_same
-                                    && m.desc_region_epochs.inline_clean_since(
-                                        &self.image_inline_page_epochs,
-                                        m.inline_page_seq,
-                                    ))
-                                    || m.desc_region_epochs.is_valid(bus)))
-                                || (validate_desc_words(&m.desc_words, bus) && {
-                                    m.desc_region_epochs.follow(writes_seen, bus);
-                                    true
-                                }));
-                        if tex_ok && desc_ok {
-                            let cur_frame = self.dirty_ssbos.frame_seq();
-                            let recovered_ok =
-                                if !same_submit
+                            self.perf
+                                .tex_memo_slow_coherent
+                                .fetch_add(1, Ordering::Relaxed);
+                            let tex_ok = validate_tex_ok(m, &mut self.texture_cache, bus);
+                            let desc_ok = m.desc_words_valid
+                                && (((same_submit || cur_armed_tex.is_none())
+                                    && !m.desc_region_epochs.is_empty()
+                                    && ((non_inline_same
+                                        && m.desc_region_epochs.inline_clean_since(
+                                            &self.image_inline_page_epochs,
+                                            m.inline_page_seq,
+                                        ))
+                                        || m.desc_region_epochs.is_valid(bus)))
+                                    || (validate_desc_words(&m.desc_words, bus) && {
+                                        m.desc_region_epochs.follow(writes_seen, bus);
+                                        true
+                                    }));
+                            if tex_ok && desc_ok {
+                                let cur_frame = self.dirty_ssbos.frame_seq();
+                                let recovered_ok = if !same_submit
                                     && !m.desc_arm_blocked
                                     && cur_frame >= m.desc_rearm_retry_frame
                                 {
@@ -1526,16 +1528,16 @@ impl ImageStage {
                                 } else {
                                     true
                                 };
-                            if recovered_ok {
-                                m.global_write_epoch = cg;
-                                m.non_inline_write_epoch = cur_non_inline_tex;
-                                m.inline_page_seq = cur_inline_seq_tex;
-                                m.submit_seq = self.submit_seq;
+                                if recovered_ok {
+                                    m.global_write_epoch = cg;
+                                    m.non_inline_write_epoch = cur_non_inline_tex;
+                                    m.inline_page_seq = cur_inline_seq_tex;
+                                    m.submit_seq = self.submit_seq;
+                                }
+                                recovered_ok
+                            } else {
+                                false
                             }
-                            recovered_ok
-                        } else {
-                            false
-                        }
                         }
                     } else if (m.armed_invalidation_epoch.is_some()
                         && !m.watched_armed_region_epochs.is_empty()
@@ -3811,18 +3813,18 @@ impl ImageStage {
             if zero_draw || (fetched_ssbos.written.is_empty() && xfb_targets.is_empty()) {
                 Vec::new()
             } else {
-            let mut written = std::mem::take(&mut self.scratch_written_ranges);
-            fetched_ssbos.written_ranges_into(&mut written);
-            for target in xfb_targets {
-                target.add_written(&mut written);
-            }
-            let out = written
-                .iter()
-                .map(|r| (r.content_id, r.start, r.end))
-                .collect();
-            self.scratch_written_ranges = written;
-            out
-        };
+                let mut written = std::mem::take(&mut self.scratch_written_ranges);
+                fetched_ssbos.written_ranges_into(&mut written);
+                for target in xfb_targets {
+                    target.add_written(&mut written);
+                }
+                let out = written
+                    .iter()
+                    .map(|r| (r.content_id, r.start, r.end))
+                    .collect();
+                self.scratch_written_ranges = written;
+                out
+            };
         let is_indirect_draw = matches!(
             &kind,
             WorkerDrawKind::Arrays {
@@ -4200,10 +4202,7 @@ impl ImageStage {
         self.perf.img_dep_draws.fetch_add(1, Ordering::Relaxed);
         if !req.resident_textures.is_empty()
             || !req.resident_storage_images.is_empty()
-            || req
-                .heap
-                .as_ref()
-                .is_some_and(|h| !h.resident.is_empty())
+            || req.heap.as_ref().is_some_and(|h| !h.resident.is_empty())
         {
             self.perf.img_dep_crossings.fetch_add(1, Ordering::Relaxed);
         }

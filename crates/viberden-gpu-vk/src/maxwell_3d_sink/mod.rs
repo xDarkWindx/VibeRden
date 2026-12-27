@@ -70,7 +70,9 @@ use std::time::{Duration, Instant};
 use viberden_gpu_core::maxwell::list_indirect::{
     ListDrawWords, ListSlotTable, SLOT_WORDS, is_placeholder, placeholder_slot, placeholder_word,
 };
-use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dDrawSnapshot};
+use viberden_gpu_core::maxwell::{
+    GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dDrawSnapshot,
+};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{
     AstcDecodeMode, GpuProfileConfig, GpuResidencyMode, ImageAliasMode, LinearClearFillMode,
@@ -94,27 +96,26 @@ use crate::window_presenter::SwapchainPresentStats;
 use crate::{ValidationReport, VkBackendError};
 
 use by_draw_state::ByDrawState;
+pub use cbufs::CbufCacheDiag;
 use cbufs::CbufReadCache;
 use cpu_copies::{CpuCopies, DrawnForCpu};
+pub use data_image_split::{ImageOp, SplitDataStage, SplitImageStage};
 use data_stage::DataStage;
 use descriptor_cache::DescriptorPoolCache;
 pub(crate) use descriptor_cache::tic_raw_address_is_unmapped;
-use dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_record_overlays};
-pub(crate) use exact_draw::span_to_gpu_range;
-use geometry::GeomBufferCache;
-use image_stage::ImageStage;
-pub use cbufs::CbufCacheDiag;
-pub use data_image_split::{ImageOp, SplitDataStage, SplitImageStage};
 pub use dirty_ssbo::{
     DataOpSeqGuard, ImageOpSeqGuard, ZPassNarrowReason, enter_data_op_seq, enter_image_op_seq,
 };
+use dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_record_overlays};
+pub(crate) use exact_draw::span_to_gpu_range;
+use geometry::GeomBufferCache;
 pub use handles::{
     CPU_READ, EarlySsboBatchLandCallback, EarlySsboLandCallback, EarlySsboLandItem,
     EarlySsboLandSpans, LandedSsbo, LandedSsbos, QueuedFrame, ResidentLandCommitFn,
     ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
+use image_stage::ImageStage;
 pub use image_writes::{ImageWritesInFlight, SharedImageWrites};
-pub use undo_journal::{UndoJournal, UndoJournalDiag};
 pub(crate) use landings::{BufferLandings, ImageLandings};
 use mesh_programs::MeshProgramCache;
 use ranges::PhysRangeCache;
@@ -161,6 +162,7 @@ pub(crate) use tic::{
 };
 pub use translate::ShaderDumpTarget;
 pub(crate) use translate::fnv1a64;
+pub use undo_journal::{UndoJournal, UndoJournalDiag};
 pub(crate) use worker::CbufData;
 use worker::{
     ActiveSessionKey, COMPUTE_REQ_BATCH_XFER, CbufArcPool, DRAW_REQ_BATCH_XFER,
@@ -754,10 +756,8 @@ impl VkMaxwell3dSink {
         let byte_len = u64::from(count).saturating_mul(4);
         if self.data.config.residency_mode != GpuResidencyMode::Exact {
             self.data.ssbo_content_cache.sync_landed_ssbos(bus);
-            if let Some((content_id, offset)) = self
-                .data
-                .ssbo_content_cache
-                .try_bind_dirty_ssbo_as_vb(
+            if let Some((content_id, offset)) =
+                self.data.ssbo_content_cache.try_bind_dirty_ssbo_as_vb(
                     gpu_va.get(),
                     byte_len,
                     Some(&self.data.dirty_surfaces),
@@ -1195,7 +1195,9 @@ impl VkMaxwell3dSink {
     /// Returns the count of `VkPipelineCache` export/I/O errors encountered during teardown save.
     #[must_use]
     pub fn pipeline_cache_save_errors(&self) -> u64 {
-        self.image.pipeline_cache_save_errors.load(Ordering::Relaxed)
+        self.image
+            .pipeline_cache_save_errors
+            .load(Ordering::Relaxed)
     }
 
     /// Returns the most recent `VkPipelineCache` export/I/O save error, if any.

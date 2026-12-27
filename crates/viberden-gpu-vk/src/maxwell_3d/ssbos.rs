@@ -1865,9 +1865,10 @@ impl Maxwell3dVkSession {
                 &[],
             );
         }
-        let len_u = usize::try_from(len)
-            .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
-        self.resident_ssbos.mark_dirty_range(content_id, offset, len_u)?;
+        let len_u =
+            usize::try_from(len).map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
+        self.resident_ssbos
+            .mark_dirty_range(content_id, offset, len_u)?;
         if !early_copies.is_empty() {
             self.resident_ssbos.ask_early_copies(early_copies);
         }
@@ -1990,8 +1991,8 @@ impl Maxwell3dVkSession {
                 &[],
             );
         }
-        let len_u = usize::try_from(len)
-            .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
+        let len_u =
+            usize::try_from(len).map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
         self.resident_ssbos
             .mark_dirty_range(dst_content_id, dst_offset, len_u)?;
         if !early_copies.is_empty() {

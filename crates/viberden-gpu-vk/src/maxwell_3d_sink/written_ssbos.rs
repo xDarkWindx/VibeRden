@@ -273,10 +273,7 @@ impl DataStage {
                 return Ok(());
             }
             if is_empty_early {
-                Vk3dPerfAtomics::add_ns_opt(
-                    &self.perf.written_ssbo_empty_early_ns,
-                    t_empty_early,
-                );
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.written_ssbo_empty_early_ns, t_empty_early);
             }
             cached_meta = self
                 .ssbo_content_cache
@@ -311,15 +308,8 @@ impl DataStage {
                 } else {
                     None
                 };
-                let number = self.number_registered_write(
-                    content_id,
-                    pages,
-                    exact,
-                    &phys,
-                    op_seq,
-                    None,
-                    bus,
-                )?;
+                let number = self
+                    .number_registered_write(content_id, pages, exact, &phys, op_seq, None, bus)?;
                 if let Some(number) = number {
                     if let Some(early) = early {
                         early.ask(content_id, number.get());

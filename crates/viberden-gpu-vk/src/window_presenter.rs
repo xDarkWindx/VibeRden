@@ -491,23 +491,23 @@ impl WindowSwapchainCore {
         let mut slots_vec: Vec<PresentFrameSlot> = Vec::with_capacity(MAX_PRESENT_FRAME_SLOTS);
         for &cmd_buf in &cmd_bufs {
             // SAFETY: `dev` is live; creates unsignaled fence for frame-submit synchronization.
-            let submit_fence = match unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    for slot in slots_vec {
-                        // SAFETY: Unsubmitted slot handles created above belong to `dev`.
-                        unsafe {
-                            dev.destroy_semaphore(slot.image_available, None);
-                            dev.destroy_fence(slot.submit_fence, None);
+            let submit_fence =
+                match unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        for slot in slots_vec {
+                            // SAFETY: Unsubmitted slot handles created above belong to `dev`.
+                            unsafe {
+                                dev.destroy_semaphore(slot.image_available, None);
+                                dev.destroy_fence(slot.submit_fence, None);
+                            }
                         }
+                        // SAFETY: `present_cmd_pool` is unused after fence creation failure.
+                        unsafe { dev.destroy_command_pool(present_cmd_pool, None) };
+                        let _ = executor.destroy(ctx);
+                        return Err(vk_err("vkCreateFence", e));
                     }
-                    // SAFETY: `present_cmd_pool` is unused after fence creation failure.
-                    unsafe { dev.destroy_command_pool(present_cmd_pool, None) };
-                    let _ = executor.destroy(ctx);
-                    return Err(vk_err("vkCreateFence", e));
-                }
-            };
+                };
             // SAFETY: `dev` is live; creates binary semaphore for swapchain image acquisition.
             let image_available =
                 match unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) } {
@@ -876,7 +876,8 @@ impl WindowSwapchainCore {
         };
         let (_, dev) = dev_handles(ctx)?;
         // SAFETY: `submit_fence` was submitted to `h.queue` on `dev` and is still owned here.
-        let wait_raw = unsafe { dev.wait_for_fences(&[submit_fence], true, SUBMIT_WAIT_TIMEOUT_NS) };
+        let wait_raw =
+            unsafe { dev.wait_for_fences(&[submit_fence], true, SUBMIT_WAIT_TIMEOUT_NS) };
         let (wait_res, safe_to_destroy) = resolve_wait_teardown(wait_raw);
         if !safe_to_destroy {
             if let Err(err) = &wait_res {
@@ -1082,9 +1083,8 @@ impl WindowSwapchainCore {
                         self.needs_recreate = true;
                     }
                     let successor_reacquired = sc.on_image_acquired(img_idx);
-                    let post_acquire_res = sc
-                        .wait_and_reset_present_fence(dev, idx)
-                        .and_then(|()| {
+                    let post_acquire_res =
+                        sc.wait_and_reset_present_fence(dev, idx).and_then(|()| {
                             let completed_seq = GpuFenceSeq::new(self.completed_fence_raw);
                             reap_retired_swapchains(
                                 dev,
@@ -1180,7 +1180,11 @@ impl WindowSwapchainCore {
         clippy::too_many_lines,
         reason = "records the barriers, blit and overlay of a frame in command order"
     )]
-    fn source_view_and_extent(&self, slot_idx: usize, source: PresentSourceKind) -> Res<(vk::ImageView, u32, u32)> {
+    fn source_view_and_extent(
+        &self,
+        slot_idx: usize,
+        source: PresentSourceKind,
+    ) -> Res<(vk::ImageView, u32, u32)> {
         match source {
             PresentSourceKind::Cached { .. } => {
                 let src = self
@@ -1699,9 +1703,9 @@ impl WindowSwapchainCore {
             .ok_or(E::RecorderStateViolation("present_frame_slot_oob"))?;
         let (h, dev) = dev_handles(ctx)?;
         let wait_sems = [acquire_sem];
-        let wait_stages = [
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT.bitor(vk::PipelineStageFlags::TRANSFER)
-        ];
+        let wait_stages =
+            [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                .bitor(vk::PipelineStageFlags::TRANSFER)];
         let cmds = [slot_cmd_buf];
         let sig_sems = [render_sem];
         let submit = vk::SubmitInfo::default()
@@ -1842,7 +1846,8 @@ impl WindowSwapchainCore {
         };
         let (_, dev) = dev_handles(ctx)?;
         // SAFETY: `submit_fence` was submitted above and belongs to `dev`.
-        let wait_raw = unsafe { dev.wait_for_fences(&[submit_fence], true, SUBMIT_WAIT_TIMEOUT_NS) };
+        let wait_raw =
+            unsafe { dev.wait_for_fences(&[submit_fence], true, SUBMIT_WAIT_TIMEOUT_NS) };
         let (wait_res, safe_to_destroy) = resolve_wait_teardown(wait_raw);
         if !safe_to_destroy {
             if let Err(err) = &wait_res {

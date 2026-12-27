@@ -991,30 +991,27 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                         ) && ((fs.armed_invalidation_epoch.is_some()
                             && cur_armed_fs == fs.armed_invalidation_epoch)
                             || fs.region_epochs.is_valid(bus)
-                            || (!fs.page_stamps.is_empty()
-                                && {
-                                    let ws = WritesSeen::now(bus);
-                                    let fresh_armed = bus.armed_invalidation_epoch();
-                                    let valid = bus.validate_gpu_page_epochs(&fs.page_stamps);
-                                    if valid {
-                                        fs.region_epochs.follow(ws, bus);
-                                        fs.armed_invalidation_epoch = fresh_armed;
-                                        cur_armed_fs = fresh_armed;
-                                        stage_writes_seen = ws;
-                                    }
-                                    valid
-                                }));
+                            || (!fs.page_stamps.is_empty() && {
+                                let ws = WritesSeen::now(bus);
+                                let fresh_armed = bus.armed_invalidation_epoch();
+                                let valid = bus.validate_gpu_page_epochs(&fs.page_stamps);
+                                if valid {
+                                    fs.region_epochs.follow(ws, bus);
+                                    fs.armed_invalidation_epoch = fresh_armed;
+                                    cur_armed_fs = fresh_armed;
+                                    stage_writes_seen = ws;
+                                }
+                                valid
+                            }));
                         if !epochs_ok {
                             if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
                                 p.fast_stat_miss_epochs.fetch_add(1, Ordering::Relaxed);
                             }
                             *fast_static = None;
                         } else if fs.target == tex.target
-                            && !(ep.may_overlap_dirty_va(
-                                tic.address.get(),
-                                footprint.unwrap_or(0),
-                            ) && dirty_ssbos_ref
-                                .overlaps_va(tic.address.get(), footprint.unwrap_or(0)))
+                            && !(ep.may_overlap_dirty_va(tic.address.get(), footprint.unwrap_or(0))
+                                && dirty_ssbos_ref
+                                    .overlaps_va(tic.address.get(), footprint.unwrap_or(0)))
                         {
                             let (fp_ok, dirty_ok) = if let Some(rctx) = resident_ctx.as_deref() {
                                 let cur_dirty_gen = rctx.land_handle.dirty_surface_generation();
@@ -2078,7 +2075,9 @@ fn revalidate_fast_resident(
     if revalidated {
         fr.topology_epoch = topology_epoch;
         fr.land_epoch = land_epoch;
-        fr.seen_changes = surfaces.changes().map(crate::by_address::RecentChanges::now);
+        fr.seen_changes = surfaces
+            .changes()
+            .map(crate::by_address::RecentChanges::now);
     }
     revalidated
 }
@@ -2402,14 +2401,10 @@ mod fast_resident_tests {
             viberden_policy::GpuResidencyMode::Resident,
             false,
         );
-        let k1 = crate::maxwell_3d_sink::texture_cache::TextureDecodeCacheKey::from_raw(
-            0x1000,
-            [1; 8],
-        );
-        let k2 = crate::maxwell_3d_sink::texture_cache::TextureDecodeCacheKey::from_raw(
-            0x2000,
-            [2; 8],
-        );
+        let k1 =
+            crate::maxwell_3d_sink::texture_cache::TextureDecodeCacheKey::from_raw(0x1000, [1; 8]);
+        let k2 =
+            crate::maxwell_3d_sink::texture_cache::TextureDecodeCacheKey::from_raw(0x2000, [2; 8]);
         let mut d1 = crate::maxwell_3d_sink::tic::TicDecodedData::solid_rgba_for_test(4, 4);
         let mut d2 = crate::maxwell_3d_sink::tic::TicDecodedData::solid_rgba_for_test(4, 4);
         cache.insert_for_test(k1, &mut d1);
@@ -2527,8 +2522,14 @@ mod fast_resident_tests {
             dirty.count(),
             |pr| dirty.overlaps(pr),
         );
-        assert!(!topo_called, "fp_ok must stay memoized on unchanged topology_epoch");
+        assert!(
+            !topo_called,
+            "fp_ok must stay memoized on unchanged topology_epoch"
+        );
         assert!(fp1);
-        assert!(!dirty1, "dirty_ok must reject when dirty_surface_generation advances over overlap");
+        assert!(
+            !dirty1,
+            "dirty_ok must reject when dirty_surface_generation advances over overlap"
+        );
     }
 }

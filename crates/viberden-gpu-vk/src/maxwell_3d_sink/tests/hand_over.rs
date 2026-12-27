@@ -383,7 +383,10 @@ fn a_surface_that_is_written_whole_still_keeps_what_was_around_it() {
             ..new.clear()
         };
         sink.clear(&whole, &mut bus).unwrap();
-        let ways = (sink.image.perf.hand_overs.load(Ordering::Relaxed), bus.land_calls);
+        let ways = (
+            sink.image.perf.hand_overs.load(Ordering::Relaxed),
+            bus.land_calls,
+        );
         sink.land_handle()
             .land_all_dirty_surfaces(&mut bus)
             .unwrap();
@@ -459,10 +462,10 @@ fn an_error_leaves_the_bytes_with_the_old_surface() {
 fn try_hand_over_refuses_stale_snapshots() {
     use super::super::hand_over::{HandedOver, NextSurface};
     use crate::maxwell_3d::{SurfaceList, TargetFormat};
+    use crate::maxwell_3d_state::Maxwell3dSampleCount;
     use crate::resident_surfaces::{
         ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
     };
-    use crate::maxwell_3d_state::Maxwell3dSampleCount;
     use std::sync::Arc;
 
     let mut bus = ResidentTestBus::new(0x6_0000_0000);
@@ -497,7 +500,10 @@ fn try_hand_over_refuses_stale_snapshots() {
     let next = NextSurface {
         key: &key,
         full_overwrite: false,
-        image: Some((TargetFormat::Color(ash::vk::Format::R8G8B8A8_UNORM), &packing)),
+        image: Some((
+            TargetFormat::Color(ash::vk::Format::R8G8B8A8_UNORM),
+            &packing,
+        )),
     };
     // Empty `SurfaceList` with `cached_mirror_epoch == 0` is stale relative to `mirror`.
     sink.image.cached_mirror_epoch = 0;
@@ -520,7 +526,13 @@ fn chained_hand_overs_in_one_op_use_distinct_work_seqs() {
     // write as "two writers at one position".
     let old = color(0x1000, (64, 32), Rows::Blocks(0), F::A8B8G8R8Unorm);
     let rt_clear = color(0x1000, (64, 16), Rows::Blocks(0), F::A8B8G8R8Unorm).clear();
-    let z_clear = depth(0x2000, (64, 16), Rows::Blocks(0), MaxwellZetaFormat::Z32Float).clear();
+    let z_clear = depth(
+        0x2000,
+        (64, 16),
+        Rows::Blocks(0),
+        MaxwellZetaFormat::Z32Float,
+    )
+    .clear();
     let combined = Maxwell3dClearSnapshot {
         clear_r: true,
         clear_g: true,

@@ -13,9 +13,8 @@ use viberden_memory_model::{
     DrainStats, EmulatorWriteKind, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr,
     HostPageAccess, KernelZeroKind, PAGE_STAMP_EPOCH_MASK, PAGE_STAMP_GPU_DIRTY_BIT, PageLedger,
     PageLedgerError, PageProtectionState, PageSnapshot, ProducerDiscardReason, ProducerOwner,
-    ReadTrapMode, ReadbackError, ReadbackLandingResult,
-    ReadbackTicket, WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with,
-    decide_cpu_read, decide_cpu_write,
+    ReadTrapMode, ReadbackError, ReadbackLandingResult, ReadbackTicket, WriteLogEntry,
+    WriteLogError, WritePos, complete_readback_landing_with, decide_cpu_read, decide_cpu_write,
 };
 use viberden_types::cpu::is_single_copy_atomic;
 use viberden_types::{
@@ -1953,12 +1952,7 @@ impl<T, L> HostMemory<T, L> {
         hash
     }
 
-    fn bump_region_write_epochs(
-        &self,
-        ledger: &mut PageLedger,
-        paddr: GuestPAddr,
-        len: ByteLen,
-    ) {
+    fn bump_region_write_epochs(&self, ledger: &mut PageLedger, paddr: GuestPAddr, len: ByteLen) {
         self.bump_region_write_epochs_with_kind(ledger, paddr, len, true);
     }
 
@@ -2048,8 +2042,8 @@ impl<T, L> HostMemory<T, L> {
         let mirror = &self.page_stamp_mirror;
         for &region in regions {
             let first_page = (region as u64) << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
-            let end_page = (region as u64).saturating_add(1)
-                << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
+            let end_page =
+                (region as u64).saturating_add(1) << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
             let lo = stamps.partition_point(|&(p, _)| p.get() < first_page);
             let hi = stamps.partition_point(|&(p, _)| p.get() < end_page);
             if let Some(tracked) = stamps.get(lo..hi) {
@@ -4120,8 +4114,9 @@ impl<T, L> HostMemory<T, L> {
                             changed_len = changed_len.saturating_add(1);
                         } else {
                             if changed_overflow.is_empty() {
-                                changed_overflow
-                                    .extend_from_slice(changed_stack.get(..changed_len).unwrap_or(&[]));
+                                changed_overflow.extend_from_slice(
+                                    changed_stack.get(..changed_len).unwrap_or(&[]),
+                                );
                             }
                             changed_overflow.push(pg);
                         }
@@ -5092,8 +5087,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 // Collect only slices residing on live `Producer` pages; reject if any
                 // overlapping page transitioned to `Landing` or the lander cannot overlay.
                 // Stack-stage up to 4 producer pages to avoid a heap allocation per faulted store.
-                let mut inline_slices: [(GuestPAddr, &[u8]); 4] =
-                    [(GuestPAddr::new(0), &[]); 4];
+                let mut inline_slices: [(GuestPAddr, &[u8]); 4] = [(GuestPAddr::new(0), &[]); 4];
                 let mut inline_len = 0_usize;
                 let mut overflow_slices: Vec<(GuestPAddr, &[u8])> = Vec::new();
                 let mut offset = 0_usize;
@@ -6737,9 +6731,27 @@ mod tests {
         let p2 = GuestPAddr::new(GUEST_PAGE_SIZE * 2);
         let len = ByteLen::new(GUEST_PAGE_SIZE);
 
-        host.mark_image_producer_physical_ranges(h0, &[(p0, len)], GpuFenceSeq::new(1), WorkSeq::new(1)).unwrap();
-        host.mark_image_producer_physical_ranges(h1, &[(p1, len)], GpuFenceSeq::new(2), WorkSeq::new(2)).unwrap();
-        host.mark_image_producer_physical_ranges(h2, &[(p2, len)], GpuFenceSeq::new(5), WorkSeq::new(5)).unwrap();
+        host.mark_image_producer_physical_ranges(
+            h0,
+            &[(p0, len)],
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+        host.mark_image_producer_physical_ranges(
+            h1,
+            &[(p1, len)],
+            GpuFenceSeq::new(2),
+            WorkSeq::new(2),
+        )
+        .unwrap();
+        host.mark_image_producer_physical_ranges(
+            h2,
+            &[(p2, len)],
+            GpuFenceSeq::new(5),
+            WorkSeq::new(5),
+        )
+        .unwrap();
         // Arm a separate RO page so `armed_invalidation_epoch` is tracked.
         let ep_before = host.global_write_epoch();
         let armed_before = host.armed_invalidation_epoch();
@@ -6876,7 +6888,9 @@ mod tests {
         let p0 = GuestPAddr::new(0);
         let len = ByteLen::new(GUEST_PAGE_SIZE);
         let _ = host
-            .with_ledger_mut(|ledger| ledger.arm_ro_and_snapshot_pages(&[PageIndex::new(0)], &[(p0, len)]))
+            .with_ledger_mut(|ledger| {
+                ledger.arm_ro_and_snapshot_pages(&[PageIndex::new(0)], &[(p0, len)])
+            })
             .unwrap()
             .unwrap();
         let h = ImageHandle::from_raw_parts(42, 1).unwrap();
@@ -7046,7 +7060,11 @@ mod tests {
             viberden_types::BufferHandle::from_raw_parts(3, 1).unwrap(),
         );
         host.with_ledger_mut(|ledger| {
-            let _ = ledger.watch_write(ro_owner, GuestPAddr::new(2 * GUEST_PAGE_SIZE), ByteLen::new(GUEST_PAGE_SIZE));
+            let _ = ledger.watch_write(
+                ro_owner,
+                GuestPAddr::new(2 * GUEST_PAGE_SIZE),
+                ByteLen::new(GUEST_PAGE_SIZE),
+            );
             let _ = ledger.unwatch_write(ro_owner);
         })
         .unwrap();
@@ -7059,7 +7077,10 @@ mod tests {
         let h = ImageHandle::from_raw_parts(7, 1).unwrap();
         host.mark_image_producer_physical_ranges(
             h,
-            &[(GuestPAddr::new(GUEST_PAGE_SIZE), ByteLen::new(GUEST_PAGE_SIZE))],
+            &[(
+                GuestPAddr::new(GUEST_PAGE_SIZE),
+                ByteLen::new(GUEST_PAGE_SIZE),
+            )],
             GpuFenceSeq::new(1),
             WorkSeq::new(1),
         )

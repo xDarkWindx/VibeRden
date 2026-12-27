@@ -341,7 +341,14 @@ fn a_line_over_a_surface_shows_its_latest_first_row_without_a_trip_through_memor
     }
     // Only what was shown, once for each draw.
     assert_eq!(heap.scene.bus.land_calls - before, 6);
-    let copies = |heap: &Heap| heap.scene.sink.image.perf.wk_mc_copies.load(Ordering::Relaxed);
+    let copies = |heap: &Heap| {
+        heap.scene
+            .sink
+            .image
+            .perf
+            .wk_mc_copies
+            .load(Ordering::Relaxed)
+    };
     assert_eq!(copies(&heap), 3);
 
     // The guest gets the picture and writes over it.

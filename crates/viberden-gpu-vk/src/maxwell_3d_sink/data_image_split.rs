@@ -20,12 +20,15 @@ use viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress;
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSnapshot,
 };
-use viberden_gpu_core::{KeplerComputeDispatchSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite};
+use viberden_gpu_core::{
+    KeplerComputeDispatchSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite,
+};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::{DeviceCaps as ShaderDeviceCaps, ShaderStage, XfbConfig};
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 
+use super::VkMaxwell3dSink;
 use super::by_draw_state::ByDrawState;
 use super::captures::CaptureTarget;
 use super::clear::{
@@ -41,10 +44,10 @@ use super::exact_draw::{
 };
 use super::handles::VkMaxwell3dPresentHandle;
 use super::image_stage::{ImageStage, RecycledComputeScratch, RecycledDrawScratch};
-use super::image_writes::{
-    SharedImageWrites, coalesce_pa_len_ranges, phys_mask_for_ranges,
+use super::image_writes::{SharedImageWrites, coalesce_pa_len_ranges, phys_mask_for_ranges};
+use super::residency::{
+    build_fermi2d_resident_key, build_rt_resident_key, is_scattered_rt, is_scattered_zeta,
 };
-use super::residency::{build_fermi2d_resident_key, build_rt_resident_key, is_scattered_rt, is_scattered_zeta};
 use super::ssbos::FetchedDrawSsbos;
 use super::state::{validate_zeta_capabilities, validate_zeta_matches};
 use super::surface_io::{
@@ -55,7 +58,6 @@ use super::target_layers::DrawnLayers;
 use super::undo_journal::UndoJournal;
 use super::worker::{ActiveSessionKey, CbufData, ResidentDrawInputs, WorkerMsg, ZPassMsg};
 use super::written_ssbos::WrittenRange;
-use super::VkMaxwell3dSink;
 use crate::fermi_2d_sink::{
     compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, validate_fermi2d_format_class_pair,
 };
@@ -270,7 +272,12 @@ pub(super) enum ImageReturnItem {
 }
 
 /// Key memoizing the last draw's resolved target physical ranges (RTs + writable ZETA).
-type DrawTargetPhysKey = (Option<u64>, Option<u64>, [(u64, u64); 8], Option<(u64, u64)>);
+type DrawTargetPhysKey = (
+    Option<u64>,
+    Option<u64>,
+    [(u64, u64); 8],
+    Option<(u64, u64)>,
+);
 
 /// Data-phase half of a split [`VkMaxwell3dSink`], executed on `viberden-gpu-back`.
 pub struct SplitDataStage {
@@ -746,7 +753,10 @@ impl SplitDataStage {
         }
         let phys_pages = std::mem::take(&mut self.pending_inline_pages);
         let op_seq = self.allocate_op_seq();
-        Some(ImageOp(ImageOpInner::InlineCbufWritten { op_seq, phys_pages }))
+        Some(ImageOp(ImageOpInner::InlineCbufWritten {
+            op_seq,
+            phys_pages,
+        }))
     }
 
     /// Prepares a `SelectZPass` op in stream order.
@@ -815,25 +825,26 @@ impl SplitDataStage {
 
         let emit_cell = std::cell::RefCell::new(emit_op);
         let gate_cell = std::cell::RefCell::new(drop_gate_around);
-        let mut sync_caps_fn = |target: &ActiveSessionKey| -> Result<ShaderDeviceCaps, GpuExecError> {
-            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            (emit_cell.borrow_mut())(ImageOp(ImageOpInner::SyncDeviceCaps {
-                op_seq: 0,
-                target: *target,
-                reply: reply_tx,
-            }))?;
-            let mut got = None;
-            (gate_cell.borrow_mut())(&mut || {
-                got = Some(reply_rx.recv());
-            });
-            let (caps, cl) = got
-                .unwrap_or(Err(mpsc::RecvError))
-                .map_err(|_| GpuExecError::InvalidSurface("gpu_image_stage_disconnected"))??;
-            if let Some(c) = cl {
-                *cached_cl = Some(c);
-            }
-            Ok(caps)
-        };
+        let mut sync_caps_fn =
+            |target: &ActiveSessionKey| -> Result<ShaderDeviceCaps, GpuExecError> {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                (emit_cell.borrow_mut())(ImageOp(ImageOpInner::SyncDeviceCaps {
+                    op_seq: 0,
+                    target: *target,
+                    reply: reply_tx,
+                }))?;
+                let mut got = None;
+                (gate_cell.borrow_mut())(&mut || {
+                    got = Some(reply_rx.recv());
+                });
+                let (caps, cl) = got
+                    .unwrap_or(Err(mpsc::RecvError))
+                    .map_err(|_| GpuExecError::InvalidSurface("gpu_image_stage_disconnected"))??;
+                if let Some(c) = cl {
+                    *cached_cl = Some(c);
+                }
+                Ok(caps)
+            };
         let mut read_list_slots_fn =
             |slots: &[u32], out_words: &mut [u32]| -> Result<(), GpuExecError> {
                 let need = slots.len().saturating_mul(SLOT_WORDS as usize);
@@ -878,9 +889,7 @@ impl SplitDataStage {
             .data
             .prepare_draw_with_state_epoch(cmd, state_epoch, &mut env, bus)?;
         if cached_cl.is_none()
-            && let Some(cl) = *synced_cl_arc
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+            && let Some(cl) = *synced_cl_arc.lock().unwrap_or_else(PoisonError::into_inner)
         {
             *cached_cl = Some(cl);
         }
@@ -1048,10 +1057,10 @@ impl SplitDataStage {
         if req_mask != 0
             && let Some(rt) = cmd.rt
         {
-            if let Ok(phys) = self
-                .data
-                .phys_range_cache
-                .resolve(rt.range.gpu_va(), rt.range.len(), bus)
+            if let Ok(phys) =
+                self.data
+                    .phys_range_cache
+                    .resolve(rt.range.gpu_va(), rt.range.len(), bus)
             {
                 ranges.extend_from_slice(&phys);
             } else {
@@ -1061,10 +1070,10 @@ impl SplitDataStage {
         if (cmd.clear_z || cmd.clear_s)
             && let Some(z) = cmd.zeta
         {
-            if let Ok(phys) = self
-                .data
-                .phys_range_cache
-                .resolve(z.range.gpu_va(), z.range.len(), bus)
+            if let Ok(phys) =
+                self.data
+                    .phys_range_cache
+                    .resolve(z.range.gpu_va(), z.range.len(), bus)
             {
                 ranges.extend_from_slice(&phys);
             } else {
@@ -1132,11 +1141,13 @@ impl SplitDataStage {
             self.image_writes.insert_unknown(op_seq);
         }
         Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
-        Ok(ImageOp(ImageOpInner::ResidentCompute(Box::new(ImageComputeOp {
-            op_seq,
-            prepared,
-            snapshot: Box::new(snapshot.clone()),
-        }))))
+        Ok(ImageOp(ImageOpInner::ResidentCompute(Box::new(
+            ImageComputeOp {
+                op_seq,
+                prepared,
+                snapshot: Box::new(snapshot.clone()),
+            },
+        ))))
     }
 
     /// Prepares a Fermi 2D blit op and records destination physical ranges in
@@ -1206,11 +1217,11 @@ impl SplitDataStage {
             {
                 ranges.push((frame.saturating_add(off), blen));
                 true
-            } else if let Ok(&[(frame, 4096)]) =
-                self.data
-                    .phys_range_cache
-                    .resolve_slice(GpuVAddr::new(page_va), ByteLen::new(4096), bus)
-            {
+            } else if let Ok(&[(frame, 4096)]) = self.data.phys_range_cache.resolve_slice(
+                GpuVAddr::new(page_va),
+                ByteLen::new(4096),
+                bus,
+            ) {
                 ranges.push((frame.saturating_add(off), blen));
                 true
             } else if let Ok(phys) =
@@ -1290,10 +1301,8 @@ impl SplitDataStage {
         let byte_len = u64::from(count).saturating_mul(4);
         if self.residency_mode != GpuResidencyMode::Exact {
             self.data.ssbo_content_cache.sync_landed_ssbos(bus);
-            if let Some((content_id, offset)) = self
-                .data
-                .ssbo_content_cache
-                .try_bind_dirty_ssbo_as_vb(
+            if let Some((content_id, offset)) =
+                self.data.ssbo_content_cache.try_bind_dirty_ssbo_as_vb(
                     gpu_va.get(),
                     byte_len,
                     Some(&self.data.dirty_surfaces),
@@ -1526,10 +1535,7 @@ impl SplitImageStage {
 
     /// Like [`Self::execute_op_no_bus`], deferring `images_op_progress` advancement and
     /// `undo_journal` pruning so the caller can commit once per batch.
-    pub fn execute_op_no_bus_deferred_progress(
-        &mut self,
-        op: ImageOp,
-    ) -> Result<(), GpuExecError> {
+    pub fn execute_op_no_bus_deferred_progress(&mut self, op: ImageOp) -> Result<(), GpuExecError> {
         let t_img_ph = self.image.perf.start_timer();
         let res = match op.0 {
             ImageOpInner::ZPassReportDeferred { value, target, .. } => self
@@ -1541,8 +1547,7 @@ impl SplitImageStage {
                 .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
             ImageOpInner::Barrier { .. } => {
                 if self.image.use_general_resident_layout() && self.image.worker.is_some() {
-                    self.image
-                        .send_async_worker_msg(WorkerMsg::GraphicsBarrier)
+                    self.image.send_async_worker_msg(WorkerMsg::GraphicsBarrier)
                 } else {
                     Ok(())
                 }
@@ -1598,13 +1603,13 @@ impl SplitImageStage {
             ImageOpInner::ReadListSlots { slots, reply, .. } => {
                 let res = (|| {
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    let send_res = self
-                        .image
-                        .ensure_worker_flushed()?
-                        .send(WorkerMsg::ReadListSlots {
-                            slots,
-                            reply: reply_tx,
-                        });
+                    let send_res =
+                        self.image
+                            .ensure_worker_flushed()?
+                            .send(WorkerMsg::ReadListSlots {
+                                slots,
+                                reply: reply_tx,
+                            });
                     if send_res.is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -1695,9 +1700,7 @@ impl SplitImageStage {
             ImageOpInner::ExactDraw { op, .. } => {
                 self.image.step_rdc_capture();
                 if self.image.config.residency_mode != GpuResidencyMode::Exact {
-                    self.image
-                        .cached_land_handle
-                        .land_all_dirty_surfaces(bus)?;
+                    self.image.cached_land_handle.land_all_dirty_surfaces(bus)?;
                 }
                 self.image.run_exact_draw(*op, bus)
             }
@@ -1738,8 +1741,7 @@ impl SplitImageStage {
                 .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
             ImageOpInner::Barrier { .. } => {
                 if self.image.use_general_resident_layout() && self.image.worker.is_some() {
-                    self.image
-                        .send_async_worker_msg(WorkerMsg::GraphicsBarrier)
+                    self.image.send_async_worker_msg(WorkerMsg::GraphicsBarrier)
                 } else {
                     Ok(())
                 }
@@ -1747,7 +1749,9 @@ impl SplitImageStage {
             ImageOpInner::InlineCbufWritten { phys_pages, .. } => {
                 for pg in phys_pages {
                     let pa = pg << 12;
-                    self.image.image_inline_page_epochs.record_writes(&[(pa, &[0u8; 1])]);
+                    self.image
+                        .image_inline_page_epochs
+                        .record_writes(&[(pa, &[0u8; 1])]);
                 }
                 Ok(())
             }
@@ -1784,8 +1788,7 @@ impl SplitImageStage {
                         .synced_compute_limits
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    self.compute_ctx
-                        .sync_caps(caps, cl.unwrap_or_default());
+                    self.compute_ctx.sync_caps(caps, cl.unwrap_or_default());
                     Ok((caps, cl))
                 });
                 let _ = reply.send(res);
@@ -1794,13 +1797,13 @@ impl SplitImageStage {
             ImageOpInner::ReadListSlots { slots, reply, .. } => {
                 let res = (|| {
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    let send_res = self
-                        .image
-                        .ensure_worker_flushed()?
-                        .send(WorkerMsg::ReadListSlots {
-                            slots,
-                            reply: reply_tx,
-                        });
+                    let send_res =
+                        self.image
+                            .ensure_worker_flushed()?
+                            .send(WorkerMsg::ReadListSlots {
+                                slots,
+                                reply: reply_tx,
+                            });
                     if send_res.is_err() {
                         self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -1902,8 +1905,7 @@ impl SplitImageStage {
         }
         let scattered = (clear_color_mask(&cmd) != 0
             && cmd.rt.as_ref().is_some_and(is_scattered_rt))
-            || ((cmd.clear_z || cmd.clear_s)
-                && cmd.zeta.as_ref().is_some_and(is_scattered_zeta));
+            || ((cmd.clear_z || cmd.clear_s) && cmd.zeta.as_ref().is_some_and(is_scattered_zeta));
         if scattered {
             self.image.cached_land_handle.land_all_dirty_surfaces(bus)?;
             return self.image.exact_clear(&cmd, bus);
@@ -2212,7 +2214,9 @@ impl SplitImageStage {
 
     #[must_use]
     pub fn pipeline_cache_save_errors(&self) -> u64 {
-        self.image.pipeline_cache_save_errors.load(Ordering::Relaxed)
+        self.image
+            .pipeline_cache_save_errors
+            .load(Ordering::Relaxed)
     }
 
     #[must_use]
@@ -2312,9 +2316,9 @@ impl Drop for SplitImageStage {
 mod tests {
     use super::*;
     use crate::kepler_compute_sink::{VkKeplerComputeSink, VkKeplerComputeSinkConfig};
+    use crate::maxwell_3d_sink::VkMaxwell3dSinkConfig;
     use crate::maxwell_3d_sink::dirty_ssbo::{DataOpSeqGuard, merge_record_overlays_at};
     use crate::maxwell_3d_sink::image_writes::ImageWritesInFlight;
-    use crate::maxwell_3d_sink::VkMaxwell3dSinkConfig;
 
     #[test]
     fn rule2_image_writes_invalidate_cached_data_reads() {
@@ -2384,7 +2388,10 @@ mod tests {
         // Overlay at op 2 (<= cutoff=2) and op 3 (> cutoff=2).
         {
             let _g = DataOpSeqGuard::enter(2);
-            assert!(data.dirty_ssbos().try_record_overlays(&[(0x20000, &[0x22; 4])]));
+            assert!(
+                data.dirty_ssbos()
+                    .try_record_overlays(&[(0x20000, &[0x22; 4])])
+            );
         }
         {
             let _g = DataOpSeqGuard::enter(3);
@@ -2400,9 +2407,9 @@ mod tests {
             3,
             None,
         );
-        let taken = data
-            .dirty_ssbos()
-            .take_overlapping_phys_at(&[(0x20000, 0x100)], false, Some(2));
+        let taken =
+            data.dirty_ssbos()
+                .take_overlapping_phys_at(&[(0x20000, 0x100)], false, Some(2));
         assert_eq!(taken.records.len(), 1);
         assert_eq!(taken.keep_producer, vec![true]);
 
@@ -2510,25 +2517,25 @@ mod tests {
         // At ImageStage op P=5 (< 10), future producer is skipped.
         {
             let _g = crate::maxwell_3d_sink::dirty_ssbo::enter_image_op_seq(5);
-            let taken = data
-                .dirty_ssbos()
-                .take_overlapping_phys_at(&[(0x50000, 0x100)], false, None);
+            let taken =
+                data.dirty_ssbos()
+                    .take_overlapping_phys_at(&[(0x50000, 0x100)], false, None);
             assert!(taken.records.is_empty());
         }
         // At ImageStage op P=10 (<= 10), producer created at op 10 is still skipped (strict `< P`).
         {
             let _g = crate::maxwell_3d_sink::dirty_ssbo::enter_image_op_seq(10);
-            let taken = data
-                .dirty_ssbos()
-                .take_overlapping_phys_at(&[(0x50000, 0x100)], false, None);
+            let taken =
+                data.dirty_ssbos()
+                    .take_overlapping_phys_at(&[(0x50000, 0x100)], false, None);
             assert!(taken.records.is_empty());
         }
         // At ImageStage op P=11 (> 10), producer is visible and taken.
         {
             let _g = crate::maxwell_3d_sink::dirty_ssbo::enter_image_op_seq(11);
-            let taken = data
-                .dirty_ssbos()
-                .take_overlapping_phys_at(&[(0x50000, 0x100)], false, None);
+            let taken =
+                data.dirty_ssbos()
+                    .take_overlapping_phys_at(&[(0x50000, 0x100)], false, None);
             assert_eq!(taken.records.len(), 1);
             assert_eq!(taken.keep_producer, vec![false]);
         }
@@ -2672,7 +2679,10 @@ mod tests {
         let undo = Arc::new(UndoJournal::new());
         let prog = Arc::new(BackStageProgress::new());
         let (_data, mut image) = sink.split_into_data_image(compute, undo, prog);
-        image.image.device_local_bytes.store(16 << 30, Ordering::Release);
+        image
+            .image
+            .device_local_bytes
+            .store(16 << 30, Ordering::Release);
         image.image.sync_device_local_bytes();
         assert_eq!(
             image.image.texture_cache.budget(),

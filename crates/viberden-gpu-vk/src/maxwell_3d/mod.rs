@@ -65,9 +65,9 @@ use crate::maxwell_3d_pool::{
     ShaderBuildCounters,
 };
 use crate::maxwell_3d_state::{
-    BlendState, DepthBiasParams, DepthState, Maxwell3dSampleCount,
-    Maxwell3dSamplerConfig, MaxwellDepthFormat, MaxwellDepthTarget, RasterizerState,
-    ResidentTextureImage, ResidentTextureKey, StencilState,
+    BlendState, DepthBiasParams, DepthState, Maxwell3dSampleCount, Maxwell3dSamplerConfig,
+    MaxwellDepthFormat, MaxwellDepthTarget, RasterizerState, ResidentTextureImage,
+    ResidentTextureKey, StencilState,
 };
 use crate::resident_surfaces::{
     FxHashMap, FxHashSet, ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfaceTable,

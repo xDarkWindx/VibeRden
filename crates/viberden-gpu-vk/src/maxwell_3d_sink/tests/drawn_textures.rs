@@ -851,7 +851,13 @@ fn is_kept(scene: &mut Scene, change: impl FnOnce(&mut ResidentTestBus)) -> bool
     scene.bus.moved_mappings += 1;
     (scene.bus.moved, scene.bus.moved_physical) = (None, None);
     change(&mut scene.bus);
-    let hits = |scene: &Scene| scene.sink.image.resident_rt_as_tex_hits.load(Ordering::Relaxed);
+    let hits = |scene: &Scene| {
+        scene
+            .sink
+            .image
+            .resident_rt_as_tex_hits
+            .load(Ordering::Relaxed)
+    };
     let before = hits(scene);
     show_again(scene);
     hits(scene) - before >= MARK

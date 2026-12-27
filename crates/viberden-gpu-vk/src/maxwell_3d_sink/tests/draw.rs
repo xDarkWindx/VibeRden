@@ -2062,7 +2062,8 @@ fn validation_enabled_and_last_vk_error_track_worker_errors_and_clear_on_success
             depth_reconfigures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             join: None,
         });
-        sink.image.last_vk_error = None; sink.data.last_vk_error = None;
+        sink.image.last_vk_error = None;
+        sink.data.last_vk_error = None;
         assert_eq!(
             sink.draw(&draw_cmd, &mut bus),
             Err(GpuExecError::InvalidSurface("vk_worker_disconnected"))
@@ -2184,7 +2185,8 @@ fn shader_translate_errors_record_last_vk_error_and_rt_zeta_overlap_fails_closed
     assert!(sink.last_vk_error().is_some_and(|msg| !msg.is_empty()));
 
     // Invalid FS -> maxwell3d_fs_translate_failed + non-empty last_vk_error.
-    sink.image.last_vk_error = None; sink.data.last_vk_error = None;
+    sink.image.last_vk_error = None;
+    sink.data.last_vk_error = None;
     bus.write_bytes(0x0002_0000, &ok_vertex);
     bus.write_bytes(0x0002_0400, &err_frag);
     assert_eq!(

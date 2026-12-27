@@ -3242,19 +3242,20 @@ impl Vi2Session {
         nvdrv_state: Arc<Mutex<NvDrvState>>,
         images: Arc<Mutex<NativeImageRegistry>>,
     ) -> Self {
-        let (async_present_active, present_completed_frame, slot_diag) = vi_state.lock().map_or_else(
-            |_| {
-                (
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(AtomicU64::new(0)),
-                    Arc::new(super::vi::Vi2SlotDiagAtomics::default()),
-                )
-            },
-            |vi| {
-                let (active, completed) = vi.present_completion_handles();
-                (active, completed, vi.vi2_slot_diag_handle())
-            },
-        );
+        let (async_present_active, present_completed_frame, slot_diag) =
+            vi_state.lock().map_or_else(
+                |_| {
+                    (
+                        Arc::new(AtomicBool::new(false)),
+                        Arc::new(AtomicU64::new(0)),
+                        Arc::new(super::vi::Vi2SlotDiagAtomics::default()),
+                    )
+                },
+                |vi| {
+                    let (active, completed) = vi.present_completion_handles();
+                    (active, completed, vi.vi2_slot_diag_handle())
+                },
+            );
         let shared = Arc::new(Mutex::new(Vi2SharedState::new(
             async_present_active,
             present_completed_frame,
@@ -3301,11 +3302,10 @@ impl Vi2Session {
 
     fn refresh_released_buffers(&mut self, ctx: &mut IpcContext<'_>) {
         let now_tick = ctx.system_tick();
-        let ev = self
-            .shared
-            .lock()
-            .ok()
-            .and_then(|mut s| s.refresh_released_buffers_at(now_tick, &self.nvdrv_state, false));
+        let ev =
+            self.shared.lock().ok().and_then(|mut s| {
+                s.refresh_released_buffers_at(now_tick, &self.nvdrv_state, false)
+            });
         if let Some(ev) = ev {
             let _ = ctx.signal_event(ev);
         }

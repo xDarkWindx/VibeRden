@@ -189,7 +189,8 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                     .write_extent
                     .resolve_bytes(self.cta_thread_dim, self.cta_raster_dim);
                 let write_bounded = resolved_extent.is_some();
-                let proven_len = resolved_extent.map_or(logical_avail, |reach| reach.min(logical_avail));
+                let proven_len =
+                    resolved_extent.map_or(logical_avail, |reach| reach.min(logical_avail));
                 acc.dirty_spans
                     .push((guest_va, guest_va.saturating_add(proven_len)));
                 let upload_logical = if bytes.content_id == 0 {

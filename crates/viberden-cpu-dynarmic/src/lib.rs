@@ -397,7 +397,14 @@ impl<E: CpuEnv> DynarmicA64<E> {
                     ))?;
             // SAFETY: `config`, `callbacks`, `page_table`, and `raw_handle` are valid aligned
             // pointers for the duration of `viberden_dynarmic_create_with_page_table`.
-            unsafe { create_with_pt(config, &raw const callbacks, page_table, &raw mut raw_handle) }
+            unsafe {
+                create_with_pt(
+                    config,
+                    &raw const callbacks,
+                    page_table,
+                    &raw mut raw_handle,
+                )
+            }
         } else {
             // SAFETY: `config`, `callbacks`, and `raw_handle` are valid aligned pointers for the
             // duration of `viberden_dynarmic_create`.

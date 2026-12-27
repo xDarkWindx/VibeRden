@@ -20,6 +20,7 @@ use super::perf::Vk3dPerfAtomics;
 use super::pipeline::{Maxwell3dVkPipeline, MergedStageBindings, StageSpirvSet, stage_to_vk_flags};
 use super::ssbos::ResidentSsboBuffers;
 use super::targets::TransientGraphicsStorageImage;
+use super::textures::BoundTextureMap;
 use super::vertex::{
     DUMMY_ZERO_VERTEX_INDEX_BYTES, Maxwell3dTopology, Maxwell3dVertexLayout,
     find_vertex_buffer_bytes,
@@ -30,7 +31,6 @@ use crate::context_probe::vk_err;
 use crate::kepler_compute_sink::{
     storage_image_linear_vk_format, validate_storage_image_format_compat_with_caps,
 };
-use super::textures::BoundTextureMap;
 use crate::maxwell_3d_state::{Tex2dBindingSpec, tex_target_to_vk_types};
 use crate::resident_surfaces::FxHashMap;
 use crate::resources::{VkBufferEntry, dev_handles};
@@ -1775,9 +1775,7 @@ pub(super) fn prepare_descriptors(
         && texel_buf_infos.is_empty()
         && buffer_infos.len().saturating_add(ssbo_infos.len()) <= 16
         && image_infos.len().saturating_add(storage_img_infos.len()) <= 16;
-    let cache_hash = if cacheable_set
-        && let Some(cache) = desc_set_cache.as_deref_mut()
-    {
+    let cache_hash = if cacheable_set && let Some(cache) = desc_set_cache.as_deref_mut() {
         match cache.get_hit_or_compute_hash(
             pipe.pipeline_layout,
             buffer_infos,

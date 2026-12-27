@@ -8060,7 +8060,10 @@ fn inline_batch_bumps_each_region_epoch_once_after_writes() {
         .unwrap();
     assert_eq!(done, Some(3));
     assert_eq!(&dirty[..3], &[0, 1, 2]);
-    assert_eq!(host.physical_region_write_epoch(0).unwrap(), before_reg0 + 1);
+    assert_eq!(
+        host.physical_region_write_epoch(0).unwrap(),
+        before_reg0 + 1
+    );
     assert_eq!(host.begun_write_epoch(), before_begun + 1);
     assert_eq!(
         read_phys_vec(host.device_memory(), GuestPAddr::new(PAGE), 4),
@@ -8121,14 +8124,10 @@ fn region_write_epoch_distinguishes_inline_and_non_inline_writes() {
     // Normal CPU/HLE write bumps BOTH.
     let map = FlatGuestMap::new();
     let va = GuestVAddr::new(0x1000_0000);
-    let _ = map.prepare_map_pages(
-        va,
-        GuestPAddr::new(PAGE),
-        1,
-        GuestPagePerms::READ_WRITE,
-    )
-    .unwrap()
-    .commit();
+    let _ = map
+        .prepare_map_pages(va, GuestPAddr::new(PAGE), 1, GuestPagePerms::READ_WRITE)
+        .unwrap()
+        .commit();
     let host2 = HostMemory::new(config, map, NoopProducerLander).unwrap();
     host2.register_writer(writer).unwrap();
     let r2 = host2.physical_region_write_epoch(0).unwrap();

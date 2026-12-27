@@ -163,9 +163,8 @@ mod imp {
         let [mut creation, mut exit, mut kernel, mut user] = [FileTime::default(); 4];
         // SAFETY: `child` keeps the handle open, and `memory` has the layout and the size Windows
         // documents for `PROCESS_MEMORY_COUNTERS_EX2`.
-        let mut memory_read = unsafe {
-            K32GetProcessMemoryInfo(process, (&raw mut memory).cast::<c_void>(), cb_ex2)
-        };
+        let mut memory_read =
+            unsafe { K32GetProcessMemoryInfo(process, (&raw mut memory).cast::<c_void>(), cb_ex2) };
         let mut memory_bytes = u64::try_from(memory.private_working_set_size).unwrap_or(u64::MAX);
         if memory_read == 0 {
             // Fallback for older Windows builds (< Win10 2004) where `EX2` is rejected: query

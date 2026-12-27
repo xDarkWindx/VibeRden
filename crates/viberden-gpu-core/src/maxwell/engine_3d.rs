@@ -1869,7 +1869,24 @@ impl std::hash::Hasher for U128FoldHasher {
 
     #[inline]
     fn write_u128(&mut self, v: u128) {
-        let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = v.to_le_bytes();
+        let [
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+        ] = v.to_le_bytes();
         let lo64 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
         let hi64 = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
         self.0 = lo64 ^ hi64.rotate_left(32);

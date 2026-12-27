@@ -85,11 +85,7 @@ fn linear_2d_buffer_copy_spec(
             .checked_add(dst_x.checked_mul(u64::from(bpp))?)?;
         (s_off, d_off, row_bytes)
     } else {
-        if src_x != 0
-            || dst_x != 0
-            || row_bytes != u64::from(src_pitch)
-            || src_pitch != dst_pitch
-        {
+        if src_x != 0 || dst_x != 0 || row_bytes != u64::from(src_pitch) || src_pitch != dst_pitch {
             return None;
         }
         let s_off = src_y.checked_mul(u64::from(src_pitch))?;
@@ -190,13 +186,7 @@ impl VkMaxwell3dSink {
                 src_bpp,
             )
             && self.try_resident_linear_buffer_copy_2d(
-                src_va,
-                dst_va,
-                copy_bytes,
-                &snapshots,
-                &target,
-                t_rblit,
-                bus,
+                src_va, dst_va, copy_bytes, &snapshots, &target, t_rblit, bus,
             )?
         {
             return Ok(true);
@@ -239,14 +229,14 @@ impl VkMaxwell3dSink {
         t_rblit: Instant,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
-        let src_phys = self
-            .image
-            .phys_range_cache
-            .resolve(src_va, ByteLen::new(copy_bytes), bus)?;
-        let dst_phys = self
-            .image
-            .phys_range_cache
-            .resolve(dst_va, ByteLen::new(copy_bytes), bus)?;
+        let src_phys =
+            self.image
+                .phys_range_cache
+                .resolve(src_va, ByteLen::new(copy_bytes), bus)?;
+        let dst_phys =
+            self.image
+                .phys_range_cache
+                .resolve(dst_va, ByteLen::new(copy_bytes), bus)?;
         if ranges_overlap(&src_phys, &dst_phys) {
             self.image
                 .perf
@@ -429,23 +419,27 @@ impl VkMaxwell3dSink {
             bus,
         )?;
         let ssbo_updates = self.data.ssbo_content_cache.take_pending_updates();
-        if early_copies.iter().any(crate::maxwell_3d::EarlyCopy::has_bytes) {
+        if early_copies
+            .iter()
+            .any(crate::maxwell_3d::EarlyCopy::has_bytes)
+        {
             self.data
                 .eager_ssbo_written_in_submit
                 .store(true, Ordering::Release);
         }
         self.image.check_async_error()?;
-        self.image.send_async_worker_msg(WorkerMsg::CopyResidentSsbo {
-            target: *target,
-            src_content_id: src_cid,
-            src_offset: src_rel_off,
-            dst_content_id: dst_cid,
-            dst_offset: dst_rel_off,
-            len: copy_bytes,
-            ssbo_updates,
-            early_copies,
-            discard_surfaces,
-        })?;
+        self.image
+            .send_async_worker_msg(WorkerMsg::CopyResidentSsbo {
+                target: *target,
+                src_content_id: src_cid,
+                src_offset: src_rel_off,
+                dst_content_id: dst_cid,
+                dst_offset: dst_rel_off,
+                len: copy_bytes,
+                ssbo_updates,
+                early_copies,
+                discard_surfaces,
+            })?;
         self.image.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
         self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
         self.image
@@ -621,13 +615,7 @@ impl ImageStage {
             },
         ];
         let superseded_image_ids = self
-            .pre_land_for_resident_keys(
-                &target_keys,
-                &mut snapshots,
-                &target,
-                &mut work_seqs,
-                bus,
-            )?
+            .pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, &mut work_seqs, bus)?
             .superseded;
 
         let src_snap = self.mirror.surfaces(&snapshots).get(&src_key);

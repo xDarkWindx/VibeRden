@@ -18,9 +18,7 @@ pub use context::{
     u128_to_le_u64_pair,
 };
 pub use context_a32::{A32_EXT_REG_COUNT, A32_GPR_COUNT, Cpsr, CpuContextA32, Fpscr, GuestArch};
-pub use core::{
-    CodeStats, CpuControlError, CpuCore, CpuCoreA32, CpuStateError, JitBlockMapEntry,
-};
+pub use core::{CodeStats, CpuControlError, CpuCore, CpuCoreA32, CpuStateError, JitBlockMapEntry};
 pub use env::{CpuEnv, DataCacheOp, InstructionCacheOp};
 pub use halt::{
     ActiveInterrupts, CpuMemoryFault, HaltReason, InternalFaultKind, InterruptMask,

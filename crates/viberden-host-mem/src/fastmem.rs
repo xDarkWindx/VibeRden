@@ -28,7 +28,8 @@ use crate::os_vm::{
     OsVmError, PlaceholderOps, SharedMemorySection, VmProtect, alloc_committed_zero_range,
     commit_virtual_range, probe_allocation_granularity, probe_host_page_size,
     protect_virtual_range, release_virtual_range, reserve_virtual_range, to_usize, touch_pages,
-    uncommit_virtual_range, validate_address_space_bits, validate_aligned_range, validate_byte_range,
+    uncommit_virtual_range, validate_address_space_bits, validate_aligned_range,
+    validate_byte_range,
 };
 use crate::run_map::{Replaced, RunMap, RunValue};
 
@@ -433,7 +434,9 @@ impl FastmemArena {
     /// has not been called.
     #[must_use]
     pub fn page_table_ptr(&self) -> *mut *mut c_void {
-        self.page_table_ptr.load(Ordering::Acquire).cast::<*mut c_void>()
+        self.page_table_ptr
+            .load(Ordering::Acquire)
+            .cast::<*mut c_void>()
     }
 
     /// Returns the virtual address-space width in bits (`12..=48`, `[R3]`).
@@ -658,7 +661,12 @@ impl FastmemArena {
             state.last_mapped_view = None;
             self.apply_subpage_protections_in_view(view_va, &left_prots)?;
             if let Some(pt) = state.page_table.as_ref() {
-                pt.sync_host_protects(view_va, &left_prots, self.base_addr, self.host_page_size.get());
+                pt.sync_host_protects(
+                    view_va,
+                    &left_prots,
+                    self.base_addr,
+                    self.host_page_size.get(),
+                );
             }
         }
         if split_right {
@@ -689,7 +697,12 @@ impl FastmemArena {
             state.last_mapped_view = None;
             self.apply_subpage_protections_in_view(cut_end, &right_prots)?;
             if let Some(pt) = state.page_table.as_ref() {
-                pt.sync_host_protects(cut_end, &right_prots, self.base_addr, self.host_page_size.get());
+                pt.sync_host_protects(
+                    cut_end,
+                    &right_prots,
+                    self.base_addr,
+                    self.host_page_size.get(),
+                );
             }
         }
 
@@ -876,7 +889,12 @@ impl FastmemArena {
         }
         state.last_prot_run = None;
         if let Some(pt) = state.page_table.as_ref() {
-            pt.sync_host_protects(va_offset, page_protects, self.base_addr, self.host_page_size.get());
+            pt.sync_host_protects(
+                va_offset,
+                page_protects,
+                self.base_addr,
+                self.host_page_size.get(),
+            );
         }
         Ok(())
     }
@@ -1282,7 +1300,8 @@ impl Drop for FastmemArena {
                     ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            self.page_table_ptr.store(std::ptr::null_mut(), Ordering::Release);
+            self.page_table_ptr
+                .store(std::ptr::null_mut(), Ordering::Release);
             #[cfg(windows)]
             {
                 let had_views = !state.mapped_views.is_empty();

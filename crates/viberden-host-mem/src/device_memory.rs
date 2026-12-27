@@ -298,9 +298,8 @@ impl DeviceMemory {
         };
         // SAFETY: `src` is a validated `start..end` subslice of `self.atomic_slice()` with
         // length `byte_len`, and `expected` is a live `&[u8]` slice of the same length.
-        let diff_at = unsafe {
-            atomic_first_diff_chunk_backing(src.as_ptr(), expected.as_ptr(), byte_len)
-        };
+        let diff_at =
+            unsafe { atomic_first_diff_chunk_backing(src.as_ptr(), expected.as_ptr(), byte_len) };
         if diff_at >= byte_len {
             return Ok(false);
         }
@@ -935,7 +934,11 @@ unsafe fn atomic_bytes_equal_backing(src: *const AtomicU8, exp: *const u8, len: 
 /// - `src` must be valid for reading `len` `AtomicU8` bytes (`start..end` validated by
 ///   `validate_physical_range`).
 /// - `exp` must be valid for reading `len` bytes.
-unsafe fn atomic_first_diff_chunk_backing(src: *const AtomicU8, exp: *const u8, len: usize) -> usize {
+unsafe fn atomic_first_diff_chunk_backing(
+    src: *const AtomicU8,
+    exp: *const u8,
+    len: usize,
+) -> usize {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         let src_ptr = src.cast::<u8>();

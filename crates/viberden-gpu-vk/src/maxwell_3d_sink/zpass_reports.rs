@@ -270,7 +270,10 @@ mod tests {
         };
 
         // First ZPass report registers in DirtySsboIndex and returns Deferred without spawning a worker.
-        let prepared = sink.data.prepare_zpass_report(&zpass_report, &mut bus).unwrap();
+        let prepared = sink
+            .data
+            .prepare_zpass_report(&zpass_report, &mut bus)
+            .unwrap();
         assert!(matches!(
             prepared,
             PreparedZPassReport::Deferred(Maxwell3dReportValue::ZPass(c), t)
@@ -286,12 +289,16 @@ mod tests {
             value: Maxwell3dReportValue::Known(42),
         };
         assert_eq!(
-            sink.data.prepare_zpass_report(&known_other, &mut bus).unwrap(),
+            sink.data
+                .prepare_zpass_report(&known_other, &mut bus)
+                .unwrap(),
             PreparedZPassReport::Immediate
         );
 
         // Overlapping a dirty surface forces Immediate even on a new page.
-        sink.data.dirty_surfaces.pre_mark(1, Arc::from([(0x8000, 0x1000)]));
+        sink.data
+            .dirty_surfaces
+            .pre_mark(1, Arc::from([(0x8000, 0x1000)]));
         let zpass_dirty_surf = Maxwell3dReportWrite {
             addr: GpuVAddr::new(0x8000),
             byte_len: 16,

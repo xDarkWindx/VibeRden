@@ -694,8 +694,14 @@ fn a_draw_state_that_comes_back_is_drawn_with_the_programs_and_tables_of_now() {
     bus.mapping_gen += 1;
     draw(&mut sink, &mut bus, 1, 0, 0);
     let kept = sink.data.draw_preambles.take(1).unwrap();
-    assert_eq!(kept.last_raw_gmmu, Some(bus.mapping_gen + bus.moved_mappings));
-    assert!(std::sync::Arc::ptr_eq(&before, kept.payload.as_ref().unwrap()));
+    assert_eq!(
+        kept.last_raw_gmmu,
+        Some(bus.mapping_gen + bus.moved_mappings)
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &before,
+        kept.payload.as_ref().unwrap()
+    ));
     sink.data.keep_draw_preamble(kept);
 
     bus.moved_mappings += 1;

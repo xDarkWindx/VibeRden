@@ -2071,12 +2071,13 @@ impl Maxwell3dVkSession {
                 && tes_d_eff.is_some_and(|d| d.stage == ShaderStage::TessEval));
         let gs_ok = gs_bytecode.is_none()
             || gs_d_eff.is_some_and(|d| d.stage == topology.last_slot_stage());
-        let xfb_matches = |cached: &Option<Arc<XfbConfig>>, cur: Option<&Arc<XfbConfig>>| {
-            match (cached.as_ref(), cur) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
-                _ => false,
-            }
+        let xfb_matches = |cached: &Option<Arc<XfbConfig>>, cur: Option<&Arc<XfbConfig>>| match (
+            cached.as_ref(),
+            cur,
+        ) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
         };
         let fast_lookup_meta = if tess_ok
             && gs_ok
@@ -2183,7 +2184,7 @@ impl Maxwell3dVkSession {
                         && e.rasterizer_state == norm_rast
                         && e.vertex_layout == *vertex_layout
                         && xfb_matches(&e.xfb, xfb))
-                        .then(|| (idx, Arc::clone(&e.pipe)))
+                    .then(|| (idx, Arc::clone(&e.pipe)))
                 })
             {
                 self.last_local_pipelines.rotate_right(1);
@@ -2245,17 +2246,8 @@ impl Maxwell3dVkSession {
         } else {
             compile()?
         };
-        if let Some((
-            hash,
-            vs_d,
-            tcs_d,
-            tes_d,
-            gs_d,
-            fs_d,
-            norm_depth,
-            norm_stencil,
-            norm_rast,
-        )) = fast_lookup_meta
+        if let Some((hash, vs_d, tcs_d, tes_d, gs_d, fs_d, norm_depth, norm_stencil, norm_rast)) =
+            fast_lookup_meta
         {
             const MAX_LOCAL_PIPE_CACHE_ENTRIES: usize = 4096;
             if self.local_pipe_count >= MAX_LOCAL_PIPE_CACHE_ENTRIES {

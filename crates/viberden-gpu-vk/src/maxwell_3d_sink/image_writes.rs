@@ -239,9 +239,7 @@ impl<K: Copy + Eq> PhysChunkIndex<K> {
                         .bloom
                         .get(bit >> 6)
                         .is_some_and(|&w| (w & (1_u64 << (bit & 63))) != 0);
-                    if set
-                        && let Some(keys) = self.chunks.get(&c)
-                    {
+                    if set && let Some(keys) = self.chunks.get(&c) {
                         out.extend_from_slice(keys);
                     }
                     c = c.saturating_add(1);
@@ -249,7 +247,11 @@ impl<K: Copy + Eq> PhysChunkIndex<K> {
             } else {
                 for (&c, keys) in &self.chunks {
                     let ca = c << CHUNK_SHIFT;
-                    if sorted_ranges_overlap(sorted_pa_len, ca, ca.saturating_add(1_u64 << CHUNK_SHIFT)) {
+                    if sorted_ranges_overlap(
+                        sorted_pa_len,
+                        ca,
+                        ca.saturating_add(1_u64 << CHUNK_SHIFT),
+                    ) {
                         out.extend_from_slice(keys);
                     }
                 }
@@ -671,9 +673,9 @@ impl ImageWritesInFlight {
         if self.entries.is_empty() || phys_ranges.is_empty() {
             return false;
         }
-        let any_in_bbox = phys_ranges.iter().any(|&(pa, len)| {
-            len > 0 && pa < self.max_pa && pa.saturating_add(len) > self.min_pa
-        });
+        let any_in_bbox = phys_ranges
+            .iter()
+            .any(|&(pa, len)| len > 0 && pa < self.max_pa && pa.saturating_add(len) > self.min_pa);
         if !any_in_bbox || !active_cover_overlaps_any(&self.active_cover, phys_ranges) {
             return false;
         }
@@ -700,19 +702,15 @@ impl ImageWritesInFlight {
 
     /// Returns the highest `op_seq > images_seq` overlapping `phys_ranges`, if any.
     #[inline]
-    pub fn overlap_op_seq(
-        &mut self,
-        phys_ranges: &[(u64, u64)],
-        images_seq: u64,
-    ) -> Option<u64> {
+    pub fn overlap_op_seq(&mut self, phys_ranges: &[(u64, u64)], images_seq: u64) -> Option<u64> {
         let unknown_hit =
             (self.unknown_write_op_seq > images_seq).then_some(self.unknown_write_op_seq);
         if self.entries.is_empty() {
             return unknown_hit;
         }
-        let any_in_bbox = phys_ranges.iter().any(|&(pa, len)| {
-            len > 0 && pa < self.max_pa && pa.saturating_add(len) > self.min_pa
-        });
+        let any_in_bbox = phys_ranges
+            .iter()
+            .any(|&(pa, len)| len > 0 && pa < self.max_pa && pa.saturating_add(len) > self.min_pa);
         if !any_in_bbox || !active_cover_overlaps_any(&self.active_cover, phys_ranges) {
             return unknown_hit;
         }
@@ -848,8 +846,10 @@ impl SharedImageWrites {
         self.bloom[1].store(inner.bloom[1], Ordering::Release);
         self.bloom[2].store(inner.bloom[2], Ordering::Release);
         self.bloom[3].store(inner.bloom[3], Ordering::Release);
-        self.active_count
-            .store(u64::try_from(inner.entries.len()).unwrap_or(u64::MAX), Ordering::Release);
+        self.active_count.store(
+            u64::try_from(inner.entries.len()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
     }
 
     #[inline]
@@ -908,7 +908,8 @@ impl SharedImageWrites {
         cache_unchanged: bool,
     ) -> Vec<(u64, u64)> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let newly = inner.insert_with_sig_hint(op_seq, sig, phys_ranges, images_seq, cache_unchanged);
+        let newly =
+            inner.insert_with_sig_hint(op_seq, sig, phys_ranges, images_seq, cache_unchanged);
         self.publish_from(&inner);
         newly
     }

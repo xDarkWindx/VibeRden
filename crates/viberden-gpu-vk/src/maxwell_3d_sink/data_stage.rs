@@ -15,7 +15,9 @@ use viberden_gpu_core::maxwell::list_indirect::ListSlotTable;
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, NativeRootTables,
 };
-use viberden_gpu_core::{KeplerComputeDispatchSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite};
+use viberden_gpu_core::{
+    KeplerComputeDispatchSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite,
+};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::{
@@ -54,9 +56,7 @@ use super::worker::{
 use super::written_ssbos::{WrittenRange, add_written_range_bounded, others};
 use super::zpass_reports::{PAGE_BYTES, ZPassReports};
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSinkConfig};
-use crate::kepler_compute_sink::{
-    FetchedComputeSsbos, ResidentComputeShader, VkKeplerComputeSink,
-};
+use crate::kepler_compute_sink::{FetchedComputeSsbos, ResidentComputeShader, VkKeplerComputeSink};
 use crate::maxwell_3d::{
     EarlyCopy, MaxIndexScan, Maxwell3dVertexLayout, ResidentSsboUpdate, SCRATCH_SSBO_CONTENT_ID,
     Vk3dPerfAtomics, ZPassReportTarget,
@@ -183,11 +183,9 @@ impl ImageWorkSeqBudget {
 /// Optional descriptor/root-table bindings retained on [`PreparedDrawImageCmd`] only when a draw
 /// has optional shader stages (`TCS`/`TES`/`GS`/`Mesh`) or graphics storage images.
 pub(super) struct DrawImageExtraBindings {
-    pub(super) const_buffers: [
-        [Option<viberden_gpu_core::maxwell::Maxwell3dConstBufferBinding>;
-            viberden_gpu_core::maxwell::MAX_CONST_BUFFER_SLOTS];
-        viberden_gpu_core::maxwell::NUM_BIND_GROUP_STAGES
-    ],
+    pub(super) const_buffers: [[Option<viberden_gpu_core::maxwell::Maxwell3dConstBufferBinding>;
+        viberden_gpu_core::maxwell::MAX_CONST_BUFFER_SLOTS];
+        viberden_gpu_core::maxwell::NUM_BIND_GROUP_STAGES],
     pub(super) native_root_tables: Option<Box<NativeRootTables>>,
 }
 
@@ -1107,7 +1105,9 @@ impl DataStage {
                     self.dirty_ssbos.set_whole_page_report(page, true);
                     self.perf.zpass_whole_reg.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    self.perf.zpass_exact_watched.fetch_add(1, Ordering::Relaxed);
+                    self.perf
+                        .zpass_exact_watched
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             } else {
                 // Sibling reads/watches previously shared this 4 KiB page; keep bytes exact.

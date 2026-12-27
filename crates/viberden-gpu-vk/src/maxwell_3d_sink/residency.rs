@@ -790,9 +790,10 @@ mod tests {
         sink.image.pre_land_under_budget = true;
 
         let now = sink.image.mirror.changes().now();
-        sink.image
-            .pre_land_clean_keys
-            .insert(surf_a.key.clone(), (now, bounds_of(&surf_a.key.phys_ranges)));
+        sink.image.pre_land_clean_keys.insert(
+            surf_a.key.clone(),
+            (now, bounds_of(&surf_a.key.phys_ranges)),
+        );
 
         // Non-topology dirty update on disjoint surface B keeps A's cached entry valid.
         let mut dirty_b = surf_b.clone();

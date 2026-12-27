@@ -1263,9 +1263,10 @@ fn subtract_overlay_spans_from_runs(
                 break;
             }
             if ov_start > cur {
-                if let (Ok(seg_abs), Ok(seg_len)) =
-                    (usize::try_from(cur), usize::try_from(ov_start.saturating_sub(cur)))
-                {
+                if let (Ok(seg_abs), Ok(seg_len)) = (
+                    usize::try_from(cur),
+                    usize::try_from(ov_start.saturating_sub(cur)),
+                ) {
                     out.push((seg_abs, cur_data, seg_len));
                 }
             }
@@ -1281,8 +1282,10 @@ fn subtract_overlay_spans_from_runs(
             }
         }
         if cur < end
-            && let (Ok(seg_abs), Ok(seg_len)) =
-                (usize::try_from(cur), usize::try_from(end.saturating_sub(cur)))
+            && let (Ok(seg_abs), Ok(seg_len)) = (
+                usize::try_from(cur),
+                usize::try_from(end.saturating_sub(cur)),
+            )
         {
             out.push((seg_abs, cur_data, seg_len));
         }
@@ -2834,7 +2837,8 @@ impl WorkerState {
                 };
                 let has_mask = !masked_overlays.is_empty() || !gt_overlays.is_empty();
                 if !gt_overlays.is_empty() {
-                    if let (Some(cutoff), Some(journal)) = (cutoff_op_seq, undo_journal.as_deref()) {
+                    if let (Some(cutoff), Some(journal)) = (cutoff_op_seq, undo_journal.as_deref())
+                    {
                         let data = copy.changes.data.as_slice();
                         let segs = phys_segments.as_ref();
                         let kept = subtract_overlay_spans_from_runs(&masked_runs, &gt_overlays);
@@ -2916,16 +2920,19 @@ impl WorkerState {
             let mut items: Vec<EarlySsboLandItem<'_>> = Vec::with_capacity(begun.len());
             for b in &begun {
                 let spans = match b.kind {
-                    BegunKind::Ssbo { idx } => ready_ssbos.get(idx).map_or(
-                        EarlySsboLandSpans::Owned(&[]),
-                        |c| EarlySsboLandSpans::Flat {
-                            data: c.changes.data.as_slice(),
-                            runs: b
-                                .masked_runs
-                                .as_deref()
-                                .unwrap_or(c.changes.runs.as_slice()),
-                        },
-                    ),
+                    BegunKind::Ssbo { idx } => {
+                        ready_ssbos
+                            .get(idx)
+                            .map_or(EarlySsboLandSpans::Owned(&[]), |c| {
+                                EarlySsboLandSpans::Flat {
+                                    data: c.changes.data.as_slice(),
+                                    runs: b
+                                        .masked_runs
+                                        .as_deref()
+                                        .unwrap_or(c.changes.runs.as_slice()),
+                                }
+                            })
+                    }
                     BegunKind::Report { idx } => ready_reports
                         .get(idx)
                         .map_or(EarlySsboLandSpans::Owned(&[]), |(_, _, runs)| {
@@ -2941,18 +2948,19 @@ impl WorkerState {
                 });
             }
             let mut batch_err: Option<String> = None;
-            let outcomes = dispatch_early_land_batches(&items, MAX_EARLY_LAND_BATCH_BYTES, |chunk| {
-                perf.early_land_batches.fetch_add(1, Ordering::Relaxed);
-                perf.early_land_items
-                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                match cb(chunk) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        batch_err.get_or_insert_with(|| err.to_string());
-                        Vec::new()
+            let outcomes =
+                dispatch_early_land_batches(&items, MAX_EARLY_LAND_BATCH_BYTES, |chunk| {
+                    perf.early_land_batches.fetch_add(1, Ordering::Relaxed);
+                    perf.early_land_items
+                        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    match cb(chunk) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            batch_err.get_or_insert_with(|| err.to_string());
+                            Vec::new()
+                        }
                     }
-                }
-            });
+                });
             if let Some(err) = batch_err {
                 self.async_error
                     .lock()
@@ -3529,9 +3537,9 @@ impl WorkerState {
                 early_copies,
             } => {
                 if !ssbo_updates.is_empty() || !early_copies.is_empty() {
-                    let res = self
-                        .ensure_session_resident(&target)
-                        .and_then(|session| session.apply_buffer_updates(&ssbo_updates, &early_copies));
+                    let res = self.ensure_session_resident(&target).and_then(|session| {
+                        session.apply_buffer_updates(&ssbo_updates, &early_copies)
+                    });
                     self.ack_applied_overlay_patches();
                     self.note_async_error(res);
                 }
@@ -3614,13 +3622,8 @@ impl WorkerState {
                 flip_v,
                 reply,
             } => {
-                let res = self.handle_try_present_resident(
-                    &phys_ranges,
-                    width,
-                    height,
-                    crop,
-                    flip_v,
-                );
+                let res =
+                    self.handle_try_present_resident(&phys_ranges, width, height, crop, flip_v);
                 self.sample_vram_if_due();
                 let _ = reply.send(res);
             }

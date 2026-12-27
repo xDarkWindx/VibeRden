@@ -32,8 +32,7 @@ use super::worker::{
 };
 use super::written_ssbos::WrittenRange;
 use crate::maxwell_3d::{
-    Maxwell3dClearColor, ResidentSurfaceSnapshot, SurfaceList, Vk3dPerfAtomics,
-    map_rt_format_to_vk,
+    Maxwell3dClearColor, ResidentSurfaceSnapshot, SurfaceList, Vk3dPerfAtomics, map_rt_format_to_vk,
 };
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resident_surfaces::{ResidentSurfaceKey, ranges_cover, ranges_overlap};
@@ -386,7 +385,10 @@ impl VkMaxwell3dSink {
             return Ok(false);
         }
         if let Some(existing) = self.image.mirror.surfaces(snapshots).get(color_key)
-            && !self.image.clear_only_surface_ids.contains(&existing.image_id)
+            && !self
+                .image
+                .clear_only_surface_ids
+                .contains(&existing.image_id)
         {
             self.image
                 .perf
@@ -415,7 +417,10 @@ impl VkMaxwell3dSink {
             if landed > 0 {
                 *snapshots = self.image.query_resident_surfaces(target)?;
                 if let Some(existing) = self.image.mirror.surfaces(snapshots).get(color_key)
-                    && !self.image.clear_only_surface_ids.contains(&existing.image_id)
+                    && !self
+                        .image
+                        .clear_only_surface_ids
+                        .contains(&existing.image_id)
                 {
                     self.image
                         .perf
@@ -457,7 +462,10 @@ impl VkMaxwell3dSink {
             }
         }
         if let Some(existing) = self.image.mirror.surfaces(snapshots).get(color_key)
-            && self.image.clear_only_surface_ids.contains(&existing.image_id)
+            && self
+                .image
+                .clear_only_surface_ids
+                .contains(&existing.image_id)
             && !discard_surfaces.contains(&existing.key)
         {
             discard_ids.push(existing.image_id);
@@ -529,27 +537,33 @@ impl VkMaxwell3dSink {
             bus,
         )?;
         let ssbo_updates = self.data.ssbo_content_cache.take_pending_updates();
-        if early_copies.iter().any(crate::maxwell_3d::EarlyCopy::has_bytes) {
+        if early_copies
+            .iter()
+            .any(crate::maxwell_3d::EarlyCopy::has_bytes)
+        {
             self.data
                 .eager_ssbo_written_in_submit
                 .store(true, Ordering::Release);
         }
         self.image.check_async_error()?;
-        self.image.send_async_worker_msg(WorkerMsg::FillResidentSsbo {
-            target: *target,
-            content_id,
-            offset: rel_off,
-            len: footprint,
-            data: fill_word,
-            ssbo_updates,
-            early_copies,
-            discard_surfaces,
-        })?;
+        self.image
+            .send_async_worker_msg(WorkerMsg::FillResidentSsbo {
+                target: *target,
+                content_id,
+                offset: rel_off,
+                len: footprint,
+                data: fill_word,
+                ssbo_updates,
+                early_copies,
+                discard_surfaces,
+            })?;
         self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
         if self.image.ssbo_filled_ranges.len() >= 64 {
             self.image.ssbo_filled_ranges.clear();
         }
-        self.image.ssbo_filled_ranges.extend_from_slice(&phys_ranges);
+        self.image
+            .ssbo_filled_ranges
+            .extend_from_slice(&phys_ranges);
         self.image
             .perf
             .linear_clear_fill_ok
@@ -663,8 +677,7 @@ impl ImageStage {
                 landed.commit::<GpuExecError>(|_| Ok(()))?;
             } else {
                 landed.commit(|entry| {
-                    let mut paddr_writes: Vec<(u64, &[u8])> =
-                        Vec::with_capacity(entry.spans.len());
+                    let mut paddr_writes: Vec<(u64, &[u8])> = Vec::with_capacity(entry.spans.len());
                     for (span_off, data) in &entry.spans {
                         if data.is_empty() {
                             continue;
@@ -716,7 +729,7 @@ impl ImageStage {
                 &mut work_seqs,
                 bus,
             )?
-                .superseded
+            .superseded
         };
 
         let mut color_req: Option<Box<WorkerResidentClearColorReq>> = None;
@@ -1433,9 +1446,16 @@ mod linear_buffer_clear_tests {
     use super::*;
     use viberden_gpu_core::GpuVAddrRange;
 
-    fn linear_rt(addr: u64, pixel_width: u32, height: u32, fmt: MaxwellRtFormat) -> Maxwell3dRenderTarget {
+    fn linear_rt(
+        addr: u64,
+        pixel_width: u32,
+        height: u32,
+        fmt: MaxwellRtFormat,
+    ) -> Maxwell3dRenderTarget {
         let row_bytes = pixel_width.saturating_mul(4);
-        let len = u64::from(row_bytes).saturating_mul(u64::from(height)).max(1);
+        let len = u64::from(row_bytes)
+            .saturating_mul(u64::from(height))
+            .max(1);
         Maxwell3dRenderTarget {
             slot: 0,
             address: GpuVAddr::new(addr),
@@ -1561,13 +1581,12 @@ mod linear_buffer_clear_tests {
         impl GpuMemoryReader for MemBus {
             fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
                 let off = usize::try_from(gpu_va.get().saturating_sub(self.base)).unwrap();
-                let src = self
-                    .ram
-                    .get(off..off.saturating_add(dst.len()))
-                    .ok_or(GpuExecError::UnmappedGpuVa {
+                let src = self.ram.get(off..off.saturating_add(dst.len())).ok_or(
+                    GpuExecError::UnmappedGpuVa {
                         gpu_va,
                         len: ByteLen::new(dst.len() as u64),
-                    })?;
+                    },
+                )?;
                 dst.copy_from_slice(src);
                 Ok(())
             }
@@ -1575,13 +1594,12 @@ mod linear_buffer_clear_tests {
         impl GpuMemoryBus for MemBus {
             fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
                 let off = usize::try_from(gpu_va.get().saturating_sub(self.base)).unwrap();
-                let dst = self
-                    .ram
-                    .get_mut(off..off.saturating_add(src.len()))
-                    .ok_or(GpuExecError::UnmappedGpuVa {
+                let dst = self.ram.get_mut(off..off.saturating_add(src.len())).ok_or(
+                    GpuExecError::UnmappedGpuVa {
                         gpu_va,
                         len: ByteLen::new(src.len() as u64),
-                    })?;
+                    },
+                )?;
                 dst.copy_from_slice(src);
                 self.write_ep = self.write_ep.saturating_add(1);
                 Ok(())
@@ -1663,7 +1681,15 @@ mod linear_buffer_clear_tests {
             ..Default::default()
         };
         let (sb, _) = cache
-            .get_or_probe_for_access(base, BindingReach::exactly(0x4000), 16, true, None, None, &mut bus)
+            .get_or_probe_for_access(
+                base,
+                BindingReach::exactly(0x4000),
+                16,
+                true,
+                None,
+                None,
+                &mut bus,
+            )
             .unwrap();
         let cid = sb.content_id;
         assert!(cid != 0);
@@ -1685,11 +1711,11 @@ mod linear_buffer_clear_tests {
         let patch = updates
             .iter()
             .find_map(|u| match u {
-                crate::maxwell_3d::ResidentSsboUpdate::Patch { content_id, patches, .. }
-                    if *content_id == cid =>
-                {
-                    Some(patches.as_slice())
-                }
+                crate::maxwell_3d::ResidentSsboUpdate::Patch {
+                    content_id,
+                    patches,
+                    ..
+                } if *content_id == cid => Some(patches.as_slice()),
                 _ => None,
             })
             .expect("expected CPU overlay patch for dirty SSBO");
@@ -1706,7 +1732,8 @@ mod linear_buffer_clear_tests {
         // Simulate subsequent draw bounce-back landing the dirty SSBO to guest RAM.
         let landed = dirty_ssbos.take_overlapping_phys(&[(base + 0x1000, 0x1000)]);
         assert!(!landed.records.is_empty());
-        bus.write_gpu(GpuVAddr::new(base + 0x1000), &filled).unwrap();
+        bus.write_gpu(GpuVAddr::new(base + 0x1000), &filled)
+            .unwrap();
         let mut readback = [0u8; 4];
         bus.read_gpu(GpuVAddr::new(base + 0x1200), &mut readback)
             .unwrap();

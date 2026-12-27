@@ -670,7 +670,9 @@ pub(crate) struct TicDecodedData {
 impl TicDecodedData {
     #[cfg(test)]
     pub(super) fn solid_rgba_for_test(width: u32, height: u32) -> Self {
-        let len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        let len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
         Self {
             vk_format: vk::Format::R8G8B8A8_UNORM,
             is_bc: false,

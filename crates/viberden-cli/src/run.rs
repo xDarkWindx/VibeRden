@@ -30,8 +30,8 @@ use viberden_gpu_core::maxwell::{
     GpuMemoryBus, GpuMemoryReader, KeplerComputeDispatchSnapshot, KeplerComputeSink,
     Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
     MaxwellBackExecutor, MaxwellChannelExecutor, MaxwellFrontExecutor, NativeQmdScheduler,
-    SharedFrontComputeState,
-    ParkedAcquire, QueuedBackOpSink, QueuedFrontDiag, SubmitStats, TuringMmeSharedContext,
+    ParkedAcquire, QueuedBackOpSink, QueuedFrontDiag, SharedFrontComputeState, SubmitStats,
+    TuringMmeSharedContext,
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
 use viberden_gpu_core::{
@@ -576,7 +576,13 @@ impl DynamicGpuProducerLander {
                         && cb_handle.overlaps_dirty_ssbo_phys_ranges(&page_range)
                     {
                         let landed_ssbos = cb_handle
-                            .readback_overlapping_dirty_ssbos_at("gpu read", &page_range, false, false, None)
+                            .readback_overlapping_dirty_ssbos_at(
+                                "gpu read",
+                                &page_range,
+                                false,
+                                false,
+                                None,
+                            )
                             .map_err(|err| fail("ssbo readback", &err))?;
                         landed_ssbos
                             .commit(|entry| {
@@ -2815,7 +2821,8 @@ impl CliGpuMemoryBus<'_, '_, '_> {
             }
             let op_tag = self.scratch.borrow().exec_op_tag;
             if !is_write && land_surfaces {
-                handle.record_d2i_data_on_dirty_surf(matches!(op_tag, "2d" | "clear" | "tex" | "rt"));
+                handle
+                    .record_d2i_data_on_dirty_surf(matches!(op_tag, "2d" | "clear" | "tex" | "rt"));
             }
             let by = if is_write {
                 "gpu write"
@@ -2871,7 +2878,8 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                             .iter()
                             .filter(|(_, data)| !data.is_empty())
                             .try_for_each(|(off, data)| {
-                                let va = GpuVAddr::new(entry.entry_base.saturating_add(*off as u64));
+                                let va =
+                                    GpuVAddr::new(entry.entry_base.saturating_add(*off as u64));
                                 self.write_gpu(va, data)
                             })
                     })?;
@@ -3774,12 +3782,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .ok()
     }
 
-    fn read_physical_if_changed(
-        &self,
-        phys: u64,
-        expected: &[u8],
-        dst: &mut [u8],
-    ) -> Option<bool> {
+    fn read_physical_if_changed(&self, phys: u64, expected: &[u8], dst: &mut [u8]) -> Option<bool> {
         if expected.len() != dst.len() {
             return None;
         }
@@ -4215,7 +4218,8 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
     ) -> Result<(), GpuExecError> {
-        let _ = self.mark_gpu_image_producer_ranges_inner(image_id, phys_ranges, work_seq, false)?;
+        let _ =
+            self.mark_gpu_image_producer_ranges_inner(image_id, phys_ranges, work_seq, false)?;
         Ok(())
     }
 
@@ -4290,13 +4294,16 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             }
             let _ = image_id;
         }
-        let total_ranges = items.iter().fold(0usize, |acc, item| acc.saturating_add(item.1.len()));
+        let total_ranges = items
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.1.len()));
         if total_ranges == 0 {
             return Ok(());
         }
         let mut stack_ranges = [(GuestPAddr::new(0), ByteLen::new(0)); 16];
         let mut heap_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
-        let mut stack_meta: [(Option<ImageHandle>, usize, usize, bool); 8] = [(None, 0, 0, false); 8];
+        let mut stack_meta: [(Option<ImageHandle>, usize, usize, bool); 8] =
+            [(None, 0, 0, false); 8];
         let mut heap_meta: Vec<(ImageHandle, usize, usize, bool)> = Vec::new();
         let use_heap_ranges = total_ranges > stack_ranges.len();
         if use_heap_ranges {
@@ -4363,8 +4370,9 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             }
             heap_refs.as_slice()
         } else {
-            for (dst, &(h_opt, start, end, b)) in
-                stack_refs.iter_mut().zip(stack_meta.iter().take(meta_count))
+            for (dst, &(h_opt, start, end, b)) in stack_refs
+                .iter_mut()
+                .zip(stack_meta.iter().take(meta_count))
             {
                 if let Some(h) = h_opt {
                     let slice = all_ranges.get(start..end).unwrap_or(&[]);
@@ -4676,12 +4684,7 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         self.inner.bytes_equal_physical(phys, expected)
     }
 
-    fn read_physical_if_changed(
-        &self,
-        phys: u64,
-        expected: &[u8],
-        dst: &mut [u8],
-    ) -> Option<bool> {
+    fn read_physical_if_changed(&self, phys: u64, expected: &[u8], dst: &mut [u8]) -> Option<bool> {
         self.inner.read_physical_if_changed(phys, expected, dst)
     }
 
@@ -4758,7 +4761,8 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
     }
 
     fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
-        self.inner.physical_region_non_inline_write_epoch(region_idx)
+        self.inner
+            .physical_region_non_inline_write_epoch(region_idx)
     }
 
     fn note_exec_op_tag(&mut self, tag: &'static str) {
@@ -5417,18 +5421,24 @@ impl CliGpuExecDiagnostics {
         self.pipeline_cache_rebuilt = sink_3d.pipeline_cache_rebuilt();
         self.pipeline_cache_saved = sink_3d.pipeline_cache_saved();
         let save_errors = sink_3d.pipeline_cache_save_errors();
-        if save_errors != self.pipeline_cache_save_errors || self.last_pipeline_cache_save_error.is_none() && save_errors > 0 {
+        if save_errors != self.pipeline_cache_save_errors
+            || self.last_pipeline_cache_save_error.is_none() && save_errors > 0
+        {
             self.last_pipeline_cache_save_error = sink_3d.last_pipeline_cache_save_error();
         }
         self.pipeline_cache_save_errors = save_errors;
         let watchdog_reports = sink_3d.shader_watchdog_reports();
-        if watchdog_reports != self.shader_watchdog_reports || self.last_shader_watchdog.is_none() && watchdog_reports > 0 {
+        if watchdog_reports != self.shader_watchdog_reports
+            || self.last_shader_watchdog.is_none() && watchdog_reports > 0
+        {
             self.last_shader_watchdog = sink_3d.last_shader_watchdog().map(str::to_owned);
         }
         self.shader_watchdog_reports = watchdog_reports;
         self.shaders_ignoring_shading_rate = sink_3d.shaders_ignoring_shading_rate();
         let dump_errors = sink_3d.failed_shader_dump_errors();
-        if dump_errors != self.failed_shader_dump_errors || self.last_failed_shader_dump_error.is_none() && dump_errors > 0 {
+        if dump_errors != self.failed_shader_dump_errors
+            || self.last_failed_shader_dump_error.is_none() && dump_errors > 0
+        {
             self.last_failed_shader_dump_error =
                 sink_3d.last_failed_shader_dump_error().map(str::to_owned);
         }
@@ -8064,7 +8074,8 @@ impl CliGpuExecDiagnostics {
         self.shader_watchdog_reports = data.shader_watchdog_reports;
         self.shaders_ignoring_shading_rate = data.shaders_ignoring_shading_rate;
         if data.last_shader_watchdog.is_some() {
-            self.last_shader_watchdog.clone_from(&data.last_shader_watchdog);
+            self.last_shader_watchdog
+                .clone_from(&data.last_shader_watchdog);
         }
         self.failed_shader_dump_errors = data.failed_shader_dump_errors;
         if data.last_failed_shader_dump_error.is_some() {
@@ -8130,7 +8141,8 @@ impl CliGpuExecDiagnostics {
     ) {
         self.sync_split_diag_hot(&data.hot, image);
         self.last_pipeline_cache_save_error = image.last_pipeline_cache_save_error();
-        self.last_shader_watchdog.clone_from(&data.hot.last_shader_watchdog);
+        self.last_shader_watchdog
+            .clone_from(&data.hot.last_shader_watchdog);
         self.last_failed_shader_dump_error
             .clone_from(&data.hot.last_failed_shader_dump_error);
         self.image_landings = image.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
@@ -8654,7 +8666,8 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
         gpu_va: GpuVAddr,
         len: ByteLen,
     ) -> Option<(u64, usize)> {
-        self.inner.resolve_single_span_phys_mapped_prefix(gpu_va, len)
+        self.inner
+            .resolve_single_span_phys_mapped_prefix(gpu_va, len)
     }
 
     fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
@@ -8668,12 +8681,7 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
         self.inner.bytes_equal_physical(phys, expected)
     }
 
-    fn read_physical_if_changed(
-        &self,
-        phys: u64,
-        expected: &[u8],
-        dst: &mut [u8],
-    ) -> Option<bool> {
+    fn read_physical_if_changed(&self, phys: u64, expected: &[u8], dst: &mut [u8]) -> Option<bool> {
         if !expected.is_empty()
             && self
                 .undo_journal
@@ -8805,7 +8813,8 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
     }
 
     fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
-        self.inner.physical_region_non_inline_write_epoch(region_idx)
+        self.inner
+            .physical_region_non_inline_write_epoch(region_idx)
     }
 
     fn validate_gpu_page_epochs_for_range(
@@ -8978,9 +8987,7 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
     }
 
     fn restore_gate(&self, had_gate: bool) {
-        if had_gate
-            && let Ok(mut g) = self.commands_run.try_borrow_mut()
-        {
+        if had_gate && let Ok(mut g) = self.commands_run.try_borrow_mut() {
             *g = Some(self.submit_gate.run_commands());
         }
     }
@@ -9015,7 +9022,10 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         Ok(())
     }
 
-    fn ensure_read_ready_for_phys(&mut self, phys_ranges: &[(u64, u64)]) -> Result<(), GpuExecError> {
+    fn ensure_read_ready_for_phys(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Result<(), GpuExecError> {
         if phys_ranges.is_empty() {
             return Ok(());
         }
@@ -9206,7 +9216,9 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                         // Ensure ImageStage can prune entries pushed at `current_write_op` even
                         // when no ImageOp carrying that op_seq has been emitted yet.
                         if let Ok(mut btx) = batch_tx.try_borrow_mut() {
-                            if prune_target > btx.last_sent_op.load(std::sync::atomic::Ordering::Acquire) {
+                            if prune_target
+                                > btx.last_sent_op.load(std::sync::atomic::Ordering::Acquire)
+                            {
                                 if prune_target > btx.max_op_seq {
                                     btx.max_op_seq = prune_target;
                                 }
@@ -9452,8 +9464,9 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 {
                     return Ok(0);
                 }
-            } else if let Some((pa, mapped_len)) =
-                self.inner.resolve_single_span_phys_mapped_prefix(gpu_va, len_bl)
+            } else if let Some((pa, mapped_len)) = self
+                .inner
+                .resolve_single_span_phys_mapped_prefix(gpu_va, len_bl)
             {
                 if mapped_len == 0 {
                     dst.fill(0);
@@ -9550,7 +9563,8 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         gpu_va: GpuVAddr,
         len: ByteLen,
     ) -> Option<(u64, usize)> {
-        self.inner.resolve_single_span_phys_mapped_prefix(gpu_va, len)
+        self.inner
+            .resolve_single_span_phys_mapped_prefix(gpu_va, len)
     }
 
     fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
@@ -9565,12 +9579,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         self.inner.bytes_equal_physical(phys, expected)
     }
 
-    fn read_physical_if_changed(
-        &self,
-        phys: u64,
-        expected: &[u8],
-        dst: &mut [u8],
-    ) -> Option<bool> {
+    fn read_physical_if_changed(&self, phys: u64, expected: &[u8], dst: &mut [u8]) -> Option<bool> {
         if !expected.is_empty()
             && self.image_writes.overlaps_after(
                 &[(phys, expected.len() as u64)],
@@ -9688,7 +9697,8 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
     }
 
     fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
-        self.inner.physical_region_non_inline_write_epoch(region_idx)
+        self.inner
+            .physical_region_non_inline_write_epoch(region_idx)
     }
 
     fn validate_gpu_page_epochs_for_range(
@@ -10094,16 +10104,12 @@ impl KeplerComputeSink for DataComputeSink<'_, '_, '_, '_> {
     }
 
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
-        let (e3d, ec) = self
-            .data
-            .try_borrow()
-            .ok()
-            .map_or((None, None), |d| {
-                (
-                    d.last_vk_error().map(str::to_owned),
-                    d.compute_sink().last_vk_error().map(str::to_owned),
-                )
-            });
+        let (e3d, ec) = self.data.try_borrow().ok().map_or((None, None), |d| {
+            (
+                d.last_vk_error().map(str::to_owned),
+                d.compute_sink().last_vk_error().map(str::to_owned),
+            )
+        });
         let label = format_gpu_exec_error_label(err, e3d.as_deref(), ec.as_deref(), None);
         let label = if matches!(err, GpuExecError::UnmappedGpuVa { .. }) {
             format!("{label} [sink=compute]")
@@ -10348,7 +10354,8 @@ impl AsyncGpuPipelineBackend {
             let img_undo = Arc::clone(&undo_journal);
             let img_notify = Arc::clone(&back_notify);
             let img_told_tx = told_tx.clone();
-            let img_sink2d_err_hint: Option<String> = inner.sink_2d.last_vk_error().map(str::to_owned);
+            let img_sink2d_err_hint: Option<String> =
+                inner.sink_2d.last_vk_error().map(str::to_owned);
             let img_list_slots = back_list_slots.clone();
             let img_mask = placement.gpu_image;
 
@@ -12114,260 +12121,248 @@ impl AsyncGpuPipelineBackend {
             let back_thread = std::thread::Builder::new()
                 .name(String::from("viberden-gpu-back"))
                 .spawn(move || {
-                if placement.gpu_back != 0 {
-                    let _ = pin_current_thread_to_mask(placement.gpu_back);
-                }
-                let _gpu_stage_guard = GpuStageThreadGuard::enter();
-                let _disconnect_guard = BackProgressDisconnectGuard {
-                    progress: Arc::clone(&back_progress),
-                };
-                let mut persistent_guards = Vec::with_capacity(back_hosts.len());
-                for host in &back_hosts {
-                    if let Ok(guard) = host.open_producer_view(GPU_PULLER_WRITER_ID) {
-                        persistent_guards.push(guard);
+                    if placement.gpu_back != 0 {
+                        let _ = pin_current_thread_to_mask(placement.gpu_back);
                     }
-                }
-                let use_persistent = persistent_guards.len() == back_hosts.len();
-                if !use_persistent {
-                    persistent_guards.clear();
-                }
-
-                let mut back_executors: BTreeMap<i32, Box<MaxwellBackExecutor>> = BTreeMap::new();
-                let mut current_local = SyncpointTable::new();
-                let mut current_stats = SubmitStats::default();
-                let mut current_error: Option<(GpuExecError, &'static str)> = None;
-                let mut executed_ops = false;
-                let mut current_back_ns = 0_u64;
-                let mut current_submit_start: Option<Instant> = None;
-                let mut current_sink3d_ns = 0_u64;
-                let mut current_compute_ns = 0_u64;
-                let mut current_blit2d_ns = 0_u64;
-                let mut pending_resume_outcomes: Vec<(
-                    i32,
-                    SyncpointTable,
-                    Result<usize, NvResult>,
-                )> = Vec::new();
-
-                let recv_back_msg = || -> Option<BackStageMsg> {
-                    const BACK_RECV_SPIN_ITERS: usize = 512;
-                    for _ in 0..BACK_RECV_SPIN_ITERS {
-                        match back_rx.try_recv() {
-                            Ok(msg) => return Some(msg),
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
-                            Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                    let _gpu_stage_guard = GpuStageThreadGuard::enter();
+                    let _disconnect_guard = BackProgressDisconnectGuard {
+                        progress: Arc::clone(&back_progress),
+                    };
+                    let mut persistent_guards = Vec::with_capacity(back_hosts.len());
+                    for host in &back_hosts {
+                        if let Ok(guard) = host.open_producer_view(GPU_PULLER_WRITER_ID) {
+                            persistent_guards.push(guard);
                         }
                     }
-                    back_rx.recv().ok()
-                };
+                    let use_persistent = persistent_guards.len() == back_hosts.len();
+                    if !use_persistent {
+                        persistent_guards.clear();
+                    }
 
-                while let Some(msg) = recv_back_msg() {
-                    match msg {
-                        BackStageMsg::EnsureChannel {
-                            channel_fd,
-                            turing_ctx,
-                            qmd_sched,
-                            compute_state,
-                            waiters,
-                        } => {
-                            if let Ok(mut exec) = MaxwellBackExecutor::with_shared_contexts(
-                                GpuExecLimits::default(),
+                    let mut back_executors: BTreeMap<i32, Box<MaxwellBackExecutor>> =
+                        BTreeMap::new();
+                    let mut current_local = SyncpointTable::new();
+                    let mut current_stats = SubmitStats::default();
+                    let mut current_error: Option<(GpuExecError, &'static str)> = None;
+                    let mut executed_ops = false;
+                    let mut current_back_ns = 0_u64;
+                    let mut current_submit_start: Option<Instant> = None;
+                    let mut current_sink3d_ns = 0_u64;
+                    let mut current_compute_ns = 0_u64;
+                    let mut current_blit2d_ns = 0_u64;
+                    let mut pending_resume_outcomes: Vec<(
+                        i32,
+                        SyncpointTable,
+                        Result<usize, NvResult>,
+                    )> = Vec::new();
+
+                    let recv_back_msg = || -> Option<BackStageMsg> {
+                        const BACK_RECV_SPIN_ITERS: usize = 512;
+                        for _ in 0..BACK_RECV_SPIN_ITERS {
+                            match back_rx.try_recv() {
+                                Ok(msg) => return Some(msg),
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                                Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                            }
+                        }
+                        back_rx.recv().ok()
+                    };
+
+                    while let Some(msg) = recv_back_msg() {
+                        match msg {
+                            BackStageMsg::EnsureChannel {
+                                channel_fd,
                                 turing_ctx,
                                 qmd_sched,
-                                true,
-                            ) {
-                                exec.set_timing_enabled(inner.perf_timing_enabled);
-                                exec.set_acquire_waiters(waiters);
-                                exec.set_back_compute_state(compute_state);
-                                if let Some(ref table) = back_list_slots {
-                                    exec.set_list_slots(Arc::clone(table));
-                                }
-                                let _ = back_executors.insert(channel_fd, Box::new(exec));
-                            }
-                        }
-                        BackStageMsg::OpBatch {
-                            channel_fd,
-                            mut ops,
-                            end_seq,
-                            as_view,
-                            gpu_ticks,
-                        } => {
-                            #[cfg(test)]
-                            if !back_batch_delay.is_zero() {
-                                std::thread::sleep(back_batch_delay);
-                            }
-                            executed_ops |= !ops.is_empty();
-                            let _at_work = (!ops.is_empty()).then(|| back_notify.gpu_at_work());
-                            if current_error.is_none() {
-                                if let Some(back_exec) = back_executors.get_mut(&channel_fd) {
-                                    let t_batch = inner.perf_timing_enabled.then(Instant::now);
-                                    if !inner.perf_timing_enabled && current_submit_start.is_none()
-                                    {
-                                        current_submit_start = Some(Instant::now());
+                                compute_state,
+                                waiters,
+                            } => {
+                                if let Ok(mut exec) = MaxwellBackExecutor::with_shared_contexts(
+                                    GpuExecLimits::default(),
+                                    turing_ctx,
+                                    qmd_sched,
+                                    true,
+                                ) {
+                                    exec.set_timing_enabled(inner.perf_timing_enabled);
+                                    exec.set_acquire_waiters(waiters);
+                                    exec.set_back_compute_state(compute_state);
+                                    if let Some(ref table) = back_list_slots {
+                                        exec.set_list_slots(Arc::clone(table));
                                     }
-                                    let mut temp_guards = Vec::new();
-                                    let guards_ok = if use_persistent {
-                                        true
-                                    } else {
-                                        for host in &back_hosts {
-                                            if let Ok(g) =
-                                                host.open_producer_view(GPU_PULLER_WRITER_ID)
-                                            {
-                                                temp_guards.push(g);
-                                            }
+                                    let _ = back_executors.insert(channel_fd, Box::new(exec));
+                                }
+                            }
+                            BackStageMsg::OpBatch {
+                                channel_fd,
+                                mut ops,
+                                end_seq,
+                                as_view,
+                                gpu_ticks,
+                            } => {
+                                #[cfg(test)]
+                                if !back_batch_delay.is_zero() {
+                                    std::thread::sleep(back_batch_delay);
+                                }
+                                executed_ops |= !ops.is_empty();
+                                let _at_work = (!ops.is_empty()).then(|| back_notify.gpu_at_work());
+                                if current_error.is_none() {
+                                    if let Some(back_exec) = back_executors.get_mut(&channel_fd) {
+                                        let t_batch = inner.perf_timing_enabled.then(Instant::now);
+                                        if !inner.perf_timing_enabled
+                                            && current_submit_start.is_none()
+                                        {
+                                            current_submit_start = Some(Instant::now());
                                         }
-                                        temp_guards.len() == back_hosts.len()
-                                    };
-                                    if guards_ok {
-                                        let _commands = inner.submit_gate.run_commands();
-                                        let active_guards = if use_persistent {
-                                            persistent_guards.as_mut_slice()
+                                        let mut temp_guards = Vec::new();
+                                        let guards_ok = if use_persistent {
+                                            true
                                         } else {
-                                            temp_guards.as_mut_slice()
-                                        };
-                                        let mut bus = CliGpuMemoryBus {
-                                            guards: active_guards,
-                                            as_space: &as_view,
-                                            syncpoints: &mut current_local,
-                                            published_syncpoints: inner
-                                                .published_syncpoints
-                                                .as_deref(),
-                                            gpu_ticks,
-                                            land_handle: inner.land_handle.as_ref(),
-                                            scratch: &inner.bus_scratch,
-                                        };
-                                        let skipped = SkippedGpuOps {
-                                            diag: &inner.diag,
-                                            live: inner.live_control.as_deref(),
-                                        };
-                                        let timing_enabled = inner.perf_timing_enabled;
-                                        let (sink3d_ns, compute_ns, blit2d_ns) = {
-                                            let sink_3d_cell = RefCell::new(&mut inner.sink_3d);
-                                            let mut sink_3d = SharedMaxwell3dSink {
-                                                sink: &sink_3d_cell,
-                                                skipped: &skipped,
-                                                timing_enabled,
-                                                sink3d_ns: 0,
-                                            };
-                                            let mut sink_compute = FlushBeforeComputeSink {
-                                                skipped: &skipped,
-                                                sink_3d: &sink_3d_cell,
-                                                inner: &mut inner.sink_compute,
-                                                land_handle: inner.land_handle.as_ref(),
-                                                timing_enabled,
-                                                compute_ns: 0,
-                                            };
-                                            let mut sink_2d = UnifiedFermi2dSink {
-                                                skipped: &skipped,
-                                                sink_3d: &sink_3d_cell,
-                                                sink_2d: &mut inner.sink_2d,
-                                                land_handle: inner.land_handle.as_ref(),
-                                                timing_enabled,
-                                                blit2d_ns: 0,
-                                            };
-                                            for op in ops.drain(..) {
-                                                if let Err(err) = back_exec.execute_op(
-                                                    op,
-                                                    &mut bus,
-                                                    &mut sink_3d,
-                                                    Some(&mut sink_compute),
-                                                    Some(&mut sink_2d),
-                                                    &mut current_stats,
-                                                ) {
-                                                    current_error =
-                                                        Some((err, back_exec.last_op_tag()));
-                                                    break;
+                                            for host in &back_hosts {
+                                                if let Ok(g) =
+                                                    host.open_producer_view(GPU_PULLER_WRITER_ID)
+                                                {
+                                                    temp_guards.push(g);
                                                 }
                                             }
-                                            while let Some(s) = back_exec.take_recycled_draw_state()
-                                            {
-                                                let _ =
-                                                    ret_tx.try_send(BackReturnItem::DrawState(s));
-                                            }
-                                            while let Some(d) = back_exec.take_recycled_draw_delta()
-                                            {
-                                                let _ =
-                                                    ret_tx.try_send(BackReturnItem::DrawDelta(d));
-                                            }
-                                            while let Some(c) = back_exec.take_recycled_cbuf_batch()
-                                            {
-                                                let _ =
-                                                    ret_tx.try_send(BackReturnItem::CbufBatch(c));
-                                            }
-                                            (
-                                                sink_3d.sink3d_ns,
-                                                sink_compute.compute_ns,
-                                                sink_2d.blit2d_ns,
-                                            )
+                                            temp_guards.len() == back_hosts.len()
                                         };
-                                        if let Some(t0) = t_batch {
-                                            let batch_ns = u64::try_from(t0.elapsed().as_nanos())
-                                                .unwrap_or(u64::MAX);
-                                            current_back_ns =
-                                                current_back_ns.saturating_add(batch_ns);
+                                        if guards_ok {
+                                            let _commands = inner.submit_gate.run_commands();
+                                            let active_guards = if use_persistent {
+                                                persistent_guards.as_mut_slice()
+                                            } else {
+                                                temp_guards.as_mut_slice()
+                                            };
+                                            let mut bus = CliGpuMemoryBus {
+                                                guards: active_guards,
+                                                as_space: &as_view,
+                                                syncpoints: &mut current_local,
+                                                published_syncpoints: inner
+                                                    .published_syncpoints
+                                                    .as_deref(),
+                                                gpu_ticks,
+                                                land_handle: inner.land_handle.as_ref(),
+                                                scratch: &inner.bus_scratch,
+                                            };
+                                            let skipped = SkippedGpuOps {
+                                                diag: &inner.diag,
+                                                live: inner.live_control.as_deref(),
+                                            };
+                                            let timing_enabled = inner.perf_timing_enabled;
+                                            let (sink3d_ns, compute_ns, blit2d_ns) = {
+                                                let sink_3d_cell = RefCell::new(&mut inner.sink_3d);
+                                                let mut sink_3d = SharedMaxwell3dSink {
+                                                    sink: &sink_3d_cell,
+                                                    skipped: &skipped,
+                                                    timing_enabled,
+                                                    sink3d_ns: 0,
+                                                };
+                                                let mut sink_compute = FlushBeforeComputeSink {
+                                                    skipped: &skipped,
+                                                    sink_3d: &sink_3d_cell,
+                                                    inner: &mut inner.sink_compute,
+                                                    land_handle: inner.land_handle.as_ref(),
+                                                    timing_enabled,
+                                                    compute_ns: 0,
+                                                };
+                                                let mut sink_2d = UnifiedFermi2dSink {
+                                                    skipped: &skipped,
+                                                    sink_3d: &sink_3d_cell,
+                                                    sink_2d: &mut inner.sink_2d,
+                                                    land_handle: inner.land_handle.as_ref(),
+                                                    timing_enabled,
+                                                    blit2d_ns: 0,
+                                                };
+                                                for op in ops.drain(..) {
+                                                    if let Err(err) = back_exec.execute_op(
+                                                        op,
+                                                        &mut bus,
+                                                        &mut sink_3d,
+                                                        Some(&mut sink_compute),
+                                                        Some(&mut sink_2d),
+                                                        &mut current_stats,
+                                                    ) {
+                                                        current_error =
+                                                            Some((err, back_exec.last_op_tag()));
+                                                        break;
+                                                    }
+                                                }
+                                                while let Some(s) =
+                                                    back_exec.take_recycled_draw_state()
+                                                {
+                                                    let _ = ret_tx
+                                                        .try_send(BackReturnItem::DrawState(s));
+                                                }
+                                                while let Some(d) =
+                                                    back_exec.take_recycled_draw_delta()
+                                                {
+                                                    let _ = ret_tx
+                                                        .try_send(BackReturnItem::DrawDelta(d));
+                                                }
+                                                while let Some(c) =
+                                                    back_exec.take_recycled_cbuf_batch()
+                                                {
+                                                    let _ = ret_tx
+                                                        .try_send(BackReturnItem::CbufBatch(c));
+                                                }
+                                                (
+                                                    sink_3d.sink3d_ns,
+                                                    sink_compute.compute_ns,
+                                                    sink_2d.blit2d_ns,
+                                                )
+                                            };
+                                            if let Some(t0) = t_batch {
+                                                let batch_ns =
+                                                    u64::try_from(t0.elapsed().as_nanos())
+                                                        .unwrap_or(u64::MAX);
+                                                current_back_ns =
+                                                    current_back_ns.saturating_add(batch_ns);
+                                            }
+                                            current_sink3d_ns =
+                                                current_sink3d_ns.saturating_add(sink3d_ns);
+                                            current_compute_ns =
+                                                current_compute_ns.saturating_add(compute_ns);
+                                            current_blit2d_ns =
+                                                current_blit2d_ns.saturating_add(blit2d_ns);
+                                        } else {
+                                            current_error = Some((
+                                                GpuExecError::InvalidSurface(
+                                                    "open_back_producer_view_failed",
+                                                ),
+                                                "back_guards",
+                                            ));
                                         }
-                                        current_sink3d_ns =
-                                            current_sink3d_ns.saturating_add(sink3d_ns);
-                                        current_compute_ns =
-                                            current_compute_ns.saturating_add(compute_ns);
-                                        current_blit2d_ns =
-                                            current_blit2d_ns.saturating_add(blit2d_ns);
                                     } else {
                                         current_error = Some((
                                             GpuExecError::InvalidSurface(
-                                                "open_back_producer_view_failed",
+                                                "missing_back_channel_executor",
                                             ),
-                                            "back_guards",
+                                            "back_dispatch",
                                         ));
                                     }
-                                } else {
-                                    current_error = Some((
-                                        GpuExecError::InvalidSurface(
-                                            "missing_back_channel_executor",
-                                        ),
-                                        "back_dispatch",
-                                    ));
+                                }
+                                ops.clear();
+                                let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));
+                                back_progress.advance_to(end_seq);
+                                // A full queue needs no message: the front looks after each one.
+                                if back_progress.take_told() {
+                                    let _ = told_tx.try_send(PullerMsg::ResumeReleased);
                                 }
                             }
-                            ops.clear();
-                            let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));
-                            back_progress.advance_to(end_seq);
-                            // A full queue needs no message: the front looks after each one.
-                            if back_progress.take_told() {
-                                let _ = told_tx.try_send(PullerMsg::ResumeReleased);
-                            }
-                        }
-                        BackStageMsg::GpuVisibleForRange {
-                            by,
-                            phys_ranges,
-                            land_surfaces,
-                            land_ssbos,
-                            reply,
-                        } => {
-                            // The draws before it may still wait for their pipelines.
-                            let _at_work = back_notify.gpu_at_work();
-                            let res = if let Some(ref handle) = inner.land_handle {
-                                if use_persistent {
-                                    land_phys_ranges_with_guards(
-                                        by.name(),
-                                        &persistent_guards,
-                                        handle,
-                                        &phys_ranges,
-                                        land_surfaces,
-                                        land_ssbos,
-                                        true,
-                                    )
-                                } else {
-                                    let mut temp_guards = Vec::with_capacity(back_hosts.len());
-                                    for host in &back_hosts {
-                                        if let Ok(g) = host.open_producer_view(GPU_PULLER_WRITER_ID)
-                                        {
-                                            temp_guards.push(g);
-                                        }
-                                    }
-                                    if temp_guards.len() == back_hosts.len() {
+                            BackStageMsg::GpuVisibleForRange {
+                                by,
+                                phys_ranges,
+                                land_surfaces,
+                                land_ssbos,
+                                reply,
+                            } => {
+                                // The draws before it may still wait for their pipelines.
+                                let _at_work = back_notify.gpu_at_work();
+                                let res = if let Some(ref handle) = inner.land_handle {
+                                    if use_persistent {
                                         land_phys_ranges_with_guards(
                                             by.name(),
-                                            &temp_guards,
+                                            &persistent_guards,
                                             handle,
                                             &phys_ranges,
                                             land_surfaces,
@@ -12375,210 +12370,129 @@ impl AsyncGpuPipelineBackend {
                                             true,
                                         )
                                     } else {
-                                        Err(GpuExecError::InvalidSurface(
-                                            "open_back_producer_view_failed",
-                                        ))
+                                        let mut temp_guards = Vec::with_capacity(back_hosts.len());
+                                        for host in &back_hosts {
+                                            if let Ok(g) =
+                                                host.open_producer_view(GPU_PULLER_WRITER_ID)
+                                            {
+                                                temp_guards.push(g);
+                                            }
+                                        }
+                                        if temp_guards.len() == back_hosts.len() {
+                                            land_phys_ranges_with_guards(
+                                                by.name(),
+                                                &temp_guards,
+                                                handle,
+                                                &phys_ranges,
+                                                land_surfaces,
+                                                land_ssbos,
+                                                true,
+                                            )
+                                        } else {
+                                            Err(GpuExecError::InvalidSurface(
+                                                "open_back_producer_view_failed",
+                                            ))
+                                        }
                                     }
-                                }
-                            } else {
-                                Ok(())
-                            };
-                            let _ = reply.send(res);
-                        }
-                        BackStageMsg::ReadSyncpointShim { id, reply } => {
-                            let val = current_local.slot(id).map(|slot| {
-                                let global = inner
-                                    .published_syncpoints
-                                    .as_deref()
-                                    .and_then(|published| published.read(id))
-                                    .unwrap_or(0);
-                                global.wrapping_add(slot.min_val)
-                            });
-                            let _ = reply.send(val);
-                        }
-                        BackStageMsg::ReadRenderCondition { channel_fd, reply } => {
-                            let paints = back_executors
-                                .get(&channel_fd)
-                                .filter(|_| current_error.is_none())
-                                .map(|exec| exec.render_condition());
-                            let _ = reply.send(paints);
-                        }
-                        BackStageMsg::ReadListSlots { slots, reply } => {
-                            let _at_work = back_notify.gpu_at_work();
-                            let mut words =
-                                vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
-                            let res = inner
-                                .sink_3d
-                                .read_list_slots_inner(&slots, &mut words)
-                                .map(|()| words);
-                            let _ = reply.send(res);
-                        }
-                        BackStageMsg::SubmitEnd(end) => {
-                            // The last draws may still wait for their pipelines.
-                            let _at_work = std::mem::take(&mut executed_ops)
-                                .then(|| back_notify.gpu_at_work());
-                            if let Ok(mut d) = inner.diag.lock() {
-                                d.record_parked(end.channel_fd, end.parked_on, Instant::now());
+                                } else {
+                                    Ok(())
+                                };
+                                let _ = reply.send(res);
                             }
-                            let t_af = inner.perf_timing_enabled.then(Instant::now);
-                            let flush_res = inner.sink_3d.flush_pending_async_msgs();
-                            let async_flush_ns = t_af.map_or(0, |t0| {
-                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
-                            });
-                            let local =
-                                std::mem::replace(&mut current_local, SyncpointTable::new());
-                            let mut stats = end.front_stats;
-                            stats.merge_from(&std::mem::take(&mut current_stats));
-                            let back_err = current_error.take();
-                            let submit_wall_ns = current_submit_start.take().map_or(0, |t0| {
-                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
-                            });
-                            let back_ns = if inner.perf_timing_enabled {
-                                std::mem::take(&mut current_back_ns)
-                            } else {
-                                current_back_ns = 0;
-                                submit_wall_ns
-                            };
-                            let sink3d_ns = std::mem::take(&mut current_sink3d_ns);
-                            let compute_ns = std::mem::take(&mut current_compute_ns);
-                            let blit2d_ns = std::mem::take(&mut current_blit2d_ns);
-
-                            let (setup_err, front_err) = match end.front_error {
-                                Some(FrontSubmitFailure::Setup(nv_err)) => (Some(nv_err), None),
-                                Some(FrontSubmitFailure::Exec(err, site)) => {
-                                    (None, Some((err, site)))
+                            BackStageMsg::ReadSyncpointShim { id, reply } => {
+                                let val = current_local.slot(id).map(|slot| {
+                                    let global = inner
+                                        .published_syncpoints
+                                        .as_deref()
+                                        .and_then(|published| published.read(id))
+                                        .unwrap_or(0);
+                                    global.wrapping_add(slot.min_val)
+                                });
+                                let _ = reply.send(val);
+                            }
+                            BackStageMsg::ReadRenderCondition { channel_fd, reply } => {
+                                let paints = back_executors
+                                    .get(&channel_fd)
+                                    .filter(|_| current_error.is_none())
+                                    .map(|exec| exec.render_condition());
+                                let _ = reply.send(paints);
+                            }
+                            BackStageMsg::ReadListSlots { slots, reply } => {
+                                let _at_work = back_notify.gpu_at_work();
+                                let mut words =
+                                    vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
+                                let res = inner
+                                    .sink_3d
+                                    .read_list_slots_inner(&slots, &mut words)
+                                    .map(|()| words);
+                                let _ = reply.send(res);
+                            }
+                            BackStageMsg::SubmitEnd(end) => {
+                                // The last draws may still wait for their pipelines.
+                                let _at_work = std::mem::take(&mut executed_ops)
+                                    .then(|| back_notify.gpu_at_work());
+                                if let Ok(mut d) = inner.diag.lock() {
+                                    d.record_parked(end.channel_fd, end.parked_on, Instant::now());
                                 }
-                                None => (None, None),
-                            };
-                            let exec_err = first_exec_failure(front_err, back_err);
-                            let first_failure: Option<(NvResult, Option<String>)> =
-                                match (setup_err, exec_err, flush_res) {
-                                    (Some(nv_err), _, _) => Some((nv_err, None)),
-                                    (None, Some((err, site)), _) => {
-                                        let label = format!(
-                                            "{} [site={site}]",
-                                            format_gpu_exec_error_label(
+                                let t_af = inner.perf_timing_enabled.then(Instant::now);
+                                let flush_res = inner.sink_3d.flush_pending_async_msgs();
+                                let async_flush_ns = t_af.map_or(0, |t0| {
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                                });
+                                let local =
+                                    std::mem::replace(&mut current_local, SyncpointTable::new());
+                                let mut stats = end.front_stats;
+                                stats.merge_from(&std::mem::take(&mut current_stats));
+                                let back_err = current_error.take();
+                                let submit_wall_ns = current_submit_start.take().map_or(0, |t0| {
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                                });
+                                let back_ns = if inner.perf_timing_enabled {
+                                    std::mem::take(&mut current_back_ns)
+                                } else {
+                                    current_back_ns = 0;
+                                    submit_wall_ns
+                                };
+                                let sink3d_ns = std::mem::take(&mut current_sink3d_ns);
+                                let compute_ns = std::mem::take(&mut current_compute_ns);
+                                let blit2d_ns = std::mem::take(&mut current_blit2d_ns);
+
+                                let (setup_err, front_err) = match end.front_error {
+                                    Some(FrontSubmitFailure::Setup(nv_err)) => (Some(nv_err), None),
+                                    Some(FrontSubmitFailure::Exec(err, site)) => {
+                                        (None, Some((err, site)))
+                                    }
+                                    None => (None, None),
+                                };
+                                let exec_err = first_exec_failure(front_err, back_err);
+                                let first_failure: Option<(NvResult, Option<String>)> =
+                                    match (setup_err, exec_err, flush_res) {
+                                        (Some(nv_err), _, _) => Some((nv_err, None)),
+                                        (None, Some((err, site)), _) => {
+                                            let label = format!(
+                                                "{} [site={site}]",
+                                                format_gpu_exec_error_label(
+                                                    &err,
+                                                    inner.sink_3d.last_vk_error(),
+                                                    inner.sink_compute.last_vk_error(),
+                                                    inner.sink_2d.last_vk_error(),
+                                                )
+                                            );
+                                            Some((map_gpu_exec_error(err), Some(label)))
+                                        }
+                                        (None, None, Err(err)) => {
+                                            let label = format_gpu_exec_error_label(
                                                 &err,
                                                 inner.sink_3d.last_vk_error(),
                                                 inner.sink_compute.last_vk_error(),
                                                 inner.sink_2d.last_vk_error(),
-                                            )
-                                        );
-                                        Some((map_gpu_exec_error(err), Some(label)))
-                                    }
-                                    (None, None, Err(err)) => {
-                                        let label = format_gpu_exec_error_label(
-                                            &err,
-                                            inner.sink_3d.last_vk_error(),
-                                            inner.sink_compute.last_vk_error(),
-                                            inner.sink_2d.last_vk_error(),
-                                        );
-                                        Some((map_gpu_exec_error(err), Some(label)))
-                                    }
-                                    (None, None, Ok(())) => None,
-                                };
+                                            );
+                                            Some((map_gpu_exec_error(err), Some(label)))
+                                        }
+                                        (None, None, Ok(())) => None,
+                                    };
 
-                            if let Some((nv_err, label_opt)) = first_failure {
-                                if let Ok(mut d) = inner.diag.lock() {
-                                    d.perf_timing.sink3d_ns =
-                                        d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
-                                    d.perf_timing.compute_ns =
-                                        d.perf_timing.compute_ns.saturating_add(compute_ns);
-                                    d.perf_timing.blit2d_ns =
-                                        d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
-                                    d.perf_timing.async_flush_ns =
-                                        d.perf_timing.async_flush_ns.saturating_add(async_flush_ns);
-                                    d.record_front_diag(
-                                        end.front_ns,
-                                        end.front_diag,
-                                        end.front_land_requests,
-                                    );
-                                    if let Some(label) = label_opt {
-                                        d.record_err(label);
-                                    }
-                                    d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
-                                }
-                                if let Some(live) = &inner.live_control {
-                                    live.record_gpu_device_error();
-                                }
-                                if let Ok(mut st) = end.nvdrv_state.lock() {
-                                    st.record_async_submit_failure(end.num_entries, nv_err);
-                                }
-                            } else {
-                                if let Ok(mut d) = inner.diag.lock() {
-                                    d.perf_timing.gpfifo_ns =
-                                        d.perf_timing.gpfifo_ns.saturating_add(back_ns);
-                                    d.perf_timing.gpfifo_calls =
-                                        d.perf_timing.gpfifo_calls.saturating_add(1);
-                                    d.perf_timing.sink3d_ns =
-                                        d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
-                                    d.perf_timing.compute_ns =
-                                        d.perf_timing.compute_ns.saturating_add(compute_ns);
-                                    d.perf_timing.blit2d_ns =
-                                        d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
-                                    d.perf_timing.async_flush_ns =
-                                        d.perf_timing.async_flush_ns.saturating_add(async_flush_ns);
-                                    d.record_ok(&stats);
-                                    d.record_front_diag(
-                                        end.front_ns,
-                                        end.front_diag,
-                                        end.front_land_requests,
-                                    );
-                                    d.sync_sink_diag_hot(&inner.sink_3d, &inner.sink_compute);
-                                }
-                                if let Ok(mut st) = end.nvdrv_state.lock() {
-                                    st.record_async_submit_outcome(
-                                        end.channel_fd,
-                                        end.channel_syncpoint,
-                                        end.fence_delta,
-                                        &local,
-                                        end.parked,
-                                    );
-                                }
-                            }
-                            back_notify.end_in_flight();
-                            back_notify.bump_and_notify();
-                        }
-                        BackStageMsg::ResumeChannelEnd(end) => {
-                            let _at_work = std::mem::take(&mut executed_ops)
-                                .then(|| back_notify.gpu_at_work());
-                            if let Ok(mut d) = inner.diag.lock() {
-                                d.record_parked(end.channel_fd, end.parked_on, Instant::now());
-                            }
-                            let t_af = inner.perf_timing_enabled.then(Instant::now);
-                            let flush_res = inner.sink_3d.flush_pending_async_msgs();
-                            let async_flush_ns = t_af.map_or(0, |t0| {
-                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
-                            });
-                            let local =
-                                std::mem::replace(&mut current_local, SyncpointTable::new());
-                            let mut stats = end.front_stats;
-                            stats.merge_from(&std::mem::take(&mut current_stats));
-                            let back_err = current_error.take();
-                            let submit_wall_ns = current_submit_start.take().map_or(0, |t0| {
-                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
-                            });
-                            let back_ns = if inner.perf_timing_enabled {
-                                std::mem::take(&mut current_back_ns)
-                            } else {
-                                current_back_ns = 0;
-                                submit_wall_ns
-                            };
-                            let sink3d_ns = std::mem::take(&mut current_sink3d_ns);
-                            let compute_ns = std::mem::take(&mut current_compute_ns);
-                            let blit2d_ns = std::mem::take(&mut current_blit2d_ns);
-
-                            let outcome = match (end.front_completed, back_err, flush_res) {
-                                (Err((err, site)), _, _) | (Ok(_), Some((err, site)), _) => {
-                                    let label = format!(
-                                        "{} [site={site}]",
-                                        format_gpu_exec_error_label(
-                                            &err,
-                                            inner.sink_3d.last_vk_error(),
-                                            inner.sink_compute.last_vk_error(),
-                                            inner.sink_2d.last_vk_error(),
-                                        )
-                                    );
+                                if let Some((nv_err, label_opt)) = first_failure {
                                     if let Ok(mut d) = inner.diag.lock() {
                                         d.perf_timing.sink3d_ns =
                                             d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
@@ -12595,46 +12509,18 @@ impl AsyncGpuPipelineBackend {
                                             end.front_diag,
                                             end.front_land_requests,
                                         );
-                                        d.record_err(label);
+                                        if let Some(label) = label_opt {
+                                            d.record_err(label);
+                                        }
                                         d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
                                     }
                                     if let Some(live) = &inner.live_control {
                                         live.record_gpu_device_error();
                                     }
-                                    Err(map_gpu_exec_error(err))
-                                }
-                                (Ok(_), None, Err(err)) => {
-                                    let label = format_gpu_exec_error_label(
-                                        &err,
-                                        inner.sink_3d.last_vk_error(),
-                                        inner.sink_compute.last_vk_error(),
-                                        inner.sink_2d.last_vk_error(),
-                                    );
-                                    if let Ok(mut d) = inner.diag.lock() {
-                                        d.perf_timing.sink3d_ns =
-                                            d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
-                                        d.perf_timing.compute_ns =
-                                            d.perf_timing.compute_ns.saturating_add(compute_ns);
-                                        d.perf_timing.blit2d_ns =
-                                            d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
-                                        d.perf_timing.async_flush_ns = d
-                                            .perf_timing
-                                            .async_flush_ns
-                                            .saturating_add(async_flush_ns);
-                                        d.record_front_diag(
-                                            end.front_ns,
-                                            end.front_diag,
-                                            end.front_land_requests,
-                                        );
-                                        d.record_err(label);
-                                        d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
+                                    if let Ok(mut st) = end.nvdrv_state.lock() {
+                                        st.record_async_submit_failure(end.num_entries, nv_err);
                                     }
-                                    if let Some(live) = &inner.live_control {
-                                        live.record_gpu_device_error();
-                                    }
-                                    Err(map_gpu_exec_error(err))
-                                }
-                                (Ok(done), None, Ok(())) => {
+                                } else {
                                     if let Ok(mut d) = inner.diag.lock() {
                                         d.perf_timing.gpfifo_ns =
                                             d.perf_timing.gpfifo_ns.saturating_add(back_ns);
@@ -12658,50 +12544,185 @@ impl AsyncGpuPipelineBackend {
                                         );
                                         d.sync_sink_diag_hot(&inner.sink_3d, &inner.sink_compute);
                                     }
-                                    Ok(done)
+                                    if let Ok(mut st) = end.nvdrv_state.lock() {
+                                        st.record_async_submit_outcome(
+                                            end.channel_fd,
+                                            end.channel_syncpoint,
+                                            end.fence_delta,
+                                            &local,
+                                            end.parked,
+                                        );
+                                    }
                                 }
-                            };
-                            pending_resume_outcomes.push((end.channel_fd, local, outcome));
-                        }
-                        BackStageMsg::ResumeBatchCommit { tokens } => {
-                            if let Some(nv_arc) = inner
-                                .nvdrv_state_weak
-                                .as_ref()
-                                .and_then(std::sync::Weak::upgrade)
-                                && let Ok(mut st) = nv_arc.lock()
-                            {
-                                for (fd, local, outcome) in pending_resume_outcomes.drain(..) {
-                                    st.commit_async_resumed_channel(fd, &local, outcome);
-                                }
-                            } else {
-                                pending_resume_outcomes.clear();
-                            }
-                            for _ in 0..tokens {
                                 back_notify.end_in_flight();
+                                back_notify.bump_and_notify();
                             }
-                            back_notify.bump_and_notify();
-                        }
-                        BackStageMsg::CloseChannel { channel_fd, reply } => {
-                            if let Ok(mut d) = inner.diag.lock() {
-                                d.record_parked(channel_fd, None, Instant::now());
+                            BackStageMsg::ResumeChannelEnd(end) => {
+                                let _at_work = std::mem::take(&mut executed_ops)
+                                    .then(|| back_notify.gpu_at_work());
+                                if let Ok(mut d) = inner.diag.lock() {
+                                    d.record_parked(end.channel_fd, end.parked_on, Instant::now());
+                                }
+                                let t_af = inner.perf_timing_enabled.then(Instant::now);
+                                let flush_res = inner.sink_3d.flush_pending_async_msgs();
+                                let async_flush_ns = t_af.map_or(0, |t0| {
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                                });
+                                let local =
+                                    std::mem::replace(&mut current_local, SyncpointTable::new());
+                                let mut stats = end.front_stats;
+                                stats.merge_from(&std::mem::take(&mut current_stats));
+                                let back_err = current_error.take();
+                                let submit_wall_ns = current_submit_start.take().map_or(0, |t0| {
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                                });
+                                let back_ns = if inner.perf_timing_enabled {
+                                    std::mem::take(&mut current_back_ns)
+                                } else {
+                                    current_back_ns = 0;
+                                    submit_wall_ns
+                                };
+                                let sink3d_ns = std::mem::take(&mut current_sink3d_ns);
+                                let compute_ns = std::mem::take(&mut current_compute_ns);
+                                let blit2d_ns = std::mem::take(&mut current_blit2d_ns);
+
+                                let outcome = match (end.front_completed, back_err, flush_res) {
+                                    (Err((err, site)), _, _) | (Ok(_), Some((err, site)), _) => {
+                                        let label = format!(
+                                            "{} [site={site}]",
+                                            format_gpu_exec_error_label(
+                                                &err,
+                                                inner.sink_3d.last_vk_error(),
+                                                inner.sink_compute.last_vk_error(),
+                                                inner.sink_2d.last_vk_error(),
+                                            )
+                                        );
+                                        if let Ok(mut d) = inner.diag.lock() {
+                                            d.perf_timing.sink3d_ns =
+                                                d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
+                                            d.perf_timing.compute_ns =
+                                                d.perf_timing.compute_ns.saturating_add(compute_ns);
+                                            d.perf_timing.blit2d_ns =
+                                                d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
+                                            d.perf_timing.async_flush_ns = d
+                                                .perf_timing
+                                                .async_flush_ns
+                                                .saturating_add(async_flush_ns);
+                                            d.record_front_diag(
+                                                end.front_ns,
+                                                end.front_diag,
+                                                end.front_land_requests,
+                                            );
+                                            d.record_err(label);
+                                            d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
+                                        }
+                                        if let Some(live) = &inner.live_control {
+                                            live.record_gpu_device_error();
+                                        }
+                                        Err(map_gpu_exec_error(err))
+                                    }
+                                    (Ok(_), None, Err(err)) => {
+                                        let label = format_gpu_exec_error_label(
+                                            &err,
+                                            inner.sink_3d.last_vk_error(),
+                                            inner.sink_compute.last_vk_error(),
+                                            inner.sink_2d.last_vk_error(),
+                                        );
+                                        if let Ok(mut d) = inner.diag.lock() {
+                                            d.perf_timing.sink3d_ns =
+                                                d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
+                                            d.perf_timing.compute_ns =
+                                                d.perf_timing.compute_ns.saturating_add(compute_ns);
+                                            d.perf_timing.blit2d_ns =
+                                                d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
+                                            d.perf_timing.async_flush_ns = d
+                                                .perf_timing
+                                                .async_flush_ns
+                                                .saturating_add(async_flush_ns);
+                                            d.record_front_diag(
+                                                end.front_ns,
+                                                end.front_diag,
+                                                end.front_land_requests,
+                                            );
+                                            d.record_err(label);
+                                            d.sync_sink_diag(&inner.sink_3d, &inner.sink_compute);
+                                        }
+                                        if let Some(live) = &inner.live_control {
+                                            live.record_gpu_device_error();
+                                        }
+                                        Err(map_gpu_exec_error(err))
+                                    }
+                                    (Ok(done), None, Ok(())) => {
+                                        if let Ok(mut d) = inner.diag.lock() {
+                                            d.perf_timing.gpfifo_ns =
+                                                d.perf_timing.gpfifo_ns.saturating_add(back_ns);
+                                            d.perf_timing.gpfifo_calls =
+                                                d.perf_timing.gpfifo_calls.saturating_add(1);
+                                            d.perf_timing.sink3d_ns =
+                                                d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
+                                            d.perf_timing.compute_ns =
+                                                d.perf_timing.compute_ns.saturating_add(compute_ns);
+                                            d.perf_timing.blit2d_ns =
+                                                d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
+                                            d.perf_timing.async_flush_ns = d
+                                                .perf_timing
+                                                .async_flush_ns
+                                                .saturating_add(async_flush_ns);
+                                            d.record_ok(&stats);
+                                            d.record_front_diag(
+                                                end.front_ns,
+                                                end.front_diag,
+                                                end.front_land_requests,
+                                            );
+                                            d.sync_sink_diag_hot(
+                                                &inner.sink_3d,
+                                                &inner.sink_compute,
+                                            );
+                                        }
+                                        Ok(done)
+                                    }
+                                };
+                                pending_resume_outcomes.push((end.channel_fd, local, outcome));
                             }
-                            let _ = back_executors.remove(&channel_fd);
-                            let _ = reply.send(());
-                        }
-                        BackStageMsg::Drain { reply } => {
-                            let _ = inner.sink_3d.flush_pending_async_msgs();
-                            let _ = reply.send(());
-                        }
-                        BackStageMsg::Shutdown => {
-                            break;
+                            BackStageMsg::ResumeBatchCommit { tokens } => {
+                                if let Some(nv_arc) = inner
+                                    .nvdrv_state_weak
+                                    .as_ref()
+                                    .and_then(std::sync::Weak::upgrade)
+                                    && let Ok(mut st) = nv_arc.lock()
+                                {
+                                    for (fd, local, outcome) in pending_resume_outcomes.drain(..) {
+                                        st.commit_async_resumed_channel(fd, &local, outcome);
+                                    }
+                                } else {
+                                    pending_resume_outcomes.clear();
+                                }
+                                for _ in 0..tokens {
+                                    back_notify.end_in_flight();
+                                }
+                                back_notify.bump_and_notify();
+                            }
+                            BackStageMsg::CloseChannel { channel_fd, reply } => {
+                                if let Ok(mut d) = inner.diag.lock() {
+                                    d.record_parked(channel_fd, None, Instant::now());
+                                }
+                                let _ = back_executors.remove(&channel_fd);
+                                let _ = reply.send(());
+                            }
+                            BackStageMsg::Drain { reply } => {
+                                let _ = inner.sink_3d.flush_pending_async_msgs();
+                                let _ = reply.send(());
+                            }
+                            BackStageMsg::Shutdown => {
+                                break;
+                            }
                         }
                     }
-                }
-                drop(persistent_guards);
-                drop(back_executors);
-                drop(inner);
-            })
-            .map_err(|err| format!("failed to spawn viberden-gpu-back thread: {err}"))?;
+                    drop(persistent_guards);
+                    drop(back_executors);
+                    drop(inner);
+                })
+                .map_err(|err| format!("failed to spawn viberden-gpu-back thread: {err}"))?;
             (back_thread, None)
         };
 
@@ -13521,8 +13542,7 @@ fn attach_maxwell_gpu_backend_with_options(
     let boxed: Box<dyn NvGpuChannelBackend> = if front_back_split {
         backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
         backend.carries_lists = policies.experiment_enabled(viberden_policy::EXP_LIST_INDIRECT);
-        backend.data_image_split =
-            policies.experiment_enabled(viberden_policy::EXP_GPU_DATA_IMAGE);
+        backend.data_image_split = policies.experiment_enabled(viberden_policy::EXP_GPU_DATA_IMAGE);
         let async_backend = AsyncGpuPipelineBackend::spawn(backend, syncpoint_notify)?;
         let drain_cb = build_gpu_stage_drain_callback(nvdrv_state);
         for host in &hosts_for_drain {
@@ -18319,12 +18339,8 @@ where
             |progress| {
                 watch.on_quantum();
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
-                    let _ = p.maybe_emit(
-                        progress,
-                        &gpu_diag,
-                        host.producer_access_diag().2,
-                        log_arc,
-                    );
+                    let _ =
+                        p.maybe_emit(progress, &gpu_diag, host.producer_access_diag().2, log_arc);
                 }
                 let max_frames_reached =
                     vi_max_frames_reached_atomic(&vi_queued_frames, opts.max_frames);
@@ -18566,12 +18582,8 @@ where
             |progress| {
                 watch.on_quantum();
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
-                    let _ = p.maybe_emit(
-                        progress,
-                        &gpu_diag,
-                        host.producer_access_diag().2,
-                        log_arc,
-                    );
+                    let _ =
+                        p.maybe_emit(progress, &gpu_diag, host.producer_access_diag().2, log_arc);
                 }
                 let max_frames_reached =
                     vi_max_frames_reached_atomic(&vi_queued_frames, opts.max_frames);
@@ -18872,12 +18884,8 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
                 }
                 watch.on_quantum();
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
-                    let _ = p.maybe_emit(
-                        progress,
-                        &gpu_diag,
-                        host.producer_access_diag().2,
-                        log_arc,
-                    );
+                    let _ =
+                        p.maybe_emit(progress, &gpu_diag, host.producer_access_diag().2, log_arc);
                 }
                 let max_frames_reached =
                     vi_max_frames_reached_atomic(&vi_queued_frames, opts.max_frames);
@@ -23837,7 +23845,10 @@ fn log_vi2_slot_diag_stop(
         snap.releases_by_lag[3],
         snap.polls_zero_avail,
     );
-    if let Err(err) = writer.write_config_line(&line).and_then(|()| writer.flush()) {
+    if let Err(err) = writer
+        .write_config_line(&line)
+        .and_then(|()| writer.flush())
+    {
         writer.record_deferred_error(err);
     }
 }
@@ -24055,7 +24066,8 @@ fn write_jit_block_map_tsv(
             entry.page_table_sites,
         );
     }
-    fs::write(path, out).map_err(|err| format!("failed to write jit-map `{}`: {err}", path.display()))
+    fs::write(path, out)
+        .map_err(|err| format!("failed to write jit-map `{}`: {err}", path.display()))
 }
 
 fn finish_run_session_artifacts(
@@ -28208,9 +28220,9 @@ mod tests {
             },
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
-        lock_stats: viberden_hos::MultiCoreLockStats::default(),
-        jit_blocks: Vec::new(),
-        guest_thread_cpu: Vec::new(),
+            lock_stats: viberden_hos::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         };
         let json = super::format_run_report_json(
             &resolved,
@@ -28376,9 +28388,9 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
-        lock_stats: viberden_hos::MultiCoreLockStats::default(),
-        jit_blocks: Vec::new(),
-        guest_thread_cpu: Vec::new(),
+            lock_stats: viberden_hos::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         };
         let mut zero_gpu = super::CliGpuExecDiagnostics::new(false);
         zero_gpu.pipelines_evicted = 9;
@@ -31905,7 +31917,10 @@ mod tests {
         .format_cli_line();
         assert!(line.contains("gpfifo=1.2 (calls=0"), "{line}");
         assert!(line.contains("s3d=- core=fe:-/3f:-"), "{line}");
-        assert!(line.contains("b_other=(rep=- lst=- sem=- dapp=-)"), "{line}");
+        assert!(
+            line.contains("b_other=(rep=- lst=- sem=- dapp=-)"),
+            "{line}"
+        );
         let nonzero_line = super::CliPerfTiming {
             async_flush_ns: 1_100_000,
             back_rep_ns: 2_100_000,
@@ -33424,9 +33439,9 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
-        lock_stats: viberden_hos::MultiCoreLockStats::default(),
-        jit_blocks: Vec::new(),
-        guest_thread_cpu: Vec::new(),
+            lock_stats: viberden_hos::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let vk_val_diag = super::CliGpuExecDiagnostics::new(true);
@@ -33603,9 +33618,9 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
-        lock_stats: viberden_hos::MultiCoreLockStats::default(),
-        jit_blocks: Vec::new(),
-        guest_thread_cpu: Vec::new(),
+            lock_stats: viberden_hos::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let mut dump_err_diag = clean_diag.clone();
@@ -36090,9 +36105,9 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
-        lock_stats: viberden_hos::MultiCoreLockStats::default(),
-        jit_blocks: Vec::new(),
-        guest_thread_cpu: Vec::new(),
+            lock_stats: viberden_hos::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let summary = super::RunArtifactSummary {
@@ -41145,9 +41160,9 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
-        lock_stats: viberden_hos::MultiCoreLockStats::default(),
-        jit_blocks: Vec::new(),
-        guest_thread_cpu: Vec::new(),
+            lock_stats: viberden_hos::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         };
         report.svc_histogram.insert(0x21, 7);
         report.svc_histogram.insert(0x26, 1);
@@ -41385,9 +41400,9 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
-        lock_stats: viberden_hos::MultiCoreLockStats::default(),
-        jit_blocks: Vec::new(),
-        guest_thread_cpu: Vec::new(),
+            lock_stats: viberden_hos::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         };
         finish_run_session_artifacts(
             &empty_args,
@@ -41434,9 +41449,9 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
-        lock_stats: viberden_hos::MultiCoreLockStats::default(),
-        jit_blocks: Vec::new(),
-        guest_thread_cpu: Vec::new(),
+            lock_stats: viberden_hos::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         };
         finish_run_session_artifacts(
             &clean_args,
@@ -42610,9 +42625,9 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
-        lock_stats: viberden_hos::MultiCoreLockStats::default(),
-        jit_blocks: Vec::new(),
-        guest_thread_cpu: Vec::new(),
+            lock_stats: viberden_hos::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         };
         let mut text = String::new();
         super::append_text_gpu_exec_diag(&mut text, &report, Some(&gpu_diag));
@@ -43028,9 +43043,9 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
-        lock_stats: viberden_hos::MultiCoreLockStats::default(),
-        jit_blocks: Vec::new(),
-        guest_thread_cpu: Vec::new(),
+            lock_stats: viberden_hos::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         };
         super::log_run_stop_with_swapchain(
             log_arc.as_ref(),
@@ -43543,9 +43558,9 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
             code: viberden_types::CodeStats::default(),
-        lock_stats: viberden_hos::MultiCoreLockStats::default(),
-        jit_blocks: Vec::new(),
-        guest_thread_cpu: Vec::new(),
+            lock_stats: viberden_hos::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         };
         finish_run_session_artifacts(
             &args,

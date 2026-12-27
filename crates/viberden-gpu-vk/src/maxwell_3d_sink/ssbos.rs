@@ -1786,4 +1786,3 @@ pub(super) fn fetch_all_draw_ssbos(
         res.probed_bytes,
     ))
 }
-

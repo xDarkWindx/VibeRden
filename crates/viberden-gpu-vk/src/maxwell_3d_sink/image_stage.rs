@@ -12,8 +12,8 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use viberden_gpu_core::maxwell::list_indirect::ListSlotTable;
 use viberden_gpu_core::maxwell::GpuExecError;
+use viberden_gpu_core::maxwell::list_indirect::ListSlotTable;
 use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
 use viberden_shader::{DeviceCaps as ShaderDeviceCaps, ShaderStage};
 use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex};
@@ -40,6 +40,7 @@ use super::worker::{
 use super::{
     ValidatedSurface, VkMaxwell3dSinkConfig, stage_memory, vk_err_to_exec_err, written_ssbos,
 };
+use crate::VkBackendError;
 use crate::kepler_compute_sink::ComputeDeviceLimits;
 use crate::maxwell_3d::{
     EarlyCopy, Maxwell3dClearColor, Maxwell3dScissor, Maxwell3dVertexLayout, ResidentComputeReq,
@@ -49,7 +50,6 @@ use crate::maxwell_3d_state::{BlendState, MaxwellDepthFormat};
 use crate::rdc_capture::RdcCapture;
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap, FxHashSet, ResidentSurfaceKey};
 use crate::window_presenter::SwapchainPresentStats;
-use crate::VkBackendError;
 
 /// Scratch allocations owned by `DataStage` that were handed to `ImageStage` for a draw and are
 /// returned after `ImageStage` finishes so steady-state draws perform zero heap allocations.

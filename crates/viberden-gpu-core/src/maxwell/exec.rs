@@ -714,8 +714,8 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     ) -> bool {
         regions.iter().all(|&region| {
             let first_page = (region as u64) << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
-            let end_page = (region as u64).saturating_add(1)
-                << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
+            let end_page =
+                (region as u64).saturating_add(1) << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
             let lo = stamps.partition_point(|&(p, _)| p.get() < first_page);
             let hi = stamps.partition_point(|&(p, _)| p.get() < end_page);
             match stamps.get(lo..hi) {
@@ -6036,7 +6036,13 @@ impl MaxwellBackExecutor {
         bus: &mut dyn GpuMemoryBus,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
-        execute_dma_copy_inner(copy, turing_gob_swap, self.limits.max_surface_bytes, bus, stats)
+        execute_dma_copy_inner(
+            copy,
+            turing_gob_swap,
+            self.limits.max_surface_bytes,
+            bus,
+            stats,
+        )
     }
 
     fn execute_dma_clear(
@@ -6046,7 +6052,13 @@ impl MaxwellBackExecutor {
         bus: &mut dyn GpuMemoryBus,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
-        execute_dma_clear_inner(clear, turing_gob_swap, self.limits.max_surface_bytes, bus, stats)
+        execute_dma_clear_inner(
+            clear,
+            turing_gob_swap,
+            self.limits.max_surface_bytes,
+            bus,
+            stats,
+        )
     }
 
     fn execute_blit2d(
@@ -6066,12 +6078,12 @@ pub fn execute_blit2d_on_bus(
     max_surface_bytes: usize,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
-    let src_bpp = render_target_format_bpp(blit.src.format).ok_or(
-        GpuExecError::InvalidSurface("unsupported Fermi 2D src format"),
-    )?;
-    let dst_bpp = render_target_format_bpp(blit.dst.format).ok_or(
-        GpuExecError::InvalidSurface("unsupported Fermi 2D dst format"),
-    )?;
+    let src_bpp = render_target_format_bpp(blit.src.format).ok_or(GpuExecError::InvalidSurface(
+        "unsupported Fermi 2D src format",
+    ))?;
+    let dst_bpp = render_target_format_bpp(blit.dst.format).ok_or(GpuExecError::InvalidSurface(
+        "unsupported Fermi 2D dst format",
+    ))?;
     let src_pixels =
         read_fermi2d_surface_linear(bus, blit.src, src_bpp, max_surface_bytes, turing_gob_swap)?;
     let mut dst_pixels =
@@ -13048,8 +13060,8 @@ mod tests {
         };
         use crate::maxwell::EngineMethodDispatch;
         use crate::maxwell::list_indirect::{INLINE_QMD_GRID_FIRST, ListSlotTable, placeholder};
-        use crate::maxwell::mme_turing::TuringMmeSharedContext;
         use crate::maxwell::maxwell_compute_reg;
+        use crate::maxwell::mme_turing::TuringMmeSharedContext;
         use viberden_hw_spec::maxwell::ampere_compute_reg;
 
         struct RecordingSink {
@@ -13246,8 +13258,8 @@ mod tests {
         use crate::maxwell::list_indirect::{
             ListSlotTable, UPLOAD_DATA, UPLOAD_EXEC, UPLOAD_LINE_COUNT, placeholder,
         };
-        use crate::maxwell::mme_turing::TuringMmeSharedContext;
         use crate::maxwell::maxwell_compute_reg;
+        use crate::maxwell::mme_turing::TuringMmeSharedContext;
         use viberden_hw_spec::maxwell::{ampere_compute_reg, i2m_reg};
 
         struct RecordingSink {
@@ -13550,12 +13562,12 @@ mod tests {
 
     #[test]
     fn front_compute_state_invalidation_counts_and_resyncs_from_back() {
-        use std::sync::{Arc, Mutex};
         use super::{
             BackOp, BackOpSink, ComputeListPatches, FailClosed3dSink, FailClosedFermi2dSink,
-            MaxwellBackExecutor, MaxwellFrontExecutor, NativeQmdScheduler,
-            SharedFrontComputeState, TuringMmeSharedContext,
+            MaxwellBackExecutor, MaxwellFrontExecutor, NativeQmdScheduler, SharedFrontComputeState,
+            TuringMmeSharedContext,
         };
+        use std::sync::{Arc, Mutex};
 
         #[derive(Default)]
         struct CountingDiagSink {
@@ -13661,7 +13673,10 @@ mod tests {
         front.try_retake_front_qmd_scheduler();
         assert!(front.front_compute_state_valid);
         assert!(!shared.needs_resync());
-        assert_eq!(front.front_compute_regs.get(0x20).copied(), Some(0x1234_5678));
+        assert_eq!(
+            front.front_compute_regs.get(0x20).copied(),
+            Some(0x1234_5678)
+        );
         assert_eq!(
             front.front_compute_turing_mme.data_ram().get(3).copied(),
             Some(0x8765_4321)
@@ -13670,9 +13685,6 @@ mod tests {
 
     #[test]
     fn front_compute_resync_preserves_in_flight_single_word_macro_param() {
-        use std::sync::{Arc, Mutex};
-        use crate::maxwell::{FailClosedComputeSink, maxwell_compute_reg};
-        use viberden_hw_spec::maxwell::{MaxwellEngineClass, ampere_compute_reg, i2m_reg};
         use super::super::dma::MaxwellI2mState;
         use super::super::puller::EngineMethodDispatch;
         use super::super::{MaxwellOp, MaxwellOpKind};
@@ -13681,6 +13693,9 @@ mod tests {
             MaxwellBackExecutor, MaxwellFrontExecutor, NativeQmdScheduler, PendingCbufWrite,
             SharedFrontComputeState, TuringMmeSharedContext,
         };
+        use crate::maxwell::{FailClosedComputeSink, maxwell_compute_reg};
+        use std::sync::{Arc, Mutex};
+        use viberden_hw_spec::maxwell::{MaxwellEngineClass, ampere_compute_reg, i2m_reg};
 
         #[derive(Default)]
         struct CaptureSink {
@@ -13867,7 +13882,14 @@ mod tests {
         let mut ops_3d = Vec::new();
         let mut pending_cbuf = PendingCbufWrite::default();
         front
-            .emit_op(op, true, &mut ops_3d, &mut pending_cbuf, &mut sink, &mut stats)
+            .emit_op(
+                op,
+                true,
+                &mut ops_3d,
+                &mut pending_cbuf,
+                &mut sink,
+                &mut stats,
+            )
             .unwrap();
         let pushed_ops = std::mem::take(&mut sink.ops);
         assert_eq!(pushed_ops.len(), 1);
@@ -13890,15 +13912,24 @@ mod tests {
         assert_eq!(front.front_compute_i2m.active_progress(), None);
         assert_eq!(
             MaxwellI2mState::default().active_progress(),
-            back.maxwell_compute.front_compute_snapshot().upload.active_progress()
+            back.maxwell_compute
+                .front_compute_snapshot()
+                .upload
+                .active_progress()
         );
         let back_snap = back.maxwell_compute.front_compute_snapshot();
-        assert_eq!(front.front_compute_regs.get(0x20).copied(), Some(0xCAFE_1234));
+        assert_eq!(
+            front.front_compute_regs.get(0x20).copied(),
+            Some(0xCAFE_1234)
+        );
         assert_eq!(
             front.front_compute_regs.get(0x20).copied(),
             back_snap.native_regs.get(0x20).copied()
         );
-        assert_eq!(front.front_compute_regs.get(0x21).copied(), Some(0x1122_3344));
+        assert_eq!(
+            front.front_compute_regs.get(0x21).copied(),
+            Some(0x1122_3344)
+        );
         assert_eq!(
             front.front_compute_turing_mme.data_ram().get(4).copied(),
             Some(0x5566_7788)

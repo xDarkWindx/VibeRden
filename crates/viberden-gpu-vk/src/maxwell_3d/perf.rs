@@ -14,7 +14,10 @@ use crate::resident_surfaces::FxHashMap;
 pub(crate) enum SubmitCause {
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "retained for submit-cause telemetry slot alignment")
+        expect(
+            dead_code,
+            reason = "retained for submit-cause telemetry slot alignment"
+        )
     )]
     EagerPhase = 0,
     EagerEnd = 1,
@@ -485,9 +488,7 @@ impl Vk3dPerfAtomics {
                 .linear_clear_reject_exists_drawn
                 .load(Ordering::Relaxed),
             linear_clear_reject_probe: self.linear_clear_reject_probe.load(Ordering::Relaxed),
-            linear_clear_bounced_to_draw: self
-                .linear_clear_bounced_to_draw
-                .load(Ordering::Relaxed),
+            linear_clear_bounced_to_draw: self.linear_clear_bounced_to_draw.load(Ordering::Relaxed),
             rblit_linear_ssbo_ok: self.rblit_linear_ssbo_ok.load(Ordering::Relaxed),
             rblit_linear_ssbo_reject_surf: self
                 .rblit_linear_ssbo_reject_surf

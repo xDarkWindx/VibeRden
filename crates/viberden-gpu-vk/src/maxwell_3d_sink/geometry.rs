@@ -323,7 +323,9 @@ impl GeomBufferCache {
                 .saturating_sub(u64::try_from(old.byte_len).unwrap_or(0));
             self.queue_evict(old.content_id);
         }
-        entry.phys_index_wide = self.phys_index.insert_ranges(base, &entry.phys_ranges_cached);
+        entry.phys_index_wide = self
+            .phys_index
+            .insert_ranges(base, &entry.phys_ranges_cached);
         let slot = if let Some(free) = self.free_slots.pop() {
             free
         } else {
@@ -966,8 +968,9 @@ impl GeomBufferCache {
                                                             &entry.page_stamps,
                                                         );
                                                     if !entry.hot_pages.is_empty() {
-                                                        let mut hp_ranges =
-                                                            Vec::with_capacity(entry.hot_pages.len());
+                                                        let mut hp_ranges = Vec::with_capacity(
+                                                            entry.hot_pages.len(),
+                                                        );
                                                         for hp in &entry.hot_pages {
                                                             hp_ranges.push((
                                                                 hp.phys_addr,
@@ -1457,8 +1460,7 @@ impl GeomBufferCache {
             };
             max_index_cache.insert((start_byte, slice_bytes, fmt_b, restart), val);
         }
-        let mut phys_ranges_cached =
-            Self::build_phys_ranges_from_stamps_and_hot(&page_stamps, &[]);
+        let mut phys_ranges_cached = Self::build_phys_ranges_from_stamps_and_hot(&page_stamps, &[]);
         if phys_ranges_cached.is_empty() {
             let mut tmp = Vec::new();
             if bus

@@ -871,20 +871,14 @@ impl Default for TextureDecodeCache {
 
 type ContentStamps = FxHashMap<u64, Arc<[(PageIndex, ContentEpoch)]>>;
 
-fn add_cached_tex_pages(
-    pages: &mut FxHashMap<u64, u32>,
-    stamps: &[(PageIndex, ContentEpoch)],
-) {
+fn add_cached_tex_pages(pages: &mut FxHashMap<u64, u32>, stamps: &[(PageIndex, ContentEpoch)]) {
     for &(pg, _) in stamps {
         let entry = pages.entry(pg.get()).or_insert(0);
         *entry = entry.saturating_add(1);
     }
 }
 
-fn remove_cached_tex_pages(
-    pages: &mut FxHashMap<u64, u32>,
-    stamps: &[(PageIndex, ContentEpoch)],
-) {
+fn remove_cached_tex_pages(pages: &mut FxHashMap<u64, u32>, stamps: &[(PageIndex, ContentEpoch)]) {
     for &(pg, _) in stamps {
         if let Some(count) = pages.get_mut(&pg.get()) {
             *count = count.saturating_sub(1);

@@ -813,9 +813,13 @@ impl DescriptorPoolCache {
                             page.armed_epoch = None;
                             page.armed_region_epoch = None;
                             page.region_epoch = region_epoch.unwrap_or(u64::MAX);
-                        } else if let Some(armed) =
-                            Self::arm_desc_page(page_va, epochs, dirty_ssbos, self.perf.as_deref(), bus)
-                        {
+                        } else if let Some(armed) = Self::arm_desc_page(
+                            page_va,
+                            epochs,
+                            dirty_ssbos,
+                            self.perf.as_deref(),
+                            bus,
+                        ) {
                             let old_phys = page.phys_base;
                             page.region_idx = armed.reg_idx;
                             page.region_epoch = armed.reg_ep;

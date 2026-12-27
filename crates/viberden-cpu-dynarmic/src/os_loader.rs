@@ -12,11 +12,11 @@ use crate::abi::{
     CoreA32ClearHaltFn, CoreA32CreateFn, CoreA32DestroyFn, CoreA32GetContextFn,
     CoreA32HaltExecutionFn, CoreA32InvalidateCacheRangeFn, CoreA32RunFn, CoreA32SetContextFn,
     CoreA32SetTpidruroFn, CoreA32StepFn, CoreClearCacheFn, CoreClearExclusiveStateFn,
-    CoreClearHaltFn, CoreCreateFn, CoreDestroyFn, CoreGetContextFn, CoreHaltExecutionFn,
-    CoreInvalidateCacheRangeFn, CoreRunFn, CoreSetContextFn, CoreSetTpidrroEl0Fn, CoreStepFn,
-    CoreCreateWithPageTableFn, DumpBlockMapFn,
-    MonitorClearFn, MonitorClearProcessorFn, MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn,
-    ViberdenDynarmicA32Vtable, ViberdenDynarmicVtable,
+    CoreClearHaltFn, CoreCreateFn, CoreCreateWithPageTableFn, CoreDestroyFn, CoreGetContextFn,
+    CoreHaltExecutionFn, CoreInvalidateCacheRangeFn, CoreRunFn, CoreSetContextFn,
+    CoreSetTpidrroEl0Fn, CoreStepFn, DumpBlockMapFn, MonitorClearFn, MonitorClearProcessorFn,
+    MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn, ViberdenDynarmicA32Vtable,
+    ViberdenDynarmicVtable,
 };
 use crate::library::DynarmicLoadError;
 

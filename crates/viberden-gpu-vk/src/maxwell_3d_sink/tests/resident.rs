@@ -353,7 +353,8 @@ fn resident_srgb_unorm_alias_views_share_single_vk_image() {
 fn end_submit_and_sync_worker(sink: &mut VkMaxwell3dSink) {
     sink.flush_pending_async_msgs().unwrap();
     let (reply, done) = std::sync::mpsc::sync_channel(1);
-    sink.image.ensure_worker()
+    sink.image
+        .ensure_worker()
         .unwrap()
         .send(WorkerMsg::QueryResidentSurfaces { reply })
         .unwrap();
@@ -534,7 +535,8 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
     let _ = (vb_len, ib_len, ib_va, cb_va);
     // Verify RT-as-texture lookup directly via `try_resolve_resident_tex_binding` and feedback guard.
     let snapshots = sink
-        .image.query_resident_surfaces(&ActiveSessionKey::single(
+        .image
+        .query_resident_surfaces(&ActiveSessionKey::single(
             w,
             h,
             MaxwellRtFormat::A8B8G8R8Unorm,
@@ -1384,7 +1386,8 @@ fn probe_b4_mip_view_res_min_mip_level_1_returns_mip1_not_mip0() {
     sink.clear(&clear_cmd, &mut bus).unwrap();
 
     let snaps = sink
-        .image.query_resident_surfaces(&ActiveSessionKey::single(
+        .image
+        .query_resident_surfaces(&ActiveSessionKey::single(
             w,
             h,
             MaxwellRtFormat::A8B8G8R8Unorm,
@@ -1489,7 +1492,8 @@ fn probe_d1_high_watermark_evicts_to_75pct() {
         sink.clear(&clear_cmd, &mut bus).unwrap();
     }
     let snaps = sink
-        .image.query_resident_surfaces(&ActiveSessionKey::single(
+        .image
+        .query_resident_surfaces(&ActiveSessionKey::single(
             w,
             h,
             MaxwellRtFormat::A8B8G8R8Unorm,
@@ -1536,7 +1540,8 @@ fn resident_draw_without_clear_triggers_rdc_capture_start() {
     sink.set_rdc_capture(Some(std::sync::Arc::clone(&capture)));
     // Warm up session so `vk_instance()` is live on the first draw without clear.
     let _ = sink
-        .image.query_resident_surfaces(&ActiveSessionKey::single(
+        .image
+        .query_resident_surfaces(&ActiveSessionKey::single(
             w,
             h,
             MaxwellRtFormat::A8B8G8R8Unorm,
@@ -3035,7 +3040,8 @@ fn resident_mixed_rt_formats_sizes_and_depth_only_zero_flushes_and_exact_parity(
     // Draws are queued to the worker, so its counter only means something once it has caught up.
     let synced_flushes = |sink: &mut VkMaxwell3dSink| {
         let (reply, done) = std::sync::mpsc::sync_channel(1);
-        sink.image.ensure_worker_flushed()
+        sink.image
+            .ensure_worker_flushed()
             .unwrap()
             .send(WorkerMsg::QueryResidentSurfaces { reply })
             .unwrap();
@@ -3511,7 +3517,8 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
             landed
                 .commit(|entry| {
                     for (offset, bytes) in &entry.spans {
-                        bus.inner.write_bytes(entry.entry_base + *offset as u64, bytes);
+                        bus.inner
+                            .write_bytes(entry.entry_base + *offset as u64, bytes);
                     }
                     Ok::<_, std::convert::Infallible>(())
                 })

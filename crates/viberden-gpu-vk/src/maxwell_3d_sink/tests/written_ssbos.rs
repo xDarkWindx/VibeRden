@@ -331,7 +331,8 @@ fn a_draw_after_a_landing_registers_what_it_writes_again() {
             .commit(|entry| {
                 bus.producer_ranges.remove(&entry.producer_id);
                 for (offset, bytes) in &entry.spans {
-                    bus.inner.write_bytes(entry.entry_base + *offset as u64, bytes);
+                    bus.inner
+                        .write_bytes(entry.entry_base + *offset as u64, bytes);
                 }
                 Ok::<_, std::convert::Infallible>(())
             })
@@ -365,7 +366,8 @@ fn what_came_back_before_a_write_does_not_count_as_that_write() {
         write_bounded: true,
     }];
     let op_seq = sink.data.next_op_seq();
-    sink.data.register_written_ssbos(&written, &mut Vec::new(), op_seq, &mut bus)
+    sink.data
+        .register_written_ssbos(&written, &mut Vec::new(), op_seq, &mut bus)
         .unwrap();
     sink.data.ssbo_content_cache.sync_landed_ssbos(&mut bus);
     assert_eq!(entry(&sink), (entry_base, content_id, true));
@@ -413,7 +415,8 @@ fn a_buffer_whose_window_is_gone_stays_until_every_landing_has_read_it() {
         .commit(|entry| {
             bus.producer_ranges.remove(&entry.producer_id);
             for (offset, bytes) in &entry.spans {
-                bus.inner.write_bytes(entry.entry_base + *offset as u64, bytes);
+                bus.inner
+                    .write_bytes(entry.entry_base + *offset as u64, bytes);
             }
             Ok::<_, std::convert::Infallible>(())
         })
@@ -459,7 +462,8 @@ fn a_window_that_no_write_was_registered_for_owes_nothing() {
             write_bounded: true,
         }];
         let op_seq = sink.data.next_op_seq();
-        sink.data.register_written_ssbos(&written, &mut Vec::new(), op_seq, bus)
+        sink.data
+            .register_written_ssbos(&written, &mut Vec::new(), op_seq, bus)
             .unwrap();
         sink.data.ssbo_content_cache.entries[&entry_base].gpu_dirty
     };
@@ -487,11 +491,18 @@ fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
         validation: true,
         ..VkMaxwell3dSinkConfig::default()
     });
-    sink.data.dirty_ssbos
+    sink.data
+        .dirty_ssbos
         .record_read_history(COUNTERS_VA / PIECE_BYTES);
     // The number of the last write, as the index and as memory have it.
     let number = |sink: &VkMaxwell3dSink, bus: &ResidentTestBus| {
-        let window = sink.data.ssbo_content_cache.entries.values().next().unwrap();
+        let window = sink
+            .data
+            .ssbo_content_cache
+            .entries
+            .values()
+            .next()
+            .unwrap();
         let id = window.content_id;
         let records = sink.data.dirty_ssbos.records();
         let last = records.get(id).unwrap().write_seq;
@@ -507,23 +518,35 @@ fn an_early_copy_never_stands_for_the_writes_of_a_later_submission() {
     let (_, second, marked) = number(&sink, &bus);
     assert!(second > first);
     assert_eq!(marked, first);
-    let copy_of =
-        |sink: &VkMaxwell3dSink, number| (sink.data.dirty_ssbos).begin_early_land(id, number, &all, &[]);
+    let copy_of = |sink: &VkMaxwell3dSink, number| {
+        (sink.data.dirty_ssbos).begin_early_land(id, number, &all, &[])
+    };
     assert_eq!(copy_of(&sink, first), None);
     sink.draw(&beside, &mut bus).unwrap();
     let (_, last, marked) = number(&sink, &bus);
     assert!(last > second);
     assert_eq!(marked, last, "bytes that memory did not know of");
-    assert!(sink.data.eager_ssbo_written_in_submit.load(Ordering::Acquire));
+    assert!(
+        sink.data
+            .eager_ssbo_written_in_submit
+            .load(Ordering::Acquire)
+    );
     sink.flush_pending_async_msgs().unwrap();
-    assert!(!sink.data.eager_ssbo_written_in_submit.load(Ordering::Acquire));
+    assert!(
+        !sink
+            .data
+            .eager_ssbo_written_in_submit
+            .load(Ordering::Acquire)
+    );
 
     copy_of(&sink, last).unwrap();
     sink.draw(&cmd, &mut bus).unwrap();
     let (_, during, marked) = number(&sink, &bus);
     assert!(during > last);
     assert_eq!(marked, during);
-    sink.data.dirty_ssbos.finish_early_land(id, last, &all, true);
+    sink.data
+        .dirty_ssbos
+        .finish_early_land(id, last, &all, true);
     sink.flush_dirty_ssbos(&mut bus).unwrap();
     assert_eq!(counter(&bus, COUNTERS_VA), 3 * VERTICES);
     assert_eq!(counter(&bus, COUNTERS_VA + 0x800), VERTICES);
@@ -548,7 +571,13 @@ fn a_write_on_pages_that_land_meanwhile_registers_them_again() {
     let (cmd, _) = two_on_a_page(&mut bus);
     let mut sink = sink_that_copies_early(true);
     sink.draw(&cmd, &mut bus).unwrap();
-    let window = sink.data.ssbo_content_cache.entries.values().next().unwrap();
+    let window = sink
+        .data
+        .ssbo_content_cache
+        .entries
+        .values()
+        .next()
+        .unwrap();
     let id = window.content_id;
     let last = sink.data.dirty_ssbos.records().get(id).unwrap().write_seq;
     let all = [(0, u64::MAX)];
@@ -557,7 +586,9 @@ fn a_write_on_pages_that_land_meanwhile_registers_them_again() {
         .begin_early_land(id, last, &all, &[])
         .unwrap();
     bus.inner.write_bytes(COUNTERS_VA, &VERTICES.to_le_bytes());
-    sink.data.dirty_ssbos.finish_early_land(id, last, &all, true);
+    sink.data
+        .dirty_ssbos
+        .finish_early_land(id, last, &all, true);
     bus.producer_ranges.clear();
     sink.data.local_dirty_ssbo_gen = sink.data.dirty_ssbos.non_report_inval_gen();
     assert!(!sink.data.local_dirty_ssbo_spans.is_empty());
@@ -641,7 +672,12 @@ fn a_write_without_usual_readers_tells_its_number_and_asks_for_no_copy() {
     let (cmd, _) = two_on_a_page(&mut bus);
     let mut sink = sink_that_copies_early(true);
     sink.draw(&cmd, &mut bus).unwrap();
-    assert!(!sink.data.eager_ssbo_written_in_submit.load(Ordering::Acquire));
+    assert!(
+        !sink
+            .data
+            .eager_ssbo_written_in_submit
+            .load(Ordering::Acquire)
+    );
     let (&entry_base, window) = (sink.data.ssbo_content_cache.entries.iter().next()).unwrap();
     let start = COUNTERS_VA - entry_base;
     let written = [WrittenRange {
@@ -653,7 +689,8 @@ fn a_write_without_usual_readers_tells_its_number_and_asks_for_no_copy() {
     }];
     let mut copies = Vec::new();
     let op_seq = sink.data.next_op_seq();
-    sink.data.register_written_ssbos(&written, &mut copies, op_seq, &mut bus)
+    sink.data
+        .register_written_ssbos(&written, &mut copies, op_seq, &mut bus)
         .unwrap();
     let last = (sink.data.dirty_ssbos.records())
         .get(written[0].content_id)
@@ -697,14 +734,17 @@ fn a_write_while_an_early_copy_lands_gives_each_byte_its_number_once() {
     // Bytes on a page that is registered.
     sink.flush_pending_async_msgs().unwrap();
     let first = number(&bus);
-    sink.data.dirty_ssbos
+    sink.data
+        .dirty_ssbos
         .begin_early_land(id, first, &all, &[])
         .unwrap();
     sink.draw(&beside, &mut bus).unwrap();
     let second = number(&bus);
     assert!(second > first);
     assert!(marked(&bus, 0) && marked(&bus, 0x800) && !marked(&bus, 0x400));
-    sink.data.dirty_ssbos.finish_early_land(id, first, &all, true);
+    sink.data
+        .dirty_ssbos
+        .finish_early_land(id, first, &all, true);
     assert_eq!(
         sink.data.dirty_ssbos.begin_early_land(id, first, &all, &[]),
         None
@@ -712,7 +752,8 @@ fn a_write_while_an_early_copy_lands_gives_each_byte_its_number_once() {
 
     // And on a page that is not.
     sink.flush_pending_async_msgs().unwrap();
-    sink.data.dirty_ssbos
+    sink.data
+        .dirty_ssbos
         .begin_early_land(id, second, &all, &[])
         .unwrap();
     let written = [WrittenRange {
@@ -723,11 +764,14 @@ fn a_write_while_an_early_copy_lands_gives_each_byte_its_number_once() {
         write_bounded: true,
     }];
     let op_seq = sink.data.next_op_seq();
-    sink.data.register_written_ssbos(&written, &mut Vec::new(), op_seq, &mut bus)
+    sink.data
+        .register_written_ssbos(&written, &mut Vec::new(), op_seq, &mut bus)
         .unwrap();
     assert!(number(&bus) > second);
     assert!(marked(&bus, 0) && marked(&bus, 0x800) && marked(&bus, PAGE));
-    sink.data.dirty_ssbos.finish_early_land(id, second, &all, true);
+    sink.data
+        .dirty_ssbos
+        .finish_early_land(id, second, &all, true);
     sink.flush_dirty_ssbos(&mut bus).unwrap();
     assert_eq!(counter(&bus, COUNTERS_VA), VERTICES);
     assert_eq!(counter(&bus, COUNTERS_VA + 0x800), VERTICES);
@@ -747,7 +791,8 @@ fn a_write_that_nobody_copies_early_still_ends_the_copies_of_those_before() {
         sink.flush_pending_async_msgs().unwrap();
         sink.draw(&cmd, &mut bus).unwrap();
         let copy = sink
-            .data.dirty_ssbos
+            .data
+            .dirty_ssbos
             .begin_early_land(id, first, &[(0, u64::MAX)], &[]);
         assert_eq!(
             copy.is_none(),
@@ -814,7 +859,8 @@ fn reading_one_piece_of_a_buffer_leaves_the_others_on_the_gpu() {
             let left = crate::spans::without(&before, &gone);
             *owed = left.iter().map(|&(at, end)| (at, end - at)).collect();
             for (offset, bytes) in &entry.spans {
-                bus.inner.write_bytes(entry.entry_base + *offset as u64, bytes);
+                bus.inner
+                    .write_bytes(entry.entry_base + *offset as u64, bytes);
             }
             Ok::<_, std::convert::Infallible>(())
         })
@@ -841,7 +887,8 @@ fn reading_one_piece_of_a_buffer_leaves_the_others_on_the_gpu() {
     }];
     let mut copies = Vec::new();
     let op_seq = sink.data.next_op_seq();
-    sink.data.register_written_ssbos(&written, &mut copies, op_seq, &mut bus)
+    sink.data
+        .register_written_ssbos(&written, &mut copies, op_seq, &mut bus)
         .unwrap();
     assert_eq!(copies.len(), 1);
     assert_eq!(copies[0].part.spans, [(start, start + PIECE_BYTES)]);
@@ -858,7 +905,8 @@ fn pieces_that_are_read_are_found_from_either_side() {
     let entry_base = 7 * PIECE_BYTES + 0x4000;
     let mut found = |start, end, others: u64| {
         sink.data.local_read_pieces = vec![6, 7, 9, 10, 12];
-        sink.data.local_read_pieces
+        sink.data
+            .local_read_pieces
             .extend((0..others).map(|i| 1_000 + i));
         sink.data.usually_read(&WrittenRange {
             entry_base,
@@ -1122,10 +1170,21 @@ fn repeated_registered_write_advances_last_op_seq_and_publishes_meta_rev_changes
     sink.draw(&cmd, &mut bus).unwrap();
     let (&entry_base, window) = sink.data.ssbo_content_cache.entries.iter().next().unwrap();
     let content_id = window.content_id;
-    let first_op = sink.data.dirty_ssbos.records().get(content_id).unwrap().first_op_seq;
+    let first_op = sink
+        .data
+        .dirty_ssbos
+        .records()
+        .get(content_id)
+        .unwrap()
+        .first_op_seq;
     assert!(first_op > 0);
     assert_eq!(
-        sink.data.dirty_ssbos.records().get(content_id).unwrap().last_op_seq(),
+        sink.data
+            .dirty_ssbos
+            .records()
+            .get(content_id)
+            .unwrap()
+            .last_op_seq(),
         first_op
     );
 
@@ -1144,11 +1203,21 @@ fn repeated_registered_write_advances_last_op_seq_and_publishes_meta_rev_changes
         .register_written_ssbos(&[wr], &mut early, next_op, &mut bus)
         .expect("second register");
     assert_eq!(
-        sink.data.dirty_ssbos.records().get(content_id).unwrap().last_op_seq(),
+        sink.data
+            .dirty_ssbos
+            .records()
+            .get(content_id)
+            .unwrap()
+            .last_op_seq(),
         next_op
     );
     assert_eq!(
-        sink.data.dirty_ssbos.records().get(content_id).unwrap().first_op_seq,
+        sink.data
+            .dirty_ssbos
+            .records()
+            .get(content_id)
+            .unwrap()
+            .first_op_seq,
         first_op
     );
     assert!(

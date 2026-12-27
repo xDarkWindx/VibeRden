@@ -1388,8 +1388,8 @@ fn run_core_worker<C, E, P, I, H>(
         let halt = core.run(&mut env);
         let executed = env.ticks_executed();
         let local_icache = env.drain_icache_invalidation();
-        let guest_elapsed_ns = t_guest_enter
-            .map(|t0| u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let guest_elapsed_ns =
+            t_guest_enter.map(|t0| u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
 
         if let Err(err) = apply_icache_to_core(core, &local_icache) {
             let mut st = lock_shared_measured(shared, &lock_metrics.other);
@@ -1642,9 +1642,9 @@ fn run_core_worker<C, E, P, I, H>(
                     || imm == u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8())
                 {
                     let post_svc_tick = clock.now_ticks();
-                    core_is_lent = st
-                        .kernel
-                        .lend_core_during_request_at(imm, run_handle, post_svc_tick);
+                    core_is_lent =
+                        st.kernel
+                            .lend_core_during_request_at(imm, run_handle, post_svc_tick);
                 }
 
                 let current_state = st

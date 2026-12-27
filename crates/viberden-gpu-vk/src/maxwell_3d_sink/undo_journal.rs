@@ -385,41 +385,42 @@ impl UndoJournal {
             heap_scratch.reserve(needed_bytes);
             heap_meta.reserve(needed_entries);
         }
-        let read_into_scratch = |read_prev: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), GpuExecError>,
-                                     stack_scratch: &mut [u8; STACK_UNDO_BYTES],
-                                     stack_meta: &mut [(u64, usize, usize); STACK_UNDO_ENTRIES],
-                                     heap_scratch: &mut Vec<u8>,
-                                     heap_meta: &mut Vec<(u64, usize, usize)>|
-         -> Result<(usize, usize), GpuExecError> {
-            heap_scratch.clear();
-            heap_meta.clear();
-            let mut s_byte_off = 0_usize;
-            let mut s_meta_len = 0_usize;
-            for &(pa, len) in writes {
-                if len == 0 {
-                    continue;
+        let read_into_scratch =
+            |read_prev: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), GpuExecError>,
+             stack_scratch: &mut [u8; STACK_UNDO_BYTES],
+             stack_meta: &mut [(u64, usize, usize); STACK_UNDO_ENTRIES],
+             heap_scratch: &mut Vec<u8>,
+             heap_meta: &mut Vec<(u64, usize, usize)>|
+             -> Result<(usize, usize), GpuExecError> {
+                heap_scratch.clear();
+                heap_meta.clear();
+                let mut s_byte_off = 0_usize;
+                let mut s_meta_len = 0_usize;
+                for &(pa, len) in writes {
+                    if len == 0 {
+                        continue;
+                    }
+                    if use_stack {
+                        let end = s_byte_off.saturating_add(len);
+                        if let Some(dst) = stack_scratch.get_mut(s_byte_off..end) {
+                            read_prev(pa, dst)?;
+                        }
+                        if let Some(slot) = stack_meta.get_mut(s_meta_len) {
+                            *slot = (pa, len, s_byte_off);
+                        }
+                        s_byte_off = end;
+                        s_meta_len = s_meta_len.saturating_add(1);
+                    } else {
+                        let rel = heap_scratch.len();
+                        heap_scratch.resize(rel.saturating_add(len), 0);
+                        if let Some(dst) = heap_scratch.get_mut(rel..rel.saturating_add(len)) {
+                            read_prev(pa, dst)?;
+                        }
+                        heap_meta.push((pa, len, rel));
+                    }
                 }
-                if use_stack {
-                    let end = s_byte_off.saturating_add(len);
-                    if let Some(dst) = stack_scratch.get_mut(s_byte_off..end) {
-                        read_prev(pa, dst)?;
-                    }
-                    if let Some(slot) = stack_meta.get_mut(s_meta_len) {
-                        *slot = (pa, len, s_byte_off);
-                    }
-                    s_byte_off = end;
-                    s_meta_len = s_meta_len.saturating_add(1);
-                } else {
-                    let rel = heap_scratch.len();
-                    heap_scratch.resize(rel.saturating_add(len), 0);
-                    if let Some(dst) = heap_scratch.get_mut(rel..rel.saturating_add(len)) {
-                        read_prev(pa, dst)?;
-                    }
-                    heap_meta.push((pa, len, rel));
-                }
-            }
-            Ok((s_byte_off, s_meta_len))
-        };
+                Ok((s_byte_off, s_meta_len))
+            };
         let (mut s_byte_off, mut s_meta_len) = read_into_scratch(
             &mut read_prev,
             &mut stack_scratch,
@@ -617,9 +618,7 @@ impl UndoJournal {
         }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut patched_any = false;
-        let first_idx = guard
-            .entries
-            .partition_point(|e| e.op_seq <= p_op_seq);
+        let first_idx = guard.entries.partition_point(|e| e.op_seq <= p_op_seq);
         let total = guard.entries.len();
         for idx in first_idx..total {
             let Some(entry) = guard.entries.get(idx).copied() else {
@@ -735,8 +734,7 @@ impl UndoJournal {
             inner.live_bytes = 0;
             return;
         }
-        if inner.arena.len() >= MIN_COMPACT_ARENA_BYTES
-            && inner.arena_head >= inner.arena.len() / 2
+        if inner.arena.len() >= MIN_COMPACT_ARENA_BYTES && inner.arena_head >= inner.arena.len() / 2
         {
             let drain_bytes = inner.arena_head;
             if drain_bytes <= inner.arena.len() {
@@ -865,7 +863,12 @@ mod tests {
         // `patch_first_after` never blocks even while full.
         j.patch_first_after(0, 0x2000, &[9; 4]);
         j.prune_up_to(1);
-        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_ok()
+        );
         t.join().unwrap();
 
         // Now full again with op 2; disconnect wakes waiter with explicit error.

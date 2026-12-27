@@ -632,7 +632,11 @@ fn a_list_of_surfaces_is_current_also_with_work_on_its_way() {
         fresh_region_write_epoch: None,
         reply,
     };
-    sink.image.ensure_worker_flushed().unwrap().send(landing).unwrap();
+    sink.image
+        .ensure_worker_flushed()
+        .unwrap()
+        .send(landing)
+        .unwrap();
     sink.image.cached_mirror_epoch = 0;
     let before = sink.image.mirror_epoch.load(Ordering::Acquire);
     let list = sink.image.query_resident_surfaces(&target).unwrap();
@@ -641,7 +645,8 @@ fn a_list_of_surfaces_is_current_also_with_work_on_its_way() {
     assert_ne!(epoch, before);
     assert_eq!(sink.image.cached_mirror_epoch, epoch);
     assert!(sink.image.mirror.surfaces(&list).are_current());
-    let now = [&sink.image.topology_epoch, &sink.image.land_epoch].map(|epoch| epoch.load(Ordering::Acquire));
+    let now = [&sink.image.topology_epoch, &sink.image.land_epoch]
+        .map(|epoch| epoch.load(Ordering::Acquire));
     assert_eq!([sink.image.listed.topology, sink.image.listed.land], now);
     assert_eq!(list.len(), 1);
     scene.finish();

@@ -330,7 +330,11 @@ fn images_that_left_the_gpu_are_forgotten_and_those_with_copies_are_not() {
     let gone = 1_000_000..1_000_000 + MAX_COPIED as u64;
     scene.sink.image.drawn_for_cpu.copied.extend(gone);
     scene.paint(other, 0, GREEN);
-    scene.sink.image.mirror_epoch.fetch_add(1, Ordering::Release);
+    scene
+        .sink
+        .image
+        .mirror_epoch
+        .fetch_add(1, Ordering::Release);
     assert_copied(&mut scene, &other);
     assert_eq!(scene.sink.image.drawn_for_cpu.copied.len(), 2 + MAX_COPIED);
     assert_eq!(scene.sink.image.drawn_for_cpu.copied[0], there[0]);

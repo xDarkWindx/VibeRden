@@ -143,7 +143,12 @@ impl OverlayRuns {
     /// (stopping at any newer overlapping run so write order is never reordered).
     /// Returns `true` if `bytes` was absorbed into an existing run.
     #[cfg(test)]
-    pub(super) fn try_coalesce(&mut self, rel_off: u64, bytes: &[u8], max_coalesced: usize) -> bool {
+    pub(super) fn try_coalesce(
+        &mut self,
+        rel_off: u64,
+        bytes: &[u8],
+        max_coalesced: usize,
+    ) -> bool {
         self.try_coalesce_with_op(rel_off, bytes, 0, max_coalesced)
     }
 
@@ -451,7 +456,11 @@ impl DirtySsboRecord {
         self.bump_last_op_seq(op_seq);
         if let &[(s, e)] = exact_spans {
             if s < e && !self.dirty_span_ops_covers(s, e) {
-                if self.dirty_span_ops.last().is_none_or(|&(_, last_e, _)| s >= last_e) {
+                if self
+                    .dirty_span_ops
+                    .last()
+                    .is_none_or(|&(_, last_e, _)| s >= last_e)
+                {
                     if let Some(last) = self.dirty_span_ops.last_mut()
                         && last.2 == op_seq
                         && s <= last.1
@@ -461,8 +470,11 @@ impl DirtySsboRecord {
                         self.dirty_span_ops.push((s, e, op_seq));
                     }
                 } else {
-                    let existing: Vec<(u64, u64)> =
-                        self.dirty_span_ops.iter().map(|&(s, e, _)| (s, e)).collect();
+                    let existing: Vec<(u64, u64)> = self
+                        .dirty_span_ops
+                        .iter()
+                        .map(|&(s, e, _)| (s, e))
+                        .collect();
                     let added = spans::without(exact_spans, &existing);
                     if !added.is_empty() {
                         for (as_start, as_end) in added {
@@ -487,8 +499,11 @@ impl DirtySsboRecord {
                 .iter()
                 .all(|&(s, e)| s >= e || self.dirty_span_ops_covers(s, e))
         {
-            let existing: Vec<(u64, u64)> =
-                self.dirty_span_ops.iter().map(|&(s, e, _)| (s, e)).collect();
+            let existing: Vec<(u64, u64)> = self
+                .dirty_span_ops
+                .iter()
+                .map(|&(s, e, _)| (s, e))
+                .collect();
             let added = spans::without(exact_spans, &existing);
             if !added.is_empty() {
                 for (s, e) in added {
@@ -584,7 +599,11 @@ impl DirtySsboRecord {
     }
 
     /// Returns `true` when any exact GPU-written byte span from `op < op_seq` overlaps `phys_ranges`.
-    pub(super) fn exact_phys_overlaps_before(&self, phys_ranges: &[(u64, u64)], op_seq: u64) -> bool {
+    pub(super) fn exact_phys_overlaps_before(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        op_seq: u64,
+    ) -> bool {
         if self.first_op_seq >= op_seq {
             return false;
         }
@@ -763,7 +782,10 @@ impl DirtySsboRecord {
             return (Vec::new(), Vec::new());
         }
         let Some(cutoff) = cutoff_op_seq else {
-            return (self.unapplied_overlay_spans(applied_overlay_patch_seq), Vec::new());
+            return (
+                self.unapplied_overlay_spans(applied_overlay_patch_seq),
+                Vec::new(),
+            );
         };
         let mut raw_le = Vec::new();
         let mut raw_gt = Vec::new();
@@ -806,7 +828,10 @@ impl DirtySsboRecord {
         (merged_le, merged_gt)
     }
 
-    pub(super) fn unapplied_overlay_spans(&self, applied_overlay_patch_seq: u64) -> Vec<(u64, u64)> {
+    pub(super) fn unapplied_overlay_spans(
+        &self,
+        applied_overlay_patch_seq: u64,
+    ) -> Vec<(u64, u64)> {
         if !self.has_undelivered_overlays() {
             return Vec::new();
         }
@@ -864,7 +889,8 @@ impl DirtySsboRecord {
             return None;
         }
         let taken = std::mem::take(&mut self.pending_overlays);
-        self.in_flight_overlays.push_back((patch_seq, taken.clone()));
+        self.in_flight_overlays
+            .push_back((patch_seq, taken.clone()));
         Some(taken.into_owned_pairs())
     }
 
@@ -1217,7 +1243,10 @@ impl DirtyRecords {
         let end = pa.checked_add(len as u64)?;
         if pa >= seg_start && end <= seg_end {
             self.last_overlay_pending_hits = self.last_overlay_pending_hits.saturating_add(1);
-            return Some((cid, seg_rel_base.saturating_add(pa.saturating_sub(seg_start))));
+            return Some((
+                cid,
+                seg_rel_base.saturating_add(pa.saturating_sub(seg_start)),
+            ));
         }
         None
     }
@@ -1539,19 +1568,20 @@ impl DirtyRecords {
             return None;
         };
         let record = self.get(id)?;
-        let (rel_off, avail, seg_start, seg_len, seg_off) = record
-            .phys_segments
-            .iter()
-            .find_map(|&(offset, start, len)| {
-                let within = address.checked_sub(start).filter(|&within| within < len)?;
-                Some((
-                    offset.saturating_add(within),
-                    len.saturating_sub(within),
-                    start,
-                    len,
-                    offset,
-                ))
-            })?;
+        let (rel_off, avail, seg_start, seg_len, seg_off) =
+            record
+                .phys_segments
+                .iter()
+                .find_map(|&(offset, start, len)| {
+                    let within = address.checked_sub(start).filter(|&within| within < len)?;
+                    Some((
+                        offset.saturating_add(within),
+                        len.saturating_sub(within),
+                        start,
+                        len,
+                        offset,
+                    ))
+                })?;
         let cacheable = (self.pages.on(&[(seg_start, seg_len)]).as_slice() == [id])
             .then(|| (seg_start, seg_start.saturating_add(seg_len), seg_off));
         Some((record, rel_off, avail, cacheable))
@@ -2048,11 +2078,16 @@ mod tests {
             vec![(0x5108, 0x100)],
             vec![(0x4ff0, 0x10), (0x5104, 1)],
         ] {
-            let expected = single
-                .exact_dirty_spans
-                .iter()
-                .any(|&(s, e)| query.iter().any(|&(qs, ql)| qs < 0x5000 + e && 0x5000 + s < qs + ql));
-            assert_eq!(single.exact_phys_overlaps(&query), expected, "single query={query:?}");
+            let expected = single.exact_dirty_spans.iter().any(|&(s, e)| {
+                query
+                    .iter()
+                    .any(|&(qs, ql)| qs < 0x5000 + e && 0x5000 + s < qs + ql)
+            });
+            assert_eq!(
+                single.exact_phys_overlaps(&query),
+                expected,
+                "single query={query:?}"
+            );
         }
         assert!(
             single.exact_phys_ranges.get().is_none(),
@@ -2076,7 +2111,11 @@ mod tests {
             let expected = expected_spans
                 .iter()
                 .any(|&(s, e)| query.iter().any(|&(qs, ql)| qs < e && s < qs + ql));
-            assert_eq!(multi.exact_phys_overlaps(&query), expected, "multi query={query:?}");
+            assert_eq!(
+                multi.exact_phys_overlaps(&query),
+                expected,
+                "multi query={query:?}"
+            );
         }
         assert!(multi.exact_phys_ranges.get().is_some());
     }

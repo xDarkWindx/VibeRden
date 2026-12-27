@@ -99,8 +99,12 @@ impl Memory {
                 .extend([Step::Armed, Step::ArmedRegion(region), Step::BeginArmed]);
         }
         let region = page * 2 / PAGES;
-        self.steps
-            .extend([Step::Region(region), Step::NonInlineRegion(region), Step::BeginWrite, Step::Ledger(page)]);
+        self.steps.extend([
+            Step::Region(region),
+            Step::NonInlineRegion(region),
+            Step::BeginWrite,
+            Step::Ledger(page),
+        ]);
         if let Some((at, value)) = bytes {
             self.steps.push(Step::Bytes(at, value));
         }
@@ -476,12 +480,7 @@ impl GpuMemoryBus for RacingBus {
         Some(self.look(|ram| ram[at..at + expected.len()] == *expected))
     }
 
-    fn read_physical_if_changed(
-        &self,
-        phys: u64,
-        expected: &[u8],
-        dst: &mut [u8],
-    ) -> Option<bool> {
+    fn read_physical_if_changed(&self, phys: u64, expected: &[u8], dst: &mut [u8]) -> Option<bool> {
         if expected.len() != dst.len() {
             return None;
         }

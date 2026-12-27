@@ -146,7 +146,8 @@ pub(super) struct DataDrawEnv<'a> {
     pub(super) ext_si_formats: bool,
     pub(super) host_list_restart: crate::maxwell_3d_state::ListRestart,
     pub(super) synced_device_caps: &'a Mutex<Option<ShaderDeviceCaps>>,
-    pub(super) sync_caps: &'a mut dyn FnMut(&ActiveSessionKey) -> Result<ShaderDeviceCaps, GpuExecError>,
+    pub(super) sync_caps:
+        &'a mut dyn FnMut(&ActiveSessionKey) -> Result<ShaderDeviceCaps, GpuExecError>,
     pub(super) read_list_slots: &'a mut dyn FnMut(&[u32], &mut [u32]) -> Result<(), GpuExecError>,
 }
 
@@ -531,19 +532,21 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 if clear_color_mask(&cmd) != 0
                     && let Some(rt) = cmd.rt
                 {
-                    let r =
-                        self.image
-                            .phys_range_cache
-                            .resolve(rt.range.gpu_va(), rt.range.len(), bus)?;
+                    let r = self.image.phys_range_cache.resolve(
+                        rt.range.gpu_va(),
+                        rt.range.len(),
+                        bus,
+                    )?;
                     phys.extend_from_slice(&r);
                 }
                 if (cmd.clear_z || cmd.clear_s)
                     && let Some(z) = cmd.zeta
                 {
-                    let r =
-                        self.image
-                            .phys_range_cache
-                            .resolve(z.range.gpu_va(), z.range.len(), bus)?;
+                    let r = self.image.phys_range_cache.resolve(
+                        z.range.gpu_va(),
+                        z.range.len(),
+                        bus,
+                    )?;
                     phys.extend_from_slice(&r);
                 }
                 if !phys.is_empty() {
@@ -552,7 +555,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         .land_overlapping_phys_ranges(&phys, bus)?;
                 }
             }
-            return self.image.exact_clear_slice(&cmd, u32::from(cmd.layer), bus);
+            return self
+                .image
+                .exact_clear_slice(&cmd, u32::from(cmd.layer), bus);
         }
         if cmd.layer != 0 {
             if any_color {
@@ -821,7 +826,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                             .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
                             let caps = reply_rx
                                 .recv()
-                                .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
+                                .map_err(|_| {
+                                    GpuExecError::InvalidSurface("vk_worker_disconnected")
+                                })?
                                 .map_err(|e| super::vk_err_to_exec_err(&e))?;
                             *image_device_caps_synced = true;
                             return Ok(caps);
@@ -831,41 +838,41 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     };
                 let list_slots_for_read = self.image.worker.as_ref().map(|w| w.tx.clone());
                 let pending_async_for_read = Arc::clone(&self.image.pending_async);
-                let mut read_list_slots =
-                    |slots: &[u32], out_words: &mut [u32]| -> Result<(), GpuExecError> {
-                        let need = slots
-                            .len()
-                            .saturating_mul(viberden_gpu_core::maxwell::SLOT_WORDS as usize);
-                        if out_words.len() < need {
-                            return Err(GpuExecError::InvalidSurface(
-                                "list_slot_readback_buffer_too_small",
-                            ));
-                        }
-                        if slots.is_empty() {
-                            return Ok(());
-                        }
-                        let Some(ref tx) = list_slots_for_read else {
-                            return Err(GpuExecError::InvalidSurface("vk_worker_unavailable"));
-                        };
-                        pending_async_for_read.flush_with_tx(tx)?;
-                        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                        tx.send(WorkerMsg::ReadListSlots {
-                            slots: slots.to_vec(),
-                            reply: reply_tx,
-                        })
-                        .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
-                        let words = reply_rx
-                            .recv()
-                            .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
-                            .map_err(|e| super::vk_err_to_exec_err(&e))?;
-                        let (Some(out), Some(words)) =
-                            (out_words.get_mut(..need), words.get(..need))
-                        else {
-                            return Err(GpuExecError::InvalidSurface("list_slot_readback_short"));
-                        };
-                        out.copy_from_slice(words);
-                        Ok(())
+                let mut read_list_slots = |slots: &[u32],
+                                           out_words: &mut [u32]|
+                 -> Result<(), GpuExecError> {
+                    let need = slots
+                        .len()
+                        .saturating_mul(viberden_gpu_core::maxwell::SLOT_WORDS as usize);
+                    if out_words.len() < need {
+                        return Err(GpuExecError::InvalidSurface(
+                            "list_slot_readback_buffer_too_small",
+                        ));
+                    }
+                    if slots.is_empty() {
+                        return Ok(());
+                    }
+                    let Some(ref tx) = list_slots_for_read else {
+                        return Err(GpuExecError::InvalidSurface("vk_worker_unavailable"));
                     };
+                    pending_async_for_read.flush_with_tx(tx)?;
+                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                    tx.send(WorkerMsg::ReadListSlots {
+                        slots: slots.to_vec(),
+                        reply: reply_tx,
+                    })
+                    .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
+                    let words = reply_rx
+                        .recv()
+                        .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
+                        .map_err(|e| super::vk_err_to_exec_err(&e))?;
+                    let (Some(out), Some(words)) = (out_words.get_mut(..need), words.get(..need))
+                    else {
+                        return Err(GpuExecError::InvalidSurface("list_slot_readback_short"));
+                    };
+                    out.copy_from_slice(words);
+                    Ok(())
+                };
                 let mut env = DataDrawEnv {
                     device_local_bytes,
                     demote_supported,
@@ -932,9 +939,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             }
             PreparedDrawOutcome::Exact(op) => {
                 if self.image.config.residency_mode != GpuResidencyMode::Exact {
-                    self.image
-                        .cached_land_handle
-                        .land_all_dirty_surfaces(bus)?;
+                    self.image.cached_land_handle.land_all_dirty_surfaces(bus)?;
                 }
                 let res = self.image.run_exact_draw(*op, bus);
                 res
@@ -987,7 +992,9 @@ impl super::data_stage::DataStage {
         // or mixed/unheld slot), read the slot(s) back once and substitute concrete values.
         let concretized_cmd;
         let cmd = if cmd.index_buffer.is_none()
-            && let Some(slot) = self.list_slots.draw_slot(cmd.vertex_count, cmd.vertex_first)
+            && let Some(slot) = self
+                .list_slots
+                .draw_slot(cmd.vertex_count, cmd.vertex_first)
         {
             let is_mesh = cmd.mesh.is_some();
             let can_indirect = self.config.residency_mode == GpuResidencyMode::Resident
@@ -1007,18 +1014,24 @@ impl super::data_stage::DataStage {
                 let mut patched = cmd.clone();
                 for parameter in [&mut patched.vertex_count, &mut patched.vertex_first] {
                     if viberden_gpu_core::maxwell::list_indirect::is_placeholder(*parameter) {
-                        let mut words = [0_u32; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
+                        let mut words =
+                            [0_u32; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
                         (env.read_list_slots)(
-                            &[viberden_gpu_core::maxwell::list_indirect::placeholder_slot(*parameter)],
+                            &[viberden_gpu_core::maxwell::list_indirect::placeholder_slot(
+                                *parameter,
+                            )],
                             &mut words,
                         )?;
-                        let word = words.get(
-                            viberden_gpu_core::maxwell::list_indirect::placeholder_word(*parameter) as usize,
-                        );
+                        let word = words
+                            .get(viberden_gpu_core::maxwell::list_indirect::placeholder_word(
+                                *parameter,
+                            ) as usize);
                         *parameter = *word.ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
                     }
                 }
-                self.list_slots.readbacks_back.fetch_add(1, Ordering::Relaxed);
+                self.list_slots
+                    .readbacks_back
+                    .fetch_add(1, Ordering::Relaxed);
                 concretized_cmd = patched;
                 &concretized_cmd
             }
@@ -1299,7 +1312,6 @@ impl super::data_stage::DataStage {
                     ) {
                         Ok(s) => s,
                         Err(e) => {
-                            
                             self.scratch_cbufs = cbufs;
                             if let Some(bo) = blend_override {
                                 self.scratch_blend_states = bo;
@@ -1389,31 +1401,33 @@ impl super::data_stage::DataStage {
                     let inv_pc_c = cached.invert_point_coord_y;
                     let alpha_c = cached.alpha_test;
                     self.keep_draw_preamble(cached);
-                    return Ok(PreparedDrawOutcome::Resident(Box::new(PreparedResidentDraw {
-                        cmd: img_cmd,
-                        ctx: ctx_arc,
-                        cached_preamble_slot: None,
-                        topology,
-                        viewport: viewport_c,
-                        scissor: scissor_c,
-                        depth_state: depth_state_c,
-                        inputs: ResidentDrawInputs::Cached {
-                            payload: payload_arc,
-                            blend_override,
-                            base_rasterizer_state: base_rs_c,
-                            depth_bias: depth_bias_c,
+                    return Ok(PreparedDrawOutcome::Resident(Box::new(
+                        PreparedResidentDraw {
+                            cmd: img_cmd,
+                            ctx: ctx_arc,
+                            cached_preamble_slot: None,
+                            topology,
+                            viewport: viewport_c,
+                            scissor: scissor_c,
+                            depth_state: depth_state_c,
+                            inputs: ResidentDrawInputs::Cached {
+                                payload: payload_arc,
+                                blend_override,
+                                base_rasterizer_state: base_rs_c,
+                                depth_bias: depth_bias_c,
+                            },
+                            lower_left_frag_coord_height_bits: ll_h_c,
+                            fixed_point_size_bits: fp_c,
+                            invert_point_coord_y: inv_pc_c,
+                            alpha_test: alpha_c,
+                            cbufs,
+                            fetched_ssbos,
+                            geom,
+                            ext_si_formats,
+                            xfb_config: None,
+                            xfb_targets: Vec::new(),
                         },
-                        lower_left_frag_coord_height_bits: ll_h_c,
-                        fixed_point_size_bits: fp_c,
-                        invert_point_coord_y: inv_pc_c,
-                        alpha_test: alpha_c,
-                        cbufs,
-                        fetched_ssbos,
-                        geom,
-                        ext_si_formats,
-                        xfb_config: None,
-                        xfb_targets: Vec::new(),
-                    })));
+                    )));
                 }
             }
             self.recycle_missed_preamble(cached);
@@ -1831,10 +1845,7 @@ impl super::data_stage::DataStage {
         check_draw_target_alias(
             &ctx.rts,
             ctx.zeta,
-            Some((
-                &mut self.rt_alias_valid_cache,
-                &mut self.phys_range_cache,
-            )),
+            Some((&mut self.rt_alias_valid_cache, &mut self.phys_range_cache)),
             bus,
         )?;
         let mut vertex_layout = std::mem::take(&mut self.scratch_vertex_layout);
@@ -1925,7 +1936,6 @@ impl super::data_stage::DataStage {
         ) {
             Ok(s) => s,
             Err(e) => {
-                
                 return Err(e);
             }
         };
@@ -2135,31 +2145,33 @@ impl super::data_stage::DataStage {
                 let inv_pc_c = cached.invert_point_coord_y;
                 let alpha_c = cached.alpha_test;
                 self.keep_draw_preamble(cached);
-                return Ok(PreparedDrawOutcome::Resident(Box::new(PreparedResidentDraw {
-                    cmd: img_cmd,
-                    ctx: ctx_arc,
-                    cached_preamble_slot: None,
-                    topology,
-                    viewport: viewport_c,
-                    scissor: scissor_c,
-                    depth_state: depth_state_c,
-                    inputs: ResidentDrawInputs::Cached {
-                        payload: payload_for_draw,
-                        blend_override: None,
-                        base_rasterizer_state: base_rs_c,
-                        depth_bias: depth_bias_c,
+                return Ok(PreparedDrawOutcome::Resident(Box::new(
+                    PreparedResidentDraw {
+                        cmd: img_cmd,
+                        ctx: ctx_arc,
+                        cached_preamble_slot: None,
+                        topology,
+                        viewport: viewport_c,
+                        scissor: scissor_c,
+                        depth_state: depth_state_c,
+                        inputs: ResidentDrawInputs::Cached {
+                            payload: payload_for_draw,
+                            blend_override: None,
+                            base_rasterizer_state: base_rs_c,
+                            depth_bias: depth_bias_c,
+                        },
+                        lower_left_frag_coord_height_bits: ll_h_c,
+                        fixed_point_size_bits: fp_c,
+                        invert_point_coord_y: inv_pc_c,
+                        alpha_test: alpha_c,
+                        cbufs,
+                        fetched_ssbos,
+                        geom,
+                        ext_si_formats,
+                        xfb_config: None,
+                        xfb_targets: Vec::new(),
                     },
-                    lower_left_frag_coord_height_bits: ll_h_c,
-                    fixed_point_size_bits: fp_c,
-                    invert_point_coord_y: inv_pc_c,
-                    alpha_test: alpha_c,
-                    cbufs,
-                    fetched_ssbos,
-                    geom,
-                    ext_si_formats,
-                    xfb_config: None,
-                    xfb_targets: Vec::new(),
-                })));
+                )));
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
             let mut geom = match self.prepare_resident_draw_geometry(
@@ -2251,34 +2263,36 @@ impl super::data_stage::DataStage {
                     || !vs_tr.resources.storage_images.is_empty()
                     || !fs_tr.resources.storage_images.is_empty(),
             );
-            return Ok(PreparedDrawOutcome::Resident(Box::new(PreparedResidentDraw {
-                cmd: img_cmd,
-                ctx: Arc::new(ctx),
-                cached_preamble_slot: None,
-                topology,
-                viewport,
-                scissor,
-                depth_state,
-                inputs: ResidentDrawInputs::Owned {
-                    blend_states,
-                    vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
-                    fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
-                    opt_stages,
-                    vertex_layout,
-                    base_rasterizer_state,
-                    depth_bias,
+            return Ok(PreparedDrawOutcome::Resident(Box::new(
+                PreparedResidentDraw {
+                    cmd: img_cmd,
+                    ctx: Arc::new(ctx),
+                    cached_preamble_slot: None,
+                    topology,
+                    viewport,
+                    scissor,
+                    depth_state,
+                    inputs: ResidentDrawInputs::Owned {
+                        blend_states,
+                        vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
+                        fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
+                        opt_stages,
+                        vertex_layout,
+                        base_rasterizer_state,
+                        depth_bias,
+                    },
+                    lower_left_frag_coord_height_bits,
+                    fixed_point_size_bits,
+                    invert_point_coord_y,
+                    alpha_test,
+                    cbufs,
+                    fetched_ssbos,
+                    geom,
+                    ext_si_formats,
+                    xfb_config,
+                    xfb_targets,
                 },
-                lower_left_frag_coord_height_bits,
-                fixed_point_size_bits,
-                invert_point_coord_y,
-                alpha_test,
-                cbufs,
-                fetched_ssbos,
-                geom,
-                ext_si_formats,
-                xfb_config,
-                xfb_targets,
-            })));
+            )));
         }
         Ok(PreparedDrawOutcome::Exact(Box::new(PreparedExactDraw {
             cmd: Box::new(cmd.clone()),
@@ -2469,18 +2483,24 @@ impl super::image_stage::ImageStage {
 
         let exact_concretized_cmd;
         let cmd = if cmd.index_buffer.is_none()
-            && self.list_slots.stands_in(&[cmd.vertex_count, cmd.vertex_first])
+            && self
+                .list_slots
+                .stands_in(&[cmd.vertex_count, cmd.vertex_first])
         {
             let mut patched = cmd.clone();
             for parameter in [&mut patched.vertex_count, &mut patched.vertex_first] {
                 if viberden_gpu_core::maxwell::list_indirect::is_placeholder(*parameter) {
-                    let mut words = [0_u32; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
-                    let slot = viberden_gpu_core::maxwell::list_indirect::placeholder_slot(*parameter);
+                    let mut words =
+                        [0_u32; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
+                    let slot =
+                        viberden_gpu_core::maxwell::list_indirect::placeholder_slot(*parameter);
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::ReadListSlots {
-                        slots: vec![slot],
-                        reply: reply_tx,
-                    });
+                    let send_res = self
+                        .ensure_worker_flushed()?
+                        .send(WorkerMsg::ReadListSlots {
+                            slots: vec![slot],
+                            reply: reply_tx,
+                        });
                     if send_res.is_err() {
                         self.last_vk_error = Some(String::from("vk_worker_disconnected"));
                         return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -2490,11 +2510,16 @@ impl super::image_stage::ImageStage {
                     if let (Some(dst), Some(src)) = (words.get_mut(..n), got.get(..n)) {
                         dst.copy_from_slice(src);
                     }
-                    let wi = viberden_gpu_core::maxwell::list_indirect::placeholder_word(*parameter) as usize;
-                    *parameter = *words.get(wi).ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
+                    let wi = viberden_gpu_core::maxwell::list_indirect::placeholder_word(*parameter)
+                        as usize;
+                    *parameter = *words
+                        .get(wi)
+                        .ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
                 }
             }
-            self.list_slots.readbacks_back.fetch_add(1, Ordering::Relaxed);
+            self.list_slots
+                .readbacks_back
+                .fetch_add(1, Ordering::Relaxed);
             exact_concretized_cmd = patched;
             &exact_concretized_cmd
         } else {
@@ -2638,7 +2663,7 @@ impl super::image_stage::ImageStage {
             storage_img_readbacks,
             xfb_readbacks,
         ) = self.finish_worker_reply(reply_rx.recv())?;
-        
+
         let has_target_overlap = {
             let mut spans: Vec<(u64, u64)> = Vec::with_capacity(ctx.rts.len().saturating_add(1));
             for (opt_rt, swiz_opt) in ctx.rts.iter().zip(swizzled_rt_pixels.iter()) {

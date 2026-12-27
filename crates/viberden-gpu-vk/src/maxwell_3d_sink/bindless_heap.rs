@@ -471,7 +471,8 @@ impl PoolWatch {
                 let base_va = pool.address.get();
                 while off < held.len() {
                     let va = base_va.saturating_add(off as u64);
-                    let to_page_end = 0x1000_usize.saturating_sub(usize::try_from(va & 0xFFF).unwrap_or(0));
+                    let to_page_end =
+                        0x1000_usize.saturating_sub(usize::try_from(va & 0xFFF).unwrap_or(0));
                     let slice_len = to_page_end.min(held.len().saturating_sub(off));
                     let page_va = GpuVAddr::new(va);
                     let page_pa = base_pa.saturating_add(off as u64);
@@ -2017,8 +2018,7 @@ impl CachedBindlessHeapState {
                         }))
                         || self.unarmed_watch_regions.is_valid(bus)));
             let watched_ok = self.watched_ranges.is_empty()
-                || (self.watched_armed_epoch.is_some()
-                    && cur_armed == self.watched_armed_epoch)
+                || (self.watched_armed_epoch.is_some() && cur_armed == self.watched_armed_epoch)
                 || (!mapping_changed
                     && !self.watched_region_epochs.is_empty()
                     && bus.all_physical_region_armed_epochs_match(&self.watched_region_epochs)
@@ -2033,24 +2033,21 @@ impl CachedBindlessHeapState {
                 true
             } else if !self.tic_page_stamps.is_empty() && self.tic_unarmed_pages.is_empty() {
                 (self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
-                    || (!mapping_changed
-                        && self.tic_region_epochs.is_valid(bus)
-                        && {
-                            if cur_armed.is_some() {
-                                self.tic_armed_epoch = cur_armed;
-                            }
-                            true
-                        })
+                    || (!mapping_changed && self.tic_region_epochs.is_valid(bus) && {
+                        if cur_armed.is_some() {
+                            self.tic_armed_epoch = cur_armed;
+                        }
+                        true
+                    })
             } else if !self.tic_page_stamps.is_empty() {
-                let armed_ok = (self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
-                    || (!mapping_changed
-                        && self.tic_region_epochs.is_valid(bus)
-                        && {
-                            if cur_armed.is_some() {
-                                self.tic_armed_epoch = cur_armed;
-                            }
-                            true
-                        });
+                let armed_ok = (self.tic_armed_epoch.is_some()
+                    && cur_armed == self.tic_armed_epoch)
+                    || (!mapping_changed && self.tic_region_epochs.is_valid(bus) && {
+                        if cur_armed.is_some() {
+                            self.tic_armed_epoch = cur_armed;
+                        }
+                        true
+                    });
                 armed_ok
                     && pool_unarmed_fast_ok(
                         self.tic_checked_submit_seq,
@@ -2084,24 +2081,21 @@ impl CachedBindlessHeapState {
                 true
             } else if !self.tsc_page_stamps.is_empty() && self.tsc_unarmed_pages.is_empty() {
                 (self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
-                    || (!mapping_changed
-                        && self.tsc_region_epochs.is_valid(bus)
-                        && {
-                            if cur_armed.is_some() {
-                                self.tsc_armed_epoch = cur_armed;
-                            }
-                            true
-                        })
+                    || (!mapping_changed && self.tsc_region_epochs.is_valid(bus) && {
+                        if cur_armed.is_some() {
+                            self.tsc_armed_epoch = cur_armed;
+                        }
+                        true
+                    })
             } else if !self.tsc_page_stamps.is_empty() {
-                let armed_ok = (self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
-                    || (!mapping_changed
-                        && self.tsc_region_epochs.is_valid(bus)
-                        && {
-                            if cur_armed.is_some() {
-                                self.tsc_armed_epoch = cur_armed;
-                            }
-                            true
-                        });
+                let armed_ok = (self.tsc_armed_epoch.is_some()
+                    && cur_armed == self.tsc_armed_epoch)
+                    || (!mapping_changed && self.tsc_region_epochs.is_valid(bus) && {
+                        if cur_armed.is_some() {
+                            self.tsc_armed_epoch = cur_armed;
+                        }
+                        true
+                    });
                 armed_ok
                     && pool_unarmed_fast_ok(
                         self.tsc_checked_submit_seq,
@@ -4982,9 +4976,7 @@ mod tests {
                 Ok(Some(stamps))
             }
             fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
-                stamps
-                    .iter()
-                    .all(|(_, ep)| ep.get() == self.tic_page_epoch)
+                stamps.iter().all(|(_, ep)| ep.get() == self.tic_page_epoch)
             }
             fn validate_gpu_page_epochs_for_range(
                 &self,
@@ -4996,7 +4988,8 @@ mod tests {
                 // the full VA range, so `_for_range` must return `false`.
                 let start_pg = gpu_va.get() >> 12;
                 let end_pg = gpu_va.get().saturating_add(len.get()).div_ceil(0x1000);
-                let expected = usize::try_from(end_pg.saturating_sub(start_pg)).unwrap_or(usize::MAX);
+                let expected =
+                    usize::try_from(end_pg.saturating_sub(start_pg)).unwrap_or(usize::MAX);
                 stamps.len() == expected && self.validate_gpu_page_epochs(stamps)
             }
             fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {

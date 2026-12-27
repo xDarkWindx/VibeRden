@@ -246,7 +246,7 @@ impl super::data_stage::DataStage {
                     Maxwell3dSampleCount::S1,
                 );
                 let caps = sync_caps(&target_key)?;
-            self.apply_device_caps(caps);
+                self.apply_device_caps(caps);
                 let cfg = build_cfg(&self.translate_config);
                 self.translate_stage_shader_with_digest(
                     bytecode,

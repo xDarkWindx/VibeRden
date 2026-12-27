@@ -5114,6 +5114,39 @@ mod joined_window_tests {
     }
 
     #[test]
+    fn a_draw_without_the_cache_reports_the_cap_only_for_a_buffer_that_it_cuts() {
+        use super::super::ssbos::{StageSsboAcc, fetch_stage_ssbos};
+        use viberden_shader::{ShaderStage, SsboBinding, SsboWriteExtent};
+        let mut bus = FlatBus::new(20);
+        for (size_follows, len) in [(false, 16 * MIB), (true, 0x100)] {
+            let ssbo = SsboBinding {
+                binding: 160,
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                min_byte_range: 16,
+                writable: true,
+                write_extent: SsboWriteExtent::default(),
+                array: None,
+                size_follows,
+            };
+            let cbuf = [VA.to_le_bytes(), 0x100u64.to_le_bytes()].concat();
+            let cbufs = [(ShaderStage::Fragment, 0, cbuf)];
+            let mut acc = StageSsboAcc::default();
+            fetch_stage_ssbos(
+                ShaderStage::Fragment,
+                &[ssbo],
+                &cbufs,
+                16,
+                &mut bus,
+                &mut acc,
+            )
+            .unwrap();
+            let bound = (acc.slices[0].2.len() as u64, acc.any_cap_hit);
+            assert_eq!(bound, (len, !size_follows));
+        }
+    }
+
+    #[test]
     fn a_constant_buffer_comes_from_the_window_that_holds_all_of_it() {
         let mut bus = FlatBus::new(20);
         let mut cache = SsboContentCache::default();

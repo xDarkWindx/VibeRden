@@ -78,10 +78,24 @@ Compute costs 9.1 ms per frame here against 1.8 ms in Vibeden: the largest singl
    the leftovers are what later lands. With Max Resolution on: `gpu read of 0x4 <- 4096x569` (9.3 MB) 0.9 per frame,
    `gpu write of 0x4 <- 4096x173` (2.8 MB) 0.9 per frame, `gpu read of 0x21c000 <- 1280x720` 0.2 per frame. The staged
    copy of a leftover (`should_stage_ready_rest_copy`) is ready for half of them (`rest_copy_diag` `hit_done=1039
-   hit_pend=816 miss=234`); the other half wait for the GPU. Ways out, none built: leave what is left of an old image
-   in that image until somebody reads it (ownership per entry and not per key), and give a buffer its first bytes on
-   the GPU as `HandOver` does between images (architecture §7.4.4 sends them through memory today; one producer per
-   page is in the way).
+   hit_pend=816 miss=234`); the other half wait for the GPU.
+   **The cycle, traced at one address** (`patches/tempdiag-counter-trace-and-drop-rest.patch`, phys `0x17f5f000`): the
+   depth target 2560x1440 at `0x17317000` is made by a clear every frame; inside its memory the game then makes a
+   1280x720 target at `+0`, a 960x540 one at `0x176d8000`, and binds a 2.8 MB compute buffer at `0x17f5f000`, whose
+   first word is also where a compute job's release writes. Each frame both sync landings come from that buffer: the
+   bind reads its first 4 bytes from guest memory (`probe_contiguous_mapped_ssbo_with_dirty`, the window stops at the
+   image) and lands the `4096x568` leftover; the release (`BatchedImageOp::ComputeSemaphoreRelease`, 4 bytes) lands the
+   `4096x172` one.
+   **The reference does none of this** (Vibeden `e6822ae5`, verified): an image of another shape over an old one only
+   links them, no copy and no download (`texture_cache.h:3805`); the buffer cache never asks the texture cache
+   (`buffer_cache.h` has no call into it) and a compute write does not touch images. Images and buffers on the same
+   guest memory just live apart on the GPU. Its speed here comes from that accepted incoherence, not from a cheaper
+   conversion.
+   Ways out that keep each byte with one owner, none built: (a) give a buffer window its first bytes on the GPU, with
+   the window as the target of a `HandOver` (the plan already gathers guest bytes in a buffer; architecture §7.4.4
+   sends them through memory today); (b) a release of 4 bytes over a plain-bytes image written into that image on the
+   GPU instead of landing it; (c) leave what is left of an old image in that image until somebody reads it (ownership
+   per entry and not per key), which would also end the 740 MB of conversions.
 2. **Rows experiment** (`exp/surface-rows` `c34a5697`, not promoted): `ResidentSurfaceKey::rows()` is the memory that
    holds rows, `phys_ranges` stays the place; every owner mark, `HandOver::plan` and the landing writes use rows. The
    padding after the last row is no longer owned nor zeroed (the console writes only rows), and image landings fall from

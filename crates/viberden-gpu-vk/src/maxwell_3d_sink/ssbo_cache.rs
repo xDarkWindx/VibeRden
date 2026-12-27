@@ -87,6 +87,29 @@ fn covering_entry_matches(
         && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2))
 }
 
+/// A window that no entry has yet.
+struct NewWindow {
+    base: u64,
+    len: u64,
+    end: WindowEnd,
+    host_cached: bool,
+    joined: Option<JoinedWindow>,
+    /// Its bytes, where the bus could only find its length by reading them.
+    bytes: Option<Vec<u8>>,
+}
+
+/// What memory had of a window after the card gave back what it owed there.
+struct LandedBytes {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl LandedBytes {
+    fn is_all_of(&self, plan: &NewWindow) -> bool {
+        (self.base, self.bytes.len() as u64) == (plan.base, plan.len)
+    }
+}
+
 /// What tells a new window of the writes to its memory, taken before its bytes are read.
 struct NewWindowWatch {
     write_epoch: Option<u64>,
@@ -99,17 +122,13 @@ struct NewWindowWatch {
 }
 
 impl NewWindowWatch {
-    fn begin(
-        base: GpuVAddr,
-        len: ByteLen,
-        is_capped: bool,
-        bus: &mut dyn GpuMemoryBus,
-    ) -> Result<Self, GpuExecError> {
+    fn begin(plan: &NewWindow, bus: &mut dyn GpuMemoryBus) -> Result<Self, GpuExecError> {
+        let (base, len) = (GpuVAddr::new(plan.base), ByteLen::new(plan.len));
         let writes_seen = WritesSeen::now(bus);
         let write_epoch = bus
             .region_write_epoch_for_gpu_range(base, len)
             .or_else(|| bus.global_write_epoch());
-        let mapping = if is_capped {
+        let mapping = if plan.end.is_cap() {
             effective_mapping_epochs(bus)
         } else {
             (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
@@ -1640,6 +1659,73 @@ impl SsboContentCache {
             self.rebuild_hot_pages_bloom();
         }
         host_cached
+    }
+
+    /// Plans the window for a binding that none of the cached ones can serve.
+    fn plan_window(
+        &self,
+        aligned_base: u64,
+        reach: BindingReach,
+        min_offset_align: u64,
+        need_host_cached: bool,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<NewWindow, GpuExecError> {
+        let min_bytes = reach.needed;
+        let min_aligned = (min_bytes.saturating_add(3)) & !3;
+        let wanted = reach.wanted();
+        // Align the cached window base downward (up to 4 MiB, bounded so at least half the 16 MiB
+        // window remains past `aligned_base`) so dynamic ring/pool offsets in any order share one
+        // backing `VkBuffer` and incremental 4 KiB page tracker instead of cloning 16 MiB windows.
+        let base = probe_ssbo_aligned_start(
+            aligned_base,
+            min_aligned,
+            wanted,
+            min_offset_align,
+            dirty_surfaces,
+            bus,
+        );
+        // So has a shorter window that starts there and is replaced.
+        let host_cached = need_host_cached
+            || (self.entries.get(&base)).is_some_and(|replaced| replaced.host_cached);
+        let prefix = aligned_base.saturating_sub(base);
+        let min_bytes = min_bytes.saturating_add(prefix);
+        let wanted = wanted.saturating_add(prefix);
+        // Discover the mapped extent without copying guest bytes when the bus exposes GMMU ranges,
+        // then snapshot epochs/stamps before the single `bus.read_gpu` (`[D3]`).
+        let Some((len, end)) =
+            probe_contiguous_mapped_len(base, min_bytes, wanted, dirty_surfaces, bus)?
+        else {
+            let (bytes, cap_hit) = probe_contiguous_mapped_ssbo_fallback(base, min_bytes, bus)?;
+            return Ok(NewWindow {
+                base,
+                len: u64::try_from(bytes.len())
+                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?,
+                end: WindowEnd::at_cap(cap_hit),
+                host_cached,
+                joined: None,
+                bytes: Some(bytes),
+            });
+        };
+        let joined = self.plan_join(
+            (base, len),
+            host_cached,
+            min_offset_align,
+            dirty_surfaces,
+            bus,
+        );
+        let (base, len, end, host_cached) =
+            joined.as_ref().map_or((base, len, end, host_cached), |j| {
+                (j.base, j.len, j.end, j.host_cached)
+            });
+        Ok(NewWindow {
+            base,
+            len,
+            end,
+            host_cached,
+            joined,
+            bytes: None,
+        })
     }
 
     /// Plans one window over `[base, base + len)` and every cached window that overlaps it.
@@ -3442,78 +3528,59 @@ impl SsboContentCache {
         // Who writes there has its writes read back from the next window too.
         let need_host_cached =
             covering.is_some_and(|base| self.set_aside(base)) || need_host_cached;
-        // Align the cached window base downward (up to 4 MiB, bounded so at least half the 16 MiB
-        // window remains past `aligned_base`) so dynamic ring/pool offsets in any order share one
-        // backing `VkBuffer` and incremental 4 KiB page tracker instead of cloning 16 MiB windows.
-        let probe_base = probe_ssbo_aligned_start(
-            aligned_base,
-            min_aligned,
-            wanted,
-            min_offset_align,
-            dirty_surfaces,
-            bus,
-        );
-        // So has a shorter window that starts there and is replaced.
-        let need_host_cached = need_host_cached
-            || (self.entries.get(&probe_base)).is_some_and(|replaced| replaced.host_cached);
-        let prefix = aligned_base.saturating_sub(probe_base);
-        let probe_min_bytes = min_bytes.saturating_add(prefix);
-        let probe_wanted = wanted.saturating_add(prefix);
-        // Discover the mapped extent without copying guest bytes when the bus exposes GMMU ranges,
-        // then snapshot epochs/stamps before the single `bus.read_gpu` (`[D3]`).
-        let (len_u64, window_end, fallback_bytes) = if let Some((len_u64, window_end)) =
-            probe_contiguous_mapped_len(
-                probe_base,
-                probe_min_bytes,
-                probe_wanted,
-                dirty_surfaces,
-                bus,
-            )? {
-            (len_u64, window_end, None)
-        } else {
-            let (probed, cap_hit) =
-                probe_contiguous_mapped_ssbo_fallback(probe_base, probe_min_bytes, bus)?;
-            let len_u64 = u64::try_from(probed.len())
-                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-            (len_u64, WindowEnd::at_cap(cap_hit), Some(probed))
+        let to_usize = |bytes: u64| {
+            usize::try_from(bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))
         };
-        let joined = if fallback_bytes.is_none() {
-            self.plan_join(
-                (probe_base, len_u64),
-                need_host_cached,
+        let mut landed: Option<LandedBytes> = None;
+        let (plan, watch) = loop {
+            let plan = self.plan_window(
+                aligned_base,
+                reach,
                 min_offset_align,
+                need_host_cached,
                 dirty_surfaces,
                 bus,
-            )
-        } else {
-            None
-        };
-        let (probe_base, len_u64, window_end, need_host_cached) = joined
-            .as_ref()
-            .map_or((probe_base, len_u64, window_end, need_host_cached), |j| {
-                (j.base, j.len, j.end, j.host_cached)
-            });
-        let cap_hit = window_end.is_cap();
-        let prefix_u64 = aligned_base.saturating_sub(probe_base);
-        let base = GpuVAddr::new(probe_base);
-        let len = ByteLen::new(len_u64);
-        let mut watch = NewWindowWatch::begin(base, len, cap_hit, bus)?;
-        let total_usize = usize::try_from(len_u64)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-        let rel_off = usize::try_from(prefix_u64)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-        let avail_len = total_usize.saturating_sub(rel_off);
-        let mut room = None;
-        if watch.stamps.is_none() && fallback_bytes.is_none() {
+            )?;
+            let watch = NewWindowWatch::begin(&plan, bus)?;
+            let is_same = |landed: &LandedBytes| landed.is_all_of(&plan);
+            if watch.stamps.is_some()
+                || plan.bytes.is_some()
+                || landed.as_ref().is_some_and(is_same)
+            {
+                break (plan, watch);
+            }
             // The card owes some of these bytes. They come to memory here in any case, and then the
             // window can be watched like any other. Without one, a dispatch that writes the buffer
-            // waits for the card, and whoever reads it next makes a window again.
-            let mut landed = vec![0u8; total_usize];
-            bus.read_gpu(base, &mut landed)?;
+            // waits for the card, and whoever reads it next makes a window again. What was drawn
+            // there also decided where the window begins and ends, so that is looked at again.
+            let mut bytes = vec![0u8; to_usize(plan.len)?];
+            bus.read_gpu(GpuVAddr::new(plan.base), &mut bytes)?;
             self.sync_landed_ssbos(bus);
-            watch = NewWindowWatch::begin(base, len, cap_hit, bus)?;
-            room = Some(landed);
-        }
+            let is_last = landed.is_some();
+            landed = Some(LandedBytes {
+                base: plan.base,
+                bytes,
+            });
+            if is_last {
+                break (plan, watch);
+            }
+        };
+        let landed = landed.filter(|landed| landed.is_all_of(&plan));
+        let NewWindow {
+            base: probe_base,
+            len: len_u64,
+            end: window_end,
+            host_cached: need_host_cached,
+            joined,
+            bytes: fallback_bytes,
+        } = plan;
+        let cap_hit = window_end.is_cap();
+        let base = GpuVAddr::new(probe_base);
+        let total_usize = to_usize(len_u64)?;
+        let rel_off = to_usize(aligned_base.saturating_sub(probe_base))?;
+        let avail_len = total_usize.saturating_sub(rel_off);
+        let room = fallback_bytes.or(landed.map(|landed| landed.bytes));
         let NewWindowWatch {
             write_epoch: Some(write_epoch),
             mapping: (Some(gmmu_mapping_gen), pre_host_epoch),
@@ -3525,7 +3592,7 @@ impl SsboContentCache {
             if self.retire(probe_base) {
                 self.rebuild_hot_pages_bloom();
             }
-            let buf = if let Some(b) = fallback_bytes {
+            let buf = if let Some(b) = room {
                 b
             } else {
                 let mut b = vec![0u8; total_usize];
@@ -3537,9 +3604,7 @@ impl SsboContentCache {
                 cap_hit,
             ));
         };
-        let mut kept = fallback_bytes
-            .or(room)
-            .unwrap_or_else(|| vec![0u8; total_usize]);
+        let mut kept = room.unwrap_or_else(|| vec![0u8; total_usize]);
         bus.read_gpu(base, &mut kept)?;
         self.sync_landed_ssbos(bus);
         let byte_len = kept.len();
@@ -4579,10 +4644,13 @@ mod joined_window_tests {
         ram: Vec<u8>,
         split_at: Option<u64>,
         mapping: u64,
-        /// Where the card has a newer byte, and which. Reading it brings it to memory.
-        owed: Option<(u64, u8)>,
+        surfaces: Arc<DirtySurfaceIndex>,
+        /// Where a surface was drawn, and with what. Reading any of it brings all of it to memory.
+        owed: Option<(Range<u64>, u8)>,
         /// How often that happened.
         landings: u32,
+        can_arm: bool,
+        reads: u32,
     }
 
     impl FlatBus {
@@ -4591,14 +4659,48 @@ mod joined_window_tests {
                 ram: vec![0; usize::try_from(mib * MIB).unwrap()],
                 split_at: None,
                 mapping: 1,
+                surfaces: Arc::default(),
                 owed: None,
                 landings: 0,
+                can_arm: true,
+                reads: 0,
             }
+        }
+
+        fn draw(&mut self, place: Range<u64>, value: u8) {
+            let range = (VA + place.start, place.end - place.start);
+            self.surfaces.pre_mark(1, Arc::from([range]));
+            self.owed = Some((place, value));
         }
 
         fn owes(&self, gpu_va: GpuVAddr, len: u64) -> bool {
             let start = gpu_va.get() - VA;
-            (self.owed).is_some_and(|(at, _)| (start..start + len).contains(&at))
+            let is_read =
+                |(place, _): &(Range<u64>, u8)| start < place.end && place.start < start + len;
+            self.owed.as_ref().is_some_and(is_read)
+        }
+
+        /// Binds a buffer that the guest declared, or one without a size.
+        fn bind(
+            &mut self,
+            cache: &mut SsboContentCache,
+            (off, size): (u64, Option<u64>),
+            writable: bool,
+        ) -> (u64, u64) {
+            let surfaces = Arc::clone(&self.surfaces);
+            let reach = BindingReach::declared(4, size);
+            let (bytes, _) = cache
+                .get_or_probe_for_access(
+                    VA + off,
+                    reach,
+                    256,
+                    writable,
+                    Some(&surfaces),
+                    None,
+                    self,
+                )
+                .unwrap();
+            (bytes.content_id, bytes.len() as u64)
         }
 
         /// The guest unmaps what is at `at`.
@@ -4611,10 +4713,14 @@ mod joined_window_tests {
     impl GpuMemoryReader for FlatBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let off = usize::try_from(gpu_va.get() - VA).unwrap();
+            self.reads += 1;
             if self.owes(gpu_va, dst.len() as u64)
-                && let Some((at, value)) = self.owed.take()
+                && let Some((place, value)) = self.owed.take()
             {
-                self.ram[usize::try_from(at).unwrap()] = value;
+                let place =
+                    usize::try_from(place.start).unwrap()..usize::try_from(place.end).unwrap();
+                self.ram[place].fill(value);
+                self.surfaces.cancel_pre_mark(1);
                 self.landings += 1;
             }
             dst.copy_from_slice(&self.ram[off..off + dst.len()]);
@@ -4675,7 +4781,7 @@ mod joined_window_tests {
             gpu_va: GpuVAddr,
             len: ByteLen,
         ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
-            if self.owes(gpu_va, len.get()) {
+            if !self.can_arm || self.owes(gpu_va, len.get()) {
                 return Ok(None);
             }
             let pages = gpu_va.get() >> 12..=(gpu_va.get() + len.get() - 1) >> 12;
@@ -5057,20 +5163,51 @@ mod joined_window_tests {
     #[test]
     fn a_buffer_over_drawn_memory_gets_a_window_that_the_next_one_finds() {
         let mut bus = FlatBus::new(4);
-        bus.owed = Some((0x100, 7));
+        bus.draw(0..2 * MIB, 7);
         let mut cache = SsboContentCache::default();
-        let (written, _) = bind(&mut cache, &mut bus, 0, 16, true);
+        let (written, _) = bus.bind(&mut cache, (0x1000, Some(MIB)), true);
         // A copy of its own would make the dispatch wait for what it writes.
-        assert_ne!(written.content_id, 0);
-        let uploads = cache.take_pending_updates();
-        let uploaded = uploads.iter().find_map(|update| match update {
-            ResidentSsboUpdate::Upload { bytes, .. } => bytes.get(0x100),
+        assert_ne!(written, 0);
+        let updates = cache.take_pending_updates();
+        let uploaded = updates.iter().find_map(|update| match update {
+            ResidentSsboUpdate::Upload { bytes, .. } => Some((bytes.len() as u64, bytes[0x1000])),
             _ => None,
         });
-        assert_eq!(uploaded, Some(&7));
-        let (read, _) = bind(&mut cache, &mut bus, 0, 16, false);
-        assert_eq!(read.content_id, written.content_id);
+        // The surface that would have ended it in the middle is in memory now.
+        assert_eq!(uploaded, Some((4 * MIB, 7)));
+        bus.mapping += 1;
+        let read = bus.bind(&mut cache, (0x1000, Some(MIB)), false);
+        let late = bus.bind(&mut cache, (MIB, None), false);
+        assert_eq!((read.0, late), (written, (written, 3 * MIB)));
         assert_eq!((cache.misses, bus.landings), (1, 1));
+    }
+
+    #[test]
+    fn a_window_over_drawn_memory_takes_the_place_of_the_shorter_one() {
+        for writable in [false, true] {
+            let mut bus = FlatBus::new(4);
+            let mut cache = SsboContentCache::default();
+            bus.surfaces.pre_mark(2, Arc::from([(VA, 0x1000)]));
+            bus.draw(MIB..2 * MIB, 7);
+            let _ = bus.bind(&mut cache, (0x1000, None), true);
+            assert_eq!(windows(&cache), [(0x1000, MIB - 0x1000)]);
+            bus.surfaces.cancel_pre_mark(2);
+            let _ = bus.bind(&mut cache, (0x1000, Some(2 * MIB)), writable);
+            assert_eq!(windows(&cache), [(0, 4 * MIB)]);
+            assert!(cache.entries[&VA].host_cached);
+            assert_eq!(bus.landings, 1);
+        }
+    }
+
+    #[test]
+    fn a_buffer_that_cannot_be_watched_is_read_once() {
+        let mut bus = FlatBus::new(4);
+        bus.ram[0x100] = 7;
+        bus.can_arm = false;
+        let mut cache = SsboContentCache::default();
+        let (bytes, _) = bind(&mut cache, &mut bus, 0, 16, true);
+        assert_eq!((bytes.content_id, bytes[0x100]), (0, 7));
+        assert_eq!((windows(&cache).len(), bus.reads), (0, 1));
     }
 
     #[test]

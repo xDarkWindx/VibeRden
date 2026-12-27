@@ -46,4 +46,4 @@ Leia junto com [`AGENTS.md`](../../AGENTS.md), [`PRINCIPLES.md`](../../PRINCIPLE
 - **Mitigação declarada:** só entra quando o caminho exato não existe a curto prazo ou estoura o
   orçamento; exige modo `exact` selecionável, nota de mitigação no log `[Policy] effective`,
   contador, cobertura de `verify` e critério de derrubada. Padrão relaxado nunca entra com A/B
-  "devido" — exige A/B registrado (N ≥ 3, ruído declarado) e porta de dois fabricantes (NVIDIA + AMD).
+  "devido" — exige A/B registrado (`AGENTS.md` §4, ruído declarado) e porta de dois fabricantes (NVIDIA + AMD).

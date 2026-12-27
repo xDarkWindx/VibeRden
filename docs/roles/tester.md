@@ -26,8 +26,8 @@ métricas limpas. Leia junto com [`AGENTS.md`](../../AGENTS.md), [`docs/status.m
     build `-dirty` ligados durante medição de velocidade);
   - GPU ocupada por outra carga antes de começar (`utilization.gpu >= 10%`).
 - **A/B válido:**
-  - Braços alternados (`A, B, A, B...`, mínimo `N ≥ 3` por braço) no mesmo dia, mesma máquina,
-    mesmo trace ou cena e mesmas políticas de telemetria.
+  - Braços alternados (`A, B, A, B`: duas duplas, a terceira só sob suspeita, `AGENTS.md` §4) no
+    mesmo dia, mesma máquina, mesmo trace ou cena e mesmas políticas de telemetria.
   - Descarte a 1ª rodada de build novo se houve compilação de cache de shaders/pipelines.
   - Em jogo vivo, confira `draws/frame` (±1% = mesma cena) e **compare o screenshot contra uma
     referência visual real da cena** (fundo, iluminação, geometria 3D — "60 FPS sem crash" nunca

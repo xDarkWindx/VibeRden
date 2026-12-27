@@ -172,7 +172,7 @@ impl SurfaceMirror {
     fn remember(&mut self, at: usize, surface: &ResidentSurfaceSnapshot) {
         self.by_key.insert(surface.key.clone(), at);
         self.by_image.insert(surface.image_id, at);
-        self.on_memory.add(at, &surface.key.phys_ranges);
+        self.on_memory.add(at, &surface.key.rows());
         if let Some(&(first, _)) = surface.key.phys_ranges.first() {
             self.by_first_phys.entry(first).or_default().push(at);
         }
@@ -181,7 +181,7 @@ impl SurfaceMirror {
     fn forget(&mut self, at: usize, surface: &ResidentSurfaceSnapshot) {
         self.by_key.remove(&surface.key);
         self.by_image.remove(&surface.image_id);
-        self.on_memory.remove(at, &surface.key.phys_ranges);
+        self.on_memory.remove(at, &surface.key.rows());
         if let Some(&(first, _)) = surface.key.phys_ranges.first()
             && let Some(places) = self.by_first_phys.get_mut(&first)
         {
@@ -262,7 +262,7 @@ impl<'l, 'm> Surfaces<'l, 'm> {
             None => self
                 .list
                 .iter()
-                .filter(|surface| ranges_overlap(&surface.key.phys_ranges, ranges))
+                .filter(|surface| ranges_overlap(&surface.key.rows(), ranges))
                 .collect(),
         }
     }
@@ -279,7 +279,7 @@ impl<'l, 'm> Surfaces<'l, 'm> {
 
     /// The images that go when one for `key` is made, because guest memory has their bytes.
     pub(super) fn replaced_by(self, key: &ResidentSurfaceKey) -> Vec<u64> {
-        self.on(&key.phys_ranges)
+        self.on(&key.rows())
             .into_iter()
             .filter(|surface| !surface.dirty_on_gpu && surface.key != *key)
             .map(|surface| surface.image_id)

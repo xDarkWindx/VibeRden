@@ -4273,8 +4273,9 @@ impl ImageStage {
                     {
                         let mut next = s.clone();
                         next.dirty_on_gpu = true;
-                        newly_dirty_producers.push((s.image_id, Arc::clone(&s.key.phys_ranges)));
-                        pre_mark_ranges.extend_from_slice(&s.key.phys_ranges);
+                        let rows = s.key.rows();
+                        pre_mark_ranges.extend_from_slice(&rows);
+                        newly_dirty_producers.push((s.image_id, rows));
                         added_snaps.push(next);
                     }
                 }
@@ -4286,8 +4287,9 @@ impl ImageStage {
                 {
                     let mut next = s.clone();
                     next.dirty_on_gpu = true;
-                    newly_dirty_producers.push((s.image_id, Arc::clone(&s.key.phys_ranges)));
-                    pre_mark_ranges.extend_from_slice(&s.key.phys_ranges);
+                    let rows = s.key.rows();
+                    pre_mark_ranges.extend_from_slice(&rows);
+                    newly_dirty_producers.push((s.image_id, rows));
                     added_snaps.push(next);
                 }
                 for r in req.resident_storage_images.iter().filter(|r| r.writable) {
@@ -4297,8 +4299,9 @@ impl ImageStage {
                     {
                         let mut next = s.clone();
                         next.dirty_on_gpu = true;
-                        newly_dirty_producers.push((s.image_id, Arc::clone(&s.key.phys_ranges)));
-                        pre_mark_ranges.extend_from_slice(&s.key.phys_ranges);
+                        let rows = s.key.rows();
+                        pre_mark_ranges.extend_from_slice(&rows);
+                        newly_dirty_producers.push((s.image_id, rows));
                         added_snaps.push(next);
                     }
                 }
@@ -4397,12 +4400,12 @@ impl ImageStage {
         {
             if *newly_dirty {
                 let work_seq = work_seqs.next()?;
-                self.mark_written(*img_id, &target.surface.key.phys_ranges, work_seq, bus)?;
+                self.mark_written(*img_id, &target.surface.key.rows(), work_seq, bus)?;
             }
         }
         if let (Some((img_id, _, true)), Some((zeta, _))) = (out.zeta_id, zeta_key_info.as_ref()) {
             let work_seq = work_seqs.next()?;
-            self.mark_written(img_id, &zeta.key.phys_ranges, work_seq, bus)?;
+            self.mark_written(img_id, &zeta.key.rows(), work_seq, bus)?;
         }
         for ((img_id, _, newly_dirty), phys) in
             out.storage_img_ids.iter().zip(writable_rsi_phys.iter())

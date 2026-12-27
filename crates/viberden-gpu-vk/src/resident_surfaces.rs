@@ -84,7 +84,7 @@ pub(crate) type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 use ash::vk;
 use viberden_gpu_core::maxwell::{
     Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout,
-    Maxwell3dZetaTarget,
+    Maxwell3dZetaTarget, block_linear_footprint_bytes, block_linear_rows_extent_bytes,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_types::{ContentEpoch, ImageDomain, ImageHandle, PageIndex, SlotMap};
@@ -342,6 +342,56 @@ pub(crate) const IDENTITY_SWIZZLE: [vk::ComponentSwizzle; 4] = [
     vk::ComponentSwizzle::IDENTITY,
     vk::ComponentSwizzle::IDENTITY,
 ];
+
+impl ResidentSurfaceKey {
+    /// The memory that holds rows of the surface: what it owns once it is drawn, and all that it
+    /// gives back to guest memory.
+    ///
+    /// `phys_ranges` is the place of the surface, to the end of its last block. A block-linear
+    /// surface whose last block is not full of rows has room after them that the console never
+    /// writes, and a game may keep something else there.
+    pub(crate) fn rows(&self) -> Arc<[(u64, u64)]> {
+        let Some(mut left) = self.rows_len() else {
+            return Arc::clone(&self.phys_ranges);
+        };
+        let mut rows = Vec::with_capacity(self.phys_ranges.len());
+        for &(start, len) in self.phys_ranges.iter() {
+            let len = len.min(left);
+            if len == 0 {
+                break;
+            }
+            rows.push((start, len));
+            left = left.saturating_sub(len);
+        }
+        Arc::from(rows)
+    }
+
+    /// Bytes from the start of the surface to the end of its rows, when the place of the surface
+    /// goes on after them.
+    pub(crate) fn rows_len(&self) -> Option<u64> {
+        let ResidentSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2: 0,
+        } = self.layout
+        else {
+            return None;
+        };
+        let one_layer = !self.is_3d && self.depth <= 1 && self.array_layers <= 1;
+        if !one_layer || self.sample_count != Maxwell3dSampleCount::S1 {
+            return None;
+        }
+        let row_bytes = self.width.checked_mul(self.bpp_bytes)?;
+        let footprint =
+            block_linear_footprint_bytes(row_bytes, self.height, 1, block_height_log2, 0).ok()?;
+        let place =
+            (self.phys_ranges.iter()).try_fold(0_u64, |sum, &(_, len)| sum.checked_add(len))?;
+        let rows = block_linear_rows_extent_bytes(row_bytes, self.height, block_height_log2)
+            .ok()?
+            .get();
+        // A surface of another shape has its bytes elsewhere, and keeps all of its place.
+        (place == footprint.get() && rows < place).then_some(rows)
+    }
+}
 
 /// Sorts and coalesces non-empty physical `(start, len)` intervals into canonical order.
 pub(crate) fn normalize_phys_ranges(ranges: &mut Vec<(u64, u64)>) {
@@ -1089,8 +1139,7 @@ impl ResidentSurfaceTable {
     /// memory had its bytes until now.
     pub(crate) fn note_drawn(&mut self, handle: ImageHandle) -> Option<(u64, u64, bool)> {
         let entry = self.slots.get_mut(handle).ok()?;
-        let ranges = &entry.key.phys_ranges;
-        self.written.note(ranges);
+        self.written.note(&entry.key.phys_ranges);
         entry.content.producer_gen = entry.content.producer_gen.saturating_add(1);
         let newly = !entry.content.dirty_on_gpu;
         let old_seq = entry.last_used_seq;
@@ -1098,7 +1147,7 @@ impl ResidentSurfaceTable {
         let drawn = (entry.image_id, entry.content.producer_gen, newly);
         if newly {
             self.clean_lru.remove(&(old_seq, handle));
-            self.drawn.add(handle, ranges);
+            self.drawn.add(handle, &entry.key.rows());
             self.drawn_count = self.drawn_count.saturating_add(1);
             self.mark_snapshot_changed();
         }
@@ -1154,7 +1203,7 @@ impl ResidentSurfaceTable {
         }
         let mut changed = false;
         if std::mem::take(&mut entry.content.dirty_on_gpu) {
-            self.drawn.remove(handle, &entry.key.phys_ranges);
+            self.drawn.remove(handle, &entry.key.rows());
             self.drawn_count = self.drawn_count.saturating_sub(1);
             self.clean_lru.insert((entry.last_used_seq, handle));
             changed = true;
@@ -1263,17 +1312,17 @@ impl ResidentSurfaceTable {
 
     fn remove(&mut self, handle: ImageHandle) -> Option<ResidentSurfaceEntry> {
         let entry = self.slots.remove(handle).ok()?;
-        let ranges = &entry.key.phys_ranges;
+        let rows = entry.key.rows();
         self.key_to_handle.remove(&entry.key);
         self.by_image.remove(&entry.image_id);
-        self.on_memory.remove(handle, ranges);
+        self.on_memory.remove(handle, &rows);
         if entry.content.dirty_on_gpu {
-            self.drawn.remove(handle, ranges);
+            self.drawn.remove(handle, &rows);
             self.drawn_count = self.drawn_count.saturating_sub(1);
         } else {
             self.clean_lru.remove(&(entry.last_used_seq, handle));
         }
-        self.written.note(ranges);
+        self.written.note(&entry.key.phys_ranges);
         self.total_bytes = self.total_bytes.saturating_sub(entry.footprint_bytes);
         self.mark_topology_changed();
         self.mark_snapshot_changed();
@@ -1440,7 +1489,7 @@ impl ResidentSurfaceTable {
         &mut self,
         key: &ResidentSurfaceKey,
     ) -> Vec<ResidentSurfaceEntry> {
-        let there = self.on_memory.on(&key.phys_ranges);
+        let there = self.on_memory.on(&key.rows());
         self.remove_others(key, there, |entry| !entry.content.dirty_on_gpu)
     }
 
@@ -1451,10 +1500,9 @@ impl ResidentSurfaceTable {
         &mut self,
         key: &ResidentSurfaceKey,
     ) -> Vec<ResidentSurfaceEntry> {
-        let there = self.drawn.on(&key.phys_ranges);
-        self.remove_others(key, there, |entry| {
-            ranges_cover(&key.phys_ranges, &entry.key.phys_ranges)
-        })
+        let rows = key.rows();
+        let there = self.drawn.on(&rows);
+        self.remove_others(key, there, |entry| ranges_cover(&rows, &entry.key.rows()))
     }
 
     /// Takes a surface out whether guest memory has its bytes or not: another one gets them.
@@ -1505,9 +1553,10 @@ impl ResidentSurfaceTable {
         }
         self.total_bytes = self.total_bytes.saturating_add(footprint);
         self.by_image.insert(image_id, handle);
-        self.on_memory.add(handle, &key.phys_ranges);
+        let rows = key.rows();
+        self.on_memory.add(handle, &rows);
         if is_drawn {
-            self.drawn.add(handle, &key.phys_ranges);
+            self.drawn.add(handle, &rows);
             self.drawn_count = self.drawn_count.saturating_add(1);
         } else {
             self.clean_lru.insert((entry_seq, handle));

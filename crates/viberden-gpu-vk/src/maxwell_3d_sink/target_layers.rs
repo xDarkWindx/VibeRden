@@ -257,7 +257,7 @@ pub(super) fn read_zeta_layers(
 }
 
 /// The bytes of one layer and the runs of physical memory where they go.
-type LayerBytes<'a> = (Cow<'a, [u8]>, &'a [(u64, u64)]);
+type LayerBytes<'a> = (Cow<'a, [u8]>, Cow<'a, [(u64, u64)]>);
 
 /// A surface as guest memory has it.
 pub(super) struct PackedSurface<'a>(Vec<LayerBytes<'a>>);
@@ -271,11 +271,13 @@ impl<'a> PackedSurface<'a> {
             Some((layers, places)) => layers
                 .into_iter()
                 .map(Cow::Owned)
-                .zip(places.iter().map(Vec::as_slice))
+                .zip(places.iter().map(|runs| Cow::Borrowed(runs.as_slice())))
                 .collect(),
+            // The bytes are those of the whole place of the surface; the ones after its rows stay
+            // as guest memory has them.
             None => vec![(
                 pack_dirty_surface_for_guest(readback, turing_gob_swap)?,
-                readback.key.phys_ranges.as_ref(),
+                Cow::Owned(readback.key.rows().to_vec()),
             )],
         }))
     }
@@ -285,7 +287,7 @@ impl<'a> PackedSurface<'a> {
         let mut writes = Vec::new();
         for (bytes, runs) in &self.0 {
             let mut left: &[u8] = bytes.as_ref();
-            for &(start, len) in *runs {
+            for &(start, len) in runs.iter() {
                 let len = usize::try_from(len).unwrap_or(usize::MAX).min(left.len());
                 let (run, rest) = left.split_at_checked(len).unwrap_or((left, &[]));
                 if run.is_empty() {

@@ -41,7 +41,7 @@ pub use back_op::{
 pub use dma::{
     BlockLinearRuns, DmaClearOp, DmaCopyKind, DmaCopyOp, DmaInterruptType, DmaOperandLayout,
     DmaQueryReport, DmaRemapPayload, I2mLayout, I2mUploadOp, MaxwellDmaState, MaxwellI2mState,
-    block_linear_footprint_bytes,
+    block_linear_footprint_bytes, block_linear_rows_extent_bytes,
 };
 pub use engine_2d::{
     FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dOperation,

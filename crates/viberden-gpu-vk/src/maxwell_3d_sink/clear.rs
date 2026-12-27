@@ -405,8 +405,9 @@ impl VkMaxwell3dSink {
                 .resolve(rt.address, ByteLen::new(footprint), bus)?;
         let mut partial_phys: Vec<(u64, u64)> = Vec::new();
         for snap in self.image.mirror.surfaces(snapshots).drawn_on(&phys_ranges) {
-            if !ranges_cover(&phys_ranges, &snap.key.phys_ranges) {
-                partial_phys.extend_from_slice(&snap.key.phys_ranges);
+            let rows = snap.key.rows();
+            if !ranges_cover(&phys_ranges, &rows) {
+                partial_phys.extend_from_slice(&rows);
             }
         }
         if !partial_phys.is_empty() {
@@ -454,8 +455,7 @@ impl VkMaxwell3dSink {
         let mut discard_ids: Vec<u64> = Vec::new();
         let mut discard_surfaces: Vec<ResidentSurfaceKey> = Vec::new();
         for snap in self.image.mirror.surfaces(snapshots).drawn_on(&phys_ranges) {
-            if ranges_cover(&phys_ranges, &snap.key.phys_ranges)
-                && !discard_surfaces.contains(&snap.key)
+            if ranges_cover(&phys_ranges, &snap.key.rows()) && !discard_surfaces.contains(&snap.key)
             {
                 discard_ids.push(snap.image_id);
                 discard_surfaces.push(snap.key.clone());
@@ -879,6 +879,8 @@ impl ImageStage {
 
         let color_phys = color_req.as_ref().map(|c| c.key.phys_ranges.clone());
         let zeta_phys = zeta_req.as_ref().map(|z| z.key.phys_ranges.clone());
+        let color_rows = color_req.as_ref().map(|c| c.key.rows());
+        let zeta_rows = zeta_req.as_ref().map(|z| z.key.rows());
 
         let force_flush = self.config.residency_mode == GpuResidencyMode::Verify;
         let surfaces = self.mirror.surfaces(&snapshots);
@@ -993,8 +995,9 @@ impl ImageStage {
                 };
                 color_id_opt = Some(img_id);
                 if !snap.dirty_on_gpu {
-                    newly_dirty_producers.push((img_id, Arc::clone(&c.key.phys_ranges)));
-                    pre_mark_ranges.extend_from_slice(&c.key.phys_ranges);
+                    let rows = c.key.rows();
+                    pre_mark_ranges.extend_from_slice(&rows);
+                    newly_dirty_producers.push((img_id, rows));
                 }
                 snap.dirty_on_gpu = true;
                 added_snaps.push(snap);
@@ -1042,8 +1045,9 @@ impl ImageStage {
                 };
                 zeta_id_opt = Some(img_id);
                 if !snap.dirty_on_gpu {
-                    newly_dirty_producers.push((img_id, Arc::clone(&z.key.phys_ranges)));
-                    pre_mark_ranges.extend_from_slice(&z.key.phys_ranges);
+                    let rows = z.key.rows();
+                    pre_mark_ranges.extend_from_slice(&rows);
+                    newly_dirty_producers.push((img_id, rows));
                 }
                 snap.dirty_on_gpu = true;
                 added_snaps.push(snap);
@@ -1130,9 +1134,9 @@ impl ImageStage {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.worker_wait_ns, t_rclear_w);
         Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
 
-        if let (Some((img_id, _, true)), Some(phys)) = (color_id, color_phys) {
+        if let (Some((img_id, _, true)), Some(rows)) = (color_id, color_rows) {
             let work_seq = work_seqs.next()?;
-            self.mark_written(img_id, &phys, work_seq, bus)?;
+            self.mark_written(img_id, &rows, work_seq, bus)?;
             if is_full_rect {
                 if self.clear_only_surface_ids.len() > 1024 {
                     self.clear_only_surface_ids.clear();
@@ -1140,9 +1144,9 @@ impl ImageStage {
                 self.clear_only_surface_ids.insert(img_id);
             }
         }
-        if let (Some((img_id, _, true)), Some(phys)) = (zeta_id, zeta_phys) {
+        if let (Some((img_id, _, true)), Some(rows)) = (zeta_id, zeta_rows) {
             let work_seq = work_seqs.next()?;
-            self.mark_written(img_id, &phys, work_seq, bus)?;
+            self.mark_written(img_id, &rows, work_seq, bus)?;
         }
         for old_id in superseded_image_ids {
             if color_id.map(|(id, _, _)| id) != Some(old_id)

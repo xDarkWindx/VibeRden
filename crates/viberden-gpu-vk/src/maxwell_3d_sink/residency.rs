@@ -116,16 +116,14 @@ impl ImageStage {
             let mut has_alias = false;
             let mut skipped_covered = false;
             let superseded_by_others = superseded_image_ids.len();
-            for snap in surfaces.drawn_on(&key.phys_ranges) {
+            let rows = key.rows();
+            for snap in surfaces.drawn_on(&rows) {
                 if snap.key == *key {
                     continue;
                 }
                 if full_overwrite
                     && !is_verify
-                    && crate::resident_surfaces::ranges_cover(
-                        &key.phys_ranges,
-                        &snap.key.phys_ranges,
-                    )
+                    && crate::resident_surfaces::ranges_cover(&rows, &snap.key.rows())
                 {
                     // The upcoming GPU op unconditionally overwrites 100% of `snap`'s physical
                     // pages; the worker discards `snap` without a CPU readback + swizzle.

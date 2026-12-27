@@ -2049,7 +2049,7 @@ fn revalidate_fast_resident(
                         && (handle.is_none() || snap.handle == *handle)
                         && snap.dirty_on_gpu == fr.dirty_on_gpu
                 }) && !surfaces
-                    .drawn_on(&surface_key.phys_ranges)
+                    .drawn_on(&surface_key.rows())
                     .any(|other| other.image_id != *image_id)
             }
             CachedResidentTexFastSource::MipChain {
@@ -2064,7 +2064,7 @@ fn revalidate_fast_resident(
                                 && snap.dirty_on_gpu
                                 && (slice.handle.is_none() || snap.handle == slice.handle)
                         }) && !surfaces
-                            .drawn_on(&slice.surface.phys_ranges)
+                            .drawn_on(&slice.surface.rows())
                             .any(|other| other.image_id != id)
                     })
             }

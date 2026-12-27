@@ -1619,7 +1619,7 @@ impl Maxwell3dVkSession {
             }
             // Optional hardware GPU timestamp profiling (`VIBERDEN_GPU_PROFILE=1`).
             let submit = self.perf.vk_submits.load(Ordering::Relaxed);
-            let prof_span = if self.gpu_profiler.profiles_dispatches(submit) {
+            let prof_span = if self.gpu_profiler.profiles_operations(submit) {
                 self.gpu_profiler.begin(ctx, cb)?
             } else {
                 None
@@ -1637,6 +1637,7 @@ impl Maxwell3dVkSession {
                     k.phys_ranges.first().map_or(0, |&(p, _)| p)
                 });
                 self.gpu_profiler.label(
+                        submit,
                         span,
                         format!(
                             "CP hash={pipe_hash_u64:#018x} grid={:?} spv_w={} ssbo={} rsimg={} haz={:#x} mip={} isamp={} rsamp={} heap={} key0={:#x} {simg_info}",

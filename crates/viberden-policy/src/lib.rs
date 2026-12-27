@@ -14,8 +14,8 @@ pub use experiments::{
     ExperimentalKeySpec, RETIRED_KEY_NAMES, is_valid_key_token, validate_experiments,
 };
 pub use gpu_profile::{
-    ENV_GPU_PROFILE_LOG_VAR, ENV_GPU_PROFILE_VAR, GpuProfileConfig, GpuProfileMode,
-    read_env_gpu_profile,
+    ENV_GPU_PROFILE_LOG_VAR, ENV_GPU_PROFILE_VAR, ENV_GPU_PROFILE_WINDOW_VAR, GpuProfileConfig,
+    GpuProfileMode, read_env_gpu_profile,
 };
 pub use log_budget::{LogBudget, LogDecision};
 pub use log_selection::{

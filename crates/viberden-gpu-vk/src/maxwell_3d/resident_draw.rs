@@ -1397,6 +1397,9 @@ impl Maxwell3dVkSession {
                 };
                 if fast_reuse_hit {
                     self.gpu_prof_pass_reuses = self.gpu_prof_pass_reuses.saturating_add(1);
+                    if let Some((_, draws, _)) = self.gpu_profiler.pass_span.as_mut() {
+                        *draws = draws.saturating_add(1);
+                    }
                 } else {
                     let mut color_atts =
                         [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
@@ -1612,6 +1615,9 @@ impl Maxwell3dVkSession {
                     if reuse_pass {
                         self.active_pass_fast = fast_pass_key;
                         self.gpu_prof_pass_reuses = self.gpu_prof_pass_reuses.saturating_add(1);
+                        if let Some((_, draws, _)) = self.gpu_profiler.pass_span.as_mut() {
+                            *draws = draws.saturating_add(1);
+                        }
                     } else {
                         self.end_active_render_pass(&dev, cb);
                         let rt_layout = if self.use_general_resident_layout {
@@ -1697,6 +1703,8 @@ impl Maxwell3dVkSession {
                             }
                             ri
                         };
+                        let span = self.begin_operation_profile(cb)?;
+                        self.gpu_profiler.pass_span = span.map(|(_, span)| (span, 1, area.extent));
                         // SAFETY: `dev` has `dynamicRendering` enabled and all attachment views are in attachment-optimal layout.
                         unsafe { dev.cmd_begin_rendering(cb, &info) };
                         self.active_render_pass = Some(desired_pass_key);

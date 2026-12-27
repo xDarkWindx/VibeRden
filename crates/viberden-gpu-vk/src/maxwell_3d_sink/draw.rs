@@ -1753,6 +1753,7 @@ impl ImageStage {
             let capture_memo = !is_verify_mode && shader_key_opt.is_some() && admit_memo;
             let pre_stage_armed = bus.armed_invalidation_epoch();
             let pre_stage_writes = WritesSeen::now(bus);
+            let stage_undo_reverts = bus.undo_reverts();
             let fetched_stage = fetch_maxwell_textures_2d_inner_diag(
                 stage,
                 bindings,
@@ -2176,7 +2177,7 @@ impl ImageStage {
                     };
                     if let Some(mh) = stage_memo_hash
                         && !has_guest_levels
-                        && !bus.was_undo_reverted()
+                        && bus.undo_reverts() == stage_undo_reverts
                     {
                         if bank_memo.len() >= 32_768 && !bank_memo.contains_key(&mh) {
                             bank_memo.retain(|_, v| {
@@ -2244,6 +2245,7 @@ impl ImageStage {
             && self.config.policies.feedback_barrier_mode() == FeedbackBarrierMode::General;
         let heap_fetch = if uses_bindless_heap {
             let t_heap = self.perf.start_timer();
+            let heap_undo_reverts = bus.undo_reverts();
             if std::mem::replace(&mut self.heap_unsent, true) {
                 self.cached_bindless_heap = None;
             }
@@ -3197,7 +3199,7 @@ impl ImageStage {
                                     .unwrap_or(u64::MAX),
                                 Ordering::Relaxed,
                             );
-                            if !bus.was_undo_reverted() {
+                            if bus.undo_reverts() == heap_undo_reverts {
                                 self.cached_bindless_heap = Some(cached_state);
                             } else {
                                 self.cached_bindless_heap = None;

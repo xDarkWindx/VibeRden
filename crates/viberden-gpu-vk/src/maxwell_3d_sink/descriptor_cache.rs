@@ -558,8 +558,9 @@ impl DescriptorPoolCache {
                     (GpuVAddr::new(desc_va), prev_words),
                 )));
             }
+            let undo_reverts = bus.undo_reverts();
             let words = read_descriptor_words(pool, sampler_id, bus)?;
-            if bus.was_undo_reverted() {
+            if bus.undo_reverts() != undo_reverts {
                 page.dirty_mask |= slot_bit;
                 *sampler = None;
                 let cfg = if words == [0u32; 8] {
@@ -604,6 +605,7 @@ impl DescriptorPoolCache {
                 (GpuVAddr::new(desc_va), words),
             )));
         }
+        let undo_reverts = bus.undo_reverts();
         let Some(armed) =
             Self::arm_desc_page(page_va, epochs, dirty_ssbos, self.perf.as_deref(), bus)
         else {
@@ -617,7 +619,7 @@ impl DescriptorPoolCache {
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tsc"))?;
             build_sampler_from_tsc(&tsc)?
         };
-        if bus.was_undo_reverted() {
+        if bus.undo_reverts() != undo_reverts {
             return Ok(Some((
                 cfg,
                 (armed.reg_idx, armed.reg_ep),
@@ -862,8 +864,9 @@ impl DescriptorPoolCache {
                 {
                     // Unchanged in guest DRAM without a GMMU walk.
                 } else {
+                    let undo_reverts = bus.undo_reverts();
                     let words = read_descriptor_words(pool, header_id, bus)?;
-                    if bus.was_undo_reverted() {
+                    if bus.undo_reverts() != undo_reverts {
                         page.dirty_mask |= slot_bit;
                         *slot = None;
                         return Ok(None);
@@ -877,11 +880,12 @@ impl DescriptorPoolCache {
             page.dirty_mask &= !slot_bit;
         }
         if slot.is_none() {
+            let undo_reverts = bus.undo_reverts();
             let words = match fresh_words {
                 Some(w) => w,
                 None => read_descriptor_words(pool, header_id, bus)?,
             };
-            if bus.was_undo_reverted() {
+            if bus.undo_reverts() != undo_reverts {
                 page.dirty_mask |= slot_bit;
                 *slot = None;
                 return Ok(None);
@@ -1038,6 +1042,55 @@ mod tests {
                         "{seed} {round}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_replayed_read_costs_only_the_descriptors_that_it_read() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
+        use viberden_gpu_core::maxwell::GpuMemoryReader;
+        let pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(VA),
+            limit: u32::try_from(PAGES * PAGE / 32 - 1).unwrap(),
+        };
+        let mut bus = RacingBus::new(11);
+        let mut cache = DescriptorPoolCache::default();
+        let nothing = DirtySsboIndex::default();
+        // A later command wrote to the second page, and this one already read from there.
+        bus.replay_reads_of(PAGE, PAGE);
+        bus.read_gpu(GpuVAddr::new(VA + PAGE as u64), &mut [0; 4])
+            .unwrap();
+        assert_eq!(bus.undo_reverts(), 1);
+        // `true` for a descriptor that the cache answers for.
+        let look = |cache: &mut DescriptorPoolCache, bus: &mut RacingBus, slot, is_sampler| {
+            let global = bus.global_write_epoch().unwrap();
+            let epochs = DescPoolEpochs::capture(global, bus, &nothing, None);
+            if is_sampler {
+                let found = cache.get_sampler(pool, slot, epochs, None, &nothing, bus);
+                found.unwrap().is_some()
+            } else {
+                let found = cache.get_tic_slot_mut(pool, slot, epochs, None, &nothing, bus, None);
+                found.unwrap().is_some()
+            }
+        };
+        let in_second_page = u32::try_from(PAGE / 32).unwrap() + 2;
+        for is_sampler in [true, false] {
+            // Nobody wrote to the first page: the next look reads nothing.
+            assert!(look(&mut cache, &mut bus, 2, is_sampler));
+            let looks = bus.looks();
+            assert!(look(&mut cache, &mut bus, 2, is_sampler));
+            assert_eq!(bus.looks(), looks, "{is_sampler}");
+            // What comes from the journal is good for this command only: every look reads.
+            for _ in 0..2 {
+                let (looks, replays) = (bus.looks(), bus.undo_reverts());
+                // The sampler is made of what was read. The other is left to whoever asked.
+                assert_eq!(
+                    look(&mut cache, &mut bus, in_second_page, is_sampler),
+                    is_sampler
+                );
+                assert!(bus.looks() > looks, "{is_sampler}");
+                assert!(bus.undo_reverts() > replays, "{is_sampler}");
             }
         }
     }

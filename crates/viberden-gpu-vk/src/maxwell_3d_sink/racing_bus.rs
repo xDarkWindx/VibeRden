@@ -71,6 +71,9 @@ struct Memory {
     is_silent: bool,
     /// How often bytes were read or compared.
     looks: usize,
+    /// The bytes that a read gets from the undo journal, and how many reads did.
+    replayed: (usize, usize),
+    replays: u64,
     is_armed: [bool; PAGES],
     pages: [u64; PAGES],
     regions: [u64; 2],
@@ -211,6 +214,8 @@ impl RacingBus {
             aim: (0, PAGES * PAGE),
             is_silent: false,
             looks: 0,
+            replayed: (0, 0),
+            replays: 0,
             is_armed: [false; PAGES],
             pages: [1; PAGES],
             regions: [1; 2],
@@ -283,6 +288,12 @@ impl RacingBus {
 
     pub(super) fn looks(&mut self) -> usize {
         self.0.get_mut().looks
+    }
+
+    /// From now on a read of any of these bytes gets them from the undo journal: a later command
+    /// already wrote there. None with a `len` of 0.
+    pub(super) fn replay_reads_of(&mut self, start: usize, len: usize) {
+        self.0.get_mut().replayed = (start, len);
     }
 
     /// A write that is told of everywhere before anybody asks.
@@ -358,6 +369,10 @@ impl GpuMemoryReader for RacingBus {
             let len = ByteLen::new(dst.len() as u64);
             return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
         }
+        let (replayed, replayed_len) = memory.replayed;
+        if at < replayed + replayed_len && replayed < at + dst.len() {
+            memory.replays += 1;
+        }
         // The guest writes in the middle of long reads, too.
         for (part, bytes) in dst.chunks_mut(PAGE).enumerate() {
             let at = at + part * PAGE;
@@ -374,6 +389,10 @@ impl GpuMemoryBus for RacingBus {
 
     fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
         Ok(())
+    }
+
+    fn undo_reverts(&self) -> u64 {
+        self.0.borrow().replays
     }
 
     fn gpu_ticks(&self) -> u64 {

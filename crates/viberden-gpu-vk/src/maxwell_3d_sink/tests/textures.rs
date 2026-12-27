@@ -506,6 +506,91 @@ fn fetch_maxwell_textures_2d_resolves_explicit_bindless_cbuf_bank() {
 }
 
 #[test]
+fn a_replayed_read_costs_only_the_texture_that_it_read() {
+    use super::super::bindless_heap::BatchTexPrepare;
+    use super::super::texture_cache::TextureDecodeCache;
+    /// Counts the reads that the undo journal corrected, as the bus of `ImageStage` does.
+    struct ReplayBus {
+        inner: SparseBus,
+        replays_reads: bool,
+        replays: u64,
+    }
+    impl GpuMemoryReader for ReplayBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            self.replays += u64::from(self.replays_reads);
+            self.inner.read_gpu(gpu_va, dst)
+        }
+    }
+    impl GpuMemoryBus for ReplayBus {
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            self.inner.write_gpu(gpu_va, src)
+        }
+        fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+            self.inner.increment_syncpoint(id)
+        }
+        fn gpu_ticks(&self) -> u64 {
+            self.inner.gpu_ticks()
+        }
+        fn undo_reverts(&self) -> u64 {
+            self.replays
+        }
+    }
+
+    let tex_va = 0x0040_0000u64;
+    let mut raw_pixels = vec![0u8; 64];
+    raw_pixels[0..4].copy_from_slice(&[10, 20, 30, 255]);
+    // Something else that this command read was corrected already.
+    let mut bus = ReplayBus {
+        inner: SparseBus::default(),
+        replays_reads: false,
+        replays: 3,
+    };
+    bus.inner.write_bytes(tex_va, &raw_pixels);
+    let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
+    let tic = TicDescriptor::decode(header_words).unwrap();
+    let mut cache = TextureDecodeCache::default();
+    let mut scratch = DrawScratchBuffers::default();
+    let mut look = |cache: &mut TextureDecodeCache, bus: &mut ReplayBus| {
+        let decoded = cache.get_or_decode(&tic, header_words, bus, &mut scratch);
+        (decoded.unwrap().pixels[0], cache.misses, cache.hits)
+    };
+
+    // The bytes of the texture were not: it is kept as ever.
+    assert_eq!(look(&mut cache, &mut bus), (10, 1, 0));
+    assert_eq!(look(&mut cache, &mut bus), (10, 1, 1));
+
+    // Bytes from the journal are those of this command only. They neither find the texture that
+    // is kept nor take its place, even where they are the same.
+    bus.replays_reads = true;
+    assert_eq!(look(&mut cache, &mut bus), (10, 2, 1));
+    raw_pixels[0] = 200;
+    bus.inner.write_bytes(tex_va, &raw_pixels);
+    assert_eq!(look(&mut cache, &mut bus), (200, 3, 1));
+
+    // Once the later write is behind, what is read is what is there.
+    bus.replays_reads = false;
+    assert_eq!(look(&mut cache, &mut bus), (200, 4, 1));
+    assert_eq!(look(&mut cache, &mut bus), (200, 4, 2));
+
+    // The same for those that are decoded many at a time.
+    let mut batch = |bus: &mut ReplayBus| {
+        let prepared = cache.prepare_batch_decode(&tic, header_words, bus, false);
+        match prepared.unwrap() {
+            BatchTexPrepare::Hit(decoded) => Some(decoded.pixels[0]),
+            BatchTexPrepare::Pending(_) => Some(0),
+            BatchTexPrepare::Uncacheable => None,
+        }
+    };
+    assert_eq!(batch(&mut bus), Some(200));
+    bus.replays_reads = true;
+    assert_eq!(batch(&mut bus), None);
+    bus.replays_reads = false;
+    raw_pixels[0] = 90;
+    bus.inner.write_bytes(tex_va, &raw_pixels);
+    assert_eq!(batch(&mut bus), Some(0));
+}
+
+#[test]
 fn w26a1_astc_4k_budget_and_texture_decode_cache_coherency() {
     use super::super::texture_cache::TextureDecodeCache;
     use super::super::tic::{MAX_ASTC_DECODED_SURFACE_BYTES, check_astc_decoded_limit};

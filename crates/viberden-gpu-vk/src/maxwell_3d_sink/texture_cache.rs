@@ -1441,10 +1441,9 @@ impl TextureDecodeCache {
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        if allow_resident_fast_path
-            && !bus.was_undo_reverted()
-            && let Some(decoded) = self.find_watched(&key, seq, bus)
-        {
+        // Only what this texture reads counts: the watch answers for its own pages.
+        let undo_reverts = bus.undo_reverts();
+        if allow_resident_fast_path && let Some(decoded) = self.find_watched(&key, seq, bus) {
             return Ok(decoded);
         }
         if let Some(footprint) = compute_tic_cache_footprint(tic)
@@ -1464,9 +1463,8 @@ impl TextureDecodeCache {
                     watch,
                     written,
                 };
-                if !bus.was_undo_reverted()
-                    && let Some(decoded) = self.find_same_bytes(&mut read)
-                {
+                let replayed = bus.undo_reverts() != undo_reverts;
+                if !replayed && let Some(decoded) = self.find_same_bytes(&mut read) {
                     return Ok(decoded);
                 }
                 let base = tic.address.get();
@@ -1481,7 +1479,7 @@ impl TextureDecodeCache {
                     &mut |va, dst| read_from_snapshot(base, raw_guest, va, dst),
                 )?;
                 self.misses = self.misses.saturating_add(1);
-                if !bus.was_undo_reverted() {
+                if !replayed {
                     self.insert_entry(read, &mut decoded);
                 }
                 return Ok(decoded);
@@ -1536,10 +1534,9 @@ impl TextureDecodeCache {
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        if !force_no_fast_path
-            && !bus.was_undo_reverted()
-            && let Some(decoded) = self.find_watched(&key, seq, bus)
-        {
+        // Only what this texture reads counts: the watch answers for its own pages.
+        let undo_reverts = bus.undo_reverts();
+        if !force_no_fast_path && let Some(decoded) = self.find_watched(&key, seq, bus) {
             return Ok(BatchTexPrepare::Hit(decoded));
         }
         let Some(footprint) = compute_tic_cache_footprint(tic) else {
@@ -1559,7 +1556,7 @@ impl TextureDecodeCache {
         } else {
             bus.read_gpu(tic.address, &mut raw_guest)?;
         }
-        if bus.was_undo_reverted() {
+        if bus.undo_reverts() != undo_reverts {
             return Ok(BatchTexPrepare::Uncacheable);
         }
         let mut read = TextureRead {

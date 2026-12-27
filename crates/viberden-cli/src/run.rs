@@ -8488,10 +8488,15 @@ struct ImageGpuMemoryBus<'a, 'h, 'g> {
     inner: CliGpuMemoryBus<'a, 'h, 'g>,
     undo_journal: &'a viberden_gpu_vk::UndoJournal,
     current_op_seq: u64,
-    undo_reverted: std::cell::Cell<bool>,
+    undo_reverts: std::cell::Cell<u64>,
 }
 
 impl ImageGpuMemoryBus<'_, '_, '_> {
+    fn note_undo_revert(&self) {
+        self.undo_reverts
+            .set(self.undo_reverts.get().saturating_add(1));
+    }
+
     fn replay_undo_for_gpu_slice(&self, gpu_va: GpuVAddr, dst: &mut [u8]) {
         if dst.is_empty() || self.undo_journal.is_empty() {
             return;
@@ -8515,7 +8520,7 @@ impl ImageGpuMemoryBus<'_, '_, '_> {
                     .undo_journal
                     .apply_undo_after(self.current_op_seq, pa, slice)
             {
-                self.undo_reverted.set(true);
+                self.note_undo_revert();
             }
             off = end;
             if off >= dst.len() {
@@ -8701,7 +8706,7 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
             .undo_journal
             .apply_undo_after(self.current_op_seq, phys, dst)
         {
-            self.undo_reverted.set(true);
+            self.note_undo_revert();
         }
         true
     }
@@ -8721,7 +8726,7 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
             .undo_journal
             .apply_undo_after(self.current_op_seq, phys, dst)
         {
-            self.undo_reverted.set(true);
+            self.note_undo_revert();
         }
         true
     }
@@ -8748,7 +8753,7 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
                 .undo_journal
                 .overlaps_after(self.current_op_seq, &ranges)
             {
-                self.undo_reverted.set(true);
+                self.note_undo_revert();
                 return Ok(None);
             }
         }
@@ -8925,16 +8930,8 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
             .land_gpu_image_producer_ranges(image_id, writes, still_current)
     }
 
-    fn was_undo_reverted(&self) -> bool {
-        self.undo_reverted.get()
-    }
-
-    fn clear_undo_reverted(&mut self) {
-        self.undo_reverted.set(false);
-    }
-
-    fn take_undo_reverted(&mut self) -> bool {
-        self.undo_reverted.replace(false)
+    fn undo_reverts(&self) -> u64 {
+        self.undo_reverts.get()
     }
 }
 
@@ -10446,7 +10443,7 @@ impl AsyncGpuPipelineBackend {
                                     },
                                     undo_journal: &img_undo,
                                     current_op_seq: $op_seq,
-                                    undo_reverted: std::cell::Cell::new(false),
+                                    undo_reverts: std::cell::Cell::new(0),
                                 };
                                 let r = $body;
                                 if img_submit_gate.has_waiting_access() {

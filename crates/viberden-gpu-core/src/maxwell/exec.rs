@@ -839,23 +839,14 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         Ok(true)
     }
 
-    /// Returns `true` if any read through this bus since the last clear replayed bytes from the
-    /// `UndoJournal` (`docs/architecture.md` §5.4 Rule 3). Results built from undo-replayed bytes
-    /// are valid only for the current command and must not be cached with an armed page watch.
-    fn was_undo_reverted(&self) -> bool {
-        false
-    }
-
-    /// Clears the sticky undo-reverted flag on this bus.
-    fn clear_undo_reverted(&mut self) {}
-
-    /// Returns and clears the sticky undo-reverted flag on this bus.
-    fn take_undo_reverted(&mut self) -> bool {
-        let was = self.was_undo_reverted();
-        if was {
-            self.clear_undo_reverted();
-        }
-        was
+    /// How many reads through this bus replayed bytes from the `UndoJournal`, or were refused a
+    /// page watch because of it (`docs/architecture.md` §5.4 Rule 3). It only grows.
+    ///
+    /// A result built from undo-replayed bytes is valid only for the current command and must not
+    /// be cached. A cache takes the count before its own reads and compares after them, so a
+    /// replayed read of something else in the same command does not cost it its entry.
+    fn undo_reverts(&self) -> u64 {
+        0
     }
 }
 

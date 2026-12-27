@@ -394,10 +394,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Variante inválida' }
 
 Em cada pasta, `gui.out` amostra o FPS instantâneo da interface. A última linha não é a média da
 rodada. Para A/B, compare o mesmo trecho após o aquecimento, com a mesma resolução da janela,
-rota, saves e estado de cache. Faça pelo menos três rodadas por condição, registre a variação e
-compare os blocos de configuração do `run.log`. Só deve mudar o fator em teste. Argumentos após
-`--` seguem para a CLI filha. Para políticas use, por exemplo, `--policy gpu_residency=verify` antes
-do nome da partida.
+rota, saves e estado de cache. Faça duas duplas alternadas (a terceira só sob suspeita, `AGENTS.md`
+§4), registre a variação e compare os blocos de configuração do `run.log`. Só deve mudar o fator em
+teste. Argumentos após `--` seguem para a CLI filha. Para políticas use, por exemplo,
+`--policy gpu_residency=verify` antes do nome da partida.
 
 **Aceite e descarte.** Exija o mesmo build na GUI e na CLI, `dirty=false`, `benchmark_clean=true`,
 `present_path=win32-swapchain` e a configuração esperada em `[Policy]` e `[Log]`. Confira update,

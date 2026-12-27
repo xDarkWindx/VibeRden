@@ -50,7 +50,8 @@
 - Meta numérica por cena de referência (cauda + `1% low` + quadro), com âncora fixa e orçamento
   por item e acumulado.
 - Teto medido antes de arquitetar; experimento barato e descartável pula harnesses/mutação até
-  provar ganho real; só o que deu resultado é promovido.
+  provar ganho real; só é promovido o que deu resultado ou o que, sendo exato e sem piorar a cena,
+  habilita uma mudança nomeada.
 - O caminho rápido nasce derivado do exato e conferido por `verify`. Onde colidem, entra política.
 - Dados contíguos e arenas onde medido. Contadores de falha/mitigação sempre ligados; medição de
   caminho quente atrás de guarda barata e medida; diagnóstico declara a própria interferência.

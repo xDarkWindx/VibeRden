@@ -251,7 +251,7 @@ com a janela serial de `~5 ms`. O alvo exige também cortar custo total e encurt
 | **0. Contar dependências** | Contadores por quadro no `Back` atual: leituras de dados sobre imagem suja, leituras de imagem sobre SSBO sujo, bytes e faixas de `I2M` e cbuf inline sobre páginas de textura | Esperas previstas entre estágios `< 5/f`. Indício a favor: só `86` pousos em toda a rodada de `~65 s` |
 | **1. Aliviar a `VulkanWorker`** | Tirar dela a comparação e a entrega dos SSBOs lidos de volta (`~2,6 ms/f`), sob a mesma guarda por `WorkSeq` | `VulkanWorker` `≤ 16 ms/f`. Independente da divisão e com risco menor |
 | **2. Separar sem thread** | Partir `VkMaxwell3dSink` em `Dados` e `Imagens`, chamados em sequência | Mesmos pixels e custo do `Back` dentro de `+3%`. Sem isso, a divisão não começa |
-| **3. Ligar a fila** | `ImageOp`, diário e esperas de §5.4, atrás de chave experimental com validade | A/B com `N ≥ 3` em commit limpo: quadro `≤ 27 ms`. Sem ganho, a chave sai e fica só a etapa 2, se ainda valer por si |
+| **3. Ligar a fila** | `ImageOp`, diário e esperas de §5.4, atrás de chave experimental com validade | A/B conforme `AGENTS.md` §4 em commit limpo: quadro `≤ 27 ms`. Sem ganho, a chave sai e fica só a etapa 2, se ainda valer por si |
 | **4. Janela serial** | Descobrir o que o núcleo 0 espera antes do primeiro envio do quadro | Medida que confirme ou derrube a hipótese acima |
 
 **O que derruba este desenho:** esperas `Dados → Imagens` frequentes na etapa 0; `Dados` acima de

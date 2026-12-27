@@ -140,6 +140,9 @@ atraso desnecessários.
 - **Experimentos e promoção:**
   - Experimento barato e descartável em branch própria pula mutação/revisão até provar ganho real;
     sem ganho, apaga a branch.
+  - **Exceção, a mudança que habilita outras:** fica mesmo com FPS neutro se for exata, não piorar a
+    cena medida e disser por escrito o que habilita e o que espera. Fica guardada na `exp/` ou é
+    promovida com os mesmos testes, mutação e revisão.
   - Toda chave experimental entra na lista versionada com **data de validade cobrada por teste** —
     ou vira política formal na promoção, ou é apagada.
   - **Padrão relaxado só muda com A/B registrado** (duas duplas alternadas após o aquecimento, ruído

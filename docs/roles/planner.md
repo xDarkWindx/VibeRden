@@ -18,8 +18,9 @@ Leia junto com [`AGENTS.md`](../../AGENTS.md), [`PRINCIPLES.md`](../../PRINCIPLE
 
 - **Experimento descartável (`exp/<nome>`):** vive em **branch própria** (nunca polui `dev`).
   Implementação mínima + chave experimental com data de validade → testa/mede no alvo. Sem ganho
-  real → apaga a branch. Só entra na `dev` na **promoção** (política formal com `exact`, `verify`,
-  `cargo test`, `cargo-mutants`, revisão e A/B registrado).
+  real → apaga a branch, salvo a mudança que habilita outras (`AGENTS.md` §4). Só entra na `dev` na
+  **promoção** (política formal com `exact`, `verify`, `cargo test`, `cargo-mutants`, revisão e A/B
+  registrado).
 - **Fundação / contrato (rodada única):** teto medido antes quando for desempenho; rascunho curto
   em `docs/tasks/<item>.md` (problema verificado, mecanismo, dono/thread/lifetime, não muda,
   testes/medidas, pare se) → 1 revisão → fechamento sobrescrevendo o rascunho. Anti-pingue-pongue:

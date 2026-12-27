@@ -2323,7 +2323,8 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   mesma sessão (`Quiescent` recusa voltar a modo relaxado). Nunca promove para modo relaxado
   automaticamente.
 - **Chave temporária (experimento):** marcada como `experimental` ou env descartável com prazo;
-  ou vira política formal após provar ganho e passar em testes/mutação, ou é apagada.
+  ou vira política formal após provar ganho (ou habilitar outra mudança, `AGENTS.md` §4) e passar em
+  testes/mutação, ou é apagada.
   **O prazo é cobrado por teste, não por promessa:** toda chave experimental é uma linha numa
   lista com data de validade, e um teste quebra quando ela vence. No `Vibeden`, de 14 chaves de
   experimento abertas entre 29/11 e 01/12, 11 ainda aparecem em `src/` em 09/12, uma delas com
@@ -2548,7 +2549,7 @@ regra de conduta de agente pertence a `AGENTS.md`. *Grau: os hashes foram confer
 | Harness verde e jogo travado: uma peça entrou com 800+ casos e 42 mutantes mortos, e o FE pendurou na carga por uma busca quadrática (`f30b7932` → `31cb5ab2`) | Nada vira padrão sem replay de trace real; a fila "aguardando validação no alvo" tem teto. **Onde os traces reais rodam é decisão pendente (`docs/status.md`, D4).** |
 | "Verde" sem definição: suíte parcial, falha antiga tolerada, check atrás de pipe perdendo o status, relato não conferido no painel (`Vibeden/docs/status.md:31`) | Um único comando define verde: sai ≠ 0 em qualquer falha e imprime contagens. Check quebrado é consertado ou apagado no mesmo dia. |
 | Versão que mentia e build misto: `-dirty` só no configure (`3f34a7c`), dois MSVC entre os PCs, Ninja sem rastrear headers | `build.rs` reavalia `-dirty` a cada build e o wrapper `xtask` do `rustc` confirma flags efetivos do binário (§10.2); o cabeçalho do log traz versão do `rustc` e do compilador C++; a ponte `dynarmic` declara `rerun-if-changed`; `benchmark_valid = false` com árvore suja ou build avulso. |
-| Âncora frouxa: jogos "a fixar", hash de âncora que não resolve, decisão por 1 rodada, ruído de ~5% não declarado | Âncora é dado versionado: trace, máquina, build alcançável do `main`, N ≥ 3 e ruído. A ferramenta de medida recusa comparar máquina ou configuração diferentes. |
+| Âncora frouxa: jogos "a fixar", hash de âncora que não resolve, decisão por 1 rodada, ruído de ~5% não declarado | Âncora é dado versionado: trace, máquina, build alcançável do `main`, rodadas conforme `AGENTS.md` §4 e ruído. A ferramenta de medida recusa comparar máquina ou configuração diferentes. |
 | Jogo de referência 10 dias sem rodar; a quebra do Bananza custou 4 hipóteses (JIT, flag, 17 políticas, LTCG) e era configuração (`ea12da23`, `3cf42171`) | Todos os traces de referência rodam a cada promoção; o primeiro passo de qualquer regressão é o diff do bloco fixo de configuração entre o log bom e o ruim. |
 | Commits com 5–8 efeitos e até +4.313 linhas (`5531e8c5`, `f334540b`, `d45aa989`); o pânico do Ocarina só foi isolado porque existia chave por otimização (`56a4d2dc`) | 1 efeito por commit; toda otimização — CPU **e GPU** — nasce desligável por nome; `git bisect run` sobre replay de trace. |
 | Experimento isento de testes morando na branch de integração quebrou a verificação alheia por 3 dias (`6fc7c346`) | Experimento vive em branch própria; na integração o comando único continua verde. |
@@ -2607,8 +2608,8 @@ com o trabalho que as satisfez até o present. Medir o caminho crítico sem soma
 sobrepostos entre threads nem subtrair relógios de CPU e GPU sem calibração. Sem evidência
 suficiente, declarar o trecho desconhecido. Registrar por cena bytes reenviados, lidos de
 volta e aposentados, pico residente, misses por motivo, custo por draw, p95/p99 e 1% low.
-Uma queda local de barreiras ou misses só justifica promoção com ganho acima do ruído e
-imagem validada nas duas famílias de GPU.
+Uma queda local de barreiras ou misses só justifica promoção com ganho acima do ruído, ou por
+habilitar outra mudança (`AGENTS.md` §4), e com imagem validada nas duas famílias de GPU.
 
 **Validação em 8 GB (§7.4.2).** Em dois logs de FE no Vibeden `8f45ec8666` (uma execução
 por configuração, 15.282 MiB informados pelo log), o último uso amostrado passou

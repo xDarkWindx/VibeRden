@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sampling profiler for a running viberden-cli (Windows x64, no driver, no administrator rights).
 
-    python tools/windows/sample_profile.py <pid> --seconds 10 [--threads 2] [--callers 12 | --tree 1]
+    python tools/windows/sample_profile.py <pid> --seconds 10 [--threads 2 | --name gpu-back] [--callers 12 | --tree 1]
 
 Suspends the busiest threads of the process a few hundred times per second and reports where each one
 was, by symbol. `<jit code>` is translated guest code; `<module>` is a module without symbols. For
@@ -45,6 +45,9 @@ KERNEL.GetThreadContext.argtypes = [W.HANDLE, C.c_void_p]
 KERNEL.GetThreadTimes.argtypes = [W.HANDLE] + [C.c_void_p] * 4
 KERNEL.ReadProcessMemory.argtypes = [W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_t, C.c_void_p]
 KERNEL.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, C.c_wchar_p, C.c_void_p]
+KERNEL.GetThreadDescription.argtypes = [W.HANDLE, C.c_void_p]
+KERNEL.GetThreadDescription.restype = C.c_long
+KERNEL.LocalFree.argtypes = [C.c_void_p]
 HELP.SymInitializeW.argtypes = [W.HANDLE, C.c_wchar_p, W.BOOL]
 HELP.SymFromAddr.argtypes = [W.HANDLE, C.c_uint64, C.c_void_p, C.c_void_p]
 HELP.SymGetLineFromAddr64.argtypes = [W.HANDLE, C.c_uint64, C.c_void_p, C.c_void_p]
@@ -166,6 +169,16 @@ def thread_ids(pid):
     return found
 
 
+def thread_name(handle):
+    """Name the thread gave itself (`SetThreadDescription`), or an empty string."""
+    text = C.c_void_p()
+    if KERNEL.GetThreadDescription(handle, C.byref(text)) < 0 or not text.value:
+        return ""
+    name = C.wstring_at(text.value)
+    KERNEL.LocalFree(text)
+    return name
+
+
 def cpu_ms(handle):
     times = [C.c_uint64() for _ in range(4)]
     if not KERNEL.GetThreadTimes(handle, *[C.byref(t) for t in times]):
@@ -216,6 +229,7 @@ def main():
     parser.add_argument("pid", type=int)
     parser.add_argument("--seconds", type=float, default=10)
     parser.add_argument("--threads", type=int, default=1, help="how many of the busiest threads")
+    parser.add_argument("--name", action="append", help="sample the threads with this text in their name instead")
     parser.add_argument("--callers", type=int, default=0, help="callers to list for each symbol")
     parser.add_argument("--tree", type=float, help="show the calls with this percentage or more")
     parser.add_argument("--top", type=int, default=20, help="symbols to list for each thread")
@@ -231,7 +245,13 @@ def main():
     before = {t: cpu_ms(h) for t, h in handles.items()}
     time.sleep(1)
     load = sorted(((cpu_ms(h) - before[t], t) for t, h in handles.items()), reverse=True)
-    targets = load[: args.threads]
+    names = {t: thread_name(h) for t, h in handles.items()}
+    if args.name:
+        targets = [(busy, t) for busy, t in load if any(part in names[t] for part in args.name)]
+        if not targets:
+            parser.error(f"no thread named like {args.name}: {sorted(set(names.values()))}")
+    else:
+        targets = load[: args.threads]
     symbols = Symbols(process, args.symbols)
 
     raw = C.create_string_buffer(CONTEXT_BYTES + 16)
@@ -277,7 +297,7 @@ def main():
 
     for busy, tid in targets:
         total = max(1, sum(hits[tid].values()))
-        print(f"thread {tid}: {busy / 10:.0f}% of a core, {total} samples")
+        print(f"thread {tid} {names[tid]}: {busy / 10:.0f}% of a core, {total} samples")
         if args.tree:
             print("  total   own")
             calls[tid].show(total, args.tree)

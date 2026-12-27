@@ -4646,7 +4646,7 @@ mod joined_window_tests {
         mapping: u64,
         surfaces: Arc<DirtySurfaceIndex>,
         /// Where a surface was drawn, and with what. Reading any of it brings all of it to memory.
-        owed: Option<(Range<u64>, u8)>,
+        owed: Vec<(Range<u64>, u8)>,
         /// How often that happened.
         landings: u32,
         can_arm: bool,
@@ -4660,7 +4660,7 @@ mod joined_window_tests {
                 split_at: None,
                 mapping: 1,
                 surfaces: Arc::default(),
-                owed: None,
+                owed: Vec::new(),
                 landings: 0,
                 can_arm: true,
                 reads: 0,
@@ -4670,14 +4670,13 @@ mod joined_window_tests {
         fn draw(&mut self, place: Range<u64>, value: u8) {
             let range = (VA + place.start, place.end - place.start);
             self.surfaces.pre_mark(1, Arc::from([range]));
-            self.owed = Some((place, value));
+            self.owed.push((place, value));
         }
 
         fn owes(&self, gpu_va: GpuVAddr, len: u64) -> bool {
             let start = gpu_va.get() - VA;
-            let is_read =
-                |(place, _): &(Range<u64>, u8)| start < place.end && place.start < start + len;
-            self.owed.as_ref().is_some_and(is_read)
+            let is_read = |place: &Range<u64>| start < place.end && place.start < start + len;
+            self.owed.iter().any(|(place, _)| is_read(place))
         }
 
         /// Binds a buffer that the guest declared, or one without a size.
@@ -4714,12 +4713,15 @@ mod joined_window_tests {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let off = usize::try_from(gpu_va.get() - VA).unwrap();
             self.reads += 1;
-            if self.owes(gpu_va, dst.len() as u64)
-                && let Some((place, value)) = self.owed.take()
-            {
-                let place =
-                    usize::try_from(place.start).unwrap()..usize::try_from(place.end).unwrap();
-                self.ram[place].fill(value);
+            if self.owes(gpu_va, dst.len() as u64) {
+                let read = gpu_va.get() - VA..gpu_va.get() - VA + dst.len() as u64;
+                let is_read = |(place, _): &mut (Range<u64>, u8)| {
+                    read.start < place.end && place.start < read.end
+                };
+                for (place, value) in self.owed.extract_if(.., is_read) {
+                    let at = |at: u64| usize::try_from(at).unwrap();
+                    self.ram[at(place.start)..at(place.end)].fill(value);
+                }
                 self.surfaces.cancel_pre_mark(1);
                 self.landings += 1;
             }
@@ -5197,6 +5199,18 @@ mod joined_window_tests {
             assert!(cache.entries[&VA].host_cached);
             assert_eq!(bus.landings, 1);
         }
+    }
+
+    /// What was drawn last is not in the index before the Image stage gets there.
+    #[test]
+    fn a_window_that_grew_over_newer_drawn_memory_is_read_and_not_tried_again() {
+        let mut bus = FlatBus::new(4);
+        bus.draw(0..2 * MIB, 7);
+        bus.owed.push((3 * MIB..3 * MIB + 0x1000, 9));
+        let mut cache = SsboContentCache::default();
+        let (written, len) = bus.bind(&mut cache, (0x1000, Some(MIB)), true);
+        assert_eq!((written, len), (0, 4 * MIB - 0x1000));
+        assert_eq!((windows(&cache).len(), bus.landings, bus.reads), (0, 2, 2));
     }
 
     #[test]

@@ -13,8 +13,8 @@ use super::dirty_ssbo::DirtySsboIndex;
 use super::left_out::{LeftOutPages, bytes_of, is_asked};
 use super::ranges::{effective_mapping_epochs, find_dirty_pages_in_regions};
 use super::ssbos::{
-    SsboBytes, probe_contiguous_mapped_len, probe_contiguous_mapped_ssbo_fallback,
-    probe_ssbo_aligned_start, ssbo_tail_extended,
+    SsboBytes, WindowEnd, probe_contiguous_mapped_len, probe_contiguous_mapped_ssbo_fallback,
+    probe_ssbo_aligned_start,
 };
 use super::texture_cache::{ArmedRegionEpochs, WritesSeen};
 use crate::cache_budget::{CacheBudget, collect_lru};
@@ -52,6 +52,9 @@ const SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS: u16 = 1024;
 const SSBO_LOOKUP_CACHE_SLOTS: usize = 256;
 const SSBO_LOOKUP_CACHE_MASK: usize = SSBO_LOOKUP_CACHE_SLOTS - 1;
 
+/// Covers no binding.
+const NO_WINDOW: (u64, u64, WindowEnd) = (0, 0, WindowEnd::Unmapped);
+
 #[inline]
 fn lookup_cache_idx(aligned_base: u64) -> usize {
     usize::try_from((aligned_base >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56).unwrap_or(0)
@@ -60,11 +63,10 @@ fn lookup_cache_idx(aligned_base: u64) -> usize {
 
 #[inline]
 fn covering_entry_matches(
-    entry_base: u64,
-    entry_len: u64,
-    cap_hit: bool,
+    (entry_base, entry_len, end): (u64, u64, WindowEnd),
     aligned_base: u64,
     min_aligned: u64,
+    wanted: u64,
     align: u64,
 ) -> bool {
     if entry_len == 0 || aligned_base < entry_base {
@@ -77,10 +79,10 @@ fn covering_entry_matches(
     let Some(avail) = entry_len.checked_sub(rel_off) else {
         return false;
     };
-    if avail < min_aligned {
+    if avail < min_aligned || (avail < wanted && end != WindowEnd::Unmapped) {
         return false;
     }
-    !(cap_hit
+    !(end.is_cap()
         && entry_len >= MAX_SSBO_BIND_RANGE
         && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2))
 }
@@ -254,10 +256,10 @@ pub(crate) struct SsboContentCache {
     pub(super) scratch_phys_runs: Vec<(u64, u64)>,
     pub(super) scratch_hot_dirty: Vec<usize>,
     pub(super) scratch_hot_sub_dirty: Vec<usize>,
-    /// L0 last-hit window `(entry_base, entry_len, cap_hit)` and O(1) direct-mapped lookup cache
-    /// `(entry_base, entry_len, cap_hit, clear_gen)` checked before `BTreeMap::range`.
-    pub(super) last_entry: (u64, u64, bool),
-    pub(super) lookup_cache: Box<[(u64, u64, bool, u32)]>,
+    /// L0 last-hit window `(entry_base, entry_len, end)` and O(1) direct-mapped lookup cache
+    /// `(entry_base, entry_len, end, clear_gen)` checked before `BTreeMap::range`.
+    pub(super) last_entry: (u64, u64, WindowEnd),
+    pub(super) lookup_cache: Box<[(u64, u64, WindowEnd, u32)]>,
     pub(super) lookup_clear_gen: u32,
     /// 2 KiB (16,384-bit, 2-hash) L1-resident bloom filter of physical 4 KiB pages currently in
     /// `hot_pages` across all entries, used to ignore unrelated `InlineCbufBatch` writes in O(1).
@@ -284,7 +286,7 @@ pub(crate) struct SsboContentCache {
 struct JoinedWindow {
     base: u64,
     len: u64,
-    cap_hit: bool,
+    end: WindowEnd,
     host_cached: bool,
     members: Vec<u64>,
 }
@@ -309,6 +311,12 @@ impl BindingReach {
         Self { needed, end }
     }
 
+    /// The bytes that a window should have for it, as far as memory is mapped.
+    fn wanted(self) -> u64 {
+        let end = self.end.unwrap_or(0).min(MAX_SSBO_BIND_RANGE);
+        end.max(self.needed).saturating_add(3) & !3
+    }
+
     /// The bytes that it may use at `offset` of a buffer of `len` bytes.
     fn within(self, offset: usize, len: usize) -> Range<usize> {
         let end = self.end.map(|end| end.max(self.needed));
@@ -320,7 +328,7 @@ impl BindingReach {
 pub(super) struct SsboContentEntry {
     byte_len: usize,
     bytes: Option<Arc<Vec<u8>>>,
-    cap_hit: bool,
+    end: WindowEnd,
     pub(super) content_id: u64,
     host_cached: bool,
     pub(super) gpu_dirty: bool,
@@ -424,7 +432,7 @@ impl SsboContentEntry {
             entry_len: u64::try_from(self.byte_len).unwrap_or(0),
             gmmu_gen: self.gmmu_mapping_gen,
             host_epoch: self.host_mapping_epoch,
-            cap_hit: self.cap_hit,
+            cap_hit: self.end.is_cap(),
             armed_invalidation_epoch: self.armed_invalidation_epoch,
             has_hot_pages: has_hot,
             page_stamps: stamps,
@@ -639,8 +647,9 @@ impl Default for SsboContentCache {
             scratch_phys_runs: Vec::new(),
             scratch_hot_dirty: Vec::new(),
             scratch_hot_sub_dirty: Vec::new(),
-            last_entry: (0, 0, false),
-            lookup_cache: vec![(0, 0, false, 0); SSBO_LOOKUP_CACHE_SLOTS].into_boxed_slice(),
+            last_entry: NO_WINDOW,
+            lookup_cache: vec![(0, 0, WindowEnd::Unmapped, 0); SSBO_LOOKUP_CACHE_SLOTS]
+                .into_boxed_slice(),
             lookup_clear_gen: 1,
             hot_pages_bloom: Box::new([0; SSBO_HOT_BLOOM_WORDS]),
             any_hot_pages: false,
@@ -969,21 +978,21 @@ impl SsboContentCache {
     }
 
     #[inline]
-    fn record_lookup(&mut self, aligned_base: u64, base: u64, byte_len: u64, cap_hit: bool) {
-        self.last_entry = (base, byte_len, cap_hit);
+    fn record_lookup(&mut self, aligned_base: u64, (base, byte_len, end): (u64, u64, WindowEnd)) {
+        self.last_entry = (base, byte_len, end);
         let idx = lookup_cache_idx(aligned_base);
         if let Some(slot) = self.lookup_cache.get_mut(idx) {
-            *slot = (base, byte_len, cap_hit, self.lookup_clear_gen);
+            *slot = (base, byte_len, end, self.lookup_clear_gen);
         }
     }
 
     #[inline]
     fn invalidate_lookup(&mut self) {
-        self.last_entry = (0, 0, false);
+        self.last_entry = NO_WINDOW;
         self.lookup_clear_gen = self.lookup_clear_gen.wrapping_add(1);
         if self.lookup_clear_gen == 0 {
             self.lookup_clear_gen = 1;
-            self.lookup_cache.fill((0, 0, false, 0));
+            self.lookup_cache.fill((0, 0, WindowEnd::Unmapped, 0));
         }
     }
 
@@ -1593,7 +1602,7 @@ impl SsboContentCache {
     /// read never disagree, so they are left alone.
     fn plan_join(
         &self,
-        (base, len, cap_hit): (u64, u64, bool),
+        (base, len, window_end): (u64, u64, WindowEnd),
         writable: bool,
         min_offset_align: u64,
         dirty_surfaces: Option<&DirtySurfaceIndex>,
@@ -1602,7 +1611,7 @@ impl SsboContentCache {
         let align = min_offset_align.max(16);
         let mut start = base;
         let mut end = base.checked_add(len)?;
-        let mut cap_hit = cap_hit;
+        let mut window_end = window_end;
         let mut host_cached = writable;
         let mut members: Vec<u64> = Vec::new();
         loop {
@@ -1620,7 +1629,7 @@ impl SsboContentCache {
                     continue;
                 }
                 if other_end >= end {
-                    cap_hit = entry.cap_hit;
+                    window_end = entry.end;
                 }
                 host_cached |= entry.host_cached;
                 members.push(other);
@@ -1644,7 +1653,7 @@ impl SsboContentCache {
         Some(JoinedWindow {
             base: start,
             len,
-            cap_hit,
+            end: window_end.of_joined(end, bus),
             host_cached,
             members,
         })
@@ -2175,7 +2184,7 @@ impl SsboContentCache {
             if entry.content_id != content_id || rel_end > entry_len_u64 {
                 return None;
             }
-            let (cur_gmmu_opt, cur_host) = if entry.cap_hit {
+            let (cur_gmmu_opt, cur_host) = if entry.end.is_cap() {
                 effective_mapping_epochs(bus)
             } else {
                 (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
@@ -2188,12 +2197,11 @@ impl SsboContentCache {
                         ByteLen::new(entry_len_u64),
                         &entry.page_stamps,
                     )
-                    || (!entry.cap_hit
-                        && ssbo_tail_extended(
-                            entry_base.saturating_add(entry_len_u64),
-                            dirty_surfaces,
-                            bus,
-                        ))
+                    || !entry.end.still_ends(
+                        entry_base.saturating_add(entry_len_u64),
+                        dirty_surfaces,
+                        bus,
+                    )
                 {
                     return None;
                 }
@@ -2333,42 +2341,35 @@ impl SsboContentCache {
         &mut self,
         aligned_base: u64,
         min_aligned: u64,
+        wanted: u64,
         min_offset_align: u64,
     ) -> Option<u64> {
         let align = min_offset_align.max(16);
-        let (lb, ll, lcap) = self.last_entry;
-        if covering_entry_matches(lb, ll, lcap, aligned_base, min_aligned, align) {
-            return Some(lb);
+        let matches =
+            |window| covering_entry_matches(window, aligned_base, min_aligned, wanted, align);
+        if matches(self.last_entry) {
+            return Some(self.last_entry.0);
         }
         let idx = lookup_cache_idx(aligned_base);
-        if let Some(&(cb, cl, ccap, cgen)) = self.lookup_cache.get(idx)
+        if let Some(&(cb, cl, cend, cgen)) = self.lookup_cache.get(idx)
             && cgen == self.lookup_clear_gen
-            && covering_entry_matches(cb, cl, ccap, aligned_base, min_aligned, align)
+            && matches((cb, cl, cend))
         {
-            self.last_entry = (cb, cl, ccap);
+            self.last_entry = (cb, cl, cend);
             return Some(cb);
         }
-        let mut found: Option<(u64, u64, bool)> = None;
+        let mut found: Option<(u64, u64, WindowEnd)> = None;
         for (&entry_base, entry) in self.entries.range(..=aligned_base).rev().take(16) {
             let entry_len = u64::try_from(entry.byte_len).unwrap_or(0);
-            if !covering_entry_matches(
-                entry_base,
-                entry_len,
-                entry.cap_hit,
-                aligned_base,
-                min_aligned,
-                align,
-            ) {
-                continue;
+            let window = (entry_base, entry_len, entry.end);
+            if matches(window) {
+                found = Some(window);
+                break;
             }
-            found = Some((entry_base, entry_len, entry.cap_hit));
-            break;
         }
-        if let Some((entry_base, entry_len, cap_hit)) = found {
-            self.record_lookup(aligned_base, entry_base, entry_len, cap_hit);
-            return Some(entry_base);
-        }
-        None
+        let window = found?;
+        self.record_lookup(aligned_base, window);
+        Some(window.0)
     }
 
     /// Looks up a live GPU-dirty resident SSBO covering `[gpu_va, gpu_va + len)` so a pure-UBO
@@ -2385,7 +2386,7 @@ impl SsboContentCache {
             return None;
         }
         let min_aligned = (len.saturating_add(3)) & !3;
-        let entry_base = self.find_covering_entry_base(gpu_va, min_aligned, 4)?;
+        let entry_base = self.find_covering_entry_base(gpu_va, min_aligned, min_aligned, 4)?;
         let entry = self.entries.get_mut(&entry_base)?;
         if !entry.gpu_dirty {
             return None;
@@ -2398,7 +2399,7 @@ impl SsboContentCache {
         let base = GpuVAddr::new(entry_base);
         let full_len = ByteLen::new(entry_len_u64);
         let ep = bus.bus_epoch_snapshot(false);
-        let (cur_gmmu_opt, cur_host) = if entry.cap_hit {
+        let (cur_gmmu_opt, cur_host) = if entry.end.is_cap() {
             effective_mapping_epochs(bus)
         } else {
             (ep.gmmu_raw, ep.host_raw)
@@ -2436,12 +2437,11 @@ impl SsboContentCache {
             && let Some(cur_gmmu) = cur_gmmu_opt
             && !entry.page_stamps.is_empty()
             && bus.validate_gpu_page_mapping(base, full_len, &entry.page_stamps)
-            && (entry.cap_hit
-                || !ssbo_tail_extended(
-                    entry_base.saturating_add(entry_len_u64),
-                    dirty_surfaces,
-                    bus,
-                ))
+            && entry.end.still_ends(
+                entry_base.saturating_add(entry_len_u64),
+                dirty_surfaces,
+                bus,
+            )
         {
             entry.gmmu_mapping_gen = cur_gmmu;
             entry.host_mapping_epoch = cur_host;
@@ -2553,7 +2553,9 @@ impl SsboContentCache {
         let retain_host_bytes = self.retain_host_bytes;
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
         let mut miss_reason: u8 = 0;
-        let covering = self.find_covering_entry_base(aligned_base, min_aligned, min_offset_align);
+        let wanted = reach.wanted();
+        let covering =
+            self.find_covering_entry_base(aligned_base, min_aligned, wanted, min_offset_align);
         if let Some(entry_base) = covering
             && let Some(entry) = self.entries.get_mut(&entry_base)
         {
@@ -2572,7 +2574,7 @@ impl SsboContentCache {
                 cur_dirty_ssbo_land_gen,
                 maybe_overlays,
             ) = if let Some(ep) = epochs {
-                let (g, h) = if entry.cap_hit {
+                let (g, h) = if entry.end.is_cap() {
                     effective_mapping_epochs(bus)
                 } else {
                     (ep.gmmu_raw, ep.host_raw)
@@ -2587,7 +2589,7 @@ impl SsboContentCache {
                     ep.has_pending_overlays,
                 )
             } else {
-                let (g, h) = if entry.cap_hit {
+                let (g, h) = if entry.end.is_cap() {
                     effective_mapping_epochs(bus)
                 } else {
                     (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
@@ -2627,7 +2629,7 @@ impl SsboContentCache {
                 if let Some(p) = perf {
                     bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                 }
-                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.end.is_cap()));
             }
             let hot_checked_this_submit =
                 entry.hot_pages.is_empty() || entry.hot_checked_submit_seq == self.submit_seq;
@@ -2655,7 +2657,7 @@ impl SsboContentCache {
                 if let Some(p) = perf {
                     bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                 }
-                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.end.is_cap()));
             }
             let mut same_gmmu = cur_gmmu_opt == Some(entry.gmmu_mapping_gen);
             let mut same_host = cur_host == entry.host_mapping_epoch;
@@ -2663,12 +2665,11 @@ impl SsboContentCache {
                 && let Some(cur_gmmu) = cur_gmmu_opt
                 && !entry.page_stamps.is_empty()
                 && bus.validate_gpu_page_mapping(base, len, &entry.page_stamps)
-                && (entry.cap_hit
-                    || !ssbo_tail_extended(
-                        entry_base.saturating_add(entry_len_u64),
-                        dirty_surfaces,
-                        bus,
-                    ))
+                && entry.end.still_ends(
+                    entry_base.saturating_add(entry_len_u64),
+                    dirty_surfaces,
+                    bus,
+                )
             {
                 // Unrelated global GMMU/host mapping change did not affect this SSBO's backing
                 // physical pages or tail boundary: keep the resident VkBuffer and epochs alive.
@@ -2732,7 +2733,7 @@ impl SsboContentCache {
                     if hot_ok {
                         let cid = entry.content_id;
                         entry.last_used = seq;
-                        let cap = entry.cap_hit;
+                        let cap = entry.end.is_cap();
                         self.hits = self.hits.saturating_add(1);
                         if let Some(p) = perf {
                             bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
@@ -2759,7 +2760,7 @@ impl SsboContentCache {
                             .entries
                             .get(&entry_base)
                             .ok_or(GpuExecError::InvalidSurface("ssbo_gpu_dirty_missing"))?;
-                        return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                        return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.end.is_cap()));
                     }
                 }
                 // Latest GPU-written bytes live on the GPU from a deferred compute write:
@@ -2793,7 +2794,7 @@ impl SsboContentCache {
                     .entries
                     .get(&entry_base)
                     .ok_or(GpuExecError::InvalidSurface("ssbo_gpu_dirty_missing"))?;
-                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.end.is_cap()));
             }
             let cur_armed = if epochs.is_some() {
                 cur_armed_fast
@@ -2859,7 +2860,7 @@ impl SsboContentCache {
                             ))
                     });
                 let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                let out_cap = entry.cap_hit;
+                let out_cap = entry.end.is_cap();
                 if need_hot {
                     drop(out_sb);
                     self.refresh_hot_pages_if_needed(entry_base, &asked, dirty_surfaces, bus);
@@ -2931,7 +2932,7 @@ impl SsboContentCache {
                         && !entry.hot_pages.is_empty()
                         && entry.hot_surfaces_checked_submit_seq != self.submit_seq);
                 let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                let out_cap = entry.cap_hit;
+                let out_cap = entry.end.is_cap();
                 if need_hot {
                     drop(out_sb);
                     self.refresh_hot_pages_if_needed(entry_base, &asked, dirty_surfaces, bus);
@@ -3037,7 +3038,7 @@ impl SsboContentCache {
                                 && !entry.hot_pages.is_empty()
                                 && entry.hot_surfaces_checked_submit_seq != self.submit_seq);
                         let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                        let out_cap = entry.cap_hit;
+                        let out_cap = entry.end.is_cap();
                         self.scratch_dirty_pages = dirty_pages;
                         self.scratch_dirty_regs = dirty_regs;
                         self.scratch_dirty_updates = dirty_updates;
@@ -3253,7 +3254,7 @@ impl SsboContentCache {
                                             && entry.hot_surfaces_checked_submit_seq
                                                 != self.submit_seq);
                                     let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                                    let out_cap = entry.cap_hit;
+                                    let out_cap = entry.end.is_cap();
                                     self.scratch_new_stamps = new_stamps;
                                     self.scratch_spans = spans;
                                     self.scratch_dirty_pages = dirty_pages;
@@ -3333,7 +3334,7 @@ impl SsboContentCache {
                                 bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                             }
                             let out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                            let out_cap = entry.cap_hit;
+                            let out_cap = entry.end.is_cap();
                             self.scratch_dirty_pages = dirty_pages;
                             if had_hot {
                                 self.rebuild_hot_pages_bloom();
@@ -3374,7 +3375,7 @@ impl SsboContentCache {
                         bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                     }
                     let out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                    let out_cap = entry.cap_hit;
+                    let out_cap = entry.end.is_cap();
                     self.scratch_dirty_pages = dirty_pages;
                     self.scratch_dirty_regs = dirty_regs;
                     self.scratch_dirty_updates = dirty_updates;
@@ -3404,27 +3405,38 @@ impl SsboContentCache {
         let probe_base = probe_ssbo_aligned_start(
             aligned_base,
             min_aligned,
+            wanted,
             min_offset_align,
             dirty_surfaces,
             bus,
         );
-        let probe_min_bytes = min_bytes.saturating_add(aligned_base.saturating_sub(probe_base));
+        // So has a shorter window that starts there and is replaced.
+        let need_host_cached = need_host_cached
+            || (self.entries.get(&probe_base)).is_some_and(|replaced| replaced.host_cached);
+        let prefix = aligned_base.saturating_sub(probe_base);
+        let probe_min_bytes = min_bytes.saturating_add(prefix);
+        let probe_wanted = wanted.saturating_add(prefix);
         // Discover the mapped extent without copying guest bytes when the bus exposes GMMU ranges,
         // then snapshot epochs/stamps before the single `bus.read_gpu` (`[D3]`).
-        let (len_u64, cap_hit, fallback_bytes) = if let Some((len_u64, cap_hit)) =
-            probe_contiguous_mapped_len(probe_base, probe_min_bytes, dirty_surfaces, bus)?
-        {
-            (len_u64, cap_hit, None)
+        let (len_u64, window_end, fallback_bytes) = if let Some((len_u64, window_end)) =
+            probe_contiguous_mapped_len(
+                probe_base,
+                probe_min_bytes,
+                probe_wanted,
+                dirty_surfaces,
+                bus,
+            )? {
+            (len_u64, window_end, None)
         } else {
             let (probed, cap_hit) =
                 probe_contiguous_mapped_ssbo_fallback(probe_base, probe_min_bytes, bus)?;
             let len_u64 = u64::try_from(probed.len())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-            (len_u64, cap_hit, Some(probed))
+            (len_u64, WindowEnd::at_cap(cap_hit), Some(probed))
         };
         let joined = if fallback_bytes.is_none() {
             self.plan_join(
-                (probe_base, len_u64, cap_hit),
+                (probe_base, len_u64, window_end),
                 need_host_cached,
                 min_offset_align,
                 dirty_surfaces,
@@ -3433,11 +3445,12 @@ impl SsboContentCache {
         } else {
             None
         };
-        let (probe_base, len_u64, cap_hit, need_host_cached) = joined
+        let (probe_base, len_u64, window_end, need_host_cached) = joined
             .as_ref()
-            .map_or((probe_base, len_u64, cap_hit, need_host_cached), |j| {
-                (j.base, j.len, j.cap_hit, j.host_cached)
+            .map_or((probe_base, len_u64, window_end, need_host_cached), |j| {
+                (j.base, j.len, j.end, j.host_cached)
             });
+        let cap_hit = window_end.is_cap();
         let prefix_u64 = aligned_base.saturating_sub(probe_base);
         let base = GpuVAddr::new(probe_base);
         let len = ByteLen::new(len_u64);
@@ -3565,7 +3578,7 @@ impl SsboContentCache {
             SsboContentEntry {
                 byte_len,
                 bytes: entry_bytes,
-                cap_hit,
+                end: window_end,
                 content_id,
                 host_cached: need_host_cached,
                 gpu_dirty: false,
@@ -3600,7 +3613,7 @@ impl SsboContentCache {
                 last_used: seq,
             },
         );
-        self.record_lookup(aligned_base, probe_base, len_u64, cap_hit);
+        self.record_lookup(aligned_base, (probe_base, len_u64, window_end));
         Ok((out_sb, cap_hit))
     }
 }
@@ -3776,7 +3789,7 @@ mod ssbo_fastpath_tests {
         let mut entry = SsboContentEntry {
             byte_len: 0x2000,
             bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
-            cap_hit: false,
+            end: WindowEnd::Unmapped,
             content_id: 7,
             host_cached: false,
             gpu_dirty: false,
@@ -3825,11 +3838,11 @@ mod ssbo_fastpath_tests {
         cache.record_hot_page_bloom(hot_pg);
         entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
         cache.entries.insert(base, entry);
-        cache.record_lookup(base, base, 0x2000, false);
+        cache.record_lookup(base, (base, 0x2000, WindowEnd::Unmapped));
 
         // MRU hit returns covering base immediately.
         assert_eq!(
-            cache.find_covering_entry_base(base + 0x100, 64, 16),
+            cache.find_covering_entry_base(base + 0x100, 64, 64, 16),
             Some(base)
         );
 
@@ -3892,7 +3905,7 @@ mod ssbo_fastpath_tests {
         let mut entry = SsboContentEntry {
             byte_len: 0x2000,
             bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
-            cap_hit: false,
+            end: WindowEnd::Unmapped,
             content_id: 77,
             host_cached: false,
             gpu_dirty: false,
@@ -4019,7 +4032,7 @@ mod ssbo_fastpath_tests {
         let mut entry = SsboContentEntry {
             byte_len: 0x2000,
             bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
-            cap_hit: false,
+            end: WindowEnd::Unmapped,
             content_id: 78,
             host_cached: false,
             gpu_dirty: true,
@@ -4134,7 +4147,7 @@ mod ssbo_fastpath_tests {
         let mut entry = SsboContentEntry {
             byte_len: 0x2000,
             bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
-            cap_hit: false,
+            end: WindowEnd::Unmapped,
             content_id: 42,
             host_cached: false,
             gpu_dirty: false,
@@ -4183,7 +4196,7 @@ mod ssbo_fastpath_tests {
         cache.record_hot_page_bloom(hot_pg);
         entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
         cache.entries.insert(base, entry);
-        cache.record_lookup(base, base, 0x2000, false);
+        cache.record_lookup(base, (base, 0x2000, WindowEnd::Unmapped));
 
         // Unrelated inline cbuf write + unrelated dirty SSBO span bump `global_ep` and `mutation_gen`,
         // but NOT `non_inline_ep`, `armed_ep`, or `inval_gen`.
@@ -4232,7 +4245,7 @@ mod ssbo_fastpath_tests {
         let entry = SsboContentEntry {
             byte_len: 0x2000,
             bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
-            cap_hit: false,
+            end: WindowEnd::Unmapped,
             content_id: 42,
             host_cached: false,
             gpu_dirty: false,
@@ -4280,7 +4293,7 @@ mod ssbo_fastpath_tests {
         };
         cache.record_hot_page_bloom(hot_pg);
         cache.entries.insert(base, entry);
-        cache.record_lookup(base, base, 0x2000, false);
+        cache.record_lookup(base, (base, 0x2000, WindowEnd::Unmapped));
 
         // Initial lookup populates `last_validated_fast`.
         let snap0 = SsboEpochSnapshot::capture(&bus, &dirty);
@@ -4357,7 +4370,7 @@ mod ssbo_fastpath_tests {
         let mut entry = SsboContentEntry {
             byte_len: 0x2000,
             bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
-            cap_hit: false,
+            end: WindowEnd::Unmapped,
             content_id: 42,
             host_cached: false,
             gpu_dirty: false,
@@ -4406,7 +4419,7 @@ mod ssbo_fastpath_tests {
         cache.record_hot_page_bloom(hot_pg);
         entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
         cache.entries.insert(base, entry);
-        cache.record_lookup(base, base, 0x2000, false);
+        cache.record_lookup(base, (base, 0x2000, WindowEnd::Unmapped));
 
         // Initial lookup populates `last_validated_fast`.
         let snap0 = SsboEpochSnapshot::capture(&bus, &dirty);
@@ -4939,6 +4952,185 @@ mod joined_window_tests {
         assert_eq!(windows(&cache), [(0, 16 * MIB)]);
     }
 
+    /// Binds a buffer at `off` that the guest gave `size` bytes and the shader is known to read four
+    /// of. Returns the window that holds it and how much of it the shader can reach.
+    fn bind_declared(
+        cache: &mut SsboContentCache,
+        bus: &mut FlatBus,
+        (off, size): (u64, u64),
+        writable: bool,
+        surfaces: &DirtySurfaceIndex,
+    ) -> (u64, u64) {
+        let reach = BindingReach::declared(4, Some(size));
+        let (bytes, _) = cache
+            .get_or_probe_for_access(VA + off, reach, 256, writable, Some(surfaces), None, bus)
+            .unwrap();
+        (bytes.content_id, bytes.len() as u64)
+    }
+
+    #[test]
+    fn a_window_has_all_that_the_guest_declared_also_where_a_surface_is_drawn() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        surfaces.pre_mark(1, Arc::from([(VA + 0x2000, 0x1000)]));
+        surfaces.pre_mark(2, Arc::from([(VA + 8 * MIB, 0x1000)]));
+        let buffer = (0x1000, 2 * MIB);
+        let _ = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        // The second surface is past the buffer and still ends the window.
+        assert_eq!(windows(&cache), [(0, 8 * MIB)]);
+
+        // One that starts with the last word of the buffer is under it, and one behind it is not.
+        for (drawn_at, end) in [
+            (2 * MIB + 0xFFC, 16 * MIB),
+            (2 * MIB + 0x1000, 2 * MIB + 0x1000),
+        ] {
+            let mut cache = SsboContentCache::default();
+            let surfaces = DirtySurfaceIndex::default();
+            surfaces.pre_mark(1, Arc::from([(VA + drawn_at, 4)]));
+            let _ = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+            assert_eq!(windows(&cache), [(0, end)], "{drawn_at:#x}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_a_surface_cut_is_made_again_for_a_longer_buffer() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        surfaces.pre_mark(1, Arc::from([(VA + MIB, 0x1000)]));
+        let short = bind_beside(&mut cache, &mut bus, 0x1000, &surfaces);
+        assert_eq!(windows(&cache), [(0, MIB)]);
+        let buffer = (0x1000, 2 * MIB);
+        let (long, _) = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_ne!(short, long);
+        assert_eq!(windows(&cache), [(0, 16 * MIB)]);
+        // From then on it serves both.
+        let (again, _) = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_eq!(long, again);
+        assert_eq!(long, bind_beside(&mut cache, &mut bus, 0x1000, &surfaces));
+    }
+
+    #[test]
+    fn a_buffer_declared_past_the_mapped_memory_keeps_its_window() {
+        let mut bus = FlatBus::new(8);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let buffer = (0x1000, 10 * MIB);
+        let first = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_eq!(first.1, 8 * MIB - 0x1000);
+        assert_eq!(
+            first,
+            bind_declared(&mut cache, &mut bus, buffer, true, &surfaces)
+        );
+    }
+
+    #[test]
+    fn a_window_at_the_cap_does_not_shorten_a_buffer_that_starts_late_in_it() {
+        let mut bus = FlatBus::new(40);
+        let surfaces = DirtySurfaceIndex::default();
+        for writable in [false, true] {
+            let mut cache = SsboContentCache::default();
+            let small = (3 * MIB, 0x100);
+            let _ = bind_declared(&mut cache, &mut bus, small, writable, &surfaces);
+            assert_eq!(windows(&cache), [(0, 16 * MIB)]);
+            let large = (3 * MIB, 15 * MIB);
+            let first = bind_declared(&mut cache, &mut bus, large, writable, &surfaces);
+            assert_eq!(first.1, 15 * MIB);
+            // Two buffers that take turns do not take the window from each other.
+            for _ in 0..2 {
+                let misses = cache.misses;
+                let _ = bind_declared(&mut cache, &mut bus, small, writable, &surfaces);
+                let again = bind_declared(&mut cache, &mut bus, large, writable, &surfaces);
+                assert_eq!((again, cache.misses), (first, misses));
+            }
+        }
+    }
+
+    #[test]
+    fn a_buffer_declared_longer_than_a_window_can_be_keeps_its_window() {
+        let mut bus = FlatBus::new(40);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let buffer = (MIB, 20 * MIB);
+        let first = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_eq!(first.1, 16 * MIB);
+        let again = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_eq!((again, cache.misses), (first, 1));
+    }
+
+    #[test]
+    fn a_joined_window_knows_that_no_memory_follows_it_any_more() {
+        // The first window ends at the cap in one case and before a drawn surface in the other.
+        for (mapped, drawn_at, left, buffer) in [
+            (40, None, 16, (3 * MIB, 15 * MIB)),
+            (2, Some(MIB), 1, (0x1000, 2 * MIB)),
+        ] {
+            let mut bus = FlatBus::new(mapped);
+            let mut cache = SsboContentCache::default();
+            let surfaces = DirtySurfaceIndex::default();
+            if let Some(at) = drawn_at {
+                surfaces.pre_mark(1, Arc::from([(VA + at, 0x1000)]));
+            }
+            let _ = bind_beside(&mut cache, &mut bus, buffer.0, &surfaces);
+            assert_eq!(windows(&cache), [(0, left * MIB)]);
+            bus.ram.truncate(usize::try_from(left * MIB).unwrap());
+            bus.mapping += 1;
+            let first = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+            let misses = cache.misses;
+            let again = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+            assert_eq!((again, cache.misses), (first, misses), "{buffer:?}");
+        }
+    }
+
+    #[test]
+    fn a_buffer_gets_the_drawn_memory_that_was_mapped_behind_its_window() {
+        let mut bus = FlatBus::new(8);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let _ = bind_beside(&mut cache, &mut bus, 0x1000, &surfaces);
+        bus.ram.resize(bus.ram.len() * 2, 0);
+        bus.mapping += 1;
+        surfaces.pre_mark(1, Arc::from([(VA + 8 * MIB, 0x1000)]));
+        // One that has enough of the window sees the change first.
+        let _ = bind_beside(&mut cache, &mut bus, 0x1000, &surfaces);
+        assert_eq!(windows(&cache), [(0, 8 * MIB)]);
+        let buffer = (0x1000, 10 * MIB);
+        let (_, len) = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_eq!(len, 16 * MIB - 0x1000);
+    }
+
+    #[test]
+    fn a_window_that_replaces_a_written_one_keeps_a_copy_for_the_host() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        surfaces.pre_mark(1, Arc::from([(VA + MIB, 0x1000)]));
+        let _ = bind_beside(&mut cache, &mut bus, 0x1000, &surfaces);
+        let buffer = (0x1000, 2 * MIB);
+        let _ = bind_declared(&mut cache, &mut bus, buffer, false, &surfaces);
+        assert_eq!(windows(&cache), [(0, 16 * MIB)]);
+        assert!(cache.entries[&VA].host_cached);
+    }
+
+    #[test]
+    fn a_constant_buffer_comes_from_the_window_that_holds_all_of_it() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        surfaces.pre_mark(1, Arc::from([(VA + 5 * MIB, 0x1000)]));
+        let near = (4 * MIB + 0x1000, 0x100);
+        let _ = bind_declared(&mut cache, &mut bus, near, false, &surfaces);
+        let none = DirtySurfaceIndex::default();
+        let (long, _) = bind_declared(&mut cache, &mut bus, (0x1000, 0x100), false, &none);
+        assert_eq!(windows(&cache), [(0, 16 * MIB), (4 * MIB, MIB)]);
+        cache.mark_entry_gpu_dirty(VA, long);
+        cache.invalidate_lookup();
+        let slice =
+            cache.try_get_dirty_resident_ubo_slice(VA + near.0, 2 * MIB, Some(&none), &mut bus);
+        assert_eq!(slice, Some((long, near.0)));
+    }
+
     #[test]
     fn no_join_over_a_surface_that_only_the_gpu_holds() {
         let mut bus = FlatBus::new(40);
@@ -4970,7 +5162,7 @@ mod joined_window_tests {
                 let _ = bind(&mut cache, &mut bus, off * MIB, 16, true);
             }
             assert_eq!(windows(&cache), [(0, 28 * MIB)]);
-            assert!(!cache.entries[&VA].cap_hit);
+            assert!(!cache.entries[&VA].end.is_cap());
         }
     }
 
@@ -6513,26 +6705,29 @@ mod hot_page_tests {
         let mut cache = SsboContentCache::default();
         let base = 0x4000_0000u64;
         let len = 0x4000u64;
-        cache.record_lookup(base, base, len, false);
-        cache.record_lookup(base + 0x2000, base, len, false);
+        cache.record_lookup(base, (base, len, WindowEnd::Unmapped));
+        cache.record_lookup(base + 0x2000, (base, len, WindowEnd::Unmapped));
         // Evicting L0 (`last_entry`) still hits L1 `lookup_cache` for both pages.
-        cache.last_entry = (0, 0, false);
-        assert_eq!(cache.find_covering_entry_base(base, 16, 16), Some(base));
-        cache.last_entry = (0, 0, false);
+        cache.last_entry = NO_WINDOW;
+        assert_eq!(cache.find_covering_entry_base(base, 16, 16, 16), Some(base));
+        cache.last_entry = NO_WINDOW;
         assert_eq!(
-            cache.find_covering_entry_base(base + 0x2000, 16, 16),
+            cache.find_covering_entry_base(base + 0x2000, 16, 16, 16),
             Some(base)
         );
         // Generation bump invalidates ALL pages of the multi-page entry at once.
         cache.invalidate_lookup();
-        assert_eq!(cache.find_covering_entry_base(base, 16, 16), None);
-        assert_eq!(cache.find_covering_entry_base(base + 0x2000, 16, 16), None);
+        assert_eq!(cache.find_covering_entry_base(base, 16, 16, 16), None);
+        assert_eq!(
+            cache.find_covering_entry_base(base + 0x2000, 16, 16, 16),
+            None
+        );
         // Wrap-around at `u32::MAX` resets generation to 1 and clears the table.
         cache.lookup_clear_gen = u32::MAX;
-        cache.record_lookup(base, base, len, false);
+        cache.record_lookup(base, (base, len, WindowEnd::Unmapped));
         cache.invalidate_lookup();
         assert_eq!(cache.lookup_clear_gen, 1);
-        assert_eq!(cache.find_covering_entry_base(base, 16, 16), None);
+        assert_eq!(cache.find_covering_entry_base(base, 16, 16, 16), None);
         assert!(cache.lookup_cache.iter().all(|&(_, _, _, g)| g == 0));
     }
 
@@ -7005,7 +7200,7 @@ mod hot_page_tests {
         let entry = SsboContentEntry {
             byte_len: 0x2000,
             bytes: Some(Arc::new(vec![0u8; 0x2000])),
-            cap_hit: false,
+            end: WindowEnd::Unmapped,
             content_id: cid,
             host_cached: false,
             gpu_dirty: true,
@@ -7180,7 +7375,7 @@ mod hot_page_tests {
         let entry_a = SsboContentEntry {
             byte_len: 0x2000,
             bytes: Some(Arc::new(vec![0x11u8; 0x2000])),
-            cap_hit: false,
+            end: WindowEnd::Unmapped,
             content_id: cid_a,
             host_cached: false,
             gpu_dirty: false,
@@ -7228,7 +7423,7 @@ mod hot_page_tests {
         };
         cache.record_hot_page_bloom(hot_pg);
         cache.entries.insert(va_a, entry_a);
-        cache.record_lookup(va_a, va_a, 0x2000, false);
+        cache.record_lookup(va_a, (va_a, 0x2000, WindowEnd::Unmapped));
 
         // 1) Initial lookup validates Entry A and populates `last_validated_fast`.
         let snap0 = SsboEpochSnapshot::capture(&bus, &dirty);
@@ -7416,7 +7611,7 @@ mod hot_page_tests {
         let entry = SsboContentEntry {
             byte_len: 0x2000,
             bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
-            cap_hit: false,
+            end: WindowEnd::Unmapped,
             content_id: cid,
             host_cached: false,
             gpu_dirty: true,

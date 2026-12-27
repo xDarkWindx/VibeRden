@@ -26,6 +26,53 @@ const PAGE: u64 = 0x1000;
 /// meanwhile. After that, what the draw writes comes back right away, which needs no lasting buffer.
 const SETTLE_PASSES: usize = 8;
 
+/// Why a window ends where it does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum WindowEnd {
+    /// No memory is mapped after it.
+    #[default]
+    Unmapped,
+    /// More memory follows, which a drawn surface had.
+    DrawnSurface,
+    /// It is as long as a window can be, and more memory follows.
+    Cap,
+}
+
+impl WindowEnd {
+    pub(super) const fn at_cap(cap_hit: bool) -> Self {
+        if cap_hit { Self::Cap } else { Self::Unmapped }
+    }
+
+    pub(super) const fn is_cap(self) -> bool {
+        matches!(self, Self::Cap)
+    }
+
+    /// Whether a window that ended at `end` for this reason would do so if it were made now.
+    pub(super) fn still_ends(
+        self,
+        end: u64,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        bus: &dyn GpuMemoryBus,
+    ) -> bool {
+        match self {
+            Self::Cap => true,
+            Self::DrawnSurface => !ssbo_tail_extended(end, dirty_surfaces, bus),
+            // Also memory under a drawn surface makes it another end: a buffer may need it.
+            Self::Unmapped => !ssbo_tail_extended(end, None, bus),
+        }
+    }
+
+    /// The reason for a joined window that ends at `end` with a window that ended there for this
+    /// reason when it was made. What is mapped behind it may be different since.
+    pub(super) fn of_joined(self, end: u64, bus: &dyn GpuMemoryBus) -> Self {
+        match self {
+            _ if !ssbo_tail_extended(end, None, bus) => Self::Unmapped,
+            Self::Unmapped => Self::DrawnSurface,
+            Self::DrawnSurface | Self::Cap => self,
+        }
+    }
+}
+
 /// Whether a window that ends at `end` would be longer if it were made now: whether memory follows
 /// it that is not under a drawn surface.
 ///
@@ -47,12 +94,13 @@ pub(super) fn ssbo_tail_extended(
         && !dirty_surfaces.is_some_and(|d| d.count() > 0 && d.overlaps(&after))
 }
 
-/// Finds a coarse-aligned mapped start VA `<= aligned_base` (up to 4 MiB below, bounded so at
-/// least half of `MAX_SSBO_BIND_RANGE` remains past `aligned_base`) whose prefix
+/// Finds a coarse-aligned mapped start VA `<= aligned_base` (less than 4 MiB below, bounded so
+/// at least `wanted` bytes of a window remain past `aligned_base`) whose prefix
 /// `[probe_base..aligned_base)` is contiguously mapped and free of dirty resident surfaces.
 pub(super) fn probe_ssbo_aligned_start(
     aligned_base: u64,
     min_aligned: u64,
+    wanted: u64,
     min_offset_align: u64,
     dirty_surfaces: Option<&DirtySurfaceIndex>,
     bus: &dyn GpuMemoryBus,
@@ -62,7 +110,7 @@ pub(super) fn probe_ssbo_aligned_start(
     if aligned_base == 0 || min_aligned >= MAX_SSBO_BIND_RANGE / 2 {
         return aligned_base;
     }
-    let max_prefix = (MAX_SSBO_BIND_RANGE / 2).min(MAX_SSBO_BIND_RANGE.saturating_sub(min_aligned));
+    let max_prefix = MAX_SSBO_BIND_RANGE.saturating_sub(min_aligned.max(wanted));
     let min_floor = aligned_base.saturating_sub(max_prefix);
     let floor_base = (aligned_base & !(SSBO_CACHE_ALIGN_DOWN - 1)).max(min_floor);
     // Keep `aligned_base - floor_base` aligned to `align`.
@@ -122,12 +170,16 @@ pub(super) fn probe_ssbo_aligned_start(
 /// Discovers the contiguous mapped SSBO span `[aligned_base, aligned_base + lo)` using only GMMU
 /// physical-range lookups (zero RAM reads, zero dirty-surface landings). Returns `Ok(None)` when
 /// `bus` does not implement `resolve_gpu_physical_ranges` (standalone/unit-test buses).
+///
+/// The span ends before the first drawn surface past `wanted` bytes. One inside them does not end
+/// it: the guest gave the buffer that memory, and what the shader does there would be lost.
 pub(super) fn probe_contiguous_mapped_len(
     aligned_base: u64,
     min_bytes: u64,
+    wanted: u64,
     dirty_surfaces: Option<&DirtySurfaceIndex>,
     bus: &dyn GpuMemoryBus,
-) -> Result<Option<(u64, bool)>, GpuExecError> {
+) -> Result<Option<(u64, WindowEnd)>, GpuExecError> {
     if min_bytes > MAX_SSBO_BIND_RANGE {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_ssbo_exceeds_16mib_cap",
@@ -201,7 +253,7 @@ pub(super) fn probe_contiguous_mapped_len(
         }
     }
 
-    let mut cap_hit = lo == MAX_SSBO_BIND_RANGE
+    let cap_hit = lo == MAX_SSBO_BIND_RANGE
         && aligned_base
             .checked_add(MAX_SSBO_BIND_RANGE)
             .is_some_and(|beyond| {
@@ -211,18 +263,20 @@ pub(super) fn probe_contiguous_mapped_len(
                     && !tmp.is_empty()
             });
 
-    // Stop the speculative greedy tail `[min_aligned..lo)` before any dirty resident surface so
-    // probing a buffer inside a shared GPU heap never forces unrelated dirty RTs to land to RAM.
-    if lo > min_aligned
+    let mut end = WindowEnd::at_cap(cap_hit);
+    // Stop the speculative greedy tail `[kept..lo)` before any dirty resident surface so probing a
+    // buffer inside a shared GPU heap never forces unrelated dirty RTs to land to RAM.
+    let kept = min_aligned.max(wanted.min(lo).saturating_add(3) & !3);
+    if lo > kept
         && let Some(dirty) = dirty_surfaces
         && dirty.count() > 0
-        && let Some(tail_va) = aligned_base.checked_add(min_aligned)
+        && let Some(tail_va) = aligned_base.checked_add(kept)
     {
         tmp.clear();
         if bus
             .resolve_gpu_physical_ranges(
                 GpuVAddr::new(tail_va),
-                ByteLen::new(lo.saturating_sub(min_aligned)),
+                ByteLen::new(lo.saturating_sub(kept)),
                 &mut tmp,
             )
             .is_ok()
@@ -253,12 +307,11 @@ pub(super) fn probe_contiguous_mapped_len(
                 }
             }
             lo = clean.saturating_sub(aligned_base);
-            // Stopped at a dirty resident surface boundary rather than the 16 MiB cap.
-            cap_hit = false;
+            end = WindowEnd::DrawnSurface;
         }
     }
 
-    Ok(Some((lo, cap_hit)))
+    Ok(Some((lo, end)))
 }
 
 #[cfg(test)]
@@ -280,15 +333,18 @@ fn probe_contiguous_mapped_ssbo_with_dirty(
     dirty_surfaces: Option<&DirtySurfaceIndex>,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(Vec<u8>, bool), GpuExecError> {
-    if let Some((lo, cap_hit)) =
-        probe_contiguous_mapped_len(aligned_base, min_bytes, dirty_surfaces, bus)?
+    let wanted = declared
+        .and_then(|len| u64::try_from(len).ok())
+        .unwrap_or(0);
+    if let Some((lo, end)) =
+        probe_contiguous_mapped_len(aligned_base, min_bytes, wanted, dirty_surfaces, bus)?
     {
         let mapped = usize::try_from(lo)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
         let len = declared.map_or(mapped, |declared| declared.min(mapped));
         let mut bytes = vec![0u8; len];
         bus.read_gpu(GpuVAddr::new(aligned_base), &mut bytes)?;
-        return Ok((bytes, cap_hit && len == mapped));
+        return Ok((bytes, end.is_cap() && len == mapped));
     }
     probe_contiguous_mapped_ssbo_fallback(aligned_base, min_bytes, bus)
 }

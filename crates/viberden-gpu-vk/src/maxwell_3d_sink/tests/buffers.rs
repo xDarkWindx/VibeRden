@@ -12,7 +12,8 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use super::super::cbufs::{fetch_stage_cbufs, fetch_stage_cbufs_with_counter};
 use super::super::ssbos::{
-    SsboWritebackEntry, StageSsboAcc, fetch_stage_ssbos, trim_greedy_draw_ssbos_against_non_ssbos,
+    SsboWritebackEntry, StageSsboAcc, fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables,
+    trim_greedy_draw_ssbos_against_non_ssbos,
 };
 use super::super::storage_images::{
     check_cross_class_storage_image_aliases, check_cross_class_storage_image_aliases_with_extra_tex,
@@ -27,6 +28,7 @@ use super::{
 };
 use crate::maxwell_3d::Maxwell3dTopology;
 use crate::maxwell_3d_state::{ListRestart, RasterizerState};
+use crate::resident_surfaces::DirtySurfaceIndex;
 
 #[test]
 fn fetch_stage_cbufs_zero_pads_dynamic_indexed_cbuf() {
@@ -866,6 +868,49 @@ fn a_buffer_that_a_draw_writes_is_read_up_to_its_declared_size() {
         )
         .unwrap();
         assert_eq!((acc.slices[0].2.len(), bus.read), (len, len), "{size:#x}");
+    }
+}
+
+/// What follows a buffer may belong to a drawn surface, and so may a part of the buffer.
+#[test]
+fn a_drawn_surface_cuts_the_buffer_of_a_draw_only_past_its_declared_size() {
+    const VA: u64 = 0x4_0000;
+    let mut bus = ResidentTestBus::new(0x10_0000);
+    bus.inner.map_zero(VA, 0x4000);
+    let surfaces = DirtySurfaceIndex::default();
+    let drawn_at = VA + bus.phys_offset + 0x1000;
+    surfaces.pre_mark(1, std::sync::Arc::from([(drawn_at, 0x1000)]));
+    for (size_follows, size, len) in [
+        (true, 0x1800u64, 0x1800usize),
+        (true, 0x800, 0x800),
+        (false, 0x1800, 0x1000),
+    ] {
+        let ssbo = viberden_shader::SsboBinding {
+            binding: 160,
+            cbuf_binding: 0,
+            cbuf_byte_offset: 0,
+            min_byte_range: 16,
+            writable: true,
+            write_extent: viberden_shader::SsboWriteExtent::default(),
+            array: None,
+            size_follows,
+        };
+        let cbuf = [VA.to_le_bytes(), size.to_le_bytes()].concat();
+        let mut acc = StageSsboAcc::default();
+        fetch_stage_ssbos_with_root_tables(
+            ShaderStage::Fragment,
+            &[ssbo],
+            &[(ShaderStage::Fragment, 0u32, cbuf)],
+            None,
+            16,
+            &mut bus,
+            &mut acc,
+            None,
+            Some(&surfaces),
+            None,
+        )
+        .unwrap();
+        assert_eq!(acc.slices[0].2.len(), len, "{size_follows} {size:#x}");
     }
 }
 

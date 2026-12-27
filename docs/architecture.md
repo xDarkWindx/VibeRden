@@ -1433,8 +1433,11 @@ jogos abaixo de 10 FPS.
 Cada volta à RAM do guest espera a GPU terminar tudo. Estes são os contratos que evitam as voltas sem mudar os bytes:
 
 - **Janelas de buffer** (`ssbo_cache.rs`). Um buffer do guest é ligado como parte de uma janela maior, reaproveitada
-  por outros. Ela acaba na última página antes de uma imagem desenhada. Páginas que uma imagem tomou depois e que
-  nenhuma ligação pediu ficam de fora (`LeftOutPages`) até alguém pedir.
+  por outros. Ela tem sempre o tamanho que o jogo declarou para o buffer, até onde há memória mapeada, mesmo sob uma
+  imagem desenhada, que então volta à RAM. **Depois** desse tamanho, acaba na última página antes de uma imagem
+  desenhada. `WindowEnd` guarda por que ela acabou ali: uma janela cortada não serve a um buffer maior, e o motivo é
+  conferido de novo quando o mapeamento muda. Páginas que uma imagem tomou depois e que nenhuma ligação pediu ficam
+  de fora (`LeftOutPages`) até alguém pedir.
 - **Dona dos bytes, não das páginas.** Uma janela é dona exatamente do que o programa escreveu. O resto da página é
   da RAM e continua sendo conferido. A memória é avisada de cada byte novo (`mark_gpu_image_producer_ranges`), mesmo
   numa página que a janela já tinha; `advance_gpu_image_producer_work_seq` só serve para bytes já marcados. O que a

@@ -4080,6 +4080,34 @@ mod tests {
         assert_eq!(report.svc_histogram.get(&0x36).copied(), Some(1));
     }
 
+    /// On the console a thread that yields with nobody else to run is back in its code at once. Here
+    /// it used to let go of the kernel lock and of its host processor after each yield, and the host
+    /// gave that processor back as late as a timer tick later, with the other guest threads spinning
+    /// for it all the while.
+    #[test]
+    fn a_yield_that_nobody_takes_goes_back_to_the_guest_as_any_other_call_does() {
+        const YIELDS: u8 = 64;
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        // `x0` is 0 at the start and a sleep leaves it as it is: every call is a yield.
+        let mut ops = vec![op_svc(0x0B); usize::from(YIELDS)];
+        ops.push(op_svc(0x07)); // ExitProcess
+        let mut env = MockRunnerEnv::new();
+        env.load_code(entry, &ops);
+        let (m, main_h) = build_machine(entry, env, RunnerConfig::default());
+        let report = run_on_parallel_cores(m, main_h);
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert_eq!(
+            report.svc_histogram.get(&0x0B).copied(),
+            Some(u64::from(YIELDS))
+        );
+        // The lock is taken anew when a core starts, not once for each yield.
+        let entries = report.lock_stats.entry.acquires;
+        assert!(
+            entries < u64::from(YIELDS) / 2,
+            "{entries} entries for {YIELDS} yields"
+        );
+    }
+
     /// A thread on core 1 pauses `main` while it holds a spin lock, and then wants the lock.
     fn pause_lock_holder_machine() -> (TestMachine, KernelObjectHandle, KernelObjectHandle) {
         let (mut m, main_h, child) = two_thread_machine(

@@ -1523,12 +1523,6 @@ fn run_core_worker<C, E, P, I, H>(
                         return;
                     }
                 };
-                #[expect(
-                    clippy::cast_possible_wrap,
-                    reason = "the SVC ABI passes svcSleepThread timeout as signed s64"
-                )]
-                let is_yield = imm == u16::from(SvcId::SleepThread.as_u8())
-                    && (ctx.gpr(0).unwrap_or(0)) as i64 <= 0;
                 if let Some(ts) = st.threads.get_mut(&run_handle) {
                     ts.ctx = ctx.clone();
                 }
@@ -1685,11 +1679,6 @@ fn run_core_worker<C, E, P, I, H>(
 
                 if st.notify_changed_cores(&before_svc, Some(core_idx), interrupts) {
                     wakes.wake(&mut st);
-                }
-                if is_yield && still_on_this_core {
-                    drop(st);
-                    thread::yield_now();
-                    continue;
                 }
             }
             HaltReason::Breakpoint { pc, imm } => {

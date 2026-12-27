@@ -24,6 +24,7 @@ use super::{Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context_probe::vk_err;
+use crate::gpu_profiler::ProfileSpan;
 use crate::resident_surfaces::{ResidentSurfaceEntry, ResidentSurfaceKey};
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::upload_arena::UploadArena;
@@ -129,6 +130,7 @@ impl Maxwell3dVkSession {
         self.gpu_prof_pass_begins = 0;
         self.gpu_prof_pass_reuses = 0;
         self.gpu_profiler.command_buffer_span = None;
+        self.gpu_profiler.pass_span = None;
         if self
             .gpu_profiler
             .profiles_command_buffers(self.perf.vk_submits.load(Ordering::Relaxed))
@@ -139,12 +141,27 @@ impl Maxwell3dVkSession {
         Ok(cb)
     }
 
+    #[track_caller]
     pub(super) fn end_active_render_pass(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
         self.active_pass_fast = None;
         if self.active_render_pass.take().is_some() {
             self.zpass.end_query(dev, cb);
             // SAFETY: `cb` is recording with an open dynamic rendering pass started by `cmd_begin_rendering`.
             unsafe { dev.cmd_end_rendering(cb) };
+            if let Some((span, draws, size)) = self.gpu_profiler.pass_span.take() {
+                self.gpu_profiler.end(dev, cb, span);
+                // Who ended the pass is why it ended.
+                let by = std::panic::Location::caller();
+                let file = by.file().rsplit(['/', '\\']).next().unwrap_or_default();
+                let label = format!(
+                    "RP draws={draws} size={}x{} ended_by={file}:{}",
+                    size.width,
+                    size.height,
+                    by.line()
+                );
+                let submit = self.perf.vk_submits.load(Ordering::Relaxed);
+                self.gpu_profiler.label(submit, span, label);
+            }
             if self.use_general_resident_layout {
                 cmd_post_render_pass_general_barrier(dev, cb);
             }
@@ -459,6 +476,21 @@ impl Maxwell3dVkSession {
         }
     }
 
+    /// Opens a GPU profile span for one operation of the submit being recorded, when its window
+    /// asks for them. `cb` must be recording outside any render pass.
+    pub(super) fn begin_operation_profile(
+        &mut self,
+        cb: vk::CommandBuffer,
+    ) -> Res<Option<(u64, ProfileSpan)>> {
+        let submit = self.perf.vk_submits.load(Ordering::Relaxed);
+        if !self.gpu_profiler.profiles_operations(submit) {
+            return Ok(None);
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let span = self.gpu_profiler.begin(ctx, cb)?;
+        Ok(span.map(|span| (submit, span)))
+    }
+
     /// Closes the profiled span of a command buffer about to be submitted.
     fn end_command_buffer_profile(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
         if let Some(span) = self.gpu_profiler.command_buffer_span.take() {
@@ -467,7 +499,8 @@ impl Maxwell3dVkSession {
                 "CB_TOTAL ops={} pass_begins={} pass_reuses={}",
                 self.pending_ops, self.gpu_prof_pass_begins, self.gpu_prof_pass_reuses
             );
-            self.gpu_profiler.label(span, label);
+            let submit = self.perf.vk_submits.load(Ordering::Relaxed);
+            self.gpu_profiler.label(submit, span, label);
         }
     }
 
@@ -941,8 +974,6 @@ impl Maxwell3dVkSession {
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(fence.get());
         }
-        let counted = self.zpass.settle(&dev, fence.get());
-        self.flush_gpu_prof_timestamps();
-        counted
+        self.zpass.settle(&dev, fence.get())
     }
 }

@@ -2,6 +2,7 @@
 //! both are on the same guest memory. [`HandOver`] says which bytes go where.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use ash::vk;
 use ash::vk::ImageLayout as Lay;
@@ -459,6 +460,19 @@ impl BytesRun {
 
 /// Where an image has its texels in the buffer, for the copies between the two: for each layer the
 /// color, or the depth and then the stencil.
+/// What the GPU profile calls a hand-over that read `sources` images and staged `staged` copies.
+fn profile_label(req: &HandOverReq, sources: usize, staged: usize) -> String {
+    let plan = &req.plan;
+    format!(
+        "HO bytes={} target={}x{} fill={} sources={sources} rest={} staged={staged}",
+        plan.buffer_bytes,
+        plan.target.key.width,
+        plan.target.key.height,
+        !req.skip_target_fill,
+        plan.rest.len(),
+    )
+}
+
 fn copies_of(part: &Part) -> Vec<vk::BufferImageCopy> {
     let key = &part.key;
     let mut copies = Vec::with_capacity(part.layers.len());
@@ -592,9 +606,7 @@ impl Maxwell3dVkSession {
                 if let Some(old) = self.ready_rest_copies.insert(rest_id, copy) {
                     self.pending_transient.owned_buffers.push(old.staging);
                 }
-                self.perf
-                    .rest_copy_staged
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.perf.rest_copy_staged.fetch_add(1, Ordering::Relaxed);
             } else {
                 self.pending_transient.owned_buffers.push(staging);
             }
@@ -682,6 +694,7 @@ impl Maxwell3dVkSession {
         self.end_active_render_pass(&dev, cb);
         self.flush_pending_cp_barriers_all(&dev, cb);
 
+        let prof_span = self.begin_operation_profile(cb)?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let from_memory = if req.from_memory.is_empty() {
             None
@@ -815,6 +828,11 @@ impl Maxwell3dVkSession {
                 );
             }
             staged_rest.push((rest_id, byte_len, staging));
+        }
+        if let Some((submit, span)) = prof_span {
+            self.gpu_profiler.end(&dev, cb, span);
+            let label = profile_label(req, images.len(), staged_rest.len());
+            self.gpu_profiler.label(submit, span, label);
         }
         Ok(staged_rest)
     }

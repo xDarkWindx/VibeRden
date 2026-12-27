@@ -1271,7 +1271,15 @@ pub struct HostMemory<T, L> {
 pub(crate) struct GateGuard<'a> {
     guard: MutexGuard<'a, CoherenceState>,
     page_stamp_mirror: &'a [AtomicU64],
+    /// Frame trace of a long hold. Declared after `guard`, so its time ends once the gate is free
+    /// and writing the event keeps nobody waiting.
+    _held: viberden_frame_trace::Slow,
 }
+
+/// A wait for the gate shorter than this leaves no event in the frame trace.
+const GATE_WAIT_TRACED_NS: u64 = 3_000;
+/// A hold of the gate shorter than this leaves no event in the frame trace.
+const GATE_HOLD_TRACED_NS: u64 = 5_000;
 
 impl std::ops::Deref for GateGuard<'_> {
     type Target = CoherenceState;
@@ -4248,13 +4256,25 @@ impl<T, L> HostMemory<T, L> {
         Ok(Some(dirty_count))
     }
 
+    /// The frame trace names a long wait or hold by the line of the caller.
+    #[track_caller]
     pub(crate) fn lock_gate(&self) -> Result<GateGuard<'_>, HostMemoryError> {
+        let taken_at = std::panic::Location::caller().line();
+        let wait = viberden_frame_trace::slow(
+            viberden_frame_trace::Kind::GateWait,
+            taken_at,
+            GATE_WAIT_TRACED_NS,
+        );
         let guard = self.gate.lock_state().inspect_err(|_| {
             self.gate_poison_errors.fetch_add(1, Ordering::Relaxed);
         })?;
         Ok(GateGuard {
             guard,
             page_stamp_mirror: &self.page_stamp_mirror,
+            // The end of the wait is the start of the hold: one clock read inside the gate. A
+            // wait that was long also has its point pushed here, with the gate held, so the hold
+            // that follows reads that much longer (a thread's first event makes its buffer too).
+            _held: wait.then(viberden_frame_trace::Kind::GateHold, GATE_HOLD_TRACED_NS),
         })
     }
 
@@ -4284,6 +4304,8 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
         req: LandRequest,
         budget: &mut RetryBudget,
     ) -> Result<(), HostMemoryError> {
+        let _traced =
+            viberden_frame_trace::span(viberden_frame_trace::Kind::CpuLanding, req.page.get());
         if budget.landed.replace(req.page) != Some(req.page)
             && let Some(pages) = budget.pages.checked_sub(1)
         {

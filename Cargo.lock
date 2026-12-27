@@ -3261,6 +3261,7 @@ name = "viberden-host-mem"
 version = "0.1.0"
 dependencies = [
  "loom",
+ "viberden-frame-trace",
  "viberden-hw-spec",
  "viberden-memory-model",
  "viberden-policy",

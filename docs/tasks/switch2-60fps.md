@@ -25,7 +25,8 @@ leaves out only `Texture Pool x2` by default; `VR_BENCH_DISABLE_MODS="Max Resolu
 | + rows experiment | Max Resolution off | 25.07 / 24.60 / 24.67 | | 43.9-45.3 ms | 16.5-17.2 FPS |
 | `689f24cc`, base of the next two rows | as Vibeden | 20.34 / 19.60 | 48.5 / 50.6 ms | 56.7 / 57.4 ms | 14.3 / 13.9 FPS |
 | + storage buffers with their declared size (`9971d0cc`; its base in the same session: 19.02 / 19.22) | as Vibeden | 19.06 / 19.01 | 51.7 / 51.9 ms | 59.7 / 61.0 ms | 13.6 / 13.4 FPS |
-| + leftovers of at most 64 rows on top of it | as Vibeden | 19.97 / 19.84 | 49.0 / 49.7 ms | 58.1 / 57.0 ms | 9.7 / 13.8 FPS |
+| + the window over drawn memory stays in the cache (`b8abd169`; its base in the same session: 19.18 / 19.13) | as Vibeden | 19.87 / 20.05 | 50.4 / 49.6 ms | 56.9 / 58.6 ms | 14.1 / 14.7 FPS |
+| leftovers of at most 64 rows, on top of the declared size only | as Vibeden | 19.97 / 19.84 | 49.0 / 49.7 ms | 58.1 / 57.0 ms | 9.7 / 13.8 FPS |
 | Vibeden, same machine, stats medium | its own | 59.8 capped, 59.4 uncapped | | | |
 
 **A buffer of the scene was never written.** A dispatch writes, and the next one reads, a buffer at `0x8102fef000` that the
@@ -33,6 +34,12 @@ game declares with `0x1c2000` bytes (1280x720 at 2 bytes, inside the tail of fin
 surface that still owed memory, so the writer had 4 bytes in 694 of 694 dispatches and the reader old memory. Fixed: a
 window has all that the guest declared (architecture §7.4.4), with FPS unchanged. No difference is visible in the standing
 view (one picture each).
+
+**The writer of that buffer waited for the card in every frame.** Watching memory that a surface still owes is refused, so the
+new window became a copy outside the cache: its dispatch ran with a wait for the card, and the reader made the window again.
+Now the window is planned and watched again after the surface came to memory. The reader uses the writer's window in 700 of
+750 frames; in the other 50 the second try is refused too and the old path runs (why is not known). What is left there is the
+wait for the surface itself, ~3.4-4 ms of the Data stage per frame.
 
 **The 64-row limit is dead.** Cutting what is left of an old image into surfaces of 1 MiB read 23.45 / 23.11 against 19.81 /
 19.97 FPS only because the reader then had 4 bytes too: with the declared size it gives nothing. What it does show is the
@@ -225,7 +232,7 @@ waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The lengt
 ## Next, in this order
 
 1. The buffer at `0x8102fef000` on the card: designs (a) and (b) of finding 1. Its bytes go image -> guest memory -> buffer
-   with a wait in each frame, and come back the same way. Ceiling ~7 ms per frame.
+   with a wait in each frame. The way back is gone (`b8abd169`), so what is left of the ~7 ms ceiling is ~4 ms.
    **Design, not built** (second opinion asked and given on 2026-12-27; V = read in the code, H = hypothesis). The Data stage sends the
    Image stage an operation at its place in the stream: "fill these ranges of this window with what the surfaces owe there".
    It marks the window as the owner at once and does not wait. The Image stage moves the bytes on the card, or lands the

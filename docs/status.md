@@ -147,7 +147,7 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Jogo | Cena de referência | Âncora | Meta inicial |
 | --- | --- | --- | --- |
 | **Pokopia** (`0400A3A01EE4C000`) | Cena leve (primeiro alvo NX2) | A fixar após abrir em `exact` | 60 FPS estáveis, imagem certa |
-| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `20,2 FPS` (`N=4`: `20,21/20,33/19,98/20,14`; `1% low` `14–15`) com `gpu_threading=split`, `image_alias=gpu`, `gpu_front_back=on`, `gpu_data_image=on`, `list_indirect=on` e os mods do Vibeden (`Max Resolution` ligado), contra `59,4` do Vibeden na mesma máquina; os `25,1 FPS` anteriores eram com `Max Resolution` desligado só no VibeRden. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
+| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `20,0 FPS` (`N=2`: `19,87/20,05`; `1% low` `14–15`; a base fez `19,2` na mesma sessão e `20,2` em outra) com `gpu_threading=split`, `image_alias=gpu`, `gpu_front_back=on`, `gpu_data_image=on`, `list_indirect=on` e os mods do Vibeden (`Max Resolution` ligado), contra `59,4` do Vibeden na mesma máquina; os `25,1 FPS` anteriores eram com `Max Resolution` desligado só no VibeRden. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
 | **FE** (`04007EF01F8AE000`) | Praça | `43,8 FPS` (uma rodada) com as mesmas políticas (era `26,5–27,5`; [régua por thread](tasks/switch2-60fps.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; 60 FPS |
 | **Bananza** (`040074A01BF12000`) | Caverna | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
 

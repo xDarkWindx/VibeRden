@@ -38,7 +38,9 @@ view (one picture each).
 19.97 FPS only because the reader then had 4 bytes too: with the declared size it gives nothing. What it does show is the
 price of that one buffer, ~3 FPS (~7 ms per frame), which is a ceiling for doing its hand-over on the card.
 
-One run of the rows build fell to 5.19 FPS (guest core at 88%, `hos_lock svc` 103 s waited); two repeats were normal.
+**One run in a while falls to ~5 FPS** (seen twice, in two builds: rows, 5.19 FPS; declared window, 5.54 FPS on 2026-12-27),
+and the next one is normal. The GPU threads do their usual work per frame (back 34-41 ms); one guest core takes 95-135 ms per
+frame instead of ~27, so the game waits for its own CPU. Not investigated. Such a run is no measurement.
 60 FPS needs every stage under 16.6 ms per frame and no wait for the GPU inside the frame.
 
 ## Frame model (Max Resolution on; `VIBERDEN_FRAME_TRACE=105:800`, read with `tools/frame-trace/frame_trace.py`)

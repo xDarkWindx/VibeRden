@@ -79,23 +79,30 @@ Compute costs 9.1 ms per frame here against 1.8 ms in Vibeden: the largest singl
    `gpu write of 0x4 <- 4096x173` (2.8 MB) 0.9 per frame, `gpu read of 0x21c000 <- 1280x720` 0.2 per frame. The staged
    copy of a leftover (`should_stage_ready_rest_copy`) is ready for half of them (`rest_copy_diag` `hit_done=1039
    hit_pend=816 miss=234`); the other half wait for the GPU.
-   **The cycle, traced at one address** (`patches/tempdiag-counter-trace-and-drop-rest.patch`, phys `0x17f5f000`): the
-   depth target 2560x1440 at `0x17317000` is made by a clear every frame; inside its memory the game then makes a
-   1280x720 target at `+0`, a 960x540 one at `0x176d8000`, and binds a 2.8 MB compute buffer at `0x17f5f000`, whose
-   first word is also where a compute job's release writes. Each frame both sync landings come from that buffer: the
-   bind reads its first 4 bytes from guest memory (`probe_contiguous_mapped_ssbo_with_dirty`, the window stops at the
-   image) and lands the `4096x568` leftover; the release (`BatchedImageOp::ComputeSemaphoreRelease`, 4 bytes) lands the
-   `4096x172` one.
+   **The cycle, traced at one address** (`patches/tempdiag-counter-trace-and-drop-rest.patch`, phys `0x17f5f000`, by
+   operation number over 85 frames): the depth target 2560x1440 at `0x17317000` is made by a full clear and used for
+   the scene (23 thousand operations); then, within 900 operations, the game makes inside its memory a 1280x720
+   target at `+0` (leftover `4096x719`), a 960x540 one at `0x176d8000` (leftover `4096x568`) and a 2560x1440 colour
+   target at `0x1705e000` (leftover `4096x172` at `0x17f5c800`, the tail of the depth target); 150 operations later a
+   compute dispatch binds a buffer at `0x17f5f000`, inside that tail. The bind needs 4 bytes
+   (`probe_contiguous_mapped_len` stops the window at a drawn image, so only the first read is left) and lands the
+   leftover: one sync landing per frame, counted as `gpu read of 0x4 <- 4096x568` or `<- 4096x172` by how far the
+   Image stage got. After it the window is made again from guest memory with 2.8 MB (`DATAREAD len=0x2af000`), every
+   frame, because the next clear takes its memory. Nothing wrote to that address in those frames (no compute write,
+   no release, no upload): the program may not even read the buffer. The other landing, `gpu write of 0x4 <-
+   4096x172 at=-0x2800` (0.9 per frame), is at another address and was not traced.
    **The reference does none of this** (Vibeden `e6822ae5`, verified): an image of another shape over an old one only
    links them, no copy and no download (`texture_cache.h:3805`); the buffer cache never asks the texture cache
    (`buffer_cache.h` has no call into it) and a compute write does not touch images. Images and buffers on the same
    guest memory just live apart on the GPU. Its speed here comes from that accepted incoherence, not from a cheaper
    conversion.
-   Ways out that keep each byte with one owner, none built: (a) give a buffer window its first bytes on the GPU, with
-   the window as the target of a `HandOver` (the plan already gathers guest bytes in a buffer; architecture §7.4.4
-   sends them through memory today); (b) a release of 4 bytes over a plain-bytes image written into that image on the
-   GPU instead of landing it; (c) leave what is left of an old image in that image until somebody reads it (ownership
-   per entry and not per key), which would also end the 740 MB of conversions.
+   Ways out that keep each byte with one owner, none built: (a) a buffer bound for reading over bytes that a
+   plain-bytes image owes gets them by a copy on the GPU, as a texture gets a converted level, and the image goes on
+   owing them (architecture §7.4.4 sends them through memory today; `ssbo_cache.rs` is built on bytes that the CPU
+   has, so this is a contract change and not a patch); (b) the same for a write, with the window as the target of a
+   `HandOver`; (c) leave what is left of an old image in that image until somebody reads it (ownership per entry and
+   not per key), which would also end the 740 MB of conversions. Open question before (a): the size that the game
+   declared for that buffer (`declared_size`) and whether the program reads it at all.
 2. **Rows experiment** (`exp/surface-rows` `c34a5697`, not promoted): `ResidentSurfaceKey::rows()` is the memory that
    holds rows, `phys_ranges` stays the place; every owner mark, `HandOver::plan` and the landing writes use rows. The
    padding after the last row is no longer owned nor zeroed (the console writes only rows), and image landings fall from

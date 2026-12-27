@@ -564,6 +564,22 @@ foreach ($t in @(@('WPR-Start', '-start CPU -filemode'), @('WPR-Stop', "-stop `"
 Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
 `python -I tools/diagsession-json/test_diagsession_json.py`, `python -I tools/renderdoc/test_rdc.py`.
 
+### 8.5 Perfil de GPU por timestamps (`VIBERDEN_GPU_PROFILE`)
+
+- **O que mede:** o tempo que a placa leva em cada command buffer de uma janela de submits e, no modo
+  completo, em cada passe de desenho (tamanho, número de draws e o `arquivo:linha` que o encerrou), cada
+  dispatch de compute e cada passagem de imagem (`HO`, com os bytes convertidos).
+- **Como ligar:** `VIBERDEN_GPU_PROFILE=cb` (só command buffers) ou qualquer outro valor (tudo);
+  `VIBERDEN_GPU_PROFILE_WINDOW=<primeiro>:<quantos>` escolhe os submits (padrão `1080:4`; valor inválido cai
+  no padrão, e a primeira linha do arquivo diz a janela usada); `VIBERDEN_GPU_PROFILE_LOG=<arquivo>` (padrão
+  `viberden_gpu_profile.log` na pasta temporária do sistema, fora do git).
+- **Como ler:** `sub=<submit> at=<ms desde o primeiro span> gpu=<ms> <rótulo>`. `CB_TOTAL` é o command buffer
+  inteiro; o que falta para a soma dos spans de dentro é trabalho sem nome (barreiras e cópias). Para achar a
+  janela, veja `[Stop] vk_submits_by_cause: total=` de uma rodada igual e escolha submits dentro da cena.
+- **Interferência:** dois timestamps por span, só dentro da janela; o arquivo é escrito na primeira espera por
+  toda a fila depois dela. Compare tempos de placa no mesmo clock: a RX 9070 XT fica a meio clock (`~1600 MHz`)
+  enquanto a carga está abaixo de `~65%`.
+
 ---
 
 ## 9. Operação no Windows headless (ParsecVDD) e Coordenação via Agent Mail (`mail_watch`)

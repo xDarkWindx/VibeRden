@@ -42,8 +42,13 @@ segundo); imagem recusada pelo casador de *storage* quando outra superfície suj
 compute espera o worker; textura do banco com só parte dos níveis desenhados mostra zero no resto; trava do kernel segurada
 por até `2,8 ms` em `nvhost-nvdec`/`nvhost-vic`.
 
-**Fila de desempenho do Switch 2** (mundo salvo do Ocarina, 5800X3D + RX 9070 XT; a parede é o estágio `Data` do
-`GPUBack` dividido, ocupado `88%` de um quadro de `39,6 ms`; números e método em [tasks/ocarina-60fps.md](tasks/ocarina-60fps.md)):
+**Fila de desempenho do Switch 2** (mundo salvo do Ocarina, 5800X3D + RX 9070 XT, com os mesmos mods do Vibeden, isto é,
+`Max Resolution` ligado: quadro de `49,6 ms`, `Data` com `31–34 ms` de CPU e `~13 ms` de espera pela placa nos pousos de
+imagem; números e método em [tasks/ocarina-60fps.md](tasks/ocarina-60fps.md)):
+
+0. Reuso da memória dos alvos de desenho: `56` passagens de imagem por quadro convertem `740 MB` na placa e deixam sobras
+   de `9,3` e `2,8 MB` que pousam de forma síncrona; a placa gasta `16,6 ms` por quadro a meio clock (`~1550 MHz`) contra
+   `~7,8` do Vibeden.
 
 1. Compute no `Data`: `9,1 ms` por quadro contra `1,8` do Vibeden; um pouso de imagem (`1,6–2,1 ms`) sempre que um
    buffer ocupa memória que uma imagem ainda deve, e `register_written_ssbos` (`2,7 ms`).
@@ -124,7 +129,7 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Jogo | Cena de referência | Âncora | Meta inicial |
 | --- | --- | --- | --- |
 | **Pokopia** (`0400A3A01EE4C000`) | Cena leve (primeiro alvo NX2) | A fixar após abrir em `exact` | 60 FPS estáveis, imagem certa |
-| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `25,1 FPS` (`N=3`: `25,24/25,24/24,72`; `1% low` `17`) com `gpu_threading=split`, `image_alias=gpu`, `gpu_front_back=on`, `gpu_data_image=on` e `list_indirect=on` (era `15,1`), contra `59,4` do Vibeden na mesma máquina. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
+| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `20,2 FPS` (`N=4`: `20,21/20,33/19,98/20,14`; `1% low` `14–15`) com `gpu_threading=split`, `image_alias=gpu`, `gpu_front_back=on`, `gpu_data_image=on`, `list_indirect=on` e os mods do Vibeden (`Max Resolution` ligado), contra `59,4` do Vibeden na mesma máquina; os `25,1 FPS` anteriores eram com `Max Resolution` desligado só no VibeRden. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
 | **FE** (`04007EF01F8AE000`) | Praça | `43,8 FPS` (uma rodada) com as mesmas políticas (era `26,5–27,5`; [histórico](tasks/vibeden-parity.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; 60 FPS |
 | **Bananza** (`040074A01BF12000`) | Caverna | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
 

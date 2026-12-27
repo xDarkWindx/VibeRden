@@ -44,6 +44,9 @@ na `dev` depois de pago.
   alta da memória local (`decode_qmd_v3_0_fields`), sem contador: conferir com o cabeçalho da NVIDIA.
 - *Little Nightmares*: a janela de 64 KiB da constante 1 cai em cima do mapa de sombras; só some com conversão na placa.
 
+**Teste devido:** `resolve_global_ssbo_addr` (`frontend/ampere/lower_mem.rs`), que acha a base de um buffer global no Switch 2, tem
+`28` mutantes vivos de `38` (medido em `6b5248a4`): faltam casos em que a base vem de registrador comum, de `UR` e de `RZ`.
+
 **Esperas que ainda sobram:** draws indiretos lidos na CPU (*Rune Factory Guardians*, 27 por segundo; *Switch Sports*, 60 por
 segundo); imagem recusada pelo casador de *storage* quando outra superfície suja a cobre; primeira escrita de uma imagem por
 compute espera o worker; textura do banco com só parte dos níveis desenhados mostra zero no resto; trava do kernel segurada

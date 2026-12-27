@@ -90,6 +90,7 @@ tradução ou política pode depender de Vulkan, janela, OS ou FFI.**
 │   viberden-cpu-interp     interpretador AArch64 puro (oráculo diferencial) │
 │   viberden-hos            kernel HOS, SVCs, IPC, loaders, serviços HLE     │
 │   viberden-control        protocolo de controle, perfis por título, estado │
+│   viberden-frame-trace    traço de quadro por thread (janela, diagnóstico) │
 └───────────────────────────────┬────────────────────────────────────────────┘
                                 │ traits/interfaces finas sem despacho quente
 ┌───────────────────────────────▼────────────────────────────────────────────┐
@@ -2400,6 +2401,15 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   - Medições de caminho quente (timers por draw/pass/zona) ficam atrás de guarda barata e medida
     e **nunca podem alterar o caminho de execução** (proibido forçar sync/flush/fallback ao ligar
     estatísticas; evidência: `LendReason::Diagnostic` em `Vibeden/docs/status.md`).
+  - **Traço de quadro (`viberden-frame-trace`, `VIBERDEN_FRAME_TRACE`):** um gravador por processo,
+    fora do estado de sessão (como o log e o gancho de pânico: nada do que o guest vê passa por
+    ele), com uma janela só por execução. Nunca armado, antes da janela e depois que toda thread
+    entregou, um ponto custa uma leitura atômica relaxada; dentro dela, uma leitura de relógio e um
+    `push` no buffer da própria thread, que depois da janela, entre dois spans, é entregue à thread
+    do traço, a única que escreve no disco, e só com a janela fechada.
+    O cabeçalho do log declara a janela e a rodada sai com `benchmark_valid=false` no log e no
+    status ao vivo (`docs/tools.md` §8.6). O que derrubaria "por processo": um host que rode duas
+    sessões no mesmo processo.
   - Ferramentas intrusivas (`verify`, `trace_record`, `frame_dump`, Validation Layers, captura de
     save state em §9.2), modos que sintetizam quadros (`frame_gen != off`) e transporte de rede
     externo ativo (§3.2) declaram interferência no log e marcam `benchmark_valid = false` no

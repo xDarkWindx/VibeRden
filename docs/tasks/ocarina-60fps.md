@@ -26,14 +26,57 @@ leaves out only `Texture Pool x2` by default; `VR_BENCH_DISABLE_MODS="Max Resolu
 One run of the rows build fell to 5.19 FPS (guest core at 88%, `hos_lock svc` 103 s waited); two repeats were normal.
 60 FPS needs every stage under 16.6 ms per frame and no wait for the GPU inside the frame.
 
-## Frame model (Max Resolution on, frame 49.6 ms)
+## Frame model (Max Resolution on; `VIBERDEN_FRAME_TRACE=105:800`, read with `tools/frame-trace/frame_trace.py`)
 
-- Front -> Data (`viberden-gpu-back`) -> Image (`viberden-gpu-image`) -> worker (`viberden-vk-maxwell3d`). No thread is
-  full. CPU by thread times: Data 39-58% of a core (the sampler adds to it), Image 34%, worker 33%, Front 20%, guest
-  cores 28-58%. The `threads:` line of the stats counts waits inside an operation as busy (Data 31-34 ms, worker 24-27,
-  Image 22-25, Front 12-15, busiest guest core 27-30).
+One run, 13 frames. The frame is 49-50 ms without the trace and 54.5 ms while its window is open, and classes of many
+small operations read up to 0.1 us per operation high. `docs/tools.md` §8.6 has the commands.
+
+- Front -> Data (`viberden-gpu-back`) -> Image (`viberden-gpu-image`) -> worker (`viberden-vk-maxwell3d`). The guest
+  hands over 12 submits per frame, 35 thousand Data operations (`handovers`): guest thread 3 sends one at the present
+  (19-29 thousand operations) and eight more 21-45 ms later, of which only the last is large (6-16 thousand); the main
+  thread sends three small ones (60-200 operations) with those eight. The cut between the two large ones moves from
+  frame to frame, the stream does not.
+- **The frame is the Data stage going once through that stream** (all 13 frames alike; `gantt 4 0.5` shows one):
+  busy 40-42 ms, then blocked 5.7-6.7 ms in the image landing (2.8-3.1 in two frames), then idle 2.6-3.4 ms until the
+  Front feeds it again. The Front sits 17-18 ms in one `wait_for` on the whole queue, from 32-36 ms after the present
+  until 3.0 ms (2.7-3.1) before the next: a command list entry with the sync bit (`fetch_entry_words` sets
+  `last_sync_seq` to all that the Front has emitted) that it may not read ahead of the back (`pbw` in the `p16=`
+  stats, 4.3 per frame, the other three about 1 ms each). When that wait begins the back is 5.0-5.8 thousand
+  operations behind, and they take 17-18 ms because the landing is among them. Which rule refuses the read without
+  a wait is not measured: the frame's `DmaClear` runs after the wait is over (50.6 ms) and its `DmaQueryReport`
+  before it begins (25-27 ms), so `last_dma_write_seq` is not it; what is left is an entry that is no known list
+  shape (`classify_entry`), one in the middle of a method, or bytes under a dirty surface or SSBO
+  (`try_read_gpu_clean_nonblocking`). The 0.9-7.5 thousand operations that the Front emits after that wait end
+  11-13 ms into the next frame, so the image presented does not have them.
+- **The Front is parked most of the frame, and the Data stage runs dry behind it.** Its 21 ms of idle are 271 short
+  waits per frame (49 of them over 0.1 ms): a channel stopped at a semaphore acquire that nothing in the queue and
+  nothing in memory meets yet, looked at again after every batch of the back (`acqp` in the `p16=` stats, 300 per
+  frame; the frame has 46 `SemaphoreRelease` and 24 `SemaphoreReportRelease`). The Data stage is idle 112 times per
+  frame for 7.1 ms: 50 times (3.8 ms, 76 us each) while the Front is parked, 3.3 times (2.3 ms) while the Front waits
+  for the whole queue, and 59 short ones (1.1 ms) with the Front at work. So the two kinds of wait of the Front cost
+  the frame about 6 ms, and the other 41 are work of the Data stage. Which word each park waits on and who releases
+  it is not measured (the trace has no event for it).
+- The guest is ahead and waits for the pipeline: the main thread runs 6.9 ms per frame and waits 21.7 ms in
+  `WaitSynchronization`, the job threads run 4-7 ms each, thread 3 sleeps between its submits. A delay of 850 us in
+  every guest submit call (10 ms per frame) leaves the frame where it was (medians 49.78 -> 49.19 and 49.47 -> 50.84
+  ms). At real-time speed (`VR_BENCH_SPEED_LIMIT=100`) the scene gives 20.93 FPS (median 47.79 ms), so the fast guest
+  clock of the benchmark does not make the frame either.
+- Where each stage's time goes, ms per frame (`summary`):
+  - Data: draws 15.9 (870 `DrawBase` at a median of 6.9 us, 129 of them over 20 us for 4.2 ms; 2100 `DrawDelta` at
+    2.7 us), compute 8.7 (20,559 `ComputeMethod` operations with a median of 0.1 us: the time is in 116 dispatches
+    over 20 us), `InlineCbufBatch` 7.3 (5517), idle 6.8 (110 times), landing 5.8 (1.0), reports 3.4 (2315), outside any
+    operation 3.5, `wait_for` the Image stage 1.2, SSBO readback 0.8.
+  - Image: idle 29.3, draws 13.8 (2616; 2.6 of them over 200 us for 4.2 ms), clears with hand-overs 3.7, compute 2.5,
+    landing 0.7.
+  - worker: idle 25.2, draws 12.6, `ReadbackDirtySurfaces` 3.4 (1.8), waits for the GPU 2.7 (4.2), hand-overs 1.4,
+    compute 1.3; 33.8 submits.
+  - Front: idle 21.2 (parked at an acquire), `wait_for` 20.3 (4.3), own work 13.0.
+  - Per frame the Data stage also runs 2315 `ZPassCounter` and 2315 `CounterReport` (occlusion counts), 1128
+    `RenderCondition`, 82 `ClearSurface`, 53 list snapshots and 12 list landings.
+  - Guest cores: 115 ms of guest code per frame over six cores (36 of them thread 86, background) and 7.0 ms inside
+    `wait_and_land_outside_gate`.
 - **What a millisecond is worth, measured** (`patches/tempexp-stage-delay.patch`: a busy delay of 4 us per draw in one
-  stage, or 25 us per guest submit; one run each, base 48.7 and 48.0 ms):
+  stage; one run each, base 48.7 ms):
 
   | Stage | work added per frame | median frame | frame per ms of work |
   | --- | --- | --- | --- |
@@ -41,20 +84,15 @@ One run of the rows build fell to 5.19 FPS (guest core at 88%, `hos_lock svc` 10
   | worker | 10.4 ms | 56.0 ms | 0.73 |
   | Image | 10.4 ms | 54.0 ms | 0.54 |
   | Front | 10.4 ms | 49.4 ms | 0.1 |
-  | guest (per submit) | 9.7 ms | 48.0 ms | 0 |
 
-  The three add up to more than 1: the stages run partly one after the other, because the Data stage and the guest
-  stop and wait for the worker several times a frame. Work saved in the Front or in the guest buys nothing now.
-- Data stage, % of wall (`sample.py e1 prof1`): waiting for input 15.5; blocked 22 (image landing at one address 8.4,
-  coherence gate 8.6, rule-2 wait for the Image stage 3.0, SSBO readback in `locate_ssbo` 2.2); draws 29.5 (cbufs 10.6,
-  SSBOs 4.4, geometry 2.6); compute 24.1 (window 12.0 with the landing inside, written SSBOs 4.8, `locate_ssbo` 2.3);
-  `write_inline_cbuf_batch` 11.8 (6.1 of it waiting for the gate); `prepare_zpass_report` 6.3.
-- Worker, % of wall: idle 48.6, draws 23.3 (descriptors 5.9), waits for the GPU 5.8, copy of landed surfaces 2.9.
-  Image stage: idle 49.2, draws 26.3, clears with hand-overs 7.3, end of compute 6.4.
-- Per frame: 2596 draws, 146 compute dispatches, 66 clears, 31.7 submits, 171 report pages, 50-56 hand-overs.
-- With Max Resolution off the frame is 39.6 ms and the Data stage is the limit (CPU 72%, blocked 13%, idle 12%); the
-  budget below was taken there.
-- Vibeden per frame on the weaker PC (49.6 FPS): front 11.8, back 17.1 (compute 1.8), render 9.1, worker 9.1 ms.
+  The three add up to more than 1: the stages run partly one after the other, because the Data stage stops and waits
+  for the worker several times a frame.
+- Per frame: 2970 draws in the Data stage (2616 reach the Image stage), 146 compute dispatches, 66 clears, 33.8
+  submits, 50 hand-overs.
+- With Max Resolution off the frame is 39.6 ms and the Data stage is the limit there too; the budget below was taken
+  there with the CPU sampler.
+- Yardstick: Vibeden's whole back costs 17.1 ms per frame for the same work on the weaker PC (49.6 FPS there: front
+  11.8, back 17.1 with compute 1.8, render 9.1, worker 9.1 ms). The Data stage alone is busy 2.4 times that.
 
 ## GPU side (Max Resolution on)
 
@@ -152,21 +190,28 @@ Compute costs 9.1 ms per frame here against 1.8 ms in Vibeden: the largest singl
 - Agent Mail task `#253` (`agy-quarto`, thread `ocarina-60fps`): port the overlay fix onto `origin/dev` as one commit.
 - Deferred visual item: flickering fern leaf with `list_indirect=on` (`docs/status.md` keeps it off by default).
 
-## Coherence gate: who holds it (`patches/tempdiag-gate-timing.patch`, one run)
+## Coherence gate: who waits and who holds (`frame_trace.py <dir> gate`, same run)
 
-| Thread | acquisitions | waited | held |
-| --- | --- | --- | --- |
-| guest cores | 136.4 M (1.2 M per second) | 72.7 s | 22.8 s |
-| Data | 4.9 M | 4.5 s | 3.6 s |
-| Image | 2.0 M | 1.1 s | 3.4 s |
-| worker | 15.8 k | 0.1 s | 1.0 s |
+Waits over 3 us and holds over 5 us, per frame; the function is the one that took the gate (`host_memory.rs`).
 
-The guest's are reads through the callback path (`read_bytes_internal`, 113 M), writes (`prepare_write_phase1`, 18.8 M)
-and atomic loads (4.5 M): instructions that faulted once and now ask the gate on every access. **Measured dead end for
-now:** letting a guest read skip the gate while the stamp mirror shows no GPU owner on its pages
-(`patches/tempexp-lockfree-guest-reads.patch`, 112.0 M of 112.1 M reads) gave 19.87 against 20.16 FPS (one run each):
-the guest has slack, so its waits are not in the frame. An exact version needs the beside-a-producer pages kept on
-the gated path (the mirror bit is clear for them); worth doing only when the guest phase becomes the limit.
+| Waits | per frame | ms | | Holds | per frame | ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| guest `read_bytes_internal` | 91.9 | 4.43 | | Image `mark_image_producers_batch` | 34.8 | 1.46 |
+| guest `prepare_write_phase1` | 45.9 | 4.35 | | worker `commit_ssbo_producer_landing_batch` | 22.1 | 1.38 |
+| Data `try_write_physical_gpu_inline_inner` | 41.8 | 2.11 | | Data `mark_image_producer_physical_ranges_inner` | 118.5 | 1.30 |
+| guest `atomic_load_u32_with_scratch` | 62.2 | 1.77 | | Image `discard_image_producers_batch` | 31.2 | 1.22 |
+| Data `try_write_physical_gpu_inline_batch_inner` | 17.5 | 1.01 | | Data `try_mark_image_producer_whole_page_if_unwatched` | 122.7 | 0.98 |
+| Image `try_write_physical_gpu_inline_inner` | 7.7 | 0.96 | | Data `commit_image_producer_landing_bytes` | 1.0 | 0.55 |
+| Data `arm_ro_and_snapshot_physical_pages_inner` | 16.4 | 0.87 | | guest `apply_va_backing_change` | 4.7 | 0.45 |
+
+The Data stage waits 4.7 ms per frame, about 50 us a time, which is the length of the batch holds of the Image stage and
+the worker and not of the guest's short ones (who it waits behind is a hypothesis). Over a whole run the guest cores take the gate 136 M times (1.2 M per
+second: `read_bytes_internal` 113 M, `prepare_write_phase1` 18.8 M, atomic loads 4.5 M), instructions that faulted
+once and now ask the gate on every access. **Measured dead ends:** letting a guest read skip the gate while the stamp
+mirror shows no GPU owner on its pages (`patches/tempexp-lockfree-guest-reads.patch`, 112.0 of 112.1 M reads) gave
+20.76 / 19.67 / 20.97 against 20.44 / 20.57 / 19.89 FPS (alternating, N=3): the guest waits for the pipeline anyway.
+Spinning before blocking on the gate (`VR_EXP_GATE_SPIN=400` in `patches/tempdiag-frame-trace-and-gate-spin.patch`)
+left the Data stage's waits at 4.19 against 4.80 ms per frame.
 
 ## Measuring traps
 

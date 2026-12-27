@@ -562,7 +562,8 @@ foreach ($t in @(@('WPR-Start', '-start CPU -filemode'), @('WPR-Stop', "-stop `"
 ```
 
 Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
-`python -I tools/diagsession-json/test_diagsession_json.py`, `python -I tools/renderdoc/test_rdc.py`.
+`python -I tools/diagsession-json/test_diagsession_json.py`, `python -I tools/renderdoc/test_rdc.py`,
+`python -I tools/frame-trace/test_frame_trace.py`.
 
 ### 8.5 Perfil de GPU por timestamps (`VIBERDEN_GPU_PROFILE`)
 
@@ -579,6 +580,66 @@ Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
 - **Interferência:** dois timestamps por span, só dentro da janela; o arquivo é escrito na primeira espera por
   toda a fila depois dela. Compare tempos de placa no mesmo clock: a RX 9070 XT fica a meio clock (`~1600 MHz`)
   enquanto a carga está abaixo de `~65%`.
+
+### 8.6 Traço de quadro por thread (`VIBERDEN_FRAME_TRACE`)
+
+- **O que mede:** o que cada thread do caminho do quadro fez, evento a evento, numa janela da rodada: cada
+  operação do estágio Data, do estágio Image e do worker Vulkan (pelo nome da variante), as esperas de cada
+  estágio pela fila, por um estágio seguinte, pela placa e pelo gate de coerência, os landings, cada trecho em
+  que um núcleo do guest roda uma thread do guest e por que ela parou, cada submit que o guest entrega (com o
+  número que o `Front` repete ao pegá-lo da fila) e o present. Responde "onde está o tempo do quadro e quem
+  espera quem" sem amostragem.
+- **Como ligar:** `VIBERDEN_FRAME_TRACE=<segundos até a janela>:<milissegundos de janela>` (ex.: `105:800`;
+  no máximo `5000` ms, porque cada thread guarda os eventos na memória até a janela fechar). Valor que não é
+  uma janela é erro e o programa não roda. `VIBERDEN_FRAME_TRACE_DIR=<pasta>` escolhe o destino (padrão
+  `viberden_frame_trace` na pasta temporária do sistema, fora do git); sai um arquivo `.vrft` por thread, com o
+  número da rodada no cabeçalho. O arquivo só ganha o nome `.vrft` quando está inteiro (antes disso é
+  `.part`), então quem lê a pasta com a rodada ainda viva nunca pega meio arquivo. Vale para `viberden-cli` e,
+  por herança de ambiente, para o que a GUI lança.
+  O log da sessão diz a janela e o número da rodada no cabeçalho (`[Log] frame_trace: non_benchmark=true
+  run=`) e o que chegou ao disco no fim (`[Stop] frame_trace: files= events= write_errors= state=`). Se o
+  programa termina antes de a janela abrir, se uma thread perde os eventos (pasta apagada, disco cheio) ou
+  nunca os entrega, ele avisa na saída de erro ao terminar (`viberden-cli: frame trace: ...`). Rodada com o
+  traço armado sai com `benchmark_valid=false` no log e no status do pipe de controle: serve para ler o quadro,
+  não para comparar FPS.
+- **Como ler:** `python -I tools/frame-trace/frame_trace.py <pasta> <comando>`. Um quadro vai de um `present`
+  ao seguinte. Pasta com arquivos de mais de uma rodada é lida só na rodada mais recente, e uma linha na saída
+  de erro diz qual e quantos arquivos antigos ficaram de fora. Arquivo estragado é erro que diz o nome dele;
+  arquivo cujo cabeçalho nem dá para ler fica de fora, com aviso.
+  - `summary`: ms por quadro de cada estágio, por operação e por espera (tempo exclusivo: o que passa dentro
+    de um span interno conta para ele), e pontos por quadro.
+  - `gantt <quadro> [ms por coluna]`: linha do tempo de um quadro, com as threads do guest e os estágios (a
+    última coluna termina junto com o quadro, então pode ser mais curta que as outras).
+  - `cores <quadro> [ms por coluna]`: que thread do guest cada núcleo roda e quanto da coluna tem guest rodando.
+  - `handovers [quadro]`: cada submit do guest: que thread o entregou e quando, quando o `Front` o pegou da
+    fila, quantas operações virou e quando o `Data` e o estágio que o `Front` espera terminaram o lote com a
+    última delas. O par submit/pegada é pelo número, e os comandos de cada submit são achados pela ordem dos
+    pontos no arquivo do `Front`, sem comparar horários.
+  - `gate`: esperas e posses longas do gate por thread e pela linha de `host_memory.rs` que o tomou.
+  - `guest`: ms rodando e ms fora depois de cada tipo de chamada, por thread do guest, e o sono pedido contra
+    o tempo fora (com `--speed-limit` acima de `100` o relógio do guest corre mais que o do host).
+- **Interferência:** nunca armado, antes da janela, ou depois que toda thread entregou seus eventos: uma leitura
+  atômica por ponto. Dentro da janela:
+  - uma leitura de relógio e um `push` por evento, perto de `40 ns`: um estágio com dezenas de milhares de
+    operações por quadro fica alguns por cento mais lento (Ocarina: `49–50 ms` para `53–55 ms`), e classes de
+    muitas operações pequenas leem maiores do que são;
+  - cada tomada do gate lê o relógio três vezes, uma delas com o gate na mão, haja evento ou não (esperas e
+    posses só viram evento acima de `3 µs` e `5 µs`), então as posses que `gate` mostra incluem essa leitura;
+    uma espera longa também grava o próprio ponto já com o gate na mão, e a posse seguinte lê esse tanto maior;
+  - cada entrada de um núcleo no guest consulta o id da thread com a trava do kernel na mão, e cada saída por
+    chamada copia os registradores para ler o primeiro argumento (depois do instante que fecha o trecho).
+
+  Nenhuma thread do quadro toca o disco: depois da janela cada uma entrega o buffer à thread do traço
+  (`viberden-frame-trace`) no seu próximo ponto, entre dois spans, ou ao terminar, e é essa thread que escreve.
+  Com a janela aberta ela não escreve nada: o buffer de uma thread que terminou dentro da janela espera na
+  memória até o fechamento. O estado só vira "toda thread tem seu arquivo" depois que o último arquivo foi
+  escrito. O buffer cresce em pedaços de `65 536` eventos que nunca são movidos.
+- **Onde fica:** gravador em `crates/viberden-frame-trace` (um por processo; não é estado de sessão), pedido
+  em `viberden-policy` (`frame_trace.rs`). Ponto novo: `viberden_frame_trace::span`/`labelled`/`point`/`slow`
+  no lugar medido; tipo de evento novo entra na lista `kinds!` e o leitor recebe o número dele pelo cabeçalho
+  do arquivo (os tipos que o leitor procura pelo nome estão em `USED_KINDS`; o teste do crate diz como refazer
+  o arquivo de exemplo `tools/frame-trace/fixture.vrft`, e o do leitor cobra que os dois batam).
+  Testes: `cargo test -p viberden-frame-trace` e `python -I tools/frame-trace/test_frame_trace.py`.
 
 ---
 

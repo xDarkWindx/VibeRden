@@ -44,17 +44,23 @@ Compute costs 9.1 ms per frame here against 1.8 ms in Vibeden: the largest singl
 
 ## Verified findings waiting for a design
 
-1. **Compute buffer on memory an image still owes** (`surf_rb`, 0.7-0.8 per frame, 1.6-2.1 ms each). The game reuses one
-   pool for images and buffers at different times of the frame: the 864x480 depth target at phys `0x1537d000`
-   (`0x1b0000` bytes) and the buffer bound at GPU VA `0x810056a000` (phys `0x154da000`) share bytes. When dispatch D1
-   binds the buffer for writing, `get_or_probe_window` misses (reason `arm_fail`), reads guest memory, and
-   `DataGpuMemoryBus::ensure_read_ready_for_phys` lands the plain-bytes leftover of the depth target (`4096x81`,
-   `src=hand_over`) through the worker. The bytes are real texels, not padding. Exact way out: give the bytes to the
-   buffer window on the GPU, as `HandOver` does between images (architecture §7.4.4 sends them through memory today).
-2. **Leftovers keep the padding of the old image.** `HandOver::plan` (`surface_bytes.rs`) makes `rest` from the whole
-   footprint of the sources. The 240x135 target at `0x1549f000` ends in block-linear padding where the game keeps the same
-   buffer (`+0x3b000`), so a `2048x1` leftover owns the buffer's page. Excluding padding only from the drawn marks was
-   tried and does nothing (patch `exp-drawn-padding.patch`, 5% slower): the cut belongs in `rest`.
+1. **An image owns and writes the padding at the end of its block-linear layout** (80% of the image landings that the
+   Data stage waits for: `image_landings` 1082x `gpu read of 0x4 <- 240x135 ... at=-0x3b000` and ~1080x on its `2048x1`
+   leftover, of ~2700 per run; 0.7-0.8 per frame, 1.6-2.1 ms each). The 240x135 target at phys `0x1549f000` has rows up to
+   `+0x3a200`; the layout goes on to `+0x3c000` (two blocks of 128 rows), and the game keeps a compute buffer at `+0x3b000`
+   (GPU VA `0x810056a000`). Today the image is marked as the owner of the whole footprint (`mark_written`, `pre_mark`,
+   the `drawn` index), `HandOver::plan` hands the padding on to a `2048x1` leftover, and a landing writes zeros over it
+   (`surface_io.rs` `pack_dirty_surface_for_guest`: `vec![0u8; foot_usize]`, written over all of `key.phys_ranges` by
+   `PackedSurface::writes`). The console writes only rows, so this is also a fidelity defect: the buffer's bytes in guest
+   memory are zeroed at each landing (hidden here because the dispatch writes them again).
+   Design: keep `key.phys_ranges` as the place of the surface (textures match on it, `resident_textures.rs`
+   `starts_with`) and add the memory that holds rows as a second fact, used by every owner mark, by `HandOver::plan`
+   (`old`, `new`, `rest`), by the landing writes, and by the Data stage's `note_image_writes`. Excluding padding from
+   the drawn marks alone was tried and does nothing (`exp-drawn-padding.patch`, 5% slower with one range per column).
+2. **Compute buffer on memory that held real texels** (the rest of those landings: `4096xN` plain-bytes leftovers of the
+   864x480 depth target at `0x1537d000`, whose rows do cover `0x154da000`). The game reuses one pool for images and
+   buffers at different times of the frame. Exact way out: give the bytes to the buffer window on the GPU, as `HandOver`
+   does between images (architecture §7.4.4 sends them through memory today).
 3. **Pointer-table reads** in `locate_ssbo` (8 bytes at phys `0x172fb4940`, binding 1323) wait for an SSBO readback about
    once per frame (0.3-0.8 ms). ~7 window misses per frame with no cover at VA `0x100000000`, `0x100001190`, `0x100001200`.
 4. **Coherence gate**: one mutex for every guest slow-path access and every GPU-side memory operation; the Data stage
@@ -76,4 +82,6 @@ Compute costs 9.1 ms per frame here against 1.8 ms in Vibeden: the largest singl
 
 - The first run of a suite is slower. A leftover `viberden-cli` or a monitor that is off spoils the numbers (Parsec virtual
   display, `docs/tools.md` §9.1).
-- `cargo fmt --all -- --check` has 455 diffs that predate this branch.
+- `cargo xtask check` is red on this branch since the Stage 3 checkpoint: the format step is fixed, the clippy step fails
+  (`viberden-host-mem` 11 errors, `viberden-gpu-core` 5, the crates after them not reached). Nothing here goes to `dev`
+  before that is paid.

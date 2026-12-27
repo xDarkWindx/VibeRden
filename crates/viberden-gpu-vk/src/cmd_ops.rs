@@ -646,6 +646,7 @@ pub(crate) fn wait_timeline_semaphore_raw(
     timeline: vk::Semaphore,
     value: GpuFenceSeq,
 ) -> Result<(), vk::Result> {
+    let _traced = viberden_frame_trace::span(viberden_frame_trace::Kind::GpuWait, value.get());
     let (sems, vals) = ([timeline], [value.get()]);
     let info = vk::SemaphoreWaitInfo::default()
         .semaphores(&sems)

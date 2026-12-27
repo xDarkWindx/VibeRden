@@ -3205,6 +3205,7 @@ name = "viberden-gpu-core"
 version = "0.1.0"
 dependencies = [
  "lz4_flex",
+ "viberden-frame-trace",
  "viberden-hw-spec",
  "viberden-memory-model",
  "viberden-policy",
@@ -3217,6 +3218,7 @@ name = "viberden-gpu-vk"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "viberden-frame-trace",
  "viberden-gpu-core",
  "viberden-hw-spec",
  "viberden-policy",

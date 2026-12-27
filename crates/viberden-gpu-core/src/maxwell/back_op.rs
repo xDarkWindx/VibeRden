@@ -357,6 +357,38 @@ pub enum BackOp {
     CpuMemorySync,
 }
 
+impl BackOp {
+    /// The variant's name, for diagnostics that tell operations apart by kind.
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::InlineCbufBatch { .. } => "InlineCbufBatch",
+            Self::DrawBase { .. } => "DrawBase",
+            Self::DrawDelta { .. } => "DrawDelta",
+            Self::ClearSurface { .. } => "ClearSurface",
+            Self::RenderCondition { .. } => "RenderCondition",
+            Self::Barrier3d { .. } => "Barrier3d",
+            Self::SyncpointIncrement { .. } => "SyncpointIncrement",
+            Self::SemaphoreRelease { .. } => "SemaphoreRelease",
+            Self::SemaphoreReportRelease { .. } => "SemaphoreReportRelease",
+            Self::ZPassCounter { .. } => "ZPassCounter",
+            Self::CounterReport { .. } => "CounterReport",
+            Self::SemaphoreReportAcquire { .. } => "SemaphoreReportAcquire",
+            Self::I2mUpload { .. } => "I2mUpload",
+            Self::DmaCopy { .. } => "DmaCopy",
+            Self::DmaClear { .. } => "DmaClear",
+            Self::DmaQueryReport { .. } => "DmaQueryReport",
+            Self::Fermi2dMethod { .. } => "Fermi2dMethod",
+            Self::ComputeMethod { .. } => "ComputeMethod",
+            Self::SnapshotListWords { .. } => "SnapshotListWords",
+            Self::ReleaseListSlot { .. } => "ReleaseListSlot",
+            Self::LandListWords { .. } => "LandListWords",
+            Self::PatchComputeListState { .. } => "PatchComputeListState",
+            Self::CpuMemorySync { .. } => "CpuMemorySync",
+        }
+    }
+}
+
 /// Internal lightweight 3D op produced by [`Maxwell3dEngine`](super::Maxwell3dEngine)'s fast Front
 /// path, bypassing unused `Maxwell3dOp` attachment vectors and `Box<Maxwell3dDrawState>` clones
 /// on delta draws.
@@ -593,6 +625,16 @@ pub trait BackOpSink {
 #[cfg(test)]
 mod tests {
     use super::{BackOp, Front3dOp};
+
+    #[test]
+    fn kind_name_is_the_name_of_the_variant() {
+        assert_eq!(BackOp::CpuMemorySync.kind_name(), "CpuMemorySync");
+        assert_eq!(
+            BackOp::SyncpointIncrement { id: 3 }.kind_name(),
+            "SyncpointIncrement"
+        );
+        assert_eq!(BackOp::Barrier3d { method: 0 }.kind_name(), "Barrier3d");
+    }
 
     #[test]
     fn back_op_is_send_and_compact() {

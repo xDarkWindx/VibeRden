@@ -1795,6 +1795,7 @@ impl WindowSwapchainCore {
         match unsafe { sc.loader.queue_present(h.queue, &present_info) } {
             Ok(suboptimal) => {
                 sc.on_present_succeeded(img_idx, idx, used_present_fence, submitted_seq);
+                viberden_frame_trace::point(viberden_frame_trace::Kind::Present, 0);
                 self.stats.frames_presented = self.stats.frames_presented.saturating_add(1);
                 if is_external {
                     self.stats.resident_vram_presents =

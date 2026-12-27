@@ -909,6 +909,7 @@ impl Maxwell3dVkSession {
     }
 
     fn submit_async(&mut self, cb: vk::CommandBuffer, cause: SubmitCause) -> Res<GpuFenceSeq> {
+        viberden_frame_trace::point(viberden_frame_trace::Kind::VkSubmit, self.fence_seq.get());
         let t0 = self.perf.start_timer();
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;

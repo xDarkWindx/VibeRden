@@ -226,6 +226,7 @@ impl BackStageProgress {
         if target_seq == 0 || self.consumed_seq.load(Ordering::Acquire) >= target_seq {
             return Ok(());
         }
+        let _traced = viberden_frame_trace::span(viberden_frame_trace::Kind::WaitStage, target_seq);
         for _ in 0..WAIT_SPIN_ITERS {
             std::hint::spin_loop();
             if self.consumed_seq.load(Ordering::Acquire) >= target_seq {

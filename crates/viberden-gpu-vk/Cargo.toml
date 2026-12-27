@@ -11,6 +11,7 @@ test-hooks = []
 
 [dependencies]
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "debug", "std"] }
+viberden-frame-trace = { path = "../viberden-frame-trace" }
 viberden-gpu-core = { path = "../viberden-gpu-core" }
 viberden-hw-spec = { path = "../viberden-hw-spec" }
 viberden-policy = { path = "../viberden-policy" }

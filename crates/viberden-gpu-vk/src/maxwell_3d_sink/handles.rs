@@ -846,6 +846,7 @@ impl VkMaxwell3dLandHandle {
         from_host: bool,
         cutoff_op_seq: Option<u64>,
     ) -> Result<LandedSsbos, GpuExecError> {
+        let _traced = viberden_frame_trace::span(viberden_frame_trace::Kind::SsboReadback, 0);
         let parts = taken.parts();
         // On every early return the landing ends after its records are back in the index.
         let TakenSsbos {
@@ -1164,6 +1165,7 @@ impl VkMaxwell3dLandHandle {
         commit: &mut ResidentLandCommitFn<'_>,
         rearm: Option<&mut ResidentRearmFn<'_>>,
     ) -> Result<u64, GpuExecError> {
+        let _traced = viberden_frame_trace::span(viberden_frame_trace::Kind::Landing, 0);
         let t_land = Instant::now();
         self.perf.vk_land_calls.fetch_add(1, Ordering::Relaxed);
         let res = self.land_filtered_with_inner(by, phys_ranges, commit, rearm);

@@ -944,6 +944,56 @@ pub(super) enum WorkerMsg {
     },
 }
 
+impl WorkerMsg {
+    /// The variant's name, for diagnostics that tell messages apart by kind.
+    pub(super) const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::QueryDeviceCaps { .. } => "QueryDeviceCaps",
+            Self::Clear { .. } => "Clear",
+            Self::Draw { .. } => "Draw",
+            Self::RdcCapture { .. } => "RdcCapture",
+            Self::QueryResidentSurfaces { .. } => "QueryResidentSurfaces",
+            Self::ResidentClear { .. } => "ResidentClear",
+            Self::ResidentDraw { .. } => "ResidentDraw",
+            Self::ResidentBlit2d { .. } => "ResidentBlit2d",
+            Self::ResidentClearAsync { .. } => "ResidentClearAsync",
+            Self::ResidentDrawAsync { .. } => "ResidentDrawAsync",
+            Self::ResidentBlit2dAsync { .. } => "ResidentBlit2dAsync",
+            Self::HandOverAsync { .. } => "HandOverAsync",
+            Self::ResidentCompute { .. } => "ResidentCompute",
+            Self::ResidentComputeAsync { .. } => "ResidentComputeAsync",
+            Self::PreloadTexturesAsync { .. } => "PreloadTexturesAsync",
+            Self::GraphicsBarrier { .. } => "GraphicsBarrier",
+            Self::SnapshotListWordsAsync { .. } => "SnapshotListWordsAsync",
+            Self::LandListWordsAsync { .. } => "LandListWordsAsync",
+            Self::FillResidentSsbo { .. } => "FillResidentSsbo",
+            Self::CopyResidentSsbo { .. } => "CopyResidentSsbo",
+            Self::ReadListSlots { .. } => "ReadListSlots",
+            Self::ZPass { .. } => "ZPass",
+            Self::FlushPendingBatch { .. } => "FlushPendingBatch",
+            Self::ReadbackDirtySurfaces { .. } => "ReadbackDirtySurfaces",
+            Self::ApplyBufferUpdates { .. } => "ApplyBufferUpdates",
+            Self::ReadbackDirtySsbos { .. } => "ReadbackDirtySsbos",
+            Self::LandSsbosEarly { .. } => "LandSsbosEarly",
+            Self::CheckProducerGen { .. } => "CheckProducerGen",
+            Self::MarkSurfaceClean { .. } => "MarkSurfaceClean",
+            Self::ReadbackResidentSurface { .. } => "ReadbackResidentSurface",
+            Self::ReadbackResidentRgba8 { .. } => "ReadbackResidentRgba8",
+            Self::EvictResidentSurfaces { .. } => "EvictResidentSurfaces",
+            Self::TryPresentResident { .. } => "TryPresentResident",
+            Self::PresentRgba8Fallback { .. } => "PresentRgba8Fallback",
+            Self::SetWindowDisplay { .. } => "SetWindowDisplay",
+            Self::CaptureWindowScreenshot { .. } => "CaptureWindowScreenshot",
+            Self::AttachDataImageSync { .. } => "AttachDataImageSync",
+            Self::EndSubmitEagerLand { .. } => "EndSubmitEagerLand",
+            Self::CopyForCpu { .. } => "CopyForCpu",
+            Self::RunInitHook { .. } => "RunInitHook",
+            Self::Batch { .. } => "Batch",
+            Self::Shutdown { .. } => "Shutdown",
+        }
+    }
+}
+
 pub(super) fn map_worker_storage_images(
     storage_images: &[WorkerStorageImage],
 ) -> Vec<Maxwell3dStorageImageInput<'_>> {
@@ -3066,6 +3116,8 @@ impl WorkerState {
 
     #[expect(clippy::too_many_lines, reason = "one arm per worker message")]
     fn handle_msg(&mut self, msg: WorkerMsg) -> bool {
+        let _traced =
+            viberden_frame_trace::labelled(viberden_frame_trace::Kind::Op, msg.kind_name());
         match msg {
             WorkerMsg::QueryDeviceCaps { target, reply } => {
                 let res = if self.config.residency_mode == GpuResidencyMode::Exact {
@@ -3744,7 +3796,10 @@ impl WorkerState {
                 } else {
                     IDLE_REPAINT_POLL
                 };
-                match rx.recv_timeout(wait) {
+                let idle = viberden_frame_trace::span(viberden_frame_trace::Kind::Idle, 0);
+                let received = rx.recv_timeout(wait);
+                drop(idle);
+                match received {
                     Ok(mut msg) => loop {
                         if !self.handle_msg(msg) {
                             break 'win_loop;
@@ -3772,8 +3827,11 @@ impl WorkerState {
             }
         } else {
             'hl_loop: loop {
+                let idle = viberden_frame_trace::span(viberden_frame_trace::Kind::Idle, 0);
                 let mut msg = if self.has_copies_coming() {
-                    match rx.recv_timeout(EAGER_RETIRE_POLL) {
+                    let received = rx.recv_timeout(EAGER_RETIRE_POLL);
+                    drop(idle);
+                    match received {
                         Ok(m) => m,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             self.finish_copies_in_quiet();
@@ -3782,7 +3840,9 @@ impl WorkerState {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break 'hl_loop,
                     }
                 } else {
-                    let Ok(m) = rx.recv() else {
+                    let received = rx.recv();
+                    drop(idle);
+                    let Ok(m) = received else {
                         break 'hl_loop;
                     };
                     m
@@ -4063,5 +4123,20 @@ mod eager_end_tests {
         });
         assert_eq!(chunks, vec![vec![10], vec![11], vec![12], vec![13]]);
         assert_eq!(outcomes, vec![true, true, false, true]);
+    }
+}
+
+#[cfg(test)]
+mod kind_name_tests {
+    use super::WorkerMsg;
+
+    #[test]
+    fn kind_name_is_the_name_of_the_variant() {
+        assert_eq!(WorkerMsg::GraphicsBarrier.kind_name(), "GraphicsBarrier");
+        assert_eq!(
+            WorkerMsg::EndSubmitEagerLand.kind_name(),
+            "EndSubmitEagerLand"
+        );
+        assert_eq!(WorkerMsg::Batch(Vec::new()).kind_name(), "Batch");
     }
 }

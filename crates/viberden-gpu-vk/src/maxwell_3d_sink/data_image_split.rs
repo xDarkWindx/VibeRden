@@ -1656,6 +1656,8 @@ impl SplitImageStage {
         op: ImageOp,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        let _traced =
+            viberden_frame_trace::labelled(viberden_frame_trace::Kind::Op, op.kind_name());
         let op_seq = op.op_seq();
         let _img_op_guard =
             (op_seq != 0).then(|| super::dirty_ssbo::ImageOpSeqGuard::enter(op_seq));

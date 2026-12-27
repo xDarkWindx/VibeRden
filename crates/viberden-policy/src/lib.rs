@@ -3,6 +3,7 @@
 //! Unified policy registry, dated experimental key guard, and session-owned [`LogBudget`] (Layer 1).
 
 pub mod experiments;
+pub mod frame_trace;
 pub mod gpu_profile;
 pub mod log_budget;
 pub mod log_selection;
@@ -12,6 +13,10 @@ pub mod spec;
 pub use experiments::{
     ACTIVE_EXPERIMENTS, CalendarDate, EXP_GPU_DATA_IMAGE, EXP_GPU_FRONT_BACK, EXP_LIST_INDIRECT,
     ExperimentalKeySpec, RETIRED_KEY_NAMES, is_valid_key_token, validate_experiments,
+};
+pub use frame_trace::{
+    ENV_FRAME_TRACE_DIR_VAR, ENV_FRAME_TRACE_VAR, FrameTraceRequest, FrameTraceRequestError,
+    MAX_FRAME_TRACE_MS, parse_frame_trace, read_env_frame_trace,
 };
 pub use gpu_profile::{
     ENV_GPU_PROFILE_LOG_VAR, ENV_GPU_PROFILE_VAR, ENV_GPU_PROFILE_WINDOW_VAR, GpuProfileConfig,

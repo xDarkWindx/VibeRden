@@ -3197,6 +3197,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "viberden-frame-trace"
+version = "0.1.0"
+
+[[package]]
 name = "viberden-gpu-core"
 version = "0.1.0"
 dependencies = [

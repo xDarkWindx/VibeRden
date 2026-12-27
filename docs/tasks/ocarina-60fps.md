@@ -1,48 +1,79 @@
-# Ocarina of Time (`0400486024DEC000`) — 60 FPS Cross-Session Handoff
+# Ocarina of Time (`0400486024DEC000`) — 60 FPS cross-session handoff
 
-Branch: `perf/ocarina-60fps`
-Checkpoint commit: `9edbb2c5334b45e1383099a64893c6a2416dde5d` (`9edbb2c5`)
+Branch: `perf/ocarina-60fps`. Remove this file (`git rm docs/tasks/ocarina-60fps.md`) when the milestone closes.
 
-> Remove this file (`git rm docs/tasks/ocarina-60fps.md`) when the milestone work closes.
+Scene: saved world, standing still. Machine: Ryzen 7 5800X3D + RX 9070 XT, Windows 11. Policies:
+`gpu_threading=split,cpu_threading=multicore,image_alias=gpu,gpu_front_back=on,list_indirect=on,fastmem_fault_site=by-cause,gpu_data_image=on`,
+`--vsync immediate --speed-limit 1000 --audio off`, stats medium, 60 FPS mod on, no LTO. Scratch tooling, builds and logs
+(outside git): `E:\Temp\oot-60fps\cl\` (`build.ps1`, `run.py`, `sample.py`, `anatomy.py`, `mainwait.py`).
 
-## Current Baseline & Latest Batch #3 Numbers (`win32-swapchain`, no `--frame-tcp`)
+## Where it stands (measured, N=3 alternating, first run of a suite discarded as warm-up)
 
-- Baseline (`M15 Stage 2` sequential split): `20.193 FPS` (`Back 40.233 ms/f`).
-- `iso-batch3-off`: **`20.742 FPS`** (`med 47.747 ms`, `p95 54.595 ms`, `low1 13.94`, `back 39.617 ms`, `kept_away=0`, `watch landings=0`).
-- `diag-full-batch3-split` W20–W26 (before death spiral, even with `--stats full`): **`20.37–21.21 FPS`** (`med 43.0–44.3 ms`, `back 30.1–33.7 ms/f`, `image 21.6–22.5 ms/f`, `tex 6.6–8.1 ms/f`, `iw 3.1–4.5 ms/f`).
-- `iso-batch3-split` / `diag-full-batch3-split` W27–W28 (death spiral): **`10.345 FPS`** (`med 101.814 ms`, `image 65.0 ms/f`, `tex` spiked `6.6 -> 40.3 ms/f`, `iw 7333 / 20579.2 ms`, `rest_copy_diag: hit_done=88 hit_pend=443` vs `978 / 0` in `off`).
+| Build | FPS | median | p95 | 1% low |
+| --- | --- | --- | --- | --- |
+| before the yield fix | 23.95 / 24.47 / 24.04 | 39.3 ms | 58.8 / 56.3 / 60.0 ms | 10.0 / 11.8 / 11.4 FPS |
+| `hos: take a guest yield ... like any other call` | 25.24 / 25.24 / 24.72 | 39.3 ms | 44.2 / 43.4 / 44.1 ms | 17.1 / 17.9 / 17.0 FPS |
+| Vibeden, same machine, stats medium | 59.8 capped, 59.4 uncapped | | | |
 
-Artifacts (outside git): `E:\Temp\oot-60fps\m16-batch2\`, `E:\Temp\oot-60fps\m16-batch2b-wpr\`, `E:\Temp\oot-60fps\m16-batch3\`.
+The yield fix removes the stalls (a host `thread::yield_now()` after each guest yield came back up to a 15 ms timer tick
+later, ~120-136 times per run); it does not move the median. 60 FPS needs every stage under 16.6 ms per frame.
 
-## Verified Root Causes Ready for Batch #3b
+## Frame model (measured by sampling and stage marks)
 
-1. **Unbounded multi-frame lead** — `crates/viberden-cli/src/run.rs:7967,7969`
-   - `DATA_IMAGE_QUEUE_CAP = 2048` × `IMAGE_BATCH_LIMIT = 32` allows `65,536` ops in flight (multiple frames), filling `UndoJournal` and causing `rest_copy_diag` `hit_pend` spikes (`0 -> 768`).
-   - Fix: right-size to `32` batches × `16` ops (`512` ops) and re-check `hit_pend`.
+- The GPU pipeline handles one frame's commands in ~36-37 ms: Front -> Data (`viberden-gpu-back`) -> Image
+  (`viberden-gpu-image`) -> worker (`viberden-vk-maxwell3d`). The guest phase (17-24 ms; main thread JIT 8-9 ms, ~15 ms
+  waiting on its own job workers, ~7.9 ms on the frame fence) overlaps the previous frame's GPU work, so it is not the
+  limit today.
+- **The Data stage is the limit**: of a 39.6 ms frame it is idle in `recv` only 12%. CPU 72% (28.5 ms) plus 13% (5.3 ms)
+  blocked. Worker ~21 ms and Image ~18 ms come next. Per frame: 2580 draws, 147 compute dispatches, 67 clears, 32.2
+  submits, ~177 report pages, 61.6 hand-overs.
+- Vibeden per frame on the weaker PC (49.6 FPS): front 11.8, back 17.1 (compute 1.8), render 9.1, worker 9.1 ms.
 
-2. **`UndoJournal` O(N) mutex scan & bloom saturation** — `crates/viberden-gpu-vk/src/maxwell_3d_sink/undo_journal.rs:219,527,572`
-   - `active_buckets` is only 512 bits (`BUCKET_WORDS = 8`), and any span `>64` pages (`>256 KiB`) unconditionally returns `true` from `may_overlap_span_lockfree`, locking `inner` and linearly scanning up to `65,536` entries (`guard.entries.iter().rev()`).
-   - Fix: add lock-free 4 MiB coarse region bitmask (`16 × AtomicU64`) + `4096`-bit page bloom + O(1) per-page index inside `UndoJournalInner`, plus `[Stop] undo_diag:` telemetry.
+## Data stage budget (% of wall, frame 39.6 ms; `sample.py y1 ... --names viberden-gpu-back`)
 
-3. **Spurious dirty-surface `surf_rb` stalls & generic `"gpu read"` tag** — `crates/viberden-cli/src/run.rs:8964-9045`
-   - `DataGpuMemoryBus::{ensure_read_ready_for_phys, prepare_write_phys}` passes hardcoded `"gpu read"` instead of `exec_op_tag`, and lands `240x135x1` (`812×` in split vs `0×` in `off`) / `2048x1x1` (`534×` write + `217×` 1B write) while `DataStage` runs ahead of `ImageStage`.
-   - Fix: forward `exec_op_tag` and, before landing a dirty surface (`land_surf == true`), drain `ImageStage` to the highest actually buffered/sent op (`btx.max_op_seq.max(btx.last_sent_op)` — NOT unemitted `prev_emitted_op`), then re-check `overlaps_dirty_phys_ranges`.
+| Item | % | Notes |
+| --- | --- | --- |
+| draws | 34.7 | cbufs 13.0 (`CbufReadCache::read_cached_tracked_slow` 7.7), SSBOs 5.4, geometry 2.8 |
+| compute | 23.0 | `prepare_resident_compute_data` 19.2: window probe 8.2, `register_written_ssbos` 6.9, `locate_ssbo` 1.9 |
+| `write_inline_cbuf_batch` | 10.4 | 2.8 of it waiting on the coherence gate |
+| `prepare_zpass_report` | 6.3 | `VirtualProtect` 1.6 |
+| blocked, all callers | 13.3 | surface landing 4.5, coherence gate 5.3, rule-2 image wait 2.1, SSBO readback 1.4 |
+| `VirtualProtect`, all callers | 3.3 | report pages 1.6, written SSBO pages 1.7 |
 
-4. **Global Rule 2 stalls from compute `insert_unknown`** — `crates/viberden-gpu-vk/src/maxwell_3d_sink/data_image_split.rs:1126-1135`
-   - `SplitDataStage::prepare_compute` calls `self.image_writes.insert_unknown(op_seq)` on every compute dispatch with any writable storage image, causing global full-pipeline `iw` waits (`11,724` waits in `diag-full-batch3-split`, `rc = 4.34 ms/f`).
-   - Fix: resolve exact writable storage image physical ranges in `prepare_compute` (reusing `cbufs`/`snapshot` like `texel_windows::buffer_images`), keeping `insert_unknown` only as fallback for unresolvable TICs.
+Compute costs 9.1 ms per frame here against 1.8 ms in Vibeden: the largest single gap.
 
-## Next CPU Targets After Batch #3b
+## Verified findings waiting for a design
 
-- `back` (`30.1–32.7 ms/f`): `draw.cb ~5.3 ms/f`, `cp.ssbo ~4.9 ms/f`, `core.cb ~4.5 ms/f` (`unarm_eq = 1.56M / 4.78 GB`, `unarm_chg = 3.31M`).
-- `worker` (`24.7–26.5 ms/f`): `desc ~4.1 ms/f` (`cb=1.34s`, `ds=1.08s`, `ss=0.36s`), `rec ~3.0 ms/f`, `ho ~2.0 ms/f`, `idle_eager=20,403`.
-- `image` (`21.6–22.5 ms/f`): `tex 6.6–7.5 ms/f`, `heap 2.2 ms/f`, `rt 1.9 ms/f`, `clear 1.8 ms/f`.
+1. **Compute buffer on memory an image still owes** (`surf_rb`, 0.7-0.8 per frame, 1.6-2.1 ms each). The game reuses one
+   pool for images and buffers at different times of the frame: the 864x480 depth target at phys `0x1537d000`
+   (`0x1b0000` bytes) and the buffer bound at GPU VA `0x810056a000` (phys `0x154da000`) share bytes. When dispatch D1
+   binds the buffer for writing, `get_or_probe_window` misses (reason `arm_fail`), reads guest memory, and
+   `DataGpuMemoryBus::ensure_read_ready_for_phys` lands the plain-bytes leftover of the depth target (`4096x81`,
+   `src=hand_over`) through the worker. The bytes are real texels, not padding. Exact way out: give the bytes to the
+   buffer window on the GPU, as `HandOver` does between images (architecture §7.4.4 sends them through memory today).
+2. **Leftovers keep the padding of the old image.** `HandOver::plan` (`surface_bytes.rs`) makes `rest` from the whole
+   footprint of the sources. The 240x135 target at `0x1549f000` ends in block-linear padding where the game keeps the same
+   buffer (`+0x3b000`), so a `2048x1` leftover owns the buffer's page. Excluding padding only from the drawn marks was
+   tried and does nothing (patch `exp-drawn-padding.patch`, 5% slower): the cut belongs in `rest`.
+3. **Pointer-table reads** in `locate_ssbo` (8 bytes at phys `0x172fb4940`, binding 1323) wait for an SSBO readback about
+   once per frame (0.3-0.8 ms). ~7 window misses per frame with no cover at VA `0x100000000`, `0x100001190`, `0x100001200`.
+4. **Coherence gate**: one mutex for every guest slow-path access and every GPU-side memory operation; the Data stage
+   alone waits 2.1 ms per frame on it.
+5. **Kernel lock** (for when the guest phase is the limit): `hos_lock svc=` 9.25M acquires, 4.0M contended, 92 s waited
+   per run summed over the cores; the timer thread is not starved (1.28-1.34 s per run).
+6. **Front capacity cliffs**: `QueuedWrites::recent_inline_runs` (256), `front_qmd_overlays` (32), `QueuedReleases` (256)
+   and the 64-slot Front queue filling with `ResumeParked`. Lifting them was measured without the host yield: 24.66 /
+   24.36 / 24.50 against 25.39 / 25.32 FPS. No gain until the Data stage is faster.
 
-## Pending External / Review Task (`#253` from `claudao-quarto`)
+## Not re-verified this round (from the earlier handoff)
 
-- Agent Mail: `http://192.168.31.19:8765/mcp/`, thread `ocarina-60fps`, agent `agy-quarto`, last inbox ID `253`.
-- Task: port ONLY the overlay fix (`5f281f7d + b85a99ab`) onto `origin/dev` in a separate worktree + separate `CARGO_TARGET_DIR` as 1 squashed commit, run mutation check on `overlay_blocks_early_land_and_merges_into_landing_until_worker_acks_patch`, pass `cargo xtask check`, run 1 Ocarina check reporting `early_land_blk_ovl`, push a review branch, and send the SHA to `claudao-quarto` before touching `dev`.
+- `DATA_IMAGE_QUEUE_CAP` x `IMAGE_BATCH_LIMIT` lets several frames be in flight (`run.rs`); `SplitDataStage::prepare_compute`
+  calls `image_writes.insert_unknown` for compute with writable storage images (rule-2 waits).
+- Agent Mail task `#253` (`agy-quarto`, thread `ocarina-60fps`): port the overlay fix onto `origin/dev` as one commit.
+- Deferred visual item: flickering fern leaf with `list_indirect=on` (`docs/status.md` keeps it off by default).
 
-## Deferred Visual Item
+## Measuring traps
 
-- Flickering fern leaf (deferred until after major FPS gains).
+- The first run of a suite is slower. A leftover `viberden-cli` or a monitor that is off spoils the numbers (Parsec virtual
+  display, `docs/tools.md` §9.1).
+- `cargo fmt --all -- --check` has 455 diffs that predate this branch.

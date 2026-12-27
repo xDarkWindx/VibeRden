@@ -42,14 +42,15 @@ segundo); imagem recusada pelo casador de *storage* quando outra superfície suj
 compute espera o worker; textura do banco com só parte dos níveis desenhados mostra zero no resto; trava do kernel segurada
 por até `2,8 ms` em `nvhost-nvdec`/`nvhost-vic`.
 
-**Fila de desempenho do Switch 2** (a parede é a thread `GPUBack`; por quadro do mundo salvo do Ocarina):
+**Fila de desempenho do Switch 2** (mundo salvo do Ocarina, 5800X3D + RX 9070 XT; a parede é o estágio `Data` do
+`GPUBack` dividido, ocupado `88%` de um quadro de `39,6 ms`; números e método em [tasks/ocarina-60fps.md](tasks/ocarina-60fps.md)):
 
-1. Pousos que o `GPUBack` espera (~23 leituras de volta, `11 ms`) e um pouso de imagem (`6,7 ms`).
-2. Envios à placa: ~50 por quadro contra `21,7` do Vibeden; hipótese: consultas de oclusão.
-3. Relatórios de contador de pixels: 2.300 por quadro.
+1. Compute no `Data`: `9,1 ms` por quadro contra `1,8` do Vibeden; um pouso de imagem (`1,6–2,1 ms`) sempre que um
+   buffer ocupa memória que uma imagem ainda deve, e `register_written_ssbos` (`2,7 ms`).
+2. Trava de coerência e `VirtualProtect`: `2,1` e `1,3 ms` por quadro só no `Data` (páginas de relatório e de SSBO escrito).
+3. Cbufs por draw (`5,1 ms`) e `write_inline_cbuf_batch` (`4,1 ms`); depois `worker` (`~21 ms`) e `Image` (`~18 ms`).
 4. `list_indirect` (listas de comandos escritas pela placa, architecture §5): desligado, porque a folhagem pisca depois de
    ~10 s.
-5. Dividir o `GPUBack` em conferência e gravação (architecture §5.4).
 
 **Próximas ideias para o Switch 1 (hipóteses):** lista de blocos traduzidos guardada entre partidas (`PrecompileShared` já
 existe na biblioteca rápida); ler o código do guest em pedaços na tradução; submissões de Host1x fora da trava do kernel;
@@ -123,7 +124,7 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Jogo | Cena de referência | Âncora | Meta inicial |
 | --- | --- | --- | --- |
 | **Pokopia** (`0400A3A01EE4C000`) | Cena leve (primeiro alvo NX2) | A fixar após abrir em `exact` | 60 FPS estáveis, imagem certa |
-| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `15,1 FPS` (uma rodada; `12–15` nas builds vizinhas) com `gpu_threading=split`, `image_alias=gpu` e `gpu_front_back=on` (era `0,3–2,3`; `16,5` numa RTX 5060 Ti), contra `49,6` do Vibeden na RTX. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
+| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `25,1 FPS` (`N=3`: `25,24/25,24/24,72`; `1% low` `17`) com `gpu_threading=split`, `image_alias=gpu`, `gpu_front_back=on`, `gpu_data_image=on` e `list_indirect=on` (era `15,1`), contra `59,4` do Vibeden na mesma máquina. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
 | **FE** (`04007EF01F8AE000`) | Praça | `43,8 FPS` (uma rodada) com as mesmas políticas (era `26,5–27,5`; [histórico](tasks/vibeden-parity.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; 60 FPS |
 | **Bananza** (`040074A01BF12000`) | Caverna | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
 
@@ -142,4 +143,6 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Cache L1 de cbuf de `256` para `2048` posições | Os erros por conflito são baratos: `Back` em `23,6` contra `23,1 ms/f` |
 | LTO para fechar a distância | Excluído por decisão do usuário: o Vibeden de referência também é sem LTO |
 | `exp:hos_fast_yield` (pulo sem trava de `SleepThread(0/-1)` e `GetCurrentProcessorNumber`) | Perdeu nos dois pares do A/B (`20,75/21,64` vs `19,47/21,12 FPS`, `-0,90 FPS`); pular `1,8M` travas baixou `ent` em `~7,2s`, mas elevou `svc` (`+5,2–6,5s`) e `irq` (`+1,3–1,5s`), mantendo a espera total empatada em `~115s` |
+| Ocarina: tirar do `Front` os limites de capacidade (runs inline `256`, overlays de QMD `32`, releases `256`) | Medido sem o yield do host: `24,66/24,36/24,50` contra `25,39/25,32 FPS`; o `Front` não é a parede enquanto o `Data` ocupa o quadro |
+| Ocarina: excluir o padding block-linear só das marcas de "desenhado" | `5%` mais lento e os pousos não mudam: quem prende a página é a sobra de `HandOver::plan`, que herda o padding |
 | Cinco atalhos de cache M11–M13 (`1de6a5ea`, `e4ce802b`, `6f9d1a3f`, `63bb9d9f`, `38ce2d7d`, 639 linhas) | A/B `N=3` + aquecimento neutro no Ocarina (`21,41` com vs `21,61 FPS` sem; `Back` `38,0` vs `38,1 ms/f`, `+0,29%`); revertidos em `b41e1c09` |

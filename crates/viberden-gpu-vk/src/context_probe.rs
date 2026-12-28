@@ -73,9 +73,16 @@ pub(crate) fn is_write_after_write_sync_hazard(report: &ValidationReport, err_ms
     id_hit || msg_hit
 }
 
+/// A warning about a color that a shader writes and a pass does not have. Games do that in every
+/// pass of depths alone, and Vulkan drops the color as the console does.
+const COLOR_WITHOUT_TARGET: &str = "Undefined-Value-ShaderOutputNotConsumed-DynamicRendering";
+
 impl ValidationSinkInner {
     pub(crate) fn record(&mut self, sev: Sev, id_name: Option<&str>, raw: &str) {
         let is_err = sev.contains(Sev::ERROR);
+        if !is_err && id_name == Some(COLOR_WITHOUT_TARGET) {
+            return;
+        }
         if is_err {
             self.error_count = self.error_count.saturating_add(1);
         } else if sev.contains(Sev::WARNING) {
@@ -1500,5 +1507,20 @@ mod tests {
             list,
             vec![s("VK_KHR_swapchain"), s(EXT_SWAPCHAIN_MAINTENANCE1)]
         );
+    }
+
+    #[test]
+    fn a_color_that_no_target_takes_is_no_warning() {
+        use super::{COLOR_WITHOUT_TARGET, Sev};
+        let mut sink = ValidationSinkInner::default();
+        sink.record(Sev::WARNING, Some(COLOR_WITHOUT_TARGET), "dropped");
+        assert_eq!(sink.snapshot(), ValidationReport::default());
+        sink.record(Sev::WARNING, Some("Undefined-Value-Other"), "kept");
+        sink.record(
+            Sev::ERROR,
+            Some(COLOR_WITHOUT_TARGET),
+            "an error all the same",
+        );
+        assert_eq!((sink.warning_count, sink.error_count), (1, 1));
     }
 }

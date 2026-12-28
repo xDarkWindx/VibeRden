@@ -117,6 +117,38 @@ fn all_the_layers_and_one_of_them_take_each_other_s_bytes() {
 }
 
 #[test]
+fn a_draw_of_depths_alone_reaches_the_same_layers_as_one_with_colors() {
+    let format = MaxwellZetaFormat::Z32Float;
+    let stride = 0x1000;
+    let drawn = |with_colors: bool| {
+        let mut scene = Scene::new(GpuResidencyMode::Resident);
+        let mut draw = scene.draw_of_layers(colors(stride), &[RED, GREEN]);
+        if !with_colors {
+            draw.rt0 = None;
+            draw.render_targets.clear();
+        }
+        draw.zeta = Some(depths(format, stride, None));
+        draw.depth_state.write_enable = true;
+        draw.depth_state.test_enable = true;
+        draw.depth_state.compare_func = 0x207;
+        draw.viewport.translate[2] = 0.625;
+        scene.sink.draw(&draw, &mut scene.bus).unwrap();
+        let land = scene.sink.land_handle();
+        land.land_all_dirty_surfaces(&mut scene.bus).unwrap();
+        let mut memory = vec![0; stride as usize * usize::from(LAYERS)];
+        let at = GpuVAddr::new(DEPTHS);
+        scene.bus.read_gpu(at, &mut memory).unwrap();
+        scene.finish();
+        memory
+    };
+    let expected = drawn(true);
+    let layer = |n: usize| &expected[n * stride as usize..][..4];
+    assert_eq!((layer(0), layer(1)), (layer(1), layer(0)));
+    assert_ne!(layer(1), layer(2), "nobody drew in the last layer");
+    assert!(drawn(false) == expected);
+}
+
+#[test]
 fn a_texture_shows_one_layer_of_a_surface_that_has_several() {
     let mut scene = Scene::with_policy(GpuResidencyMode::Resident, "image_alias=gpu");
     let painted = [RED, GREEN, BLUE];

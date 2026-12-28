@@ -3098,26 +3098,20 @@ fn resident_mixed_rt_formats_sizes_and_depth_only_zero_flushes_and_exact_parity(
     res_sink.draw(&draw_depth_only, &mut res_bus).unwrap();
     assert_eq!(synced_flushes(&mut res_sink), 1);
 
-    // 4. Grow-only dummy depth target: drawing to a larger 96x96 RT with no depth grows dummy depth
-    //    once, then alternating 96x96 -> 32x32 -> 64x64 -> 96x96 produces ZERO additional flushes.
+    // 4. Nothing fills the place of a depth, so a larger 96x96 RT without one does not flush either,
+    //    nor do 96x96 -> 32x32 -> 64x64 -> 96x96 in turn.
     let clear_96 = make_clear(Some(rt96), None, [0.25, 0.5, 0.75, 1.0], None);
     let draw_96_noz = make_draw(Some(rt96), None, 96, 96, 0x400, 0x0, false, false);
     res_sink.clear(&clear_96, &mut res_bus).unwrap();
     res_sink.draw(&draw_96_noz, &mut res_bus).unwrap();
-    let flushes_after_grow = synced_flushes(&mut res_sink);
-    assert_eq!(
-        flushes_after_grow, 2,
-        "one grow-only flush for 96x96 dummy depth"
-    );
-
     res_sink.draw(&draw_32_f16, &mut res_bus).unwrap();
     res_sink.draw(&draw_64_blend_noz, &mut res_bus).unwrap();
     res_sink.draw(&draw_96_noz, &mut res_bus).unwrap();
     res_sink.draw(&draw_depth_only, &mut res_bus).unwrap();
     assert_eq!(
         synced_flushes(&mut res_sink),
-        flushes_after_grow,
-        "once dummy targets reach 96x96 high-water mark, alternating sizes/formats must not flush"
+        1,
+        "alternating sizes/formats must not flush"
     );
 
     res_sink

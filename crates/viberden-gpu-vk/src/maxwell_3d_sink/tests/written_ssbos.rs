@@ -21,6 +21,7 @@ use super::super::ssbos::{
     coalesce_overlapping_va_ssbos, fetch_all_draw_ssbos_recorded_into,
     fetch_stage_ssbos_with_root_tables, trim_greedy_draw_ssbos_against_non_ssbos,
 };
+use super::super::worker::WorkerMsg;
 use super::super::written_ssbos::{EarlyPart, WrittenRange, add_written_range};
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use super::{
@@ -177,6 +178,31 @@ fn what_draws_write_stays_on_the_gpu_until_somebody_reads_it() {
         assert_eq!(counter(&bus, COUNTERS_VA), 7 + VERTICES, "{mode:?}");
         assert_clean(sink);
     }
+}
+
+#[test]
+fn a_large_pass_without_targets_needs_no_image() {
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(COUNTERS_VA, 0x2000);
+    let small = counting_draw(&mut bus, &[COUNTERS_VA]);
+    let mut large = small.clone();
+    large.rasterize_enable = true;
+    large.surface_clip.width = 16_384;
+    large.surface_clip.height = 16_384;
+    let mut sink = sink(GpuResidencyMode::Resident);
+    for cmd in [&small, &large, &small, &large] {
+        sink.draw(cmd, &mut bus).unwrap();
+    }
+    // An image for the place of a target would have been made anew for the larger pass, after
+    // everything before it was drawn.
+    let (reply, done) = std::sync::mpsc::sync_channel(1);
+    let worker = sink.image.ensure_worker_flushed().unwrap();
+    (worker.send(WorkerMsg::QueryResidentSurfaces { reply })).unwrap();
+    done.recv().unwrap().unwrap();
+    assert_eq!(sink.resident_batch_flushes(), 0);
+    sink.flush_dirty_ssbos(&mut bus).unwrap();
+    assert_eq!(counter(&bus, COUNTERS_VA), 4 * VERTICES);
+    assert_clean(sink);
 }
 
 #[test]

@@ -11,7 +11,8 @@ use viberden_shader::MaxwellHeader;
 
 use super::super::limits::Maxwell3dDeviceLimits;
 use super::super::pipeline::{
-    AsyncPipelineCompileMode, PipelineCompileRequest, compute_pipeline_key, nothing_is_emitted,
+    AsyncPipelineCompileMode, PipelineCompileRequest, compute_pipeline_key,
+    compute_pipeline_key_with_depth_policy_and_digests, nothing_is_emitted,
     resolve_pipeline_depth_contract, validate_depth_bias_params, validate_rasterizer_extras,
 };
 use super::super::pipeline_disk_cache::{
@@ -334,6 +335,62 @@ fn rtx_d_w8b_3_bounded_prefetch_queue_drops_cleanly_without_poison() {
     let rgba = session.readback_rgba().unwrap();
     assert_eq!(pixel_at(&rgba, 16, 8, 8), [0, 255, 0, 255]);
     assert_eq!(session.finish().unwrap().error_count, 0);
+}
+
+#[test]
+fn what_a_guest_left_in_the_depth_tests_is_nothing_without_a_depth_image() {
+    let mut limits = test_device_limits();
+    limits.depth_bounds = false;
+    let key = |depth_format, depth_state, stencil_state| {
+        compute_pipeline_key_with_depth_policy_and_digests(
+            &vs_passthrough_pos(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &fs_solid_color(1.0, 0.0, 0.0, 1.0),
+            None,
+            &[Some(MaxwellRtFormat::A8B8G8R8Unorm)],
+            depth_format,
+            Maxwell3dTopology::TriangleList,
+            &pos_only_layout(),
+            depth_state,
+            stencil_state,
+            &[BlendState::default()],
+            &RasterizerState::default(),
+            &limits,
+            &viberden_shader::TranslateConfig::default(),
+            viberden_policy::DepthD24EarlyZMode::default(),
+            crate::Maxwell3dSampleCount::S1,
+            None,
+        )
+    };
+    let tested = DepthState {
+        test_enable: true,
+        write_enable: true,
+        ..DepthState::default()
+    };
+    let bounded = DepthState {
+        bounds_test_enable: true,
+        ..tested
+    };
+    let stencil = StencilState {
+        enable: true,
+        ..StencilState::default()
+    };
+    let depth = Some(MaxwellDepthFormat::D32SfloatS8Uint);
+    let plain = (DepthState::default(), StencilState::default());
+    assert_ne!(key(depth, tested, plain.1), key(depth, plain.0, plain.1));
+    assert_ne!(key(depth, plain.0, stencil), key(depth, plain.0, plain.1));
+    assert!(key(depth, bounded, plain.1).is_err());
+    let without = key(None, plain.0, plain.1);
+    assert!(without.is_ok());
+    assert_eq!(key(None, tested, plain.1), without);
+    assert_eq!(key(None, plain.0, stencil), without);
+    assert_eq!(key(None, bounded, stencil), without);
 }
 
 #[test]
@@ -827,7 +884,7 @@ fn resolve_pipeline_depth_contract_covers_emulation_and_discard() {
     let preserved = viberden_policy::DepthD24EarlyZMode::EarlyZPreserved;
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D32SfloatS8Uint,
+            Some(MaxwellDepthFormat::D32SfloatS8Uint),
             &limits_native,
             ds_test,
             &rs_default,
@@ -837,7 +894,7 @@ fn resolve_pipeline_depth_contract_covers_emulation_and_discard() {
     );
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_native,
             ds_test,
             &rs_default,
@@ -847,7 +904,7 @@ fn resolve_pipeline_depth_contract_covers_emulation_and_discard() {
     );
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_emulated,
             ds_off,
             &rs_default,
@@ -857,7 +914,7 @@ fn resolve_pipeline_depth_contract_covers_emulation_and_discard() {
     );
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_emulated,
             ds_test,
             &rs_default,
@@ -867,7 +924,7 @@ fn resolve_pipeline_depth_contract_covers_emulation_and_discard() {
     );
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_emulated,
             ds_write,
             &rs_default,
@@ -877,7 +934,7 @@ fn resolve_pipeline_depth_contract_covers_emulation_and_discard() {
     );
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_emulated,
             ds_test,
             &rs_discard,
@@ -887,7 +944,7 @@ fn resolve_pipeline_depth_contract_covers_emulation_and_discard() {
     );
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_emulated,
             ds_test,
             &rs_early_z,
@@ -897,7 +954,7 @@ fn resolve_pipeline_depth_contract_covers_emulation_and_discard() {
     );
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_emulated,
             ds_write,
             &rs_early_z,
@@ -907,7 +964,7 @@ fn resolve_pipeline_depth_contract_covers_emulation_and_discard() {
     );
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_none,
             ds_test,
             &rs_default,
@@ -953,7 +1010,7 @@ fn resolve_pipeline_depth_contract_honors_depth_d24_early_z_policy() {
     // Native D24, depth off, rasterizer discard, or non-early-Z never conflict.
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_native,
             ds_test,
             &rs_early_z,
@@ -963,7 +1020,7 @@ fn resolve_pipeline_depth_contract_honors_depth_d24_early_z_policy() {
     );
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_emulated,
             ds_off,
             &rs_early_z,
@@ -973,7 +1030,7 @@ fn resolve_pipeline_depth_contract_honors_depth_d24_early_z_policy() {
     );
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_emulated,
             ds_test,
             &rs_default,
@@ -983,7 +1040,7 @@ fn resolve_pipeline_depth_contract_honors_depth_d24_early_z_policy() {
     );
     assert_eq!(
         resolve_pipeline_depth_contract(
-            MaxwellDepthFormat::D24UnormS8Uint,
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
             &limits_emulated,
             ds_test,
             &rs_discard,
@@ -995,7 +1052,7 @@ fn resolve_pipeline_depth_contract_honors_depth_d24_early_z_policy() {
     for ds in [ds_test, ds_write] {
         assert_eq!(
             resolve_pipeline_depth_contract(
-                MaxwellDepthFormat::D24UnormS8Uint,
+                Some(MaxwellDepthFormat::D24UnormS8Uint),
                 &limits_emulated,
                 ds,
                 &rs_early_z,
@@ -1263,7 +1320,7 @@ fn w19_rasterizer_extras_and_depth_bias_validators_gate_features() {
     emu_limits.d24_unorm_s8_supported = false;
     emu_limits.depth_bias_force_unorm = false;
     let chk_bias = |fmt, lim, d24_mode| {
-        resolve_pipeline_depth_contract(fmt, lim, DepthState::default(), &bias_rs, d24_mode)
+        resolve_pipeline_depth_contract(Some(fmt), lim, DepthState::default(), &bias_rs, d24_mode)
     };
     assert_eq!(
         chk_bias(
@@ -2243,7 +2300,7 @@ fn pipeline_key_with_optional_stage_digests_matches_bytecode_parsed_key() {
         &fs,
         None,
         &fmts,
-        MaxwellDepthFormat::D32SfloatS8Uint,
+        Some(MaxwellDepthFormat::D32SfloatS8Uint),
         Maxwell3dTopology::TriangleList,
         &layout,
         DepthState::default(),
@@ -2269,7 +2326,7 @@ fn pipeline_key_with_optional_stage_digests_matches_bytecode_parsed_key() {
         &fs,
         Some(fs_d),
         &fmts,
-        MaxwellDepthFormat::D32SfloatS8Uint,
+        Some(MaxwellDepthFormat::D32SfloatS8Uint),
         Maxwell3dTopology::TriangleList,
         &layout,
         DepthState::default(),

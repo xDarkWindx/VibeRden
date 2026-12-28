@@ -368,7 +368,7 @@ struct LocalPipelineCacheEntry {
     fs_digest: ShaderBytecodeDigest,
     target_formats: [Option<MaxwellRtFormat>; MAX_COLOR_ATTACHMENTS],
     target_format_len: u8,
-    depth_format: MaxwellDepthFormat,
+    depth_format: Option<MaxwellDepthFormat>,
     emulated_d24: bool,
     topology: Maxwell3dTopology,
     vertex_layout: Maxwell3dVertexLayout,
@@ -406,7 +406,6 @@ pub struct Maxwell3dVkSession {
     last_presented: LastPresentedSource,
     targets: Vec<MaxwellColorTarget>,
     depth_target: Option<MaxwellDepthTarget>,
-    layered_stand_ins: surface_images::LayeredStandIns,
     native_width: u32,
     native_height: u32,
     resolution_scale: ResolutionScale,
@@ -559,7 +558,6 @@ impl Maxwell3dVkSession {
             render_h,
             rt_format,
             config.sample_count,
-            1,
         )?;
         let (_, dev) = dev_handles(&context)?;
         let depth_target = match MaxwellDepthTarget::create(
@@ -568,7 +566,6 @@ impl Maxwell3dVkSession {
             render_h,
             config.depth_format,
             config.sample_count,
-            1,
         ) {
             Ok(d) => d,
             Err(e) => {
@@ -641,7 +638,6 @@ impl Maxwell3dVkSession {
             last_presented: LastPresentedSource::None,
             targets: vec![target],
             depth_target: Some(depth_target),
-            layered_stand_ins: surface_images::LayeredStandIns::default(),
             native_width: config.width,
             native_height: config.height,
             resolution_scale: config.resolution_scale,
@@ -1097,7 +1093,6 @@ impl Maxwell3dVkSession {
         if let Some(buf) = self.stencil_readback_staging.take() {
             buf.destroy(ctx);
         }
-        std::mem::take(&mut self.layered_stand_ins).destroy(dev);
         if let Some(depth) = self.depth_target.take() {
             depth.destroy(dev);
         }

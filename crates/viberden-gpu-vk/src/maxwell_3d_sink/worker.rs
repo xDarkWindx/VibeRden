@@ -1460,8 +1460,7 @@ impl WorkerState {
                 }
                 session_cfg.initial_pipeline_cache = blob;
             }
-            // Resident mode uses `depth_target` only as an unused dummy attachment when ZETA is
-            // unbound, so keep it on native D32S8 rather than triggering D24 emulation on dummy creation.
+            // Resident mode draws nothing in `depth_target`: native D32S8 needs no emulation.
             session_cfg.depth_format = if reconfigure {
                 target
                     .depth_format

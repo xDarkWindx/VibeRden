@@ -91,6 +91,9 @@ pub struct HostMemoryCounters {
     /// the gate (told in steps of some thousands per core), and those that took it.
     pub open_cpu_reads: u64,
     pub gated_cpu_reads: u64,
+    /// Pages that stayed closed after a landing, and those that a read of the CPU opened later.
+    pub pages_left_closed: u64,
+    pub pages_opened_for_cpu: u64,
     /// Number of access retries triggered by a mid-operation `MappingEpoch` change.
     pub remap_revalidations: u64,
     /// Number of writes rejected in Phase 1 because `CpuWriteLogBank` lacked `K` free slots.
@@ -620,6 +623,10 @@ impl SessionCoherenceGate {
 
     pub(crate) fn lock_state(&self) -> Result<MutexGuard<'_, CoherenceState>, HostMemoryError> {
         self.inner.lock().map_err(|_| HostMemoryError::GatePoisoned)
+    }
+
+    pub(crate) fn try_lock_state(&self) -> Option<MutexGuard<'_, CoherenceState>> {
+        self.inner.try_lock().ok()
     }
 
     /// Returns `true` when the gate mutex has been poisoned by a panic.

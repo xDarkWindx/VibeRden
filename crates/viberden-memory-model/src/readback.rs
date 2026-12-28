@@ -1428,7 +1428,7 @@ mod tests {
         (ledger, ticket_a, ticket_b)
     }
 
-    fn assert_b1_final_state(ledger: &PageLedger, guest_ram: &[u8]) {
+    fn assert_b1_final_state(ledger: &mut PageLedger, guest_ram: &[u8]) {
         assert!(guest_ram[..64].iter().all(|&b| b == 0xBB));
         assert!(guest_ram[64..128].iter().all(|&b| b == 0xAA));
         assert!(guest_ram[128..].iter().all(|&b| b == 0x00));
@@ -1459,10 +1459,7 @@ mod tests {
                 .protection_state,
             PageProtectionState::Untracked
         );
-        assert_eq!(
-            ledger.host_page_access(HostPageIndex::ZERO),
-            HostPageAccess::ReadWrite
-        );
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadWrite);
     }
 
     #[test]
@@ -1509,7 +1506,7 @@ mod tests {
                 write_pos: WritePos::new(WorkSeq::new(5), 0),
             }]
         );
-        assert_b1_final_state(&ledger, &guest_ram);
+        assert_b1_final_state(&mut ledger, &guest_ram);
     }
 
     #[test]
@@ -1555,7 +1552,7 @@ mod tests {
         assert_eq!(res_b.plan.copies[0].work_seq(), WorkSeq::new(7));
         assert_eq!(res_b.plan.pages_to_disarm, vec![PageIndex::ZERO]);
         assert_eq!(res_b.disarmed_tokens, 1);
-        assert_b1_final_state(&ledger, &guest_ram);
+        assert_b1_final_state(&mut ledger, &guest_ram);
     }
 
     #[test]
@@ -1745,14 +1742,11 @@ mod tests {
         );
         assert_eq!(res.plan.pages_to_disarm, vec![PageIndex::ZERO]);
         assert_eq!(res.disarmed_tokens, 2);
-        assert_eq!(res.protection_batch.transitions.len(), 1);
+        assert!(res.protection_batch.is_empty());
         assert!(guest_ram[..0x400].iter().all(|&b| b == 0x11));
         assert!(guest_ram[0x400..0x800].iter().all(|&b| b == 0x22));
         assert!(guest_ram[0x800..].iter().all(|&b| b == 0x33));
-        assert_eq!(
-            ledger.host_page_access(HostPageIndex::ZERO),
-            HostPageAccess::ReadWrite
-        );
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadWrite);
         assert_eq!(
             cpu_read_action_on_page(&ledger, PageIndex::ZERO),
             CpuReadAction::ReadGuestDirect
@@ -2186,10 +2180,7 @@ mod tests {
             ledger.page_snapshot(PageIndex::ZERO).unwrap().content_epoch,
             ContentEpoch::new(1)
         );
-        assert_eq!(
-            ledger.host_page_access(HostPageIndex::ZERO),
-            HostPageAccess::ReadWrite
-        );
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadWrite);
         assert_eq!(
             ledger.host_page_access(HostPageIndex::new(1)),
             HostPageAccess::NoAccess
@@ -3616,10 +3607,7 @@ mod tests {
                 .protection_state,
             PageProtectionState::Untracked
         );
-        assert_eq!(
-            ledger.host_page_access(HostPageIndex::ZERO),
-            HostPageAccess::ReadWrite
-        );
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadWrite);
         assert!(guest_ram[..0x100].iter().all(|&b| b == 0xAA));
         assert!(guest_ram[0x100..0x800].iter().all(|&b| b == 0x00));
         assert!(guest_ram[0x800..0x900].iter().all(|&b| b == 0xBB));
@@ -4409,6 +4397,7 @@ mod tests {
                 .protection_state,
             PageProtectionState::Armed
         );
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadOnly);
         let _ = ledger
             .record_guest_ram_write(
                 GuestPAddr::ZERO,
@@ -4474,6 +4463,7 @@ mod tests {
             None,
         )
         .unwrap();
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadOnly);
         let _ = ledger
             .record_guest_ram_write(
                 GuestPAddr::ZERO,

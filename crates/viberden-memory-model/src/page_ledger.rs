@@ -585,6 +585,8 @@ pub struct PageSnapshot {
     pub query_producer: ProducerSlotSnapshot,
     /// Guest RAM has the bytes of the producers too, until one of them writes again.
     pub producers_in_ram: bool,
+    /// The last producer has gone, and the page stays closed until the CPU wants it.
+    pub left_closed: bool,
 }
 
 impl PageSnapshot {
@@ -613,6 +615,8 @@ impl PageSnapshot {
     pub const fn cpu_access(&self) -> HostPageAccess {
         if self.producers_in_ram && matches!(self.protection_state, PageProtectionState::Producer) {
             HostPageAccess::ReadOnly
+        } else if self.left_closed {
+            HostPageAccess::NoAccess
         } else {
             self.protection_state.required_host_access()
         }
@@ -762,6 +766,8 @@ pub struct PageLedgerCounters {
     pub recovery_producer_discards: u64,
     /// Cumulative unlanded GPU producer bytes discarded in recovery.
     pub recovery_discarded_bytes: u64,
+    /// Pages that stayed closed when their last producer went.
+    pub pages_left_closed: u64,
 }
 
 /// Structured error returned by [`PageLedger`] operations.
@@ -962,6 +968,7 @@ struct PageRecord {
     image_producer: ProducerSlotSnapshot,
     query_producer: ProducerSlotSnapshot,
     producers_in_ram: bool,
+    left_closed: bool,
     volatile_write_streak: u32,
     volatile_clean_streak: u32,
     last_written_frame: Option<FrameId>,
@@ -983,6 +990,7 @@ impl Default for PageRecord {
             image_producer: ProducerSlotSnapshot::default(),
             query_producer: ProducerSlotSnapshot::default(),
             producers_in_ram: false,
+            left_closed: false,
             volatile_write_streak: 0,
             volatile_clean_streak: 0,
             last_written_frame: None,
@@ -1005,6 +1013,7 @@ impl PageRecord {
             image_producer: self.image_producer,
             query_producer: self.query_producer,
             producers_in_ram: self.producers_in_ram,
+            left_closed: self.left_closed,
         }
     }
 
@@ -1033,6 +1042,7 @@ impl PageRecord {
             stamp |= PAGE_STAMP_GPU_DIRTY_BIT;
         }
         if is_gpu_dirty
+            || self.left_closed
             || matches!(
                 self.protection_state,
                 PageProtectionState::Armed | PageProtectionState::Volatile
@@ -1062,6 +1072,11 @@ impl PageRecord {
         self.volatile_write_streak = 0;
         self.volatile_clean_streak = 0;
         self.last_written_frame = None;
+    }
+
+    /// Whether the page, whose producers go now, was closed to the CPU by them.
+    const fn is_closed_by_producer(self) -> bool {
+        self.protection_state.is_producer_or_landing() && !self.producers_in_ram
     }
 
     const fn settled_non_producer_state(self) -> PageProtectionState {
@@ -3646,6 +3661,39 @@ impl PageLedger {
         Ok(self.recompute_host_pages_slice(&[page]))
     }
 
+    /// The CPU wants the pages of `[start_page, end_page)`: opens those that a producer left closed,
+    /// with their neighbours in the same host page, and tells which those are. Whoever asks gives
+    /// them their new protection, all of them: nobody hears of them again.
+    pub fn open_left_closed(
+        &mut self,
+        start_page: PageIndex,
+        end_page: PageIndex,
+    ) -> Vec<PageIndex> {
+        let per_host_page = self.host_page_size.guest_pages_per_host_page().max(1);
+        let start =
+            (self.host_page_size.host_page_of(start_page).get()).saturating_mul(per_host_page);
+        let end = end_page
+            .get()
+            .next_multiple_of(per_host_page)
+            .min(self.total_guest_pages);
+        let mut opened = Vec::new();
+        for page in (start..end).map(PageIndex::new) {
+            if self
+                .read_record_ref(page)
+                .is_some_and(|rec| rec.left_closed)
+                && let Some(rec) = self.ensure_record_mut(page)
+            {
+                rec.left_closed = false;
+                opened.push(page);
+                self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
+            }
+        }
+        if !opened.is_empty() {
+            let _ = self.recompute_host_page_range(start_page, end_page);
+        }
+        opened
+    }
+
     /// Returns `true` if any GPU producer owner other than `owner` holds an active extent
     /// intersecting `[paddr, paddr + len)` (`§7.3` Rule 4).
     pub fn has_foreign_producer_in_range(
@@ -4315,6 +4363,7 @@ impl PageLedger {
                 ProducerDomain::QueryProducer => rec.query_producer = slot,
             }
             rec.producers_in_ram = false;
+            rec.left_closed = false;
             rec.protection_state = PageProtectionState::Producer;
             rec.visibility = VisibilityState::DeviceDirty;
             if was_armed {
@@ -4407,9 +4456,12 @@ impl PageLedger {
         self.remove_stamped_beside(page);
         let mut invalidated_armed = false;
         let mut left_volatile = false;
+        let mut left_closed = false;
         if let Some(rec) = self.ensure_record_mut(page) {
             let was_armed = rec.protection_state == PageProtectionState::Armed;
             let was_volatile = rec.protection_state == PageProtectionState::Volatile;
+            left_closed = rec.is_closed_by_producer();
+            rec.left_closed |= left_closed;
             rec.buffer_producer = ProducerSlotSnapshot::default();
             rec.image_producer = ProducerSlotSnapshot::default();
             rec.query_producer = ProducerSlotSnapshot::default();
@@ -4422,6 +4474,8 @@ impl PageLedger {
                 left_volatile = true;
             }
         }
+        self.counters.pages_left_closed =
+            (self.counters.pages_left_closed).saturating_add(u64::from(left_closed));
         if left_volatile {
             let _ = self.volatile_pages.remove(&page);
         }
@@ -4561,6 +4615,7 @@ impl PageLedger {
         let mut clear_landings = false;
         let mut invalidated_armed = false;
         let mut left_volatile = false;
+        let mut left_closed = false;
         let mut stayed_noaccess = false;
         if let Some(rec) = self.ensure_record_mut(page) {
             if reset_volatile {
@@ -4569,11 +4624,13 @@ impl PageLedger {
             let was_armed = rec.protection_state == PageProtectionState::Armed;
             let was_volatile = rec.protection_state == PageProtectionState::Volatile;
             let was_noaccess = rec.host_access == HostPageAccess::NoAccess;
+            let was_closed = rec.is_closed_by_producer();
             rec.buffer_producer = buf;
             rec.image_producer = img;
             rec.query_producer = qry;
             rec.producers_in_ram = false;
             if rec.has_any_producer() {
+                rec.left_closed = false;
                 stayed_noaccess = was_noaccess;
                 if let Some(fence_seq) = landing_fence {
                     rec.protection_state = PageProtectionState::Landing(fence_seq);
@@ -4584,6 +4641,8 @@ impl PageLedger {
                 }
             } else {
                 clear_landings = true;
+                left_closed = was_closed;
+                rec.left_closed |= was_closed;
                 rec.visibility = VisibilityState::GuestAuthoritative;
                 rec.protection_state = rec.settled_non_producer_state();
             }
@@ -4594,6 +4653,8 @@ impl PageLedger {
                 left_volatile = true;
             }
         }
+        self.counters.pages_left_closed =
+            (self.counters.pages_left_closed).saturating_add(u64::from(left_closed));
         if left_volatile {
             let _ = self.volatile_pages.remove(&page);
         }
@@ -4969,6 +5030,20 @@ fn normalize_page_ranges(mut ranges: Vec<(PageIndex, PageIndex)>) -> Vec<(PageIn
         }
     }
     merged
+}
+
+#[cfg(test)]
+impl PageLedger {
+    /// Checks that the last producer of `page` left it closed, and that the CPU finds it as `access`.
+    pub(crate) fn assert_opens_as(&mut self, page: PageIndex, access: HostPageAccess) {
+        let host_page = HostPageIndex::new(page.get());
+        assert!(self.page_snapshot(page).unwrap().left_closed);
+        assert_eq!(self.host_page_access(host_page), HostPageAccess::NoAccess);
+        let next = PageIndex::new(page.get().saturating_add(1));
+        assert!(self.open_left_closed(page, next).contains(&page));
+        assert_eq!(self.host_page_access(host_page), access);
+        assert!(!self.page_snapshot(page).unwrap().left_closed);
+    }
 }
 
 #[cfg(test)]
@@ -5711,6 +5786,74 @@ mod tests {
     }
 
     #[test]
+    fn the_cpu_opens_all_that_was_left_closed_in_its_host_page_and_no_more() {
+        let host_size = HostPageSize::new(0x4000).unwrap();
+        let mut ledger = PageLedger::new(12, host_size, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(0);
+        let mark = |ledger: &mut PageLedger, seq| {
+            let (all, work, fence) = (
+                ByteLen::new(12 * PAGE),
+                WorkSeq::new(seq),
+                GpuFenceSeq::new(seq),
+            );
+            let _ = ledger
+                .mark_gpu_producer(owner, GuestPAddr::ZERO, all, work, fence)
+                .unwrap();
+        };
+        let discard = |ledger: &mut PageLedger| {
+            ledger
+                .discard_producer_owner_for_recovery(owner, ProducerDiscardReason::SessionShutdown)
+        };
+        let closed = |ledger: &PageLedger| {
+            (0..12)
+                .filter(|&page| {
+                    ledger
+                        .page_snapshot(PageIndex::new(page))
+                        .unwrap()
+                        .left_closed
+                })
+                .collect::<Vec<u64>>()
+        };
+        mark(&mut ledger, 1);
+        assert_eq!(closed(&ledger), []);
+        assert!(discard(&mut ledger).protection_batch.is_empty());
+        assert_eq!(closed(&ledger), (0..12).collect::<Vec<_>>());
+        assert_eq!(ledger.counters().pages_left_closed, 12);
+
+        let opened = ledger.open_left_closed(PageIndex::new(6), PageIndex::new(7));
+        assert_eq!(opened, [4, 5, 6, 7].map(PageIndex::new));
+        assert_eq!(closed(&ledger), [0, 1, 2, 3, 8, 9, 10, 11]);
+        let access = |ledger: &PageLedger, page| ledger.host_page_access(HostPageIndex::new(page));
+        assert_eq!(access(&ledger, 0), HostPageAccess::NoAccess);
+        assert_eq!(access(&ledger, 1), HostPageAccess::ReadWrite);
+        assert_eq!(access(&ledger, 2), HostPageAccess::NoAccess);
+        assert_eq!(
+            ledger.open_left_closed(PageIndex::new(4), PageIndex::new(8)),
+            []
+        );
+
+        // A producer that comes back takes the page over: what it writes is not in RAM.
+        mark(&mut ledger, 2);
+        assert_eq!(closed(&ledger), []);
+        assert_eq!(
+            ledger.open_left_closed(PageIndex::ZERO, PageIndex::new(12)),
+            []
+        );
+        assert_eq!(access(&ledger, 0), HostPageAccess::NoAccess);
+        let _ = discard(&mut ledger);
+        assert_eq!(ledger.counters().pages_left_closed, 24);
+
+        // The CPU could read the first host page while the producer was there, and still can.
+        mark(&mut ledger, 3);
+        for page in 0..4 {
+            let _ = ledger.note_producers_in_ram(PageIndex::new(page)).unwrap();
+        }
+        let _ = discard(&mut ledger);
+        assert_eq!(closed(&ledger), (4..12).collect::<Vec<_>>());
+        assert_eq!(access(&ledger, 0), HostPageAccess::ReadWrite);
+    }
+
+    #[test]
     fn disarm_keeps_protection_until_last_producer_domain_clears() {
         let mut ledger = PageLedger::new(
             8,
@@ -5769,12 +5912,8 @@ mod tests {
             DisarmOutcome::Disarmed {
                 page_still_producer: false,
                 protection_batch: ProtectionBatch {
-                    transitions: vec![ProtectionTransition {
-                        start_host_page: HostPageIndex::new(1),
-                        host_page_count: 1,
-                        access: HostPageAccess::ReadOnly,
-                    }],
-                    skipped_noop_host_pages: 0,
+                    transitions: Vec::new(),
+                    skipped_noop_host_pages: 1,
                 },
             }
         );
@@ -5785,6 +5924,7 @@ mod tests {
                 .protection_state,
             PageProtectionState::Armed
         );
+        ledger.assert_opens_as(PageIndex::new(1), HostPageAccess::ReadOnly);
     }
 
     #[test]
@@ -5841,10 +5981,8 @@ mod tests {
         let cleared = ledger
             .discard_producer_owner_for_recovery(qry_b, ProducerDiscardReason::SessionShutdown);
         assert_eq!(cleared.discarded_bytes, ByteLen::new(PAGE));
-        assert_eq!(
-            cleared.protection_batch.transitions()[0].access,
-            HostPageAccess::ReadWrite
-        );
+        assert!(cleared.protection_batch.is_empty());
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadWrite);
         assert_eq!(
             ledger
                 .page_snapshot(PageIndex::ZERO)
@@ -6724,10 +6862,8 @@ mod tests {
         let cleared = ledger
             .discard_producer_owner_for_recovery(buf_a, ProducerDiscardReason::DeviceLostRecovery);
         assert_eq!(cleared.discarded_bytes, ByteLen::new(0x800));
-        assert_eq!(
-            cleared.protection_batch.transitions()[0].access,
-            HostPageAccess::ReadWrite
-        );
+        assert!(cleared.protection_batch.is_empty());
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadWrite);
         assert_eq!(
             ledger
                 .page_snapshot(PageIndex::ZERO)
@@ -7915,6 +8051,7 @@ mod tests {
             image_producer: ProducerSlotSnapshot::default(),
             query_producer: ProducerSlotSnapshot::default(),
             producers_in_ram: false,
+            left_closed: false,
         };
         assert_eq!(
             synthetic.effective_wait_fence_seq(),
@@ -8854,11 +8991,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!((d1, s1), (2, 0));
-        assert_eq!(b1.transitions.len(), 1);
-        assert_eq!(
-            ledger.host_page_access(HostPageIndex::ZERO),
-            HostPageAccess::ReadWrite
-        );
+        assert!(b1.is_empty());
+        assert_eq!(b1.skipped_noop_host_pages, 1);
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadWrite);
     }
 
     #[test]
@@ -10477,7 +10612,7 @@ mod tests {
             release_outcome.discarded_bytes,
             ByteLen::new(GUEST_PAGE_SIZE)
         );
-        assert_eq!(release_outcome.protection_batch.transitions().len(), 1);
+        assert_eq!(release_outcome.protection_batch.transitions(), []);
         assert!(
             !ledger
                 .page_producers
@@ -10498,6 +10633,7 @@ mod tests {
                 .protection_state,
             PageProtectionState::Producer
         );
+        ledger.assert_opens_as(PageIndex::new(2), HostPageAccess::ReadWrite);
     }
 
     #[test]
@@ -10818,7 +10954,7 @@ mod tests {
             })
             .collect();
         let heap_out = ledger.trim_producer_owner_ranges(owner_a, &nine_cuts);
-        assert_eq!(heap_out.protection_batch.transitions().len(), 9);
+        assert_eq!(heap_out.protection_batch.transitions(), []);
         for i in 0_u64..9 {
             let even = 5_u64.saturating_add(i.saturating_mul(2));
             let odd = even.saturating_add(1);
@@ -10836,6 +10972,7 @@ mod tests {
                     .protection_state,
                 PageProtectionState::Producer
             );
+            ledger.assert_opens_as(PageIndex::new(even), HostPageAccess::ReadWrite);
         }
 
         // Larger host page size (16 KiB) always recomputes host page ranges even when another owner

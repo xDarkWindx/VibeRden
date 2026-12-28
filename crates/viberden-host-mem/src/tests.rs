@@ -5877,6 +5877,150 @@ fn w5d_exclusive_monitor_active_count_granule_pages_and_returning_helpers() {
     assert_eq!(mon.active_count(), 0);
 }
 
+/// A page that the GPU is done with, seen by a core, with host pages of `host_page` bytes.
+struct LeftClosed {
+    host: HostMemory<FlatGuestMap, NoopProducerLander>,
+    arena: Arc<FastmemArena>,
+    at: u64,
+    host_page: u64,
+    seq: std::cell::Cell<u64>,
+}
+
+impl LeftClosed {
+    fn new(host_page: u64) -> Self {
+        // The system under the test keeps its own pages, which shows each one that is passed over.
+        let hp = probe_host_page_size().unwrap();
+        let gran = probe_allocation_granularity().unwrap();
+        let dram_bytes = ByteLen::new(gran.saturating_mul(2));
+        let bits = gran.trailing_zeros().saturating_add(3);
+        let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, bits).unwrap();
+        let cfg = HostMemoryConfig {
+            dram_bytes,
+            host_page_size: HostPageSize::new(host_page).unwrap(),
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::Owner,
+            write_log_max_writers: 4,
+            write_log_capacity_per_writer: 64,
+            max_land_revalidation_retries: 4,
+        };
+        let (map, lander) = (FlatGuestMap::new(), NoopProducerLander);
+        let host = HostMemory::mirrored(cfg, dev_mem, map, lander, Arc::clone(&arena)).unwrap();
+        for writer in [0, 1]
+            .map(WriterId::CpuCore)
+            .into_iter()
+            .chain([WriterId::HleService(0)])
+        {
+            host.register_writer(writer).unwrap();
+        }
+        let (va, pa) = (GuestVAddr::new(gran), GuestPAddr::new(gran));
+        let perms = GuestPagePerms::READ_WRITE;
+        host.apply_va_backing_change(
+            &[(pa, ByteLen::new(gran))],
+            &[VaBackingUpdate {
+                va_start: va,
+                len: ByteLen::new(gran),
+                mapping: Some((pa, perms)),
+            }],
+            MappingEpoch::new(1),
+            |tr| tr.prepare_map_pages(va, pa, gran / GUEST_PAGE_SIZE, perms),
+            |_, prep| {
+                let _ = prep.commit();
+            },
+        )
+        .unwrap();
+        Self {
+            host,
+            arena,
+            at: gran,
+            host_page,
+            seq: std::cell::Cell::new(0),
+        }
+    }
+
+    /// The card writes sevens to a whole host page, and brings them to memory.
+    fn close(&self) {
+        let seq = self.seq.get().saturating_add(1);
+        self.seq.set(seq);
+        let (work, fence) = (WorkSeq::new(seq), GpuFenceSeq::new(seq));
+        let image = make_image_handle(85);
+        let (pa, len) = (GuestPAddr::new(self.at), ByteLen::new(0x4000));
+        (self.host)
+            .mark_image_producer_physical_ranges(image, &[(pa, len)], fence, work)
+            .unwrap();
+        let ticket = (self.host)
+            .with_ledger_mut(|ledger| {
+                let range = ReadbackRange {
+                    paddr: pa,
+                    len,
+                    staging_offset: ByteLen::ZERO,
+                };
+                let epoch = ledger.current_content_epoch();
+                let owner = ProducerOwner::Image(image);
+                build_readback_ticket(ledger, owner, &[range], work, fence, epoch).unwrap()
+            })
+            .unwrap();
+        (self.host)
+            .commit_readback_landing(&ticket, fence, &[], &[7; 0x4000])
+            .unwrap();
+        assert!(!self.is_open());
+    }
+
+    /// Whether native code gets to all of the host page.
+    fn is_open(&self) -> bool {
+        let pages = (self.at..self.at.saturating_add(self.host_page)).step_by(PAGE_LEN);
+        let open = Some(VmProtect::ReadWrite);
+        pages
+            .map(|page| self.arena.query_os_protect_for_test(page))
+            .all(|protect| protect == open)
+    }
+}
+
+#[test]
+fn whatever_the_guest_does_opens_the_whole_host_page_that_was_left_closed() {
+    const SEVENS: u32 = 0x0707_0707;
+    for host_page in [0x1000, 0x4000] {
+        let page = LeftClosed::new(host_page);
+        let writer = WriterId::CpuCore(1);
+        let mut core = HostCpuMemoryAdapter::new(&page.host, 0, 1000, 19_200_000).unwrap();
+        let mut kernel = page.host.open_producer_view(writer).unwrap();
+        let word = GuestVAddr::new(page.at);
+        // In the last part of a host page of four.
+        let last = GuestVAddr::new(page.at + host_page - 4);
+        let opens = |access: &mut dyn FnMut()| {
+            page.close();
+            access();
+            assert!(page.is_open());
+        };
+        opens(&mut || assert_eq!(core.read_u32(last), Ok(SEVENS)));
+        opens(&mut || assert_eq!(core.write_u32(last, 1), Ok(())));
+        opens(&mut || assert_eq!(kernel.atomic_load_u32(word), Ok(SEVENS)));
+        let sevens = u64::from_le_bytes([7; 8]);
+        opens(&mut || assert_eq!(kernel.atomic_load_u64(word), Ok(sevens)));
+        for (expected, swapped) in [(1, Err(SEVENS)), (SEVENS, Ok(SEVENS))] {
+            opens(&mut || {
+                let got = kernel.atomic_compare_exchange_u32(word, writer, expected, 2);
+                assert_eq!(got, Ok(swapped));
+            });
+        }
+        // Nobody has reserved the word.
+        opens(&mut || assert_eq!(core.write_exclusive_u32(word, 2, SEVENS), Ok(false)));
+    }
+}
+
+#[test]
+fn what_no_guest_address_asks_for_leaves_the_page_closed_and_the_next_read_right() {
+    let page = LeftClosed::new(0x1000);
+    page.close();
+    let (pa, service) = (GuestPAddr::new(page.at), WriterId::HleService(0));
+    (page.host)
+        .write_physical_bytes(pa, &[9; 4], service)
+        .unwrap();
+    assert!(!page.is_open());
+    let mut core = HostCpuMemoryAdapter::new(&page.host, 0, 1000, 19_200_000).unwrap();
+    assert_eq!(core.read_u32(GuestVAddr::new(page.at)), Ok(0x0909_0909));
+    assert!(page.is_open());
+}
+
 /// Native code finds a page that it may write as open as the ledger says. One that stays closed
 /// costs a trip to the host for each access, for the rest of the session.
 #[test]
@@ -6134,38 +6278,57 @@ fn w5d_shared_fastmem_exclusive_write_watch_aliases_reprotect_armed_and_restorat
     assert_prot(va_primary, VmProtect::ReadWrite);
     assert_prot(va_alias1, VmProtect::ReadWrite);
 
-    // 12. `commit_readback_landing` invalidation restores `ReadWrite` on unwatched `pa1`.
+    // 12. `commit_readback_landing` ends the reservation. The page of the producer that has gone
+    //     stays closed until the CPU wants it.
     let _ = cpu0.read_exclusive_u32(va_other).unwrap();
     assert_prot(va_other, VmProtect::ReadOnly);
-    let owner = ProducerOwner::Buffer(make_buffer_handle(85));
-    let fence = GpuFenceSeq::new(1);
-    let work = WorkSeq::new(1);
-    let ticket = host
-        .with_ledger_mut(|l| {
-            l.mark_gpu_producer(owner, pa1, ByteLen::new(64), work, fence)
-                .unwrap();
-            let epoch = l.current_content_epoch();
-            build_readback_ticket(
-                l,
-                owner,
-                &[ReadbackRange {
+    let image = make_image_handle(85);
+    let owner = ProducerOwner::Image(image);
+    let land = |seq: u64, byte: u8| {
+        let (work, fence) = (WorkSeq::new(seq), GpuFenceSeq::new(seq));
+        host.mark_image_producer_physical_ranges(image, &[(pa1, ByteLen::new(64))], fence, work)
+            .unwrap();
+        let ticket = host
+            .with_ledger_mut(|l| {
+                let epoch = l.current_content_epoch();
+                let range = ReadbackRange {
                     paddr: pa1,
                     len: ByteLen::new(64),
                     staging_offset: ByteLen::ZERO,
-                }],
-                work,
-                fence,
-                epoch,
-            )
-            .unwrap()
-        })
-        .unwrap();
-    let staging = [0x5A_u8; 64];
-    let _ = host
-        .commit_readback_landing(&ticket, fence, &[], &staging)
-        .unwrap();
+                };
+                build_readback_ticket(l, owner, &[range], work, fence, epoch).unwrap()
+            })
+            .unwrap();
+        host.commit_readback_landing(&ticket, fence, &[], &[byte; 64])
+            .unwrap();
+    };
+    land(1, 0x5A);
     assert_eq!(host.exclusive_monitor().active_count(), 0);
+    assert_prot(va_other, VmProtect::NoAccess);
+    let count = || {
+        let counters = host.counters();
+        (counters.pages_left_closed, counters.pages_opened_for_cpu)
+    };
+    assert_eq!(count(), (1, 0));
+
+    // 13. A producer that comes back before the CPU looks changes no protection at all.
+    let updates_before = host.counters().fastmem_protection_updates;
+    land(2, 0x6B);
+    assert_prot(va_other, VmProtect::NoAccess);
+    assert_eq!(host.counters().fastmem_protection_updates, updates_before);
+    assert_eq!(count(), (2, 0));
+
+    // 14. A read opens the page, and so does a write.
+    assert_eq!(cpu0.read_u32(va_other).unwrap(), 0x6B6B_6B6B);
     assert_prot(va_other, VmProtect::ReadWrite);
+    assert_eq!(count(), (2, 1));
+    land(3, 0x7C);
+    assert_prot(va_other, VmProtect::NoAccess);
+    cpu0.write_u32(va_other, 9).unwrap();
+    assert_prot(va_other, VmProtect::ReadWrite);
+    assert_eq!(cpu0.read_u32(va_other).unwrap(), 9);
+    let after = GuestVAddr::new(va_other.get() + 4);
+    assert_eq!(cpu0.read_u32(after).unwrap(), 0x7C7C_7C7C);
 
     drop(cpu0);
     drop(cpu1);

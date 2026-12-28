@@ -1014,7 +1014,7 @@ fn inline_zero_overlay_then_compute_increment_lands_gpu_value_on_bus_read() {
 }
 
 #[test]
-fn inline_zero_overlay_blocks_early_land_until_read_only_dispatch_reaches_worker() {
+fn an_early_land_keeps_an_inline_zero_that_the_worker_does_not_have_yet() {
     use viberden_gpu_core::maxwell::GpuMemoryBus as _;
     use viberden_types::ByteLen;
 
@@ -1082,27 +1082,19 @@ fn inline_zero_overlay_blocks_early_land_until_read_only_dispatch_reaches_worker
             write_seq,
             "read-only dispatch must not advance write_seq"
         );
-        assert!(
-            sink.data
-                .dirty_ssbos
+        let early = |sink: &VkMaxwell3dSink| {
+            let records = &sink.data.dirty_ssbos;
+            let target = records
                 .begin_early_land(cid, write_seq, &all, &[])
-                .is_none(),
-            "early landing must refuse while taken overlay Patch has not reached worker"
-        );
-        assert_eq!(sink.early_land_blocked_in_flight_overlay(), 1);
+                .expect("nobody wrote to the buffer since");
+            records.finish_early_land(cid, write_seq, &all, false);
+            target.masked_overlays
+        };
+        // The copy would be of the bytes from before the zero, which only memory has by now.
+        assert_eq!(early(sink), [(0, 4)]);
 
-        // Flush and wait for the worker to record the Patch copy and acknowledge it.
         sink.flush_pending_batch().unwrap();
-        assert!(
-            sink.data
-                .dirty_ssbos
-                .begin_early_land(cid, write_seq, &all, &[])
-                .is_some(),
-            "early landing must succeed once worker acknowledged overlay Patch"
-        );
-        sink.data
-            .dirty_ssbos
-            .finish_early_land(cid, write_seq, &all, false);
+        assert_eq!(early(sink), [], "the worker put the zero in the buffer");
         sink.flush_dirty_ssbos(bus).unwrap();
 
         let mut out = [0_u8; 4];

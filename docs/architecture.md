@@ -448,6 +448,15 @@ de umas 50 instruções para soltá-lo; a thread avisada o destruía no meio. Ag
 - **Uma leitura ou escrita alinhada de até 8 bytes é uma só** também no interpretador (`device_memory.rs`), e as
   barreiras de `LDAR`/`STLR` são as do código gerado.
 
+- **O que as partidas anteriores traduziram vem pronto.** Uma cena nova traz dezenas de milhares de blocos de uma vez, e
+  o *Ocarina* passava os primeiros ~12 s do mundo abaixo de 10 FPS traduzindo; com a lista são ~5 s. Ao fechar, o emulador grava os endereços do que cada núcleo
+  traduziu (`code-<title id>.list`, ao lado do cache de shaders; só endereços, nenhum código do jogo). Na partida
+  seguinte, o núcleo sem thread traduz a lista em fatias de `100 µs` (`known_code.rs`) e volta a procurar trabalho
+  entre uma e outra; o código que ainda não foi carregado fica de fora e segue o caminho normal. A lista vale para os
+  mesmos módulos nos mesmos endereços (`code_version`): uma atualização do jogo começa outra. Traduzir antes não muda
+  o que roda, só quando: um `IC IVAU` nesse meio-tempo fica pendente no núcleo e é aplicado antes de ele entrar no
+  jogo. `[Stop] code_ahead:` diz quantos blocos eram conhecidos, quantos foram adiantados e quantos são novos.
+
 Só vale com vários núcleos, biblioteca rápida e jogo de 64 bits; fora disso o log diz por que o código é traduzido
 direto. `[Stop] cold_code:` conta paradas, blocos interpretados, traduções e a mais longa. O interpretador não guarda
 os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `farewell` de `cargo xtask stress` repete a cena do

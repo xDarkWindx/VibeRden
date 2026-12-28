@@ -969,7 +969,16 @@ pub struct ColdBlockVtable {
     /// `viberden_dynarmic_code_stats(handle, out_stats)`.
     pub code_stats:
         unsafe extern "C" fn(*const ViberdenDynarmicHandle, *mut ViberdenCodeStats) -> u32,
+    /// `viberden_dynarmic_translate_ahead(handle, call_user_data, blocks, count, budget_ns)`.
+    pub translate_ahead:
+        unsafe extern "C" fn(*mut ViberdenDynarmicHandle, *mut c_void, *const u64, u32, u64) -> u32,
+    /// `viberden_dynarmic_translated_blocks(handle, out_blocks, capacity, out_count)`.
+    pub translated_blocks:
+        unsafe extern "C" fn(*const ViberdenDynarmicHandle, *mut u64, u32, *mut u32) -> u32,
 }
+
+/// `VIBERDEN_AHEAD_FAILED`.
+pub const AHEAD_FAILED: u32 = u32::MAX;
 
 /// Complete 18-symbol vtable resolved from a `dynarmic-base` or `dynarmic-fast` library.
 #[derive(Debug, Clone, Copy)]

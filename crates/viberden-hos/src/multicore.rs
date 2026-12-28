@@ -30,6 +30,7 @@ use crate::cheats::CheatEngine;
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
 use crate::ipc::IpcBridge;
 use crate::kernel_objects::{KObject, ThreadState};
+use crate::known_code::{AheadOfGame, KnownCode};
 use crate::page_table::ZeroedPhysicalReceipt;
 use crate::preemption::pin_if_asked;
 use crate::published_table::MappingChangeBatch;
@@ -763,6 +764,7 @@ where
     cores: Vec<(C, E)>,
     clock: Arc<SharedGuestClock>,
     shared: SharedMultiCoreState<P, I, H>,
+    known_code: Arc<KnownCode>,
 }
 
 impl<C, E, P, I, H> std::fmt::Debug for MultiCoreGuestMachine<C, E, P, I, H>
@@ -862,6 +864,7 @@ where
                 jit_blocks: Vec::new(),
                 thread_run_ns: BTreeMap::new(),
             },
+            known_code: Arc::default(),
         })
     }
 
@@ -879,6 +882,11 @@ where
     /// Attaches the session's cheats, polled on guest time from the run loop.
     pub fn set_cheats(&mut self, cheats: CheatEngine) {
         self.shared.cheats = Some(cheats);
+    }
+
+    /// Has the cores translate the code of earlier runs ahead of the game, and keep that of this one.
+    pub fn set_known_code(&mut self, known_code: Arc<KnownCode>) {
+        self.known_code = known_code;
     }
 
     /// Attaches diagnostics channel for guest snapshots.
@@ -938,6 +946,7 @@ where
                 .set_async_gpu_wake_condvar(Some(Arc::clone(&timer_cv)));
         }
         let clock = Arc::clone(&self.clock);
+        let known_code = self.known_code;
         let cores = self.cores;
 
         let mut drain_error: Option<String> = None;
@@ -951,6 +960,7 @@ where
                 let wakes_ref = &wakes;
                 let timer_cv_ref = &timer_cv;
                 let clock_ref = Arc::clone(&clock);
+                let known_code_ref = &known_code;
                 let interrupts_ref = Arc::clone(&interrupts);
                 let builder = thread::Builder::new().name(format!("viberden-cpu-{core_id}"));
                 let spawn_res = builder.spawn_scoped(scope, move || {
@@ -965,7 +975,9 @@ where
                         &clock_ref,
                         &interrupts_ref,
                         track_guest_thread_cpu,
+                        AheadOfGame::new(known_code_ref),
                     );
+                    known_code_ref.keep(&core);
                     let mut core_blocks = Vec::new();
                     if capture_jit_block_map {
                         core.dump_jit_block_map(&mut core_blocks);
@@ -1169,6 +1181,7 @@ fn run_core_worker<C, E, P, I, H>(
     clock: &SharedGuestClock,
     interrupts: &[CpuInterruptHandle],
     track_guest_thread_cpu: bool,
+    mut ahead: AheadOfGame<'_>,
 ) where
     C: CpuCore<E>,
     E: MultiCoreCpuEnv,
@@ -1266,6 +1279,12 @@ fn run_core_worker<C, E, P, I, H>(
                             timer_cv.notify_all();
                             return;
                         }
+                    }
+                    if !ahead.is_done() {
+                        drop(st);
+                        ahead.go_on(core, &mut env);
+                        st = lock_shared_measured(shared, &lock_metrics.other);
+                        continue;
                     }
                     let wait_dur = if clock.is_real_time_paced() {
                         Duration::from_millis(1)

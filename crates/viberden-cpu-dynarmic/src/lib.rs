@@ -56,7 +56,7 @@ pub use trampoline::build_callbacks;
 use trampoline::with_store_callback;
 
 use abi::{
-    CONFIG_FLAG_INTERPRET_COLD_BLOCKS, ColdBlockVtable, CoreClearExclusiveStateFn,
+    AHEAD_FAILED, CONFIG_FLAG_INTERPRET_COLD_BLOCKS, ColdBlockVtable, CoreClearExclusiveStateFn,
     VIBERDEN_STATUS_OK, ViberdenCodeStats, ViberdenJitBlockEntry,
 };
 use library::ExclusiveMonitorInner;
@@ -807,6 +807,45 @@ impl<E: CpuEnv> CpuCore<E> for DynarmicA64<E> {
             translation: Duration::from_nanos(raw.translation_ns),
             longest_translation: Duration::from_nanos(raw.longest_translation_ns),
         }
+    }
+
+    fn translate_ahead(&mut self, env: &mut E, blocks: &[u64], budget: Duration) -> usize {
+        let handle = self.wake_state.raw_handle();
+        let Some((_, functions)) = &self.cold else {
+            return 0;
+        };
+        if self.fatal_fault.is_some() || handle.is_null() || blocks.is_empty() {
+            return 0;
+        }
+        let count = u32::try_from(blocks.len()).unwrap_or(AHEAD_FAILED - 1);
+        let budget = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
+        let env = ptr::from_mut(env).cast::<c_void>();
+        // SAFETY: `handle` is live and `&mut self` owns it, `env` is the `E` that the callbacks were
+        // built for and outlives the call, and `blocks` has at least `count` entries.
+        let done =
+            unsafe { (functions.translate_ahead)(handle, env, blocks.as_ptr(), count, budget) };
+        if done == AHEAD_FAILED {
+            self.record_control_failure(InternalFaultKind::BackendError);
+            return 0;
+        }
+        usize::try_from(done).unwrap_or(0)
+    }
+
+    fn translated_blocks(&self, out: &mut Vec<u64>) {
+        let handle = self.wake_state.raw_handle();
+        let Some((_, functions)) = &self.cold else {
+            return;
+        };
+        let mut count = 0;
+        // SAFETY: `handle` is live or null, which the function refuses; without a buffer it only
+        // writes `count`.
+        unsafe { (functions.translated_blocks)(handle, ptr::null_mut(), 0, &raw mut count) };
+        let mut blocks = vec![0; usize::try_from(count).unwrap_or(0)];
+        // SAFETY: Same invariant, and `blocks` has room for `count` entries.
+        unsafe {
+            (functions.translated_blocks)(handle, blocks.as_mut_ptr(), count, &raw mut count)
+        };
+        out.append(&mut blocks);
     }
 
     fn dump_jit_block_map(&self, out: &mut Vec<JitBlockMapEntry>) {

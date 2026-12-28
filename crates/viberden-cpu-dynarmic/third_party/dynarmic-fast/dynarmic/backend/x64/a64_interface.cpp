@@ -805,6 +805,19 @@ public:
         return code_stats;
     }
 
+    std::vector<u64> TranslatedBlocks() const {
+        std::vector<u64> out;
+        out.reserve(emitter.block_descriptors.size());
+        for (const auto& [location, block] : emitter.block_descriptors) {
+            // The two halves of a byte copy come with the block that picks one.
+            const A64::LocationDescriptor descriptor{IR::LocationDescriptor{location}};
+            if (descriptor.Kind() == A64::BlockKind::Normal) {
+                out.push_back(IR::LocationDescriptor{location}.Value());
+            }
+        }
+        return out;
+    }
+
     std::vector<Jit::JitBlockMapEntry> GetBlockMap() const {
         std::vector<Jit::JitBlockMapEntry> out;
         out.reserve(emitter.block_descriptors.size());
@@ -921,13 +934,13 @@ public:
         if (shared != nullptr) {
             return PrecompileShared(location);
         }
-        // Fritchii (FRITCHII_JIT_HOT_PACK): a whole-cache clear asked for since the last run is
-        // done now, as the next Run would do it first, instead of compiling into the code it
-        // throws away.
+        // Fritchii (FRITCHII_JIT_HOT_PACK): a clear asked for since the last run, of all or of a
+        // range, is done now, as the next Run would do it first, instead of compiling into the
+        // code it throws away.
         bool clear_pending = false;
         {
             std::unique_lock lock{invalidation_mutex};
-            clear_pending = invalidate_entire_cache;
+            clear_pending = invalidate_entire_cache || !invalid_cache_ranges.empty();
         }
         if (clear_pending) {
             PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
@@ -943,7 +956,6 @@ public:
         return true;
     }
 
-private:
     /// Room for a warm compile (EDEN_NX2_JIT_WARM, FRITCHII_JIT_BLOCK_LIST).
     bool WarmSpaceLeft() {
         // Half of the smaller region with far code, as 256 MiB is of 512.
@@ -951,6 +963,8 @@ private:
                                                             : (size_t{256} << 20);
         return block_of_code.SpaceRemaining() >= keep_free;
     }
+
+private:
 
     CodePtr GetCurrentSingleStep() {
         return GetBlock(A64::LocationDescriptor{GetCurrentLocation()}.SetSingleStepping(true));
@@ -1714,6 +1728,10 @@ void Jit::ClearCache() {
     impl->ClearCache();
 }
 
+bool Jit::WarmSpaceLeft() {
+    return impl->WarmSpaceLeft();
+}
+
 bool Jit::PrecompileBlock(u64 location) {
     return impl->PrecompileBlock(location);
 }
@@ -1828,6 +1846,10 @@ bool Jit::StoreExclusive(VAddr vaddr, const std::function<bool(Vector)>& store) 
 
 Jit::CodeStats Jit::GetCodeStats() const {
     return impl->GetCodeStats();
+}
+
+std::vector<u64> Jit::TranslatedBlocks() const {
+    return impl->TranslatedBlocks();
 }
 
 std::vector<Jit::JitBlockMapEntry> Jit::GetBlockMap() const {

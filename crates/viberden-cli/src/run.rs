@@ -138,6 +138,8 @@ use viberden_cpu_dynarmic::{
 };
 
 use crate::args::{CpuBackend, RunArgs, RunTarget};
+#[cfg(feature = "dynarmic")]
+use crate::code_list::CodeList;
 use crate::control_server::{ControlServerHandle, ControlSessionState, LiveControlMetrics};
 use crate::host_romfs::HostDirRomFsStorage;
 use crate::host_sd_fs::{HostSaveDataBackend, HostSdFs};
@@ -6416,7 +6418,7 @@ fn normalize_path_for_containment(path: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((resolved, containment_key))
 }
 
-fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         hash ^= u64::from(b);
@@ -6492,6 +6494,14 @@ fn pipeline_cache_path_outside(
     Some(resolved_candidate)
 }
 
+/// The file `name` beside the one that the driver's `pipelines` are kept in.
+fn beside_pipelines(pipelines: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = pipelines.with_file_name(name);
+    normalize_path_for_containment(&path)
+        .map(|(path, _)| path)
+        .ok_or_else(|| format!("`{}` leads somewhere else", path.display()))
+}
+
 /// The shaders of a game that are kept between runs, or why this run has none.
 struct KeptShaders {
     cache: Result<Arc<ShaderDiskCache>, String>,
@@ -6518,9 +6528,10 @@ impl KeptShaders {
         let Some(pipelines) = pipelines else {
             return Self::none("no folder that the game cannot see");
         };
-        let path = pipelines.with_file_name(format!("shaders-{:016x}.cache", game.get()));
-        let Some((path, _)) = normalize_path_for_containment(&path) else {
-            return Self::none(format!("`{}` leads somewhere else", path.display()));
+        let path = match beside_pipelines(pipelines, &format!("shaders-{:016x}.cache", game.get()))
+        {
+            Ok(path) => path,
+            Err(why) => return Self::none(why),
         };
         match ShaderDiskCache::open(&path) {
             Ok(cache) => Self {
@@ -13879,6 +13890,9 @@ struct BootedProcess {
     vi_state: Arc<Mutex<viberden_hos::services::ViState>>,
     service_set: ServiceSet,
     cheats: Option<viberden_hos::CheatEngine>,
+    /// Which code is where, unless nothing names it.
+    #[cfg(feature = "dynarmic")]
+    code_version: Option<u64>,
 }
 
 impl BootedGuest {
@@ -13896,6 +13910,8 @@ impl BootedGuest {
             vi_state: self.vi_state,
             service_set: self.service_set,
             cheats: None,
+            #[cfg(feature = "dynarmic")]
+            code_version: None,
         }
     }
 }
@@ -15254,7 +15270,19 @@ fn boot_exefs_guest_with_resources<P: MappingPublisher>(
         vi_state,
         service_set,
         cheats,
+        #[cfg(feature = "dynarmic")]
+        code_version: Some(code_version(&plan)),
     })
+}
+
+/// Tells apart the versions of a program: the modules that it has and where they are.
+#[cfg(feature = "dynarmic")]
+fn code_version(plan: &viberden_hos::loader::ExefsLoadPlan) -> u64 {
+    let modules = plan.modules.iter().flat_map(|module| {
+        let at = module.base_va.get().to_le_bytes();
+        module.image.header.module_id.into_iter().chain(at)
+    });
+    fnv1a_64_bytes(&modules.collect::<Vec<u8>>())
 }
 
 /// Binds the cheats of the launch, if any, to the `main` NSO of the process being booted.
@@ -19007,6 +19035,13 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         .is_some_and(|l| l.lock().is_ok_and(|w| w.selection().times_the_work()));
     let kept_pipelines = opts.pipeline_cache_path.as_deref();
     opts.shader_cache = KeptShaders::open(kept_pipelines, booted.kernel.program_id());
+    let game = booted.kernel.program_id().get();
+    let code_list = kept_pipelines
+        .zip(booted.code_version)
+        .and_then(|(path, version)| {
+            let path = beside_pipelines(path, &format!("code-{game:016x}.list")).ok()?;
+            Some(CodeList::open(path, version))
+        });
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -19107,6 +19142,9 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         Instant::now(),
     );
     machine.set_diagnostics(Arc::clone(&watch.diagnostics));
+    if let Some(list) = &code_list {
+        machine.set_known_code(list.known());
+    }
     let mut periodic = opts
         .session_log
         .as_ref()
@@ -19210,6 +19248,14 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     );
     watch.write_pending("stop");
     log_host_memory_stop(opts.session_log.as_ref(), host, &opts.shader_cache);
+    if let Some(list) = &code_list {
+        let line = list.close();
+        if let Some(log) = opts.session_log.as_ref()
+            && let Ok(mut writer) = log.lock()
+        {
+            let _ = writer.write_config_line(&format!("[Stop] {line}"));
+        }
+    }
     log_vi2_slot_diag_stop(opts.session_log.as_ref(), &booted.vi_state);
     log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {

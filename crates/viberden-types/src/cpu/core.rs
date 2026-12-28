@@ -258,6 +258,16 @@ pub trait CpuCore<E: CpuEnv>: Sized {
         CodeStats::default()
     }
 
+    /// Translates blocks from the front of `blocks`, which [`Self::translated_blocks`] named in this
+    /// run or another one of the same program, without running them, for about `budget`. Returns
+    /// how many it is done with; zero from a core that takes none.
+    fn translate_ahead(&mut self, _env: &mut E, _blocks: &[u64], _budget: Duration) -> usize {
+        0
+    }
+
+    /// Appends the blocks that it has a translation of. What the numbers mean is its own matter.
+    fn translated_blocks(&self, _out: &mut Vec<u64>) {}
+
     /// Appends compiled host JIT block descriptors for offline profiler attribution. No-op for
     /// interpreters and backends without a block map export.
     fn dump_jit_block_map(&self, _out: &mut Vec<JitBlockMapEntry>) {}

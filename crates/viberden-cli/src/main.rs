@@ -4,6 +4,8 @@
 //! guest execution, static inspection, and local control-plane debugging.
 
 mod args;
+#[cfg(feature = "dynarmic")]
+mod code_list;
 mod control_server;
 mod firmware;
 mod frame_stream;

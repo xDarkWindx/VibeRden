@@ -29,6 +29,8 @@
 #pragma comment(linker, "/export:viberden_dynarmic_store_exclusive")
 #pragma comment(linker, "/export:viberden_dynarmic_code_stats")
 #pragma comment(linker, "/export:viberden_dynarmic_dump_block_map")
+#pragma comment(linker, "/export:viberden_dynarmic_translate_ahead")
+#pragma comment(linker, "/export:viberden_dynarmic_translated_blocks")
 #endif
 #pragma comment(linker, "/export:viberden_dynarmic_a32_query_abi")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_create")
@@ -50,7 +52,9 @@
 #define VIBERDEN_API __attribute__((visibility("default")))
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -65,6 +69,7 @@
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/config.h"
 #include "dynarmic/interface/A32/coprocessor.h"
+#include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
 #include "dynarmic/interface/exclusive_monitor.h"
@@ -1495,6 +1500,67 @@ VIBERDEN_API uint32_t viberden_dynarmic_code_stats(
     const auto stats = handle->jit->GetCodeStats();
     *out_stats = {stats.cold_stops, stats.cold_runs, stats.translations, stats.translation_ns, stats.longest_translation_ns};
     return VIBERDEN_STATUS_OK;
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_translate_ahead(
+    ViberdenDynarmicHandle* handle,
+    void* call_user_data,
+    const uint64_t* blocks,
+    uint32_t count,
+    uint64_t budget_ns) {
+    if (handle == nullptr || !handle->jit || blocks == nullptr || handle->executing) {
+        return VIBERDEN_AHEAD_FAILED;
+    }
+    handle->executing = true;
+    handle->active_user_data = call_user_data;
+    handle->pending_halt.Reset();
+    const auto end = std::chrono::steady_clock::now() + std::chrono::nanoseconds(budget_ns);
+    uint32_t done = 0;
+    try {
+        while (done < count) {
+            if (!handle->jit->WarmSpaceLeft()) {
+                done = count;
+                break;
+            }
+            // The list comes from a file: only what TranslatedBlocks could have named is a block.
+            const Dynarmic::A64::LocationDescriptor block{Dynarmic::IR::LocationDescriptor{blocks[done]}};
+            const bool is_block =
+                block.Kind() == Dynarmic::A64::BlockKind::Normal && block.PC() % 4 == 0;
+            // A module that is not there yet: a block that raises a fault would stay when it is.
+            if (is_block && handle->MemoryReadCode(block.PC())) {
+                handle->jit->PrecompileBlock(blocks[done]);
+            }
+            ++done;
+            if (handle->pending_halt.active || std::chrono::steady_clock::now() >= end) {
+                break;
+            }
+        }
+    } catch (...) {
+        done = VIBERDEN_AHEAD_FAILED;
+    }
+    handle->active_user_data = nullptr;
+    handle->executing = false;
+    return handle->pending_halt.active ? VIBERDEN_AHEAD_FAILED : done;
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_translated_blocks(
+    const ViberdenDynarmicHandle* handle,
+    uint64_t* out_blocks,
+    uint32_t capacity,
+    uint32_t* out_count) {
+    if (handle == nullptr || out_count == nullptr || !handle->jit) {
+        return VIBERDEN_STATUS_NULL_POINTER;
+    }
+    try {
+        const auto blocks = handle->jit->TranslatedBlocks();
+        *out_count = blocks.size() > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(blocks.size());
+        if (out_blocks != nullptr) {
+            std::copy_n(blocks.begin(), std::min(capacity, *out_count), out_blocks);
+        }
+        return VIBERDEN_STATUS_OK;
+    } catch (...) {
+        return VIBERDEN_STATUS_INTERNAL_ERROR;
+    }
 }
 
 VIBERDEN_API uint32_t viberden_dynarmic_dump_block_map(

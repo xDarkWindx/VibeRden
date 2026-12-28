@@ -381,6 +381,22 @@ uint32_t viberden_dynarmic_store_exclusive(ViberdenDynarmicHandle* handle,
                                            void* store_data);
 uint32_t viberden_dynarmic_code_stats(const ViberdenDynarmicHandle* handle, ViberdenCodeStats* out_stats);
 
+/* Translates blocks that `translated_blocks` named, in this run or another one of the same program,
+   without running them, for about `budget_ns`. Those that the core has, and those whose code is not
+   there, are passed over. Returns how many from the front it is done with, or
+   VIBERDEN_AHEAD_FAILED, after which the core must not run. Not while it runs. */
+#define VIBERDEN_AHEAD_FAILED 0xFFFFFFFFu
+uint32_t viberden_dynarmic_translate_ahead(ViberdenDynarmicHandle* handle,
+                                           void* call_user_data,
+                                           const uint64_t* blocks,
+                                           uint32_t count,
+                                           uint64_t budget_ns);
+/* The blocks that the core has a translation of. With `out_blocks == NULL` only their number. */
+uint32_t viberden_dynarmic_translated_blocks(const ViberdenDynarmicHandle* handle,
+                                             uint64_t* out_blocks,
+                                             uint32_t capacity,
+                                             uint32_t* out_count);
+
 typedef struct ViberdenJitBlockEntry {
     uint64_t host_addr;        /*  0: host entrypoint address in code cache */
     uint64_t guest_pc;         /*  8: guest A64 starting PC */

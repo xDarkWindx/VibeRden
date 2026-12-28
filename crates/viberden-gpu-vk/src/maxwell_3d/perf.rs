@@ -183,6 +183,9 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) rest_copy_miss: AtomicU64,
     pub(crate) rest_land_same_batch: AtomicU64,
     pub(crate) rest_land_diff_batch: AtomicU64,
+    /// Leftovers of old images dropped because a buffer uses their memory
+    /// (`image_to_buffer=forget`).
+    pub(crate) forgotten_leftovers: AtomicU64,
     pub(crate) ssbo_rb_early_ready: AtomicU64,
     pub(crate) ssbo_rb_early_inflight: AtomicU64,
     pub(crate) ssbo_rb_early_absent: AtomicU64,
@@ -521,6 +524,7 @@ impl Vk3dPerfAtomics {
             rest_copy_miss: self.rest_copy_miss.load(Ordering::Relaxed),
             rest_land_same_batch: self.rest_land_same_batch.load(Ordering::Relaxed),
             rest_land_diff_batch: self.rest_land_diff_batch.load(Ordering::Relaxed),
+            forgotten_leftovers: self.forgotten_leftovers.load(Ordering::Relaxed),
             ssbo_rb_early_ready: self.ssbo_rb_early_ready.load(Ordering::Relaxed),
             ssbo_rb_early_inflight: self.ssbo_rb_early_inflight.load(Ordering::Relaxed),
             ssbo_rb_early_absent: self.ssbo_rb_early_absent.load(Ordering::Relaxed),
@@ -716,6 +720,8 @@ pub struct Vk3dPerfSnapshot {
     pub rest_copy_miss: u64,
     pub rest_land_same_batch: u64,
     pub rest_land_diff_batch: u64,
+    /// Leftovers of old images dropped because a buffer uses their memory.
+    pub forgotten_leftovers: u64,
     pub ssbo_rb_early_ready: u64,
     pub ssbo_rb_early_inflight: u64,
     pub ssbo_rb_early_absent: u64,

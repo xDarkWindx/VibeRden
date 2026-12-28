@@ -652,7 +652,7 @@ impl Maxwell3dVkSession {
                 false,
                 &protected,
                 Some(*id),
-                crate::resident_surfaces::SurfaceOrigin::HandOver,
+                crate::resident_surfaces::SurfaceOrigin::Leftover,
             )?;
             protected.extend(handle);
         }

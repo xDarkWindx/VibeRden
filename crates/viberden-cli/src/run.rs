@@ -2671,6 +2671,38 @@ fn resolve_backing_ranges_into(
     Ok(())
 }
 
+/// Whether operations of the kind `tag` reach memory from a shader. Copies, commands, conditions and
+/// semaphores always get the last bytes, whatever `image_to_buffer` says.
+fn is_buffer_access(tag: &'static str) -> bool {
+    !matches!(
+        tag,
+        "dma" | "2d" | "clear" | "list" | "rc" | "sem_acq" | "sem_rel" | "report"
+    )
+}
+
+/// Drops what is left of old images on `phys_ranges`, which a shader uses as a buffer, if the policy
+/// allows it. Those images owe nothing afterwards, as if they had landed.
+fn forget_leftovers_on(
+    guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
+    handle: &VkMaxwell3dLandHandle,
+    phys_ranges: &[(u64, u64)],
+) -> Result<(), GpuExecError> {
+    let images = handle
+        .forget_leftovers(phys_ranges)?
+        .into_iter()
+        .map(|id| {
+            image_handle_from_id(id).ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for guard in guards {
+        guard
+            .host()
+            .discard_image_producers_batch(&images)
+            .map_err(|_| GpuExecError::InvalidSurface("forget_leftovers_failed"))?;
+    }
+    Ok(())
+}
+
 /// Lands dirty Vulkan resident surfaces and/or dirty SSBOs overlapping `phys_ranges` into every
 /// host memory represented by `guards` (single host in normal runs, mirrored hosts in Verify).
 ///
@@ -2777,6 +2809,10 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                 && !scratch.phys_ranges.is_empty()
                 && let Some(h) = self.land_handle.as_ref()
             {
+                // What the Image stage reads by address may be a texture, which gets the real bytes.
+                if is_buffer_access(scratch.exec_op_tag) && (is_write || !is_image_stage_thread()) {
+                    forget_leftovers_on(self.guards, h, &scratch.phys_ranges)?;
+                }
                 let land_surfaces = h.dirty_surface_count() > 0
                     && h.overlaps_dirty_phys_ranges(&scratch.phys_ranges);
                 let land_ssbos = h.dirty_ssbo_count() > 0
@@ -9070,6 +9106,9 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let Some(h) = self.inner.land_handle else {
             return Ok(());
         };
+        if is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
+            forget_leftovers_on(self.inner.guards, h, phys_ranges)?;
+        }
         let land_surf = h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(phys_ranges);
         let land_ssbo =
             h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(phys_ranges);
@@ -9141,6 +9180,9 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             self.wait_images_dropping_gate(self.prev_emitted_op)?;
         }
         if let Some(h) = self.inner.land_handle {
+            if is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
+                forget_leftovers_on(self.inner.guards, h, phys_ranges)?;
+            }
             let land_surf =
                 h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(phys_ranges);
             if land_surf {
@@ -20792,7 +20834,8 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::StorageSpeed
             | PolicyId::GuestMemory
             | PolicyId::CpuColdCode
-            | PolicyId::ImageAlias => true,
+            | PolicyId::ImageAlias
+            | PolicyId::ImageToBuffer => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
             PolicyId::CpuAccuracy => {
                 matches!(selected, "exact" | "fast")
@@ -24414,6 +24457,12 @@ fn finish_run_session_artifacts(
                 vk_perf.rest_land_diff_batch,
             ))?;
         }
+        if vk_perf.forgotten_leftovers != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] image_to_buffer: forgotten_leftovers={}",
+                vk_perf.forgotten_leftovers
+            ))?;
+        }
         let read8_total = vk_perf
             .compute_ptr8_same
             .saturating_add(vk_perf.compute_ptr8_diff)
@@ -26363,6 +26412,18 @@ mod tests {
         let (bytes, layout) = build_synthetic_nro(&spec).unwrap();
         assert_eq!(layout.rodata_offset, 0x1000);
         bytes
+    }
+
+    #[test]
+    fn only_what_shaders_read_as_a_buffer_may_miss_an_old_image() {
+        for tag in ["", "draw", "compute", "cbuf", "ssbo_ptr", "compute_cb_ptr"] {
+            assert!(super::is_buffer_access(tag), "{tag}");
+        }
+        for tag in [
+            "dma", "2d", "clear", "list", "rc", "sem_acq", "sem_rel", "report",
+        ] {
+            assert!(!super::is_buffer_access(tag), "{tag}");
+        }
     }
 
     #[test]

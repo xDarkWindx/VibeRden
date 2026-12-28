@@ -935,6 +935,63 @@ const IMAGE_ALIAS_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::ImageToBuffer`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageToBufferMode {
+    /// What the GPU drew goes to guest memory before a shader uses that memory as a buffer (`land`).
+    #[default]
+    Land,
+    /// The same for whole images. What is left of one whose memory another image took is forgotten,
+    /// so the buffer sees the bytes from before it was drawn (`forget`).
+    Forget,
+}
+
+impl ImageToBufferMode {
+    /// Every declared `image_to_buffer` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Land, Self::Forget];
+
+    /// Canonical lowercase mode token matching `PolicyId::ImageToBuffer`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Land => "land",
+            Self::Forget => "forget",
+        }
+    }
+
+    /// Parses an `image_to_buffer` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for ImageToBufferMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const IMAGE_TO_BUFFER_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(ImageToBufferMode::Land.as_str());
+const IMAGE_TO_BUFFER_SPEC: PolicySpec = PolicySpec {
+    name: "image_to_buffer",
+    modes: &[
+        IMAGE_TO_BUFFER_EXACT,
+        PolicyModeSpec::relaxed(
+            ImageToBufferMode::Forget.as_str(),
+            "a shader that uses as a buffer the memory of an image that another one took the place of sees the bytes from before it was drawn",
+            None,
+            false,
+        ),
+    ],
+    default_mode: ImageToBufferMode::Land.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 /// Typed modes declared for `PolicyId::LinearClearFill`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LinearClearFillMode {
@@ -1533,6 +1590,8 @@ define_policy_ids! {
     GuestMemory => (guest_memory, GUEST_MEMORY_SPEC, GUEST_MEMORY_EXACT),
     /// How an image gets what a game drew to another one in the same memory (`land | gpu`).
     ImageAlias => (image_alias, IMAGE_ALIAS_SPEC, IMAGE_ALIAS_EXACT),
+    /// What a buffer sees where the GPU drew an image (`land | forget`).
+    ImageToBuffer => (image_to_buffer, IMAGE_TO_BUFFER_SPEC, IMAGE_TO_BUFFER_EXACT),
     /// Whether exact full-rect 4-bpp linear clears overlapping cached SSBOs use `vkCmdFillBuffer`.
     LinearClearFill => (linear_clear_fill, LINEAR_CLEAR_FILL_SPEC, LINEAR_CLEAR_FILL_EXACT),
 }
@@ -1793,6 +1852,13 @@ impl PolicySet {
     #[must_use]
     pub fn image_alias_mode(&self) -> ImageAliasMode {
         ImageAliasMode::from_mode_name(self.mode_name(PolicyId::ImageAlias)).unwrap_or_default()
+    }
+
+    /// Returns the typed [`ImageToBufferMode`] selected for `PolicyId::ImageToBuffer`.
+    #[must_use]
+    pub fn image_to_buffer_mode(&self) -> ImageToBufferMode {
+        ImageToBufferMode::from_mode_name(self.mode_name(PolicyId::ImageToBuffer))
+            .unwrap_or_default()
     }
 
     /// Returns the typed [`LinearClearFillMode`] selected for `PolicyId::LinearClearFill`.

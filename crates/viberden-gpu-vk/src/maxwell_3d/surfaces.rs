@@ -99,6 +99,28 @@ impl Maxwell3dVkSession {
         self.resident_surfaces.dirty_count()
     }
 
+    /// Ends what the leftovers of old images on `phys_ranges` owe to guest memory, as if they had
+    /// landed, and tells which images those are. They stay, because the Image stage may have planned
+    /// already to take bytes from them.
+    pub(crate) fn forget_leftovers(&mut self, phys_ranges: &[(u64, u64)]) -> Vec<u64> {
+        let leftovers: Vec<(u64, u64)> = self
+            .resident_surfaces
+            .find_dirty_keys(Some(phys_ranges))
+            .iter()
+            .filter_map(|key| self.resident_surfaces.get(key))
+            .filter(|entry| entry.origin == crate::resident_surfaces::SurfaceOrigin::Leftover)
+            .map(|entry| (entry.image_id, entry.content.producer_gen()))
+            .collect();
+        for &(image_id, producer_gen) in &leftovers {
+            // No page stamps: guest memory does not have what the image shows.
+            self.mark_resident_surface_clean(image_id, producer_gen, Arc::from([]), None);
+        }
+        leftovers
+            .into_iter()
+            .map(|(image_id, _)| image_id)
+            .collect()
+    }
+
     /// Removes and asynchronously retires surfaces whose bytes are completely overwritten (e.g.
     /// by a full-rect linear SSBO fill) without landing them back to guest RAM.
     pub(crate) fn discard_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> Res<()> {
@@ -968,7 +990,7 @@ impl Maxwell3dVkSession {
                 }
                 // Stale producer_gen: defer destruction safely behind the next batch fence.
                 self.pending_transient.owned_buffers.push(ready.staging);
-            } else if origin == crate::resident_surfaces::SurfaceOrigin::HandOver {
+            } else if origin == crate::resident_surfaces::SurfaceOrigin::Leftover {
                 self.perf
                     .rest_copy_miss
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1223,7 +1245,7 @@ impl Maxwell3dVkSession {
             else {
                 continue;
             };
-            if origin == crate::resident_surfaces::SurfaceOrigin::HandOver {
+            if origin == crate::resident_surfaces::SurfaceOrigin::Leftover {
                 if let Some(&(first_phys, _)) = key.phys_ranges.first() {
                     super::hand_over::renew_rest_history(
                         &mut self.hand_over_rest_history,

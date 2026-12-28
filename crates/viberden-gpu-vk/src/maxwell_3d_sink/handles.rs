@@ -352,6 +352,9 @@ pub struct VkMaxwell3dLandHandle {
     pub(super) images_op_progress:
         Arc<Mutex<Option<Arc<viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress>>>>,
     pub(super) last_sent_image_op: Arc<Mutex<Option<Arc<AtomicU64>>>>,
+    /// Whether a buffer makes what is left of old images go away instead of to guest memory
+    /// (`image_to_buffer=forget`).
+    pub(super) forgets_leftovers: bool,
 }
 
 /// Names the CPU as the one that wants the memory of an image, to read it.
@@ -1064,6 +1067,37 @@ impl VkMaxwell3dLandHandle {
         }
     }
 
+    /// With `image_to_buffer=forget`, ends what the leftovers of old images on `phys_ranges` owe,
+    /// without waiting for the GPU, and tells which images those are. Guest memory keeps the bytes from
+    /// before they were drawn, and the caller has to end what the page ledger says that they owe.
+    pub fn forget_leftovers(&self, phys_ranges: &[(u64, u64)]) -> Result<Vec<u64>, GpuExecError> {
+        if !self.forgets_leftovers || !self.dirty_surfaces.overlaps(phys_ranges) {
+            return Ok(Vec::new());
+        }
+        self.pending_async.flush_with_shared_tx(&self.worker_tx)?;
+        let tx = self
+            .worker_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let (reply, forgotten) = mpsc::sync_channel(1);
+        let phys_ranges = phys_ranges.to_vec();
+        if tx.is_none_or(|tx| {
+            tx.send(WorkerMsg::ForgetLeftovers { phys_ranges, reply })
+                .is_err()
+        }) {
+            return Ok(Vec::new());
+        }
+        let forgotten = forgotten
+            .recv()
+            .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
+        self.perf.forgotten_leftovers.fetch_add(
+            u64::try_from(forgotten.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        Ok(forgotten)
+    }
+
     /// Lands all dirty resident surfaces whose physical backing overlaps `phys_ranges`,
     /// committing guest writes via `commit(image_id, writes, still_current)`.
     pub fn land_overlapping_phys_ranges_with(
@@ -1213,7 +1247,7 @@ impl VkMaxwell3dLandHandle {
             .map_err(|e| vk_err_to_exec_err(&e))?;
         if let Some(ranges) = guest_access.filter(|_| !readbacks.is_empty()) {
             for rb in &readbacks {
-                if rb.origin == crate::resident_surfaces::SurfaceOrigin::HandOver
+                if rb.origin == crate::resident_surfaces::SurfaceOrigin::Leftover
                     && rb.key.width == 4096
                     && rb.key.height == 113
                     && let Some(&(pa, _)) = rb.key.phys_ranges.first()

@@ -113,7 +113,10 @@ pub(crate) enum SurfaceOrigin {
     Blit2d,
     ComputeStorage,
     DrawStorage,
+    /// Took the bytes of the images that were in its memory.
     HandOver,
+    /// Plain bytes that an old image had around the one that took its place.
+    Leftover,
     Zeta,
 }
 
@@ -127,6 +130,7 @@ impl SurfaceOrigin {
             Self::ComputeStorage => "cp_simg",
             Self::DrawStorage => "dr_simg",
             Self::HandOver => "hand_over",
+            Self::Leftover => "leftover",
             Self::Zeta => "zeta",
         }
     }

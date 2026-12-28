@@ -429,6 +429,41 @@ fn a_write_of_the_guest_at_the_last_moment_is_not_lost() {
 }
 
 #[test]
+fn a_buffer_forgets_what_is_left_of_an_old_image_and_nothing_else() {
+    use MaxwellRtFormat as F;
+    // The new surface is in the middle of the old one, so there is a leftover on each side of it.
+    let old = color(0x1000, (64, 64), Rows::Blocks(1), F::A8B8G8R8Unorm);
+    let new = color(0x2000, (64, 16), Rows::Blocks(1), F::R32Uint);
+    let before = noise(9, MEMORY_LEN);
+    let exact = draw_all("land", false, &[old, new]).memory;
+    assert!(exact[0x1000..0x2000] != before[0x1000..0x2000]);
+    for (mode, forgets) in [("land", false), ("forget", true)] {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.inner.write_bytes(MEMORY, &before);
+        let mut sink = sink_with(&format!("gpu,image_to_buffer={mode}"));
+        sink.clear(&old.clear(), &mut bus).unwrap();
+        sink.clear(&new.clear(), &mut bus).unwrap();
+        let owed: Vec<(u64, u64)> = (bus.producer_ranges.values())
+            .flat_map(|(ranges, _)| ranges.iter().copied())
+            .collect();
+        let handle = sink.land_handle();
+
+        let forgotten = handle.forget_leftovers(&owed).unwrap();
+        assert_eq!(forgotten.len(), if forgets { 2 } else { 0 }, "{mode}");
+        assert!(handle.forget_leftovers(&owed).unwrap().is_empty(), "{mode}");
+        // The new surface owes its bytes as before, and the old ones stay out of guest memory.
+        let landed = handle.land_all_dirty_surfaces(&mut bus).unwrap();
+        assert_eq!(landed, if forgets { 1 } else { 3 }, "{mode}");
+        let memory = bus.inner.read_bytes(MEMORY, MEMORY_LEN);
+        assert!(memory[0x2000..0x3000] == exact[0x2000..0x3000], "{mode}");
+        let around = if forgets { &before } else { &exact };
+        assert!(memory[..0x2000] == around[..0x2000], "{mode}");
+        assert!(memory[0x3000..] == around[0x3000..], "{mode}");
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+}
+
+#[test]
 fn an_error_leaves_the_bytes_with_the_old_surface() {
     use MaxwellRtFormat as F;
     // The new surface is in the middle of the old one, so there are others for the rest.

@@ -71,8 +71,8 @@ use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotTable, SL
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell2dBlitOp};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{
-    AstcDecodeMode, GpuProfileConfig, GpuResidencyMode, ImageAliasMode, LinearClearFillMode,
-    PageRewatchMode, PolicySet, ReadbackEagerMode,
+    AstcDecodeMode, GpuProfileConfig, GpuResidencyMode, ImageAliasMode, ImageToBufferMode,
+    LinearClearFillMode, PageRewatchMode, PolicySet, ReadbackEagerMode,
 };
 use viberden_session::{DisplayConfig, ResolutionScale, VSyncMode};
 use viberden_shader::{DeviceCaps as ShaderDeviceCaps, TranslateConfig, TranslateResult};
@@ -359,6 +359,7 @@ impl VkMaxwell3dSink {
             undo_journal: Arc::clone(&undo_journal),
             images_op_progress: Arc::clone(&images_op_progress),
             last_sent_image_op,
+            forgets_leftovers: config.policies.image_to_buffer_mode() == ImageToBufferMode::Forget,
         };
         let preamble_arc_pool =
             Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_PREAMBLE_ARCS)));

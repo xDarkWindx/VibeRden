@@ -907,6 +907,11 @@ pub(super) enum WorkerMsg {
         keys: Vec<ResidentSurfaceKey>,
         reply: SyncSender<u64>,
     },
+    /// Answers with the images that owe nothing any more.
+    ForgetLeftovers {
+        phys_ranges: Vec<(u64, u64)>,
+        reply: SyncSender<Vec<u64>>,
+    },
     TryPresentResident {
         phys_ranges: Vec<(u64, u64)>,
         width: u32,
@@ -984,6 +989,7 @@ impl WorkerMsg {
             Self::ReadbackResidentSurface { .. } => "ReadbackResidentSurface",
             Self::ReadbackResidentRgba8 { .. } => "ReadbackResidentRgba8",
             Self::EvictResidentSurfaces { .. } => "EvictResidentSurfaces",
+            Self::ForgetLeftovers { .. } => "ForgetLeftovers",
             Self::TryPresentResident { .. } => "TryPresentResident",
             Self::PresentRgba8Fallback { .. } => "PresentRgba8Fallback",
             Self::SetWindowDisplay { .. } => "SetWindowDisplay",
@@ -2687,6 +2693,19 @@ impl WorkerState {
         dirty_count
     }
 
+    fn handle_forget_leftovers(&mut self, phys_ranges: &[(u64, u64)]) -> Vec<u64> {
+        let forgotten = match self.session.as_mut() {
+            Some(session) => session.forget_leftovers(phys_ranges),
+            None => Vec::new(),
+        };
+        if !forgotten.is_empty() {
+            self.mirror_epoch.fetch_add(1, Ordering::Release);
+            self.land_epoch.fetch_add(1, Ordering::Release);
+            self.publish_dirty_surfaces();
+        }
+        forgotten
+    }
+
     fn has_unlanded_eager_ssbos(&self) -> bool {
         self.eager_land_armed
             && self.has_early_ssbo_lander.load(Ordering::Relaxed)
@@ -3684,6 +3703,9 @@ impl WorkerState {
             }
             WorkerMsg::EvictResidentSurfaces { keys, reply } => {
                 let _ = reply.send(self.handle_evict_resident_surfaces(&keys));
+            }
+            WorkerMsg::ForgetLeftovers { phys_ranges, reply } => {
+                let _ = reply.send(self.handle_forget_leftovers(&phys_ranges));
             }
             WorkerMsg::TryPresentResident {
                 phys_ranges,

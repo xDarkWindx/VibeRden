@@ -42509,18 +42509,22 @@ mod tests {
         const PAGE: (u64, u64) = (0x3000, 0x1000);
         let host = super::create_host_memory(TEST_DRAM_BYTES).unwrap();
         let is_done = AtomicBool::new(false);
+        // The page tells of a write a moment before the number does.
+        let writing = std::sync::Mutex::new(());
         let mut written_since = 0;
         std::thread::scope(|scope| {
             let _ = scope.spawn(|| {
                 let mut value = 0_u8;
                 while !is_done.load(Ordering::Relaxed) {
                     value = value.wrapping_add(1);
+                    let is_over = writing.lock().unwrap();
                     host.write_physical_bytes(
                         GuestPAddr::new(PAGE.0),
                         &[value],
                         super::WriterId::CpuCore(0),
                     )
                     .unwrap();
+                    drop(is_over);
                     for _ in 0..u32::from(value) * 4 {
                         std::hint::spin_loop();
                     }
@@ -42530,7 +42534,10 @@ mod tests {
                 let (stamps, written) = super::rearm_landed_phys_ranges(&host, &[PAGE]);
                 let is_unwritten = host.validate_physical_page_epochs(&stamps);
                 let page = [(GuestPAddr::new(PAGE.0), ByteLen::new(PAGE.1))];
-                let now = host.region_write_epoch_for_ranges(&page);
+                let now = {
+                    let _is_over = writing.lock().unwrap();
+                    host.region_write_epoch_for_ranges(&page)
+                };
                 written_since += u32::from(!is_unwritten);
                 if !is_unwritten && written == Some(now) {
                     is_done.store(true, Ordering::Relaxed);

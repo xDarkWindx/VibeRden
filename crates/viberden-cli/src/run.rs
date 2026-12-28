@@ -612,6 +612,7 @@ impl DynamicGpuProducerLander {
                 if cb_gate.is_in_commands() {
                     // `DataStage` overlay fallback: leave `CommandsRun` around the image wait.
                     let reenter = cb_gate.temporarily_leave_commands();
+                    send_unsent_image_ops().map_err(|err| fail("image batch", &err))?;
                     let cutoff = cb_handle
                         .wait_images_for_dirty_ssbos(&page_range, false, false, None)
                         .map_err(|err| fail("ssbo image wait", &err))?;
@@ -659,6 +660,7 @@ impl DynamicGpuProducerLander {
                     }
                     return Ok(LandOutcome::Landed);
                 }
+                send_unsent_image_ops().map_err(|err| fail("image batch", &err))?;
                 // Guest CPU fault: wait outside `access_results()` for `ImageStage` and retry
                 // up to 4 times if `DataStage` kept advancing the producer (Rule 5).
                 for attempt in 0..4 {
@@ -7290,6 +7292,23 @@ thread_local! {
     static IN_GPU_STAGE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Marks `viberden-gpu-image` so its fault-time landing skips waiting on `images_op_progress`.
     static IN_IMAGE_STAGE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What `viberden-gpu-back` has not sent to `ImageStage` yet, for a landing that it runs into in
+    /// the middle of a batch: it waits for ops that may be among these.
+    static UNSENT_IMAGE_OPS: RefCell<std::rc::Weak<RefCell<UnsentImageOps>>> =
+        const { RefCell::new(std::rc::Weak::new()) };
+}
+
+/// Sends what this thread holds back from `ImageStage`, before it waits for it. May block while the
+/// channel is full, so the caller has left the commands. Other threads hold nothing back.
+fn send_unsent_image_ops() -> Result<(), GpuExecError> {
+    let Some(unsent) = UNSENT_IMAGE_OPS.with(|unsent| unsent.borrow().upgrade()) else {
+        return Ok(());
+    };
+    let mut unsent = unsent
+        .try_borrow_mut()
+        .map_err(|_| GpuExecError::InvalidSurface("image_batch_reentrant_borrow"))?;
+    unsent.send();
+    Ok(())
 }
 
 struct ImageStageThreadGuard {
@@ -8575,76 +8594,122 @@ fn image_stage_msg_op_seq(msg: &ImageStageMsg) -> u64 {
     }
 }
 
+/// The ops that `DataStage` has not sent to `ImageStage` yet.
+struct UnsentImageOps {
+    tx: std::sync::mpsc::SyncSender<ImageStageMsg>,
+    ret_rx: std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
+    last_sent_op: Arc<std::sync::atomic::AtomicU64>,
+    /// Of the batch that `DataStage` works on.
+    as_view: Option<Arc<OwnedNvGpuAsView>>,
+    gpu_ticks: u64,
+    ops: Vec<BatchedImageOp>,
+    max_op_seq: u64,
+    last_flushed_op: u64,
+}
+
+impl UnsentImageOps {
+    /// Those of this thread, which [`send_unsent_image_ops`] finds for as long as they live.
+    fn of_this_thread(
+        tx: std::sync::mpsc::SyncSender<ImageStageMsg>,
+        ret_rx: std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
+        last_sent_op: Arc<std::sync::atomic::AtomicU64>,
+    ) -> std::rc::Rc<RefCell<Self>> {
+        let unsent = std::rc::Rc::new(RefCell::new(Self {
+            tx,
+            ret_rx,
+            last_sent_op,
+            as_view: None,
+            gpu_ticks: 0,
+            ops: Vec::with_capacity(IMAGE_BATCH_LIMIT),
+            max_op_seq: 0,
+            last_flushed_op: 0,
+        }));
+        UNSENT_IMAGE_OPS
+            .with(|of_thread| *of_thread.borrow_mut() = std::rc::Rc::downgrade(&unsent));
+        unsent
+    }
+
+    fn push(&mut self, op: BatchedImageOp) {
+        self.max_op_seq = self.max_op_seq.max(op.op_seq());
+        self.ops.push(op);
+    }
+
+    /// Takes them as one message. `None` when there are none.
+    fn take(&mut self) -> Option<ImageStageMsg> {
+        if self.ops.is_empty() {
+            return None;
+        }
+        let next =
+            (self.ret_rx.try_recv()).unwrap_or_else(|_| Vec::with_capacity(IMAGE_BATCH_LIMIT));
+        let ops = std::mem::replace(&mut self.ops, next);
+        let max_op_seq = std::mem::take(&mut self.max_op_seq);
+        self.last_flushed_op = self.last_flushed_op.max(max_op_seq);
+        Some(ImageStageMsg::OpBatch(ImageStageOpBatch {
+            as_view: self.as_view.clone(),
+            gpu_ticks: self.gpu_ticks,
+            max_op_seq,
+            ops,
+        }))
+    }
+
+    /// Sends them while no commands run, so it may wait for room.
+    fn send(&mut self) {
+        if let Some(msg) = self.take() {
+            send_image_msg_tracked(&self.tx, &self.last_sent_op, msg);
+        }
+    }
+}
+
 /// Coalesces consecutive `ImageStage` operations into recycled `ImageStageMsg::OpBatch` messages
 /// so `as_view` is cloned once per batch and `image_thread` wakes once per batch instead of per op.
 struct ImageStageBatchSender<'a, 's> {
-    tx: &'a std::sync::mpsc::SyncSender<ImageStageMsg>,
-    ret_rx: &'a std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
-    last_sent_op: &'a std::sync::atomic::AtomicU64,
+    unsent: &'a RefCell<UnsentImageOps>,
     images_op_progress: &'a BackStageProgress,
     submit_gate: &'s SubmitGate,
     commands_run: &'a RefCell<Option<crate::submit_gate::CommandsRun<'s>>>,
-    as_view: &'a Arc<OwnedNvGpuAsView>,
-    gpu_ticks: u64,
-    pending: Vec<BatchedImageOp>,
-    max_op_seq: u64,
-    last_flushed_op: u64,
     primer_sent: bool,
 }
 
 impl<'a, 's> ImageStageBatchSender<'a, 's> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "separate parts of the state that the caller has split already"
-    )]
     fn new(
-        tx: &'a std::sync::mpsc::SyncSender<ImageStageMsg>,
-        ret_rx: &'a std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
-        last_sent_op: &'a std::sync::atomic::AtomicU64,
+        unsent: &'a RefCell<UnsentImageOps>,
         images_op_progress: &'a BackStageProgress,
         submit_gate: &'s SubmitGate,
         commands_run: &'a RefCell<Option<crate::submit_gate::CommandsRun<'s>>>,
-        as_view: &'a Arc<OwnedNvGpuAsView>,
+        as_view: &Arc<OwnedNvGpuAsView>,
         gpu_ticks: u64,
     ) -> Self {
-        let pending = ret_rx
-            .try_recv()
-            .unwrap_or_else(|_| Vec::with_capacity(IMAGE_BATCH_LIMIT));
+        {
+            let mut unsent = unsent.borrow_mut();
+            unsent.as_view = Some(Arc::clone(as_view));
+            unsent.gpu_ticks = gpu_ticks;
+            unsent.last_flushed_op = 0;
+        }
         Self {
-            tx,
-            ret_rx,
-            last_sent_op,
+            unsent,
             images_op_progress,
             submit_gate,
             commands_run,
-            as_view,
-            gpu_ticks,
-            pending,
-            max_op_seq: 0,
-            last_flushed_op: 0,
             primer_sent: false,
         }
     }
 
-    #[inline]
-    fn take_recycled_vec(&self) -> Vec<BatchedImageOp> {
-        self.ret_rx
-            .try_recv()
-            .unwrap_or_else(|_| Vec::with_capacity(IMAGE_BATCH_LIMIT))
+    fn unsent(&self) -> Result<std::cell::RefMut<'a, UnsentImageOps>, GpuExecError> {
+        self.unsent
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("image_batch_reentrant_borrow"))
     }
 
     fn push(&mut self, op: BatchedImageOp) -> Result<(), GpuExecError> {
-        let seq = op.op_seq();
-        if seq > self.max_op_seq {
-            self.max_op_seq = seq;
-        }
-        self.pending.push(op);
-        let len = self.pending.len();
+        let mut unsent = self.unsent()?;
+        unsent.push(op);
+        let (len, last_flushed_op) = (unsent.ops.len(), unsent.last_flushed_op);
+        drop(unsent);
         if len >= IMAGE_BATCH_LIMIT {
             self.flush()
         } else if !self.primer_sent
             && len >= IMAGE_PRIMER_THRESHOLD
-            && self.images_op_progress.consumed_seq() >= self.last_flushed_op
+            && self.images_op_progress.consumed_seq() >= last_flushed_op
         {
             self.primer_sent = true;
             self.flush()
@@ -8654,59 +8719,34 @@ impl<'a, 's> ImageStageBatchSender<'a, 's> {
     }
 
     fn push_immediate(&mut self, op: BatchedImageOp) -> Result<(), GpuExecError> {
-        let seq = op.op_seq();
-        if seq > self.max_op_seq {
-            self.max_op_seq = seq;
-        }
-        self.pending.push(op);
+        self.unsent()?.push(op);
         self.flush()
     }
 
     fn flush(&mut self) -> Result<(), GpuExecError> {
-        if self.pending.is_empty() {
+        let mut unsent = self.unsent()?;
+        let Some(msg) = unsent.take() else {
             return Ok(());
-        }
-        let next_buf = self.take_recycled_vec();
-        let ops = std::mem::replace(&mut self.pending, next_buf);
-        let batch_max = std::mem::replace(&mut self.max_op_seq, 0);
-        if batch_max != 0 {
-            self.last_flushed_op = self.last_flushed_op.max(batch_max);
-        }
-        let msg = ImageStageMsg::OpBatch(ImageStageOpBatch {
-            as_view: Some(Arc::clone(self.as_view)),
-            gpu_ticks: self.gpu_ticks,
-            max_op_seq: batch_max,
-            ops,
-        });
+        };
         let mut cmd = self
             .commands_run
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("data_commands_run_reentrant"))?;
-        send_image_msg_dropping_gate(self.tx, self.last_sent_op, self.submit_gate, &mut cmd, msg)
+        let UnsentImageOps {
+            tx, last_sent_op, ..
+        } = &*unsent;
+        send_image_msg_dropping_gate(tx, last_sent_op, self.submit_gate, &mut cmd, msg)
     }
+}
 
-    /// Flushes when called from inside a path that already holds a mutable borrow on `commands_run`
-    /// (e.g., `UndoJournal` callback after releasing `CommandsRun`).
-    fn flush_without_gate_borrow(&mut self) {
-        if self.pending.is_empty() {
-            return;
+impl Drop for ImageStageBatchSender<'_, '_> {
+    /// Nothing of a batch goes on to the next one, which may have another address space.
+    fn drop(&mut self) {
+        if let Ok(mut unsent) = self.unsent.try_borrow_mut() {
+            unsent.ops.clear();
+            unsent.max_op_seq = 0;
+            unsent.as_view = None;
         }
-        let next_buf = self.take_recycled_vec();
-        let ops = std::mem::replace(&mut self.pending, next_buf);
-        let batch_max = std::mem::replace(&mut self.max_op_seq, 0);
-        if batch_max != 0 {
-            self.last_flushed_op = self.last_flushed_op.max(batch_max);
-        }
-        send_image_msg_tracked(
-            self.tx,
-            self.last_sent_op,
-            ImageStageMsg::OpBatch(ImageStageOpBatch {
-                as_view: Some(Arc::clone(self.as_view)),
-                gpu_ticks: self.gpu_ticks,
-                max_op_seq: batch_max,
-                ops,
-            }),
-        );
     }
 }
 
@@ -9489,21 +9529,21 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                         );
                         // Ensure ImageStage can prune entries pushed at `current_write_op` even
                         // when no ImageOp carrying that op_seq has been emitted yet.
-                        if let Ok(mut btx) = batch_tx.try_borrow_mut() {
+                        if let Ok(btx) = batch_tx.try_borrow()
+                            && let Ok(mut unsent) = btx.unsent()
+                        {
+                            let last_sent_op = &unsent.last_sent_op;
                             if prune_target
-                                > btx.last_sent_op.load(std::sync::atomic::Ordering::Acquire)
+                                > last_sent_op.load(std::sync::atomic::Ordering::Acquire)
                             {
-                                if prune_target > btx.max_op_seq {
-                                    btx.max_op_seq = prune_target;
-                                }
-                                btx.pending.push(BatchedImageOp::PruneFence {
+                                unsent.push(BatchedImageOp::PruneFence {
                                     op_seq: prune_target,
                                 });
-                                btx.flush_without_gate_borrow();
+                                unsent.send();
                             } else if images_op_progress.consumed_seq() >= prune_target {
                                 undo_journal.prune_up_to(prune_target);
                             } else {
-                                btx.flush_without_gate_borrow();
+                                unsent.send();
                             }
                         }
                     },
@@ -11658,6 +11698,11 @@ impl AsyncGpuPipelineBackend {
                     let mut current_blit2d_ns = 0_u64;
                     let mut split_submit_count = 0_u64;
                     let data_last_sent_op = Arc::clone(split_data.last_sent_op_seq_arc());
+                    let unsent_image_ops = UnsentImageOps::of_this_thread(
+                        image_tx.clone(),
+                        img_ret_rx,
+                        Arc::clone(&data_last_sent_op),
+                    );
 
                     let recv_back_msg = || -> Option<BackStageMsg> {
                         const BACK_RECV_SPIN_ITERS: usize = 32;
@@ -11755,9 +11800,7 @@ impl AsyncGpuPipelineBackend {
                                                 RefCell::new(commands_run.take());
                                             let batch_tx_cell = RefCell::new(
                                                 ImageStageBatchSender::new(
-                                                    &image_tx,
-                                                    &img_ret_rx,
-                                                    &data_last_sent_op,
+                                                    &unsent_image_ops,
                                                     &prog_ref,
                                                     &data_submit_gate,
                                                     &commands_cell,
@@ -45858,6 +45901,117 @@ mod tests {
             .read_bytes(GuestVAddr::new(guest_base.get() + 0x4000), &mut pixel)
             .unwrap();
         assert_eq!(u32::from_le_bytes(pixel), expected_rgba);
+        teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn a_landing_in_the_middle_of_a_batch_sends_the_ops_that_it_waits_for() {
+        use std::sync::{Arc, atomic::AtomicU64, mpsc};
+        use viberden_gpu_core::maxwell::{Maxwell3dDrawSink as _, Maxwell3dReportValue};
+        use viberden_hos::memory_types::MemoryPermission;
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_hos::runner::MappingPublisher;
+        use viberden_hos::services::nvdrv::{OwnedNvGpuAsView, SyncpointTable};
+        use viberden_types::{ByteLen, GpuVAddr, GuestPAddr, GuestVAddr, MappingEpoch};
+
+        const PAGE: u64 = 0x0010_0000;
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        super::HostMappingPublisher::new(host.as_ref())
+            .publish_batch(&MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(PAGE),
+                    len: ByteLen::new(0x1000),
+                    paddr: GuestPAddr::new(PAGE),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            })
+            .unwrap();
+        let as_view = Arc::new(OwnedNvGpuAsView::from_mappings(
+            vec![(PAGE, PAGE, 0x1000)],
+            None,
+        ));
+        let policies = PolicySet::resolve(&[], Some("gpu_residency=resident")).effective;
+        let mut backend =
+            super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], policies).unwrap();
+        // Starts the worker.
+        let mut words = [0; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
+        (backend.sink_3d).read_list_slots(&[0], &mut words).unwrap();
+        // The write below cannot stay on top of the report, as when another thread lands the page.
+        host.set_producer_cpu_write_overlay(false);
+        let gate = Arc::clone(&backend.submit_gate);
+        let land_handle = backend.land_handle.clone();
+        let progress = Arc::new(super::BackStageProgress::new());
+        let (mut data, mut image) = std::mem::replace(
+            &mut backend.sink_3d,
+            super::VkMaxwell3dSink::new(super::VkMaxwell3dSinkConfig::default()),
+        )
+        .split_into_data_image(
+            super::VkKeplerComputeSink::new(super::VkKeplerComputeSinkConfig::default()),
+            Arc::new(viberden_gpu_vk::UndoJournal::new()),
+            Arc::clone(&progress),
+        );
+
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (_ret_tx, ret_rx) = mpsc::sync_channel(4);
+        let image_stage = std::thread::spawn(move || {
+            let came = rx.recv_timeout(std::time::Duration::from_secs(5));
+            if let Ok(super::ImageStageMsg::OpBatch(batch)) = came {
+                for op in batch.ops {
+                    if let super::BatchedImageOp::Op(op) = op {
+                        image.execute_op_no_bus_deferred_progress(op).unwrap();
+                    }
+                }
+                progress.advance_to(batch.max_op_seq);
+                return (true, image);
+            }
+            // Lets the other thread go on, so that the test fails instead of hanging.
+            progress.advance_to(u64::MAX);
+            (false, image)
+        });
+
+        let mut guards = vec![
+            host.open_producer_view(super::GPU_PULLER_WRITER_ID)
+                .unwrap(),
+        ];
+        let scratch = RefCell::new(super::CliBusScratch::default());
+        let mut syncpoints = SyncpointTable::new();
+        let mut bus = super::CliGpuMemoryBus {
+            guards: &mut guards,
+            as_space: &as_view,
+            syncpoints: &mut syncpoints,
+            published_syncpoints: None,
+            gpu_ticks: 0,
+            land_handle: land_handle.as_ref(),
+            scratch: &scratch,
+        };
+        let commands = gate.run_commands();
+        let unsent = super::UnsentImageOps::of_this_thread(tx, ret_rx, Arc::new(AtomicU64::new(0)));
+        let report = super::Maxwell3dReportWrite {
+            value: Maxwell3dReportValue::ZPass(super::ChannelHandle::from_raw_parts(1, 1).unwrap()),
+            addr: GpuVAddr::new(PAGE),
+            byte_len: 16,
+        };
+        let op = data.prepare_zpass_report(&report, &mut bus).unwrap();
+        assert!(!op.needs_bus(), "the report waits for the card");
+        unsent.borrow_mut().push(super::BatchedImageOp::Op(op));
+        let beside = GuestVAddr::new(PAGE + 0x100);
+        let written = guards[0].write_bytes_draining_full_log(beside, &[7; 4]);
+        drop(commands);
+        // The worker lives for as long as the image stage.
+        let (was_sent, _image) = image_stage.join().unwrap();
+        assert!(
+            was_sent,
+            "the landing waited for an op that nobody had sent"
+        );
+        written.unwrap();
+        let mut bytes = [0_u8; 4];
+        guards[0].read_bytes(beside, &mut bytes).unwrap();
+        assert_eq!(bytes, [7; 4]);
+        assert!(unsent.borrow().ops.is_empty());
+        drop(guards);
         teardown_host_memory(&host).unwrap();
     }
 

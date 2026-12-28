@@ -167,7 +167,7 @@ pub const EXP_UNGATED_INLINE_WRITES: &str = "ungated_inline_writes";
 pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[
     ExperimentalKeySpec {
         name: EXP_GPU_FRONT_BACK,
-        owner_branch: "marco-p16",
+        owner_branch: "dev",
         expires_on: CalendarDate {
             year: 2027,
             month: 2,
@@ -177,7 +177,7 @@ pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[
     },
     ExperimentalKeySpec {
         name: EXP_GPU_DATA_IMAGE,
-        owner_branch: "perf/ocarina-60fps",
+        owner_branch: "dev",
         expires_on: CalendarDate {
             year: 2027,
             month: 2,
@@ -187,7 +187,7 @@ pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[
     },
     ExperimentalKeySpec {
         name: EXP_LIST_INDIRECT,
-        owner_branch: "exp/ocarina-60fps",
+        owner_branch: "dev",
         expires_on: CalendarDate {
             year: 2027,
             month: 2,
@@ -197,7 +197,7 @@ pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[
     },
     ExperimentalKeySpec {
         name: EXP_UNGATED_INLINE_WRITES,
-        owner_branch: "exp/free-constant-writes",
+        owner_branch: "dev",
         expires_on: CalendarDate {
             year: 2027,
             month: 2,

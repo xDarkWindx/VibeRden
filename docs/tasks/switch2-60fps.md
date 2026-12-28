@@ -378,6 +378,11 @@ because the guest has handed nothing over yet; waits inside operations ~11 ms (g
 1.8, the Image stage 1.2); work ~35 ms. With every wait gone the work alone is still twice the 16.6 ms of 60 FPS. Of
 20 336 compute methods per frame, 2.5 take 7.1 ms, nearly all of it those waits; 19 993 take under 1 us each, 1.5 ms in all.
 
+- **Video memory: about twice what Vibeden uses in the same scene** (reported by the user on 2026-12-28, read in the Task
+  Manager on both, so it is not our overlay; not measured by us yet). To do: write the device-local use to `[Stop]`, split it
+  by owner (images that stay on the card, their CPU copies, buffer windows, staging, descriptor heap) and compare each with
+  what Vibeden keeps for the same thing.
+
 ## Not re-verified this round (from the earlier handoff)
 
 - `DATA_IMAGE_QUEUE_CAP` x `IMAGE_BATCH_LIMIT` lets several frames be in flight (`run.rs`); `SplitDataStage::prepare_compute`

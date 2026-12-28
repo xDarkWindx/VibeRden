@@ -8367,6 +8367,7 @@ enum BatchedImageOp {
     DmaCopy {
         op_seq: u64,
         copy: Box<viberden_gpu_core::maxwell::DmaCopyOp>,
+        blit: Option<Box<viberden_gpu_vk::DmaBlit>>,
         turing_gob_swap: bool,
     },
     DmaClear {
@@ -10790,6 +10791,7 @@ impl AsyncGpuPipelineBackend {
                                             BatchedImageOp::DmaCopy {
                                                 op_seq,
                                                 copy,
+                                                blit,
                                                 turing_gob_swap,
                                             } => {
                                                 executed_ops = true;
@@ -10802,12 +10804,24 @@ impl AsyncGpuPipelineBackend {
                                                         as_view,
                                                         gpu_ticks,
                                                         |bus| {
-                                                            viberden_gpu_core::maxwell::execute_dma_copy_on_bus(
-                                                                &copy,
-                                                                turing_gob_swap,
-                                                                viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES,
-                                                                &mut bus,
-                                                            )
+                                                            let on_gpu = match &blit {
+                                                                Some(blit) => split_image.try_dma_blit(
+                                                                    blit,
+                                                                    turing_gob_swap,
+                                                                    &mut bus,
+                                                                ),
+                                                                None => Ok(false),
+                                                            };
+                                                            match on_gpu {
+                                                                Ok(true) => Ok(()),
+                                                                Ok(false) => viberden_gpu_core::maxwell::execute_dma_copy_on_bus(
+                                                                    &copy,
+                                                                    turing_gob_swap,
+                                                                    viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES,
+                                                                    &mut bus,
+                                                                ),
+                                                                Err(err) => Err(err),
+                                                            }
                                                         }
                                                     );
                                                     if let Err(err) = res {
@@ -11734,11 +11748,13 @@ impl AsyncGpuPipelineBackend {
                                                             current_stats
                                                                 .dma_copies
                                                                 .saturating_add(1);
+                                                        let blit = split_data.prepare_dma_blit(&copy);
                                                         if let Err(err) = batch_tx_cell
                                                             .borrow_mut()
                                                             .push(BatchedImageOp::DmaCopy {
                                                                 op_seq,
                                                                 copy,
+                                                                blit,
                                                                 turing_gob_swap,
                                                             })
                                                         {

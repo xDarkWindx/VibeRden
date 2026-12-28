@@ -32,6 +32,26 @@ use crate::resident_surfaces::{
     ranges_overlap,
 };
 
+/// The surfaces of a blit and how it reads between texels.
+pub(super) struct SurfaceBlit<'a> {
+    pub(super) src: Fermi2dSurface,
+    pub(super) dst: Fermi2dSurface,
+    pub(super) filter: Fermi2dFilter,
+    /// What the 2D engine was asked, for the `verify` mode to do again. `None` for another engine.
+    pub(super) exact: Option<&'a Maxwell2dBlitOp>,
+}
+
+impl<'a> SurfaceBlit<'a> {
+    pub(super) const fn of(op: &'a Maxwell2dBlitOp) -> Self {
+        Self {
+            src: op.src,
+            dst: op.dst,
+            filter: op.filter,
+            exact: Some(op),
+        }
+    }
+}
+
 /// Returns `(src_va, dst_va, copy_bytes)` when `op` is a forward 1:1 non-overlapping linear-to-
 /// linear copy of a single contiguous byte run (e.g. a large linear buffer transfer encoded via
 /// Fermi 2D `4096xH` + `Wx1` remainder).
@@ -192,7 +212,7 @@ impl VkMaxwell3dSink {
             return Ok(true);
         }
         let res = self.image.try_resident_blit_2d_surfaces(
-            op,
+            &SurfaceBlit::of(op),
             src_offsets,
             dst_offsets,
             src_vk_format,
@@ -466,7 +486,7 @@ impl ImageStage {
     )]
     pub(super) fn try_resident_blit_2d_surfaces(
         &mut self,
-        op: &Maxwell2dBlitOp,
+        op: &SurfaceBlit<'_>,
         src_offsets: [vk::Offset3D; 2],
         dst_offsets: [vk::Offset3D; 2],
         mut src_vk_format: vk::Format,
@@ -1091,7 +1111,10 @@ impl ImageStage {
                     },
                 ))
             });
-            if exact_sink.blit_2d(op, &mut vbus).is_ok() {
+            if op
+                .exact
+                .is_some_and(|op| exact_sink.blit_2d(op, &mut vbus).is_ok())
+            {
                 let exact_dst = read_fermi2d_surface_layer(&op.dst, dst_bpp, &mut vbus)?;
                 if let Some((res_dst, _)) =
                     self.readback_resident_surface_for_verify(&dst_key_verify)?

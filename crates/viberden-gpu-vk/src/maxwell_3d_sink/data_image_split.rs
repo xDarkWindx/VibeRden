@@ -29,6 +29,7 @@ use viberden_shader::{DeviceCaps as ShaderDeviceCaps, ShaderStage, XfbConfig};
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 
 use super::VkMaxwell3dSink;
+use super::blit::SurfaceBlit;
 use super::by_draw_state::ByDrawState;
 use super::captures::CaptureTarget;
 use super::clear::{
@@ -283,7 +284,7 @@ type DrawTargetPhysKey = (
 
 /// Data-phase half of a split [`VkMaxwell3dSink`], executed on `viberden-gpu-back`.
 pub struct SplitDataStage {
-    data: DataStage,
+    pub(super) data: DataStage,
     compute_sink: VkKeplerComputeSink,
     caps: DataImageCaps,
     image_writes: Arc<SharedImageWrites>,
@@ -311,7 +312,7 @@ pub struct SplitDataStage {
 
 /// Image-phase half of a split [`VkMaxwell3dSink`], executed on `viberden-gpu-image`.
 pub struct SplitImageStage {
-    image: ImageStage,
+    pub(super) image: ImageStage,
     compute_ctx: ComputeImageContext,
     undo_journal: Arc<UndoJournal>,
     images_op_progress: Arc<BackStageProgress>,
@@ -2059,7 +2060,7 @@ impl SplitImageStage {
             );
             let snapshots = self.image.query_resident_surfaces(&target)?;
             if self.image.try_resident_blit_2d_surfaces(
-                op,
+                &SurfaceBlit::of(op),
                 src_offsets,
                 dst_offsets,
                 src_vk_format,

@@ -21,6 +21,7 @@ mod data_stage;
 mod descriptor_cache;
 mod dirty_records;
 mod dirty_ssbo;
+mod dma_blit;
 mod draw;
 mod exact_draw;
 mod geometry;
@@ -106,6 +107,7 @@ pub use dirty_ssbo::{
     DataOpSeqGuard, ImageOpSeqGuard, ZPassNarrowReason, enter_data_op_seq, enter_image_op_seq,
 };
 use dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_record_overlays};
+pub use dma_blit::DmaBlit;
 pub(crate) use exact_draw::span_to_gpu_range;
 use geometry::GeomBufferCache;
 pub use handles::{

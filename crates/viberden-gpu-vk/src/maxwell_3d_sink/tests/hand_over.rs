@@ -13,8 +13,10 @@ use viberden_hw_spec::maxwell::{MaxwellRtFormat, MaxwellZetaFormat};
 use viberden_policy::{GpuResidencyMode, PolicySet};
 use viberden_types::{ByteLen, GpuVAddr};
 
+use super::super::dirty_ssbo::ssbo_producer_id;
 use super::super::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use super::ResidentTestBus;
+use super::written_ssbos::{self, counting_draw};
 
 const MEMORY: u64 = 0x0040_0000;
 const MEMORY_LEN: usize = 0x4_0000;
@@ -460,6 +462,72 @@ fn a_buffer_forgets_what_is_left_of_an_old_image_and_nothing_else() {
         assert!(memory[..0x2000] == around[..0x2000], "{mode}");
         assert!(memory[0x3000..] == around[0x3000..], "{mode}");
         assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+}
+
+#[test]
+fn a_full_clear_ends_what_a_buffer_owes_under_it_and_nothing_else() {
+    use MaxwellRtFormat as F;
+    use MaxwellZetaFormat as Z;
+    // One column of blocks of 0x400 bytes. The last one of the taller surface is only half full.
+    let whole = color(0x1000, (16, 256), Rows::Blocks(1), F::A8B8G8R8Unorm);
+    let taller = color(0x1000, (16, 312), Rows::Blocks(1), F::A8B8G8R8Unorm);
+    let floats = depth(0x1000, (16, 256), Rows::Blocks(1), Z::Z32Float);
+    let stencil = depth(0x1000, (16, 256), Rows::Blocks(1), Z::Z24UnormS8Uint);
+    let full = |surface: Surface| Maxwell3dClearSnapshot {
+        scissor: None,
+        ..surface.clear()
+    };
+    let only_depth = Maxwell3dClearSnapshot {
+        clear_s: false,
+        ..full(stencil)
+    };
+    // Before the surfaces, in their full blocks, in the last rows, and in the room after those.
+    let counters = [0x0800, 0x1400, 0x5D00, 0x5F00].map(|offset| MEMORY + offset);
+    for (case, clear, drops, brings) in [
+        ("color", full(whole), true, false),
+        ("last block not full", full(taller), true, true),
+        ("depth", full(floats), true, false),
+        ("depth and stencil", full(stencil), true, false),
+        ("a part of the pixels", whole.clear(), false, true),
+        ("a part of the depth", floats.clear(), false, true),
+        ("depth beside stencil", only_depth, false, true),
+    ] {
+        let run = |mode: GpuResidencyMode| {
+            let mut bus = ResidentTestBus::new(0x6_0000_0000);
+            bus.inner.write_bytes(MEMORY, &noise(9, MEMORY_LEN));
+            let draw = counting_draw(&mut bus, &counters);
+            let mut sink = written_ssbos::sink(mode);
+            sink.draw(&draw, &mut bus).unwrap();
+            sink.clear(&clear, &mut bus).unwrap();
+            if mode == GpuResidencyMode::Resident {
+                let buffers = sink.data.ssbo_content_cache.entries.values();
+                let mut owners = buffers.map(|entry| ssbo_producer_id(entry.content_id));
+                let owes = owners.any(|id| bus.producer_ranges.contains_key(&id));
+                assert!(
+                    !owes,
+                    "{case}: memory waits for a buffer that nobody brings"
+                );
+                let dropped = &sink.image.perf.overwritten_buffers;
+                assert_eq!(dropped.load(Ordering::Relaxed), u64::from(drops), "{case}");
+                let piece = MEMORY / super::super::dirty_records::PIECE_BYTES;
+                let was_read = sink.data.dirty_ssbos.is_in_read_history(piece);
+                assert_eq!(was_read, brings, "{case}");
+                // Whoever asks for a page gets all of its piece, which is the whole buffer here.
+                let stays = sink.land_handle().dirty_ssbo_count();
+                assert_eq!(stays, u64::from(!brings), "{case}");
+            }
+            sink.flush_dirty_ssbos(&mut bus).unwrap();
+            sink.land_handle()
+                .land_all_dirty_surfaces(&mut bus)
+                .unwrap();
+            written_ssbos::assert_clean(sink);
+            bus.inner.read_bytes(MEMORY, MEMORY_LEN)
+        };
+        let expected = run(GpuResidencyMode::Exact);
+        let got = run(GpuResidencyMode::Resident);
+        let differs = expected.iter().zip(&got).position(|(a, b)| a != b);
+        assert_eq!(differs, None, "{case}");
     }
 }
 

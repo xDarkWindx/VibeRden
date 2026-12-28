@@ -58,7 +58,7 @@ const IADD_R2_R2_R4: u64 = 0x5C10_0000_0047_0202;
 const POINTS: u32 = 0;
 
 /// A draw without targets whose vertex shader adds one, atomically, through each of the pointers.
-fn counting_draw(bus: &mut ResidentTestBus, pointers: &[u64]) -> Maxwell3dDrawSnapshot {
+pub(super) fn counting_draw(bus: &mut ResidentTestBus, pointers: &[u64]) -> Maxwell3dDrawSnapshot {
     let mut code = Vec::new();
     for slot in 0..pointers.len() as u64 {
         code.extend([

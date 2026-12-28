@@ -335,6 +335,9 @@ impl LandedSsbos {
     }
 }
 
+/// Bytes and where they are in the window of a buffer.
+type BytesAt = Vec<(usize, Vec<u8>)>;
+
 #[derive(Clone)]
 pub struct VkMaxwell3dLandHandle {
     pub(super) worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
@@ -923,6 +926,41 @@ impl VkMaxwell3dLandHandle {
             }
         };
         self.note_reads(&asked);
+        let taken = TakenSsbos {
+            records: matched,
+            keep_producer,
+            asked,
+            in_flight,
+        };
+        Ok(self.with_overlays(taken, &diffs, applied_overlay_patch_seq, cutoff_op_seq))
+    }
+
+    /// Ends what buffers owe of `overwritten`, for a command that writes every byte there. Nobody
+    /// waits for the GPU, and the caller commits the rest: what the CPU wrote over those buffers.
+    pub(super) fn drop_overwritten_ssbos(&self, overwritten: &[(u64, u64)]) -> LandedSsbos {
+        let taken = self.dirty_ssbos.take_overwritten(overwritten);
+        self.perf.overwritten_buffers.fetch_add(
+            u64::try_from(taken.records.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.with_overlays(taken, &[], 0, None)
+    }
+
+    /// What goes to memory of the buffers `taken`: the bytes `from_gpu`, listed by content id, and
+    /// what the CPU wrote over them that the GPU did not have yet.
+    fn with_overlays(
+        &self,
+        taken: TakenSsbos,
+        from_gpu: &[(u64, BytesAt)],
+        applied_overlay_patch_seq: u64,
+        cutoff_op_seq: Option<u64>,
+    ) -> LandedSsbos {
+        let TakenSsbos {
+            records: matched,
+            keep_producer,
+            in_flight,
+            ..
+        } = taken;
         let effective_cutoff = cutoff_op_seq.or_else(super::dirty_ssbo::current_image_op_seq);
         let undo_journal = effective_cutoff.and_then(|_| {
             self.undo_journal
@@ -932,7 +970,7 @@ impl VkMaxwell3dLandHandle {
         });
         let mut out = Vec::with_capacity(matched.len());
         for (idx, rec) in matched.iter().enumerate() {
-            let gpu_spans = diffs
+            let gpu_spans = from_gpu
                 .iter()
                 .find(|(cid, _)| *cid == rec.content_id)
                 .map_or_else(Vec::new, |(_, s)| s.clone());
@@ -955,11 +993,11 @@ impl VkMaxwell3dLandHandle {
                 keep_producer: keep_producer.get(idx).copied().unwrap_or(false),
             });
         }
-        Ok(LandedSsbos {
+        LandedSsbos {
             entries: out,
             in_flight,
             dirty_ssbos: Arc::clone(&self.dirty_ssbos),
-        })
+        }
     }
 
     /// Returns `true` if any dirty resident surface overlaps `phys_ranges` (fast bbox pre-check).

@@ -24465,6 +24465,12 @@ fn finish_run_session_artifacts(
                 vk_perf.forgotten_leftovers
             ))?;
         }
+        if vk_perf.overwritten_buffers != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] full_clears: overwritten_buffers={}",
+                vk_perf.overwritten_buffers
+            ))?;
+        }
         if vk_perf.known_pointers != 0 {
             writer.write_config_line(&format!(
                 "[Stop] gpu_pointer_read: known={} outdated={}",

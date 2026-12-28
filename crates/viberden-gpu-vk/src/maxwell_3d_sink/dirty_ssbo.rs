@@ -2418,6 +2418,53 @@ impl DirtySsboIndex {
         self.take_overlapping_phys_inner(phys_ranges, exact, cutoff_op_seq)
     }
 
+    /// The records, once no other thread brings any of these bytes to memory.
+    fn records_after_landings(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        exact: bool,
+    ) -> MutexGuard<'_, DirtyRecords> {
+        loop {
+            let guard = self.records();
+            if !self.in_flight.overlaps_other_thread(phys_ranges, exact) {
+                return guard;
+            }
+            drop(guard);
+            self.in_flight.wait_for_other_threads(phys_ranges, exact);
+        }
+    }
+
+    /// Takes the pages of the buffers that are wholly on `overwritten`, for a command that writes
+    /// every byte there: nobody needs what the GPU has of them. The other pages stay, and so do all
+    /// of a buffer that a command after this one writes as well.
+    pub(super) fn take_overwritten(&self, overwritten: &[(u64, u64)]) -> TakenSsbos {
+        let mut taken = TakenSsbos::default();
+        let pages = whole_pages(overwritten);
+        if !self.may_overlap_phys(&pages) {
+            return taken;
+        }
+        let command = current_image_op_seq();
+        let mut guard = self.records_after_landings(&pages, false);
+        for id in guard.in_order(guard.pages().on(&pages)) {
+            let is_done = |record: &&DirtySsboRecord| {
+                command.is_none_or(|command| record.last_op_seq() < command)
+            };
+            if !is_report_page_id(id)
+                && let Some(record) = guard.get(id).filter(is_done)
+                && let part = record.spans_on_pages(&pages)
+                && let Some(record) = guard.take_part(id, &part)
+            {
+                taken.add(record, Vec::new(), false);
+            }
+        }
+        if !taken.records.is_empty() {
+            taken.in_flight = Some(self.begin_land(&taken.records));
+            self.land_gen.fetch_add(1, Ordering::Release);
+            self.publish_inner(&guard, true);
+        }
+        taken
+    }
+
     fn take_overlapping_phys_inner(
         &self,
         phys_ranges: &[(u64, u64)],
@@ -2427,14 +2474,7 @@ impl DirtySsboIndex {
         if phys_ranges.is_empty() || self.count() == 0 {
             return TakenSsbos::default();
         }
-        let mut guard = loop {
-            let guard = self.records();
-            if !self.in_flight.overlaps_other_thread(phys_ranges, exact) {
-                break guard;
-            }
-            drop(guard);
-            self.in_flight.wait_for_other_threads(phys_ranges, exact);
-        };
+        let mut guard = self.records_after_landings(phys_ranges, exact);
         let ids = if exact {
             guard.ids_exact_phys_on(phys_ranges)
         } else {
@@ -2636,6 +2676,23 @@ impl DirtySsboIndex {
         self.has_pending_syncs.store(false, Ordering::Release);
         std::mem::take(&mut *guard)
     }
+}
+
+/// The whole pages that are on `ranges`, sorted.
+fn whole_pages(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    const PAGE: u64 = 0x1000;
+    let mut joined = ranges.to_vec();
+    crate::resident_surfaces::normalize_phys_ranges(&mut joined);
+    let inside = |(start, len): (u64, u64)| {
+        let end = start
+            .saturating_add(len)
+            .div_euclid(PAGE)
+            .saturating_mul(PAGE);
+        let start = start.checked_next_multiple_of(PAGE)?;
+        let len = end.checked_sub(start).filter(|&len| len > 0)?;
+        Some((start, len))
+    };
+    joined.into_iter().filter_map(inside).collect()
 }
 
 const MAX_HOST_SYNC_PAGES: usize = 256;

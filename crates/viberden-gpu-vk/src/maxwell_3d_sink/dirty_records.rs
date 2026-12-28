@@ -940,6 +940,16 @@ impl DirtySsboRecord {
         found
     }
 
+    /// The spans of the window that are on `pages` of memory, if none of them is in the window a second
+    /// time. `pages` are whole pages.
+    pub(super) fn spans_on_pages(&self, pages: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut spans = Vec::new();
+        if !self.repeats_memory() {
+            spans::merge(&mut spans, &self.spans_at(pages));
+        }
+        spans
+    }
+
     /// Whether the window has some of its memory in two places.
     fn repeats_memory(&self) -> bool {
         let sum = |lens: &mut dyn Iterator<Item = u64>| lens.fold(0, u64::saturating_add);
@@ -1975,6 +1985,83 @@ mod tests {
                 .begin_early_land(7, 1, &[(0, 3 * LARGE)], &[])
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_command_takes_the_whole_pages_that_it_writes_over_and_no_others() {
+        use crate::maxwell_3d_sink::dirty_ssbo::enter_image_op_seq;
+        let write = |segments: &[(u64, u64, u64)]| {
+            let index = DirtySsboIndex::default();
+            let (pages, bytes) = ([(0, 0x4000)], [(0x10, 0x3FF0)]);
+            index.insert_dirty_spans_with_op(
+                0x10_0000, 7, 1, &pages, &bytes, segments, true, 5, None,
+            );
+            index
+        };
+        let index = write(&[(0, 0x8000, 0x2000), (0x2000, 0x1_0000, 0x2000)]);
+        // Two ranges make one page together, and the last one ends within a page.
+        let written_over = [(0x9800, 0x800), (0x8800, 0x1000), (0x1_0000, 0x1800)];
+        for earlier in [4, 5] {
+            let _command = enter_image_op_seq(earlier);
+            let taken = index.take_overwritten(&written_over);
+            assert!(taken.records.is_empty(), "the buffer is written later");
+        }
+        let _command = enter_image_op_seq(6);
+        assert!(
+            index
+                .take_overwritten(&[(0x8800, 0xFFF)])
+                .records
+                .is_empty()
+        );
+        let landings = index.land_gen();
+        let taken = index.take_overwritten(&written_over);
+        assert_ne!(
+            index.land_gen(),
+            landings,
+            "whoever knew the buffer looks again"
+        );
+        assert_eq!(taken.records.len(), 1);
+        assert_eq!(taken.records[0].dirty_spans(), [(0x1000, 0x3000)]);
+        assert_eq!(taken.asked, [], "nobody reads them");
+        drop(taken);
+        for (page, stays) in [
+            (0x8000, true),
+            (0x9000, false),
+            (0x1_0000, false),
+            (0x1_1000, true),
+        ] {
+            assert_eq!(
+                index.overlaps_exact_phys(&[(page, 0x1000)]),
+                stays,
+                "{page:#x}"
+            );
+        }
+
+        let rest = [(0x8000, 0x1000), (0x1_1000, 0x1000)];
+        assert_eq!(index.take_overwritten(&rest).records.len(), 1);
+        assert_eq!(index.count(), 0);
+
+        // A page of reports is no buffer, and the owner of its numbers brings them back.
+        let reports = DirtySsboIndex::default();
+        let id = crate::maxwell_3d::report_page_id(0);
+        let page = [(0, 0x1000)];
+        reports.insert_dirty_spans(0x10_0000, id, 1, &page, &page, &[(0, 0x8000, 0x1000)]);
+        assert!(
+            reports
+                .take_overwritten(&[(0x8000, 0x1000)])
+                .records
+                .is_empty()
+        );
+
+        // Memory that is in the window twice stays, as a landing brings all of its places.
+        let index = write(&[(0, 0x8000, 0x2000), (0x2000, 0x8000, 0x2000)]);
+        assert!(
+            index
+                .take_overwritten(&[(0x8000, 0x1000)])
+                .records
+                .is_empty()
+        );
+        assert_eq!(index.count(), 1);
     }
 
     #[test]

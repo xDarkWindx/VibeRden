@@ -86,7 +86,7 @@ use viberden_gpu_core::maxwell::{
     Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout,
     Maxwell3dZetaTarget, block_linear_footprint_bytes, block_linear_rows_extent_bytes,
 };
-use viberden_hw_spec::maxwell::MaxwellRtFormat;
+use viberden_hw_spec::maxwell::{MaxwellRtFormat, MaxwellZetaFormat};
 use viberden_types::{ContentEpoch, ImageDomain, ImageHandle, PageIndex, SlotMap};
 
 use crate::by_address::{ByAddress, RecentChanges, bounds_of};
@@ -347,6 +347,23 @@ pub(crate) const IDENTITY_SWIZZLE: [vk::ComponentSwizzle; 4] = [
     vk::ComponentSwizzle::IDENTITY,
 ];
 
+const GOB_ROW_BYTES: u64 = 64;
+const GOB_ROWS: u32 = 8;
+
+/// The first `left` bytes of a surface that is at `place`, in the order of its bytes.
+fn first_bytes(place: &[(u64, u64)], mut left: u64) -> Vec<(u64, u64)> {
+    let mut first = Vec::with_capacity(place.len());
+    for &(start, len) in place {
+        let len = len.min(left);
+        if len == 0 {
+            break;
+        }
+        first.push((start, len));
+        left = left.saturating_sub(len);
+    }
+    first
+}
+
 impl ResidentSurfaceKey {
     /// The memory that holds rows of the surface: what it owns once it is drawn, and all that it
     /// gives back to guest memory.
@@ -355,19 +372,10 @@ impl ResidentSurfaceKey {
     /// surface whose last block is not full of rows has room after them that the console never
     /// writes, and a game may keep something else there.
     pub(crate) fn rows(&self) -> Arc<[(u64, u64)]> {
-        let Some(mut left) = self.rows_len() else {
-            return Arc::clone(&self.phys_ranges);
-        };
-        let mut rows = Vec::with_capacity(self.phys_ranges.len());
-        for &(start, len) in self.phys_ranges.iter() {
-            let len = len.min(left);
-            if len == 0 {
-                break;
-            }
-            rows.push((start, len));
-            left = left.saturating_sub(len);
-        }
-        Arc::from(rows)
+        self.rows_len().map_or_else(
+            || Arc::clone(&self.phys_ranges),
+            |len| Arc::from(first_bytes(&self.phys_ranges, len)),
+        )
     }
 
     /// Bytes from the start of the surface to the end of its rows, when the place of the surface
@@ -394,6 +402,48 @@ impl ResidentSurfaceKey {
             .get();
         // A surface of another shape has its bytes elsewhere, and keeps all of its place.
         (place == footprint.get() && rows < place).then_some(rows)
+    }
+
+    /// Memory of the surface where every byte is part of a texel, so that whoever writes all texels
+    /// writes all of it. It stops before a last row of blocks that is not full, whose blocks have
+    /// room between them. Empty for a surface with other gaps, or where that is not known.
+    pub(crate) fn filled(&self) -> Vec<(u64, u64)> {
+        let one_layer = !self.is_3d && self.depth <= 1 && self.array_layers <= 1;
+        let has_unused_bits = matches!(
+            self.zeta_guest_format.and_then(MaxwellZetaFormat::from_raw),
+            Some(
+                MaxwellZetaFormat::X8Z24Unorm
+                    | MaxwellZetaFormat::V8Z24Unorm
+                    | MaxwellZetaFormat::Z32FloatX24S8Uint
+            )
+        );
+        if !one_layer || has_unused_bits || self.sample_count != Maxwell3dSampleCount::S1 {
+            return Vec::new();
+        }
+        let row_bytes = u64::from(self.width).saturating_mul(u64::from(self.bpp_bytes));
+        let filled_rows = match self.layout {
+            ResidentSurfaceLayout::BlockLinear {
+                block_height_log2,
+                block_depth_log2: 0,
+            } if row_bytes.is_multiple_of(GOB_ROW_BYTES) => {
+                let block_rows = GOB_ROWS
+                    .checked_shl(u32::from(block_height_log2))
+                    .unwrap_or(u32::MAX);
+                self.height
+                    .checked_div(block_rows)
+                    .map_or(0, |blocks| blocks.saturating_mul(block_rows))
+            }
+            ResidentSurfaceLayout::Linear { pitch_bytes }
+                if u64::from(pitch_bytes) == row_bytes =>
+            {
+                self.height
+            }
+            _ => 0,
+        };
+        first_bytes(
+            &self.phys_ranges,
+            row_bytes.saturating_mul(u64::from(filled_rows)),
+        )
     }
 }
 
@@ -1645,6 +1695,100 @@ pub(crate) mod tests {
             },
             zeta_guest_format: is_depth_stencil.then_some(0x0A),
         }
+    }
+
+    /// The texels of a surface are the only judge of where it is filled.
+    #[test]
+    fn a_surface_is_filled_where_its_texels_leave_no_byte_out() {
+        use viberden_gpu_core::maxwell::{BlockLinearSurfaceDesc, block_linear_byte_offset};
+        let (mut whole, mut partly) = (0, 0);
+        for (width, height) in [(16, 8), (32, 40), (24, 32), (48, 17), (16, 64), (16, 3)] {
+            for block_height_log2 in 0..=3 {
+                let desc = BlockLinearSurfaceDesc {
+                    width_bytes: width * 4,
+                    height,
+                    depth: 1,
+                    block_height_log2,
+                    block_depth_log2: 0,
+                };
+                let len = viberden_gpu_core::maxwell::block_linear_footprint_bytes(
+                    width * 4,
+                    height,
+                    1,
+                    block_height_log2,
+                    0,
+                )
+                .unwrap()
+                .get();
+                let mut texels = BTreeSet::new();
+                for (x, y) in (0..width * 4).flat_map(|x| (0..height).map(move |y| (x, y))) {
+                    let offset = block_linear_byte_offset(desc, x, y, 0).unwrap();
+                    texels.insert(u64::try_from(offset).unwrap());
+                }
+                // The second half of the surface is before the first one in memory.
+                let half = len / 2;
+                let key = ResidentSurfaceKey {
+                    phys_ranges: Arc::from([(0x8_0000, half), (0x1_0000, len - half)]),
+                    width,
+                    height,
+                    layout: ResidentSurfaceLayout::BlockLinear {
+                        block_height_log2,
+                        block_depth_log2: 0,
+                    },
+                    ..dummy_key(0, len, false)
+                };
+                let case = format!("{width}x{height}, blocks of {}", 8 << block_height_log2);
+                let filled = key.filled();
+                for &(start, len) in &filled {
+                    for at in start..start + len {
+                        let offset = if at >= 0x8_0000 {
+                            at - 0x8_0000
+                        } else {
+                            at - 0x1_0000 + half
+                        };
+                        assert!(texels.contains(&offset), "{case}: no texel at {offset:#x}");
+                    }
+                }
+                let bytes: u64 = filled.iter().map(|&(_, len)| len).sum();
+                if texels.len() as u64 == len {
+                    assert_eq!(bytes, len, "{case}");
+                    whole += 1;
+                }
+                partly += u32::from(bytes > 0 && bytes < len);
+            }
+        }
+        assert!(whole > 3 && partly > 1, "{whole} {partly}");
+    }
+
+    #[test]
+    fn a_surface_with_gaps_or_unused_bits_is_not_filled() {
+        let filled = |change: &dyn Fn(&mut ResidentSurfaceKey), is_depth: bool| {
+            let mut key = dummy_key(0x1000, 0x4000, is_depth);
+            change(&mut key);
+            key.filled()
+        };
+        let all = [(0x1000, 0x4000)];
+        assert_eq!(filled(&|_| {}, false), all);
+        assert_eq!(filled(&|_| {}, true), all);
+        assert_eq!(filled(&|key| key.zeta_guest_format = Some(0x14), true), all);
+        for unused_bits in [0x15, 0x18, 0x19] {
+            let key = |key: &mut ResidentSurfaceKey| key.zeta_guest_format = Some(unused_bits);
+            assert_eq!(filled(&key, true), [], "{unused_bits:#x}");
+        }
+        let wide = ResidentSurfaceLayout::Linear { pitch_bytes: 512 };
+        assert_eq!(filled(&|key| key.layout = wide, false), []);
+        let deep = ResidentSurfaceLayout::BlockLinear {
+            block_height_log2: 0,
+            block_depth_log2: 1,
+        };
+        assert_eq!(filled(&|key| key.layout = deep, false), []);
+        assert_eq!(filled(&|key| key.array_layers = 2, false), []);
+        assert_eq!(filled(&|key| key.depth = 2, false), []);
+        assert_eq!(filled(&|key| key.is_3d = true, false), []);
+        assert_eq!(
+            filled(&|key| key.sample_count = Maxwell3dSampleCount::S4, false),
+            []
+        );
     }
 
     fn dummy_entry(

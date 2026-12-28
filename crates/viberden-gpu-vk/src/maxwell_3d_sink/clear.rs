@@ -577,6 +577,80 @@ impl VkMaxwell3dSink {
 }
 
 impl ImageStage {
+    /// Writes buffers that leave the GPU to guest memory, where nobody owes them from then on.
+    fn commit_landed_ssbos(
+        &self,
+        landed: super::handles::LandedSsbos,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let batch_cb = self
+            .cached_land_handle
+            .has_early_ssbo_lander
+            .load(Ordering::Acquire)
+            .then(|| {
+                self.cached_land_handle
+                    .early_ssbo_lander
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            })
+            .flatten();
+        if let Some(cb) = batch_cb {
+            if !landed.entries.is_empty() {
+                let items: Vec<super::handles::EarlySsboLandItem<'_>> = landed
+                    .entries
+                    .iter()
+                    .map(|entry| super::handles::EarlySsboLandItem {
+                        producer_id: entry.producer_id,
+                        phys_segments: entry.phys_segments.as_ref(),
+                        spans: super::handles::EarlySsboLandSpans::Owned(entry.spans.as_slice()),
+                        max_work_seq: u64::MAX,
+                        keep_producer: entry.keep_producer,
+                    })
+                    .collect();
+                // `commit_ssbo_producer_landing_batch` legitimately returns `false` when an
+                // async early-land already cleared/superseded that producer's extent.
+                let _ = cb(&items)?;
+            }
+            landed.commit::<GpuExecError>(|_| Ok(()))?;
+        } else {
+            landed.commit(|entry| {
+                let mut paddr_writes: Vec<(u64, &[u8])> = Vec::with_capacity(entry.spans.len());
+                for (span_off, data) in &entry.spans {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    let mut cur_off = *span_off as u64;
+                    let mut rem: &[u8] = data.as_slice();
+                    for &(seg_start, seg_paddr, seg_len) in entry.phys_segments.iter() {
+                        let seg_end = seg_start.saturating_add(seg_len);
+                        if cur_off >= seg_start && cur_off < seg_end && !rem.is_empty() {
+                            let in_seg = cur_off.saturating_sub(seg_start);
+                            let avail = usize::try_from(seg_len.saturating_sub(in_seg))
+                                .unwrap_or(usize::MAX);
+                            let (head, tail) = rem.split_at(avail.min(rem.len()));
+                            if !head.is_empty() {
+                                paddr_writes.push((seg_paddr.saturating_add(in_seg), head));
+                                cur_off = cur_off.saturating_add(head.len() as u64);
+                                rem = tail;
+                            }
+                        }
+                        if rem.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                let _ = bus.land_gpu_image_producer_ranges(
+                    entry.producer_id,
+                    &paddr_writes,
+                    !entry.keep_producer,
+                )?;
+                Ok::<(), GpuExecError>(())
+            })?;
+        }
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -615,6 +689,27 @@ impl ImageStage {
         } else {
             None
         };
+        let full_zeta_clear = is_full_rect
+            && clear_depth.is_some()
+            && pre_zeta_key.as_ref().is_some_and(|surface| {
+                surface.key.zeta_guest_format == Some(0x0A) || clear_stencil.is_some()
+            });
+        // Bringing a buffer to memory that is cleared as a whole would be for nobody, and make early
+        // copies bring it after each later write.
+        for (surface, is_overwritten) in [
+            (&pre_color_key, is_full_rect),
+            (&pre_zeta_key, full_zeta_clear),
+        ] {
+            if let Some(surface) = surface
+                && is_overwritten
+                && self.dirty_ssbos.count() > 0
+            {
+                let dropped = self
+                    .cached_land_handle
+                    .drop_overwritten_ssbos(&surface.key.filled());
+                self.commit_landed_ssbos(dropped, bus)?;
+            }
+        }
         let mut ssbo_overlap_ranges: Vec<(u64, u64)> = Vec::new();
         if self.dirty_ssbos.count() > 0 {
             if let Some(ref surface) = pre_color_key
@@ -644,73 +739,7 @@ impl ImageStage {
                 &ssbo_overlap_ranges,
                 false,
             )?;
-            let batch_cb = self
-                .cached_land_handle
-                .has_early_ssbo_lander
-                .load(Ordering::Acquire)
-                .then(|| {
-                    self.cached_land_handle
-                        .early_ssbo_lander
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
-                })
-                .flatten();
-            if let Some(cb) = batch_cb {
-                if !landed.entries.is_empty() {
-                    let items: Vec<super::handles::EarlySsboLandItem<'_>> = landed
-                        .entries
-                        .iter()
-                        .map(|entry| super::handles::EarlySsboLandItem {
-                            producer_id: entry.producer_id,
-                            phys_segments: entry.phys_segments.as_ref(),
-                            spans: super::handles::EarlySsboLandSpans::Owned(
-                                entry.spans.as_slice(),
-                            ),
-                            max_work_seq: u64::MAX,
-                            keep_producer: entry.keep_producer,
-                        })
-                        .collect();
-                    // `commit_ssbo_producer_landing_batch` legitimately returns `false` when an
-                    // async early-land already cleared/superseded that producer's extent.
-                    let _ = cb(&items)?;
-                }
-                landed.commit::<GpuExecError>(|_| Ok(()))?;
-            } else {
-                landed.commit(|entry| {
-                    let mut paddr_writes: Vec<(u64, &[u8])> = Vec::with_capacity(entry.spans.len());
-                    for (span_off, data) in &entry.spans {
-                        if data.is_empty() {
-                            continue;
-                        }
-                        let mut cur_off = *span_off as u64;
-                        let mut rem: &[u8] = data.as_slice();
-                        for &(seg_start, seg_paddr, seg_len) in entry.phys_segments.iter() {
-                            let seg_end = seg_start.saturating_add(seg_len);
-                            if cur_off >= seg_start && cur_off < seg_end && !rem.is_empty() {
-                                let in_seg = cur_off.saturating_sub(seg_start);
-                                let avail = usize::try_from(seg_len.saturating_sub(in_seg))
-                                    .unwrap_or(usize::MAX);
-                                let (head, tail) = rem.split_at(avail.min(rem.len()));
-                                if !head.is_empty() {
-                                    paddr_writes.push((seg_paddr.saturating_add(in_seg), head));
-                                    cur_off = cur_off.saturating_add(head.len() as u64);
-                                    rem = tail;
-                                }
-                            }
-                            if rem.is_empty() {
-                                break;
-                            }
-                        }
-                    }
-                    let _ = bus.land_gpu_image_producer_ranges(
-                        entry.producer_id,
-                        &paddr_writes,
-                        !entry.keep_producer,
-                    )?;
-                    Ok::<(), GpuExecError>(())
-                })?;
-            }
+            self.commit_landed_ssbos(landed, bus)?;
         }
         let superseded_image_ids = {
             let mut target_keys = Vec::new();
@@ -718,9 +747,6 @@ impl ImageStage {
                 target_keys.push(surface.next(is_full_rect));
             }
             if let Some(ref surface) = pre_zeta_key {
-                let full_zeta_clear = is_full_rect
-                    && clear_depth.is_some()
-                    && (surface.key.zeta_guest_format == Some(0x0A) || clear_stencil.is_some());
                 target_keys.push(surface.next(full_zeta_clear));
             }
             self.pre_land_for_resident_keys(

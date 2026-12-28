@@ -202,6 +202,25 @@ const LIST_INDIRECT_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+const VIDEO_DECODE_EXACT: PolicyModeSpec = PolicyModeSpec::exact("call");
+const VIDEO_DECODE_SPEC: PolicySpec = PolicySpec {
+    name: "video_decode",
+    modes: &[
+        VIDEO_DECODE_EXACT,
+        PolicyModeSpec::relaxed(
+            "ahead",
+            "decodes the movies of a game on threads of their own, so that a picture reaches its image some time after the call that asked for it, as on the console",
+            None,
+            false,
+        ),
+    ],
+    default_mode: "call",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 const UNGATED_INLINE_WRITES_EXACT: PolicyModeSpec = PolicyModeSpec::exact("off");
 const UNGATED_INLINE_WRITES_SPEC: PolicySpec = PolicySpec {
     name: "ungated_inline_writes",
@@ -1743,6 +1762,8 @@ define_policy_ids! {
     ListIndirect => (list_indirect, LIST_INDIRECT_SPEC, LIST_INDIRECT_EXACT),
     /// Whether inline GPU writes go without the coherence gate where they can (`off | on`, §7.2).
     UngatedInlineWrites => (ungated_inline_writes, UNGATED_INLINE_WRITES_SPEC, UNGATED_INLINE_WRITES_EXACT),
+    /// Where the movies of a game are decoded (`call | ahead`, §8.4.1).
+    VideoDecode => (video_decode, VIDEO_DECODE_SPEC, VIDEO_DECODE_EXACT),
     /// GPU read-trap strategy and shadow-map verification (§7.2).
     ReadTrap => (read_trap, READ_TRAP_SPEC, READ_TRAP_EXACT),
     /// Behavior when encountering an unknown shader opcode (§8.3, enters shader cache key).

@@ -24,6 +24,7 @@ pub const FAST_PRESET: &[(&str, &str)] = &[
     ("image_to_buffer", "forget"),
     ("gpu_pointer_read", "known"),
     ("heap_texture_read", "known"),
+    ("video_decode", "ahead"),
 ];
 
 #[cfg(test)]

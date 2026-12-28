@@ -144,7 +144,7 @@ pub use graphics_supervisor::{
     EVENT_SUPERVISOR_COMMANDS, EventSupervisor, GPU_SESSION_COMMANDS, GPU_WORKER_COMMANDS,
     GRAPHICS_SUPERVISOR_COMMANDS, GpuSession, GpuWorker, GraphicsSupervisor,
     NativeImageRequirements, SYNCPOINT_SUPERVISOR_COMMANDS, SyncpointSupervisor,
-    VI2_SESSION_COMMANDS, Vi2Session, calculate_native_image_requirements,
+    VI2_SESSION_COMMANDS, Vi2Session, VideoFrameSink, calculate_native_image_requirements,
     is_syncpoint_wait_satisfied, native_gpu_profile_for_bootstrap,
 };
 pub use hid::{

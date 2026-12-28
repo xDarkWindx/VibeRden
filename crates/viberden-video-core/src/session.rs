@@ -2,8 +2,11 @@
 //! sequence of its operation syncpoint, queued input, decoded pictures and output properties.
 //!
 //! Pure state machine; the service layer owns the IPC, the syncpoint table and guest memory and
-//! applies what each call returns. Decoding is synchronous (the reference path): a picture is
-//! decoded when an image waits for one, so outputs depend only on the guest's calls.
+//! applies what each call returns. On the reference path decoding is synchronous: a picture is
+//! decoded when an image waits for one, so outputs depend only on the guest's calls. After
+//! [`VideoSession::work_ahead`] the calls only queue, and threads of the service take the work out
+//! in two halves ([`VideoSession::begin_decode`], [`VideoSession::begin_fill`]) that they run
+//! without the session, as the decoder of the console runs beside the guest.
 //!
 //! Fence rules (each fixes a Vibeden bug, see `docs/architecture.md` §8.4.1):
 //! - every image handed to the decoder gets the next completion value; each written frame
@@ -27,6 +30,8 @@ pub const MAX_IMAGES: usize = 32;
 /// Submission ids remembered for their timestamps (pictures some codecs never output, such as
 /// hidden VP9 frames, would otherwise grow the map forever).
 const MAX_TIMESTAMPS: usize = 64;
+/// Pictures decoded ahead of the images the guest gives back (as Vibeden).
+const MAX_DECODED_AHEAD: usize = 4;
 
 /// Why a call failed; the service maps each to its HOS result code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,11 +150,137 @@ struct Decoded {
     eos: bool,
 }
 
+/// The decoder with what it needs to name its pictures. One thread has it at a time.
+#[derive(Debug)]
+struct Stream {
+    decoder: Box<dyn StreamDecoder>,
+    codec: Codec,
+    timestamps: BTreeMap<u64, u64>,
+}
+
+impl Stream {
+    fn flush(&mut self) {
+        self.timestamps.clear();
+        self.decoder.flush();
+    }
+
+    fn decode(&mut self, input: &PendingInput) -> Result<Vec<Decoded>, VideoError> {
+        let mut pictures = Vec::new();
+        let result = if input.eos {
+            self.decoder.drain(&mut pictures)
+        } else {
+            while self.timestamps.len() >= MAX_TIMESTAMPS {
+                self.timestamps.pop_first();
+            }
+            self.timestamps.insert(input.submission_id, input.timestamp);
+            if self.codec == Codec::H264 {
+                self.decoder.decode(
+                    &to_annex_b(&input.bytes),
+                    input.submission_id,
+                    &mut pictures,
+                )
+            } else {
+                self.decoder
+                    .decode(&input.bytes, input.submission_id, &mut pictures)
+            }
+        };
+        result.map_err(|error| match error {
+            BackendError::Unsupported(_) => VideoError::NotImplemented,
+            BackendError::InvalidData(_) | BackendError::Unavailable(_) => {
+                VideoError::InvalidArgument
+            }
+        })?;
+        let mut decoded: Vec<Decoded> = pictures
+            .into_iter()
+            .map(|picture| Decoded {
+                timestamp: self
+                    .timestamps
+                    .remove(&picture.submission_id)
+                    .unwrap_or(input.timestamp),
+                picture: Some(picture),
+                eos: false,
+            })
+            .collect();
+        if input.eos {
+            // The last picture carries the end of stream; an empty record only when none is left.
+            match decoded.last_mut() {
+                Some(last) => last.eos = true,
+                None => decoded.push(Decoded {
+                    picture: None,
+                    timestamp: input.timestamp,
+                    eos: true,
+                }),
+            }
+        }
+        Ok(decoded)
+    }
+}
+
+/// A packet on its way through the decoder, which it takes along.
+#[derive(Debug)]
+pub struct DecodeJob {
+    stream: Stream,
+    input: PendingInput,
+    result: Result<Vec<Decoded>, VideoError>,
+}
+
+impl DecodeJob {
+    /// Decodes; hand the job back with [`VideoSession::finish_decode`].
+    pub fn run(&mut self) {
+        self.result = self.stream.decode(&self.input);
+    }
+}
+
+/// A decoded picture and the image it goes to.
+#[derive(Debug)]
+pub struct FillJob {
+    pos: usize,
+    id: u32,
+    target: ImageTarget,
+    frame: Decoded,
+}
+
+impl FillJob {
+    /// Id of the image.
+    #[must_use]
+    pub const fn image(&self) -> u32 {
+        self.id
+    }
+
+    /// The bytes for the image, `None` for an end of stream without a picture.
+    pub fn render(&self, scratch: &mut ConvertScratch) -> Result<Option<FrameWrite>, VideoError> {
+        let Some(picture) = &self.frame.picture else {
+            return Ok(None);
+        };
+        let bytes = write_picture(picture, &self.target.layout, scratch).map_err(|e| match e {
+            ConvertError::TooLarge | ConvertError::Inconsistent | ConvertError::Swizzle => {
+                VideoError::NotImplemented
+            }
+        })?;
+        Ok(Some(FrameWrite {
+            address: self.target.address,
+            bytes,
+        }))
+    }
+}
+
+/// What [`VideoSession::begin_fill`] found.
+#[derive(Debug)]
+pub enum FillStep {
+    /// No image or no picture.
+    Idle,
+    /// The next image waits for the guest's GPU to stop reading it.
+    Blocked(Fence),
+    /// Work for the caller.
+    Job(FillJob),
+}
+
 /// One decoder session.
 #[derive(Debug, Default)]
 pub struct VideoSession {
     init: Option<VideoInit>,
-    decoder: Option<Box<dyn StreamDecoder>>,
+    /// Absent while a [`DecodeJob`] has it.
+    stream: Option<Stream>,
     codec: Option<Codec>,
     config: Option<VideoConfig>,
     images: Vec<Image>,
@@ -159,10 +290,22 @@ pub struct VideoSession {
     next_completion: u32,
     inputs: InputQueue,
     decoded: VecDeque<Decoded>,
-    timestamps: BTreeMap<u64, u64>,
     outputs: VecDeque<[u32; 16]>,
     started: bool,
     stream_ended: bool,
+    /// Images given back after the last packet of a stream and before its last picture.
+    released_in_tail: bool,
+    /// The last packet accepted ends the stream.
+    end_queued: bool,
+    /// Decoding runs beside the guest's calls.
+    ahead: bool,
+    /// Work handed out and not back.
+    decoding: bool,
+    filling: bool,
+    /// No new work is handed out: a call waits for what is out.
+    held: bool,
+    /// What went wrong beside the guest's calls; the next one reports it.
+    failure: Option<VideoError>,
     scratch: ConvertScratch,
     counters: VideoCounters,
 }
@@ -267,7 +410,11 @@ impl VideoSession {
                 .map_err(|e| ConfigureFailure::backend(&first, &e))?,
             Err(error) => return Err(ConfigureFailure::backend(&error, &error)),
         };
-        self.decoder = Some(decoder);
+        self.stream = Some(Stream {
+            decoder,
+            codec,
+            timestamps: BTreeMap::new(),
+        });
         self.codec = Some(codec);
         self.config = Some(config);
         Ok(codec)
@@ -338,7 +485,7 @@ impl VideoSession {
 
     /// `Start` (cmd `6`): also resumes after Flush, and succeeds when already running.
     pub fn start(&mut self) -> Result<(), VideoError> {
-        // `config` and `decoder` are set together by `configure`.
+        // `config` and `stream` are set together by `configure`.
         if self.config.is_none() || self.images.is_empty() {
             return Err(VideoError::InvalidState);
         }
@@ -374,6 +521,8 @@ impl VideoSession {
         }
         self.counters.inputs = self.counters.inputs.saturating_add(1);
         self.stream_ended = false;
+        self.end_queued = eos;
+        self.released_in_tail = false;
         self.pump(release_fence_reached, effects)?;
         Ok(len)
     }
@@ -382,6 +531,13 @@ impl VideoSession {
     #[must_use]
     pub fn has_input_room(&self, transfer_memory_size: u64) -> bool {
         self.inputs.has_room(transfer_memory_size)
+    }
+
+    /// [`Self::has_input_room`] for the transfer memory the session was initialized with.
+    #[must_use]
+    pub fn has_input_room_now(&self) -> bool {
+        self.init
+            .is_some_and(|init| self.inputs.has_room(init.memory_size))
     }
 
     /// `ReleaseImage` (cmd `314`): the client gives an image back, readable by the decoder once
@@ -402,22 +558,14 @@ impl VideoSession {
             .iter()
             .position(|i| i.id == id)
             .ok_or(VideoError::NotFound)?;
-        let idle_stream = self.inputs.is_empty() && self.decoded.is_empty();
-        if !self.started || (self.stream_ended && idle_stream) {
+        if !self.started || (self.stream_ended && self.idle_stream()) {
             // Nothing will fill an image again: the release completes now. Every other image the
             // decoder waits to fill is complete too, and the sequence restarts at the current
             // value (Vibeden `EDEN_NX2_VDEC_EOS_RELEASE_NOW`, Eglantine's behavior).
             // Complete every outstanding acquisition, including unused pool slots.
-            let outstanding = self.next_completion.wrapping_sub(self.syncpoint_value);
-            if outstanding >= 0x8000_0000 {
-                return Err(VideoError::InvalidState);
-            }
+            let outstanding = self.complete_images_held()?;
             effects.syncpoint_increments = effects.syncpoint_increments.saturating_add(outstanding);
-            self.syncpoint_value = self.next_completion;
             let now = self.syncpoint_value;
-            for image in self.images.iter_mut().filter(|i| i.with_decoder) {
-                image.completion = now;
-            }
             if let Some(image) = self.images.get_mut(pos) {
                 image.with_decoder = true;
                 image.completion = now;
@@ -432,6 +580,7 @@ impl VideoSession {
                 value: now,
             });
         }
+        self.released_in_tail |= self.end_queued;
         let already_held = self.images.get(pos).is_some_and(|i| i.with_decoder);
         let completion = if already_held {
             self.counters.idle_releases = self.counters.idle_releases.saturating_add(1);
@@ -452,6 +601,25 @@ impl VideoSession {
             syncpoint,
             value: completion,
         })
+    }
+
+    /// Nothing is queued, decoded or on its way.
+    fn idle_stream(&self) -> bool {
+        self.inputs.is_empty() && self.decoded.is_empty() && !self.decoding && !self.filling
+    }
+
+    /// Reaches the fence of every image the decoder has, which no picture will fill, and returns
+    /// the increments.
+    fn complete_images_held(&mut self) -> Result<u32, VideoError> {
+        let outstanding = self.next_completion.wrapping_sub(self.syncpoint_value);
+        if outstanding >= 0x8000_0000 {
+            return Err(VideoError::InvalidState);
+        }
+        self.syncpoint_value = self.next_completion;
+        for image in self.images.iter_mut().filter(|i| i.with_decoder) {
+            image.completion = self.syncpoint_value;
+        }
+        Ok(outstanding)
     }
 
     /// `GetOutputProperties` (cmd `213`): pumps, then returns the oldest output record
@@ -494,10 +662,122 @@ impl VideoSession {
     fn drop_stream(&mut self) {
         self.inputs.clear();
         self.decoded.clear();
-        self.timestamps.clear();
-        if let Some(decoder) = self.decoder.as_mut() {
-            decoder.flush();
+        self.end_queued = false;
+        self.released_in_tail = false;
+        self.failure = None;
+        if let Some(stream) = self.stream.as_mut() {
+            stream.flush();
         }
+    }
+
+    /// From now on calls only queue packets and images, and whoever called this runs the jobs.
+    pub const fn work_ahead(&mut self) {
+        self.ahead = true;
+    }
+
+    /// Whether [`Self::work_ahead`] was called.
+    #[must_use]
+    pub const fn works_ahead(&self) -> bool {
+        self.ahead
+    }
+
+    /// Hands out no more jobs (`true`), or does again. Flush, Stop and Finalize need the decoder
+    /// and the images back first: hold, wait until [`Self::has_jobs_out`] is false, call, release.
+    pub const fn hold(&mut self, held: bool) {
+        self.held = held;
+    }
+
+    /// Whether a job was handed out and is not back.
+    #[must_use]
+    pub const fn has_jobs_out(&self) -> bool {
+        self.decoding || self.filling
+    }
+
+    /// Takes the oldest packet with the decoder, unless enough pictures wait for an image.
+    pub fn begin_decode(&mut self) -> Option<DecodeJob> {
+        if self.held
+            || !self.started
+            || self.failure.is_some()
+            || self.decoded.len() >= MAX_DECODED_AHEAD
+            || self.inputs.is_empty()
+        {
+            return None;
+        }
+        let stream = self.stream.take()?;
+        let Some(input) = self.inputs.pop() else {
+            self.stream = Some(stream);
+            return None;
+        };
+        self.decoding = true;
+        Some(DecodeJob {
+            stream,
+            input,
+            result: Ok(Vec::new()),
+        })
+    }
+
+    /// Takes back a job of [`Self::begin_decode`].
+    pub fn finish_decode(&mut self, job: DecodeJob) {
+        self.decoding = false;
+        self.stream = Some(job.stream);
+        match job.result {
+            Ok(decoded) => self.decoded.extend(decoded),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn fail(&mut self, error: VideoError) {
+        self.counters.decode_errors = self.counters.decode_errors.saturating_add(1);
+        self.failure = Some(error);
+    }
+
+    /// Pairs the next picture with the image that waited longest.
+    pub fn begin_fill(&mut self, release_fence_reached: &dyn Fn(Fence) -> bool) -> FillStep {
+        if self.held || self.filling || self.decoded.is_empty() {
+            return FillStep::Idle;
+        }
+        let Some(pos) = self.next_image() else {
+            return FillStep::Idle;
+        };
+        if let Some(fence) = self.images.get(pos).and_then(|i| i.release_fence)
+            && !release_fence_reached(fence)
+        {
+            self.counters.release_fence_waits = self.counters.release_fence_waits.saturating_add(1);
+            return FillStep::Blocked(fence);
+        }
+        let Some((id, target)) = self.images.get(pos).map(|i| (i.id, i.target)) else {
+            return FillStep::Idle;
+        };
+        let Some(frame) = self.decoded.pop_front() else {
+            return FillStep::Idle;
+        };
+        self.filling = true;
+        FillStep::Job(FillJob {
+            pos,
+            id,
+            target,
+            frame,
+        })
+    }
+
+    /// Takes back a job of [`Self::begin_fill`] whose bytes are in guest memory, and returns the
+    /// increments of the operation syncpoint.
+    pub fn finish_fill(&mut self, job: &FillJob, result: Result<(), VideoError>) -> u32 {
+        self.filling = false;
+        if let Err(error) = result {
+            self.fail(error);
+            return 0;
+        }
+        let mut effects = Effects::default();
+        self.record_output(job, &mut effects);
+        if job.frame.eos && self.released_in_tail && self.idle_stream() {
+            // A decoder that ends its stream within the call completes such a release at once.
+            effects.syncpoint_increments = effects
+                .syncpoint_increments
+                .saturating_add(self.complete_images_held().unwrap_or(0));
+            self.released_in_tail = false;
+        }
+        effects.syncpoint_increments
     }
 
     /// `Stop` (cmd `207`): ends decoding and reaches every fence handed out; the client then
@@ -570,26 +850,32 @@ impl VideoSession {
         self.pump(reached, effects)
     }
 
-    /// Writes decoded frames into every image the decoder may fill, decoding as needed.
+    /// The image the next picture goes to.
+    fn next_image(&self) -> Option<usize> {
+        let base = self.syncpoint_value;
+        self.images
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.with_decoder)
+            // Earliest completion first. An image released after an end of stream has a fence equal
+            // to the current value (distance 0) and is filled first, without an increment; images
+            // never wait strictly behind the syncpoint, so the plain distance orders them.
+            .min_by_key(|(_, i)| i.completion.wrapping_sub(base))
+            .map(|(pos, _)| pos)
+    }
+
+    /// Writes decoded frames into every image the decoder may fill, decoding as needed. Ahead of
+    /// the calls, others do that, and this only reports what went wrong there.
     fn pump(
         &mut self,
         release_fence_reached: &dyn Fn(Fence) -> bool,
         effects: &mut Effects,
     ) -> Result<(), VideoError> {
-        let config = self.config.ok_or(VideoError::InvalidState)?;
+        if self.ahead {
+            return self.failure.take().map_or(Ok(()), Err);
+        }
         loop {
-            let base = self.syncpoint_value;
-            let Some(pos) = self
-                .images
-                .iter()
-                .enumerate()
-                .filter(|(_, i)| i.with_decoder)
-                // Earliest completion first. An image released after an end of stream has a fence equal
-                // to the current value (distance 0) and is filled first, without an increment; images
-                // never wait strictly behind the syncpoint, so the plain distance orders them.
-                .min_by_key(|(_, i)| i.completion.wrapping_sub(base))
-                .map(|(pos, _)| pos)
-            else {
+            let Some(pos) = self.next_image() else {
                 return Ok(());
             };
             if let Some(fence) = self.images.get(pos).and_then(|i| i.release_fence)
@@ -602,51 +888,60 @@ impl VideoSession {
             if self.decoded.is_empty() {
                 self.decode_next()?;
             }
+            let Some((id, target)) = self.images.get(pos).map(|i| (i.id, i.target)) else {
+                return Ok(());
+            };
             let Some(frame) = self.decoded.pop_front() else {
                 return Ok(());
             };
-            let Some(image) = self.images.get_mut(pos) else {
-                return Ok(());
+            let job = FillJob {
+                pos,
+                id,
+                target,
+                frame,
             };
-            let (picture_width, picture_height) = match &frame.picture {
-                Some(picture) => {
-                    let bytes = write_picture(picture, &image.target.layout, &mut self.scratch)
-                        .map_err(|e| match e {
-                            ConvertError::TooLarge
-                            | ConvertError::Inconsistent
-                            | ConvertError::Swizzle => VideoError::NotImplemented,
-                        })?;
-                    effects.writes.push(FrameWrite {
-                        address: image.target.address,
-                        bytes,
-                    });
-                    (picture.width, picture.height)
-                }
-                // An end of stream with no picture left reports the configured size.
-                None => (config.width, config.height),
-            };
-            let timestamp_ns = frame.timestamp.saturating_mul(1000);
-            let mut record = [0_u32; 16];
-            record[0] = image.id;
-            record[1] = config.width;
-            record[2] = config.height;
-            record[3] = picture_width;
-            record[4] = picture_height;
-            record[6] = (timestamp_ns & 0xFFFF_FFFF) as u32;
-            record[7] = (timestamp_ns >> 32) as u32;
-            record[8] = u32::from(frame.eos);
-            self.outputs.push_back(record);
-            if frame.eos {
-                self.stream_ended = true;
+            if let Some(write) = job.render(&mut self.scratch)? {
+                effects.writes.push(write);
             }
-            image.with_decoder = false;
-            image.release_fence = None;
-            // An image released after the end of a stream already has a reached fence.
-            if !reached(self.syncpoint_value, image.completion) {
-                self.syncpoint_value = self.syncpoint_value.wrapping_add(1);
-                effects.syncpoint_increments = effects.syncpoint_increments.saturating_add(1);
-            }
-            self.counters.frames = self.counters.frames.saturating_add(1);
+            self.record_output(&job, effects);
+        }
+    }
+
+    /// The image has its picture: gives it to the client.
+    fn record_output(&mut self, job: &FillJob, effects: &mut Effects) {
+        let Some(config) = self.config else {
+            return;
+        };
+        let Some(image) = self.images.get_mut(job.pos) else {
+            return;
+        };
+        let (picture_width, picture_height) = match &job.frame.picture {
+            Some(picture) => (picture.width, picture.height),
+            // An end of stream with no picture left reports the configured size.
+            None => (config.width, config.height),
+        };
+        let timestamp_ns = job.frame.timestamp.saturating_mul(1000);
+        let mut record = [0_u32; 16];
+        record[0] = image.id;
+        record[1] = config.width;
+        record[2] = config.height;
+        record[3] = picture_width;
+        record[4] = picture_height;
+        record[6] = (timestamp_ns & 0xFFFF_FFFF) as u32;
+        record[7] = (timestamp_ns >> 32) as u32;
+        record[8] = u32::from(job.frame.eos);
+        self.outputs.push_back(record);
+        image.with_decoder = false;
+        image.release_fence = None;
+        // An image released after the end of a stream already has a reached fence.
+        if !reached(self.syncpoint_value, image.completion) {
+            self.syncpoint_value = self.syncpoint_value.wrapping_add(1);
+            effects.syncpoint_increments = effects.syncpoint_increments.saturating_add(1);
+        }
+        self.counters.frames = self.counters.frames.saturating_add(1);
+        if job.frame.eos {
+            // Packets of a next stream may be queued behind the end of this one.
+            self.stream_ended = self.end_queued;
         }
     }
 
@@ -656,62 +951,15 @@ impl VideoSession {
             let Some(input) = self.inputs.pop() else {
                 return Ok(());
             };
-            self.decode_input(&input)?;
-        }
-        Ok(())
-    }
-
-    fn decode_input(&mut self, input: &PendingInput) -> Result<(), VideoError> {
-        let Some(decoder) = self.decoder.as_mut() else {
-            return Err(VideoError::InvalidState);
-        };
-        let mut pictures = Vec::new();
-        let result = if input.eos {
-            decoder.drain(&mut pictures)
-        } else {
-            while self.timestamps.len() >= MAX_TIMESTAMPS {
-                self.timestamps.pop_first();
-            }
-            self.timestamps.insert(input.submission_id, input.timestamp);
-            if self.codec == Some(Codec::H264) {
-                decoder.decode(
-                    &to_annex_b(&input.bytes),
-                    input.submission_id,
-                    &mut pictures,
-                )
-            } else {
-                decoder.decode(&input.bytes, input.submission_id, &mut pictures)
-            }
-        };
-        if let Err(error) = result {
-            self.counters.decode_errors = self.counters.decode_errors.saturating_add(1);
-            return Err(match error {
-                BackendError::Unsupported(_) => VideoError::NotImplemented,
-                BackendError::InvalidData(_) | BackendError::Unavailable(_) => {
-                    VideoError::InvalidArgument
+            let Some(stream) = self.stream.as_mut() else {
+                return Err(VideoError::InvalidState);
+            };
+            match stream.decode(&input) {
+                Ok(decoded) => self.decoded.extend(decoded),
+                Err(error) => {
+                    self.counters.decode_errors = self.counters.decode_errors.saturating_add(1);
+                    return Err(error);
                 }
-            });
-        }
-        for picture in pictures {
-            let timestamp = self
-                .timestamps
-                .remove(&picture.submission_id)
-                .unwrap_or(input.timestamp);
-            self.decoded.push_back(Decoded {
-                picture: Some(picture),
-                timestamp,
-                eos: false,
-            });
-        }
-        if input.eos {
-            // The last picture carries the end of stream; an empty record only when none is left.
-            match self.decoded.back_mut() {
-                Some(last) => last.eos = true,
-                None => self.decoded.push_back(Decoded {
-                    picture: None,
-                    timestamp: input.timestamp,
-                    eos: true,
-                }),
             }
         }
         Ok(())

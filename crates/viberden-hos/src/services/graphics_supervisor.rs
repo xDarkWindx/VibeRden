@@ -5470,10 +5470,12 @@ mod syncpoint_cache;
 #[cfg(test)]
 mod tests_video;
 mod video;
+mod video_ahead;
 pub(crate) use syncpoint_cache::SyncpointCacheBinding;
 use viberden_video_core::layout::ImageLayout;
 use video::VideoCodec;
 pub(crate) use video::{PendingVideo, VideoWait};
+pub use video_ahead::VideoFrameSink;
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};

@@ -1977,9 +1977,16 @@ storage e extensões de amostragem (Wave 22B/22C).
 
 `viberden-video-core` (Camada 1) tem a sessão, as filas, as imagens e as fences; `viberden-video-dec` (Camada 2)
 decodifica com FFmpeg (`libavcodec` + `libdav1d`, `docs/tools.md` §8). A sessão é uma máquina de estados pura: quem chama aplica
-os incrementos de syncpoint e as escritas que ela devolve. Hoje a decodificação é síncrona, no passo de IPC que escreve a
-memória do guest, e segura a trava do kernel (`PendingVideo::execute` recebe `&mut KernelState`); esse é o caminho de
-referência.
+os incrementos de syncpoint e as escritas que ela devolve. No caminho de referência (`video_decode=call`) a decodificação é
+síncrona, no passo de IPC que escreve a memória do guest, e segura a trava do kernel (`PendingVideo::execute` recebe `&mut
+KernelState`).
+
+Com `video_decode=ahead` (o que um jogo roda) as chamadas só enfileiram, como no console (`video_ahead.rs`): uma thread
+decodifica até 4 quadros à frente e outra converte, escreve a imagem na memória do guest por uma visão própria (`VideoFrameSink`)
+e avança o syncpoint. Nenhuma pega a trava do kernel; o evento de entrada livre e os canais da GPU parados numa fence de vídeo
+ficam para a próxima passada do relógio (`VideoWait::poll_ahead`). `Flush`, `Stop` e `Finalize` esperam as duas devolverem o que têm
+(`VideoCell::quiesce`, um quadro no máximo), então nada de antes delas é publicado depois. Erro de decodificação sai na chamada
+seguinte. Só com `cpu_threading=multicore`. Ocarina, abertura e título na RTX 5060 Ti: de 28–38 para 60 FPS.
 
 As regras nasceram de defeitos que o `Vibeden` corrigiu um codec e um jogo por vez (`21064159`, `db1bbf87`, `e75ce0c2`,
 `141643e8`, `1207e2b7`, `8a5a9c61`, `e8674d5d`):
@@ -1991,9 +1998,7 @@ As regras nasceram de defeitos que o `Vibeden` corrigiu um codec e um jogo por v
 - `Flush` descarta entrada e quadros prontos e devolve ao decodificador as imagens que o cliente não buscou.
 - O fim do fluxo vai na última imagem de verdade. As filas têm limite, e fila cheia devolve `Busy`.
 
-**Aberto:** decodificar numa thread própria, que também tira esse tempo da trava do kernel. Nela, todo `Start` depois de `Configure`, `Flush` ou `Stop` sobe uma geração que
-entradas, quadros e fim de fluxo carregam, e o que for de geração velha é descartado e contado, nunca publicado. A espera
-pela fence do guest fica nessa thread, nunca na de IPC. O FFmpeg fixado não traz HEVC nem MPEG-4 Parte 2.
+O FFmpeg fixado não traz HEVC nem MPEG-4 Parte 2.
 
 ### 8.5 Carga e gargalos medidos no `Vibeden` (entrada do desenho, não meta)
 

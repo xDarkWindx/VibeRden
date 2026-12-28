@@ -1,5 +1,9 @@
 //! Video codec service: decode requests, their guest writeback and output fence waits.
+//!
+//! The reference path decodes within step 3 of the call. With a [`super::VideoFrameSink`] in
+//! `nvdrv` the threads of [`super::video_ahead`] do, and step 3 only queues and answers.
 
+use super::video_ahead::{AheadThreads, VideoCell};
 use super::{
     Arc, BTreeMap, GuestVAddr, ImageLayout, IpcContext, IpcRequest, IpcResponse,
     KernelObjectHandle, Mutex, NativeImageRegistry, NvDrvState, OutObject, ResolvedHandle,
@@ -43,7 +47,9 @@ pub(super) struct VideoCodec {
     images: Arc<Mutex<NativeImageRegistry>>,
     nv: Arc<Mutex<NvDrvState>>,
     encoder: bool,
-    session: Arc<Mutex<VideoSession>>,
+    /// Before `session`: they end first.
+    ahead: Option<AheadThreads>,
+    session: Arc<VideoCell>,
     memory: Option<(KernelObjectHandle, u64)>,
     event: Option<KernelObjectHandle>,
     targets: BTreeMap<u32, (u32, u64, u64)>,
@@ -54,6 +60,7 @@ impl VideoCodec {
             images: c.images.clone(),
             nv: c.nv.clone(),
             encoder: c.encoder,
+            ahead: None,
             session: Arc::default(),
             memory: None,
             event: None,
@@ -61,7 +68,9 @@ impl VideoCodec {
         }
     }
     fn finish(&mut self, ctx: &mut IpcContext<'_>) -> Result<(), ResultCode> {
-        let (effects, point) = self.session.lock().map_err(|_| STATE)?.finalize();
+        // Joined before the end of the session: a picture on its way still reaches its fence.
+        self.ahead = None;
+        let (effects, point) = self.session.lock().ok_or(STATE)?.finalize();
         if let Some(id) = point {
             let mut nv = self.nv.lock().map_err(|_| STATE)?;
             nv.syncpoints_mut()
@@ -78,6 +87,27 @@ impl VideoCodec {
             ctx.release_service_ref(obj)?;
         }
         Ok(())
+    }
+    fn flush_or_stop(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        session: &mut VideoSession,
+        stop: bool,
+    ) -> Result<(), ResultCode> {
+        if stop {
+            let effects = session.stop().map_err(result)?;
+            if let Some(id) = session.syncpoint() {
+                self.nv
+                    .lock()
+                    .map_err(|_| STATE)?
+                    .syncpoints_mut()
+                    .increment_sync(id, effects.syncpoint_increments)
+                    .ok_or(STATE)?;
+            }
+        } else {
+            session.flush().map_err(result)?;
+        }
+        ctx.signal_event(self.event.ok_or(STATE)?)
     }
     #[expect(clippy::too_many_lines, reason = "one arm per IPC command")]
     fn request(
@@ -97,7 +127,15 @@ impl VideoCodec {
             self.finish(ctx)?;
             return Ok(IpcResponse::ok());
         }
-        let mut session = self.session.lock().map_err(|_| STATE)?;
+        // These two drop what is queued, so they need the decoder back from its threads.
+        if matches!(req.cmd_id, 8 | 207) && raw.is_empty() {
+            let mut session = self.session.quiesce().ok_or(STATE)?;
+            let done = self.flush_or_stop(ctx, &mut session, req.cmd_id == 207);
+            self.session.resume(session);
+            done?;
+            return Ok(IpcResponse::ok());
+        }
+        let mut session = self.session.lock().ok_or(STATE)?;
         match req.cmd_id {
             200 | 201 if raw.len() == if req.cmd_id == 200 { 20 } else { 24 } => {
                 let [ResolvedHandle::Object(obj)] = req.copy_handles else {
@@ -145,6 +183,11 @@ impl VideoCodec {
                     return Err(result(failure.error));
                 }
                 self.event = Some(ev);
+                drop(session);
+                let sink = self.nv.lock().map_err(|_| STATE)?.video_frame_sink();
+                self.ahead = sink.and_then(|sink| {
+                    AheadThreads::start(&self.session, &self.nv, &self.images, &sink)
+                });
                 return Ok(IpcResponse::ok_raw(vec![0; 8]));
             }
             3 if raw.is_empty() => {
@@ -204,22 +247,9 @@ impl VideoCodec {
                 session.unregister_image(word(0)?).map_err(result)?;
                 self.targets.remove(&word(0)?);
             }
-            6 if raw.is_empty() => session.start().map_err(result)?,
-            8 if raw.is_empty() => {
-                session.flush().map_err(result)?;
-                ctx.signal_event(self.event.ok_or(STATE)?)?;
-            }
-            207 if raw.is_empty() => {
-                let effects = session.stop().map_err(result)?;
-                if let Some(id) = session.syncpoint() {
-                    self.nv
-                        .lock()
-                        .map_err(|_| STATE)?
-                        .syncpoints_mut()
-                        .increment_sync(id, effects.syncpoint_increments)
-                        .ok_or(STATE)?;
-                }
-                ctx.signal_event(self.event.ok_or(STATE)?)?;
+            6 if raw.is_empty() => {
+                session.start().map_err(result)?;
+                self.session.work_arrived();
             }
             109 | 213 | 314 => {
                 let action = match req.cmd_id {
@@ -330,7 +360,7 @@ enum Action {
 /// Step 3 owns guest memory. A cloned writeback must never decode a packet twice.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingVideo {
-    session: Weak<Mutex<VideoSession>>,
+    session: Weak<VideoCell>,
     images: Weak<Mutex<NativeImageRegistry>>,
     targets: BTreeMap<u32, (u32, u64, u64)>,
     nv: Arc<Mutex<NvDrvState>>,
@@ -348,7 +378,7 @@ impl PendingVideo {
     ) -> Result<Vec<u8>, ResultCode> {
         let action = self.action.lock().map_err(|_| STATE)?.take().ok_or(STATE)?;
         let active = self.session.upgrade().ok_or(STATE)?;
-        let mut session = active.lock().map_err(|_| STATE)?;
+        let mut session = active.lock().ok_or(STATE)?;
         let blocked = std::cell::Cell::new(None);
         let reached = |f: Fence| {
             let done = self.nv.lock().is_ok_and(|nv| {
@@ -386,14 +416,22 @@ impl PendingVideo {
             ),
         };
         self.publish(&mut session, effects, kernel, mem)?;
-        if res.is_ok() {
-            waits.retain(|w| !Weak::ptr_eq(&w.video.session, &self.session));
+        if session.works_ahead() {
+            active.work_arrived();
+            if !waits.iter().any(|w| self.is_same_decoder(w)) {
+                waits.push(VideoWait {
+                    video: self.clone(),
+                    fence: None,
+                });
+            }
+        } else if res.is_ok() {
+            waits.retain(|w| !self.is_same_decoder(w));
             if session.has_pending_work()
                 && let Some(fence) = blocked.get()
             {
                 waits.push(VideoWait {
                     video: self.clone(),
-                    fence,
+                    fence: Some(fence),
                 });
             }
         }
@@ -419,9 +457,29 @@ impl PendingVideo {
 #[derive(Debug)]
 pub(crate) struct VideoWait {
     video: PendingVideo,
-    fence: Fence,
+    /// What the reference path waits for; `None` where the decoder works beside the calls.
+    fence: Option<Fence>,
 }
 impl VideoWait {
+    /// Does under the lock of the kernel what a decoder that works beside the calls left to it.
+    /// Returns whether it left something.
+    pub(crate) fn poll_ahead(&self, kernel: &mut KernelState) -> bool {
+        if self.fence.is_some() {
+            return false;
+        }
+        let Some(active) = self.video.session.upgrade() else {
+            return false;
+        };
+        if !active.take_progress() {
+            return false;
+        }
+        // An event that is gone belongs to a decoder that ends.
+        if let Some(session) = active.lock() {
+            let _ = self.video.tell_input_room(&session, kernel);
+        }
+        true
+    }
+
     pub(crate) fn resume(
         &mut self,
         kernel: &mut KernelState,
@@ -430,7 +488,11 @@ impl VideoWait {
         let Some(active) = self.video.session.upgrade() else {
             return Ok(false);
         };
-        let mut session = active.lock().map_err(|_| STATE)?;
+        let Some(fence) = self.fence else {
+            self.poll_ahead(kernel);
+            return Ok(true);
+        };
+        let mut session = active.lock().ok_or(STATE)?;
         if !session.has_pending_work() {
             return Ok(false);
         }
@@ -440,7 +502,7 @@ impl VideoWait {
                 .read_allocated(f.syncpoint)
                 .is_some_and(|v| is_syncpoint_wait_satisfied(v, u64::from(f.value), false))
         };
-        if !reached(self.fence) {
+        if !reached(fence) {
             return Ok(true);
         }
         // Snapshot the release counters, then drop nvdrv before invoking a decoder.
@@ -482,7 +544,7 @@ impl VideoWait {
             .map_err(result)?;
         self.video.publish(&mut session, effects, kernel, mem)?;
         if let Some(fence) = next.get() {
-            self.fence = fence;
+            self.fence = Some(fence);
             Ok(true)
         } else {
             Ok(false)
@@ -490,6 +552,23 @@ impl VideoWait {
     }
 }
 impl PendingVideo {
+    fn is_same_decoder(&self, wait: &VideoWait) -> bool {
+        Weak::ptr_eq(&wait.video.session, &self.session)
+    }
+
+    /// The submission event says whether a packet would be accepted.
+    fn tell_input_room(
+        &self,
+        session: &VideoSession,
+        kernel: &mut KernelState,
+    ) -> Result<(), ResultCode> {
+        if session.has_input_room(self.size) {
+            kernel.signal_event_object(self.event)
+        } else {
+            kernel.clear_event_object(self.event)
+        }
+    }
+
     fn publish(
         &self,
         session: &mut VideoSession,
@@ -517,11 +596,6 @@ impl PendingVideo {
                 )
                 .ok_or(STATE)?;
         }
-        if session.has_input_room(self.size) {
-            kernel.signal_event_object(self.event)?;
-        } else {
-            kernel.clear_event_object(self.event)?;
-        }
-        Ok(())
+        self.tell_input_room(session, kernel)
     }
 }

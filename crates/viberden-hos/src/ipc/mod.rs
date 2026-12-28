@@ -1688,6 +1688,15 @@ impl IpcRouter {
         let Some(state) = &self.nvdrv_state else {
             return;
         };
+        let mut video_went_on = false;
+        for wait in &self.video_waits {
+            video_went_on |= wait.poll_ahead(kernel);
+        }
+        if video_went_on {
+            // A channel may be parked at the fence of a picture. One that cannot resume says so
+            // at the next submit.
+            let _ = crate::services::nvdrv::resume_parked_gpu_channels(state);
+        }
         let (answered, ready) = {
             let Ok(mut nv) = state.lock() else {
                 return;

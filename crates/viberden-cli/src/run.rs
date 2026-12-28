@@ -189,6 +189,8 @@ const GPU_PULLER_WRITER_ID: WriterId = WriterId::HleService(2);
 const GPU_FRONT_WRITER_ID: WriterId = WriterId::HleService(3);
 /// Dedicated `HostMemory` writer ID for `viberden-gpu-image` (`gpu_data_image=on`, §5.4).
 const GPU_IMAGE_WRITER_ID: WriterId = WriterId::HleService(4);
+/// Dedicated `HostMemory` writer ID for the pictures of `video_decode=ahead`.
+const VIDEO_WRITER_ID: WriterId = WriterId::HleService(5);
 /// Maximum concurrent Maxwell GPU channels tracked per session (prevents guest OOM).
 const MAX_GPU_CHANNELS: usize = 64;
 /// Default `sm:` named port session limit.
@@ -1984,6 +1986,8 @@ fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
         .map_err(|err| format!("failed to register HleService(3) GPU front reader: {err}"))?;
     host.register_writer(GPU_IMAGE_WRITER_ID)
         .map_err(|err| format!("failed to register HleService(4) GPU image writer: {err}"))?;
+    host.register_writer(VIDEO_WRITER_ID)
+        .map_err(|err| format!("failed to register HleService(5) video writer: {err}"))?;
     Ok(host)
 }
 
@@ -2071,6 +2075,8 @@ fn create_host_memory_with_fastmem_for_cores_bits(
         .map_err(|err| format!("failed to register HleService(3) GPU front reader: {err}"))?;
     host.register_writer(GPU_IMAGE_WRITER_ID)
         .map_err(|err| format!("failed to register HleService(4) GPU image writer: {err}"))?;
+    host.register_writer(VIDEO_WRITER_ID)
+        .map_err(|err| format!("failed to register HleService(5) video writer: {err}"))?;
     // Single-host fastmem runs never consume `CpuWriteLogBank` (verify mode uses `create_host_memory`).
     host.set_write_log_discard(true);
     Ok(host)
@@ -2100,6 +2106,8 @@ fn teardown_host_memory_for_cores(host: &CliHostMemory, cpu_core_count: u8) -> R
         .map_err(|err| format!("failed to unregister HleService(3) GPU front reader: {err}"))?;
     host.unregister_writer(GPU_IMAGE_WRITER_ID)
         .map_err(|err| format!("failed to unregister HleService(4) GPU image writer: {err}"))?;
+    host.unregister_writer(VIDEO_WRITER_ID)
+        .map_err(|err| format!("failed to unregister HleService(5) video writer: {err}"))?;
     host.begin_shutdown();
     host.drain_and_close();
     Ok(())
@@ -13815,6 +13823,26 @@ fn attach_maxwell_gpu_backend_with_options(
     Ok((diag, present_handle))
 }
 
+/// Guest memory for the decoders of `video_decode=ahead`.
+#[derive(Debug)]
+struct VideoMemory {
+    host: Arc<CliHostMemory>,
+    /// A writer has one view, and every decoder of the game writes as the same one.
+    one_view: Mutex<()>,
+}
+
+impl viberden_hos::services::VideoFrameSink for VideoMemory {
+    fn write_frame(&self, address: GuestVAddr, bytes: &[u8]) -> bool {
+        let _one_view = self
+            .one_view
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.host
+            .open_producer_view(VIDEO_WRITER_ID)
+            .is_ok_and(|mut view| view.write_bytes(address, VIDEO_WRITER_ID, bytes).is_ok())
+    }
+}
+
 /// Detaches the GPU backend from `nvdrv_state` so its `Drop` runs strictly outside
 /// `Mutex<NvDrvState>` (required when `gpu_threading=split` joins the puller thread).
 fn detach_gpu_backend_from_nvdrv(nvdrv_state: &Arc<Mutex<NvDrvState>>) {
@@ -19026,6 +19054,16 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
+    if policies.mode_name(PolicyId::VideoDecode) == "ahead" {
+        booted
+            .nvdrv_state
+            .lock()
+            .map_err(|_| String::from("nvdrv_state mutex poisoned while attaching video"))?
+            .set_video_frame_sink(Arc::new(VideoMemory {
+                host: Arc::clone(host),
+                one_view: Mutex::new(()),
+            }));
+    }
     attach_session_to_live_input(
         opts.live_input.as_ref(),
         present_handle.as_ref(),
@@ -20976,6 +21014,12 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             "only cpu_backend=dynarmic-base and dynarmic-fast run on several cores",
         );
     }
+    if policies.mode_name(PolicyId::CpuThreading) != "multicore" {
+        let _ = policies.downgrade_to_exact(
+            PolicyId::VideoDecode,
+            "only cpu_threading=multicore tells the guest of a picture between its calls",
+        );
+    }
     if policies.cpu_cold_code_mode() == CpuColdCodeMode::Interpret
         && let Some(reason) = why_cold_code_is_translated(args, policies)
     {
@@ -21021,6 +21065,7 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::GpuFrontBack
             | PolicyId::GpuDataImage
             | PolicyId::ListIndirect
+            | PolicyId::VideoDecode
             | PolicyId::UngatedInlineWrites => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
             PolicyId::CpuAccuracy => {
@@ -25028,11 +25073,12 @@ fn open_run_session_log(
     let host_sys = viberden_host_mem::probe_host_system_info();
     writer.write_config_line(&format_host_system_log_line(&host_sys))?;
     writer.write_config_line(&format!(
-        "[Video] native_decoder={} version={} execution=synchronous",
+        "[Video] native_decoder={} version={} execution={}",
         viberden_video_dec::BACKEND,
         viberden_video_dec::backend_version()
             .as_deref()
-            .unwrap_or("unavailable")
+            .unwrap_or("unavailable"),
+        resolved.policies.mode_name(PolicyId::VideoDecode)
     ))?;
     let (audio_kind, audio_dev, audio_note, audio_vol, audio_muted) = ctx.audio_backend;
     let mut audio_line =

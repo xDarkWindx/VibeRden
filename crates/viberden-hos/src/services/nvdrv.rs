@@ -27,6 +27,7 @@ use crate::ipc::{
     MAX_BUFFER_COPY_BYTES_TOTAL, OutObject, ServiceCmdMeta, ServiceCmdStatus, ServiceHandler,
 };
 use crate::result::ResultCode;
+use crate::services::graphics_supervisor::VideoFrameSink;
 use crate::services::nvdec::{
     FailClosedNvdecSink, FailClosedVicSink, NullNvdecMemory, NvdecCodecId, NvdecDecodeRequest,
     NvdecError, NvdecMemoryAccess, NvdecVideoSink, VicExecuteRequest, VicVideoSink, nvdec_method,
@@ -2903,6 +2904,8 @@ pub trait NvGpuChannelBackend: Send {
 pub struct NvDrvState {
     pub(crate) native_waits: Vec<(KernelObjectHandle, u32, u64, bool)>,
     pub(crate) video_backend: Arc<dyn viberden_video_core::backend::VideoBackend>,
+    /// Present: native decoders work beside the guest's calls (`video_decode=ahead`).
+    video_frame_sink: Option<Arc<dyn VideoFrameSink>>,
     /// Guest syncpoint cache bound by `IGraphicsSupervisor::BindSyncpointMemory`.
     pub(crate) syncpoint_cache: Option<crate::services::graphics_supervisor::SyncpointCacheBinding>,
     next_fd: i32,
@@ -2987,6 +2990,16 @@ impl NvDrvState {
         }
     }
 
+    /// Lets the decoders of `INativeVideoCodec` opened from now on work beside the calls of the
+    /// guest and write their pictures through `sink`.
+    pub fn set_video_frame_sink(&mut self, sink: Arc<dyn VideoFrameSink>) {
+        self.video_frame_sink = Some(sink);
+    }
+
+    pub(crate) fn video_frame_sink(&self) -> Option<Arc<dyn VideoFrameSink>> {
+        self.video_frame_sink.clone()
+    }
+
     /// Creates a deterministic fresh [`NvDrvState`] with zero open file descriptors.
     #[must_use]
     pub fn new() -> Self {
@@ -2994,6 +3007,7 @@ impl NvDrvState {
         Self {
             native_waits: Vec::new(),
             video_backend: Arc::new(viberden_video_core::backend::NoBackend),
+            video_frame_sink: None,
             syncpoint_cache: None,
             next_fd: 1,
             next_tsg_id: 1,

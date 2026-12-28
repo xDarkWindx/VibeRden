@@ -1375,6 +1375,7 @@ mod tests {
         let packet = encode_vrsh(viberden_gpu_vk::ShaderBuildSnapshot {
             building: 3,
             built: 0x1_0000_0002,
+            reused: 7,
         });
         assert_eq!(&packet[..16], b"VRSH\x03\0\0\0\x02\0\0\0\x01\0\0\0");
         assert!(packet[16..].iter().all(|b| *b == 0));
@@ -2541,6 +2542,7 @@ mod tests {
         let builds = viberden_gpu_vk::ShaderBuildSnapshot {
             building: 1,
             built: 9,
+            reused: 0,
         };
         assert!(writer.send_rate(rate));
         assert!(writer.send_shader_builds(builds));

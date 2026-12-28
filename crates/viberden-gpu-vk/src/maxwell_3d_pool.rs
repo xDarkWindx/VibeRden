@@ -46,6 +46,7 @@ pub const DEFAULT_MAX_COMPILED_PIPELINES: usize = 16_384;
 pub struct ShaderBuildCounters {
     building: AtomicU32,
     built: AtomicU64,
+    reused: AtomicU64,
 }
 
 /// One reading of [`ShaderBuildCounters`].
@@ -55,6 +56,8 @@ pub struct ShaderBuildSnapshot {
     pub building: u32,
     /// Pipelines whose build ended, with or without a pipeline.
     pub built: u64,
+    /// Pipelines that the driver had in its cache, so nothing was built.
+    pub reused: u64,
 }
 
 impl ShaderBuildCounters {
@@ -64,23 +67,43 @@ impl ShaderBuildCounters {
         ShaderBuildSnapshot {
             building: self.building.load(Ordering::Relaxed),
             built: self.built.load(Ordering::Relaxed),
+            reused: self.reused.load(Ordering::Relaxed),
         }
     }
 
     /// Counts one build until the returned ticket drops, on every path out of the build.
     pub(crate) fn start(self: &Arc<Self>) -> ShaderBuildTicket {
         self.building.fetch_add(1, Ordering::Relaxed);
-        ShaderBuildTicket(Arc::clone(self))
+        ShaderBuildTicket {
+            counters: Arc::clone(self),
+            reused: false,
+        }
     }
 }
 
 /// Keeps one build counted as running.
-pub(crate) struct ShaderBuildTicket(Arc<ShaderBuildCounters>);
+pub(crate) struct ShaderBuildTicket {
+    counters: Arc<ShaderBuildCounters>,
+    reused: bool,
+}
+
+impl ShaderBuildTicket {
+    /// The build is over. `from_cache`: the driver had the pipeline, and built nothing.
+    pub(crate) fn finish(mut self, from_cache: bool) {
+        self.reused = from_cache;
+    }
+}
 
 impl Drop for ShaderBuildTicket {
     fn drop(&mut self) {
-        self.0.building.fetch_sub(1, Ordering::Relaxed);
-        self.0.built.fetch_add(1, Ordering::Relaxed);
+        let counters = &self.counters;
+        counters.building.fetch_sub(1, Ordering::Relaxed);
+        let ended = if self.reused {
+            &counters.reused
+        } else {
+            &counters.built
+        };
+        ended.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -180,11 +203,15 @@ enum CacheEntry {
     },
 }
 
+fn came_from_cache(compiled: &Res<Maxwell3dVkPipeline>) -> bool {
+    compiled.as_ref().is_ok_and(|pipeline| pipeline.from_cache)
+}
+
 struct CompileJob {
     key: Maxwell3dPipelineKey,
     req: PipelineCompileRequest,
     slot: Arc<InFlightSlot>,
-    _building: ShaderBuildTicket,
+    building: ShaderBuildTicket,
 }
 
 struct QueueState {
@@ -383,6 +410,7 @@ impl PoolShared {
                     xfb: None,
                 },
             );
+            job.building.finish(came_from_cache(&compiled));
             let _ = self.finish_slot(&job.key, &job.slot, compiled, true);
         }
     }
@@ -617,7 +645,7 @@ impl PipelineCompilePool {
                 key,
                 req,
                 slot,
-                _building: self.shared.shader_builds.start(),
+                building: self.shared.shader_builds.start(),
             });
         }
         self.shared.queue_cv.notify_one();
@@ -723,7 +751,7 @@ impl PipelineCompilePool {
                 slot.wait()
             }
             Lookup::Compile(slot) => {
-                let _building = self.shared.shader_builds.start();
+                let building = self.shared.shader_builds.start();
                 let compiled = compile_maxwell_pipeline_unlocked(
                     &self.shared.dev,
                     self.shared.vk_pipeline_cache,
@@ -749,6 +777,7 @@ impl PipelineCompilePool {
                         xfb,
                     },
                 );
+                building.finish(came_from_cache(&compiled));
                 self.shared.finish_slot(&key, &slot, compiled, false)
             }
         }
@@ -820,8 +849,26 @@ mod tests {
 
     use super::{
         CacheState, DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, Maxwell3dVkPipeline,
-        is_prefetch_queue_full,
+        ShaderBuildCounters, ShaderBuildSnapshot, is_prefetch_queue_full,
     };
+
+    #[test]
+    fn a_pipeline_from_the_cache_of_the_driver_is_not_one_that_was_built() {
+        let counters = Arc::<ShaderBuildCounters>::default();
+        let building = counters.start();
+        let reusing = counters.start();
+        let failing = counters.start();
+        assert_eq!(counters.snapshot().building, 3);
+        building.finish(false);
+        reusing.finish(true);
+        drop(failing);
+        let ended = ShaderBuildSnapshot {
+            building: 0,
+            built: 2,
+            reused: 1,
+        };
+        assert_eq!(counters.snapshot(), ended);
+    }
 
     #[test]
     fn prefetch_queue_full_boundary_checks() {
@@ -852,6 +899,7 @@ mod tests {
             tex2d_bindings: Vec::new(),
             storage_image_bindings: Vec::new(),
             reads_instance_id: false,
+            from_cache: false,
         });
         let held = Arc::clone(&dummy);
         st.retired.push(dummy);

@@ -108,9 +108,10 @@ pub use pipeline::{
     Maxwell3dVkPipeline, PipelineCompileRequest,
 };
 pub(crate) use pipeline::{
-    CompilePipelineInputs, blend_state_uses_dual_source, compile_maxwell_pipeline_unlocked,
-    compute_pipeline_key_with_depth_policy, compute_pipeline_key_with_depth_policy_and_digests,
-    translate_config_for_rts, with_pretranslated_draw_stages,
+    CompilePipelineInputs, blend_state_uses_dual_source, came_from_cache,
+    compile_maxwell_pipeline_unlocked, compute_pipeline_key_with_depth_policy,
+    compute_pipeline_key_with_depth_policy_and_digests, translate_config_for_rts,
+    with_pretranslated_draw_stages,
 };
 use pipeline_cache_saver::PipelineCacheSaver;
 pub use pipeline_disk_cache::{

@@ -245,7 +245,7 @@ impl Maxwell3dVkSession {
                 (entry.set_layout, entry.pipeline_layout, entry.pipeline)
             } else {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let _building = self.shader_builds.start();
+                let building = self.shader_builds.start();
                 let created = create_compute_pipeline(
                     ctx,
                     &req.spirv,
@@ -253,6 +253,7 @@ impl Maxwell3dVkSession {
                     req.uses_bindless_heap,
                     self.vk_pipeline_cache,
                 )?;
+                building.finish(created.from_cache);
                 let out = (
                     created.set_layout,
                     created.pipeline_layout,

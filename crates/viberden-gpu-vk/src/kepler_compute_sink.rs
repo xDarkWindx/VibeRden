@@ -38,8 +38,8 @@ use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context::{ValidationReport, VkHeadlessConfig, VkHeadlessContext};
 use crate::maxwell_3d::{
-    GuestLevel, Maxwell3dDeviceLimits, MipChainSlice, validate_shared_ssbo_group_bounds,
-    validate_spirv_subgroup_caps,
+    GuestLevel, Maxwell3dDeviceLimits, MipChainSlice, came_from_cache,
+    validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps,
 };
 #[cfg(test)]
 use crate::maxwell_3d_sink::fetch_maxwell_sass_bundles;
@@ -2437,6 +2437,8 @@ pub(crate) struct CachedComputePipeline {
     pub(crate) heap_set_layout: Option<vk::DescriptorSetLayout>,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) pipeline: vk::Pipeline,
+    /// The driver had it in its cache and built nothing.
+    pub(crate) from_cache: bool,
 }
 
 impl CachedComputePipeline {
@@ -3152,10 +3154,15 @@ pub(crate) fn create_compute_pipeline(
     if force_wave32 {
         stage = stage.push_next(&mut req_sg_info);
     }
+    let mut feedback = vk::PipelineCreationFeedback::default();
+    let mut told =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
     let cp_info = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
-        .layout(pipeline_layout);
-    // SAFETY: `dev`, `module`, `pipeline_layout`, and `req_sg_info` (when chained) live across the call.
+        .layout(pipeline_layout)
+        .push_next(&mut told);
+    // SAFETY: `dev`, `module`, `pipeline_layout`, `told`, and `req_sg_info` (when chained) live
+    // across the call.
     let create_res = unsafe { dev.create_compute_pipelines(pipeline_cache, &[cp_info], None) };
     // SAFETY: Shader module is no longer needed after `vkCreateComputePipelines` returns.
     unsafe { dev.destroy_shader_module(module, None) };
@@ -3175,6 +3182,7 @@ pub(crate) fn create_compute_pipeline(
                 heap_set_layout,
                 pipeline_layout,
                 pipeline,
+                from_cache: came_from_cache(feedback),
             })
         }
         Err((_, e)) => {

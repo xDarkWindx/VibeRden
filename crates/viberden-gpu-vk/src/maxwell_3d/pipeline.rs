@@ -112,6 +112,10 @@ pub struct PipelineCompileRequest {
 }
 
 /// Compiled Vulkan graphics pipeline + layouts + merged descriptor set 0 resource specs.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a fact of its own about how the pipeline was made"
+)]
 pub struct Maxwell3dVkPipeline {
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) pipeline_layout: vk::PipelineLayout,
@@ -127,6 +131,8 @@ pub struct Maxwell3dVkPipeline {
     /// The vertex stage reads the instance ID, so each draw pushes its
     /// [`DRAW_INSTANCE_OFFSET_PUSH_CONSTANT`].
     pub(crate) reads_instance_id: bool,
+    /// The driver had it in its cache and built nothing.
+    pub(crate) from_cache: bool,
     /// Drawn with `vkCmdDrawMeshTasksEXT`: the vertex count is the number of workgroups.
     pub(crate) is_mesh: bool,
 }
@@ -1175,7 +1181,7 @@ fn create_modules_and_build_pipeline(
     vk_formats: &[vk::Format],
     depth_vk_format: vk::Format,
     inputs: &CompilePipelineInputs<'_>,
-) -> Res<vk::Pipeline> {
+) -> Res<(vk::Pipeline, bool)> {
     let mut created = Vec::with_capacity(5);
     let mut create_stage = |words: &[u32]| -> Res<vk::ShaderModule> {
         let m = create_shader_module(dev, words)?;
@@ -1699,7 +1705,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         }
     };
 
-    let pipeline = create_modules_and_build_pipeline(
+    let (pipeline, from_cache) = create_modules_and_build_pipeline(
         dev,
         vk_pipeline_cache,
         pipeline_layout,
@@ -1721,6 +1727,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         tex2d_bindings: merged.tex2d,
         storage_image_bindings: merged.storage_img,
         reads_instance_id,
+        from_cache,
         is_mesh,
     })
 }
@@ -1766,7 +1773,7 @@ fn build_graphics_pipeline(
     rasterizer_state: &RasterizerState,
     sample_count: Maxwell3dSampleCount,
     mesh_subgroup_size_32: bool,
-) -> Res<vk::Pipeline> {
+) -> Res<(vk::Pipeline, bool)> {
     let (vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod) = mods;
     let is_mesh = matches!(topology, Maxwell3dTopology::MeshGroups { .. });
     // A mesh warp has 32 lanes and its lane exchanges name lanes by number, so the host subgroup has
@@ -1899,6 +1906,9 @@ fn build_graphics_pipeline(
         .stencil_attachment_format(depth_vk_format);
     let tess_state = vk::PipelineTessellationStateCreateInfo::default()
         .patch_control_points(rasterizer_state.patch_control_points);
+    let mut feedback = vk::PipelineCreationFeedback::default();
+    let mut told =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
     let mut gp = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .viewport_state(&vp)
@@ -1908,7 +1918,8 @@ fn build_graphics_pipeline(
         .color_blend_state(&cb)
         .dynamic_state(&ds)
         .layout(layout)
-        .push_next(&mut rendering);
+        .push_next(&mut rendering)
+        .push_next(&mut told);
     if !is_mesh {
         gp = gp.vertex_input_state(&vi).input_assembly_state(&ia);
     }
@@ -1921,12 +1932,22 @@ fn build_graphics_pipeline(
         dev.create_graphics_pipelines(vk_pipeline_cache, std::slice::from_ref(&gp), None)
     }
     .map_err(|(_, e)| vk_err("vkCreateGraphicsPipelines", e))?;
-    pipes.first().copied().ok_or_else(|| {
+    let pipe = pipes.first().copied().ok_or_else(|| {
         vk_err(
             "vkCreateGraphicsPipelines",
             vk::Result::ERROR_INITIALIZATION_FAILED,
         )
-    })
+    })?;
+    Ok((pipe, came_from_cache(feedback)))
+}
+
+/// Whether the driver took a pipeline from the cache it was given. One that does not tell counts
+/// as built.
+pub(crate) fn came_from_cache(feedback: vk::PipelineCreationFeedback) -> bool {
+    feedback.flags.contains(
+        vk::PipelineCreationFeedbackFlags::VALID
+            | vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT,
+    )
 }
 
 pub(super) fn create_vk_pipeline_cache(

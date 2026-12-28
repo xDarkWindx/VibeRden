@@ -208,6 +208,7 @@ fn a_mesh_draw_with_more_workgroups_than_the_device_starts_is_refused() {
         tex2d_bindings: Vec::new(),
         storage_image_bindings: Vec::new(),
         reads_instance_id: false,
+        from_cache: false,
     };
     let draw = |vertex_count| DrawKind::Arrays {
         indirect_slot: None,

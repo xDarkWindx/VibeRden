@@ -1214,7 +1214,9 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   3. A época de uma página aberta pode ser mais nova no espelho que no ledger. O ledger a adota ao sincronizar, e ela
      nunca volta: dos dois números, fica o maior.
   4. As escritas sem trava têm o próprio par `begun`/`settled`, porque uma pode acabar no meio de outra. Os leitores veem
-     as somas, e somas iguais (lendo `settled` antes de `begun`) provam que cada par está igual.
+     as somas, e somas iguais (lendo `settled` antes de `begun`) provam que cada par está igual. O par fecha antes de a
+     contagem baixar.
+  5. Um lote com mais de `64 KiB` (`MAX_UNGATED_BYTES`) vai pela trava: quem fecha uma página nunca espera uma cópia longa.
 
   O modo exato é a chave desligada. `mem_diag` mostra `inline_ungated` e `inline_gated`. Sem descarte do `CpuWriteLog`,
   toda escrita vai pela trava, que é quem dá a ordem do log.

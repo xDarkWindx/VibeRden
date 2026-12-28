@@ -6,8 +6,8 @@ Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual
 
 Atualizado: 2026-12-27 · `dev`: `cargo xtask check` GREEN no Windows com a RX 9070 XT em `f31857f7`: `3576` testes em
 `57` suítes, com tela virtual ParsecVDD. Ainda não rodaram neste lote: a porta NVIDIA e a biblioteca de Switch 1 inteira.
-`perf/ocarina-60fps` (desempenho do Switch 2) está à frente da `dev` e com o passo de clippy do check vermelho: só entra
-na `dev` depois de pago.
+A campanha de desempenho do Switch 2 e os experimentos dela estão todos na `dev`; o que cada um ainda deve está em
+[tasks/switch2-60fps.md](tasks/switch2-60fps.md).
 
 ---
 
@@ -72,8 +72,8 @@ por `35 mil` operações: `40–42 ms` ocupado, `~6 ms` preso no pouso de imagem
    `1,2 M` de vezes por segundo (leituras pelo caminho lento) e a seguram `20%` do tempo.
 4. Cbufs por draw (`5,1 ms`) e `write_inline_cbuf_batch` (`2,7 ms` fora a trava); depois `worker` (`~16 ms` de CPU, draws
    `11 ms`) e `Image` (`~16 ms`, draws `12,7 ms`).
-5. `list_indirect` (listas de comandos escritas pela placa, architecture §5): desligado, porque a folhagem pisca depois de
-   ~10 s.
+5. `list_indirect` (listas de comandos escritas pela placa, architecture §5): desligado, porque estraga a folhagem (some e
+   volta, ou caules e galhos saem brancos) e rende só `~0,5 FPS`.
 
 **Próximas ideias para o Switch 1 (hipóteses):** lista de blocos traduzidos guardada entre partidas (`PrecompileShared` já
 existe na biblioteca rápida); ler o código do guest em pedaços na tradução; submissões de Host1x fora da trava do kernel;
@@ -147,7 +147,7 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Jogo | Cena de referência | Âncora | Meta inicial |
 | --- | --- | --- | --- |
 | **Pokopia** (`0400A3A01EE4C000`) | Cena leve (primeiro alvo NX2) | A fixar após abrir em `exact` | 60 FPS estáveis, imagem certa |
-| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `20,0 FPS` (`N=2`: `19,87/20,05`; `1% low` `14–15`; a base fez `19,2` na mesma sessão e `20,2` em outra) com `gpu_threading=split`, `image_alias=gpu`, `gpu_front_back=on`, `gpu_data_image=on`, `list_indirect=on` e os mods do Vibeden (`Max Resolution` ligado), contra `59,4` do Vibeden na mesma máquina; os `25,1 FPS` anteriores eram com `Max Resolution` desligado só no VibeRden. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
+| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `20,6 FPS` (`N=2`: `20,42/20,85`; `1% low` `14–15,5`) com `ungated_inline_writes=on`, `19,4` sem (`19,23/19,62`), e `gpu_threading=split`, `image_alias=gpu`, `gpu_front_back=on`, `gpu_data_image=on`, `list_indirect=on` e os mods do Vibeden (`Max Resolution` ligado), contra `59,4` do Vibeden na mesma máquina; os `25,1 FPS` anteriores eram com `Max Resolution` desligado só no VibeRden. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
 | **FE** (`04007EF01F8AE000`) | Praça | `43,8 FPS` (uma rodada) com as mesmas políticas (era `26,5–27,5`; [régua por thread](tasks/switch2-60fps.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; 60 FPS |
 | **Bananza** (`040074A01BF12000`) | Caverna | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
 

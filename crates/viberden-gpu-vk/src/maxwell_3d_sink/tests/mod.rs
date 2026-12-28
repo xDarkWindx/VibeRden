@@ -589,6 +589,8 @@ struct ResidentTestBus {
     counted: std::ops::Range<u64>,
     counted_reads: u64,
     arm_calls: u64,
+    /// Whether nobody may watch memory, so that no window of it is kept.
+    refuses_watches: bool,
     /// What a CPU core stores right before the page is watched, which nobody hears of.
     store_before_watch: Option<(u64, Vec<u8>)>,
     /// Virtual addresses that nobody tells about when they are written.
@@ -623,6 +625,7 @@ impl ResidentTestBus {
             counted: 0..0,
             counted_reads: 0,
             arm_calls: 0,
+            refuses_watches: false,
             store_before_watch: None,
             untold: 0..0,
             page_epochs: std::collections::HashMap::new(),
@@ -950,6 +953,9 @@ impl GpuMemoryBus for ResidentTestBus {
     ) -> Result<Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>, GpuExecError>
     {
         self.arm_calls += 1;
+        if self.refuses_watches {
+            return Ok(None);
+        }
         let watched = gpu_va.get()..gpu_va.get() + len.get();
         if let Some((at, bytes)) = (self.store_before_watch).take_if(|(at, _)| watched.contains(at))
         {

@@ -48,7 +48,7 @@ use super::image_writes::{SharedImageWrites, coalesce_pa_len_ranges, phys_mask_f
 use super::residency::{
     build_fermi2d_resident_key, build_rt_resident_key, is_scattered_rt, is_scattered_zeta,
 };
-use super::ssbos::FetchedDrawSsbos;
+use super::ssbos::{FetchedDrawSsbos, SsboWritebackEntry};
 use super::state::{validate_zeta_capabilities, validate_zeta_matches};
 use super::surface_io::{
     decode_supported_zeta_format, is_full_target_rect, map_zeta_host_depth, resolve_clear_rect,
@@ -506,6 +506,35 @@ impl SplitDataStage {
         bus: &dyn GpuMemoryBus,
     ) {
         self.note_image_writes_with_sig(op_seq, 0, phys_ranges, Some(bus));
+    }
+
+    /// Rule 2 for what the Image stage brings back to guest memory by itself, because no window keeps
+    /// it: these writes have no record among the dirty buffers and no target that tells of them.
+    fn note_brought_back(
+        &mut self,
+        op_seq: u64,
+        buffers: &[SsboWritebackEntry],
+        captures: &[CaptureTarget],
+        bus: &dyn GpuMemoryBus,
+    ) {
+        let buffers = (buffers.iter())
+            .map(|buffer| (buffer.guest_va, buffer.upload_logical.len() as u64))
+            .filter(|&(_, len)| len > 0);
+        let captures = (captures.iter())
+            .filter(|target| !target.is_kept())
+            .map(|target| (target.address, u64::from(target.size)));
+        let mut phys_ranges = Vec::new();
+        for (at, len) in buffers.chain(captures) {
+            let len = ByteLen::new(len);
+            if let Ok(phys) = self.data.phys_range_cache.resolve_slice(at, len, bus) {
+                phys_ranges.extend_from_slice(phys);
+            } else {
+                self.image_writes.insert_unknown(op_seq);
+            }
+        }
+        if !phys_ranges.is_empty() {
+            self.note_image_writes_with_bus(op_seq, &phys_ranges, bus);
+        }
     }
 
     #[inline]
@@ -1011,6 +1040,8 @@ impl SplitDataStage {
                     self.note_image_writes_with_sig(op_seq, sig, &phys, Some(bus));
                     self.last_draw_target_phys = phys;
                 }
+                let buffers = &op.fetched_ssbos.writebacks;
+                self.note_brought_back(op_seq, buffers, &op.xfb_targets, bus);
                 let mut slot = self
                     .draw_slot_pool
                     .pop()
@@ -1151,6 +1182,7 @@ impl SplitDataStage {
         {
             self.image_writes.insert_unknown(op_seq);
         }
+        self.note_brought_back(op_seq, &prepared.fetched_ssbos.writebacks, &[], bus);
         Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
         Ok(ImageOp(ImageOpInner::ResidentCompute(Box::new(
             ImageComputeOp {

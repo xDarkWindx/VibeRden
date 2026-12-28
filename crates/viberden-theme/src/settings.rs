@@ -814,11 +814,13 @@ impl GuiSettings {
     /// Whether these settings, from a file without [`NAMED_WITH_CHOICES`], are what a build before
     /// it saved for a player who chose nothing or its fast preset.
     fn follows_the_default(&self) -> bool {
-        let is_common = matches!(
-            self.cpu_backend,
-            GuiCpuBackend::Dynarmic | GuiCpuBackend::DynarmicFast
-        ) && self.gpu_residency != GpuResidencyMode::Verify;
-        is_common && (self.perf_policies.is_empty() || self.has_exactly(FAST_PRESET_BEFORE))
+        match (self.cpu_backend, self.gpu_residency) {
+            (GuiCpuBackend::Dynarmic, GpuResidencyMode::Exact) => self.perf_policies.is_empty(),
+            (GuiCpuBackend::DynarmicFast, GpuResidencyMode::Resident) => {
+                self.perf_policies.is_empty() || self.has_exactly(FAST_PRESET_BEFORE)
+            }
+            _ => false,
+        }
     }
 
     /// Resets CPU backend, GPU residency, and all policies to the exact modes.
@@ -1447,6 +1449,9 @@ mod tests {
             ("cpu_backend=interp\ngpu_residency=exact\n", 0),
             ("cpu_backend=verify-base\n", 0),
             ("cpu_backend=dynarmic\ngpu_residency=verify\n", 0),
+            ("cpu_backend=dynarmic\ngpu_residency=resident\n", 0),
+            ("cpu_backend=dynarmic-fast\ngpu_residency=exact\n", 0),
+            (&fast.replace("dynarmic-fast", "dynarmic"), 10),
             (one_core.as_str(), 8),
             (&format!("{fast}policy_storage_speed=card\n"), 11),
             (&fast.replace("=keep", "=by-cause"), 10),

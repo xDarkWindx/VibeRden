@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::num::NonZeroU64;
 
-use crate::experiments::{ACTIVE_EXPERIMENTS, RETIRED_KEY_NAMES};
+use crate::experiments::{RETIRED_KEY_NAMES, find_experiment};
 use crate::spec::{
     ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,
     PolicySpec, ProblemSeverity,
@@ -142,6 +142,82 @@ const GPU_THREADING_SPEC: PolicySpec = PolicySpec {
     ],
     affects_shader_cache: false,
     supports_verify: true,
+};
+
+const GPU_FRONT_BACK_EXACT: PolicyModeSpec = PolicyModeSpec::exact("off");
+const GPU_FRONT_BACK_SPEC: PolicySpec = PolicySpec {
+    name: "gpu_front_back",
+    modes: &[
+        GPU_FRONT_BACK_EXACT,
+        PolicyModeSpec::relaxed(
+            "on",
+            "reads the commands of the game on one thread and runs them on another; needs gpu_threading=split",
+            None,
+            false,
+        ),
+    ],
+    default_mode: "off",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
+const GPU_DATA_IMAGE_EXACT: PolicyModeSpec = PolicyModeSpec::exact("off");
+const GPU_DATA_IMAGE_SPEC: PolicySpec = PolicySpec {
+    name: "gpu_data_image",
+    modes: &[
+        GPU_DATA_IMAGE_EXACT,
+        PolicyModeSpec::relaxed(
+            "on",
+            "prepares the data of draws on one thread and their images on another; needs gpu_front_back=on and gpu_residency=resident",
+            None,
+            false,
+        ),
+    ],
+    default_mode: "off",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
+const LIST_INDIRECT_EXACT: PolicyModeSpec = PolicyModeSpec::exact("off");
+const LIST_INDIRECT_SPEC: PolicySpec = PolicySpec {
+    name: "list_indirect",
+    modes: &[
+        LIST_INDIRECT_EXACT,
+        PolicyModeSpec::relaxed(
+            "on",
+            "lets command lists that the GPU wrote reach draws and dispatches as indirect arguments, without waiting for the GPU; needs gpu_front_back=on",
+            None,
+            false,
+        ),
+    ],
+    default_mode: "off",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
+const UNGATED_INLINE_WRITES_EXACT: PolicyModeSpec = PolicyModeSpec::exact("off");
+const UNGATED_INLINE_WRITES_SPEC: PolicySpec = PolicySpec {
+    name: "ungated_inline_writes",
+    modes: &[
+        UNGATED_INLINE_WRITES_EXACT,
+        PolicyModeSpec::relaxed(
+            "on",
+            "lets inline GPU writes to pages that no cache watches and no producer holds go without the coherence gate; needs gpu_front_back=on",
+            None,
+            false,
+        ),
+    ],
+    default_mode: "off",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
 };
 
 /// Typed modes declared for `PolicyId::ReadTrap` (`docs/architecture.md` §7.2, §10.1).
@@ -1658,6 +1734,14 @@ define_policy_ids! {
     MemoryLayout => (memory_layout, MEMORY_LAYOUT_SPEC, MEMORY_LAYOUT_EXACT),
     /// GPU pipeline threading and differential verification mode (§5.1, §8.1).
     GpuThreading => (gpu_threading, GPU_THREADING_SPEC, GPU_THREADING_EXACT),
+    /// Whether the commands of the game are read and run on two threads (`off | on`, §5.4).
+    GpuFrontBack => (gpu_front_back, GPU_FRONT_BACK_SPEC, GPU_FRONT_BACK_EXACT),
+    /// Whether the data and the images of draws are prepared on two threads (`off | on`, §5.4).
+    GpuDataImage => (gpu_data_image, GPU_DATA_IMAGE_SPEC, GPU_DATA_IMAGE_EXACT),
+    /// Whether lists that the GPU wrote reach draws without a wait (`off | on`).
+    ListIndirect => (list_indirect, LIST_INDIRECT_SPEC, LIST_INDIRECT_EXACT),
+    /// Whether inline GPU writes go without the coherence gate where they can (`off | on`, §7.2).
+    UngatedInlineWrites => (ungated_inline_writes, UNGATED_INLINE_WRITES_SPEC, UNGATED_INLINE_WRITES_EXACT),
     /// GPU read-trap strategy and shadow-map verification (§7.2).
     ReadTrap => (read_trap, READ_TRAP_SPEC, READ_TRAP_EXACT),
     /// Behavior when encountering an unknown shader opcode (§8.3, enters shader cache key).
@@ -2156,6 +2240,12 @@ impl PolicySet {
         )
     }
 
+    /// Whether a policy with the modes `off` and `on` is on.
+    #[must_use]
+    pub fn is_on(&self, id: PolicyId) -> bool {
+        self.mode_name(id) == "on"
+    }
+
     /// Returns `true` when the active experimental key `name` is explicitly enabled (`on`).
     #[must_use]
     pub fn experiment_enabled(&self, name: &str) -> bool {
@@ -2165,7 +2255,7 @@ impl PolicySet {
     /// Disables an active experimental key toward exact behavior and records a safe-downgrade
     /// entry logged in `[Policy] effective:`. Idempotent when `name` is already disabled.
     pub fn disable_experiment(&mut self, name: &str, reason: &str) {
-        if let Some(spec) = ACTIVE_EXPERIMENTS.iter().find(|spec| spec.name == name)
+        if let Some(spec) = find_experiment(name)
             && self.enabled_experiments.remove(spec.name)
         {
             let clean_reason = if reason.trim().is_empty() {
@@ -2434,7 +2524,7 @@ impl PolicySet {
                 continue;
             }
             let Some(id) = PolicyId::from_name(key) else {
-                if let Some(exp) = ACTIVE_EXPERIMENTS.iter().find(|spec| spec.name == key) {
+                if let Some(exp) = find_experiment(key) {
                     if !seen_experiments.insert(exp.name) {
                         problems.push(PolicyProblem {
                             severity: ProblemSeverity::Error,
@@ -3849,40 +3939,36 @@ mod tests {
     }
 
     #[test]
-    fn gpu_front_back_experimental_key_parses_logs_and_downgrades() {
-        let on = PolicySet::resolve(&[], Some("gpu_threading=split,gpu_front_back=on"));
+    fn an_experimental_key_parses_logs_and_downgrades() {
+        let on = PolicySet::resolve(&[], Some("gpu_threading=split,test_probe=on"));
         assert!(on.problems.is_empty(), "{:?}", on.problems);
-        assert!(on.effective.experiment_enabled("gpu_front_back"));
+        assert!(on.effective.experiment_enabled("test_probe"));
         let log = on.effective.format_effective_log();
-        assert!(log.contains("exp:gpu_front_back=on(env)"), "log={log}");
+        assert!(log.contains("exp:test_probe=on(env)"), "log={log}");
         assert!(
             on.effective
                 .format_non_default_summary()
-                .contains("exp:gpu_front_back=on")
+                .contains("exp:test_probe=on")
         );
 
-        let off = PolicySet::resolve(&[], Some("gpu_front_back=off"));
+        let off = PolicySet::resolve(&[], Some("test_probe=off"));
         assert_eq!(off.problems.len(), 0);
-        assert!(!off.effective.experiment_enabled("gpu_front_back"));
-        assert!(
-            !off.effective
-                .format_effective_log()
-                .contains("gpu_front_back")
-        );
+        assert!(!off.effective.experiment_enabled("test_probe"));
+        assert!(!off.effective.format_effective_log().contains("test_probe"));
 
-        let bad = PolicySet::resolve(&[], Some("gpu_front_back=maybe"));
+        let bad = PolicySet::resolve(&[], Some("test_probe=maybe"));
         assert_ne!(bad.problems.len(), 0);
 
-        let dup = PolicySet::resolve(&[], Some("gpu_front_back=on,gpu_front_back=off"));
+        let dup = PolicySet::resolve(&[], Some("test_probe=on,test_probe=off"));
         assert_ne!(dup.problems.len(), 0);
 
         let mut downgraded = on.effective;
-        downgraded.disable_experiment("gpu_front_back", "record_trace requires exact");
-        assert!(!downgraded.experiment_enabled("gpu_front_back"));
+        downgraded.disable_experiment("test_probe", "record_trace requires exact");
+        assert!(!downgraded.experiment_enabled("test_probe"));
         let dg_log = downgraded.format_effective_log();
         assert!(
             dg_log.contains(
-                "[Policy] safe_downgrade: exp:gpu_front_back=off: record_trace requires exact"
+                "[Policy] safe_downgrade: exp:test_probe=off: record_trace requires exact"
             ),
             "dg_log={dg_log}"
         );

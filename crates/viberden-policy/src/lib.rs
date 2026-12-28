@@ -11,8 +11,7 @@ pub mod registry;
 pub mod spec;
 
 pub use experiments::{
-    ACTIVE_EXPERIMENTS, CalendarDate, EXP_GPU_DATA_IMAGE, EXP_GPU_FRONT_BACK, EXP_LIST_INDIRECT,
-    EXP_UNGATED_INLINE_WRITES, ExperimentalKeySpec, RETIRED_KEY_NAMES, is_valid_key_token,
+    ACTIVE_EXPERIMENTS, CalendarDate, ExperimentalKeySpec, RETIRED_KEY_NAMES, is_valid_key_token,
     validate_experiments,
 };
 pub use frame_trace::{

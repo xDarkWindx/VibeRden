@@ -13680,13 +13680,12 @@ fn attach_maxwell_gpu_backend_with_options(
     };
     backend.published_syncpoints = Some(published_syncpoints);
     let split_puller = policies.mode_name(viberden_policy::PolicyId::GpuThreading) == "split";
-    let front_back_split =
-        split_puller && policies.experiment_enabled(viberden_policy::EXP_GPU_FRONT_BACK);
+    let front_back_split = split_puller && policies.is_on(PolicyId::GpuFrontBack);
     let boxed: Box<dyn NvGpuChannelBackend> = if front_back_split {
         backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
-        backend.carries_lists = policies.experiment_enabled(viberden_policy::EXP_LIST_INDIRECT);
-        backend.data_image_split = policies.experiment_enabled(viberden_policy::EXP_GPU_DATA_IMAGE);
-        let ungated = policies.experiment_enabled(viberden_policy::EXP_UNGATED_INLINE_WRITES);
+        backend.carries_lists = policies.is_on(PolicyId::ListIndirect);
+        backend.data_image_split = policies.is_on(PolicyId::GpuDataImage);
+        let ungated = policies.is_on(PolicyId::UngatedInlineWrites);
         for host in &hosts_for_drain {
             host.set_ungated_inline_writes(ungated);
         }
@@ -18930,10 +18929,9 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     ));
     let raw_cores = make_cores(platform_facts, core_count)?;
     let mut core_pairs = Vec::with_capacity(usize::from(core_count));
-    let guest_cpu_mask = HostThreadPlacement::current_host_for_split(
-        policies.experiment_enabled(viberden_policy::EXP_GPU_DATA_IMAGE),
-    )
-    .guest_cpu_pool;
+    let guest_cpu_mask =
+        HostThreadPlacement::current_host_for_split(policies.is_on(PolicyId::GpuDataImage))
+            .guest_cpu_pool;
     for (idx, core) in raw_cores.into_iter().enumerate() {
         let core_id = u8::try_from(idx).unwrap_or(0);
         let env = HostMultiCoreCpuEnv::new(
@@ -20798,30 +20796,30 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             PolicyId::GpuThreading,
             "record_trace requires synchronous exact GPU execution",
         );
-        policies.disable_experiment(
-            viberden_policy::EXP_GPU_FRONT_BACK,
+        let _ = policies.downgrade_to_exact(
+            PolicyId::GpuFrontBack,
             "record_trace requires synchronous exact GPU execution",
         );
     }
     if policies.mode_name(PolicyId::GpuThreading) != "split"
-        || !policies.experiment_enabled(viberden_policy::EXP_GPU_FRONT_BACK)
+        || !policies.is_on(PolicyId::GpuFrontBack)
     {
-        policies.disable_experiment(
-            viberden_policy::EXP_LIST_INDIRECT,
+        let _ = policies.downgrade_to_exact(
+            PolicyId::ListIndirect,
             "only gpu_threading=split,gpu_front_back=on carries lists",
         );
-        policies.disable_experiment(
-            viberden_policy::EXP_UNGATED_INLINE_WRITES,
+        let _ = policies.downgrade_to_exact(
+            PolicyId::UngatedInlineWrites,
             "only gpu_threading=split,gpu_front_back=on has a stage that waits for the gate",
         );
     }
     if args.log.record_trace.is_some()
         || policies.mode_name(PolicyId::GpuThreading) != "split"
-        || !policies.experiment_enabled(viberden_policy::EXP_GPU_FRONT_BACK)
+        || !policies.is_on(PolicyId::GpuFrontBack)
         || policies.mode_name(PolicyId::GpuResidency) != "resident"
     {
-        policies.disable_experiment(
-            viberden_policy::EXP_GPU_DATA_IMAGE,
+        let _ = policies.downgrade_to_exact(
+            PolicyId::GpuDataImage,
             "requires gpu_threading=split,gpu_front_back=on,gpu_residency=resident without record_trace",
         );
     }
@@ -20867,7 +20865,11 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::ImageAlias
             | PolicyId::ImageToBuffer
             | PolicyId::GpuPointerRead
-            | PolicyId::HeapTextureRead => true,
+            | PolicyId::HeapTextureRead
+            | PolicyId::GpuFrontBack
+            | PolicyId::GpuDataImage
+            | PolicyId::ListIndirect
+            | PolicyId::UngatedInlineWrites => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
             PolicyId::CpuAccuracy => {
                 matches!(selected, "exact" | "fast")
@@ -44516,7 +44518,7 @@ mod tests {
         assert!(
             !resolved
                 .policies
-                .experiment_enabled(viberden_policy::EXP_GPU_FRONT_BACK)
+                .is_on(viberden_policy::PolicyId::GpuFrontBack)
         );
         let log = resolved.policies.format_effective_log();
         assert!(
@@ -44554,10 +44556,10 @@ mod tests {
         ] {
             let resolved = super::resolve_run_config(&run_args, Ok(Some(String::from(chosen))));
             let policies = resolved.unwrap().policies;
-            let on = policies.experiment_enabled(viberden_policy::EXP_LIST_INDIRECT);
+            let on = policies.is_on(viberden_policy::PolicyId::ListIndirect);
             assert_eq!(on, carries, "{chosen}");
             let log = policies.format_effective_log();
-            let is_told = log.contains("safe_downgrade: exp:list_indirect=off");
+            let is_told = log.contains("safe_downgrade: list_indirect=off");
             assert_eq!(
                 is_told,
                 chosen.contains("list_indirect") && !carries,

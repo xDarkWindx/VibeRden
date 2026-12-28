@@ -36,6 +36,7 @@ use super::worker::{
     DRAW_REQ_BATCH_XFER, DrawReqPool, PendingAsyncMsgs, PreambleArcPool, WorkerHandle, WorkerMsg,
     WorkerResidentDrawReq, WorkerSsboSlice, WorkerState, ZPassMsg,
 };
+use super::zpass_reports::ZPassReports;
 use super::{
     ValidatedSurface, VkMaxwell3dSinkConfig, stage_memory, vk_err_to_exec_err, written_ssbos,
 };
@@ -95,6 +96,7 @@ pub(super) struct RecycledComputeScratch {
     reason = "each bool is an independent image-stage residency or capability flag"
 )]
 pub(super) struct ImageStage {
+    pub(super) zpass_reports: ZPassReports,
     pub(super) rdc_capture: Option<Arc<RdcCapture>>,
     pub(super) worker_thread_init: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) config: VkMaxwell3dSinkConfig,

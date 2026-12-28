@@ -11,25 +11,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+use viberden_gpu_core::KeplerComputeDispatchSnapshot;
 use viberden_gpu_core::maxwell::list_indirect::ListSlotTable;
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, NativeRootTables,
-};
-use viberden_gpu_core::{
-    KeplerComputeDispatchSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::{
     ShaderCacheKey, ShaderStage, SsboBinding, Texture2dBinding, TranslateConfig,
 };
-use viberden_types::{ByteLen, GpuVAddr, WorkSeq};
+use viberden_types::WorkSeq;
 
 use super::by_draw_state::ByDrawState;
 use super::captures::CaptureTarget;
 use super::cbufs::{CbufReadCache, fetch_compute_cbufs_cached_into};
 use super::compute_ssbos::{DispatchSsbos, SsboLookup, WrittenWindow};
-use super::dirty_ssbo::{DirtySsboIndex, DirtySsboSpanPair, ssbo_producer_id};
+use super::dirty_ssbo::{DirtySsboIndex, DirtySsboSpanPair};
 use super::draw::LastDrawShadersCache;
 use super::exact_draw::ValidatedDrawContext;
 use super::geometry::{
@@ -53,13 +51,12 @@ use super::worker::{
     ActiveSessionKey, CachedDrawPreamblePayload, CachedShaderTranslation, CbufData,
     LastDrawPreambleCache, OptionalDrawStages, PreambleArcPool, WorkerDrawKind,
 };
-use super::written_ssbos::{WrittenRange, add_written_range_bounded, others};
-use super::zpass_reports::{PAGE_BYTES, ZPassReports};
+use super::written_ssbos::{WrittenRange, add_written_range_bounded};
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSinkConfig};
 use crate::kepler_compute_sink::{FetchedComputeSsbos, ResidentComputeShader, VkKeplerComputeSink};
 use crate::maxwell_3d::{
     EarlyCopy, MaxIndexScan, Maxwell3dVertexLayout, ResidentSsboUpdate, SCRATCH_SSBO_CONTENT_ID,
-    Vk3dPerfAtomics, ZPassReportTarget,
+    Vk3dPerfAtomics,
 };
 use crate::maxwell_3d_state::{BlendState, DepthState, ListRestart};
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
@@ -107,8 +104,6 @@ pub(super) struct DataStage {
     pub(super) dirty_surfaces: Arc<DirtySurfaceIndex>,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     pub(super) eager_ssbo_written_in_submit: Arc<AtomicBool>,
-    /// Bumped by `ImageStage` whenever a surface `mark_written` overlaps an active dirty SSBO/report page.
-    pub(super) dirty_ssbo_surface_overlap_gen: Arc<AtomicU64>,
     pub(super) phys_range_cache: PhysRangeCache,
     pub(super) perf: Arc<Vk3dPerfAtomics>,
     pub(super) preamble_arc_pool: PreambleArcPool,
@@ -146,7 +141,6 @@ pub(super) struct DataStage {
     pub(super) caches_used_since_sync: bool,
     pub(super) scratch_tex_handles_vs: Vec<(u32, u32)>,
     pub(super) scratch_tex_handles_fs: Vec<(u32, u32)>,
-    pub(super) zpass_reports: ZPassReports,
     pub(super) list_slots: Arc<ListSlotTable>,
 }
 
@@ -289,15 +283,6 @@ pub(super) struct PreparedComputeData {
     pub(super) early_copies: Vec<EarlyCopy>,
     pub(super) probed_bytes: u64,
     pub(super) timers_enabled: bool,
-}
-
-/// Result of Data-phase preparation for a Maxwell 3D query/counter report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PreparedZPassReport {
-    /// Registered in `DirtySsboIndex` and `HostMemory`; Image phase only sends `ZPassMsg::Report`.
-    Deferred(Maxwell3dReportValue, ZPassReportTarget),
-    /// Must be written synchronously by the Image phase (`Known` write or `ZPassMsg::Read`).
-    Immediate,
 }
 
 impl DataStage {
@@ -994,172 +979,6 @@ impl DataStage {
             probed_bytes,
             timers_enabled,
         })
-    }
-
-    /// Runs the Data phase of a Maxwell 3D query/counter report: decides deferral, assigns
-    /// `WorkSeq`, inserts into `DirtySsboIndex`, and marks/advances `HostMemory` producer ranges.
-    /// Does not send any `WorkerMsg`.
-    pub(super) fn prepare_zpass_report(
-        &mut self,
-        report: &Maxwell3dReportWrite,
-        bus: &mut dyn GpuMemoryBus,
-    ) -> Result<PreparedZPassReport, GpuExecError> {
-        self.prepare_zpass_report_at(report, 0, bus)
-    }
-
-    pub(super) fn prepare_zpass_report_at(
-        &mut self,
-        report: &Maxwell3dReportWrite,
-        op_seq: u64,
-        bus: &mut dyn GpuMemoryBus,
-    ) -> Result<PreparedZPassReport, GpuExecError> {
-        if self.config.residency_mode != GpuResidencyMode::Resident {
-            return Ok(PreparedZPassReport::Immediate);
-        }
-        let addr = report.addr.get();
-        let start = addr % PAGE_BYTES;
-        let page_va = addr.saturating_sub(start);
-        let end = start.saturating_add(u64::from(report.byte_len));
-        if end > PAGE_BYTES {
-            return Ok(PreparedZPassReport::Immediate);
-        }
-        let ep = bus.bus_epoch_snapshot(false);
-        let gmmu_gen = ep.gmmu_raw;
-        let host_epoch = ep.host_raw;
-        let cur_dirty_surf_gen = self.dirty_surfaces.generation();
-        let (frame, page, verified_surf_gen) = if let Some((cached_frame, cached_page, surf_gen)) =
-            self.zpass_reports
-                .lookup_cached_page(page_va, gmmu_gen, host_epoch)
-        {
-            (cached_frame, cached_page, surf_gen)
-        } else {
-            let phys = self.phys_range_cache.resolve_slice(
-                GpuVAddr::new(page_va),
-                ByteLen::new(PAGE_BYTES),
-                &*bus,
-            )?;
-            let &[(frame, PAGE_BYTES)] = phys else {
-                return Ok(PreparedZPassReport::Immediate);
-            };
-            let page = match report.value {
-                Maxwell3dReportValue::ZPass(_) => self.zpass_reports.page_id((page_va, frame)),
-                // Only waits when the page does: writing it at once would make this thread wait for
-                // the draws that the reports beside it count.
-                Maxwell3dReportValue::Known(_) => {
-                    self.zpass_reports.known_page_id((page_va, frame))
-                }
-            };
-            let Some(page) = page else {
-                return Ok(PreparedZPassReport::Immediate);
-            };
-            self.zpass_reports.store_cached_page(
-                page_va,
-                frame,
-                page,
-                gmmu_gen,
-                host_epoch,
-                u64::MAX,
-            );
-            (frame, page, u64::MAX)
-        };
-        let must_be_there = matches!(report.value, Maxwell3dReportValue::Known(_));
-        // Bytes the GPU wrote there before the report must reach memory first.
-        if verified_surf_gen != cur_dirty_surf_gen {
-            if self.dirty_surfaces.overlaps(&[(frame, PAGE_BYTES)]) {
-                if self.perf.timing_enabled() {
-                    self.perf
-                        .d2i_data_on_dirty_surf
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.perf
-                        .d2i_any_bus_on_dirty_surf
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                return Ok(PreparedZPassReport::Immediate);
-            }
-            self.zpass_reports
-                .mark_verified_no_dirty_surface(page_va, cur_dirty_surf_gen);
-        }
-        let Ok(offset) = u16::try_from(start) else {
-            return Ok(PreparedZPassReport::Immediate);
-        };
-        let work_seq = self.next_work_seq();
-        let target = ZPassReportTarget {
-            page,
-            offset,
-            byte_len: report.byte_len,
-            write_seq: work_seq.get(),
-            gpu_ticks: bus.gpu_ticks(),
-        };
-        let Some(added) = self.dirty_ssbos.try_insert_report_with_op(
-            page,
-            (page_va, frame),
-            (start, end),
-            work_seq.get(),
-            must_be_there,
-            op_seq,
-        ) else {
-            return Ok(PreparedZPassReport::Immediate);
-        };
-        let producer = ssbo_producer_id(page);
-        if added.is_new_record {
-            if added.allow_whole_page {
-                let exact = (frame.saturating_add(start), end.saturating_sub(start));
-                let whole = bus.mark_report_page_or_exact(producer, frame, exact, work_seq)?;
-                if whole {
-                    self.dirty_ssbos.set_whole_page_report(page, true);
-                    self.perf.zpass_whole_reg.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.perf
-                        .zpass_exact_watched
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            } else {
-                // Sibling reads/watches previously shared this 4 KiB page; keep bytes exact.
-                bus.mark_gpu_image_producer_ranges(producer, added.new_phys.as_slice(), work_seq)?;
-                self.perf.zpass_exact_banned.fetch_add(1, Ordering::Relaxed);
-            }
-            let _ = self.zpass_reports.should_advance_work_seq(
-                page,
-                true,
-                false,
-                self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire),
-            );
-        } else {
-            if added.whole_page_registered {
-                self.perf.zpass_sub_whole.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.perf.zpass_sub_exact.fetch_add(1, Ordering::Relaxed);
-            }
-            if !added.whole_page_registered && !added.new_phys.is_empty() {
-                // Newly written exact sub-report bytes must be marked as producer-owned so
-                // HostMemory and sibling watches track them before work_seq advances.
-                bus.mark_gpu_image_producer_ranges(producer, added.new_phys.as_slice(), work_seq)?;
-            }
-            if self.zpass_reports.should_advance_work_seq(
-                page,
-                false,
-                added.landing.is_some(),
-                self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire),
-            ) {
-                if added.whole_page_registered {
-                    let whole = [(frame, PAGE_BYTES)];
-                    bus.advance_gpu_image_producer_work_seq(producer, &whole, work_seq)?;
-                } else {
-                    let owned;
-                    let all: &[(u64, u64)] = if let Some(landing) = added.landing.as_deref() {
-                        landing
-                    } else {
-                        owned = self.dirty_ssbos.exact_phys_ranges_of(page);
-                        owned.as_deref().unwrap_or(&[])
-                    };
-                    let rest = others(all, added.new_phys.as_slice());
-                    if !rest.is_empty() {
-                        bus.advance_gpu_image_producer_work_seq(producer, &rest, work_seq)?;
-                    }
-                }
-            }
-        }
-        Ok(PreparedZPassReport::Deferred(report.value, target))
     }
 }
 

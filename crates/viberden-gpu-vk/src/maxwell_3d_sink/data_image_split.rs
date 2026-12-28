@@ -20,13 +20,11 @@ use viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress;
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSnapshot,
 };
-use viberden_gpu_core::{
-    KeplerComputeDispatchSnapshot, Maxwell3dReportValue, Maxwell3dReportWrite,
-};
+use viberden_gpu_core::{KeplerComputeDispatchSnapshot, Maxwell3dReportWrite};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::{DeviceCaps as ShaderDeviceCaps, ShaderStage, XfbConfig};
-use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
+use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use super::VkMaxwell3dSink;
 use super::blit::SurfaceBlit;
@@ -38,7 +36,6 @@ use super::clear::{
 };
 use super::data_stage::{
     DataStage, ImageWorkSeqBudget, PreparedComputeData, PreparedDrawGeometry, PreparedDrawImageCmd,
-    PreparedZPassReport,
 };
 use super::exact_draw::{
     DataDrawEnv, PreparedDrawOutcome, PreparedExactDraw, ValidatedDrawContext,
@@ -68,7 +65,7 @@ use crate::kepler_compute_sink::{
 };
 use crate::maxwell_3d::{
     EarlyCopy, ListSnapshotSrc, Maxwell3dScissor, Maxwell3dTopology, Maxwell3dViewport,
-    Vk3dPerfAtomics, Vk3dPerfSnapshot, ZPassReportTarget,
+    Vk3dPerfAtomics, Vk3dPerfSnapshot,
 };
 use crate::maxwell_3d_state::{DepthState, ListRestart, Maxwell3dSampleCount};
 use crate::{ValidationReport, VkBackendError};
@@ -151,13 +148,9 @@ enum ImageOpInner {
         blit: Box<Maxwell2dBlitOp>,
         turing_gob_swap: bool,
     },
-    ZPassReportDeferred {
+    Report {
         op_seq: u64,
-        value: Maxwell3dReportValue,
-        target: ZPassReportTarget,
-    },
-    ZPassReportImmediate {
-        op_seq: u64,
+        work_seq: WorkSeq,
         report: Maxwell3dReportWrite,
     },
     SelectZPass {
@@ -210,8 +203,7 @@ impl ImageOp {
             ImageOpInner::ExactDraw { op_seq, .. }
             | ImageOpInner::ResidentClear { op_seq, .. }
             | ImageOpInner::Blit2d { op_seq, .. }
-            | ImageOpInner::ZPassReportDeferred { op_seq, .. }
-            | ImageOpInner::ZPassReportImmediate { op_seq, .. }
+            | ImageOpInner::Report { op_seq, .. }
             | ImageOpInner::SelectZPass { op_seq, .. }
             | ImageOpInner::ClearZPass { op_seq, .. }
             | ImageOpInner::Barrier { op_seq, .. }
@@ -236,7 +228,7 @@ impl ImageOp {
                 | ImageOpInner::ResidentClear { .. }
                 | ImageOpInner::ResidentCompute(_)
                 | ImageOpInner::Blit2d { .. }
-                | ImageOpInner::ZPassReportImmediate { .. }
+                | ImageOpInner::Report { .. }
         )
     }
 
@@ -247,8 +239,7 @@ impl ImageOp {
             ImageOpInner::ResidentClear { .. } => "ResidentClear",
             ImageOpInner::ResidentCompute(_) => "ResidentCompute",
             ImageOpInner::Blit2d { .. } => "Blit2d",
-            ImageOpInner::ZPassReportDeferred { .. } => "ZPassReportDeferred",
-            ImageOpInner::ZPassReportImmediate { .. } => "ZPassReportImmediate",
+            ImageOpInner::Report { .. } => "Report",
             ImageOpInner::SelectZPass { .. } => "SelectZPass",
             ImageOpInner::ClearZPass { .. } => "ClearZPass",
             ImageOpInner::Barrier { .. } => "Barrier",
@@ -304,6 +295,10 @@ pub struct SplitDataStage {
     last_draw_target_unknown: bool,
     last_inval_sig: u64,
     last_inval_cache_gen: (u64, u64, u64, u64),
+    /// The page of the last report, with what the mappings were then, and where it is.
+    last_report_page: Option<(u64, (Option<u64>, Option<u64>), u64)>,
+    /// The page whose bytes were dropped last for a report, and what was kept by then.
+    last_report_inval: (u64, (u64, u64, u64, u64)),
     pending_inline_pages: Vec<u64>,
     last_sent_op_seq: Arc<AtomicU64>,
     cached_compute_limits: Option<ComputeDeviceLimits>,
@@ -397,6 +392,8 @@ impl VkMaxwell3dSink {
             last_draw_target_unknown: false,
             last_inval_sig: 0,
             last_inval_cache_gen: (0, 0, 0, 0),
+            last_report_page: None,
+            last_report_inval: (u64::MAX, (0, 0, 0, 0)),
             pending_inline_pages: Vec::new(),
             last_sent_op_seq,
             cached_compute_limits: None,
@@ -535,31 +532,23 @@ impl SplitDataStage {
             cache_unchanged,
         );
         if !newly.is_empty() {
-            let newly_meta = phys_mask_for_ranges(&newly);
-            let _ = self
-                .data
-                .cbuf_read_cache
-                .invalidate_phys_ranges(&newly, newly_meta);
-            let _ = self
-                .data
-                .ssbo_content_cache
-                .invalidate_phys_ranges(&newly, newly_meta, bus);
-            let _ = self
-                .data
-                .geom_buffer_cache
-                .invalidate_phys_ranges(&newly, newly_meta);
-            if self
-                .data
-                .shader_bytecode_cache
-                .invalidate_phys_ranges(&newly, newly_meta)
-            {
-                self.data.draw_shaders_cache.clear();
-                self.data.draw_preambles = ByDrawState::default();
-            }
+            self.invalidate_caches_on(&newly, bus);
         }
         if sig != 0 {
             self.last_inval_sig = sig;
             self.last_inval_cache_gen = self.cache_insert_gens();
+        }
+    }
+
+    /// Drops what the Data stage keeps of `phys_ranges`.
+    fn invalidate_caches_on(&mut self, phys_ranges: &[(u64, u64)], bus: Option<&dyn GpuMemoryBus>) {
+        let meta = phys_mask_for_ranges(phys_ranges);
+        let _ = (self.data.cbuf_read_cache).invalidate_phys_ranges(phys_ranges, meta);
+        let _ = (self.data.ssbo_content_cache).invalidate_phys_ranges(phys_ranges, meta, bus);
+        let _ = (self.data.geom_buffer_cache).invalidate_phys_ranges(phys_ranges, meta);
+        if (self.data.shader_bytecode_cache).invalidate_phys_ranges(phys_ranges, meta) {
+            self.data.draw_shaders_cache.clear();
+            self.data.draw_preambles = ByDrawState::default();
         }
     }
 
@@ -1231,97 +1220,67 @@ impl SplitDataStage {
         }))
     }
 
-    /// Prepares a Maxwell 3D query/counter report (`Deferred` or `Immediate`).
+    /// Sends a report to `ImageStage`, which registers it. It may stand on a page that nothing else
+    /// tells of until then, so reads and writes of its bytes wait for it (Rule 2).
     pub fn prepare_zpass_report(
         &mut self,
         report: &Maxwell3dReportWrite,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<ImageOp, GpuExecError> {
+    ) -> ImageOp {
         self.data.caches_used_since_sync = true;
         let t_data_ph = self.data.perf.start_timer();
-        // Rule 2: if an in-flight image write overlaps this report address, fall back to
-        // `ZPassReportImmediate` so `ImageStage` applies it in exact stream order.
-        let mut ranges = std::mem::take(&mut self.scratch_img_write_ranges);
-        ranges.clear();
+        let op_seq = self.allocate_op_seq();
+        let work_seq = self.data.next_work_seq();
         let addr = report.addr.get();
-        let off = addr & 0xFFF;
-        let page_va = addr & !0xFFF;
-        let blen = u64::from(report.byte_len);
-        let report_phys_ok = if off.saturating_add(blen) <= 4096 {
-            let ep = bus.bus_epoch_snapshot(false);
-            if let Some((frame, _, _)) =
-                self.data
-                    .zpass_reports
-                    .lookup_cached_page(page_va, ep.gmmu_raw, ep.host_raw)
-            {
-                ranges.push((frame.saturating_add(off), blen));
-                true
-            } else if let Ok(&[(frame, 4096)]) = self.data.phys_range_cache.resolve_slice(
-                GpuVAddr::new(page_va),
-                ByteLen::new(4096),
-                bus,
-            ) {
-                ranges.push((frame.saturating_add(off), blen));
-                true
-            } else if let Ok(phys) =
-                self.data
-                    .phys_range_cache
-                    .resolve(report.addr, ByteLen::new(blen), bus)
-            {
-                ranges.extend_from_slice(&phys);
-                true
-            } else {
-                false
+        let len = u64::from(report.byte_len);
+        let offset = addr & 0xFFF;
+        if offset.saturating_add(len) <= 0x1000
+            && let Some(frame) = self.report_page(addr & !0xFFF, bus)
+        {
+            let images_seq = self.images_op_progress.consumed_seq();
+            self.image_writes
+                .insert_report(op_seq, frame.saturating_add(offset), len, images_seq);
+            // Whatever is kept of the page is read again, once: what comes to be kept later waits.
+            let kept = self.cache_insert_gens();
+            if self.last_report_inval != (frame, kept) {
+                self.last_report_inval = (frame, kept);
+                self.invalidate_caches_on(&[(frame, 0x1000)], Some(bus));
             }
         } else if let Ok(phys) =
-            self.data
-                .phys_range_cache
-                .resolve(report.addr, ByteLen::new(blen), bus)
+            (self.data.phys_range_cache).resolve(report.addr, ByteLen::new(len), bus)
         {
-            ranges.extend_from_slice(&phys);
-            true
+            self.note_image_writes_with_bus(op_seq, &phys, bus);
         } else {
-            false
-        };
-        let images_seq = self.images_op_progress.consumed_seq();
-        let overlaps_in_flight = if report_phys_ok {
-            self.image_writes
-                .overlap_op_seq(&ranges, images_seq)
-                .is_some()
-        } else {
-            self.image_writes.has_unknown_after(images_seq)
-        };
-        let op_seq = self.allocate_op_seq();
-        let prepared = if overlaps_in_flight {
-            PreparedZPassReport::Immediate
-        } else {
-            self.data.prepare_zpass_report_at(report, op_seq, bus)?
-        };
-        let op = match prepared {
-            PreparedZPassReport::Deferred(value, target) => {
-                self.scratch_img_write_ranges = ranges;
-                ImageOp(ImageOpInner::ZPassReportDeferred {
-                    op_seq,
-                    value,
-                    target,
-                })
-            }
-            PreparedZPassReport::Immediate => {
-                if !report_phys_ok {
-                    self.image_writes.insert_unknown(op_seq);
-                }
-                if !ranges.is_empty() {
-                    self.note_image_writes_with_bus(op_seq, &ranges, bus);
-                }
-                self.scratch_img_write_ranges = ranges;
-                ImageOp(ImageOpInner::ZPassReportImmediate {
-                    op_seq,
-                    report: *report,
-                })
-            }
-        };
+            self.image_writes.insert_unknown(op_seq);
+        }
         Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
-        Ok(op)
+        ImageOp(ImageOpInner::Report {
+            op_seq,
+            work_seq,
+            report: *report,
+        })
+    }
+
+    /// Where the page `page_va` of reports is. Many of them follow one another on it.
+    fn report_page(&mut self, page_va: u64, bus: &dyn GpuMemoryBus) -> Option<u64> {
+        let epochs = bus.bus_epoch_snapshot(false);
+        let mapped = (epochs.gmmu_raw, epochs.host_raw);
+        if let Some((va, at, frame)) = self.last_report_page
+            && va == page_va
+            && at == mapped
+            && mapped.0.is_some()
+            && mapped.1.is_some()
+        {
+            return Some(frame);
+        }
+        let page = (self.data.phys_range_cache)
+            .resolve_slice(GpuVAddr::new(page_va), ByteLen::new(0x1000), bus)
+            .ok()?;
+        let &[(frame, 0x1000)] = page else {
+            return None;
+        };
+        self.last_report_page = Some((page_va, mapped, frame));
+        Some(frame)
     }
 
     /// Prepares an indirect-list snapshot op (`SnapshotListWordsAsync` or inline words).
@@ -1581,9 +1540,6 @@ impl SplitImageStage {
     pub fn execute_op_no_bus_deferred_progress(&mut self, op: ImageOp) -> Result<(), GpuExecError> {
         let t_img_ph = self.image.perf.start_timer();
         let res = match op.0 {
-            ImageOpInner::ZPassReportDeferred { value, target, .. } => self
-                .image
-                .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(value, target))),
             ImageOpInner::SelectZPass { counter, .. } => self.image.send_zpass_selection(counter),
             ImageOpInner::ClearZPass { counter, .. } => self
                 .image
@@ -1667,7 +1623,7 @@ impl SplitImageStage {
             | ImageOpInner::ResidentClear { .. }
             | ImageOpInner::ResidentCompute(_)
             | ImageOpInner::Blit2d { .. }
-            | ImageOpInner::ZPassReportImmediate { .. } => {
+            | ImageOpInner::Report { .. } => {
                 Err(GpuExecError::InvalidSurface("image_op_requires_bus"))
             }
         };
@@ -1773,13 +1729,11 @@ impl SplitImageStage {
                 turing_gob_swap,
                 ..
             } => self.exec_blit_2d(&blit, turing_gob_swap, work_seqs, bus),
-            ImageOpInner::ZPassReportDeferred { value, target, .. } => self
-                .image
-                .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(value, target))),
-            ImageOpInner::ZPassReportImmediate { report, .. } => {
-                self.image
-                    .finish_zpass_report(PreparedZPassReport::Immediate, &report, bus)
-            }
+            ImageOpInner::Report {
+                op_seq,
+                work_seq,
+                report,
+            } => self.image.write_report(&report, work_seq, op_seq, bus),
             ImageOpInner::SelectZPass { counter, .. } => self.image.send_zpass_selection(counter),
             ImageOpInner::ClearZPass { counter, .. } => self
                 .image
@@ -2591,7 +2545,7 @@ mod tests {
     }
 
     #[test]
-    fn zpass_report_deferred_records_data_op_seq() {
+    fn a_report_is_in_flight_until_the_image_stage_registers_it() {
         struct StubBus {
             frame: u64,
         }
@@ -2629,7 +2583,7 @@ mod tests {
         let compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default());
         let undo = Arc::new(UndoJournal::new());
         let prog = Arc::new(BackStageProgress::new());
-        let (mut data, _image) = sink.split_into_data_image(compute, undo, prog);
+        let (mut data, mut image) = sink.split_into_data_image(compute, undo, prog);
         let frame = 0x70000_u64;
         let mut bus = StubBus { frame };
         let ch = ChannelHandle::from_raw_parts(1, 1).unwrap();
@@ -2638,15 +2592,21 @@ mod tests {
             addr: GpuVAddr::new(0x40_0000),
             byte_len: 16,
         };
-        let op = data.prepare_zpass_report(&report, &mut bus).unwrap();
+        let op = data.prepare_zpass_report(&report, &mut bus);
         let op_seq = op.op_seq();
         assert!(op_seq > 0);
-        assert!(matches!(op.0, ImageOpInner::ZPassReportDeferred { .. }));
-        assert_eq!(
-            data.dirty_ssbos()
-                .max_op_seq_overlapping_phys(&[(frame, 4096)], false),
-            op_seq
-        );
+        let writes = Arc::clone(data.image_writes());
+        assert_eq!(writes.overlap_op_seq(&[(frame, 4)], 0), Some(op_seq));
+        assert_eq!(writes.overlap_op_seq(&[(frame + 0x800, 4)], 0), None);
+        assert_eq!(writes.overlap_op_seq(&[(frame, 4)], op_seq), None);
+        // Only the Image stage registers it.
+        let on_page = [(frame, 4096)];
+        let registered = |data: &SplitDataStage| {
+            (data.dirty_ssbos()).max_op_seq_overlapping_phys(&on_page, false)
+        };
+        assert_eq!(registered(&data), 0);
+        let _ = image.execute_op(op, &mut bus);
+        assert_eq!(registered(&data), op_seq);
     }
 
     #[test]
@@ -2705,8 +2665,7 @@ mod tests {
                 addr: GpuVAddr::new(0x50_0000 + i * 16),
                 byte_len: 16,
             };
-            let op = data.prepare_zpass_report(&report, &mut bus).unwrap();
-            assert!(matches!(op.0, ImageOpInner::ZPassReportDeferred { .. }));
+            let _ = data.prepare_zpass_report(&report, &mut bus);
         }
         let misses = data
             .perf_snapshot()

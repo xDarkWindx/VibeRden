@@ -816,7 +816,22 @@ pub struct SharedImageWrites {
     inner: Mutex<ImageWritesInFlight>,
     /// The writes among them whose bytes are known, in the order of the stream.
     known: Mutex<VecDeque<KnownWrite>>,
+    /// Reports of counters. Each comes between two draws, whose own entry can only grow while it is
+    /// the last one in `inner`.
+    reports: Mutex<Vec<ReportRun>>,
+    last_report: AtomicU64,
 }
+
+/// Reports that follow one another in memory, up to the last of them in the stream.
+#[derive(Debug, Clone, Copy)]
+struct ReportRun {
+    op_seq: u64,
+    start: u64,
+    end: u64,
+}
+
+/// Bytes between two reports that are taken for part of them.
+const REPORT_GAP: u64 = 64;
 
 /// A write of a small value that `ImageStage` still has to do.
 #[derive(Debug, Clone, Copy)]
@@ -860,7 +875,48 @@ impl SharedImageWrites {
             ],
             inner: Mutex::new(ImageWritesInFlight::new()),
             known: Mutex::new(VecDeque::new()),
+            reports: Mutex::new(Vec::new()),
+            last_report: AtomicU64::new(0),
         }
+    }
+
+    /// Records the report `op_seq` of `len` bytes at `pa`.
+    pub fn insert_report(&self, op_seq: u64, pa: u64, len: u64, images_seq: u64) {
+        let end = pa.saturating_add(len);
+        let mut runs = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
+        let continued = runs.iter_mut().rev().find(|run| {
+            run.op_seq > images_seq
+                && pa <= run.end.saturating_add(REPORT_GAP)
+                && run.start <= end.saturating_add(REPORT_GAP)
+        });
+        if let Some(run) = continued {
+            run.op_seq = op_seq;
+            run.start = run.start.min(pa);
+            run.end = run.end.max(end);
+        } else {
+            runs.retain(|run| run.op_seq > images_seq);
+            runs.push(ReportRun {
+                op_seq,
+                start: pa,
+                end,
+            });
+        }
+        self.last_report.store(op_seq, Ordering::Release);
+    }
+
+    /// The last report after `images_seq` on these ranges.
+    #[inline]
+    fn report_on(&self, phys_ranges: &[(u64, u64)], images_seq: u64) -> Option<u64> {
+        if self.last_report.load(Ordering::Acquire) <= images_seq {
+            return None;
+        }
+        let runs = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_on = |run: &&ReportRun| {
+            run.op_seq > images_seq
+                && (phys_ranges.iter())
+                    .any(|&(pa, len)| pa < run.end && run.start < pa.saturating_add(len))
+        };
+        runs.iter().filter(is_on).map(|run| run.op_seq).max()
     }
 
     /// Adds the value that the write `op_seq`, entered with its range, puts in the word at `pa`.
@@ -972,7 +1028,9 @@ impl SharedImageWrites {
     #[inline]
     #[must_use]
     pub fn overlaps_after(&self, phys_ranges: &[(u64, u64)], images_seq: u64) -> bool {
-        if self.unknown_op.load(Ordering::Acquire) > images_seq {
+        if self.unknown_op.load(Ordering::Acquire) > images_seq
+            || self.report_on(phys_ranges, images_seq).is_some()
+        {
             return true;
         }
         if !self.may_overlap_lockfree(phys_ranges) {
@@ -991,13 +1049,14 @@ impl SharedImageWrites {
     pub fn overlap_op_seq(&self, phys_ranges: &[(u64, u64)], images_seq: u64) -> Option<u64> {
         let unk = self.unknown_op.load(Ordering::Acquire);
         let unknown_hit = (unk > images_seq).then_some(unk);
+        let report = self.report_on(phys_ranges, images_seq);
         if !self.may_overlap_lockfree(phys_ranges) {
-            return unknown_hit;
+            return unknown_hit.max(report);
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let res = inner.overlap_op_seq(phys_ranges, images_seq);
         self.publish_from(&inner);
-        res
+        res.max(report)
     }
 }
 

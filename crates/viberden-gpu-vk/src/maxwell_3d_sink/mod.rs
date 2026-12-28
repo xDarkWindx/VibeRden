@@ -417,7 +417,6 @@ impl VkMaxwell3dSink {
             dirty_surfaces: Arc::clone(&dirty_surfaces),
             dirty_ssbos: Arc::clone(&dirty_ssbos),
             eager_ssbo_written_in_submit: Arc::clone(&eager_ssbo_written_in_submit),
-            dirty_ssbo_surface_overlap_gen: Arc::clone(&dirty_ssbo_surface_overlap_gen),
             phys_range_cache: PhysRangeCache::with_perf(Arc::clone(&perf)),
             perf: Arc::clone(&perf),
             preamble_arc_pool: Arc::clone(&preamble_arc_pool),
@@ -453,10 +452,10 @@ impl VkMaxwell3dSink {
             caches_used_since_sync: false,
             scratch_tex_handles_vs: Vec::new(),
             scratch_tex_handles_fs: Vec::new(),
-            zpass_reports: ZPassReports::default(),
             list_slots: Arc::clone(&list_slots),
         };
         let image = ImageStage {
+            zpass_reports: ZPassReports::default(),
             rdc_capture: None,
             worker_thread_init: None,
             config,
@@ -1206,7 +1205,7 @@ impl VkMaxwell3dSink {
     pub fn shutdown_worker(&mut self) {
         self.data.draw_shaders_cache.clear();
         self.data.draw_preambles = ByDrawState::default();
-        self.data.zpass_reports.on_worker_reset();
+        self.image.zpass_reports.on_worker_reset();
         self.image.shutdown_worker();
     }
 
@@ -1426,7 +1425,7 @@ impl VkMaxwell3dSink {
         self.image.stage_tex_bank_memo[1].clear();
         self.data.draw_shaders_cache.clear();
         self.data.draw_preambles = ByDrawState::default();
-        self.data.zpass_reports.on_worker_reset();
+        self.image.zpass_reports.on_worker_reset();
         self.image.selected_zpass_counter = None;
         if let Some(mut verify_sink) = self.image.verify_blit_sink.take() {
             let _ = verify_sink.finish();

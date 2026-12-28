@@ -10241,7 +10241,7 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
             .data
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
-            .prepare_zpass_report(report, bus)?;
+            .prepare_zpass_report(report, bus);
         self.emit_op(op)
     }
 
@@ -11962,28 +11962,21 @@ impl AsyncGpuPipelineBackend {
                                                             land_handle: data_land_handle.as_ref(),
                                                             scratch: &data_bus_scratch,
                                                         };
-                                                        let prep = split_data
+                                                        let img_op = split_data
                                                             .prepare_zpass_report(&report, &mut bus);
-                                                        match prep {
-                                                            Ok(img_op) => {
-                                                                let op_seq = img_op.op_seq();
-                                                                if let Err(err) = batch_tx_cell
-                                                                    .borrow_mut()
-                                                                    .push(
-                                                                        BatchedImageOp::ReportReleaseWake {
-                                                                            op_seq,
-                                                                            channel_fd,
-                                                                            op: img_op,
-                                                                            wake: Some((addr, payload)),
-                                                                        },
-                                                                    )
-                                                                {
-                                                                    forward_err = Some((err, "3d_semaphore_report"));
-                                                                }
-                                                            }
-                                                            Err(err) => {
-                                                                forward_err = Some((err, "3d_semaphore_report"));
-                                                            }
+                                                        let op_seq = img_op.op_seq();
+                                                        if let Err(err) = batch_tx_cell
+                                                            .borrow_mut()
+                                                            .push(
+                                                                BatchedImageOp::ReportReleaseWake {
+                                                                    op_seq,
+                                                                    channel_fd,
+                                                                    op: img_op,
+                                                                    wake: Some((addr, payload)),
+                                                                },
+                                                            )
+                                                        {
+                                                            forward_err = Some((err, "3d_semaphore_report"));
                                                         }
                                                     }
                                                     BackOp::CounterReport {
@@ -12021,28 +12014,21 @@ impl AsyncGpuPipelineBackend {
                                                             land_handle: data_land_handle.as_ref(),
                                                             scratch: &data_bus_scratch,
                                                         };
-                                                        let prep = split_data
+                                                        let img_op = split_data
                                                             .prepare_zpass_report(&report, &mut bus);
-                                                        match prep {
-                                                            Ok(img_op) => {
-                                                                let op_seq = img_op.op_seq();
-                                                                if let Err(err) = batch_tx_cell
-                                                                    .borrow_mut()
-                                                                    .push(
-                                                                        BatchedImageOp::ReportReleaseWake {
-                                                                            op_seq,
-                                                                            channel_fd,
-                                                                            op: img_op,
-                                                                            wake,
-                                                                        },
-                                                                    )
-                                                                {
-                                                                    forward_err = Some((err, "3d_counter_report"));
-                                                                }
-                                                            }
-                                                            Err(err) => {
-                                                                forward_err = Some((err, "3d_counter_report"));
-                                                            }
+                                                        let op_seq = img_op.op_seq();
+                                                        if let Err(err) = batch_tx_cell
+                                                            .borrow_mut()
+                                                            .push(
+                                                                BatchedImageOp::ReportReleaseWake {
+                                                                    op_seq,
+                                                                    channel_fd,
+                                                                    op: img_op,
+                                                                    wake,
+                                                                },
+                                                            )
+                                                        {
+                                                            forward_err = Some((err, "3d_counter_report"));
                                                         }
                                                     }
                                                     BackOp::SyncpointIncrement { id } => {

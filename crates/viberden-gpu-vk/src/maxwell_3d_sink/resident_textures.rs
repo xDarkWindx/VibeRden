@@ -713,9 +713,10 @@ impl<'a> SampledTexture<'a> {
         bus: &dyn GpuMemoryBus,
     ) -> Result<MipChainSlice, &'static str> {
         let turing_gob_swap = ctx.converts_with_gob_swap.ok_or("policy")?;
-        let drawn: Vec<_> = ctx.surfaces.drawn_on(phys_ranges).collect();
-        let surface = drawn.first().ok_or("nothing_drawn")?;
         let level = self.as_surface(phys_ranges).ok_or("texture_shape")?;
+        // What is after the last row of the texture is not read, whoever has it.
+        let drawn: Vec<_> = ctx.surfaces.drawn_on(&level.rows()).collect();
+        let surface = drawn.first().ok_or("nothing_drawn")?;
         let sources: Vec<_> = drawn.iter().map(|surface| &surface.key).collect();
         let plan = HandOver::plan(&level, &sources)?.only_reading();
         if !plan.from_memory.is_empty() && !ctx.completes_from_memory {

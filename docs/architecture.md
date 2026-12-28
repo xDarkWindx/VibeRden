@@ -2127,6 +2127,12 @@ de `xFritchx/src/video_core/nx2_precompile.{h,cpp}`, que carregam termos adicion
      RAM apenas o índice ordenado por chave, lendo blobs por offset sob demanda; uma thread em
      prioridade de CPU e I/O `idle` aquece o cache de páginas do OS apenas enquanto couber com folga
      na RAM física livre.
+     **Feito, para os shaders traduzidos** (`shader_disk_cache.rs`): um arquivo por jogo, só o índice em RAM. A chave é a
+     do cache em memória mais, no compute, os tamanhos de memória local que vêm do lançamento; o bytecode vai junto e é
+     comparado na leitura. O arquivo nasce de novo quando qualquer fonte de `viberden-shader` muda (`build.rs`), sem número
+     de versão para alguém esquecer. O SPIR-V é validado uma vez, ao traduzir, e não a cada pipeline que o usa. Quem grava
+     é uma thread própria; um registro cortado ou alterado custa só aquele shader; uma segunda janela do mesmo jogo segue
+     sem cache e o log diz.
   4. **Política `async_pipeline_compile`.** Manter `off` na Fase 0. A descrição de `graphics` no
      registro já segue o contrato sem descarte de draws/dispatches. O contrato futuro permite
      preparar pipelines em paralelo. No ponto de uso, empregar uma

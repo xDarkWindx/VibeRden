@@ -90,6 +90,7 @@ use crate::maxwell_3d_pool::ShaderBuildCounters;
 use crate::maxwell_3d_state::{ListRestart, Maxwell3dSampleCount};
 use crate::rdc_capture::RdcCapture;
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap, FxHashSet};
+use crate::shader_disk_cache::ShaderDiskCache;
 use crate::window_presenter::SwapchainPresentStats;
 use crate::{ValidationReport, VkBackendError};
 
@@ -406,6 +407,7 @@ impl VkMaxwell3dSink {
             shaders_ignoring_shading_rate: 0,
             last_shader_watchdog: None,
             shader_dump: None,
+            shader_disk_cache: None,
             failed_shader_dump_errors: 0,
             last_failed_shader_dump_error: None,
             op_seq: 0,
@@ -1335,6 +1337,11 @@ impl VkMaxwell3dSink {
     /// freshly translated shader too when [`ShaderDumpTarget::all`] is set.
     pub fn set_shader_dump(&mut self, target: Option<ShaderDumpTarget>) {
         self.data.shader_dump = target;
+    }
+
+    /// Sets where translated shaders are kept from one run to the next.
+    pub fn set_shader_disk_cache(&mut self, cache: Option<Arc<ShaderDiskCache>>) {
+        self.data.shader_disk_cache = cache;
     }
 
     /// Returns the cumulative count of host I/O errors while dumping failed shaders.

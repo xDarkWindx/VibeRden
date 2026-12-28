@@ -1244,6 +1244,12 @@ fn create_modules_and_build_pipeline(
     }
 }
 
+fn translate_and_validate(bytecode: &[u8], cfg: &TranslateConfig) -> Res<TranslateResult> {
+    let res = translate_to_spirv(bytecode, cfg).map_err(E::Shader)?;
+    validate_spirv_structure(&res.spirv).map_err(E::Shader)?;
+    Ok(res)
+}
+
 fn translate_optional_stage(
     bytecode: Option<&[u8]>,
     expected_stage: ShaderStage,
@@ -1252,11 +1258,10 @@ fn translate_optional_stage(
     let Some(bytes) = bytecode else {
         return Ok(None);
     };
-    let res = translate_to_spirv(bytes, cfg).map_err(E::Shader)?;
+    let res = translate_and_validate(bytes, cfg)?;
     if res.stage != expected_stage {
         return Err(E::Shader(ShaderError::UnsupportedStage(res.stage)));
     }
-    validate_spirv_structure(&res.spirv).map_err(E::Shader)?;
     Ok(Some(res))
 }
 
@@ -1424,6 +1429,7 @@ pub(crate) fn with_pretranslated_draw_stages<R>(
     f()
 }
 
+/// The stage as the draw came with it, whose SPIR-V was validated when it was translated.
 fn lookup_pretranslated_stage(
     bytecode: &[u8],
     stage: ShaderStage,
@@ -1462,12 +1468,11 @@ fn translate_pre_frag_stages(
     vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(inputs.vertex_layout);
     let vs = match lookup_pretranslated_stage(inputs.vs_bytecode, first, &vs_cfg) {
         Some(tr) => tr,
-        None => translate_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?,
+        None => translate_and_validate(inputs.vs_bytecode, &vs_cfg)?,
     };
     if vs.stage != first {
         return Err(E::Shader(ShaderError::UnsupportedStage(vs.stage)));
     }
-    validate_spirv_structure(&vs.spirv).map_err(E::Shader)?;
     let mut ctrl_cfg = stage_translate_config_with_xfb(
         inputs.translate_config,
         ShaderStage::TessControl,
@@ -1622,12 +1627,11 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     let fs_res =
         match lookup_pretranslated_stage(inputs.fs_bytecode, ShaderStage::Fragment, &fs_cfg) {
             Some(tr) => tr,
-            None => translate_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?,
+            None => translate_and_validate(inputs.fs_bytecode, &fs_cfg)?,
         };
     if fs_res.stage != ShaderStage::Fragment {
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
     }
-    validate_spirv_structure(&fs_res.spirv).map_err(E::Shader)?;
     validate_fs_clip_distance_inputs(
         &fs_res.resources.input_attrs,
         inputs.rasterizer_state.user_clip_enable,

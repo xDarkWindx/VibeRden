@@ -63,6 +63,7 @@ use crate::maxwell_3d::{
 };
 use crate::maxwell_3d_state::{BlendState, DepthState, ListRestart};
 use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
+use crate::shader_disk_cache::ShaderDiskCache;
 
 /// Data-phase local mirror for a registered GPU-dirty SSBO entry so repeated writes advance
 /// `last_op_seq` lock-free and only re-publish `WrittenBufferMeta` when `meta_rev` changes.
@@ -98,6 +99,7 @@ pub(super) struct DataStage {
     pub(super) shaders_ignoring_shading_rate: u64,
     pub(super) last_shader_watchdog: Option<String>,
     pub(super) shader_dump: Option<ShaderDumpTarget>,
+    pub(super) shader_disk_cache: Option<Arc<ShaderDiskCache>>,
     pub(super) failed_shader_dump_errors: u64,
     pub(super) last_failed_shader_dump_error: Option<String>,
     pub(super) op_seq: u64,

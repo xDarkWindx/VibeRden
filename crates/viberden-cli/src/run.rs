@@ -39,9 +39,10 @@ use viberden_gpu_core::{
     SurfaceMemoryLayout, SurfaceRect, VrTraceCodec, VrTraceLimits, VrTraceMetadata, encode_trace,
 };
 use viberden_gpu_vk::{
-    CPU_READ, QueuedFrame, VkFermi2dSink, VkFermi2dSinkConfig, VkKeplerComputeSink,
-    VkKeplerComputeSinkConfig, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle, VkMaxwell3dSink,
-    VkMaxwell3dSinkConfig, VkMaxwell3dWindowPresentConfig,
+    CPU_READ, QueuedFrame, ShaderDiskCache, VkFermi2dSink, VkFermi2dSinkConfig,
+    VkKeplerComputeSink, VkKeplerComputeSinkConfig, VkMaxwell3dLandHandle,
+    VkMaxwell3dPresentHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
+    VkMaxwell3dWindowPresentConfig,
 };
 use viberden_hos::homebrew::{
     DEFAULT_ARGV, DEFAULT_MAIN_STACK_SIZE, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig,
@@ -6485,6 +6486,87 @@ fn resolve_private_pipeline_cache_path(
     Some(resolved_candidate)
 }
 
+/// The shaders of a game that are kept between runs, or why this run has none.
+struct KeptShaders {
+    cache: Result<Arc<ShaderDiskCache>, String>,
+    /// Tells how many pipelines came from the driver's cache.
+    builds: Option<VkMaxwell3dPresentHandle>,
+}
+
+impl Default for KeptShaders {
+    fn default() -> Self {
+        Self::none("not opened")
+    }
+}
+
+impl KeptShaders {
+    fn none(why: impl Into<String>) -> Self {
+        Self {
+            cache: Err(why.into()),
+            builds: None,
+        }
+    }
+
+    /// Opens the file of `game` beside the one that the driver's `pipelines` are kept in.
+    fn open(pipelines: Option<&Path>, game: TitleId) -> Self {
+        let Some(pipelines) = pipelines else {
+            return Self::none("no folder that the game cannot see");
+        };
+        let path = pipelines.with_file_name(format!("shaders-{:016x}.cache", game.get()));
+        let Some((path, _)) = normalize_path_for_containment(&path) else {
+            return Self::none(format!("`{}` leads somewhere else", path.display()));
+        };
+        match ShaderDiskCache::open(&path) {
+            Ok(cache) => Self {
+                cache: Ok(Arc::new(cache)),
+                builds: None,
+            },
+            Err(err) => Self::none(format!("`{}`: {err}", path.display())),
+        }
+    }
+
+    fn cache(&self) -> Option<Arc<ShaderDiskCache>> {
+        self.cache.as_ref().ok().map(Arc::clone)
+    }
+
+    fn line(&self) -> String {
+        let mut line = match &self.cache {
+            Ok(cache) => {
+                let stats = cache.stats();
+                format!(
+                    "shader_cache: known={} loaded={} added={} broken={} refused={}",
+                    stats.known, stats.loaded, stats.added, stats.broken, stats.refused
+                )
+            }
+            Err(why) => format!("shader_cache: off ({why})"),
+        };
+        if let Some(builds) = self
+            .builds
+            .as_ref()
+            .map(VkMaxwell3dPresentHandle::shader_builds)
+        {
+            let _ = write!(
+                line,
+                " pipelines_built={} pipelines_reused={}",
+                builds.built, builds.reused
+            );
+        }
+        if let Some(vram) = self
+            .builds
+            .as_ref()
+            .and_then(VkMaxwell3dPresentHandle::vram_usage)
+        {
+            let _ = write!(
+                line,
+                " vram_mib={} vram_free_mib={}",
+                vram.used_bytes >> 20,
+                vram.free_bytes >> 20
+            );
+        }
+        line
+    }
+}
+
 /// Host-private on-disk `VkPipelineCache` path when `--sd-dir` is configured (`#312 [D6]`, `#322 [B2]`, `#323 [B1]`).
 fn default_pipeline_cache_path(
     cache_dir: Option<&Path>,
@@ -6519,6 +6601,7 @@ impl CliMaxwellGpuBackend {
         gpu_adapter: Option<String>,
         resolution_scale: viberden_session::ResolutionScale,
         pipeline_cache_path: Option<PathBuf>,
+        shader_cache: Option<Arc<ShaderDiskCache>>,
         shader_dump: Option<viberden_gpu_vk::ShaderDumpTarget>,
         live_control: Option<Arc<LiveControlMetrics>>,
         trace_recorder: Option<SharedLiveTraceRecorder>,
@@ -6582,6 +6665,7 @@ impl CliMaxwellGpuBackend {
         }
         sink_3d.set_perf_timing_enabled(perf_timing_enabled);
         sink_3d.set_shader_dump(shader_dump.clone());
+        sink_3d.set_shader_disk_cache(shader_cache.clone());
         sink_3d.set_rdc_capture(
             live_control
                 .as_ref()
@@ -6618,6 +6702,7 @@ impl CliMaxwellGpuBackend {
             device_name_filter: gpu_adapter.clone(),
         });
         sink_compute.set_shader_dump(shader_dump);
+        sink_compute.set_shader_disk_cache(shader_cache);
         let sink_2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
             validation: vk_validation,
             device_name_filter: gpu_adapter,
@@ -6662,6 +6747,7 @@ impl CliMaxwellGpuBackend {
             cfg!(debug_assertions),
             None,
             viberden_session::ResolutionScale::Native,
+            None,
             None,
             None,
             None,
@@ -13646,6 +13732,7 @@ fn attach_maxwell_gpu_backend_with_options(
     gpu_adapter: Option<String>,
     resolution_scale: viberden_session::ResolutionScale,
     pipeline_cache_path: Option<PathBuf>,
+    shader_cache: Option<Arc<ShaderDiskCache>>,
     failed_shader_dump_dir: Option<viberden_gpu_vk::ShaderDumpTarget>,
     live_control: Option<Arc<LiveControlMetrics>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
@@ -13667,6 +13754,7 @@ fn attach_maxwell_gpu_backend_with_options(
         gpu_adapter,
         resolution_scale,
         pipeline_cache_path,
+        shader_cache,
         failed_shader_dump_dir,
         live_control,
         trace_recorder,
@@ -13740,6 +13828,7 @@ fn attach_maxwell_gpu_backend(
         cfg!(debug_assertions),
         None,
         viberden_session::ResolutionScale::Native,
+        None,
         None,
         None,
         None,
@@ -18082,6 +18171,7 @@ struct SingleCpuRuntimeOptions<'a> {
     gpu_adapter: Option<String>,
     resolution_scale: viberden_session::ResolutionScale,
     pipeline_cache_path: Option<PathBuf>,
+    shader_cache: KeptShaders,
     failed_shader_dump_dir: Option<viberden_gpu_vk::ShaderDumpTarget>,
     control: Option<(&'a Arc<LiveControlMetrics>, &'a Arc<AtomicBool>)>,
     session_log: Option<Arc<Mutex<SessionLogWriter>>>,
@@ -18226,6 +18316,7 @@ impl<'a> SingleCpuRuntimeOptions<'a> {
             gpu_adapter: None,
             resolution_scale: viberden_session::ResolutionScale::Native,
             pipeline_cache_path: None,
+            shader_cache: KeptShaders::default(),
             failed_shader_dump_dir: None,
             control,
             session_log: None,
@@ -18290,6 +18381,7 @@ where
             gpu_adapter: None,
             resolution_scale: viberden_session::ResolutionScale::Native,
             pipeline_cache_path: None,
+            shader_cache: KeptShaders::default(),
             failed_shader_dump_dir: None,
             control: None,
             session_log: None,
@@ -18394,6 +18486,8 @@ where
         .session_log
         .as_ref()
         .is_some_and(|l| l.lock().is_ok_and(|w| w.selection().times_the_work()));
+    let kept_pipelines = opts.pipeline_cache_path.as_deref();
+    opts.shader_cache = KeptShaders::open(kept_pipelines, booted.kernel.program_id());
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -18402,6 +18496,7 @@ where
         opts.gpu_adapter.clone(),
         opts.resolution_scale,
         opts.pipeline_cache_path.take(),
+        opts.shader_cache.cache(),
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
         opts.trace_recorder.clone(),
@@ -18409,6 +18504,7 @@ where
         turing_gob_swap,
         perf_timing_enabled,
     )?;
+    opts.shader_cache.builds.clone_from(&present_handle);
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
@@ -18523,7 +18619,9 @@ where
                 false
             },
         )
-        .inspect_err(|_| log_host_memory_stop(opts.session_log.as_ref(), host))?;
+        .inspect_err(|_| {
+            log_host_memory_stop(opts.session_log.as_ref(), host, &opts.shader_cache);
+        })?;
         (report, watch)
     };
     present_guard.finish();
@@ -18535,7 +18633,7 @@ where
         swapchain_stop.as_ref().map(|(s, d)| (s, *d)),
     );
     watch.write_pending("stop");
-    log_host_memory_stop(opts.session_log.as_ref(), host);
+    log_host_memory_stop(opts.session_log.as_ref(), host, &opts.shader_cache);
     log_vi2_slot_diag_stop(opts.session_log.as_ref(), &booted.vi_state);
     log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
@@ -18636,6 +18734,8 @@ where
         .session_log
         .as_ref()
         .is_some_and(|l| l.lock().is_ok_and(|w| w.selection().times_the_work()));
+    let kept_pipelines = opts.pipeline_cache_path.as_deref();
+    opts.shader_cache = KeptShaders::open(kept_pipelines, booted.kernel.program_id());
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -18644,6 +18744,7 @@ where
         opts.gpu_adapter.clone(),
         opts.resolution_scale,
         opts.pipeline_cache_path.take(),
+        opts.shader_cache.cache(),
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
         opts.trace_recorder.clone(),
@@ -18651,6 +18752,7 @@ where
         turing_gob_swap,
         perf_timing_enabled,
     )?;
+    opts.shader_cache.builds.clone_from(&present_handle);
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
@@ -18766,7 +18868,9 @@ where
                 false
             },
         )
-        .inspect_err(|_| log_host_memory_stop(opts.session_log.as_ref(), host))?;
+        .inspect_err(|_| {
+            log_host_memory_stop(opts.session_log.as_ref(), host, &opts.shader_cache);
+        })?;
         (report, watch)
     };
     present_guard.finish();
@@ -18778,7 +18882,7 @@ where
         swapchain_stop.as_ref().map(|(s, d)| (s, *d)),
     );
     watch.write_pending("stop");
-    log_host_memory_stop(opts.session_log.as_ref(), host);
+    log_host_memory_stop(opts.session_log.as_ref(), host, &opts.shader_cache);
     log_vi2_slot_diag_stop(opts.session_log.as_ref(), &booted.vi_state);
     log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
@@ -18890,6 +18994,8 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         .session_log
         .as_ref()
         .is_some_and(|l| l.lock().is_ok_and(|w| w.selection().times_the_work()));
+    let kept_pipelines = opts.pipeline_cache_path.as_deref();
+    opts.shader_cache = KeptShaders::open(kept_pipelines, booted.kernel.program_id());
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -18898,6 +19004,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         opts.gpu_adapter.clone(),
         opts.resolution_scale,
         opts.pipeline_cache_path.take(),
+        opts.shader_cache.cache(),
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
         opts.trace_recorder.clone(),
@@ -18905,6 +19012,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         turing_gob_swap,
         perf_timing_enabled,
     )?;
+    opts.shader_cache.builds.clone_from(&present_handle);
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
@@ -19078,8 +19186,9 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
             },
         )
         .map_err(|err| format!("multicore guest execution failed: {err}"));
-    let report = finalize_observer_hid_sync(run_res, hid_sync_error)
-        .inspect_err(|_| log_host_memory_stop(opts.session_log.as_ref(), host))?;
+    let report = finalize_observer_hid_sync(run_res, hid_sync_error).inspect_err(|_| {
+        log_host_memory_stop(opts.session_log.as_ref(), host, &opts.shader_cache);
+    })?;
     present_guard.finish();
     let swapchain_stop = snapshot_swapchain_present(opts.live_input.as_ref());
     log_run_stop_with_swapchain(
@@ -19089,7 +19198,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         swapchain_stop.as_ref().map(|(s, d)| (s, *d)),
     );
     watch.write_pending("stop");
-    log_host_memory_stop(opts.session_log.as_ref(), host);
+    log_host_memory_stop(opts.session_log.as_ref(), host, &opts.shader_cache);
     log_vi2_slot_diag_stop(opts.session_log.as_ref(), &booted.vi_state);
     log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
@@ -20267,6 +20376,7 @@ where
             gpu_adapter: None,
             resolution_scale: viberden_session::ResolutionScale::Native,
             pipeline_cache_path: None,
+            shader_cache: KeptShaders::default(),
             failed_shader_dump_dir: None,
             control: None,
             session_log: None,
@@ -20345,6 +20455,7 @@ where
         opts.gpu_adapter.clone(),
         opts.resolution_scale,
         opts.pipeline_cache_path.take(),
+        None,
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
         opts.trace_recorder.clone(),
@@ -24069,7 +24180,11 @@ fn log_vi2_slot_diag_stop(
     }
 }
 
-fn log_host_memory_stop(session_log: Option<&Arc<Mutex<SessionLogWriter>>>, host: &CliHostMemory) {
+fn log_host_memory_stop(
+    session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
+    host: &CliHostMemory,
+    shaders: &KeptShaders,
+) {
     let Some(log_arc) = session_log else {
         return;
     };
@@ -24090,6 +24205,7 @@ fn log_host_memory_stop(session_log: Option<&Arc<Mutex<SessionLogWriter>>>, host
     let (rl, wl, oh, of) = host.producer_access_diag();
     if let Err(err) = writer
         .write_config_line(&format!("[Stop] {line}"))
+        .and_then(|()| writer.write_config_line(&format!("[Stop] {}", shaders.line())))
         .and_then(|()| {
             writer.write_config_line(&format!(
                 "[Stop] producer_access_diag: read_lands={rl} write_lands={wl} overlay_hits={oh} overlay_fallbacks={of}"
@@ -25799,6 +25915,7 @@ fn run_guest_image_with_meta(
                     args.log.save_dir.as_deref(),
                     args.log.nand_dir.as_deref(),
                 ),
+                shader_cache: KeptShaders::default(),
                 failed_shader_dump_dir: shader_dump_target(&args.log),
                 control: control_ref,
                 session_log: session_log.clone(),
@@ -28776,6 +28893,48 @@ mod tests {
         let mut bus = WrittenBytes::default();
         shared.write_report(&report, &mut bus).unwrap();
         assert_eq!(bus.0, [(0x3000, vec![0x78, 0, 0, 0])]);
+    }
+
+    #[test]
+    fn the_shaders_of_a_game_are_kept_in_the_chosen_folder() {
+        let tmp = RunTempDir::new("kept_shaders");
+        let (chosen, sd) = (tmp.0.join("cache"), tmp.0.join("sd"));
+        let path = |chosen: &std::path::Path| {
+            super::default_pipeline_cache_path(Some(chosen), Some(&sd), None, None)
+        };
+        let pipelines = path(&chosen).unwrap();
+        let own = path(&tmp.0.join("other")).unwrap();
+        assert_ne!(pipelines, own);
+        // Where the game can write is no place for what the emulator reads back.
+        assert_eq!(path(&sd.join("cache")), None);
+
+        let game = viberden_types::TitleId::new(0x0400_4860_24DE_C000);
+        let kept = super::KeptShaders::open(Some(&pipelines), game);
+        assert_eq!(
+            kept.line(),
+            "shader_cache: known=0 loaded=0 added=0 broken=0 refused=0"
+        );
+        let file = pipelines.with_file_name("shaders-0400486024dec000.cache");
+        assert!(file.is_file());
+        assert!(file.ancestors().any(|dir| dir.ends_with("cache")));
+        // A second window of the same game goes on without it, and says so.
+        let second = super::KeptShaders::open(Some(&pipelines), game);
+        assert!(second.cache().is_none());
+        assert!(
+            second.line().starts_with("shader_cache: off ("),
+            "{}",
+            second.line()
+        );
+        drop(kept);
+        assert!(
+            super::KeptShaders::open(Some(&pipelines), game)
+                .cache()
+                .is_some()
+        );
+        assert_eq!(
+            super::KeptShaders::open(None, game).line(),
+            "shader_cache: off (no folder that the game cannot see)"
+        );
     }
 
     #[test]
@@ -34128,6 +34287,7 @@ mod tests {
             gpu_adapter: None,
             resolution_scale: viberden_session::ResolutionScale::Native,
             pipeline_cache_path: None,
+            shader_cache: super::KeptShaders::default(),
             failed_shader_dump_dir: None,
             control: None,
             session_log: Some(std::sync::Arc::clone(&writer)),
@@ -34747,6 +34907,7 @@ mod tests {
                     gpu_adapter: None,
                     resolution_scale: viberden_session::ResolutionScale::Native,
                     pipeline_cache_path: None,
+                    shader_cache: super::KeptShaders::default(),
                     failed_shader_dump_dir: None,
                     control: Some((&live_brk, &quit_brk)),
                     session_log: None,
@@ -34776,6 +34937,7 @@ mod tests {
             false,
             None,
             viberden_session::ResolutionScale::Native,
+            None,
             None,
             None,
             Some(std::sync::Arc::clone(&live)),
@@ -34849,6 +35011,7 @@ mod tests {
                         gpu_adapter: None,
                         resolution_scale: viberden_session::ResolutionScale::Native,
                         pipeline_cache_path: None,
+                        shader_cache: super::KeptShaders::default(),
                         failed_shader_dump_dir: None,
                         control: Some((&live, &quit)),
                         session_log: None,
@@ -34905,6 +35068,7 @@ mod tests {
                     gpu_adapter: None,
                     resolution_scale: viberden_session::ResolutionScale::Native,
                     pipeline_cache_path: None,
+                    shader_cache: super::KeptShaders::default(),
                     failed_shader_dump_dir: None,
                     control: Some((&live_f1, &quit_f1)),
                     session_log: None,
@@ -34943,6 +35107,7 @@ mod tests {
                     gpu_adapter: None,
                     resolution_scale: viberden_session::ResolutionScale::Native,
                     pipeline_cache_path: None,
+                    shader_cache: super::KeptShaders::default(),
                     failed_shader_dump_dir: None,
                     control: Some((&live_f2, &quit_f2)),
                     session_log: None,
@@ -35208,6 +35373,7 @@ mod tests {
                     gpu_adapter: None,
                     resolution_scale: viberden_session::ResolutionScale::Native,
                     pipeline_cache_path: None,
+                    shader_cache: super::KeptShaders::default(),
                     failed_shader_dump_dir: None,
                     control: None,
                     session_log: None,
@@ -35789,6 +35955,7 @@ mod tests {
                 gpu_adapter: None,
                 resolution_scale: viberden_session::ResolutionScale::Native,
                 pipeline_cache_path: None,
+                shader_cache: super::KeptShaders::default(),
                 failed_shader_dump_dir: None,
                 control: None,
                 session_log: None,
@@ -37804,6 +37971,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(std::sync::Arc::clone(&recorder)),
             None,
             false,
@@ -37820,6 +37988,7 @@ mod tests {
                 gpu_adapter: None,
                 resolution_scale: viberden_session::ResolutionScale::Native,
                 pipeline_cache_path: None,
+                shader_cache: super::KeptShaders::default(),
                 failed_shader_dump_dir: None,
                 control: None,
                 session_log: None,
@@ -38042,6 +38211,7 @@ mod tests {
                 false,
                 None,
                 viberden_session::ResolutionScale::Native,
+                None,
                 None,
                 None,
                 None,
@@ -38486,10 +38656,7 @@ mod tests {
             log: RunLogArgs::default(),
         };
         let err = run_nro(&verify_args, Ok(None)).unwrap_err();
-        assert!(
-            err.contains("A32") && err.contains("verify-base"),
-            "unexpected verify-base error: {err}"
-        );
+        assert!(err.contains("A32") && err.contains("verify-base"), "{err}");
 
         // 2. [B2] Control hook updates live.steps / svc_breaks and honors quit -> QuitRequested.
         let main_mods = [viberden_hos::ExefsModuleInput {
@@ -38539,6 +38706,7 @@ mod tests {
                     gpu_adapter: None,
                     resolution_scale: viberden_session::ResolutionScale::Native,
                     pipeline_cache_path: None,
+                    shader_cache: super::KeptShaders::default(),
                     failed_shader_dump_dir: None,
                     control: Some((&live_run, &no_quit)),
                     session_log: None,
@@ -38593,6 +38761,7 @@ mod tests {
                     gpu_adapter: None,
                     resolution_scale: viberden_session::ResolutionScale::Native,
                     pipeline_cache_path: None,
+                    shader_cache: super::KeptShaders::default(),
                     failed_shader_dump_dir: None,
                     control: Some((&live_brk, &no_quit)),
                     session_log: None,
@@ -38654,6 +38823,7 @@ mod tests {
                     gpu_adapter: None,
                     resolution_scale: viberden_session::ResolutionScale::Native,
                     pipeline_cache_path: None,
+                    shader_cache: super::KeptShaders::default(),
                     failed_shader_dump_dir: None,
                     control: None,
                     session_log: None,
@@ -40188,6 +40358,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 false,
                 true,
             )?;
@@ -40778,6 +40949,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 false,
                 true,
             )?;
@@ -41224,6 +41396,7 @@ mod tests {
                     None,
                     viberden_session::ResolutionScale::Native,
                     Some(path),
+                    None,
                     None,
                     None,
                     None,
@@ -43722,6 +43895,7 @@ mod tests {
             false,
             None,
             viberden_session::ResolutionScale::Native,
+            None,
             None,
             None,
             None,

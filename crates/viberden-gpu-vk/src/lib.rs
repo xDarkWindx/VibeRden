@@ -28,6 +28,7 @@ pub(crate) mod renderdoc_api;
 pub(crate) mod resident_surfaces;
 pub(crate) mod resources;
 pub mod seams;
+pub mod shader_disk_cache;
 pub mod shaders;
 pub(crate) mod shared_list;
 pub(crate) mod spans;
@@ -108,6 +109,7 @@ pub use seams::{
     VALIDATION_INSTANCE_EXTENSIONS, VALIDATION_LAYER_NAME, VkExtensionRequests,
     validate_swapchain_format,
 };
+pub use shader_disk_cache::{ShaderDiskCache, ShaderDiskCacheStats};
 pub use shaders::{
     PRESENT_BICUBIC_FRAG_SPV, PRESENT_COPY_FRAG_SPV, PRESENT_FSR1_EASU_FRAG_SPV,
     PRESENT_FSR1_RCAS_FRAG_SPV, PRESENT_FULLSCREEN_VERT_SPV, PRESENT_FXAA_FRAG_SPV,

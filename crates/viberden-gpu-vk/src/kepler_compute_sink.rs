@@ -27,10 +27,10 @@ use viberden_shader::ir::{StorageImageBinding, StorageImageDim, StorageImageForm
 use viberden_shader::ir::{handle_word_offsets, read_handle};
 use viberden_shader::{
     CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
-    MaxwellHeader, MaxwellSphType, ResourceInfo, ShaderIsa, ShaderStage, TRANSLATOR_REVISION,
-    TexTarget, Texture2dBinding, TranslateConfig, TranslateResult, cbuf_descriptor_binding,
-    hash_spirv_words, split_table_entry, translate_ampere_compute_to_spirv,
-    translate_maxwell_parts,
+    MaxwellHeader, MaxwellSphType, ResourceInfo, ShaderCacheKey, ShaderError, ShaderIsa,
+    ShaderStage, TRANSLATOR_REVISION, TexTarget, Texture2dBinding, TranslateConfig,
+    TranslateResult, cbuf_descriptor_binding, hash_spirv_words, split_table_entry,
+    translate_ampere_compute_to_spirv, translate_maxwell_parts,
 };
 use viberden_types::{ByteLen, GpuFenceSeq, GpuVAddr};
 
@@ -64,6 +64,7 @@ use crate::maxwell_3d_state::{
     tex_target_to_vk_types,
 };
 use crate::resources::{VkBufferEntry, dev_handles, find_memory_type};
+use crate::shader_disk_cache::ShaderDiskCache;
 use crate::shaders::validate_spirv_words;
 
 /// Bytecode, its hash, the instruction set and the translation of a compute shader.
@@ -283,6 +284,47 @@ pub(crate) fn synthesize_compute_header(qmd: &QmdDescriptor) -> MaxwellHeader {
         gs_threads_per_input_primitive: 0,
         raw,
     }
+}
+
+/// What names the translation of `code` for `qmd`: all that it is made of.
+fn compute_disk_key(
+    code: &[u8],
+    header: &MaxwellHeader,
+    config: &TranslateConfig,
+) -> ShaderCacheKey {
+    // The translator takes these from the launch, and the key of a graphics shader knows nothing
+    // of them.
+    let mut launch = Vec::with_capacity(MAXWELL_HEADER_BYTES + 12);
+    launch.extend_from_slice(&header.raw);
+    launch.extend_from_slice(&header.local_memory_size.to_le_bytes());
+    launch.extend_from_slice(&header.local_memory_crs_size.to_le_bytes());
+    ShaderCacheKey::compute_for_config(code, ShaderStage::Compute, &launch, config)
+}
+
+/// Translates `code`, unless `disk` has it from a run before this one.
+fn translate_compute(
+    disk: Option<&ShaderDiskCache>,
+    code: &[u8],
+    qmd: &QmdDescriptor,
+    config: &TranslateConfig,
+) -> Result<TranslateResult, ShaderError> {
+    let header = synthesize_compute_header(qmd);
+    let disk = disk.map(|disk| (disk, compute_disk_key(code, &header, config)));
+    if let Some((disk, key)) = &disk
+        && let Some(kept) = disk.load(key, code)
+    {
+        return Ok(kept);
+    }
+    let made = match config.isa {
+        ShaderIsa::Maxwell => translate_maxwell_parts(&header, code, config),
+        ShaderIsa::Ampere => {
+            translate_ampere_compute_to_spirv(code, header.local_memory_size, config)
+        }
+    }?;
+    if let Some((disk, key)) = disk {
+        disk.add(key, code, &made);
+    }
+    Ok(made)
 }
 
 pub(crate) fn validate_compute_shader_resources(
@@ -4782,6 +4824,7 @@ pub struct ComputeImageContext {
     ssbo_alias_rejects: u64,
     ssbo_probed_bytes: u64,
     null_texture_bindings: u64,
+    shader_disk_cache: Option<Arc<ShaderDiskCache>>,
     last_vk_error: Option<String>,
     perf: ComputePerfSnapshot,
 }
@@ -4878,15 +4921,8 @@ impl ComputeImageHost for ComputeImageContext {
         translate_config.unnormalized_tex_mask = tex.unnormalized_mask;
         translate_config.sampled_buffer_tex_mask = tex.sampled_buffer_mask;
         translate_config.tex_sample_grid = tex.sample_grid.0;
-        let translated = match isa {
-            ShaderIsa::Maxwell => {
-                let header = synthesize_compute_header(qmd);
-                translate_maxwell_parts(&header, code, &translate_config)
-            }
-            ShaderIsa::Ampere => {
-                translate_ampere_compute_to_spirv(code, local_memory_size, &translate_config)
-            }
-        };
+        let disk = self.shader_disk_cache.as_deref();
+        let translated = translate_compute(disk, code, qmd, &translate_config);
         let tr = match translated {
             Ok(tr) => tr,
             Err(e) => {
@@ -5011,6 +5047,7 @@ pub struct VkKeplerComputeSink {
     translation_cache_misses: u64,
     failed_translation_cache_hits: u64,
     shader_dump: Option<ShaderDumpTarget>,
+    shader_disk_cache: Option<Arc<ShaderDiskCache>>,
     failed_shader_dump_errors: u64,
     last_failed_shader_dump_error: Option<String>,
     last_vk_error: Option<String>,
@@ -5077,6 +5114,7 @@ impl VkKeplerComputeSink {
             translation_cache_misses: 0,
             failed_translation_cache_hits: 0,
             shader_dump: None,
+            shader_disk_cache: None,
             failed_shader_dump_errors: 0,
             last_failed_shader_dump_error: None,
             last_vk_error: None,
@@ -5094,6 +5132,11 @@ impl VkKeplerComputeSink {
     /// shader is also written alongside its SPIR-V (`.spv`).
     pub fn set_shader_dump(&mut self, target: Option<ShaderDumpTarget>) {
         self.shader_dump = target;
+    }
+
+    /// Sets where translated shaders are kept from one run to the next.
+    pub fn set_shader_disk_cache(&mut self, cache: Option<Arc<ShaderDiskCache>>) {
+        self.shader_disk_cache = cache;
     }
 
     /// Cumulative host I/O errors encountered while dumping failed/translated compute shaders.
@@ -5411,6 +5454,7 @@ error={err_msg}
             ssbo_alias_rejects: 0,
             ssbo_probed_bytes: 0,
             null_texture_bindings: 0,
+            shader_disk_cache: self.shader_disk_cache.clone(),
             last_vk_error: None,
             perf: ComputePerfSnapshot::default(),
         }
@@ -5513,15 +5557,8 @@ error={err_msg}
         translate_config.unnormalized_tex_mask = tex.unnormalized_mask;
         translate_config.sampled_buffer_tex_mask = tex.sampled_buffer_mask;
         translate_config.tex_sample_grid = tex.sample_grid.0;
-        let translated = match isa {
-            ShaderIsa::Maxwell => {
-                let header = synthesize_compute_header(qmd);
-                translate_maxwell_parts(&header, code, &translate_config)
-            }
-            ShaderIsa::Ampere => {
-                translate_ampere_compute_to_spirv(code, local_memory_size, &translate_config)
-            }
-        };
+        let disk = self.shader_disk_cache.as_deref();
+        let translated = translate_compute(disk, code, qmd, &translate_config);
         let tr = match translated {
             Ok(tr) => {
                 if let Err(io_err) = self.dump_translated_compute_shader(code, &tr) {
@@ -8450,6 +8487,39 @@ pub(crate) mod tests {
         sink.dispatch(&snap, &mut bus).unwrap();
         assert_eq!(sink.pipelines_cached(), 1);
         assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn a_compute_shader_on_disk_is_that_of_its_launch() {
+        let folder = std::env::temp_dir().join(format!("viberden-compute-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let path = folder.join("shaders.cache");
+        let code = pack_bundles(&[enc_exit()]);
+        let first = sample_qmd([1, 1, 1], [8, 8, 1], 0);
+        let mut more_local = first;
+        more_local.shader_local_memory_low_size += 64;
+        let mut more_crs = first;
+        more_crs.shader_local_memory_crs_size += 64;
+        let more_shared = sample_qmd([1, 1, 1], [8, 8, 1], 256);
+        let other_groups = sample_qmd([1, 1, 1], [4, 8, 1], 0);
+        let config = |qmd| build_compute_translate_config(&TranslateConfig::default(), qmd);
+        let run = |disk: &ShaderDiskCache, qmd| {
+            translate_compute(Some(disk), &code, qmd, &config(qmd)).unwrap()
+        };
+        let made = {
+            let disk = ShaderDiskCache::open(&path).unwrap();
+            run(&disk, &first)
+        };
+        let disk = ShaderDiskCache::open(&path).unwrap();
+        assert_eq!(run(&disk, &first), made);
+        assert_eq!(disk.stats().loaded, 1);
+        for other in [&more_local, &more_crs, &more_shared, &other_groups] {
+            run(&disk, other);
+            assert_eq!(disk.stats().loaded, 1, "{other:?}");
+        }
+        // The number of groups is not part of the shader.
+        run(&disk, &sample_qmd([9, 9, 9], [8, 8, 1], 0));
+        assert_eq!(disk.stats().loaded, 2);
     }
 
     #[test]

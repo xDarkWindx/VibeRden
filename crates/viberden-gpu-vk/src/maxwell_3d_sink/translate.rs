@@ -9,7 +9,7 @@ use viberden_gpu_core::maxwell::{
 use viberden_shader::{
     AttrId, AttributeWords, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader,
     ShaderBytecodeDigest, ShaderCacheKey, ShaderIsa, ShaderStage, TranslateConfig, TranslateResult,
-    XfbConfig, translate_to_spirv,
+    XfbConfig, translate_to_spirv, validate_spirv_structure,
 };
 
 use super::by_draw_state::ByDrawState;
@@ -141,8 +141,19 @@ impl super::data_stage::DataStage {
             ));
         }
         let t_tr = self.perf.start_timer();
-        self.perf.shader_tr_misses.fetch_add(1, Ordering::Relaxed);
-        let res = translate_to_spirv(bytecode, config).map_err(|err| {
+        let on_disk = cache_key.zip(self.shader_disk_cache.as_deref());
+        let kept = on_disk.and_then(|(key, disk)| disk.load(&key, bytecode));
+        let is_kept = kept.is_some();
+        if !is_kept {
+            self.perf.shader_tr_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        // Checked here, once per shader, and not again for every pipeline it is part of.
+        let made = match kept {
+            Some(res) => Ok(res),
+            None => translate_to_spirv(bytecode, config)
+                .and_then(|res| validate_spirv_structure(&res.spirv).map(|()| res)),
+        };
+        let res = made.map_err(|err| {
             let err_msg = err.to_string();
             match self.dump_failed_shader(bytecode, config, err_tag, &err_msg) {
                 Ok(()) => {
@@ -183,6 +194,9 @@ impl super::data_stage::DataStage {
         if let Err(dump_err) = self.dump_translated_shader(bytecode, &res) {
             self.failed_shader_dump_errors = self.failed_shader_dump_errors.saturating_add(1);
             self.last_failed_shader_dump_error = Some(dump_err);
+        }
+        if !is_kept && let Some((key, disk)) = cache_key.zip(self.shader_disk_cache.as_deref()) {
+            disk.add(key, bytecode, &res);
         }
         let arc_res = Arc::new(res);
         Vk3dPerfAtomics::add_ns_opt(&self.perf.shader_tr_ns, t_tr);

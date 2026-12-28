@@ -13,6 +13,7 @@ pub mod frontend;
 pub mod header;
 pub mod ir;
 pub mod mesh;
+mod saved;
 
 pub use backend::spirv::{
     SPIRV_MAGIC, SPIRV_VERSION_1_3, emit_spirv, emit_spirv_with_config, emit_spirv_with_outputs,
@@ -49,6 +50,7 @@ pub use ir::{
     TEXTURE_2D_BINDING_BASE, TEXTURE_POOL_SLOTS, TablePart, TessControlInfo, TessEvalInfo,
     TexLodMode, TexTarget, Texture2dBinding, ValueId, WatchdogReport, split_table_entry,
 };
+pub use saved::TRANSLATOR_SOURCES;
 
 use std::time::Instant;
 

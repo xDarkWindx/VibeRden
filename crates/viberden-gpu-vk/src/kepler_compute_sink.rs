@@ -4814,6 +4814,10 @@ pub struct ComputeImageContext {
 }
 
 impl ComputeImageContext {
+    pub(crate) const fn knows_caps(&self) -> bool {
+        self.caps_synced
+    }
+
     /// Updates cached device capabilities once `VulkanWorker` reports them.
     pub(crate) fn sync_caps(&mut self, caps: ShaderDeviceCaps, limits: ComputeDeviceLimits) {
         if !self.caps_synced {

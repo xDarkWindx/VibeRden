@@ -1598,7 +1598,6 @@ impl SplitImageStage {
                         .synced_compute_limits
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    self.compute_ctx.sync_caps(caps, cl.unwrap_or_default());
                     Ok((caps, cl))
                 });
                 let _ = reply.send(res);
@@ -1634,6 +1633,20 @@ impl SplitImageStage {
         };
         Vk3dPerfAtomics::add_ns_opt(&self.image.perf.image_phase_ns, t_img_ph);
         res
+    }
+
+    /// Tells the compute context what the device can do. The data stage finds that out by itself
+    /// when draws came before the first dispatch, and then sends nothing that would say so here.
+    fn learn_compute_caps(&mut self) {
+        if self.compute_ctx.knows_caps() {
+            return;
+        }
+        let caps = *(self.image.synced_device_caps.lock()).unwrap_or_else(PoisonError::into_inner);
+        let limits =
+            *(self.image.synced_compute_limits.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let (Some(caps), Some(limits)) = (caps, limits) {
+            self.compute_ctx.sync_caps(caps, limits);
+        }
     }
 
     /// Executes a single [`ImageOp`] on `viberden-gpu-image`, returning recycled scratch buffers
@@ -1714,6 +1727,7 @@ impl SplitImageStage {
                 self.exec_resident_clear(&cmd, work_seqs, bus)
             }
             ImageOpInner::ResidentCompute(comp) => {
+                self.learn_compute_caps();
                 let comp = *comp;
                 let mut recycled = RecycledComputeScratch::default();
                 let res = self.image.finish_resident_compute_images(
@@ -1794,7 +1808,6 @@ impl SplitImageStage {
                         .synced_compute_limits
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    self.compute_ctx.sync_caps(caps, cl.unwrap_or_default());
                     Ok((caps, cl))
                 });
                 let _ = reply.send(res);

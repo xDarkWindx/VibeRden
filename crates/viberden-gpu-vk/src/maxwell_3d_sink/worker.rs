@@ -1532,15 +1532,16 @@ impl WorkerState {
             if let Some(wp) = self.config.window_present.as_ref() {
                 session.attach_window_swapchain(wp.hwnd, wp.display)?;
             }
+            // The limits first: whoever finds the capabilities takes both, once.
+            *self
+                .synced_compute_limits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(session.compute_device_limits());
             *self
                 .synced_device_caps
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) =
                 Some(session.device_limits().to_shader_device_caps());
-            *self
-                .synced_compute_limits
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(session.compute_device_limits());
             self.d24_unorm_s8_supported.store(
                 session.device_limits().d24_unorm_s8_supported,
                 Ordering::Release,

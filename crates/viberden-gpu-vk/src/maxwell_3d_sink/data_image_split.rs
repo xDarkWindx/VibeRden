@@ -304,6 +304,8 @@ pub struct SplitDataStage {
     last_inval_cache_gen: (u64, u64, u64, u64),
     pending_inline_pages: Vec<u64>,
     last_sent_op_seq: Arc<AtomicU64>,
+    /// The counter that the image stage was last told to count samples in. It starts without one.
+    selected_zpass: Option<ChannelHandle>,
     cached_compute_limits: Option<ComputeDeviceLimits>,
     turing_gob_swap: bool,
     residency_mode: GpuResidencyMode,
@@ -313,6 +315,8 @@ pub struct SplitDataStage {
 pub struct SplitImageStage {
     image: ImageStage,
     compute_ctx: ComputeImageContext,
+    /// Where the draws that follow count their samples.
+    selected_zpass: Option<ChannelHandle>,
     undo_journal: Arc<UndoJournal>,
     images_op_progress: Arc<BackStageProgress>,
     ret_tx: Option<SyncSender<ImageReturnItem>>,
@@ -397,6 +401,7 @@ impl VkMaxwell3dSink {
             last_inval_cache_gen: (0, 0, 0, 0),
             pending_inline_pages: Vec::new(),
             last_sent_op_seq,
+            selected_zpass: None,
             cached_compute_limits: None,
             turing_gob_swap,
             residency_mode,
@@ -404,6 +409,7 @@ impl VkMaxwell3dSink {
         let image_half = SplitImageStage {
             image,
             compute_ctx,
+            selected_zpass: None,
             undo_journal,
             images_op_progress,
             ret_tx: Some(ret_tx),
@@ -759,10 +765,15 @@ impl SplitDataStage {
         }))
     }
 
-    /// Prepares a `SelectZPass` op in stream order.
-    pub fn prepare_select_zpass(&mut self, counter: Option<ChannelHandle>) -> ImageOp {
+    /// Prepares a `SelectZPass` op in stream order, or nothing while the counter stays the same:
+    /// every draw names its counter, and one more op for each would double what crosses to the
+    /// image stage.
+    pub fn prepare_select_zpass(&mut self, counter: Option<ChannelHandle>) -> Option<ImageOp> {
+        if std::mem::replace(&mut self.selected_zpass, counter) == counter {
+            return None;
+        }
         let op_seq = self.allocate_op_seq();
-        ImageOp(ImageOpInner::SelectZPass { op_seq, counter })
+        Some(ImageOp(ImageOpInner::SelectZPass { op_seq, counter }))
     }
 
     /// Prepares a `ClearZPass` op in stream order.
@@ -1545,7 +1556,10 @@ impl SplitImageStage {
             ImageOpInner::ZPassReportDeferred { value, target, .. } => self
                 .image
                 .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(value, target))),
-            ImageOpInner::SelectZPass { counter, .. } => self.image.send_zpass_selection(counter),
+            ImageOpInner::SelectZPass { counter, .. } => {
+                self.selected_zpass = counter;
+                self.image.send_zpass_selection(counter)
+            }
             ImageOpInner::ClearZPass { counter, .. } => self
                 .image
                 .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
@@ -1686,6 +1700,8 @@ impl SplitImageStage {
                     return Ok(());
                 };
                 self.image.step_rdc_capture();
+                // It may have been taken back meanwhile, or the worker may be a new one.
+                self.image.send_zpass_selection(self.selected_zpass)?;
                 let mut recycled = RecycledDrawScratch::default();
                 let res = self.image.resident_draw(
                     &draw.cmd,
@@ -1718,6 +1734,8 @@ impl SplitImageStage {
             }
             ImageOpInner::ExactDraw { op, .. } => {
                 self.image.step_rdc_capture();
+                // It may have been taken back meanwhile, or the worker may be a new one.
+                self.image.send_zpass_selection(self.selected_zpass)?;
                 if self.image.config.residency_mode != GpuResidencyMode::Exact {
                     self.image.cached_land_handle.land_all_dirty_surfaces(bus)?;
                 }
@@ -1755,7 +1773,10 @@ impl SplitImageStage {
                 self.image
                     .finish_zpass_report(PreparedZPassReport::Immediate, &report, bus)
             }
-            ImageOpInner::SelectZPass { counter, .. } => self.image.send_zpass_selection(counter),
+            ImageOpInner::SelectZPass { counter, .. } => {
+                self.selected_zpass = counter;
+                self.image.send_zpass_selection(counter)
+            }
             ImageOpInner::ClearZPass { counter, .. } => self
                 .image
                 .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
@@ -2562,6 +2583,25 @@ mod tests {
             assert_eq!(taken.records.len(), 1);
             assert_eq!(taken.keep_producer, vec![false]);
         }
+    }
+
+    #[test]
+    fn draws_that_count_in_one_place_say_so_once() {
+        let sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        let compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default());
+        let undo = Arc::new(UndoJournal::new());
+        let prog = Arc::new(BackStageProgress::new());
+        let (mut data, mut image) = sink.split_into_data_image(compute, undo, prog);
+        let [first, second] = [1, 2].map(|index| ChannelHandle::from_raw_parts(index, 1).unwrap());
+        assert_eq!(image.selected_zpass, None);
+        assert!(data.prepare_select_zpass(None).is_none());
+        for counter in [Some(first), Some(second), None, Some(first)] {
+            let op = data.prepare_select_zpass(counter).unwrap();
+            image.execute_op_no_bus(op).unwrap();
+            assert_eq!(image.selected_zpass, counter);
+            assert!(data.prepare_select_zpass(counter).is_none());
+        }
+        image.shutdown_worker();
     }
 
     #[test]

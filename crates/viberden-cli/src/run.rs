@@ -10165,7 +10165,7 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
             .prepare_select_zpass(counter);
-        self.emit_op(op)
+        op.map_or(Ok(()), |op| self.emit_op(op))
     }
 
     fn clear_zpass_counter(&mut self, counter: ChannelHandle) -> Result<(), GpuExecError> {

@@ -424,6 +424,10 @@ impl EntryRanges {
         out
     }
 
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     fn as_slices(&self) -> (&[(u64, u64)], &[(u64, u64)]) {
         let head = self
             .inline
@@ -960,7 +964,7 @@ mod tests {
 
         // Same RT again -> empty newly_covered, op_seq bumped to 3.
         let second = t.insert(3, &[(0x1000, 0x2000)], 0);
-        assert!(second.is_empty());
+        assert_eq!(second.len(), 0);
         assert_eq!(t.overlap_op_seq(&[(0x1500, 0x100)], 0), Some(3));
         assert_eq!(t.overlap_op_seq(&[(0x5000, 0x100)], 0), None);
 
@@ -993,7 +997,7 @@ mod tests {
         assert_eq!(newly1, vec![(0x10_0000, 0x2000)]);
         // Same non-zero sig coalesces in O(1) without returning newly covered bytes.
         let newly2 = shared.insert_with_sig(12, 1, &[(0x10_0000, 0x2000)], 0);
-        assert!(newly2.is_empty());
+        assert_eq!(newly2.len(), 0);
         assert!(shared.overlaps_after(&[(0x10_1000, 0x100)], 11));
         assert!(!shared.overlaps_after(&[(0x10_1000, 0x100)], 12));
         assert!(!shared.overlaps_after(&[(0x90_0000, 0x100)], 0));
@@ -1062,7 +1066,7 @@ mod tests {
 
         idx.remove_ranges(99, &wide_r, true);
         idx.collect_candidates(&disjoint, phys_mask_for_ranges(&disjoint), &mut out);
-        assert!(out.is_empty());
+        assert_eq!(out.len(), 0);
     }
 
     #[test]
@@ -1073,7 +1077,7 @@ mod tests {
         assert_eq!(n1, r.to_vec());
         // ImageStage caught up (images_seq == 10), cache unchanged -> returns empty, bumps op_seq.
         let n2 = t.insert_with_sig_hint(12, 42, &r, 10, true);
-        assert!(n2.is_empty());
+        assert_eq!(n2.len(), 0);
         assert_eq!(t.overlap_op_seq(&[(0x20_0500, 0x100)], 11), Some(12));
         // ImageStage caught up (images_seq == 12), cache changed -> returns range, bumps op_seq.
         let n3 = t.insert_with_sig_hint(15, 42, &r, 12, false);

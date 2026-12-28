@@ -735,6 +735,10 @@ impl DirtySurfaceIndex {
     ///
     /// Survives concurrent `publish()` calls from earlier worker ops and is retired atomically
     /// when `VulkanWorker` completes the op with `publish_with_retire(_, Some(seq))`.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the caller gives its only copy away"
+    )]
     pub(crate) fn pre_mark(&self, seq: u64, ranges: Arc<[(u64, u64)]>) {
         if ranges.is_empty() {
             return;
@@ -746,7 +750,8 @@ impl DirtySurfaceIndex {
         // ALWAYS record the entry in `pending_pre_marks` even when `merged` already covers it so
         // an earlier op retiring from `merged` cannot unmark these bytes.
         let already_covered = ranges_cover(&st.merged, &ranges);
-        st.pending_pre_marks.push((seq, Arc::clone(&ranges)));
+        let owed = Arc::clone(&ranges);
+        st.pending_pre_marks.push((seq, owed));
         let total_count = st
             .worker_count
             .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));

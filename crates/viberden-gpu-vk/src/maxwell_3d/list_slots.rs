@@ -392,6 +392,10 @@ impl Maxwell3dVkSession {
 
     /// Copies `count` contiguous 32-bit carried words from `slot[first_word..first_word+count]`
     /// into a resident SSBO buffer on GPU.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separate parts of the state that the caller has split already"
+    )]
     pub(crate) fn copy_list_words_to_ssbo(
         &mut self,
         slot: u32,

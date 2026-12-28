@@ -1,4 +1,4 @@
-//! Data-phase preparation for resident draws, compute dispatches, and ZPass query reports
+//! Data-phase preparation for resident draws, compute dispatches, and `ZPass` query reports
 //! (`docs/architecture.md` §5.4, M15 Stage 2).
 //!
 //! Separates guest-buffer validation and `DirtySsboIndex` registration (`CbufReadCache`,
@@ -74,10 +74,6 @@ pub(super) struct LocalDirtySsboState {
 
 /// Data-phase state of [`super::VkMaxwell3dSink`], isolated from `ImageStage` (`TextureDecodeCache`,
 /// `SurfaceMirror`, `DescriptorPoolCache`, `WorkerHandle`) at compile time.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each bool is an independent data-stage capability or cache-sync flag"
-)]
 pub(super) struct DataStage {
     pub(super) config: VkMaxwell3dSinkConfig,
     pub(super) translate_config: TranslateConfig,
@@ -265,7 +261,6 @@ pub(super) struct PreparedDrawGeometry {
     pub(super) cached_max_index: MaxIndexScan,
     pub(super) vertex_buffers: Vec<(u32, Vec<u8>)>,
     pub(super) resident_vbs: Vec<(u32, u64, u64, u64)>,
-    pub(super) host_restart: ListRestart,
     pub(super) tex_handles: PreparedDrawTexHandles,
     pub(super) op_seq: u64,
     pub(super) work_seqs: ImageWorkSeqBudget,
@@ -390,6 +385,10 @@ impl DataStage {
     }
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "on the path of every draw or dispatch"
+    )]
     pub(super) fn recycle_draw_scratch(&mut self, recycled: &mut RecycledDrawScratch) {
         if let Some(v) = recycled.cbufs.take() {
             self.scratch_cbufs = v;
@@ -427,6 +426,10 @@ impl DataStage {
     }
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "on the path of every draw or dispatch"
+    )]
     pub(super) fn recycle_compute_scratch(&mut self, recycled: &mut RecycledComputeScratch) {
         if let Some(mut v) = recycled.cbufs.take() {
             v.clear();
@@ -539,7 +542,6 @@ impl DataStage {
             cached_max_index,
             vertex_buffers,
             resident_vbs,
-            host_restart,
             tex_handles: PreparedDrawTexHandles::default(),
             op_seq: 0,
             work_seqs: ImageWorkSeqBudget::default(),

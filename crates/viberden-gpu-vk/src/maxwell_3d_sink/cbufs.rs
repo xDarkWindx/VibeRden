@@ -646,6 +646,10 @@ pub(crate) struct CbufReadCache {
     pub(super) inline_page_epochs: InlinePageEpochTable,
     pub(super) zero_cbufs: FxHashMap<usize, (Arc<[u8]>, u64)>,
     pub(super) zero_inline_ids: FxHashMap<usize, u64>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub(super) native_root_cache: Box<
         [Option<(
             usize,
@@ -900,7 +904,7 @@ impl CbufReadCache {
                 let mut heap: Vec<(u64, u64)> = Vec::new();
                 let ranges: &[(u64, u64)] = if spans.len() <= stack.len() {
                     let mut n = 0_usize;
-                    for &(pa, len) in spans.iter() {
+                    for &(pa, len) in spans {
                         if let Some(slot) = stack.get_mut(n) {
                             *slot = (pa, len as u64);
                             n = n.saturating_add(1);
@@ -953,7 +957,7 @@ impl CbufReadCache {
                 let mut heap: Vec<(u64, u64)> = Vec::new();
                 let ranges: &[(u64, u64)] = if spans.len() <= stack.len() {
                     let mut n = 0_usize;
-                    for &(pa, len) in spans.iter() {
+                    for &(pa, len) in spans {
                         if let Some(slot) = stack.get_mut(n) {
                             *slot = (pa, len as u64);
                             n = n.saturating_add(1);
@@ -1274,6 +1278,10 @@ impl CbufReadCache {
     }
 
     #[inline]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     fn read_cached_tracked_with_epochs(
         &mut self,
         address: GpuVAddr,
@@ -1908,7 +1916,7 @@ impl CbufReadCache {
                                     let (data_part, tail_part) = buf.split_at_mut(data_len);
                                     let mut off = 0usize;
                                     let mut all_ok = true;
-                                    for &(pa, slen) in spans.iter() {
+                                    for &(pa, slen) in spans {
                                         let end = off.saturating_add(slen);
                                         let Some(dst_s) = data_part.get_mut(off..end) else {
                                             all_ok = false;
@@ -1951,7 +1959,7 @@ impl CbufReadCache {
                                     let (data_part, tail_part) = buf.split_at_mut(data_len);
                                     let mut off = 0usize;
                                     let mut all_ok = true;
-                                    for &(pa, slen) in spans.iter() {
+                                    for &(pa, slen) in spans {
                                         let end = off.saturating_add(slen);
                                         let Some(dst_s) = data_part.get_mut(off..end) else {
                                             all_ok = false;
@@ -2002,7 +2010,7 @@ impl CbufReadCache {
                                 if entry.consecutive_misses >= 1 {
                                     let mut off = 0usize;
                                     let mut all_ok = true;
-                                    for &(pa, slen) in spans.iter() {
+                                    for &(pa, slen) in spans {
                                         let end = off.saturating_add(slen);
                                         let Some(dst_s) = data_part.get_mut(off..end) else {
                                             all_ok = false;
@@ -2694,6 +2702,10 @@ pub(super) fn collect_compute_cbuf_cpu_spans(
 #[expect(
     clippy::too_many_arguments,
     reason = "fetches compute constant buffers into reusable scratch Vecs, binding GPU-dirty pure UBOs directly from resident SSBOs"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequence of steps over the same state, in the order that they happen"
 )]
 pub(super) fn fetch_compute_cbufs_cached_into(
     resources: &viberden_shader::ResourceInfo,
@@ -4302,13 +4314,13 @@ mod inline_coherence_tests {
         // CPU write invalidates the armed page -> strike 1/3 (still recovers after clean
         // observations); two more invalidations reach the 3-strike cap and block re-arming until
         // >= 60 frames elapse.
-        for strike in 1..=3u64 {
-            bus.ram[..64].fill(0x30u8.saturating_add(strike as u8));
-            bus.global_ep = 1u64.saturating_add(strike);
-            bus.non_inline_ep = 1u64.saturating_add(strike);
-            bus.armed_ep = 1u64.saturating_add(strike);
-            bus.region_ep_0 = 1u64.saturating_add(strike);
-            bus.page_epoch = 1u64.saturating_add(strike);
+        for strike in 1..=3u8 {
+            bus.ram[..64].fill(0x30u8.saturating_add(strike));
+            bus.global_ep = 1u64.saturating_add(u64::from(strike));
+            bus.non_inline_ep = 1u64.saturating_add(u64::from(strike));
+            bus.armed_ep = 1u64.saturating_add(u64::from(strike));
+            bus.region_ep_0 = 1u64.saturating_add(u64::from(strike));
+            bus.page_epoch = 1u64.saturating_add(u64::from(strike));
             cache.on_submit_boundary();
             let ep_s = CbufEpochSnapshot::capture(&bus, &cache.dirty_ssbos);
             let _ = cache
@@ -4323,7 +4335,7 @@ mod inline_coherence_tests {
             if strike < 3 {
                 assert_eq!(
                     bus.arm_calls.load(Ordering::Relaxed),
-                    usize::try_from(strike.saturating_add(1)).unwrap()
+                    usize::from(strike.saturating_add(1))
                 );
             } else {
                 // At 3 strikes, stays blocked while < 60 frames have elapsed.
@@ -4659,6 +4671,7 @@ mod inline_coherence_tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn fetch_compute_cbuf_reads_only_cpu_pointer_spans_and_binds_dirty_ssbo_resident() {
         use std::cell::RefCell;
 
@@ -4767,10 +4780,14 @@ mod inline_coherence_tests {
         };
 
         let dirty_ssbos = Arc::new(DirtySsboIndex::default());
-        let mut ssbo_cache = SsboContentCache::default();
-        ssbo_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
-        let mut cbuf_cache = CbufReadCache::default();
-        cbuf_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
+        let mut ssbo_cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty_ssbos),
+            ..SsboContentCache::default()
+        };
+        let mut cbuf_cache = CbufReadCache {
+            dirty_ssbos: Arc::clone(&dirty_ssbos),
+            ..CbufReadCache::default()
+        };
 
         let (bytes, _) = ssbo_cache
             .get_or_probe_for_access(
@@ -4927,11 +4944,11 @@ mod inline_coherence_tests {
             reads: u64,
         }
         impl GpuMemoryReader for ZeroMapBus {
-            fn read_gpu(&mut self, _va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
                 self.reads += 1;
                 Err(GpuExecError::UnmappedGpuVa {
-                    gpu_va: _va,
-                    len: ByteLen::new(_dst.len() as u64),
+                    gpu_va,
+                    len: ByteLen::new(dst.len() as u64),
                 })
             }
         }
@@ -5212,6 +5229,10 @@ mod inline_coherence_tests {
     }
 
     #[test]
+    #[expect(
+        clippy::similar_names,
+        reason = "the names that the cache gives to its buffers"
+    )]
     fn dynamic_cbuf_direct_read_swaps_pooled_arc_safely_and_recycles_on_equal() {
         use std::cell::RefCell;
         struct DynBus {
@@ -5633,6 +5654,7 @@ mod inline_coherence_tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn failed_direct_physical_read_does_not_corrupt_cached_entry_bytes() {
         use std::cell::Cell;
 
@@ -5865,6 +5887,7 @@ mod inline_coherence_tests {
             pa_base: u64,
         }
         impl viberden_gpu_core::maxwell::GpuMemoryReader for TwoPageCbufBus {
+            #[expect(clippy::cast_possible_truncation, reason = "small numbers of the test")]
             fn read_gpu(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
                 let off = (va.get() - self.va_base) as usize;
                 dst.copy_from_slice(&self.ram[off..off + dst.len()]);
@@ -5898,6 +5921,7 @@ mod inline_coherence_tests {
             fn global_write_epoch(&self) -> Option<u64> {
                 Some(1)
             }
+            #[expect(clippy::cast_possible_truncation, reason = "small numbers of the test")]
             fn resolve_single_span_phys_mapped_prefix(
                 &self,
                 va: GpuVAddr,
@@ -5971,6 +5995,7 @@ mod inline_coherence_tests {
             gmmu_gen: u64,
         }
         impl viberden_gpu_core::maxwell::GpuMemoryReader for BumpEpochCbufBus {
+            #[expect(clippy::cast_possible_truncation, reason = "small numbers of the test")]
             fn read_gpu(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
                 let off = (va.get() - self.va_base) as usize;
                 dst.copy_from_slice(&self.ram[off..off + dst.len()]);
@@ -6001,6 +6026,7 @@ mod inline_coherence_tests {
                 let avail = (self.ram.len() as u64).checked_sub(off)?;
                 (avail >= len.get()).then_some(self.pa_base + off)
             }
+            #[expect(clippy::cast_possible_truncation, reason = "small numbers of the test")]
             fn resolve_single_span_phys_mapped_prefix(
                 &self,
                 va: GpuVAddr,

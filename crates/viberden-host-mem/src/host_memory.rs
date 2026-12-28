@@ -89,6 +89,12 @@ pub(crate) const fn has_content_epoch_headroom(current: ContentEpoch, required: 
     PAGE_STAMP_EPOCH_MASK.saturating_sub(current.get()) >= required
 }
 
+/// An image that the GPU writes: `(image_handle, phys_ranges, bump_epochs_if_unchanged)`.
+pub type ImageProducerMark<'a> = (ImageHandle, &'a [(GuestPAddr, ByteLen)], bool);
+
+/// What [`HostMemory::mark_image_producers_batch`] checked of a mark before it changes anything.
+type PreparedImageMark = (ProducerOwner, Vec<(u64, u64)>, bool, bool);
+
 /// A batch of inline writes with more bytes than this takes the coherence gate.
 const MAX_UNGATED_BYTES: usize = 64 * 1024;
 
@@ -2253,11 +2259,11 @@ impl<T, L> HostMemory<T, L> {
             return Ok(DrainStats::default());
         }
         let mut state = self.lock_gate()?;
-        let stats = state.write_log.drain_all_in_order(f);
+        let drained = state.write_log.drain_all_in_order(f);
         if state.write_log.is_empty() {
             self.write_log_non_empty.store(false, Ordering::Release);
         }
-        Ok(stats)
+        Ok(drained)
     }
 
     /// Opens an exclusive SPSC [`HostMemoryAccessGuard`] for `writer` (`09563d63`).
@@ -2749,7 +2755,7 @@ impl<T, L> HostMemory<T, L> {
     /// synchronized for those pages before the error is returned.
     pub fn mark_image_producers_batch(
         &self,
-        items: &[(ImageHandle, &[(GuestPAddr, ByteLen)], bool)],
+        items: &[ImageProducerMark<'_>],
         fence_seq: GpuFenceSeq,
         work_seq: WorkSeq,
     ) -> Result<(), HostMemoryError> {
@@ -2763,8 +2769,7 @@ impl<T, L> HostMemory<T, L> {
         if work_seq == WorkSeq::ZERO {
             return Err(PageLedgerError::InvalidWritePos.into());
         }
-        let mut prepared: Vec<(ProducerOwner, Vec<(u64, u64)>, bool, bool)> =
-            Vec::with_capacity(items.len());
+        let mut prepared: Vec<PreparedImageMark> = Vec::with_capacity(items.len());
         for &(image_handle, ranges, bump_if_unchanged) in items {
             let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
             for &(paddr, len) in ranges {
@@ -2952,11 +2957,7 @@ impl<T, L> HostMemory<T, L> {
         {
             sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             let reserved_pages = self.trapped_reservation_pages();
-            let changed_slice = if !changed_overflow.is_empty() {
-                changed_overflow.sort_unstable();
-                changed_overflow.dedup();
-                changed_overflow.as_slice()
-            } else {
+            let changed_slice = if changed_overflow.is_empty() {
                 let s = changed_stack.get_mut(..changed_len).unwrap_or(&mut []);
                 s.sort_unstable();
                 let mut write = 0usize;
@@ -2971,6 +2972,10 @@ impl<T, L> HostMemory<T, L> {
                     }
                 }
                 s.get(..write).unwrap_or(&[])
+            } else {
+                changed_overflow.sort_unstable();
+                changed_overflow.dedup();
+                changed_overflow.as_slice()
             };
             sync_shared_fastmem_for_physical_pages(
                 binding,
@@ -3405,7 +3410,7 @@ impl<T, L> HostMemory<T, L> {
             let mut written: Vec<(GuestPAddr, ByteLen)> = Vec::new();
             for (paddr, byte_len, bytes) in validated_writes {
                 if let Err(err) = self.device_memory.write_physical(paddr, bytes) {
-                    apply_res = Err(err.into());
+                    apply_res = Err(err);
                     break;
                 }
                 match written.last_mut() {
@@ -4274,11 +4279,7 @@ impl<T, L> HostMemory<T, L> {
         {
             sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             let reserved_pages = self.trapped_reservation_pages();
-            let changed_slice = if !changed_overflow.is_empty() {
-                changed_overflow.sort_unstable();
-                changed_overflow.dedup();
-                changed_overflow.as_slice()
-            } else {
+            let changed_slice = if changed_overflow.is_empty() {
                 let s = changed_stack.get_mut(..changed_len).unwrap_or(&mut []);
                 s.sort_unstable();
                 let mut write = 0usize;
@@ -4293,6 +4294,10 @@ impl<T, L> HostMemory<T, L> {
                     }
                 }
                 s.get(..write).unwrap_or(&[])
+            } else {
+                changed_overflow.sort_unstable();
+                changed_overflow.dedup();
+                changed_overflow.as_slice()
             };
             let _ = sync_shared_fastmem_for_physical_pages(
                 binding,
@@ -5164,6 +5169,10 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one retry loop over the producers of a write"
+    )]
     fn prepare_write_phase1<'a>(
         &'a self,
         addr: GuestVAddr,
@@ -5307,10 +5316,10 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                         break;
                     }
                 }
-                let producer_slices: &[(GuestPAddr, &[u8])] = if !overflow_slices.is_empty() {
-                    &overflow_slices
-                } else {
+                let producer_slices: &[(GuestPAddr, &[u8])] = if overflow_slices.is_empty() {
                     inline_slices.get(..inline_len).unwrap_or(&[])
+                } else {
+                    &overflow_slices
                 };
                 let overlaid = !reject_overlay
                     && !producer_slices.is_empty()
@@ -7082,6 +7091,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one page after the other through every query"
+    )]
     fn page_stamp_mirror_matches_ledger_across_lock_free_queries() {
         let hp = viberden_types::HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
         let dram = ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(8));

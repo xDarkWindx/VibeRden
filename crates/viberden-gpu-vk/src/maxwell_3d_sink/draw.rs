@@ -196,10 +196,6 @@ struct StageTexBank {
     sampled_buffer_mask: u128,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is a separate validity condition"
-)]
 /// Outcome of attempting to re-arm TIC/TSC descriptor pages after a 4 KiB page write.
 enum DescRearmOutcome {
     Rearmed {
@@ -307,6 +303,10 @@ fn desc_pages_cooled_down(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "separate parts of the state that the caller has split already"
+)]
 fn try_rearm_desc_pages(
     desc_words: &[WatchedDescWord],
     tex_page_stamps: &[(PageIndex, ContentEpoch)],
@@ -409,6 +409,10 @@ fn try_rearm_desc_pages(
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "facts that do not depend on each other"
+)]
 pub(super) struct StageTexBankMemo {
     shader_key: ShaderCacheKey,
     tic_pool: Maxwell3dDescriptorPool,
@@ -515,10 +519,6 @@ impl ImageStage {
         clippy::too_many_arguments,
         reason = "resident draw path orchestrates RT/ZETA residency, RT-as-texture, feedback copy, and Verify oracle"
     )]
-    #[expect(
-        clippy::similar_names,
-        reason = "stage prefixes vs, tcs, tes, gs and fs are the names used across the backend; tic and tsc are the hardware names of the two descriptor pools"
-    )]
     pub(super) fn resident_draw(
         &mut self,
         cmd: &super::data_stage::PreparedDrawImageCmd,
@@ -591,6 +591,10 @@ impl ImageStage {
         reason = "stage prefixes vs, tcs, tes, gs and fs are the names used across the backend; tic and tsc are the hardware names of the two descriptor pools"
     )]
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "on the path of every draw or dispatch"
+    )]
     fn resident_draw_inner(
         &mut self,
         cmd: &super::data_stage::PreparedDrawImageCmd,
@@ -624,7 +628,6 @@ impl ImageStage {
             cached_max_index,
             mut vertex_buffers,
             mut resident_vbs,
-            host_restart: _,
             tex_handles,
             op_seq,
             mut work_seqs,
@@ -1150,15 +1153,32 @@ impl ImageStage {
                     self.perf.tex_memo_slow_res.fetch_add(1, Ordering::Relaxed);
                     let are_same_surfaces = m.resident_bounds.iter().copied().all(untouched);
                     let pre_res_armed = bus.armed_invalidation_epoch();
+                    #[expect(
+                        clippy::items_after_statements,
+                        reason = "next to the only code that uses it"
+                    )]
                     const INLINE_CLEAN_RES: usize = 8;
                     let mut inline_stamps: [&[(PageIndex, ContentEpoch)]; INLINE_CLEAN_RES] =
                         [&[]; INLINE_CLEAN_RES];
-                    let mut inline_ids: [Option<(u64, &Arc<[(PageIndex, ContentEpoch)]>)>;
+                    #[expect(
+                        clippy::type_complexity,
+                        reason = "spelled out where it is used, and nowhere else"
+                    )]
+                    let mut inline_ids: [Option<(
+                        u64,
+                        &Arc<[(PageIndex, ContentEpoch)]>,
+                    )>;
                         INLINE_CLEAN_RES] = [None; INLINE_CLEAN_RES];
                     let mut inline_len = 0_usize;
                     let mut overflow_stamps: Vec<&[(PageIndex, ContentEpoch)]> = Vec::new();
-                    let mut overflow_ids: Vec<(u64, &Arc<[(PageIndex, ContentEpoch)]>)> =
-                        Vec::new();
+                    #[expect(
+                        clippy::type_complexity,
+                        reason = "spelled out where it is used, and nowhere else"
+                    )]
+                    let mut overflow_ids: Vec<(
+                        u64,
+                        &Arc<[(PageIndex, ContentEpoch)]>,
+                    )> = Vec::new();
                     let mut all_dirty_now = true;
                     let rbs_lookup_ok = m.resident_bindings.iter_mut().all(|(rb, _)| match &mut rb
                         .source
@@ -4676,6 +4696,7 @@ mod desc_rearm_tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn try_rearm_desc_pages_handles_rearm_race_strike_cap_and_decline() {
         let va = GpuVAddr::new(0x10_1020);
         let desc = [(va, None, [0x11u8; 32])];

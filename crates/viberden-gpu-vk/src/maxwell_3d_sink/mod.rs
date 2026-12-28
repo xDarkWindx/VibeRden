@@ -67,12 +67,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use viberden_gpu_core::maxwell::list_indirect::{
-    ListDrawWords, ListSlotTable, SLOT_WORDS, is_placeholder, placeholder_slot, placeholder_word,
-};
-use viberden_gpu_core::maxwell::{
-    GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dDrawSnapshot,
-};
+use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotTable, SLOT_WORDS};
+use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell2dBlitOp};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{
     AstcDecodeMode, GpuProfileConfig, GpuResidencyMode, ImageAliasMode, LinearClearFillMode,
@@ -510,7 +506,6 @@ impl VkMaxwell3dSink {
             resident_batch_flushes: Arc::new(AtomicU64::new(0)),
             verify_blit_sink: None,
             phys_range_cache: PhysRangeCache::with_perf(Arc::clone(&perf)),
-            rt_alias_valid_cache: Vec::with_capacity(8),
             mirror_epoch: Arc::new(AtomicU64::new(1)),
             topology_epoch: Arc::new(AtomicU64::new(1)),
             land_epoch: Arc::new(AtomicU64::new(1)),
@@ -698,13 +693,13 @@ impl VkMaxwell3dSink {
         self.image.perf.image_landings.most_frequent(count)
     }
 
-    /// Number of times a whole-page ZPass report was narrowed to exact-byte tracking.
+    /// Number of times a whole-page `ZPass` report was narrowed to exact-byte tracking.
     #[must_use]
     pub fn zpass_narrowed(&self) -> u64 {
         self.data.dirty_ssbos.zpass_narrowed()
     }
 
-    /// Breakdown of whole-page ZPass report narrowings by reason `(write, watch, producer)`.
+    /// Breakdown of whole-page `ZPass` report narrowings by reason `(write, watch, producer)`.
     #[must_use]
     pub fn zpass_narrow_counts(&self) -> (u64, u64, u64) {
         self.data.dirty_ssbos.zpass_narrow_counts()
@@ -916,27 +911,6 @@ impl VkMaxwell3dSink {
             .owed_words_landed
             .fetch_add(u64::from(count), Ordering::Relaxed);
         Ok(())
-    }
-
-    /// The draw with the words that the GPU wrote to the slots of its parameters.
-    fn draw_with_list_words(
-        &mut self,
-        draw: &Maxwell3dDrawSnapshot,
-    ) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
-        let mut draw = draw.clone();
-        for parameter in [&mut draw.vertex_count, &mut draw.vertex_first] {
-            if is_placeholder(*parameter) {
-                let mut words = [0_u32; SLOT_WORDS as usize];
-                self.read_list_slots_inner(&[placeholder_slot(*parameter)], &mut words)?;
-                let word = words.get(placeholder_word(*parameter) as usize);
-                *parameter = *word.ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
-            }
-        }
-        self.data
-            .list_slots
-            .readbacks_back
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(draw)
     }
 
     /// Synchronously downloads the raw 3-word payloads for `slots` into `out_words`.

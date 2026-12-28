@@ -69,7 +69,6 @@ use crate::maxwell_3d::{
     Vk3dPerfAtomics, Vk3dPerfSnapshot, ZPassReportTarget,
 };
 use crate::maxwell_3d_state::{DepthState, ListRestart, Maxwell3dSampleCount};
-use crate::resident_surfaces::DirtySurfaceIndex;
 use crate::{ValidationReport, VkBackendError};
 
 /// Shared read-only atomic capabilities written by `VulkanWorker` and polled by `SplitDataStage`.
@@ -169,7 +168,6 @@ enum ImageOpInner {
     },
     Barrier {
         op_seq: u64,
-        _method: u16,
     },
     InlineCbufWritten {
         op_seq: u64,
@@ -263,6 +261,10 @@ impl ImageOp {
 }
 
 /// Recycled scratch buffers returned non-blockingly from `ImageStage` back to `DataStage`.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a box would allocate on the path of every draw"
+)]
 pub(super) enum ImageReturnItem {
     DrawScratch {
         scratch: RecycledDrawScratch,
@@ -288,6 +290,10 @@ pub struct SplitDataStage {
     undo_journal: Arc<UndoJournal>,
     images_op_progress: Arc<BackStageProgress>,
     ret_rx: Option<Receiver<ImageReturnItem>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "the boxes go to the next stage and back as they are"
+    )]
     draw_slot_pool: Vec<Box<ImageDrawSlot>>,
     scratch_img_write_ranges: Vec<(u64, u64)>,
     last_draw_target_key: Option<DrawTargetPhysKey>,
@@ -317,7 +323,7 @@ impl std::fmt::Debug for SplitDataStage {
         f.debug_struct("SplitDataStage")
             .field("last_sent_op_seq", &self.last_sent_op_seq())
             .field("residency_mode", &self.residency_mode)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -325,7 +331,7 @@ impl std::fmt::Debug for SplitImageStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SplitImageStage")
             .field("consumed_seq", &self.images_op_progress.consumed_seq())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -670,12 +676,6 @@ impl SplitDataStage {
         &self.data.dirty_ssbos
     }
 
-    #[cfg(test)]
-    #[must_use]
-    pub(super) fn dirty_surfaces(&self) -> &Arc<DirtySurfaceIndex> {
-        &self.data.dirty_surfaces
-    }
-
     /// Pulls cached device caps into `DataStage` and `compute_sink` if `VulkanWorker` has
     /// published them (lock-free once synced).
     pub fn try_pull_cached_caps(&mut self) {
@@ -772,9 +772,9 @@ impl SplitDataStage {
     }
 
     /// Prepares a `Barrier` op in stream order.
-    pub fn prepare_barrier(&mut self, _method: u16) -> ImageOp {
+    pub fn prepare_barrier(&mut self) -> ImageOp {
         let op_seq = self.allocate_op_seq();
-        ImageOp(ImageOpInner::Barrier { op_seq, _method })
+        ImageOp(ImageOpInner::Barrier { op_seq })
     }
 
     /// Prepares a `ReadListSlots` op carrying a reply channel for synchronous SL-5 readback.
@@ -794,8 +794,8 @@ impl SplitDataStage {
     /// Prepares a 3D draw on `DataStage` and registers its Rule 2 target physical ranges in
     /// [`ImageWritesInFlight`] before returning the [`ImageOp`] for `ImageStage`.
     #[expect(
-        clippy::too_many_arguments,
-        reason = "forwards draw command, callbacks, and memory bus to shared DataStage::prepare_draw_with_state_epoch"
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
     )]
     pub fn prepare_draw(
         &mut self,
@@ -1145,7 +1145,7 @@ impl SplitDataStage {
             ImageComputeOp {
                 op_seq,
                 prepared,
-                snapshot: Box::new(snapshot.clone()),
+                snapshot: Box::new(*snapshot),
             },
         ))))
     }
@@ -1357,6 +1357,10 @@ impl SplitDataStage {
     }
 
     /// Prepares an indirect-list landing op (`LandListWordsAsync` or synchronous fallback).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separate parts of the state that the caller has split already"
+    )]
     pub fn prepare_land_list_words(
         &mut self,
         dst_va: GpuVAddr,
@@ -1820,6 +1824,10 @@ impl SplitImageStage {
         res
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     fn exec_resident_clear(
         &mut self,
         raw_cmd: &Maxwell3dClearSnapshot,
@@ -2073,7 +2081,7 @@ impl SplitImageStage {
         }
         // Fallback: land overlapping dirty surfaces and run exact CPU 2D blit.
         let _ = self.image.cached_land_handle.land_all_dirty_surfaces(bus)?;
-        let _ = viberden_gpu_core::maxwell::execute_blit2d_on_bus(
+        let () = viberden_gpu_core::maxwell::execute_blit2d_on_bus(
             op,
             turing_gob_swap,
             viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES,
@@ -2425,7 +2433,7 @@ mod tests {
             Some(2),
             Some(&undo),
         );
-        assert!(merged.is_empty());
+        assert_eq!(merged.len(), 0);
 
         // Reading [0x20004..0x20008) at P=2 sees GPU byte 0xAA via undo replay!
         let mut view = ram;
@@ -2440,7 +2448,7 @@ mod tests {
         assert_eq!(newly1, vec![(0x8000, 0x1000)]);
         // Repeated draw to same RT returns empty (avoids redundant cache invalidation).
         let newly2 = iw.insert(8, &[(0x8000, 0x1000)], 0);
-        assert!(newly2.is_empty());
+        assert_eq!(newly2.len(), 0);
         assert!(iw.overlaps_after(&[(0x8200, 0x100)], 4));
         assert!(iw.overlaps_after(&[(0x8200, 0x100)], 7));
         assert!(!iw.overlaps_after(&[(0x8200, 0x100)], 8));

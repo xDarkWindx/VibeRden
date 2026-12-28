@@ -181,6 +181,10 @@ impl DataStage {
         spans
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     fn register_written_range(
         &mut self,
         range: WrittenRange,
@@ -343,7 +347,7 @@ impl DataStage {
                 continue;
             };
             let mut at = start;
-            for &(pa, len) in phys.iter() {
+            for &(pa, len) in phys {
                 segments.push((at, pa, len));
                 at = at.saturating_add(len);
             }
@@ -374,10 +378,9 @@ impl DataStage {
         )?;
         let mut final_meta_rev = published_meta_rev;
         if let Some((pre_armed, post_armed)) = armed_pair
-            && added
-                .new_phys
-                .iter()
-                .all(|&(pa, len)| len > 0 && (pa & 0xFFF) == 0 && (len & 0xFFF) == 0)
+            && added.new_phys.iter().all(|&(pa, len)| {
+                len > 0 && pa.is_multiple_of(0x1000) && len.is_multiple_of(0x1000)
+            })
             && self.ssbo_content_cache.note_self_producer_marked(
                 entry_base,
                 content_id,

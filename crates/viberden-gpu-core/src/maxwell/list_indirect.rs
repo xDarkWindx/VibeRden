@@ -1150,6 +1150,9 @@ pub struct ComputeListFront {
     committing: Vec<u32>,
 }
 
+/// `(register, value)` pairs.
+type RegWrites = Vec<(u16, u32)>;
+
 impl ComputeListFront {
     #[inline]
     #[must_use]
@@ -1791,7 +1794,7 @@ impl DrawListFront {
         params: &mut [u32],
         table: &ListSlotTable,
         releases: &mut Vec<u16>,
-    ) -> (Vec<(u16, u32)>, Vec<(u16, u32)>) {
+    ) -> (RegWrites, RegWrites) {
         let lookup = |ph: u32| -> u32 {
             let s = placeholder_slot(ph);
             let w = placeholder_word(ph) as usize;
@@ -1999,7 +2002,7 @@ mod tests {
             &table,
             &mut releases,
         );
-        assert!(releases.is_empty());
+        assert_eq!(releases, [] as [u16; 0]);
         assert!(front.holds(DRAW_COUNT_REGISTER, placeholder(slot, 0)));
         assert!(front.holds_shadow(DRAW_COUNT_REGISTER, placeholder(slot, 0)));
 
@@ -2034,7 +2037,7 @@ mod tests {
             &table,
             &mut releases,
         );
-        assert!(releases.is_empty());
+        assert_eq!(releases, [] as [u16; 0]);
 
         // Untagged Passthrough write overwrites regs, while shadow retains slot_a.
         let mut regs_val = (100_u32, 200_u32);
@@ -2082,7 +2085,7 @@ mod tests {
             &table,
             &mut releases,
         );
-        assert!(releases.is_empty());
+        assert_eq!(releases, [] as [u16; 0]);
         assert!(front.holds(DRAW_COUNT_REGISTER, placeholder(slot_a, 0)));
         assert!(front.holds(DRAW_FIRST_REGISTER, placeholder(slot_a, 1)));
         assert_eq!(table.stats().readbacks_front, 0);
@@ -2166,7 +2169,7 @@ mod tests {
             &table,
             &mut releases,
         );
-        assert!(releases.is_empty());
+        assert_eq!(releases, [] as [u16; 0]);
 
         // Subsequent Track untagged overwrite clears both regs and shadow -> releases slot_a.
         front.prune(|_| 555, |_| 555, &table, &mut releases);

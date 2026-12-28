@@ -1683,6 +1683,10 @@ impl MaxwellComputeEngine {
         Ok(false)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one launch, read from its QMD field by field"
+    )]
     fn execute_ampere_pcas_signal(
         &mut self,
         argument: u32,

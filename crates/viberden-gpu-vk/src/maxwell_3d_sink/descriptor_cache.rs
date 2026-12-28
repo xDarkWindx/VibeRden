@@ -397,6 +397,10 @@ impl DescriptorPoolCache {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     pub(super) fn get_sampler(
         &mut self,
         pool: Maxwell3dDescriptorPool,
@@ -669,6 +673,10 @@ impl DescriptorPoolCache {
     #[expect(
         clippy::too_many_lines,
         reason = "lookup, revalidation and refill share the borrowed page"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separate parts of the state that the caller has split already"
     )]
     pub(super) fn get_tic_slot_mut(
         &mut self,

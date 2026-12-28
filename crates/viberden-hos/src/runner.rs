@@ -140,6 +140,10 @@ pub struct RunnerQuantumProgress {
 
 /// Configuration parameters for [`GuestMachine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "facts that do not depend on each other"
+)]
 pub struct RunnerConfig {
     /// Maximum ticks executed by a single thread before rotating cores (must be `>= 1`).
     pub quantum_ticks: u64,

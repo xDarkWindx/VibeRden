@@ -310,15 +310,13 @@ impl DeviceMemory {
             dst_prefix.copy_from_slice(exp_prefix);
         }
         let tail_len = byte_len.saturating_sub(diff_at);
-        // SAFETY: `diff_at < byte_len`, `src` and `dst` are non-overlapping validated slices of
-        // length `byte_len`, so offsetting both by `diff_at` leaves `tail_len` valid bytes.
-        unsafe {
-            atomic_copy_from_backing(
-                src.as_ptr().add(diff_at),
-                dst.as_mut_ptr().add(diff_at),
-                tail_len,
-            );
-        }
+        // SAFETY: `diff_at < byte_len`, the length of `src`.
+        let from = unsafe { src.as_ptr().add(diff_at) };
+        // SAFETY: `diff_at < byte_len`, the length of `dst`.
+        let to = unsafe { dst.as_mut_ptr().add(diff_at) };
+        // SAFETY: `src` and `dst` are validated and apart from each other, and `tail_len` bytes are
+        // left of each after `diff_at`.
+        unsafe { atomic_copy_from_backing(from, to, tail_len) };
         Ok(true)
     }
 

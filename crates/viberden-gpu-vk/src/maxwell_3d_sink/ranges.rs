@@ -139,6 +139,10 @@ const PHYS_RANGE_L1_MASK: usize = PHYS_RANGE_L1_SLOTS - 1;
 const PHYS_RANGE_HIT_FLUSH_MASK: u64 = 255;
 
 #[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "only the low bits choose a slot"
+)]
 const fn phys_range_l1_idx(va: u64, len: u64) -> usize {
     (((va >> 12) ^ (len >> 12) ^ (va >> 20)) as usize) & PHYS_RANGE_L1_MASK
 }

@@ -219,6 +219,10 @@ impl VkMaxwell3dSink {
         clippy::too_many_arguments,
         reason = "linear 2D buffer copy via resident SSBO vkCmdCopyBuffer"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     fn try_resident_linear_buffer_copy_2d(
         &mut self,
         src_va: GpuVAddr,
@@ -930,15 +934,14 @@ impl ImageStage {
                 self.dirty_surfaces
                     .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
             }
-            if dst_newly_dirty {
-                if let Err(err) = work_seqs
+            if dst_newly_dirty
+                && let Err(err) = work_seqs
                     .next()
                     .and_then(|work_seq| self.mark_written(dst_img_id, &dst_rows, work_seq, bus))
-                {
-                    self.dirty_surfaces.cancel_pre_mark(pre_seq);
-                    self.cached_mirror_epoch = 0;
-                    return Err(err);
-                }
+            {
+                self.dirty_surfaces.cancel_pre_mark(pre_seq);
+                self.cached_mirror_epoch = 0;
+                return Err(err);
             }
             self.clear_only_surface_ids.remove(&dst_img_id);
             for old_id in &superseded_image_ids {

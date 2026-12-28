@@ -838,6 +838,10 @@ pub(super) fn fetch_stage_ssbos_with_root_tables<C: AsRef<[u8]>>(
     clippy::too_many_arguments,
     reason = "shares one SsboEpochSnapshot and sync_landed_ssbos across all shader stages in a draw"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequence of steps over the same state, in the order that they happen"
+)]
 fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
     stage: ShaderStage,
     ssbos: &[SsboBinding],

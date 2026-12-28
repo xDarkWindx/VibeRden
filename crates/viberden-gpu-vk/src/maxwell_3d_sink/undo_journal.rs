@@ -308,6 +308,14 @@ impl UndoJournal {
     /// pending `ImageOp`s and drops `SubmitGate::CommandsRun` to avoid deadlock) before waiting
     /// for `ImageStage` to prune older entries, and `after_wait` is invoked after waking (so
     /// `DataStage` re-acquires `SubmitGate::CommandsRun` before reading pre-write bytes).
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     pub fn record_batch_before_write(
         &self,
         op_seq: u64,

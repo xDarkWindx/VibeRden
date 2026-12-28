@@ -1049,10 +1049,10 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                 out.push(d);
                                 continue;
                             } else if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
-                                if !fp_ok {
-                                    p.fast_stat_miss_fp.fetch_add(1, Ordering::Relaxed);
-                                } else {
+                                if fp_ok {
                                     p.fast_stat_miss_dirty.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    p.fast_stat_miss_fp.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         } else if let Some(p) = resident_ctx.as_deref().and_then(|r| r.perf) {
@@ -1949,18 +1949,15 @@ fn fast_static_fp_dirty_ok(
     dirty_count: u64,
     overlaps_dirty: impl FnOnce(&[(u64, u64)]) -> bool,
 ) -> (bool, bool) {
-    let fp_ok = if !surfaces_empty {
-        if topology_epoch != 0 && fs.verified_no_surface_topo_epoch == topology_epoch {
-            true
-        } else {
-            let none = first_phys.is_some_and(no_surface_starting_at);
-            if none && topology_epoch != 0 {
-                fs.verified_no_surface_topo_epoch = topology_epoch;
-            }
-            none
-        }
-    } else {
+    let was_verified = topology_epoch != 0 && fs.verified_no_surface_topo_epoch == topology_epoch;
+    let fp_ok = if surfaces_empty || was_verified {
         true
+    } else {
+        let none = first_phys.is_some_and(no_surface_starting_at);
+        if none && topology_epoch != 0 {
+            fs.verified_no_surface_topo_epoch = topology_epoch;
+        }
+        none
     };
     let dirty_ok = if fp_ok {
         if fs.verified_no_dirty_gen == cur_dirty_gen {
@@ -2473,7 +2470,7 @@ mod fast_resident_tests {
             content_id: 1,
             pixels: Arc::from([]),
             astc_gpu_block_dims: None,
-            sampler: Default::default(),
+            sampler: Maxwell3dSamplerConfig::default(),
         };
         let mut fs = CachedStaticTexFast {
             template: tex,

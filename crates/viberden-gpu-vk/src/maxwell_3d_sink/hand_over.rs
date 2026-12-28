@@ -98,6 +98,14 @@ impl ImageStage {
     ///
     /// `kept` are surfaces that the same operation uses, which have to stay, and `superseded` those
     /// that another one of them takes the place of.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separate parts of the state that the caller has split already"
+    )]
     pub(super) fn try_hand_over(
         &mut self,
         next: &NextSurface<'_>,
@@ -309,8 +317,20 @@ fn take_memory(
     work_seq: WorkSeq,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<Vec<u8>, GpuExecError> {
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     let mut stack_items: [(u64, &[(u64, u64)], bool); 8] = [(0, &[][..], false); 8];
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     let mut heap_items: Vec<(u64, &[(u64, u64)], bool)> = Vec::new();
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     let batch_items: &[(u64, &[(u64, u64)], bool)] = if added.len() <= stack_items.len() {
         for (idx, (slot, (snap, rows))) in stack_items
             .iter_mut()

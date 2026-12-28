@@ -341,14 +341,15 @@ impl ZPassLedger {
         let mut news = std::mem::take(&mut self.news_pages);
         for id in news.drain(..) {
             let mut empty_remove = false;
-            if let Some(page) = self.pages.get_mut(&id) {
-                if std::mem::take(&mut page.is_news) && page.waiting == 0 {
-                    let runs = page.written_runs();
-                    if runs.is_empty() {
-                        empty_remove = true;
-                    } else {
-                        out.push((id, page.write_seq, runs));
-                    }
+            if let Some(page) = self.pages.get_mut(&id)
+                && std::mem::take(&mut page.is_news)
+                && page.waiting == 0
+            {
+                let runs = page.written_runs();
+                if runs.is_empty() {
+                    empty_remove = true;
+                } else {
+                    out.push((id, page.write_seq, runs));
                 }
             }
             if empty_remove {

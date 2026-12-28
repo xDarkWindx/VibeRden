@@ -833,6 +833,10 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     clippy::too_many_arguments,
     reason = "computes content-addressed pipeline key using optional precomputed bytecode digests"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequence of steps over the same state, in the order that they happen"
+)]
 pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     vs_bytecode: &[u8],
     vs_digest: Option<ShaderBytecodeDigest>,
@@ -2001,6 +2005,10 @@ impl Maxwell3dVkSession {
     #[expect(
         clippy::too_many_lines,
         reason = "builds the pipeline key and handles the hit, pending and compile cases"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "the names that the hardware or the addresses have"
     )]
     pub(super) fn get_or_compile_pipeline_for_formats(
         &mut self,

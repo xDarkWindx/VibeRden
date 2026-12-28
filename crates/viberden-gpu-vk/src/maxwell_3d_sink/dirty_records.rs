@@ -159,9 +159,8 @@ impl OverlayRuns {
         start_op: u64,
         max_coalesced: usize,
     ) -> bool {
-        let len_u32 = match u32::try_from(bytes.len()) {
-            Ok(v) => v,
-            Err(_) => return false,
+        let Ok(len_u32) = u32::try_from(bytes.len()) else {
+            return false;
         };
         let end = rel_off.saturating_add(bytes.len() as u64);
         let run_count = self.runs.len();
@@ -221,6 +220,7 @@ impl OverlayRuns {
     }
 
     /// Appends a new run without coalescing. Returns `false` if offsets/lengths exceed `u32`.
+    #[cfg(test)]
     pub(super) fn push(&mut self, rel_off: u64, bytes: &[u8]) -> bool {
         self.push_with_op(rel_off, bytes, 0)
     }
@@ -339,7 +339,7 @@ pub(super) struct DirtySsboRecord {
     pub(super) written_frame: u64,
     /// Number of CPU write overlays absorbed since the last GPU write on this record.
     pub(super) overlay_hit_count: u32,
-    /// `true` while `HostMemory` tracks the full 4 KiB page for this ZPass report owner.
+    /// `true` while `HostMemory` tracks the full 4 KiB page for this `ZPass` report owner.
     pub(super) whole_page_registered: bool,
     /// `true` while every registered write overlapping this record had a proven bounded extent.
     pub(super) write_bounded: bool,
@@ -543,12 +543,10 @@ impl DirtySsboRecord {
         let new_len = meta.entry_len;
         self.written_meta = Some(meta);
         self.clean_stamps_op_seq = op_seq;
-        if new_len == old_len {
-            MetaBoundsChange::Unchanged
-        } else if new_len > old_len {
-            MetaBoundsChange::Widened(new_len)
-        } else {
-            MetaBoundsChange::Shrunk
+        match new_len.cmp(&old_len) {
+            std::cmp::Ordering::Equal => MetaBoundsChange::Unchanged,
+            std::cmp::Ordering::Greater => MetaBoundsChange::Widened(new_len),
+            std::cmp::Ordering::Less => MetaBoundsChange::Shrunk,
         }
     }
 
@@ -773,6 +771,10 @@ impl DirtySsboRecord {
     ///   already holds the newer value).
     /// - `gt_only`: overlays with `start_op > P` not already covered by `discard_le_unapplied`
     ///   (GPU bytes routed into `UndoJournal::patch_first_after(P, ...)` instead of RAM).
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub(super) fn classify_overlays_at(
         &self,
         applied_overlay_patch_seq: u64,
@@ -1129,7 +1131,7 @@ pub(super) struct Growth {
     pub(super) new_phys: Arc<[(u64, u64)]>,
 }
 
-/// Stack-friendly physical ranges returned when extending a ZPass report page.
+/// Stack-friendly physical ranges returned when extending a `ZPass` report page.
 #[derive(Debug)]
 pub(super) enum AddedReportPhys {
     Empty,
@@ -1216,10 +1218,10 @@ impl DirtyRecords {
     pub(super) fn flush_overlay_diag(&mut self) {
         if self.last_overlay_pending_hits > 0 {
             let count = std::mem::take(&mut self.last_overlay_pending_hits);
-            *self
-                .overlay_targets
+            let hits = (self.overlay_targets)
                 .entry(self.last_overlay_shape)
-                .or_insert(0) += count;
+                .or_insert(0);
+            *hits = hits.saturating_add(count);
         }
     }
 
@@ -1267,7 +1269,8 @@ impl DirtyRecords {
 
     pub(super) fn record_overlay_target_other(&mut self) {
         self.invalidate_overlay_cache();
-        *self.overlay_targets.entry((u64::MAX, false)).or_insert(0) += 1;
+        let hits = self.overlay_targets.entry((u64::MAX, false)).or_insert(0);
+        *hits = hits.saturating_add(1);
     }
 
     pub(super) fn iter(&self) -> std::slice::Iter<'_, DirtySsboRecord> {
@@ -1497,7 +1500,7 @@ impl DirtyRecords {
         })
     }
 
-    /// Fast path for adding a sub-report byte span to an already-registered ZPass report page.
+    /// Fast path for adding a sub-report byte span to an already-registered `ZPass` report page.
     /// Skips `pages`, `pages_va`, and segment merging since the full 4 KiB page is already tracked.
     /// Returns newly added byte-exact physical ranges without heap allocation on monotonic appends.
     pub(super) fn extend_report_exact_span(
@@ -1560,6 +1563,10 @@ impl DirtyRecords {
     /// Like [`Self::sole_at`], also returning `(seg_pa_start, seg_pa_end, seg_rel_base)` when
     /// `self.pages.on(&[(seg_start, seg_len)])` names only `id`, guaranteeing sole ownership across
     /// the entire segment so single-slice callers can safely cache it.
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub(super) fn sole_at_with_seg(
         &self,
         address: u64,

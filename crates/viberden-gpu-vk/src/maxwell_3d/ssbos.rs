@@ -543,6 +543,10 @@ impl ResidentSsboBuffers {
     ///
     /// Only [`Maxwell3dVkSession::upload_resident_ssbos`] calls it: the copies have to be recorded
     /// before anything can submit the batch that owns `arena`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separate parts of the state that the caller has split already"
+    )]
     fn apply_updates_into(
         &mut self,
         ctx: &VkHeadlessContext,
@@ -1718,8 +1722,8 @@ mod tests {
 
         let mut flat = super::FlatByteDiffs::default();
         super::diff_against_shadow_flat_into(&shadow, &live, 0, &mut flat);
-        assert!(flat.runs.is_empty());
-        assert!(flat.data.is_empty());
+        assert_eq!(flat.runs.len(), 0);
+        assert_eq!(flat.data.len(), 0);
     }
 
     #[test]
@@ -1784,10 +1788,6 @@ impl Maxwell3dVkSession {
     ///
     /// Leaves `buf.shadow` untouched at the last host-RAM state so `diff_against_shadow` reports
     /// every word whose GPU-filled value differs from guest RAM on readback.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "batched resident buffer fill carries updates and eager readback requests"
-    )]
     pub(crate) fn execute_resident_ssbo_fill(
         &mut self,
         content_id: u64,

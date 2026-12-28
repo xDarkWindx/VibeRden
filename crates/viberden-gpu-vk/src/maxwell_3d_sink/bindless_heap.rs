@@ -446,6 +446,10 @@ impl PoolWatch {
     ///
     /// Whoever calls this has just compared them, but the guest may have written between that and
     /// here, which nothing would tell afterwards. So they are compared again once they are watched.
+    #[expect(
+        clippy::similar_names,
+        reason = "the names that the hardware or the addresses have"
+    )]
     fn begin(
         pool: Maxwell3dDescriptorPool,
         held: &[u8],
@@ -1441,7 +1445,7 @@ pub(super) struct CachedBindlessHeapState {
     /// fast-path skips when inline cbuf writes touch unrelated 2 MiB regions.
     pub(super) unarmed_watch_regions: RegionEpochs,
     pub(super) unarmed_watch_regions_dirty: bool,
-    /// Parallel SoA arrays for 2 MiB physical region armed-invalidation epochs (`16 B/entry`)
+    /// Parallel `SoA` arrays for 2 MiB physical region armed-invalidation epochs (`16 B/entry`)
     /// and the `watched_ranges` indices sharing each region.
     pub(super) watched_region_epochs: Vec<(usize, u64)>,
     pub(super) watched_region_entries: Vec<Vec<usize>>,
@@ -2719,7 +2723,7 @@ impl CachedBindlessHeapState {
                         continue;
                     }
                     *last_epoch = cur_ep;
-                    for &w_idx in entry_indices.iter() {
+                    for &w_idx in entry_indices {
                         let Some(&(slot, va, len, _ep, ref page_stamps)) =
                             self.watched_ranges.get(w_idx)
                         else {
@@ -4684,6 +4688,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn partial_pool_watch_checks_only_unarmed_page_and_falls_back_on_gpu_producer() {
         use std::sync::atomic::AtomicUsize;
         use viberden_gpu_core::maxwell::GpuMemoryReader;
@@ -4885,6 +4890,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn partially_armed_tic_pool_takes_o1_fast_path_within_submit_and_catches_cross_submit_writes() {
         use std::sync::atomic::AtomicUsize;
 
@@ -5094,7 +5100,7 @@ mod tests {
         );
         match out2 {
             HeapCacheOutcome::IncrementalPatch(p) => {
-                assert!(!p.patched_tic_slots.is_empty());
+                assert_ne!(p.patched_tic_slots.len(), 0);
             }
             _ => panic!("expected IncrementalPatch for modified volatile TIC slot"),
         }
@@ -5132,6 +5138,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn partial_tic_pool_mapping_change_with_retry_backoff_does_not_mask_unarmed_write() {
         struct PartialRemapBus {
             ram: Vec<u8>,
@@ -5299,7 +5306,7 @@ mod tests {
         );
         match out3 {
             HeapCacheOutcome::IncrementalPatch(p) => {
-                assert!(!p.patched_tic_slots.is_empty());
+                assert_ne!(p.patched_tic_slots.len(), 0);
             }
             _ => panic!("expected IncrementalPatch after write to unarmed page 1"),
         }

@@ -8212,7 +8212,9 @@ fn fastmem_page_table_validation_backfill_protect_and_split_tracking() {
     let read_slot = |va: u64| -> usize {
         let idx = usize::try_from(va >> 12).unwrap();
         // SAFETY: `pt_ptr` points to `1 << (20 - 12)` committed `usize` slots owned by `arena`.
-        unsafe { std::ptr::read_volatile(pt_ptr.add(idx).cast::<usize>()) }
+        let slot = unsafe { pt_ptr.add(idx) }.cast::<usize>();
+        // SAFETY: as above, and `arena` outlives the read.
+        unsafe { std::ptr::read_volatile(slot) }
     };
 
     // Unmapped `[0, gran)` -> 0; RW `[gran, 2*gran)` -> base_addr; RO `[2*gran, 3*gran)` -> 0;

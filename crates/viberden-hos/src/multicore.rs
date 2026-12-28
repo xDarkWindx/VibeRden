@@ -900,6 +900,10 @@ where
 
     /// Runs all guest cores in parallel until a terminal [`StopReason`] occurs or `on_observer`
     /// returns `true`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     pub fn run_until_stop_with_observer<F, D>(
         mut self,
         max_steps: Option<u64>,
@@ -991,7 +995,15 @@ where
             // Host timer & observer loop runs on the calling thread (`viberden-timer` role).
             // Keeps `shared` locked across `timer_cv.wait_timeout` and runs `on_drain_write_log` /
             // `on_observer` at `tick_interval` cadence instead of on every async GPU wakeup.
+            #[expect(
+                clippy::items_after_statements,
+                reason = "next to the only code that uses it"
+            )]
             const MAX_COALESCED_GPU_POLLS: u32 = 4;
+            #[expect(
+                clippy::items_after_statements,
+                reason = "next to the only code that uses it"
+            )]
             const SVC_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
             let tick_interval = Duration::from_millis(1);
             let mut last_observer_poll = Instant::now()

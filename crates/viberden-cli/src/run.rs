@@ -101,8 +101,8 @@ use viberden_hos::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc
 use viberden_host_mem::{DeviceMemory, FastmemArena};
 use viberden_host_mem::{
     GuestAddressTranslator, GuestMappedSegment, GuestPagePerms, HostCpuMemoryAdapter, HostMemory,
-    HostMemoryAccessGuard, HostMemoryConfig, HostMemoryError, LandOutcome, LandRequest,
-    PendingIcacheOp, PhysicalCoreTopology, ProducerLander, VaBackingUpdate,
+    HostMemoryAccessGuard, HostMemoryConfig, HostMemoryError, ImageProducerMark, LandOutcome,
+    LandRequest, PendingIcacheOp, PhysicalCoreTopology, ProducerLander, VaBackingUpdate,
     pin_current_thread_to_mask, probe_host_page_size, probe_physical_core_topology,
 };
 use viberden_hw_spec::{DramLayout, PlatformFacts};
@@ -420,6 +420,10 @@ fn commit_ssbo_landings_batch_to_host<'a>(
     if items.is_empty() {
         return Ok(Vec::new());
     }
+    #[expect(
+        clippy::items_after_statements,
+        reason = "next to the only code that uses it"
+    )]
     struct Prepared<'a> {
         handle: ImageHandle,
         full: Vec<(GuestPAddr, ByteLen)>,
@@ -533,6 +537,10 @@ impl DynamicGpuProducerLander {
             .clone()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     fn attach_land_handle(
         &self,
         handle: VkMaxwell3dLandHandle,
@@ -2727,6 +2735,10 @@ fn land_phys_ranges_with_guards(
 }
 
 impl CliGpuMemoryBus<'_, '_, '_> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     fn flush_overlapping_resident_surfaces(
         &mut self,
         gpu_va: GpuVAddr,
@@ -4089,7 +4101,10 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         with_effective: bool,
     ) -> viberden_gpu_core::maxwell::BusEpochSnapshot {
         let gmmu_raw = Some(self.as_space.mapping_generation());
-        let primary = self.guards.first().map(|g| g.host());
+        let primary = self
+            .guards
+            .first()
+            .map(viberden_host_mem::HostMemoryAccessGuard::host);
         let host_raw = primary.map(|h| h.translator().current_epoch().get());
         let (gmmu_eff, host_eff) = if with_effective {
             (
@@ -4359,10 +4374,9 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         };
         let first_id = items.first().map_or(0, |x| x.0);
         let fence_seq = GpuFenceSeq::new(work_seq.get());
-        let mut stack_refs: [(ImageHandle, &[(GuestPAddr, ByteLen)], bool); 8] =
-            [(anchor_handle, &[][..], false); 8];
-        let mut heap_refs: Vec<(ImageHandle, &[(GuestPAddr, ByteLen)], bool)> = Vec::new();
-        let batch_refs: &[(ImageHandle, &[(GuestPAddr, ByteLen)], bool)] = if use_heap_meta {
+        let mut stack_refs: [ImageProducerMark<'_>; 8] = [(anchor_handle, &[][..], false); 8];
+        let mut heap_refs: Vec<ImageProducerMark<'_>> = Vec::new();
+        let batch_refs: &[ImageProducerMark<'_>] = if use_heap_meta {
             heap_refs.reserve(meta_count);
             for &(h, start, end, b) in &heap_meta {
                 let slice = all_ranges.get(start..end).unwrap_or(&[]);
@@ -6257,6 +6271,10 @@ type SharedTsgContexts = (
     Arc<Mutex<NativeQmdScheduler>>,
 );
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "facts that do not depend on each other"
+)]
 struct CliMaxwellGpuBackend {
     hosts: Vec<Arc<CliHostMemory>>,
     writer_id: WriterId,
@@ -7702,6 +7720,10 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
             .ok_or(GpuExecError::InvalidSurface("render_condition_unknown"))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     fn read_gpu_coherent(
         &mut self,
         gpu_va: GpuVAddr,
@@ -8344,6 +8366,10 @@ struct ImageStageBatchSender<'a, 's> {
 }
 
 impl<'a, 's> ImageStageBatchSender<'a, 's> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separate parts of the state that the caller has split already"
+    )]
     fn new(
         tx: &'a std::sync::mpsc::SyncSender<ImageStageMsg>,
         ret_rx: &'a std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
@@ -8434,9 +8460,9 @@ impl<'a, 's> ImageStageBatchSender<'a, 's> {
 
     /// Flushes when called from inside a path that already holds a mutable borrow on `commands_run`
     /// (e.g., `UndoJournal` callback after releasing `CommandsRun`).
-    fn flush_without_gate_borrow(&mut self) -> Result<(), GpuExecError> {
+    fn flush_without_gate_borrow(&mut self) {
         if self.pending.is_empty() {
-            return Ok(());
+            return;
         }
         let next_buf = self.take_recycled_vec();
         let ops = std::mem::replace(&mut self.pending, next_buf);
@@ -8454,7 +8480,6 @@ impl<'a, 's> ImageStageBatchSender<'a, 's> {
                 ops,
             }),
         );
-        Ok(())
     }
 }
 
@@ -9079,7 +9104,7 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             )?;
             landed.commit(|entry| {
                 for guard in self.inner.guards.iter() {
-                    let _ = commit_ssbo_landing_to_host(
+                    let () = commit_ssbo_landing_to_host(
                         guard.host(),
                         entry.producer_id,
                         &entry.phys_segments,
@@ -9157,7 +9182,7 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 )?;
                 landed.commit(|entry| {
                     for guard in self.inner.guards.iter() {
-                        let _ = commit_ssbo_landing_to_host(
+                        let () = commit_ssbo_landing_to_host(
                             guard.host(),
                             entry.producer_id,
                             &entry.phys_segments,
@@ -9237,11 +9262,11 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                                 btx.pending.push(BatchedImageOp::PruneFence {
                                     op_seq: prune_target,
                                 });
-                                let _ = btx.flush_without_gate_borrow();
+                                btx.flush_without_gate_borrow();
                             } else if images_op_progress.consumed_seq() >= prune_target {
                                 undo_journal.prune_up_to(prune_target);
                             } else {
-                                let _ = btx.flush_without_gate_borrow();
+                                btx.flush_without_gate_borrow();
                             }
                         }
                     },
@@ -9952,12 +9977,12 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
         self.skipped.record(label)
     }
 
-    fn barrier(&mut self, method: u16) -> Result<(), GpuExecError> {
+    fn barrier(&mut self, _method: u16) -> Result<(), GpuExecError> {
         let op = self
             .data
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
-            .prepare_barrier(method);
+            .prepare_barrier();
         self.emit_op(op)
     }
 
@@ -12042,7 +12067,7 @@ impl AsyncGpuPipelineBackend {
                                     submit_wall_ns
                                 };
                                 split_submit_count = split_submit_count.wrapping_add(1);
-                                let want_hot_diag = (split_submit_count & 63) == 0
+                                let want_hot_diag = split_submit_count.is_multiple_of(64)
                                     || end.front_error.is_some()
                                     || data_failed;
                                 let data_diag_hot = want_hot_diag
@@ -12093,7 +12118,7 @@ impl AsyncGpuPipelineBackend {
                                     submit_wall_ns
                                 };
                                 split_submit_count = split_submit_count.wrapping_add(1);
-                                let want_hot_diag = (split_submit_count & 63) == 0
+                                let want_hot_diag = split_submit_count.is_multiple_of(64)
                                     || end.front_completed.is_err()
                                     || data_failed;
                                 let data_diag_hot = want_hot_diag
@@ -15723,6 +15748,10 @@ fn format_code_stats_line(stats: &CodeStats) -> Option<String> {
     })
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a time or a share to read, not to count with"
+)]
 fn format_hos_lock_stats_line(stats: &viberden_hos::MultiCoreLockStats) -> Option<String> {
     (stats.total_acquires() > 0).then(|| {
         let ms = |ns: u64| ns as f64 / 1_000_000.0;
@@ -15754,6 +15783,10 @@ fn format_hos_lock_stats_line(stats: &viberden_hos::MultiCoreLockStats) -> Optio
     })
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a time or a share to read, not to count with"
+)]
 fn format_svc_top_line(counts: &[u64; 256], max_entries: usize) -> Option<String> {
     let total: u64 = counts.iter().copied().fold(0u64, u64::saturating_add);
     if total == 0 || max_entries == 0 {
@@ -15762,7 +15795,8 @@ fn format_svc_top_line(counts: &[u64; 256], max_entries: usize) -> Option<String
     let mut entries: Vec<(u8, u64)> = counts
         .iter()
         .enumerate()
-        .filter_map(|(idx, &c)| (c > 0).then(|| (u8::try_from(idx).ok(), c)))
+        .filter(|&(_idx, &c)| c > 0)
+        .map(|(idx, &c)| (u8::try_from(idx).ok(), c))
         .filter_map(|(imm, c)| imm.map(|i| (i, c)))
         .collect();
     entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -15792,6 +15826,10 @@ fn format_svc_top_from_map(
     format_svc_top_line(&counts, max_entries)
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a time or a share to read, not to count with"
+)]
 fn format_guest_threads_line(
     stats: &[viberden_hos::GuestThreadCpuStat],
     max_entries: usize,
@@ -22599,6 +22637,7 @@ impl PeriodicStatsState {
         }
     }
 
+    #[cfg(feature = "dynarmic")]
     fn with_diagnostics(mut self, diagnostics: Arc<viberden_hos::GuestDiagnostics>) -> Self {
         self.diagnostics = Some(diagnostics);
         self
@@ -24110,7 +24149,6 @@ fn write_unclean_crash_diagnostics(
     Ok(())
 }
 
-#[expect(clippy::too_many_lines, reason = "one line of the log after another")]
 fn write_jit_block_map_tsv(
     path: &Path,
     blocks: &[viberden_types::JitBlockMapEntry],
@@ -24139,6 +24177,11 @@ fn write_jit_block_map_tsv(
         .map_err(|err| format!("failed to write jit-map `{}`: {err}", path.display()))
 }
 
+#[expect(clippy::too_many_lines, reason = "one line of the log after another")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a time or a share to read, not to count with"
+)]
 fn finish_run_session_artifacts(
     args: &RunArgs,
     session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
@@ -24371,7 +24414,7 @@ fn finish_run_session_artifacts(
                 vk_perf.rest_land_diff_batch,
             ))?;
         }
-        let r8_total = vk_perf
+        let read8_total = vk_perf
             .compute_ptr8_same
             .saturating_add(vk_perf.compute_ptr8_diff)
             .saturating_add(vk_perf.ssbo_rb_early_ready)
@@ -24379,7 +24422,7 @@ fn finish_run_session_artifacts(
             .saturating_add(vk_perf.ssbo_rb_early_absent)
             .saturating_add(vk_perf.first_pa_4096x113)
             .saturating_add(vk_perf.first_pa_draw_fd200);
-        if r8_total != 0 {
+        if read8_total != 0 {
             writer.write_config_line(&format!(
                 "[Stop] compute_read8_diag: same={} diff={} ssbo_rb_early=(ready={} inflight={} absent={}) pa_4096x113={:#x} pa_draw_fd200={:#x}",
                 vk_perf.compute_ptr8_same,
@@ -24397,7 +24440,7 @@ fn finish_run_session_artifacts(
                 if !parts.is_empty() {
                     parts.push(' ');
                 }
-                parts.push_str(&format!("{count}x(off={off:#x},len={len:#x},bnd={bnd})"));
+                let _ = write!(parts, "{count}x(off={off:#x},len={len:#x},bnd={bnd})");
             }
             writer.write_config_line(&format!("[Stop] ssbo_ptr_overlap_diag: {parts}"))?;
         }
@@ -24408,11 +24451,9 @@ fn finish_run_session_artifacts(
                     parts.push(' ');
                 }
                 if written_bytes == u64::MAX && !bounded {
-                    parts.push_str(&format!("{count}x(other)"));
+                    let _ = write!(parts, "{count}x(other)");
                 } else {
-                    parts.push_str(&format!(
-                        "{count}x(written={written_bytes:#x},bnd={bounded})"
-                    ));
+                    let _ = write!(parts, "{count}x(written={written_bytes:#x},bnd={bounded})");
                 }
             }
             writer.write_config_line(&format!("[Stop] overlay_target_diag: {parts}"))?;
@@ -32543,7 +32584,6 @@ mod tests {
             empty_bus.resolve_backing_ranges(GpuVAddr::new(va_a), 64, &mut out),
             Err(GpuExecError::UnmappedGpuVa { .. })
         ));
-        drop(empty_bus);
         let mut live_guards = vec![host.open_producer_view(WriterId::HleService(1)).unwrap()];
         let live_scratch = RefCell::new(super::CliBusScratch::default());
         let live_bus = super::CliGpuMemoryBus {
@@ -34615,6 +34655,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn verify_base_propagates_runtime_options_live_metrics_and_quit() {
         // Loop NRO (`nop; b -4`): dual InterpA64 verify-base honors `quit` and updates live `steps`.
         let loop_code: [u32; 2] = [0xD503_201F, 0x17FF_FFFF];
@@ -36138,6 +36179,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn frame_tcp_marks_session_log_non_benchmark_and_gates_benchmark_valid() {
         let tmp = RunTempDir::new("w20b_frame_tcp_non_benchmark");
         let log_on = tmp.0.join("stream_on.log");
@@ -38521,7 +38563,6 @@ mod tests {
             recorder: Some(&recorder),
         };
         bus_empty.sync_gpu_access(GpuVAddr::new(0x10_0000), &[1, 2, 3, 4], false);
-        drop(bus_empty);
         assert_eq!(
             recorder
                 .lock()
@@ -38548,7 +38589,6 @@ mod tests {
             recorder: Some(&recorder),
         };
         bus_unmapped.sync_gpu_access(GpuVAddr::new(0x20_0000), &[5, 6, 7, 8], true);
-        drop(bus_unmapped);
         // Teardown refuses to unregister a writer whose producer view is still open.
         drop(unmapped_guards);
         assert_eq!(
@@ -42713,7 +42753,6 @@ mod tests {
             rec_bus.land_gpu_image_producer_ranges(7, &[(0, &[0xAB_u8; 4096])], true),
             Ok(true)
         );
-        drop(rec_bus);
 
         let mut cpu_guard = host.open_producer_view(WriterId::CpuCore(0)).unwrap();
         let mut read_back = [0_u8; 16];

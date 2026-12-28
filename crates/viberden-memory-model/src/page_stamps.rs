@@ -170,11 +170,11 @@ mod tests {
     fn ledger() -> (PageLedger, PageStampMirror) {
         let host_page = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
         let ledger = PageLedger::new(PAGES, host_page, PageRewatchConfig::Always).unwrap();
-        (ledger, PageStampMirror::new(PAGES as usize))
+        (ledger, PageStampMirror::new(8))
     }
 
     fn bytes(page: u64, at: u64, len: u64) -> (GuestPAddr, ByteLen) {
-        let paddr = GuestPAddr::new(page * GUEST_PAGE_SIZE + at);
+        let paddr = GuestPAddr::new(page.saturating_mul(GUEST_PAGE_SIZE).saturating_add(at));
         (paddr, ByteLen::new(len))
     }
 
@@ -202,7 +202,7 @@ mod tests {
     }
 
     fn is_open(mirror: &PageStampMirror, page: u64) -> bool {
-        mirror.begin_write().are_open(page, page + 1)
+        mirror.begin_write().are_open(page, page.saturating_add(1))
     }
 
     #[test]
@@ -239,7 +239,7 @@ mod tests {
         let host_page = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
         let often_written = PageRewatchConfig::learned(1, 1).unwrap();
         let mut ledger = PageLedger::new(PAGES, host_page, often_written).unwrap();
-        let mirror = PageStampMirror::new(PAGES as usize);
+        let mirror = PageStampMirror::new(8);
         let cache = ResourceOwner::Buffer(BufferHandle::from_raw_parts(3, 1).unwrap());
         let (paddr, len) = bytes(1, 0, 0x10);
         let _ = ledger.watch_write(cache, paddr, len).unwrap();
@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(mirror.stamp(1), Some(newer.get()));
 
         for close in [watch, |ledger: &mut PageLedger, page, _| {
-            draw_to(ledger, page)
+            draw_to(ledger, page);
         }] {
             close(&mut ledger, 1, 0);
             ledger.flush_dirty_page_stamps_into_mirror(&mirror);
@@ -285,9 +285,10 @@ mod tests {
         }
 
         // A write that found the page open and ends after it was closed does not open it.
-        mirror.begin_write().publish(1, 2, ContentEpoch::new(95));
+        let late = ContentEpoch::new(95);
+        mirror.begin_write().publish(1, 2, late);
         assert!(!is_open(&mirror, 1));
-        assert_eq!(mirror.stamp(1), Some(PAGE_STAMP_GPU_DIRTY_BIT | 95));
+        assert_eq!(mirror.stamp(1), Some(PAGE_STAMP_GPU_DIRTY_BIT | late.get()));
     }
 
     #[test]

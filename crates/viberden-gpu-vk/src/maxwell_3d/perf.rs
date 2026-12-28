@@ -352,6 +352,10 @@ impl Vk3dPerfAtomics {
         items
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     pub(crate) fn snapshot(&self) -> Vk3dPerfSnapshot {
         Vk3dPerfSnapshot {
             draw_ns: self.draw_ns.load(Ordering::Relaxed),
@@ -751,7 +755,10 @@ pub struct Vk3dPerfSnapshot {
 
 impl Vk3dPerfSnapshot {
     /// Formats the non-zero `vkQueueSubmit` cause breakdown as `cause=count` tokens.
+    #[must_use]
     pub fn format_vk_submits_by_cause(&self) -> String {
+        use std::fmt::Write as _;
+
         let mut out = String::new();
         for (idx, label) in SubmitCause::LABELS.iter().enumerate() {
             let n = self.vk_submits_by_cause.get(idx).copied().unwrap_or(0);
@@ -759,7 +766,6 @@ impl Vk3dPerfSnapshot {
                 if !out.is_empty() {
                     out.push(' ');
                 }
-                use std::fmt::Write as _;
                 let _ = write!(out, "{label}={n}");
             }
         }

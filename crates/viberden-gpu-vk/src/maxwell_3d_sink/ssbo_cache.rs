@@ -444,6 +444,10 @@ pub(super) struct SsboContentEntry {
     gpu_written_pages: FxHashSet<PageIndex>,
     /// Per-submit fast validation stamp:
     /// `(submit_seq, gmmu, host, armed, non_inline_or_global, dirty_ssbo_land_gen, hot_inline_hit_gen)`.
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     last_validated_fast: (
         u64,
         Option<u64>,
@@ -763,7 +767,7 @@ impl SsboEpochSnapshot {
 #[inline]
 fn bump_ssbo_ro_hit(local_ro_hits: &mut u64, perf: Option<&Vk3dPerfAtomics>) {
     *local_ro_hits = local_ro_hits.wrapping_add(1);
-    if (*local_ro_hits & 63) == 0
+    if local_ro_hits.is_multiple_of(64)
         && let Some(p) = perf
     {
         p.ssbo_ro_hits.fetch_add(64, Ordering::Relaxed);
@@ -782,6 +786,14 @@ impl SsboContentCache {
     /// (`docs/architecture.md` §5.4 Rule 2). When `bus` (or cached `phys_runs_by_pa`) is available
     /// for a stamped entry, only the overlapping 4 KiB pages are moved into `entry.left_out` so
     /// disjoint slices keep hitting without re-arming or evicting the window.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "the names that the hardware or the addresses have"
+    )]
     pub(super) fn invalidate_phys_ranges(
         &mut self,
         sorted_pa_len: &[(u64, u64)],
@@ -1815,6 +1827,10 @@ impl SsboContentCache {
     /// locally, and returns a cached `Arc<WrittenBufferMeta>` only when `meta_rev` changed (or
     /// when `local_published_rev` is `None`).
     #[inline]
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub(super) fn lookup_for_written_register(
         &mut self,
         entry_base: u64,
@@ -4463,6 +4479,7 @@ mod ssbo_fastpath_tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn fast_stamp_invalidates_on_inline_cbuf_write_to_hot_page() {
         let mut bus = HotInlineBus::new();
         let dirty = Arc::new(DirtySsboIndex::default());
@@ -7110,6 +7127,7 @@ mod hot_page_tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn ro_armed_zero_hot_page_ssbo_fast_hit_survives_submit_and_invalidates_on_armed_overlay_or_sync()
      {
         struct ArmedTestBus {
@@ -7391,6 +7409,7 @@ mod hot_page_tests {
                 out.push((off, len.get()));
                 Ok(())
             }
+            #[expect(clippy::cast_possible_truncation, reason = "small numbers of the test")]
             fn arm_ro_gpu_range(
                 &mut self,
                 gpu_va: GpuVAddr,
@@ -7408,6 +7427,7 @@ mod hot_page_tests {
                         .collect(),
                 ))
             }
+            #[expect(clippy::cast_possible_truncation, reason = "small numbers of the test")]
             fn find_dirty_gpu_pages(
                 &self,
                 stamps: &[(PageIndex, ContentEpoch)],
@@ -7597,6 +7617,7 @@ mod hot_page_tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn cross_va_same_submit_gpu_write_invalidates_hot_page_fast_stamp_and_disjoint_lookup_skips_read()
      {
         use std::sync::atomic::AtomicUsize;
@@ -7772,7 +7793,7 @@ mod hot_page_tests {
 
         // 2) New submit: lookup disjoint page [0x1000, 0x2000) skips hot-page DRAM reads entirely.
         cache.submit_seq = cache.submit_seq.wrapping_add(1);
-        bus.ram.as_mut_slice().first_mut().map(|b| *b = 0x22);
+        *bus.ram.as_mut_slice().first_mut().unwrap() = 0x22;
         let snap_disjoint = SsboEpochSnapshot::capture(&bus, &dirty);
         let _ = cache
             .get_or_probe_for_access_with_epochs(
@@ -7827,7 +7848,7 @@ mod hot_page_tests {
         // 4) Reviewer #216 regression: Entry B on a different VA aliasing physical page 0 is
         // written by the GPU in the SAME submit -> Entry A MUST NOT hit `last_validated_fast`!
         let prev_fast = cache.entries.get(&va_a).unwrap().last_validated_fast;
-        bus.ram.as_mut_slice().first_mut().map(|b| *b = 0x99);
+        *bus.ram.as_mut_slice().first_mut().unwrap() = 0x99;
         dirty.insert_dirty_spans(
             va_b,
             cid_b,
@@ -7872,7 +7893,7 @@ mod hot_page_tests {
         let prev_fast2 = cache.entries.get(&va_a).unwrap().last_validated_fast;
         let _ = dirty.take_overlapping_phys(&[(0, 0x1000)]);
         assert_ne!(prev_fast2.5, dirty.land_gen());
-        bus.ram.as_mut_slice().first_mut().map(|b| *b = 0xAA);
+        *bus.ram.as_mut_slice().first_mut().unwrap() = 0xAA;
         let snap_after_inval = SsboEpochSnapshot::capture(&bus, &dirty);
         let reads_before_inval = bus.reads.load(Ordering::Relaxed);
         let (sb_inval, _) = cache
@@ -8002,6 +8023,7 @@ mod hot_page_tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn invalidate_phys_ranges_leaves_out_only_overlapping_pages_without_eviction() {
         use std::cell::Cell;
 
@@ -8015,6 +8037,7 @@ mod hot_page_tests {
             read_calls: Cell<usize>,
         }
         impl viberden_gpu_core::maxwell::GpuMemoryReader for FourPageBus {
+            #[expect(clippy::cast_possible_truncation, reason = "small numbers of the test")]
             fn read_gpu(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
                 self.read_calls.set(self.read_calls.get() + 1);
                 let off = va
@@ -8045,6 +8068,7 @@ mod hot_page_tests {
             fn gpu_ticks(&self) -> u64 {
                 0
             }
+            #[expect(clippy::cast_possible_truncation, reason = "small numbers of the test")]
             fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
                 let end = self.va_base + self.ram.len() as u64;
                 if va.get() < self.va_base || va.get() >= end {
@@ -8081,6 +8105,7 @@ mod hot_page_tests {
             fn armed_invalidation_epoch(&self) -> Option<u64> {
                 Some(self.armed_ep)
             }
+            #[expect(clippy::cast_possible_truncation, reason = "small numbers of the test")]
             fn arm_ro_gpu_range(
                 &mut self,
                 va: GpuVAddr,
@@ -8112,8 +8137,8 @@ mod hot_page_tests {
         let va = 0x20_0000_u64;
         let pa = 0x80_0000_u64;
         let mut ram = vec![0x11_u8; 4 * 4096];
-        for p in 0..4 {
-            ram[p * 4096..(p + 1) * 4096].fill(0x10 + p as u8);
+        for (page, fill) in ram.chunks_mut(4096).zip(0x10..) {
+            page.fill(fill);
         }
         let mut bus = FourPageBus {
             va_base: va,
@@ -8198,6 +8223,7 @@ mod hot_page_tests {
             pa_base: u64,
         }
         impl viberden_gpu_core::maxwell::GpuMemoryReader for MultiPageBus {
+            #[expect(clippy::cast_possible_truncation, reason = "small numbers of the test")]
             fn read_gpu(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
                 let off = (va.get() - self.va_base) as usize;
                 dst.copy_from_slice(&self.ram[off..off + dst.len()]);

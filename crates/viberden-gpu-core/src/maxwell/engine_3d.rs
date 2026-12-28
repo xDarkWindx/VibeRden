@@ -3791,7 +3791,7 @@ impl Maxwell3dEngine {
                         });
                     }
                     self.list_emits_scratch.clear();
-                    carried_releases.extend(self.list_releases_scratch.drain(..));
+                    carried_releases.append(&mut self.list_releases_scratch);
                     saved_draw_holders = Some((table, pre_snap));
                     carried_emitted = true;
                 } else {

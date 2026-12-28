@@ -24,7 +24,6 @@ use super::cpu_copies::{CpuCopies, DrawnForCpu};
 use super::descriptor_cache::DescriptorPoolCache;
 use super::dirty_ssbo::DirtySsboIndex;
 use super::draw::{DescPageStrikeState, DrawnTarget, RtZetaMemo, StageTexBankMemo};
-use super::exact_draw::RtAliasValidKey;
 use super::handles::{EarlySsboBatchLandCallback, QueuedFrames, VkMaxwell3dLandHandle};
 use super::ranges::PhysRangeCache;
 use super::residency::SurfaceEpochs;
@@ -57,6 +56,10 @@ use crate::window_presenter::SwapchainPresentStats;
 pub(super) struct RecycledDrawScratch {
     pub(super) cbufs: Option<Vec<(ShaderStage, u32, CbufData)>>,
     pub(super) cbuf_ids: Option<Vec<u64>>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub(super) resident_ubos: Option<Vec<(ShaderStage, u32, u64, u64, usize)>>,
     pub(super) vertex_buffers: Option<Vec<(u32, Vec<u8>)>>,
     pub(super) resident_vbs: Option<Vec<(u32, u64, u64, u64)>>,
@@ -73,6 +76,10 @@ pub(super) struct RecycledDrawScratch {
 #[derive(Default)]
 pub(super) struct RecycledComputeScratch {
     pub(super) cbufs: Option<Vec<(ShaderStage, u32, CbufData)>>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub(super) resident_ubos: Option<Vec<(u32, u64, u64, usize, u64)>>,
     pub(super) ssbo_ranges: Option<Vec<(viberden_gpu_core::GpuVAddrRange, bool)>>,
     pub(super) ssbo_min_ends: Option<Vec<u64>>,
@@ -164,7 +171,6 @@ pub(super) struct ImageStage {
     pub(super) resident_batch_flushes: Arc<AtomicU64>,
     pub(super) verify_blit_sink: Option<Box<crate::fermi_2d_sink::VkFermi2dSink>>,
     pub(super) phys_range_cache: PhysRangeCache,
-    pub(super) rt_alias_valid_cache: Vec<RtAliasValidKey>,
     pub(super) mirror_epoch: Arc<AtomicU64>,
     pub(super) topology_epoch: Arc<AtomicU64>,
     pub(super) land_epoch: Arc<AtomicU64>,

@@ -796,19 +796,13 @@ impl ShaderBytecodeCache {
             return;
         }
         let mut phys_ranges_cached = Vec::new();
-        let phys_meta = if !page_stamps.is_empty() {
-            for &(pg, _) in page_stamps.iter() {
-                phys_ranges_cached.push((pg.get() << 12, 0x1000));
-            }
-            super::image_writes::coalesce_pa_len_ranges(&mut phys_ranges_cached);
-            Some(super::image_writes::phys_mask_for_pages(&page_stamps))
-        } else {
+        let phys_meta = if page_stamps.is_empty() {
             let mut tmp = Vec::new();
             let ok = bus
                 .resolve_gpu_physical_ranges(gpu_va, len, &mut tmp)
                 .ok()
-                .filter(|()| !tmp.is_empty())
-                .is_some();
+                .as_ref()
+                .is_some_and(|()| !tmp.is_empty());
             if ok {
                 super::image_writes::coalesce_pa_len_ranges(&mut tmp);
                 let pm = super::image_writes::phys_mask_for_ranges(&tmp);
@@ -817,6 +811,12 @@ impl ShaderBytecodeCache {
             } else {
                 None
             }
+        } else {
+            for &(pg, _) in page_stamps.iter() {
+                phys_ranges_cached.push((pg.get() << 12, 0x1000));
+            }
+            super::image_writes::coalesce_pa_len_ranges(&mut phys_ranges_cached);
+            Some(super::image_writes::phys_mask_for_pages(&page_stamps))
         };
         if self.entries.len() >= MAX_SHADER_BYTECODE_CACHE_ENTRIES
             && !self.entries.contains_key(&key)

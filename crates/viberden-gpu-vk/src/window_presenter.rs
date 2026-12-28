@@ -496,11 +496,10 @@ impl WindowSwapchainCore {
                     Ok(f) => f,
                     Err(e) => {
                         for slot in slots_vec {
-                            // SAFETY: Unsubmitted slot handles created above belong to `dev`.
-                            unsafe {
-                                dev.destroy_semaphore(slot.image_available, None);
-                                dev.destroy_fence(slot.submit_fence, None);
-                            }
+                            // SAFETY: The unsubmitted semaphore of a slot from above belongs to `dev`.
+                            unsafe { dev.destroy_semaphore(slot.image_available, None) };
+                            // SAFETY: So does its fence.
+                            unsafe { dev.destroy_fence(slot.submit_fence, None) };
                         }
                         // SAFETY: `present_cmd_pool` is unused after fence creation failure.
                         unsafe { dev.destroy_command_pool(present_cmd_pool, None) };
@@ -516,11 +515,10 @@ impl WindowSwapchainCore {
                         // SAFETY: `submit_fence` was just created and is unused.
                         unsafe { dev.destroy_fence(submit_fence, None) };
                         for slot in slots_vec {
-                            // SAFETY: Unsubmitted slot handles created above belong to `dev`.
-                            unsafe {
-                                dev.destroy_semaphore(slot.image_available, None);
-                                dev.destroy_fence(slot.submit_fence, None);
-                            }
+                            // SAFETY: The unsubmitted semaphore of a slot from above belongs to `dev`.
+                            unsafe { dev.destroy_semaphore(slot.image_available, None) };
+                            // SAFETY: So does its fence.
+                            unsafe { dev.destroy_fence(slot.submit_fence, None) };
                         }
                         // SAFETY: `present_cmd_pool` is unused after semaphore creation failure.
                         unsafe { dev.destroy_command_pool(present_cmd_pool, None) };
@@ -1025,6 +1023,7 @@ impl WindowSwapchainCore {
         // destroying and replacing the binary semaphore.
         // SAFETY: Single-owner device drain on rare post-acquire error before `vkQueueSubmit`.
         let _ = unsafe { dev.device_wait_idle() };
+        // SAFETY: `dev` is live, and the create info has no pointers.
         let fresh = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
             .map_err(|e| vk_err("vkCreateSemaphore", e))?;
         if let Some(slot) = self.frame_slots.get_mut(slot_idx) {
@@ -1172,14 +1171,6 @@ impl WindowSwapchainCore {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "records optional upload/layout transition, present pass chain, optional screenshot copy, and present barrier"
-    )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "records the barriers, blit and overlay of a frame in command order"
-    )]
     fn source_view_and_extent(
         &self,
         slot_idx: usize,
@@ -1217,6 +1208,14 @@ impl WindowSwapchainCore {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separate parts of the state that the caller has split already"
+    )]
     fn record_frame_commands(
         &mut self,
         ctx: &VkHeadlessContext,
@@ -1537,6 +1536,10 @@ impl WindowSwapchainCore {
         clippy::too_many_arguments,
         reason = "orchestrates swapchain recreation, pipelined slot acquire, command recording, submit, and present"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     fn render_and_present(
         &mut self,
         ctx: &VkHeadlessContext,
@@ -1624,7 +1627,9 @@ impl WindowSwapchainCore {
             )
         };
         // Re-plan if `acquire_swapchain_image` recreated the swapchain on `ERROR_OUT_OF_DATE_KHR`.
-        let chain = if (dst_w, dst_h) != (planned_w, planned_h) {
+        let chain = if (dst_w, dst_h) == (planned_w, planned_h) {
+            chain
+        } else {
             let replanned = plan_present_chain(
                 Extent2D {
                     width: src_w,
@@ -1645,8 +1650,6 @@ impl WindowSwapchainCore {
                     return Err(err);
                 }
             }
-        } else {
-            chain
         };
 
         let shot_res = if screenshot_out.is_some() {
@@ -1684,17 +1687,14 @@ impl WindowSwapchainCore {
             return Err(err);
         }
 
-        let submitted_raw = match self.next_fence_raw.checked_add(1) {
-            Some(v) => v,
-            None => {
-                if let Some(shot) = shot_res {
-                    shot.destroy(ctx);
-                }
-                let _ = self.recreate_slot_acquire_semaphore(ctx, slot_idx);
-                let err = E::FenceExhausted;
-                self.record_error(&err);
-                return Err(err);
+        let Some(submitted_raw) = self.next_fence_raw.checked_add(1) else {
+            if let Some(shot) = shot_res {
+                shot.destroy(ctx);
             }
+            let _ = self.recreate_slot_acquire_semaphore(ctx, slot_idx);
+            let err = E::FenceExhausted;
+            self.record_error(&err);
+            return Err(err);
         };
         let (slot_cmd_buf, slot_fence, acquire_sem) = self
             .frame_slots

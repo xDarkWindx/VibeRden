@@ -967,10 +967,10 @@ const PACKED_BLOCK_DEPTH_LOG2: u8 = 0;
     clippy::too_many_lines,
     reason = "packs Color RT, Depth/Stencil ZETA, and Fermi2d surfaces back to guest layout"
 )]
-pub(super) fn pack_dirty_surface_for_guest<'a>(
-    rb: &'a DirtySurfaceReadback,
+pub(super) fn pack_dirty_surface_for_guest(
+    rb: &DirtySurfaceReadback,
     turing_gob_swap: bool,
-) -> Result<Cow<'a, [u8]>, GpuExecError> {
+) -> Result<Cow<'_, [u8]>, GpuExecError> {
     match &rb.packing_meta {
         ResidentSurfacePackingMeta::Color { rt, .. } => {
             let (pixel_width, format) = rt_pixel_width_and_format(rt)?;

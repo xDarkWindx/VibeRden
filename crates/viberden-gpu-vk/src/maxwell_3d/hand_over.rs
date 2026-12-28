@@ -778,14 +778,11 @@ impl Maxwell3dVkSession {
             let Ok(byte_len) = usize::try_from(first_len) else {
                 continue;
             };
-            let ctx = match self.context.as_ref() {
-                Some(c) => c,
-                None => {
-                    transient
-                        .owned_buffers
-                        .extend(staged_rest.into_iter().map(|(_, _, b)| b));
-                    return Err(finished_err());
-                }
+            let Some(ctx) = self.context.as_ref() else {
+                transient
+                    .owned_buffers
+                    .extend(staged_rest.into_iter().map(|(_, _, b)| b));
+                return Err(finished_err());
             };
             let pool_idx = self
                 .ready_rest_staging_pool
@@ -873,7 +870,8 @@ mod ready_rest_tests {
     use crate::resident_surfaces::ResidentSurfaceLayout;
 
     fn linear_key(phys: u64, width: u32, height: u32) -> ResidentSurfaceKey {
-        let len = u64::from(width) * u64::from(height) * 4;
+        let pitch_bytes = width.saturating_mul(4);
+        let len = u64::from(pitch_bytes).saturating_mul(u64::from(height));
         ResidentSurfaceKey {
             phys_ranges: Arc::from([(phys, len)]),
             width,
@@ -882,9 +880,7 @@ mod ready_rest_tests {
             is_3d: false,
             array_layers: 1,
             bpp_bytes: 4,
-            layout: ResidentSurfaceLayout::Linear {
-                pitch_bytes: width * 4,
-            },
+            layout: ResidentSurfaceLayout::Linear { pitch_bytes },
             sample_count: Maxwell3dSampleCount::S1,
             is_depth_stencil: false,
             canonical_format: vk::Format::R32_UINT,

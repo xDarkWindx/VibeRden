@@ -333,7 +333,10 @@ mod tests {
         let commands = gate.run_commands();
         drop(gate.access_results());
         // The access of the thread itself must not open the gate for the others.
-        assert!(!gate.inside().command_threads.is_empty());
+        assert_ne!(
+            gate.inside().command_threads,
+            [] as [std::thread::ThreadId; 0]
+        );
         drop(commands);
         assert_eq!(gate.waits(), (0, Duration::ZERO));
         drop(gate.run_commands());
@@ -359,7 +362,10 @@ mod tests {
         // The thread of the commands waits for nobody and opens nothing.
         let commands = gate.run_commands();
         drop(gate.keep_commands_away());
-        assert!(!gate.inside().command_threads.is_empty());
+        assert_ne!(
+            gate.inside().command_threads,
+            [] as [std::thread::ThreadId; 0]
+        );
         drop(commands);
         assert_eq!(gate.inside().accesses, 0);
     }
@@ -490,9 +496,18 @@ mod tests {
             assert!(!gate.is_keeping_producers_away());
             assert_eq!(data_ran_rx.recv_timeout(SOON), Ok(()));
         });
-        assert!(gate.inside().command_threads.is_empty());
-        assert!(gate.inside().image_threads.is_empty());
-        assert!(gate.inside().producers_away_threads.is_empty());
+        assert_eq!(
+            gate.inside().command_threads,
+            [] as [std::thread::ThreadId; 0]
+        );
+        assert_eq!(
+            gate.inside().image_threads,
+            [] as [std::thread::ThreadId; 0]
+        );
+        assert_eq!(
+            gate.inside().producers_away_threads,
+            [] as [std::thread::ThreadId; 0]
+        );
         assert_eq!(gate.inside().accesses, 0);
     }
 

@@ -3777,6 +3777,10 @@ fn real_jit_wide_byte_copy_matches_the_loop_as_written() {
 
 #[cfg(windows)]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequence of steps over the same state, in the order that they happen"
+)]
 fn by_cause_recompiles_committed_noaccess_to_page_table_keeping_rw_inline() {
     use std::sync::Arc;
     use viberden_host_mem::{
@@ -4089,6 +4093,10 @@ fn by_cause_recompiles_committed_noaccess_to_page_table_keeping_rw_inline() {
 
 #[cfg(windows)]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequence of steps over the same state, in the order that they happen"
+)]
 fn page_table_concurrent_protect_race_recovers_via_patch() {
     use std::sync::{
         Arc,

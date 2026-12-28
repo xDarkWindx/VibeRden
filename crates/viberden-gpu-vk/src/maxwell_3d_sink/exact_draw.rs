@@ -89,7 +89,6 @@ pub(super) struct ValidatedDrawContext {
 pub(super) struct PreparedResidentDraw {
     pub(super) cmd: super::data_stage::PreparedDrawImageCmd,
     pub(super) ctx: Arc<ValidatedDrawContext>,
-    pub(super) cached_preamble_slot: Option<Box<LastDrawPreambleCache>>,
     pub(super) topology: Maxwell3dTopology,
     pub(super) viewport: crate::maxwell_3d::Maxwell3dViewport,
     pub(super) scissor: crate::maxwell_3d::Maxwell3dScissor,
@@ -148,6 +147,10 @@ pub(super) struct DataDrawEnv<'a> {
     pub(super) synced_device_caps: &'a Mutex<Option<ShaderDeviceCaps>>,
     pub(super) sync_caps:
         &'a mut dyn FnMut(&ActiveSessionKey) -> Result<ShaderDeviceCaps, GpuExecError>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub(super) read_list_slots: &'a mut dyn FnMut(&[u32], &mut [u32]) -> Result<(), GpuExecError>,
 }
 
@@ -941,8 +944,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 if self.image.config.residency_mode != GpuResidencyMode::Exact {
                     self.image.cached_land_handle.land_all_dirty_surfaces(bus)?;
                 }
-                let res = self.image.run_exact_draw(*op, bus);
-                res
+
+                self.image.run_exact_draw(*op, bus)
             }
         };
         Vk3dPerfAtomics::add_ns_opt(&self.image.perf.image_phase_ns, t_img_ph);
@@ -1405,7 +1408,6 @@ impl super::data_stage::DataStage {
                         PreparedResidentDraw {
                             cmd: img_cmd,
                             ctx: ctx_arc,
-                            cached_preamble_slot: None,
                             topology,
                             viewport: viewport_c,
                             scissor: scissor_c,
@@ -2149,7 +2151,6 @@ impl super::data_stage::DataStage {
                     PreparedResidentDraw {
                         cmd: img_cmd,
                         ctx: ctx_arc,
-                        cached_preamble_slot: None,
                         topology,
                         viewport: viewport_c,
                         scissor: scissor_c,
@@ -2267,7 +2268,6 @@ impl super::data_stage::DataStage {
                 PreparedResidentDraw {
                     cmd: img_cmd,
                     ctx: Arc::new(ctx),
-                    cached_preamble_slot: None,
                     topology,
                     viewport,
                     scissor,
@@ -2323,6 +2323,10 @@ impl super::image_stage::ImageStage {
     #[expect(
         clippy::too_many_lines,
         reason = "executes non-resident exact draw fallback from pre-prepared Data-phase payload"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "the names that the hardware or the addresses have"
     )]
     pub(super) fn run_exact_draw(
         &mut self,

@@ -337,6 +337,9 @@ pub trait GpuMemoryReader {
     }
 }
 
+/// An image that the GPU writes: `(image_id, phys_ranges, bump_epochs_if_unchanged)`.
+pub type ImageProducerMark<'a> = (u64, &'a [(u64, u64)], bool);
+
 /// Synchronous GPU virtual memory and Host1x syncpoint bus used by [`MaxwellChannelExecutor`].
 pub trait GpuMemoryBus: GpuMemoryReader {
     /// Writes `src` bytes starting at `gpu_va`.
@@ -802,7 +805,7 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     /// `(image_id, phys_ranges, bump_epochs_if_unchanged)`.
     fn mark_gpu_image_producers_batch(
         &mut self,
-        items: &[(u64, &[(u64, u64)], bool)],
+        items: &[ImageProducerMark<'_>],
         work_seq: WorkSeq,
     ) -> Result<(), GpuExecError> {
         for &(image_id, phys_ranges, bump_if_unchanged) in items {
@@ -1010,7 +1013,7 @@ pub struct SubmitStats {
     pub m2d_ns: u64,
     /// Wall time spent in Compute engine ops (ns).
     pub mcomp_ns: u64,
-    /// Wall time spent in `GPUBack` report and ZPass counter ops (ns).
+    /// Wall time spent in `GPUBack` report and `ZPass` counter ops (ns).
     pub back_rep_ns: u64,
     /// Wall time spent in `GPUBack` indirect-list snapshot/land/release/patch ops (ns).
     pub back_list_ns: u64,
@@ -13654,7 +13657,7 @@ mod tests {
 
         // Back executes a compute patch while `needs_resync` is active -> publishes snapshot.
         let mut bus = MockGpuBus::new(0x1000);
-        let mut stats = SubmitStats::default();
+        let mut submitted = SubmitStats::default();
         back.execute_op(
             BackOp::PatchComputeListState(Box::new(ComputeListPatches {
                 clear_pending_macro: true,
@@ -13666,7 +13669,7 @@ mod tests {
             &mut FailClosed3dSink,
             None,
             Some(&mut FailClosedFermi2dSink),
-            &mut stats,
+            &mut submitted,
         )
         .unwrap();
 
@@ -13684,6 +13687,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::similar_names,
+        reason = "`state` and `stats` are the names of the interface"
+    )]
     fn front_compute_resync_preserves_in_flight_single_word_macro_param() {
         use super::super::dma::MaxwellI2mState;
         use super::super::puller::EngineMethodDispatch;

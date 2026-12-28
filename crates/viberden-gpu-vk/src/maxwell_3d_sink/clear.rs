@@ -45,6 +45,7 @@ pub(super) enum LinearClearPackReject {
 }
 
 #[inline]
+#[expect(clippy::float_cmp, reason = "only the exact value has an exact byte")]
 fn exact_unorm_byte(v: f32) -> Option<u8> {
     if v == 0.0 {
         Some(0x00)
@@ -56,6 +57,7 @@ fn exact_unorm_byte(v: f32) -> Option<u8> {
 }
 
 /// Packs a 4-bpp linear clear value into a 32-bit `vkCmdFillBuffer` word when exact.
+#[expect(clippy::float_cmp, reason = "only the exact value has an exact byte")]
 pub(super) fn pack_linear_4bpp_clear_word(
     fmt: MaxwellRtFormat,
     cmd: &Maxwell3dClearSnapshot,
@@ -348,8 +350,7 @@ impl VkMaxwell3dSink {
         let va = rt.address.get();
         let footprint = u64::from(rt.width).saturating_mul(u64::from(rt.height));
         if u64::from(rt.width) != u64::from(pixel_width).saturating_mul(4)
-            || footprint < 4
-            || footprint > viberden_shader::MAX_SSBO_BIND_RANGE
+            || !(4..=viberden_shader::MAX_SSBO_BIND_RANGE).contains(&footprint)
             || (footprint & 3) != 0
             || (va & 3) != 0
         {
@@ -1570,6 +1571,7 @@ mod linear_buffer_clear_tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scene, step by step")]
     fn linear_clear_overlay_write_and_draw_bounce_keep_exact_bytes() {
         use std::sync::Arc;
         use viberden_gpu_core::maxwell::GpuMemoryReader;

@@ -70,6 +70,10 @@ impl BoundTextureMap {
     }
 
     #[inline]
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "called as `HashMap::get` and `HashMap::remove` are"
+    )]
     pub(super) fn get(&self, &(stage, slot): &(u8, u32)) -> Option<&BoundTextureSlot> {
         if let Some(idx) = Self::fast_idx(stage, slot) {
             self.fast.get(idx).and_then(Option::as_ref)
@@ -99,6 +103,10 @@ impl BoundTextureMap {
     }
 
     #[inline]
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "called as `HashMap::get` and `HashMap::remove` are"
+    )]
     pub(super) fn remove(&mut self, &(stage, slot): &(u8, u32)) -> Option<BoundTextureSlot> {
         if let Some(idx) = Self::fast_idx(stage, slot) {
             let prev = self.fast.get_mut(idx).and_then(Option::take);

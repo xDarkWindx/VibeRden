@@ -40,7 +40,9 @@ pub use host_info::{
     pin_current_thread_to_mask, probe_host_system_info, probe_physical_core_topology,
     select_physical_core_masks,
 };
-pub use host_memory::{HostMemory, HostMemoryAccessGuard, SsboProducerLandingBatchItem};
+pub use host_memory::{
+    HostMemory, HostMemoryAccessGuard, ImageProducerMark, SsboProducerLandingBatchItem,
+};
 pub use os_vm::{
     MAX_ADDRESS_SPACE_BITS, MIN_ADDRESS_SPACE_BITS, OsVmError, VmProtect,
     probe_allocation_granularity, probe_host_page_size, validate_address_space_bits,

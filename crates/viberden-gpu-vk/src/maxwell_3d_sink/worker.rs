@@ -560,6 +560,10 @@ impl OptionalDrawStages {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a box would allocate on the path of every draw"
+)]
 pub(super) enum ResidentDrawInputs {
     Owned {
         blend_states: Vec<BlendState>,
@@ -1312,13 +1316,13 @@ fn subtract_overlay_spans_from_runs(
             if ov_start >= end {
                 break;
             }
-            if ov_start > cur {
-                if let (Ok(seg_abs), Ok(seg_len)) = (
+            if ov_start > cur
+                && let (Ok(seg_abs), Ok(seg_len)) = (
                     usize::try_from(cur),
                     usize::try_from(ov_start.saturating_sub(cur)),
-                ) {
-                    out.push((seg_abs, cur_data, seg_len));
-                }
+                )
+            {
+                out.push((seg_abs, cur_data, seg_len));
             }
             let next_cur = ov_end.min(end);
             if let Ok(skip) = usize::try_from(next_cur.saturating_sub(cur)) {
@@ -2752,6 +2756,10 @@ impl WorkerState {
 
     /// Brings the reports that the GPU finished to memory: whoever reads them there, the guest or a
     /// condition of the stream, does not come here for them.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     fn land_ready_early_copies_batched(&mut self) {
         self.ack_applied_overlay_patches();
         let want_ssbos = self.has_unlanded_eager_ssbos();
@@ -2807,10 +2815,18 @@ impl WorkerState {
             Vec::new()
         };
 
+        #[expect(
+            clippy::items_after_statements,
+            reason = "next to the only code that uses it"
+        )]
         enum BegunKind {
             Ssbo { idx: usize },
             Report { idx: usize },
         }
+        #[expect(
+            clippy::items_after_statements,
+            reason = "next to the only code that uses it"
+        )]
         struct BegunEntry {
             kind: BegunKind,
             content_id: u64,
@@ -2880,66 +2896,65 @@ impl WorkerState {
                 ..
             }) = target_iter.next().flatten()
             {
-                let mut masked_runs = if !masked_overlays.is_empty() {
-                    subtract_overlay_spans_from_runs(&copy.changes.runs, &masked_overlays)
-                } else {
+                let mut masked_runs = if masked_overlays.is_empty() {
                     copy.changes.runs.clone()
+                } else {
+                    subtract_overlay_spans_from_runs(&copy.changes.runs, &masked_overlays)
                 };
                 let has_mask = !masked_overlays.is_empty() || !gt_overlays.is_empty();
-                if !gt_overlays.is_empty() {
-                    if let (Some(cutoff), Some(journal)) = (cutoff_op_seq, undo_journal.as_deref())
-                    {
-                        let data = copy.changes.data.as_slice();
-                        let segs = phys_segments.as_ref();
-                        let kept = subtract_overlay_spans_from_runs(&masked_runs, &gt_overlays);
-                        // Route GPU bytes covered by `gt_overlays` (`start_op > cutoff`) to
-                        // `UndoJournal::patch_first_after(cutoff, pa, sub)`.
-                        let mut g_idx = 0_usize;
-                        for &(abs_off, data_off, len) in &masked_runs {
-                            if len == 0 {
-                                continue;
-                            }
-                            let cur = abs_off as u64;
-                            let end = cur.saturating_add(len as u64);
-                            while let Some(&(_, oe)) = gt_overlays.get(g_idx) {
-                                if oe <= cur {
-                                    g_idx = g_idx.saturating_add(1);
-                                } else {
-                                    break;
-                                }
-                            }
-                            let mut scan = g_idx;
-                            while let Some(&(os, oe)) = gt_overlays.get(scan) {
-                                if os >= end {
-                                    break;
-                                }
-                                let ov_s = cur.max(os);
-                                let ov_e = end.min(oe);
-                                if ov_s < ov_e
-                                    && let (Ok(d_s), Ok(d_e)) = (
-                                        usize::try_from(ov_s.saturating_sub(cur))
-                                            .map(|r| data_off.saturating_add(r)),
-                                        usize::try_from(ov_e.saturating_sub(cur))
-                                            .map(|r| data_off.saturating_add(r)),
-                                    )
-                                    && let Some(slice) = data.get(d_s..d_e)
-                                {
-                                    super::dirty_ssbo::for_each_segment_slice(
-                                        segs,
-                                        ov_s,
-                                        slice,
-                                        |pa, sub| journal.patch_first_after(cutoff, pa, sub),
-                                    );
-                                }
-                                if oe <= end {
-                                    scan = scan.saturating_add(1);
-                                } else {
-                                    break;
-                                }
+                if !gt_overlays.is_empty()
+                    && let (Some(cutoff), Some(journal)) = (cutoff_op_seq, undo_journal.as_deref())
+                {
+                    let data = copy.changes.data.as_slice();
+                    let segs = phys_segments.as_ref();
+                    let kept = subtract_overlay_spans_from_runs(&masked_runs, &gt_overlays);
+                    // Route GPU bytes covered by `gt_overlays` (`start_op > cutoff`) to
+                    // `UndoJournal::patch_first_after(cutoff, pa, sub)`.
+                    let mut g_idx = 0_usize;
+                    for &(abs_off, data_off, len) in &masked_runs {
+                        if len == 0 {
+                            continue;
+                        }
+                        let cur = abs_off as u64;
+                        let end = cur.saturating_add(len as u64);
+                        while let Some(&(_, oe)) = gt_overlays.get(g_idx) {
+                            if oe <= cur {
+                                g_idx = g_idx.saturating_add(1);
+                            } else {
+                                break;
                             }
                         }
-                        masked_runs = kept;
+                        let mut scan = g_idx;
+                        while let Some(&(os, oe)) = gt_overlays.get(scan) {
+                            if os >= end {
+                                break;
+                            }
+                            let ov_s = cur.max(os);
+                            let ov_e = end.min(oe);
+                            if ov_s < ov_e
+                                && let (Ok(d_s), Ok(d_e)) = (
+                                    usize::try_from(ov_s.saturating_sub(cur))
+                                        .map(|r| data_off.saturating_add(r)),
+                                    usize::try_from(ov_e.saturating_sub(cur))
+                                        .map(|r| data_off.saturating_add(r)),
+                                )
+                                && let Some(slice) = data.get(d_s..d_e)
+                            {
+                                super::dirty_ssbo::for_each_segment_slice(
+                                    segs,
+                                    ov_s,
+                                    slice,
+                                    |pa, sub| journal.patch_first_after(cutoff, pa, sub),
+                                );
+                            }
+                            if oe <= end {
+                                scan = scan.saturating_add(1);
+                            } else {
+                                break;
+                            }
+                        }
                     }
+                    masked_runs = kept;
                 }
                 begun.push(BegunEntry {
                     kind: BegunKind::Ssbo { idx },
@@ -3018,6 +3033,10 @@ impl WorkerState {
                     .get_or_insert(err);
             }
             // ALWAYS complete every begun entry under one lock, even on error or short vec.
+            #[expect(
+                clippy::type_complexity,
+                reason = "spelled out where it is used, and nowhere else"
+            )]
             let finish_items: Vec<(u64, u64, &[(u64, u64)], bool)> = begun
                 .iter()
                 .enumerate()
@@ -4042,7 +4061,7 @@ where
         if let Some(chunk) = items.get(start..end) {
             let chunk_res = land_chunk(chunk);
             if let Some(dst_slice) = outcomes.get_mut(start..end) {
-                for (dst, src) in dst_slice.iter_mut().zip(chunk_res.into_iter()) {
+                for (dst, src) in dst_slice.iter_mut().zip(chunk_res) {
                     *dst = src;
                 }
             }

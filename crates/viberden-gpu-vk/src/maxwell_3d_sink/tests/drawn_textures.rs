@@ -1682,8 +1682,8 @@ fn volatile_stage_tex_bank_memo_hits_via_desc_region_epochs_within_same_submit()
 
     // Overwriting TIC 0 in the descriptor region invalidates the memo and loads BLUE.
     let mut raw_blue = [0u8; 32];
-    for (dst, word) in raw_blue.chunks_exact_mut(4).zip(header_blue) {
-        dst.copy_from_slice(&word.to_le_bytes());
+    for (dst, word) in raw_blue.as_chunks_mut::<4>().0.iter_mut().zip(header_blue) {
+        *dst = word.to_le_bytes();
     }
     scene.bus.cpu_write(HEADERS, &raw_blue);
     assert_eq!(show_again(&mut scene), bytes_of(BLUE));

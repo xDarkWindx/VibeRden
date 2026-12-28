@@ -386,7 +386,11 @@ impl<E: CpuEnv> DynarmicA64<E> {
         let page_table = fastmem_arena
             .as_ref()
             .map_or(ptr::null_mut(), |a| a.page_table_ptr());
-        let status = if !page_table.is_null() {
+        let status = if page_table.is_null() {
+            // SAFETY: `config`, `callbacks`, and `raw_handle` are valid aligned pointers for the
+            // duration of `viberden_dynarmic_create`.
+            unsafe { (vtable.create)(config, &raw const callbacks, &raw mut raw_handle) }
+        } else {
             let create_with_pt =
                 vtable
                     .create_with_page_table
@@ -405,10 +409,6 @@ impl<E: CpuEnv> DynarmicA64<E> {
                     &raw mut raw_handle,
                 )
             }
-        } else {
-            // SAFETY: `config`, `callbacks`, and `raw_handle` are valid aligned pointers for the
-            // duration of `viberden_dynarmic_create`.
-            unsafe { (vtable.create)(config, &raw const callbacks, &raw mut raw_handle) }
         };
         if status != VIBERDEN_STATUS_OK {
             return Err(DynarmicCoreError::CreateFailed { status });

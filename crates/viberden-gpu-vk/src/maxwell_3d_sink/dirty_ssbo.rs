@@ -148,6 +148,10 @@ const OVERLAY_STALE_FRAME_LAND_HITS: u32 = 16;
 
 /// Subtracts sorted disjoint `[s, e)` spans from an owned `(offset, Vec<u8>)` GPU diff span list.
 /// When `patch_fn` is `Some`, overlapping sub-slices are passed to `patch_fn(offset, slice)` first.
+#[expect(
+    clippy::type_complexity,
+    reason = "spelled out where it is used, and nowhere else"
+)]
 fn filter_owned_spans(
     spans: Vec<(usize, Vec<u8>)>,
     excluded: &[(u64, u64)],
@@ -340,6 +344,7 @@ pub struct DataOpSeqGuard {
 
 impl DataOpSeqGuard {
     #[inline]
+    #[must_use]
     pub fn enter(op_seq: u64) -> Self {
         let prev = CURRENT_DATA_OP_SEQ.with(|c| c.replace(op_seq));
         Self { prev }
@@ -374,6 +379,7 @@ pub struct ImageOpSeqGuard {
 
 impl ImageOpSeqGuard {
     #[inline]
+    #[must_use]
     pub fn enter(op_seq: u64) -> Self {
         let prev = CURRENT_IMAGE_OP_SEQ.with(|c| c.replace(op_seq));
         Self { prev }
@@ -445,7 +451,7 @@ impl TakenSsbos {
     }
 }
 
-/// Why a whole-page ZPass report was narrowed down to byte-exact tracking.
+/// Why a whole-page `ZPass` report was narrowed down to byte-exact tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZPassNarrowReason {
     Write,
@@ -467,10 +473,10 @@ pub(super) struct DirtySsboIndex {
     pub(super) inval_gen: AtomicU64,
     /// Like [`Self::inval_gen`], but bumped ONLY when a non-report SSBO record is removed/landed,
     /// restored, cleared, or begins an early landing. Keeps `DataStage::local_dirty_ssbo_spans`
-    /// (which tracks only non-report SSBOs) from being wiped by ZPass report early landings.
+    /// (which tracks only non-report SSBOs) from being wiped by `ZPass` report early landings.
     pub(super) non_report_inval_gen: AtomicU64,
     /// Monotonic generation bumped only when SSBO records are landed, removed, cleared, or synced
-    /// to host (not on unrelated dirty span or ZPass report insertions).
+    /// to host (not on unrelated dirty span or `ZPass` report insertions).
     pub(super) land_gen: AtomicU64,
     whole_page_report_count: AtomicU64,
     whole_page_min: AtomicU64,
@@ -518,6 +524,10 @@ pub(super) struct DirtySsboIndex {
     in_flight: Arc<LandsInFlight>,
     /// Start, buffer, and landed 2 MiB physical regions (empty = full reset) of windows whose
     /// writes came to memory.
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pending_host_syncs: Mutex<Vec<(u64, u64, Vec<usize>, Vec<viberden_types::PageIndex>)>>,
     /// By the number of the piece (`PIECE_BYTES`), in the memory of the GPU.
     read_history_leases: Mutex<FxHashMap<u64, ReadHistoryLease>>,
@@ -594,7 +604,7 @@ impl DirtySsboIndex {
     }
 
     /// Like [`Self::publish`], skipping `non_report_inval_gen` and `entry_va_bounds` rebuilds when
-    /// only ZPass report pages changed (report pages never enter `local_dirty_ssbo_spans` or
+    /// only `ZPass` report pages changed (report pages never enter `local_dirty_ssbo_spans` or
     /// `entry_va_bloom`).
     fn publish_inner(&self, records: &DirtyRecords, affect_non_report: bool) {
         self.mutation_gen.fetch_add(1, Ordering::Release);
@@ -619,7 +629,7 @@ impl DirtySsboIndex {
         ] {
             // Single diff-stored rebuild BEFORE publishing widened bounds/count so live bits
             // stay set across old and new words and unchanged cache lines stay Shared.
-            bloom.rebuild_from_ranges(index.covered().into_iter());
+            bloom.rebuild_from_ranges(index.covered());
             let (start, end) = index.bounds();
             first.store(start, Ordering::Release);
             last.store(end, Ordering::Release);
@@ -976,6 +986,10 @@ impl DirtySsboIndex {
         self.records().top_overlay_targets(max)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
     pub(super) fn try_record_overlays(&self, writes: &[(u64, &[u8])]) -> bool {
         if writes.is_empty() || self.count.load(Ordering::Acquire) == 0 {
             self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -1196,6 +1210,10 @@ impl DirtySsboIndex {
         true
     }
 
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub(super) fn take_overlays_for(&self, content_id: u64) -> Option<(u64, Vec<(u64, Vec<u8>)>)> {
         if !self.has_pending_overlays.load(Ordering::Acquire) {
             return None;
@@ -1342,12 +1360,16 @@ impl DirtySsboIndex {
         }
     }
 
-    /// Transitions any whole-page ZPass report records overlapping `phys_ranges` to exact-byte
+    /// Transitions any whole-page `ZPass` report records overlapping `phys_ranges` to exact-byte
     /// tracking and returns `(producer_id, page_paddr, exact_phys_ranges)` to narrow in `HostMemory`.
     ///
     /// When `only_for_sibling_bytes` is `true`, accesses that overlap the report's own exact bytes
     /// are skipped so normal report reads/landings do not permanently ban the page from whole-page
     /// mode.
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub(super) fn take_whole_page_reports_to_narrow(
         &self,
         phys_ranges: &[(u64, u64)],
@@ -1593,6 +1615,10 @@ impl DirtySsboIndex {
         let ep = bus.bus_epoch_snapshot(false);
         let mut eff_epochs: Option<(Option<u64>, Option<u64>)> = None;
 
+        #[expect(
+            clippy::items_after_statements,
+            reason = "next to the only code that uses it"
+        )]
         enum Candidate {
             Direct(TexelWindow),
             VerifyClean {
@@ -1796,6 +1822,10 @@ impl DirtySsboIndex {
 
     /// Completes multiple early landings under one lock, clearing `lands_early` for every entry
     /// (including failed or superseded ones) and calling `publish` at most once.
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub(super) fn finish_early_land_batch(&self, items: &[(u64, u64, &[(u64, u64)], bool)]) {
         if items.is_empty() {
             return;
@@ -1836,6 +1866,7 @@ impl DirtySsboIndex {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn insert_dirty_spans(
         &self,
         entry_base: u64,
@@ -1943,6 +1974,7 @@ impl DirtySsboIndex {
         clippy::too_many_arguments,
         reason = "records dirty page spans, exact byte spans, segments, and whether write extent was proven bounded"
     )]
+    #[cfg(test)]
     pub(super) fn insert_dirty_spans_bounded(
         &self,
         entry_base: u64,
@@ -1975,6 +2007,7 @@ impl DirtySsboIndex {
     /// Single-lock fast path combining page ownership check, overlay trimming, and report growth.
     /// Returns `None` when another record owns `frame` or when `require_existing` is `true` and
     /// `content_id` is absent.
+    #[cfg(test)]
     pub(super) fn try_insert_report(
         &self,
         content_id: u64,
@@ -1987,7 +2020,7 @@ impl DirtySsboIndex {
     }
 
     /// Like [`Self::try_insert_report`], recording `op_seq` on the report record so split-mode
-    /// §5.4 Rules 4 & 5 respect deferred ZPass report ordering.
+    /// §5.4 Rules 4 & 5 respect deferred `ZPass` report ordering.
     pub(super) fn try_insert_report_with_op(
         &self,
         content_id: u64,
@@ -3057,6 +3090,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::cast_possible_truncation, reason = "small numbers of the test")]
     fn single_write_overlay_fast_path_coalesces_and_enforces_limits() {
         const PA_BASE: u64 = 0x80_0000;
         let idx = DirtySsboIndex::default();
@@ -3119,7 +3153,7 @@ mod tests {
         let clean = idx
             .begin_early_land(7, 1, &[(0, 0x1000)], &[])
             .expect("clean early land");
-        assert!(clean.masked_overlays.is_empty());
+        assert_eq!(clean.masked_overlays.len(), 0);
         assert!(!idx.try_record_overlays(&[(PA_BASE + 0x200, &[0xEE; 4])]));
         idx.finish_early_land(7, 1, &[(0, 0x1000)], false);
         assert!(idx.try_record_overlays(&[(PA_BASE + 0x200, &[0xEE; 4])]));
@@ -3345,7 +3379,7 @@ mod tests {
         let after_ack = idx
             .begin_early_land(77, 5, &[(0, 0x1000)], &[(0, 0x40)])
             .expect("clean early land after ack");
-        assert!(after_ack.masked_overlays.is_empty());
+        assert_eq!(after_ack.masked_overlays.len(), 0);
         idx.finish_early_land(77, 5, &[(0, 0x1000)], false);
         let landed_after = idx.take_overlapping_phys(&[(PA_BASE, 0x40)]);
         let merged_after = super::merge_record_overlays(
@@ -3623,13 +3657,14 @@ mod tests {
         idx.set_whole_page_report(report_id, true);
 
         // Self-overlapping access must NOT narrow or poison the page.
-        assert!(
+        assert_eq!(
             idx.take_whole_page_reports_to_narrow(
                 &[(page + 0x10, 0x10)],
                 true,
                 ZPassNarrowReason::Watch,
             )
-            .is_empty()
+            .len(),
+            0
         );
         assert!(idx.has_whole_page_reports());
         assert_eq!(idx.zpass_narrowed(), 0);
@@ -4491,7 +4526,15 @@ mod tests {
     #[test]
     fn begin_early_land_batch_masks_unapplied_overlays_and_keeps_applied_in_flight() {
         let idx = DirtySsboIndex::default();
+        #[expect(
+            clippy::items_after_statements,
+            reason = "next to the only code that uses it"
+        )]
         const VA: u64 = 0x5_0000_0000;
+        #[expect(
+            clippy::items_after_statements,
+            reason = "next to the only code that uses it"
+        )]
         const PA: u64 = 0x5000_0000;
         let part = [(0, 0x1000)];
         idx.insert_dirty_spans(VA, 301, 10, &part, &[(0, 0x100)], &[(0, PA, 0x1000)]);
@@ -4526,7 +4569,15 @@ mod tests {
     #[test]
     fn try_record_overlays_triggers_read_history_at_8_and_stale_frame_fallback_at_16() {
         let idx = DirtySsboIndex::default();
+        #[expect(
+            clippy::items_after_statements,
+            reason = "next to the only code that uses it"
+        )]
         const VA: u64 = 0x6_0000_0000;
+        #[expect(
+            clippy::items_after_statements,
+            reason = "next to the only code that uses it"
+        )]
         const PA: u64 = 0x6000_0000;
         let part = [(0, 0x1000)];
         let piece = VA / PIECE_BYTES;

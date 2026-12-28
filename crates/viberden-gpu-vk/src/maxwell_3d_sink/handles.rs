@@ -264,7 +264,7 @@ impl<'a> EarlySsboLandSpans<'a> {
 }
 
 /// Thread-safe handle for on-demand landing of dirty resident GPU surfaces (`Lote 3C-1`).
-/// One early SSBO or ZPass report landing offered in a single batch to [`EarlySsboBatchLandCallback`].
+/// One early SSBO or `ZPass` report landing offered in a single batch to [`EarlySsboBatchLandCallback`].
 #[derive(Debug)]
 pub struct EarlySsboLandItem<'a> {
     pub producer_id: u64,
@@ -376,7 +376,7 @@ pub type ResidentRearmFn<'a> =
 
 impl VkMaxwell3dLandHandle {
     /// Attaches an asynchronous batched early-landing callback invoked by `VulkanWorker` when
-    /// eager SSBO readbacks or ZPass reports retire.
+    /// eager SSBO readbacks or `ZPass` reports retire.
     pub fn attach_early_ssbo_batch_lander(&self, cb: Arc<EarlySsboBatchLandCallback>) {
         *self
             .early_ssbo_lander
@@ -589,13 +589,13 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.land_waits()
     }
 
-    /// Returns `true` if any ZPass report page is currently registered whole-page in `HostMemory`.
+    /// Returns `true` if any `ZPass` report page is currently registered whole-page in `HostMemory`.
     #[must_use]
     pub fn has_whole_page_reports(&self) -> bool {
         self.dirty_ssbos.has_whole_page_reports()
     }
 
-    /// Lock-free bounding-box check against active whole-page ZPass report pages only.
+    /// Lock-free bounding-box check against active whole-page `ZPass` report pages only.
     #[inline]
     #[must_use]
     pub fn may_overlap_whole_page_report_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
@@ -603,9 +603,13 @@ impl VkMaxwell3dLandHandle {
             .may_overlap_whole_page_report_phys(phys_ranges)
     }
 
-    /// Transitions any whole-page ZPass report records overlapping `phys_ranges` to exact-byte
+    /// Transitions any whole-page `ZPass` report records overlapping `phys_ranges` to exact-byte
     /// tracking and returns `(producer_id, page_paddr, exact_phys_ranges)` to narrow in `HostMemory`.
     #[must_use]
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub fn take_whole_page_reports_to_narrow(
         &self,
         phys_ranges: &[(u64, u64)],

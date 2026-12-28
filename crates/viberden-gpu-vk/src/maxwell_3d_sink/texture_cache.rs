@@ -887,6 +887,9 @@ pub(super) struct TextureDecodeCache {
     pub(super) eviction_gen: u64,
     pub(super) total_bytes: usize,
     pub(super) budget: CacheBudget,
+    /// Bytes from which on textures have to go: more than the budget has where the pinned ones
+    /// alone take most of it.
+    ceiling: u64,
     seq: u64,
     next_content_id: u64,
     pub(super) hits: u64,
@@ -969,6 +972,7 @@ impl TextureDecodeCache {
             eviction_gen: 0,
             total_bytes: 0,
             budget: CacheBudget::from_device_local(0),
+            ceiling: 0,
             seq: 0,
             next_content_id: 0,
             hits: 0,
@@ -983,6 +987,7 @@ impl TextureDecodeCache {
     /// Sizes the cache for the device the worker opened (`0` keeps the unknown-device budget).
     pub(super) fn set_device_local_bytes(&mut self, device_local_bytes: u64) {
         self.budget = CacheBudget::textures_from_device_local(device_local_bytes);
+        self.ceiling = 0;
     }
 
     #[cfg(test)]
@@ -1018,18 +1023,44 @@ impl TextureDecodeCache {
 
     pub(super) fn clear_pinned_content_ids(&mut self) {
         self.pinned_content_ids.clear();
+        self.ceiling = 0;
         self.pending_evictions
             .append(&mut self.evict_after_next_draw);
+    }
+
+    /// The textures that go to make room for `incoming` bytes.
+    fn victims_for(&mut self, incoming: usize) -> Vec<TextureDecodeCacheKey> {
+        let bytes = |bytes: usize| u64::try_from(bytes).unwrap_or(u64::MAX);
+        let (total, incoming) = (bytes(self.total_bytes), bytes(incoming));
+        if total.saturating_add(incoming) <= self.ceiling.max(self.budget.expected) {
+            return Vec::new();
+        }
+        let is_pinned = |entry: &TextureDecodeCacheEntry| {
+            self.pinned_content_ids.contains(&entry.decoded.content_id)
+        };
+        let pinned = self.entries.values().filter(|entry| is_pinned(entry));
+        let pinned = pinned.map(|entry| bytes(entry.decoded_bytes));
+        let budget = self.budget.beside(pinned.fold(0, u64::saturating_add));
+        let others = self.entries.iter().filter(|(_, entry)| !is_pinned(entry));
+        let others = others.map(|(key, entry)| (*key, entry.last_used, bytes(entry.decoded_bytes)));
+        let victims = collect_lru(budget, total, incoming, others);
+        self.ceiling = budget.expected;
+        victims
     }
 
     /// Tells the worker to drop the image of an entry this cache no longer tracks. The worker never
     /// evicts these images by itself, so a missed notice keeps the image in VRAM for good.
     fn release_uploaded(&mut self, gone: &TextureDecodeCacheEntry) {
         let content_id = gone.decoded.content_id;
+        let is_pinned = self.pinned_content_ids.contains(&content_id);
+        if is_pinned {
+            // The pinned ones take less now.
+            self.ceiling = 0;
+        }
         if !gone.uploaded || content_id == 0 {
             return;
         }
-        if self.pinned_content_ids.contains(&content_id) {
+        if is_pinned {
             self.evict_after_next_draw.push(content_id);
         } else {
             self.pending_evictions.push(content_id);
@@ -1298,22 +1329,7 @@ impl TextureDecodeCache {
             self.eviction_gen = self.eviction_gen.wrapping_add(1);
             self.release_uploaded(&prev);
         }
-        let victims = collect_lru(
-            self.budget,
-            u64::try_from(self.total_bytes).unwrap_or(u64::MAX),
-            u64::try_from(entry_bytes).unwrap_or(u64::MAX),
-            self.entries
-                .iter()
-                .filter(|(_, e)| !self.pinned_content_ids.contains(&e.decoded.content_id))
-                .map(|(k, e)| {
-                    (
-                        *k,
-                        e.last_used,
-                        u64::try_from(e.decoded_bytes).unwrap_or(u64::MAX),
-                    )
-                }),
-        );
-        for evict_key in victims {
+        for evict_key in self.victims_for(entry_bytes) {
             if let Some(removed) = self.entries.remove(&evict_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
                 self.content_id_to_key.remove(&removed.decoded.content_id);

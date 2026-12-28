@@ -84,9 +84,13 @@ const fn emulator_write_kind_for_writer(writer: WriterId) -> EmulatorWriteKind {
     }
 }
 
+/// An epoch shares its number with the bits of a page stamp.
 pub(crate) const fn has_content_epoch_headroom(current: ContentEpoch, required: u64) -> bool {
-    u64::MAX.saturating_sub(current.get()) >= required
+    PAGE_STAMP_EPOCH_MASK.saturating_sub(current.get()) >= required
 }
+
+/// A batch of inline writes with more bytes than this takes the coherence gate.
+const MAX_UNGATED_BYTES: usize = 64 * 1024;
 
 fn next_segment_range(
     offset: &mut usize,
@@ -3809,6 +3813,9 @@ impl<T, L> HostMemory<T, L> {
     /// coherence gate after re-verifying `verify_mapping()`. Returns `Ok(false)` when the caller
     /// must fall back to the full VA `write_two_phase` path (mapping invalidated, GPU producer
     /// overlap, or write log full).
+    ///
+    /// `verify_mapping` must not take a lock, here and in the batches below: the holder of the gate
+    /// may be waiting for this write.
     pub fn try_write_physical_gpu_inline<F: FnMut() -> bool>(
         &self,
         paddr: GuestPAddr,
@@ -3966,8 +3973,10 @@ impl<T, L> HostMemory<T, L> {
         bump_non_inline: bool,
         verify_mapping: &mut impl FnMut() -> bool,
     ) -> Result<bool, HostMemoryError> {
-        // Whoever reads the write log needs the order that only the gate gives.
-        if !self.write_log_discard.load(Ordering::Acquire) {
+        // Whoever reads the write log needs the order that only the gate gives. And who waits for
+        // the write holds the gate.
+        let bytes = writes.iter().map(|(_, src, ..)| src.len()).sum::<usize>();
+        if !self.write_log_discard.load(Ordering::Acquire) || bytes > MAX_UNGATED_BYTES {
             return Ok(false);
         }
         // Until this is dropped the gate must not be taken, see `begin_write`.
@@ -3998,13 +4007,14 @@ impl<T, L> HostMemory<T, L> {
                 break;
             }
         }
-        drop(writing);
         if bump_non_inline {
             self.non_inline_write_epoch.fetch_add(1, Ordering::Release);
         }
         self.write_epoch.fetch_add(1, Ordering::Release);
         self.settled_ungated_write_epoch
             .fetch_add(begun, Ordering::Release);
+        // Whoever waited for this write finds all of it told of.
+        drop(writing);
         result
     }
 
@@ -4839,6 +4849,27 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         self.read_bytes_internal(addr, dst, true, false, Some(core_id), false, segments)
     }
 
+    /// Copies what is in `segments`, which cover `[addr, addr + len)`, to `dst`.
+    fn read_segments(
+        &self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        segments: &[GuestMappedSegment],
+        dst: &mut [u8],
+    ) -> Result<(), GuestAccessError> {
+        let mut offset = 0_usize;
+        for &seg in segments {
+            let range = next_segment_range(&mut offset, seg, addr, len)?;
+            let slice = dst
+                .get_mut(range)
+                .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+            self.device_memory
+                .read_physical(seg.paddr, slice)
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+        }
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal shared guest-read path with explicit permission, exclusive-monitor, and producer-land controls"
@@ -4882,16 +4913,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             // livelock the reader into exhausting `max_land_revalidation_retries`.
             let epoch = self.translator.translate_range(addr, len, segments)?;
             self.validate_segments(addr, len, segments, require_read, false, require_execute)?;
-            let mut offset = 0_usize;
-            for &seg in segments.iter() {
-                let range = next_segment_range(&mut offset, seg, addr, len)?;
-                let slice = dst
-                    .get_mut(range)
-                    .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
-                self.device_memory
-                    .read_physical(seg.paddr, slice)
-                    .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
-            }
+            self.read_segments(addr, len, segments, dst)?;
             if self.translator.current_mapping_epoch() == epoch {
                 return Ok(());
             }
@@ -4964,15 +4986,11 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 self.page_stamp_mirror.wait_for_writes();
                 reserved = Some((core_id, first.paddr, prev_page));
             }
-            let mut offset = 0_usize;
-            for &seg in segments.iter() {
-                let range = next_segment_range(&mut offset, seg, addr, len)?;
-                let slice = dst
-                    .get_mut(range)
-                    .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
-                self.device_memory
-                    .read_physical(seg.paddr, slice)
-                    .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+            if let Err(err) = self.read_segments(addr, len, segments, dst) {
+                if let Some((core_id, ..)) = reserved {
+                    let _ = self.exclusive_monitor.clear_core_returning_prev(core_id);
+                }
+                return Err(err);
             }
             if let Some((core_id, first_paddr, prev_page)) = reserved
                 && let Some(binding) = &self.fastmem
@@ -7408,6 +7426,47 @@ mod tests {
         assert_eq!(moved.unwrap(), None);
         host.set_ungated_inline_writes(false);
         assert_eq!(inline(&host, &one), (0, 1));
+    }
+
+    /// Who waits for a write has the gate, and all the others wait for that one.
+    #[test]
+    fn a_long_inline_write_takes_the_gate() {
+        let host_page = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let dram = u64::try_from(MAX_UNGATED_BYTES).unwrap() + GUEST_PAGE_SIZE;
+        let host = HostMemory::new(
+            config_of(dram, host_page),
+            FlatGuestMap::new(),
+            NoopProducerLander,
+        )
+        .unwrap();
+        host.register_writer(GPU).unwrap();
+        host.set_write_log_discard(true);
+        host.set_ungated_inline_writes(true);
+        let bytes = vec![7; MAX_UNGATED_BYTES + 1];
+        assert_eq!(inline(&host, &[(page(0), &bytes[1..])]), (1, 0));
+        assert_eq!(inline(&host, &[(page(0), &bytes)]), (0, 1));
+    }
+
+    /// A reservation is made before the bytes are read, and must not outlive a read that fails: it
+    /// would send every inline write to the gate.
+    #[test]
+    fn an_exclusive_read_that_fails_leaves_no_reservation() {
+        let host = host_without_gate();
+        host.translator()
+            .map_pages(
+                GuestVAddr::new(0x10_0000),
+                page(100),
+                1,
+                GuestPagePerms::READ_WRITE,
+            )
+            .unwrap();
+        let mut bytes = [0; 4];
+        let mut read =
+            |at| host.read_exclusive_with_scratch(0, GuestVAddr::new(at), &mut bytes, &mut vec![]);
+        assert!(read(0x10_0000).is_err());
+        assert_eq!(host.exclusive_monitor.reservation_of(0), None);
+        assert!(read(0).is_ok());
+        assert!(host.exclusive_monitor.reservation_of(0).is_some());
     }
 
     #[test]

@@ -9,9 +9,9 @@ use std::time::Duration;
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
     CoherenceFaultKind, CpuSubrangeWrite, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr,
-    KernelZeroKind, PageLedger, PageLedgerError, PageProtectionState, PageRewatchConfig,
-    ProducerOwner, ReadTrapMode, ReadbackRange, ResourceDomain, ResourceOwner, WriteLogEntry,
-    build_readback_ticket,
+    KernelZeroKind, PAGE_STAMP_EPOCH_MASK, PageLedger, PageLedgerError, PageProtectionState,
+    PageRewatchConfig, ProducerOwner, ReadTrapMode, ReadbackRange, ResourceDomain, ResourceOwner,
+    WriteLogEntry, build_readback_ticket,
 };
 use viberden_types::cpu::{
     CpuEnv, CpuMemoryFault, DataCacheOp, InstructionCacheOp, MemoryAccessKind, MemoryFaultKind,
@@ -289,15 +289,10 @@ fn device_memory_zeroed_aligned_and_bounds_checked() {
 /// 2. `b4_two_phase_write_atomicity_all_failure_modes`
 #[test]
 fn b4_two_phase_write_atomicity_all_failure_modes() {
-    assert!(has_content_epoch_headroom(
-        ContentEpoch::new(u64::MAX.saturating_sub(2)),
-        2
-    ));
-    assert!(!has_content_epoch_headroom(
-        ContentEpoch::new(u64::MAX.saturating_sub(1)),
-        2
-    ));
-    assert!(!has_content_epoch_headroom(ContentEpoch::new(u64::MAX), 1));
+    let last = PAGE_STAMP_EPOCH_MASK;
+    assert!(has_content_epoch_headroom(ContentEpoch::new(last - 2), 2));
+    assert!(!has_content_epoch_headroom(ContentEpoch::new(last - 1), 2));
+    assert!(!has_content_epoch_headroom(ContentEpoch::new(last), 1));
 
     let host = HostMemory::new(
         small_config(8, 4, 2, 4),

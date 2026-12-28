@@ -259,10 +259,19 @@ waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The lengt
    1.28 ms per frame, ~40 us each. Sampled: no page protection in them, only the ledger going over every page twice, once to
    add the new owner and once to take the old one out. Idea, not built: one operation that puts the new owner in the place of
    the old one for whole ranges, with the same state of the pages at the end.
+   **Ceiling ~+1 FPS, for removing these holds whole:** 40 us more in each of the 104 calls per frame
+   (`patches/tempexp-longer-owner-change.patch`) took the holds from 2.84 to 7.15 ms and the median frame from 50.5 to
+   54.2 ms (18.41 / 18.39 against 19.69 / 19.75 FPS), 0.87 ms of frame per ms held. One pass in place of two would win
+   about half of it (H), so the constants (item 4) come first.
 3. Finding 8, the pages opened on the first access.
 4. Constants: what a draw reads again although nothing wrote it. Vibeden skips a binding that is already resolved
    (`buffer_cache.h` `UpdateUniformBuffers`) and copies an inline write straight to its pool.
 5. Report pages (`prepare_zpass_report`).
+
+Where the Data stage's frame goes (trace of `b8abd169`, 55 ms frames): idle 7.9 ms, of which 5.2 with the `Front` idle too,
+because the guest has handed nothing over yet; waits inside operations ~11 ms (gate 4.7, the surface landing 3.6, the pointer
+1.8, the Image stage 1.2); work ~35 ms. With every wait gone the work alone is still twice the 16.6 ms of 60 FPS. Of
+20 336 compute methods per frame, 2.5 take 7.1 ms, nearly all of it those waits; 19 993 take under 1 us each, 1.5 ms in all.
 
 ## Not re-verified this round (from the earlier handoff)
 

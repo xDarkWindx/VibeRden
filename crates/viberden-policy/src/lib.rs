@@ -7,6 +7,7 @@ pub mod frame_trace;
 pub mod gpu_profile;
 pub mod log_budget;
 pub mod log_selection;
+pub mod presets;
 pub mod registry;
 pub mod spec;
 
@@ -28,6 +29,7 @@ pub use log_selection::{
     LogSelectionError, MAX_STATS_WINDOW_S, MIN_STATS_WINDOW_S, StatsLevel, parse_stats_spec,
     read_env_stats,
 };
+pub use presets::FAST_PRESET;
 pub use registry::{
     AstcDecodeMode, CpuAccuracyMode, CpuColdCodeMode, CpuThreadingMode, DepthD24EarlyZMode,
     DetachedSurfaceMode, ENV_POLICY_VAR, FastmemFaultSiteMode, FeedbackBarrierMode,

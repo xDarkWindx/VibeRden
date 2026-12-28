@@ -112,7 +112,7 @@ pub(crate) struct SettingsData<'a> {
 impl SettingsData<'_> {
     /// Whether the hidden Performance Lab tab is listed.
     pub(crate) fn lab_visible(&self) -> bool {
-        self.perf_lab.unlocked || self.settings.has_non_default_perf_policies()
+        self.perf_lab.unlocked || !self.settings.is_fast()
     }
 
     /// Leaves the lab tab when it is hidden again, and stops waiting for a key outside Controls.
@@ -541,7 +541,7 @@ fn render_gpu_residency_row(
             });
         ui.label(
             RichText::new(
-                "Resident: mantém superfícies na GPU (rápido / experimental) • Verify: compara vs Exact (benchmark_valid=false)",
+                "Resident: mantém superfícies na GPU (rápido) • Exact: referência, muito mais lento • Verify: compara vs Exact (benchmark_valid=false)",
             )
             .small()
             .color(Color32::from_rgb(150, 155, 168)),
@@ -1775,7 +1775,7 @@ fn render_perf_lab_section(
     actions: &mut SettingsActions,
 ) {
     ui.heading(
-        RichText::new("⚡ Laboratório de Desempenho (Políticas Não-Padrão)")
+        RichText::new("⚡ Laboratório de Desempenho (Políticas)")
             .color(Color32::from_rgb(245, 190, 70)),
     );
     ui.small(
@@ -1785,9 +1785,9 @@ fn render_perf_lab_section(
 
     ui.horizontal_wrapped(|ui| {
         if ui
-            .button("🚀 Fast + Multicore (dynarmic-fast)")
+            .button("🚀 Fast + Multicore (Padrão)")
             .on_hover_text(
-                "Ativa dynarmic-fast + pacote fast + cpu_threading=multicore (mesma config de benchmark).",
+                "O conjunto mais rápido medido, com dynarmic-fast e vários núcleos. É a mesma configuração dos benchmarks.",
             )
             .clicked()
         {
@@ -1796,21 +1796,21 @@ fn render_perf_lab_section(
         }
         if ui
             .button("⚡ Fast (1-Core)")
-            .on_hover_text("Ativa dynarmic-fast + pacote fast mantendo cpu_threading=exact.")
+            .on_hover_text("O mesmo conjunto, com o jogo num núcleo só.")
             .clicked()
         {
             settings.apply_fast_perf_preset(false);
             actions.save_settings = true;
         }
         if ui
-            .button("🎯 Voltar ao Exact (Padrão)")
-            .on_hover_text("Volta CPU para dynarmic, residência para exact e limpa overrides.")
+            .button("🎯 Exact (Referência)")
+            .on_hover_text("Todas as políticas no modo exato, com dynarmic. Muito mais lento: serve para conferir um defeito.")
             .clicked()
         {
             settings.reset_perf_policies_to_exact();
             actions.save_settings = true;
         }
-        if !settings.has_non_default_perf_policies() && ui.button("Ocultar Lab").clicked() {
+        if settings.is_fast() && ui.button("Ocultar Lab").clicked() {
             perf_lab.unlocked = false;
             *tab = SettingsTab::Emulation;
         }
@@ -1853,7 +1853,7 @@ fn render_perf_lab_section(
                         .color(Color32::from_rgb(245, 190, 70)),
                 );
             } else {
-                ui.small("padrão");
+                ui.small("exato");
             }
             ui.end_row();
 
@@ -1890,7 +1890,7 @@ fn render_perf_lab_section(
                 }
 
                 let selected_display = if current_name == spec.default_mode {
-                    format!("{current_name} (padrão)")
+                    format!("{current_name} (exato)")
                 } else {
                     current_name.clone()
                 };
@@ -1900,7 +1900,7 @@ fn render_perf_lab_section(
                     .show_ui(ui, |ui| {
                         for mode in spec.modes {
                             let mode_label = if mode.name == spec.default_mode {
-                                format!("{} (padrão)", mode.name)
+                                format!("{} (exato)", mode.name)
                             } else {
                                 mode.name.to_owned()
                             };
@@ -1938,7 +1938,7 @@ fn render_perf_lab_section(
                     _ if current_name != spec.default_mode => RichText::new("ativo")
                         .small()
                         .color(Color32::from_rgb(120, 220, 140)),
-                    _ => RichText::new("padrão").small().weak(),
+                    _ => RichText::new("exato").small().weak(),
                 };
                 ui.label(status_text);
                 ui.end_row();
@@ -1955,7 +1955,7 @@ fn render_perf_lab_section(
         effective_tokens.push(format!("{k}={v}"));
     }
     let pol_preview = if effective_tokens.is_empty() {
-        String::from("(padrão)")
+        String::from("(exato)")
     } else {
         effective_tokens.join(",")
     };
@@ -2118,7 +2118,7 @@ pub(crate) const fn library_view_label(mode: LibraryViewMode) -> &'static str {
 pub(crate) const fn cpu_label(backend: GuiCpuBackend) -> &'static str {
     match backend {
         GuiCpuBackend::Dynarmic => "Dynarmic (JIT A64)",
-        GuiCpuBackend::DynarmicFast => "Dynarmic Fast (JIT Otimizado / Lab)",
+        GuiCpuBackend::DynarmicFast => "Dynarmic Fast (JIT Otimizado / Padrão)",
         GuiCpuBackend::Interp => "Interpretador (Exato)",
         GuiCpuBackend::VerifyBase => "Verify-Base (Oráculo)",
     }
@@ -2128,8 +2128,8 @@ pub(crate) const fn cpu_label(backend: GuiCpuBackend) -> &'static str {
 #[must_use]
 pub(crate) const fn gpu_residency_label(mode: GpuResidencyMode) -> &'static str {
     match mode {
-        GpuResidencyMode::Exact => "Exact (Padrão / Referência)",
-        GpuResidencyMode::Resident => "Resident (Rápido / Experimental)",
+        GpuResidencyMode::Exact => "Exact (Referência)",
+        GpuResidencyMode::Resident => "Resident (Rápido / Padrão)",
         GpuResidencyMode::Verify => "Verify (Oráculo vs Exact)",
     }
 }

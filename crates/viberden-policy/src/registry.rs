@@ -12,6 +12,7 @@ use std::fmt::{self, Write as _};
 use std::num::NonZeroU64;
 
 use crate::experiments::{RETIRED_KEY_NAMES, find_experiment};
+use crate::presets::FAST_PRESET;
 use crate::spec::{
     ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,
     PolicySpec, ProblemSeverity,
@@ -1880,6 +1881,37 @@ impl PolicySet {
         }
     }
 
+    /// The defaults under [`FAST_PRESET`], the set that games run with.
+    #[must_use]
+    pub fn fast() -> Self {
+        let mut set = Self::defaults();
+        for &(name, mode_name) in FAST_PRESET {
+            if let Some(id) = PolicyId::from_name(name)
+                && let Some(mode) = id.spec().find_mode(mode_name)
+            {
+                let selection = set.selections.get_mut(id);
+                selection.mode = mode;
+                selection.origin = PolicyOrigin::Preset;
+            }
+        }
+        set
+    }
+
+    /// This set under the choices of the environment and the command line.
+    #[must_use]
+    pub fn overridden(mut self, env_override: Option<&str>) -> PolicyResolution {
+        let mut problems = Vec::new();
+        if let Some(raw) = env_override {
+            let scope = EnvScope::AllBoundaries;
+            self.apply_env_string(raw, scope, RETIRED_KEY_NAMES, &mut problems);
+        }
+        self.enforce_requirements(&mut problems);
+        PolicyResolution {
+            effective: self,
+            problems,
+        }
+    }
+
     /// Resolves `Process`-boundary policies at executable boot from `VIBERDEN_POLICY`/CLI.
     ///
     /// Non-process entries in `env_override` are still validated for syntax, retired keys, and
@@ -2172,12 +2204,12 @@ impl PolicySet {
             });
         }
         match origin {
-            PolicyOrigin::Default => {
+            PolicyOrigin::Default | PolicyOrigin::Preset => {
                 return Err(PolicyProblem {
                     severity: ProblemSeverity::Error,
                     policy: String::from(spec.name),
                     message: String::from(
-                        "set_quiescent cannot stamp Default origin; use EnvOrCli, TitleProfile, or RuntimeControl",
+                        "set_quiescent cannot stamp Default or Preset origin; use EnvOrCli, TitleProfile, or RuntimeControl",
                     ),
                 });
             }
@@ -2399,13 +2431,14 @@ impl PolicySet {
     }
 
     /// Applies the settings of a game that became known after the environment and the command line
-    /// were read: they change only the policies still at their default.
+    /// were read: they change only the policies that nobody chose.
     pub fn apply_profile(&mut self, title_profile: &[(String, String)]) -> Vec<PolicyProblem> {
         let chosen = self.selections.clone();
         let mut problems = Vec::new();
         self.apply_title_profile(title_profile, RETIRED_KEY_NAMES, &mut problems);
         for &id in PolicyId::ALL {
-            if chosen.get(id).origin != PolicyOrigin::Default {
+            let origin = chosen.get(id).origin;
+            if !matches!(origin, PolicyOrigin::Default | PolicyOrigin::Preset) {
                 *self.selections.get_mut(id) = chosen.get(id).clone();
             }
         }

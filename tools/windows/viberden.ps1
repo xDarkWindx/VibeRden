@@ -1150,6 +1150,7 @@ function Resolve-RunProfiles {
     $statsTokens = New-Object System.Collections.Generic.List[string]
     $policyTokens = New-Object System.Collections.Generic.List[string]
     $envOverrides = @{}
+    $preset = ''
 
     foreach ($name in $rawNames) {
         if (-not $catalog.ContainsKey($name)) {
@@ -1170,6 +1171,7 @@ function Resolve-RunProfiles {
                 }
             }
         }
+        if ($entry.ContainsKey('PerfPreset')) { $preset = [string]$entry['PerfPreset'] }
         if ($entry.ContainsKey('Env')) {
             foreach ($k in $entry['Env'].Keys) {
                 $envOverrides[[string]$k] = [string]$entry['Env'][$k]
@@ -1213,6 +1215,7 @@ function Resolve-RunProfiles {
         StatsSpec    = ($statsTokens -join ',')
         StatsEnabled = $hasLevel
         PolicySpec   = ($policyTokens -join ',')
+        PerfPreset   = $preset
         EnvOverrides = $envOverrides
     }
 }
@@ -1268,6 +1271,7 @@ function Invoke-Run {
     }
     $mergedPolicy = Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit
     $resolved = Resolve-RunProfiles -ProfileSpec $ProfileSpec -ExtraPolicy $mergedPolicy
+    if (-not $PerfPreset) { $PerfPreset = $resolved.PerfPreset }
     $targets = @(Resolve-GpuTargets -GpuSpec $GpuSpec)
     if ($targets.Count -ne 1) {
         throw ("Action 'run' requires a single GPU target (got '{0}')." -f $GpuSpec)
@@ -1497,6 +1501,7 @@ function Invoke-Perf {
     }
     $mergedPolicy = Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit
     $resolved = Resolve-RunProfiles -ProfileSpec $ProfileSpec -ExtraPolicy $mergedPolicy
+    if (-not $PerfPreset) { $PerfPreset = $resolved.PerfPreset }
     $targets = @(Resolve-GpuTargets -GpuSpec $GpuSpec)
     if ($targets.Count -ne 1) {
         throw ("Action 'perf' requires a single GPU target (got '{0}')." -f $GpuSpec)

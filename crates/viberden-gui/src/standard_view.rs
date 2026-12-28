@@ -993,7 +993,7 @@ fn render_status_left(
     }
     let residency =
         crate::runner::effective_gpu_residency(settings, crate::runner::inherited_env_policy());
-    if residency != viberden_policy::GpuResidencyMode::Exact {
+    if residency != viberden_policy::GpuResidencyMode::Resident {
         let text = RichText::new(format!("{residency:?}")).small();
         ui.add(line(text, Color32::from_rgb(245, 195, 70)))
             .on_hover_text("Residência de GPU fora do padrão (Ajustes > Emulação)");

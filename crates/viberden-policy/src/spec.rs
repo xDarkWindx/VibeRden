@@ -50,6 +50,8 @@ impl fmt::Display for PolicyBoundary {
 pub enum PolicyOrigin {
     /// Built-in default from the policy table.
     Default,
+    /// The set that games run with ([`crate::FAST_PRESET`]).
+    Preset,
     /// User-visible, editable per-title profile file.
     TitleProfile,
     /// `VIBERDEN_POLICY` environment variable or CLI override.
@@ -66,6 +68,7 @@ impl PolicyOrigin {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Default => "default",
+            Self::Preset => "preset",
             Self::TitleProfile => "profile",
             Self::EnvOrCli => "env",
             Self::RuntimeControl => "control",
@@ -765,6 +768,7 @@ mod tests {
         assert_eq!(PolicyBoundary::Quiescent.to_string(), "quiescent");
 
         assert_eq!(PolicyOrigin::Default.to_string(), "default");
+        assert_eq!(PolicyOrigin::Preset.to_string(), "preset");
         assert_eq!(PolicyOrigin::TitleProfile.to_string(), "profile");
         assert_eq!(PolicyOrigin::EnvOrCli.to_string(), "env");
         assert_eq!(PolicyOrigin::RuntimeControl.to_string(), "control");

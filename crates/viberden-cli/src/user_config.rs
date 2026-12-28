@@ -6,14 +6,14 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use viberden_policy::{GpuResidencyMode, MemoryLayoutMode, PolicyProblem};
+use viberden_policy::{MemoryLayoutMode, PolicyProblem};
 use viberden_session::{MAX_RUNTIME_SETTINGS_BYTES, RuntimeSettings, UserDataDirs, UserDataEnv};
 use viberden_theme::{
     GamepadLayout as ThemeGamepadLayout, GamepadSlot, GuiCpuBackend, GuiSettings,
     MAX_SETTINGS_BYTES,
 };
 
-use crate::args::{AudioSelection, CpuBackend, RunArgs, RunTarget};
+use crate::args::{AudioSelection, CpuBackend, PerfPreset, RunArgs, RunTarget};
 use crate::gamepad::{GamepadLayout, GamepadSelection};
 
 /// Persisted GUI and runtime configuration loaded from `UserDataDirs` (or legacy `<exe_dir>`).
@@ -192,6 +192,7 @@ fn policy_has_key(raw_policy: Option<&str>, key_name: &str) -> bool {
 fn merge_policy_defaults(
     env_policy: Result<Option<String>, PolicyProblem>,
     gui: &GuiSettings,
+    takes_choices: bool,
 ) -> Result<Option<String>, PolicyProblem> {
     let existing = env_policy?;
     let mut tokens: Vec<String> = existing.as_deref().map_or_default(|raw| {
@@ -207,18 +208,11 @@ fn merge_policy_defaults(
     {
         tokens.push(format!("memory_layout={}", gui.memory_layout.as_str()));
     }
-    if gui.gpu_residency != GpuResidencyMode::Exact
-        && !policy_has_key(existing.as_deref(), "gpu_residency")
-    {
-        tokens.push(format!("gpu_residency={}", gui.gpu_residency.as_str()));
-    }
-    for (pol_key, pol_mode) in &gui.perf_policies {
-        if !policy_has_key(existing.as_deref(), pol_key)
-            && pol_key != "memory_layout"
-            && pol_key != "gpu_residency"
-            && pol_key != "cpu_backend"
-        {
-            tokens.push(format!("{pol_key}={pol_mode}"));
+    if takes_choices {
+        for (name, mode) in gui.changes_of_the_fast_preset() {
+            if !policy_has_key(existing.as_deref(), name) {
+                tokens.push(format!("{name}={mode}"));
+            }
         }
     }
 
@@ -282,6 +276,13 @@ fn apply_gui_settings_to_run(
     has_env_stats: bool,
 ) -> Result<Option<String>, PolicyProblem> {
     let env_raw = env_policy.as_ref().ok().and_then(|o| o.as_deref());
+    // A preset on the command line stands for all choices of speed that the settings hold. Otherwise
+    // the run starts from the fast one: only what the player changed in it is a choice, which the
+    // profile of the game leaves alone.
+    let takes_choices = args.log.perf_preset.is_none();
+    if takes_choices {
+        args.log.perf_preset = Some(PerfPreset::Fast);
+    }
     if args.cpu.is_none() && !policy_has_key(env_raw, "cpu_backend") {
         args.cpu = Some(match gui.cpu_backend {
             GuiCpuBackend::Interp => CpuBackend::Interp,
@@ -347,7 +348,7 @@ fn apply_gui_settings_to_run(
             ThemeGamepadLayout::Xbox => GamepadLayout::Xbox,
         };
     }
-    merge_policy_defaults(env_policy, gui)
+    merge_policy_defaults(env_policy, gui, takes_choices)
 }
 
 fn apply_runtime_settings_to_run(
@@ -605,6 +606,61 @@ mod tests {
     }
 
     #[test]
+    fn a_player_who_chose_nothing_runs_the_fast_preset() {
+        use viberden_policy::{PolicyId, PolicyOrigin};
+
+        let resolve = |gui: &GuiSettings, flags: &[&str], env: Option<&str>| {
+            // As the launcher sends it.
+            let wire = format!(
+                "{}\0{}\0",
+                gui.to_kv_string(),
+                RuntimeSettings::default().to_kv_string()
+            );
+            let cfg = super::read_launch_config(wire.as_bytes()).unwrap();
+            let mut run = parse_run(&[&["run", "game.nup"], flags].concat());
+            let env =
+                apply_persisted_config_to_run(&mut run, Ok(env.map(String::from)), &cfg, false);
+            crate::run::resolve_run_config(&run, env).unwrap().policies
+        };
+        let of = |policies: &viberden_policy::PolicySet, id| {
+            (policies.mode_name(id), policies.origin(id))
+        };
+        let alias = PolicyId::ImageAlias;
+
+        let mut gui = GuiSettings::default();
+        let policies = resolve(&gui, &[], None);
+        for &(name, mode) in viberden_policy::FAST_PRESET {
+            let id = PolicyId::from_name(name).unwrap();
+            assert_eq!(of(&policies, id), (mode, PolicyOrigin::Preset), "{name}");
+        }
+        assert_eq!(policies.mode_name(PolicyId::CpuBackend), "dynarmic-fast");
+        assert_eq!(policies.safe_downgrades(), 0);
+
+        // The environment changes one, and the command line can go back to the exact modes.
+        let policies = resolve(&gui, &[], Some("image_alias=land"));
+        assert_eq!(of(&policies, alias), ("land", PolicyOrigin::EnvOrCli));
+        assert!(policies.is_on(PolicyId::GpuDataImage));
+        let policies = resolve(&gui, &["--perf-preset", "exact"], None);
+        assert_eq!(of(&policies, alias), ("land", PolicyOrigin::Default));
+        assert_eq!(policies.mode_name(PolicyId::GpuResidency), "exact");
+
+        // One core for a backend that has no more, without an error about a choice nobody made.
+        gui.cpu_backend = GuiCpuBackend::Interp;
+        let policies = resolve(&gui, &[], None);
+        assert_eq!(policies.mode_name(PolicyId::CpuThreading), "exact");
+        gui.cpu_backend = GuiCpuBackend::DynarmicFast;
+
+        // What the player chose in the settings holds, except against the command line.
+        gui.perf_policies.remove("image_alias");
+        let policies = resolve(&gui, &[], None);
+        assert_eq!(of(&policies, alias), ("land", PolicyOrigin::EnvOrCli));
+        let forget = ("forget", PolicyOrigin::Preset);
+        assert_eq!(of(&policies, PolicyId::ImageToBuffer), forget);
+        let policies = resolve(&gui, &["--perf-preset", "fast"], None);
+        assert_eq!(of(&policies, alias), ("gpu", PolicyOrigin::Preset));
+    }
+
+    #[test]
     fn persisted_config_applies_to_cli_and_cli_or_env_always_overrides() {
         let (root, dirs) = temp_user_dirs("precedence");
         fs::create_dir_all(dirs.config_dir()).unwrap();
@@ -652,12 +708,7 @@ mod tests {
         // 1. Plain `viberden-cli run game.nsp` inherits persisted config without breaking headless.
         let mut run_nsp = parse_run(&["run", "game.nsp"]);
         let merged_policy = apply_persisted_config_to_run(&mut run_nsp, Ok(None), &loaded, false);
-        assert_eq!(
-            merged_policy,
-            Ok(Some(String::from(
-                "memory_layout=12gb,gpu_residency=resident"
-            )))
-        );
+        assert_eq!(merged_policy, Ok(Some(String::from("memory_layout=12gb"))));
         assert_eq!(run_nsp.cpu, Some(CpuBackend::Dynarmic));
         assert_eq!(run_nsp.platform, Some(Platform::Switch2));
         assert_eq!(run_nsp.sd_dir, Some(dirs.sdmc_dir()));

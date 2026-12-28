@@ -29,9 +29,10 @@
         Env          = @{}
     }
     fast = @{
-        Description  = 'Relaxed performance profile matching --perf-preset fast (split GPU, resident, overlay, eager readback, GPU ASTC)'
+        Description  = '--perf-preset fast: what games run with by default, for a CLI run without saved settings'
         StatsTokens  = @()
-        PolicyTokens = @('gpu_threading=split', 'gpu_residency=resident', 'producer_cpu_write=overlay', 'readback_eager=history', 'fastmem_fault_site=keep', 'page_rewatch=learned', 'cpu_cold_code=interpret', 'feedback_barrier=general', 'astc_decode=gpu')
+        PolicyTokens = @()
+        PerfPreset   = 'fast'
         Env          = @{}
     }
     full = @{

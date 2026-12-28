@@ -3,11 +3,29 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
-use viberden_policy::{GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicySet};
+use viberden_policy::{FAST_PRESET, GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicySet};
 use viberden_types::Platform;
 
 /// Policy that goes with several cores.
 const COLD_CODE: &str = "cpu_cold_code";
+const THREADING: &str = "cpu_threading";
+/// A policy that every file with choices of the player names since the fast preset is the default.
+const NAMED_WITH_CHOICES: &str = "gpu_front_back";
+/// The fast preset as builds before that saved it.
+const FAST_PRESET_BEFORE: &[(&str, &str)] = &[
+    ("astc_decode", "gpu"),
+    ("cpu_accuracy", "fast"),
+    (COLD_CODE, "interpret"),
+    (THREADING, "multicore"),
+    ("fastmem_fault_site", "keep"),
+    ("feedback_barrier", "general"),
+    ("gpu_threading", "split"),
+    ("page_rewatch", "learned"),
+    ("producer_cpu_write", "overlay"),
+    ("readback_eager", "history"),
+];
+/// A policy with a setting of its own.
+const RESIDENCY: &str = "gpu_residency";
 /// Maximum persisted settings file size (`64 KiB`).
 pub const MAX_SETTINGS_BYTES: usize = 65_536;
 /// Minimum log aggregation window in seconds (`1 s`).
@@ -601,7 +619,7 @@ pub struct GuiSettings {
 
 impl Default for GuiSettings {
     fn default() -> Self {
-        Self {
+        let mut settings = Self {
             ui_theme: String::from("emuamp"),
             ui_palette: String::from("phosphor"),
             library_theme: String::from("emuamp"),
@@ -633,7 +651,9 @@ impl Default for GuiSettings {
             gamepad_layout: GamepadLayout::Switch,
             gamepad_deadzone_pct: DEFAULT_GAMEPAD_DEADZONE_PCT,
             key_bindings: default_key_bindings(),
-        }
+        };
+        settings.apply_fast_perf_preset(true);
+        settings
     }
 }
 
@@ -713,13 +733,44 @@ impl GuiSettings {
         Ok(())
     }
 
-    /// Returns `true` if any non-default performance lab setting (`dynarmic-fast`, non-default
-    /// `gpu_residency`, or any `perf_policies` override) is active.
+    /// Whether games run with the fast preset, the default, on several cores.
     #[must_use]
-    pub fn has_non_default_perf_policies(&self) -> bool {
+    pub fn is_fast(&self) -> bool {
         self.cpu_backend == GuiCpuBackend::DynarmicFast
-            || self.gpu_residency != GpuResidencyMode::Exact
-            || !self.perf_policies.is_empty()
+            && self.gpu_residency == GpuResidencyMode::Resident
+            && self.changes_of_the_fast_preset().is_empty()
+    }
+
+    /// The policies that these settings run in another mode than [`FAST_PRESET`] does.
+    #[must_use]
+    pub fn changes_of_the_fast_preset(&self) -> Vec<(&str, &str)> {
+        let of_preset = |name: &str| FAST_PRESET.iter().find(|(had, _)| *had == name);
+        let mut changes = Vec::new();
+        for &(name, fast) in FAST_PRESET {
+            let mode = if name == RESIDENCY {
+                Some(self.gpu_residency.as_str())
+            } else if let Some(mode) = self.perf_policies.get(name) {
+                Some(mode.as_str())
+            } else {
+                PolicyId::from_name(name).map(|id| id.spec().default_mode)
+            };
+            changes.extend(mode.filter(|mode| *mode != fast).map(|mode| (name, mode)));
+        }
+        let others = self.perf_policies.iter();
+        changes.extend(
+            others
+                .filter(|(name, _)| of_preset(name).is_none())
+                .map(|(name, mode)| (name.as_str(), mode.as_str())),
+        );
+        changes
+    }
+
+    /// Whether `perf_policies` holds the policies of `set` and no other one.
+    fn has_exactly(&self, set: &[(&str, &str)]) -> bool {
+        let has = |&(name, mode): &(&str, &str)| {
+            self.perf_policies.get(name).is_some_and(|had| had == mode)
+        };
+        set.len() == self.perf_policies.len() && set.iter().all(has)
     }
 
     /// Formats `perf_policies` as a deterministic comma-separated `key=mode` list.
@@ -736,27 +787,16 @@ impl GuiSettings {
         Some(parts.join(","))
     }
 
-    /// Applies the full `fast` performance policy preset (+ optional `cpu_threading=multicore`).
+    /// Applies [`FAST_PRESET`], all of it or what of it runs the guest on one core.
     pub fn apply_fast_perf_preset(&mut self, multicore: bool) {
         self.cpu_backend = GuiCpuBackend::DynarmicFast;
         self.gpu_residency = GpuResidencyMode::Resident;
         self.perf_policies.clear();
-        for (k, v) in [
-            ("gpu_threading", "split"),
-            ("producer_cpu_write", "overlay"),
-            ("readback_eager", "history"),
-            ("fastmem_fault_site", "keep"),
-            ("page_rewatch", "learned"),
-            ("cpu_accuracy", "fast"),
-            ("feedback_barrier", "general"),
-            ("astc_decode", "gpu"),
-        ] {
-            self.perf_policies.insert(String::from(k), String::from(v));
-        }
-        if multicore {
-            self.perf_policies
-                .insert(String::from("cpu_threading"), String::from("multicore"));
-            self.interpret_cold_code();
+        for &(name, mode) in FAST_PRESET {
+            if name != RESIDENCY && (multicore || !matches!(name, THREADING | COLD_CODE)) {
+                self.perf_policies
+                    .insert(String::from(name), String::from(mode));
+            }
         }
     }
 
@@ -767,11 +807,21 @@ impl GuiSettings {
 
     fn runs_on_several_cores(&self) -> bool {
         self.perf_policies
-            .get("cpu_threading")
+            .get(THREADING)
             .is_some_and(|mode| mode == "multicore")
     }
 
-    /// Resets CPU backend, GPU residency, and all hidden Performance Lab overrides to safe defaults.
+    /// Whether these settings, from a file without [`NAMED_WITH_CHOICES`], are what a build before
+    /// it saved for a player who chose nothing or its fast preset.
+    fn follows_the_default(&self) -> bool {
+        let is_common = matches!(
+            self.cpu_backend,
+            GuiCpuBackend::Dynarmic | GuiCpuBackend::DynarmicFast
+        ) && self.gpu_residency != GpuResidencyMode::Verify;
+        is_common && (self.perf_policies.is_empty() || self.has_exactly(FAST_PRESET_BEFORE))
+    }
+
+    /// Resets CPU backend, GPU residency, and all policies to the exact modes.
     pub fn reset_perf_policies_to_exact(&mut self) {
         self.cpu_backend = GuiCpuBackend::Dynarmic;
         self.gpu_residency = GpuResidencyMode::Exact;
@@ -896,16 +946,21 @@ impl GuiSettings {
         let _ = writeln!(out, "platform={}", platform_to_str(self.platform));
         let _ = writeln!(out, "memory_layout={}", self.memory_layout.as_str());
         let _ = writeln!(out, "gpu_residency={}", self.gpu_residency.as_str());
-        for (pol_key, pol_mode) in &self.perf_policies {
-            let _ = writeln!(out, "policy_{pol_key}={pol_mode}");
-        }
-        if self.runs_on_several_cores() && !self.perf_policies.contains_key(COLD_CODE) {
-            // Says that the player chose the default, see `from_kv_str`.
-            let _ = writeln!(
-                out,
-                "policy_{COLD_CODE}={}",
-                PolicyId::CpuColdCode.spec().default_mode
-            );
+        // The fast preset is not written out: each build runs its own. Older builds reject policies
+        // that they do not know, too, so these appear only once the player changes something.
+        if !self.is_fast() {
+            for (pol_key, pol_mode) in &self.perf_policies {
+                let _ = writeln!(out, "policy_{pol_key}={pol_mode}");
+            }
+            // The player chose the exact mode of the others, see `from_kv_str`.
+            for &(name, _) in FAST_PRESET {
+                if name != RESIDENCY
+                    && !self.perf_policies.contains_key(name)
+                    && let Some(id) = PolicyId::from_name(name)
+                {
+                    let _ = writeln!(out, "policy_{name}={}", id.spec().default_mode);
+                }
+            }
         }
         if let Some(ref sd) = self.sd_dir {
             let _ = writeln!(out, "sd_dir={sd}");
@@ -970,6 +1025,7 @@ impl GuiSettings {
             });
         }
         let mut cfg = Self::default();
+        cfg.reset_perf_policies_to_exact();
         for (idx, line) in raw.lines().enumerate() {
             let line_no = idx.saturating_add(1);
             let trimmed = line.trim();
@@ -987,13 +1043,17 @@ impl GuiSettings {
             apply_kv(&mut cfg, key, val, line_no)?;
         }
         cfg.validate()?;
-        // A build that did not know the policy yet saved this choice of the player without it.
-        let knew_it = raw
-            .lines()
-            .filter_map(|line| line.split_once('=')?.0.trim().strip_prefix("policy_"))
-            .any(|name| name == COLD_CODE);
-        if cfg.runs_on_several_cores() && !knew_it {
+        // A build that did not know a policy yet saved the choices of the player without it.
+        let names = |policy: &str| {
+            raw.lines()
+                .filter_map(|line| line.split_once('=')?.0.trim().strip_prefix("policy_"))
+                .any(|name| name == policy)
+        };
+        if cfg.runs_on_several_cores() && !names(COLD_CODE) {
             cfg.interpret_cold_code();
+        }
+        if !names(NAMED_WITH_CHOICES) && cfg.follows_the_default() {
+            cfg.apply_fast_perf_preset(true);
         }
         Ok(cfg)
     }
@@ -1307,10 +1367,10 @@ mod tests {
     #[test]
     fn gpu_residency_roundtrip_and_invalid_rejected() {
         let mut cfg = GuiSettings::default();
-        assert_eq!(cfg.gpu_residency, GpuResidencyMode::Exact);
+        assert_eq!(cfg.gpu_residency, GpuResidencyMode::Resident);
         assert_eq!(
             GuiSettings::from_kv_str("").unwrap().gpu_residency,
-            GpuResidencyMode::Exact
+            GpuResidencyMode::Resident
         );
 
         for mode in [
@@ -1328,44 +1388,76 @@ mod tests {
     }
 
     #[test]
-    fn perf_lab_policies_preset_roundtrip_and_fail_closed() {
+    fn a_player_who_chose_nothing_gets_the_fast_preset_and_a_choice_stays() {
+        let again = |cfg: &GuiSettings| GuiSettings::from_kv_str(&cfg.to_kv_string()).unwrap();
         let mut cfg = GuiSettings::default();
-        assert!(!cfg.has_non_default_perf_policies());
-
-        cfg.apply_fast_perf_preset(true);
-        assert!(cfg.has_non_default_perf_policies());
+        assert!(cfg.is_fast());
         assert_eq!(cfg.cpu_backend, GuiCpuBackend::DynarmicFast);
         assert_eq!(cfg.gpu_residency, GpuResidencyMode::Resident);
-        assert_eq!(
-            cfg.perf_policies.get("cpu_threading").map(String::as_str),
-            Some("multicore")
-        );
+        // Builds from before know neither the preset nor its newest policies.
+        assert!(!cfg.to_kv_string().contains("policy_"));
+        assert_eq!(again(&cfg), cfg);
+        assert!(GuiSettings::from_kv_str("").unwrap().is_fast());
 
-        let kv = cfg.to_kv_string();
-        let parsed = GuiSettings::from_kv_str(&kv).unwrap();
-        assert_eq!(parsed, cfg);
-
-        // The preset as a build saved it that did not know the policy yet.
-        let line = "policy_cpu_cold_code=interpret\n";
-        assert!(kv.contains(line));
-        let from_before = GuiSettings::from_kv_str(&kv.replace(line, "")).unwrap();
-        assert_eq!(from_before, cfg);
-        // Turned off by the player: it stays off.
+        // One policy that the player turned off, and one that they turned on.
         cfg.perf_policies.remove("cpu_cold_code");
-        let turned_off = GuiSettings::from_kv_str(&cfg.to_kv_string()).unwrap();
-        assert_eq!(turned_off, cfg);
-        // Nothing to add with one core.
+        cfg.perf_policies
+            .insert(String::from("storage_speed"), String::from("card"));
+        assert!(!cfg.is_fast());
+        assert_eq!(
+            cfg.changes_of_the_fast_preset(),
+            [("cpu_cold_code", "translate"), ("storage_speed", "card")]
+        );
+        assert_eq!(again(&cfg), cfg);
+
         cfg.apply_fast_perf_preset(false);
-        assert!(!cfg.perf_policies.contains_key("cpu_cold_code"));
-        assert!(!cfg.to_kv_string().contains("cpu_cold_code"));
-        assert_eq!(GuiSettings::from_kv_str(&cfg.to_kv_string()).unwrap(), cfg);
+        let one_core = [("cpu_threading", "exact"), ("cpu_cold_code", "translate")];
+        assert_eq!(cfg.changes_of_the_fast_preset(), one_core);
+        assert_eq!(again(&cfg), cfg);
 
         cfg.reset_perf_policies_to_exact();
-        assert!(!cfg.has_non_default_perf_policies());
         assert_eq!(cfg.cpu_backend, GuiCpuBackend::Dynarmic);
         assert_eq!(cfg.gpu_residency, GpuResidencyMode::Exact);
+        assert_eq!(cfg.changes_of_the_fast_preset().len(), FAST_PRESET.len());
+        assert_eq!(again(&cfg), cfg);
 
         assert!(GuiSettings::from_kv_str("policy_cpu_threading=turbo\n").is_err());
         assert!(GuiSettings::from_kv_str("policy_nonexistent=on\n").is_err());
+    }
+
+    #[test]
+    fn a_file_from_before_follows_the_default_unless_the_player_chose_something() {
+        let policies: Vec<String> = FAST_PRESET_BEFORE
+            .iter()
+            .map(|(name, mode)| format!("policy_{name}={mode}\n"))
+            .collect();
+        let policies = policies.concat();
+        let fast = format!("cpu_backend=dynarmic-fast\ngpu_residency=resident\n{policies}");
+        let without_cold_code = fast.replace("policy_cpu_cold_code=interpret\n", "");
+        for file in [
+            "cpu_backend=dynarmic\ngpu_residency=exact\n",
+            fast.as_str(),
+            without_cold_code.as_str(),
+        ] {
+            assert!(GuiSettings::from_kv_str(file).unwrap().is_fast(), "{file}");
+        }
+
+        let one_core = without_cold_code.replace("policy_cpu_threading=multicore\n", "");
+        for (file, policies) in [
+            ("cpu_backend=interp\ngpu_residency=exact\n", 0),
+            ("cpu_backend=verify-base\n", 0),
+            ("cpu_backend=dynarmic\ngpu_residency=verify\n", 0),
+            (one_core.as_str(), 8),
+            (&format!("{fast}policy_storage_speed=card\n"), 11),
+            (&fast.replace("=keep", "=by-cause"), 10),
+            (
+                &fast.replace("cold_code=interpret", "cold_code=translate"),
+                9,
+            ),
+        ] {
+            let cfg = GuiSettings::from_kv_str(file).unwrap();
+            assert_eq!(cfg.perf_policies.len(), policies, "{file}");
+            assert!(!cfg.is_fast(), "{file}");
+        }
     }
 }

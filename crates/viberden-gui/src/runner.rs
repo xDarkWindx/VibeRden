@@ -2535,11 +2535,11 @@ mod tests {
         // Effective GPU residency resolution:
         assert_eq!(
             effective_gpu_residency(&default_settings, None),
-            GpuResidencyMode::Exact
+            GpuResidencyMode::Resident
         );
         assert_eq!(
-            effective_gpu_residency(&default_settings, Some("gpu_residency=resident")),
-            GpuResidencyMode::Resident
+            effective_gpu_residency(&default_settings, Some("gpu_residency=exact")),
+            GpuResidencyMode::Exact
         );
         assert_eq!(
             effective_gpu_residency(&verify_gui, Some("gpu_residency=resident")),

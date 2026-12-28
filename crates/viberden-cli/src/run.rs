@@ -20671,14 +20671,11 @@ pub(crate) fn resolve_run_config(
         return Err(format!("VIBERDEN_POLICY: {problem}"));
     }
 
+    let base = || match args.log.perf_preset {
+        Some(crate::args::PerfPreset::Fast) => PolicySet::fast(),
+        Some(crate::args::PerfPreset::Exact) | None => PolicySet::defaults(),
+    };
     let mut merged: Vec<(String, String)> = Vec::new();
-    if let Some(crate::args::PerfPreset::Fast) = args.log.perf_preset {
-        merge_policy_layer(
-            &mut merged,
-            "gpu_residency=resident,producer_cpu_write=overlay,readback_eager=history,fastmem_fault_site=keep,page_rewatch=learned,gpu_threading=split,cpu_accuracy=fast,cpu_cold_code=interpret,feedback_barrier=general,astc_decode=gpu",
-            "--perf-preset",
-        )?;
-    }
     if let Some(existing) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         merge_policy_layer(&mut merged, existing, "VIBERDEN_POLICY")?;
     }
@@ -20696,7 +20693,7 @@ pub(crate) fn resolve_run_config(
             .collect::<Vec<_>>()
             .join(",")
     });
-    let base_res = PolicySet::resolve(&[], merged_str.as_deref());
+    let base_res = base().overridden(merged_str.as_deref());
     if let Some(problem) = base_res.problems.first() {
         return Err(format!("VIBERDEN_POLICY: {problem}"));
     }
@@ -20741,7 +20738,7 @@ pub(crate) fn resolve_run_config(
         base_res.effective
     } else {
         let joined = combined_overrides.join(",");
-        let cli_res = PolicySet::resolve(&[], Some(&joined));
+        let cli_res = base().overridden(Some(&joined));
         if let Some(problem) = cli_res.problems.first() {
             return Err(format!("VIBERDEN_POLICY: {problem}"));
         }
@@ -20787,6 +20784,14 @@ fn why_cold_code_is_translated(args: &RunArgs, policies: &PolicySet) -> Option<&
     }
 }
 
+/// Whether the CPU backend of `policies` can run each core of the guest on its own thread.
+fn runs_on_several_cores(policies: &PolicySet) -> bool {
+    matches!(
+        policies.mode_name(PolicyId::CpuBackend),
+        "dynarmic-base" | "dynarmic-fast"
+    )
+}
+
 /// Adapts the chosen policies to the run and refuses the modes it cannot honour.
 fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), String> {
     if args.log.record_trace.is_some() {
@@ -20824,6 +20829,14 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
         );
     }
 
+    if policies.origin(PolicyId::CpuThreading) == PolicyOrigin::Preset
+        && !runs_on_several_cores(policies)
+    {
+        let _ = policies.downgrade_to_exact(
+            PolicyId::CpuThreading,
+            "only cpu_backend=dynarmic-base and dynarmic-fast run on several cores",
+        );
+    }
     if policies.cpu_cold_code_mode() == CpuColdCodeMode::Interpret
         && let Some(reason) = why_cold_code_is_translated(args, policies)
     {
@@ -20877,12 +20890,7 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
                         && policies.mode_name(PolicyId::CpuBackend) == "dynarmic-fast")
             }
             PolicyId::CpuThreading => {
-                selected == "exact"
-                    || (selected == "multicore"
-                        && matches!(
-                            policies.mode_name(PolicyId::CpuBackend),
-                            "dynarmic-base" | "dynarmic-fast"
-                        ))
+                selected == "exact" || (selected == "multicore" && runs_on_several_cores(policies))
             }
             _ => selected == default,
         };
@@ -38872,6 +38880,30 @@ mod tests {
 
         args.log.perf_preset = None;
         assert_eq!(effective(&resolve(&args)), (Translate, false));
+
+        // The preset asks for several cores, and only a backend without them keeps it to one. Who
+        // asks for them by name is told that they do not go together.
+        args.log.perf_preset = Some(crate::args::PerfPreset::Fast);
+        args.log.policy = None;
+        for (cpu, cores) in [
+            (Some(CpuBackend::DynarmicFast), "multicore"),
+            (Some(CpuBackend::Dynarmic), "multicore"),
+            (Some(CpuBackend::Interp), "exact"),
+            (None, "exact"),
+        ] {
+            args.cpu = cpu;
+            let policies = resolve(&args).policies;
+            assert_eq!(
+                policies.mode_name(viberden_policy::PolicyId::ImageAlias),
+                "gpu"
+            );
+            assert_eq!(
+                policies.mode_name(viberden_policy::PolicyId::CpuThreading),
+                cores
+            );
+        }
+        args.log.policy = Some(String::from("cpu_threading=multicore"));
+        assert!(resolve_run_config(&args, Ok(None)).is_err());
     }
 
     #[test]

@@ -2614,6 +2614,33 @@ fn a_worker_error_drops_the_images_the_cache_forgets() {
 }
 
 #[test]
+fn a_texture_that_lost_its_place_before_it_was_sent_leaves_too() {
+    // Ocarina of Time on 8 GB: the heap alone is over the ceiling, so each new texture took the
+    // place of the one before it in the same draw. The worker kept them all, 33 GB in 97 frames.
+    let (mut cache, mut bus, words, _) = uploaded_texture_cache();
+    cache.take_evictions_for_draw();
+    bus.write_bytes(0x0040_0000, &[9_u8; 64]);
+    let lost = decode_resident(&mut cache, &mut bus, words);
+    cache.take_evictions_for_draw();
+    bus.write_bytes(0x0040_0000, &[5_u8; 64]);
+    let kept = decode_resident(&mut cache, &mut bus, words);
+    assert_ne!(lost, kept);
+    assert_eq!(cache.take_evictions_for_draw(), [], "it was never sent");
+
+    let before = cache.eviction_gen;
+    cache.mark_uploaded(lost);
+    cache.mark_uploaded(kept);
+    assert_ne!(cache.eviction_gen, before, "nobody may use it again");
+    assert_eq!(
+        cache.take_evictions_for_draw(),
+        [],
+        "the draw being built may still name it"
+    );
+    assert_eq!(cache.take_evictions_for_draw(), vec![lost]);
+    assert!(cache.is_uploaded(kept));
+}
+
+#[test]
 fn a_replaced_pinned_texture_leaves_after_the_draw_that_rebinds_it() {
     let (mut cache, mut bus, words, old) = uploaded_texture_cache();
     cache.pin_content_id(old);

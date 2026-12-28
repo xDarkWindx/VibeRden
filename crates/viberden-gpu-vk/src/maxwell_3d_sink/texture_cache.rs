@@ -873,8 +873,9 @@ pub(super) struct TextureDecodeCache {
     content_id_to_key: FxHashMap<u64, TextureDecodeCacheKey>,
     pinned_content_ids: FxHashSet<u64>,
     pending_evictions: Vec<u64>,
-    /// Pinned content ids whose entry is gone: the draw being built may still name them, so the
-    /// worker is told to drop them only with the message after that draw.
+    /// Content ids whose entry is gone while the draw being built may still name them: pinned ones,
+    /// and those that this draw takes to the worker. It is told to drop them only with the message
+    /// after that draw.
     evict_after_next_draw: Vec<u64>,
     content_stamps: ContentStamps,
     /// Refcount of cached watched textures covering each 4 KiB physical page (Stage 0 `d2i`
@@ -1061,6 +1062,10 @@ impl TextureDecodeCache {
             return;
         }
         let Some(&key) = self.content_id_to_key.get(&content_id) else {
+            // A later texture of the same draw took its place before it was sent. What draws
+            // remember of it must go too: the worker has it only until the next message.
+            self.evict_after_next_draw.push(content_id);
+            self.eviction_gen = self.eviction_gen.wrapping_add(1);
             return;
         };
         if let Some(entry) = self.entries.get_mut(&key)

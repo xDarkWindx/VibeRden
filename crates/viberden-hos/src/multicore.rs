@@ -405,11 +405,12 @@ fn lock_shared_measured<'a, T>(
             guard
         }
         Err(TryLockError::WouldBlock) => {
+            // Counted before the wait, so whoever holds the lock can see that somebody waits.
+            bucket.contended.fetch_add(1, Ordering::Relaxed);
             let t0 = Instant::now();
             let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
             let elapsed = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             bucket.acquires.fetch_add(1, Ordering::Relaxed);
-            bucket.contended.fetch_add(1, Ordering::Relaxed);
             bucket.wait_ns.fetch_add(elapsed, Ordering::Relaxed);
             guard
         }
@@ -2087,7 +2088,8 @@ mod tests {
         {
             let _g = lock_shared_measured(&m, &metrics.quantum);
         }
-        // Contended acquire via scoped thread holding the mutex briefly.
+        // Contended acquire: the lock is held until the other thread is seen waiting for it. A
+        // fixed time is not enough on a busy machine, where that thread may not have begun yet.
         std::thread::scope(|s| {
             let held = m.lock().unwrap();
             let metrics_ref = &metrics;
@@ -2095,7 +2097,10 @@ mod tests {
             let h = s.spawn(move || {
                 let _g = lock_shared_measured(m_ref, &metrics_ref.svc);
             });
-            std::thread::sleep(Duration::from_millis(2));
+            let give_up = Instant::now() + Duration::from_secs(30);
+            while metrics.snapshot().svc.contended == 0 && Instant::now() < give_up {
+                std::thread::yield_now();
+            }
             drop(held);
             h.join().unwrap();
         });

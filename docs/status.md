@@ -4,7 +4,7 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-28 · `dev`: `cargo xtask check` GREEN no Windows com a RX 9070 XT em `8d398550`: `3829` testes em
+Atualizado: 2026-12-28 · `dev`: `cargo xtask check` GREEN no Windows com a RX 9070 XT em `d7f25008`: `3843` testes em
 `65` suítes, com tela virtual ParsecVDD. Ainda não rodaram neste lote: a porta NVIDIA e a biblioteca de Switch 1 inteira.
 A campanha de desempenho do Switch 2 e os experimentos dela estão todos na `dev`; o que cada um ainda deve está em
 [tasks/switch2-60fps.md](tasks/switch2-60fps.md).
@@ -59,8 +59,11 @@ por `35 mil` operações: `40–42 ms` ocupado, `~6 ms` preso no pouso de imagem
 `Data` vale `1,0 ms` de quadro, no `worker` `0,73`, no `Image` `0,54` e no `Front` `0,1`; números e método em
 [tasks/switch2-60fps.md](tasks/switch2-60fps.md)):
 
-0. **O buffer de 1280x720 que ocupa a sobra de um alvo de profundidade** volta à RAM e à placa a cada quadro: fazer a troca
-   na própria placa vale até `~7 ms` por quadro (teto medido: a cena vai a `~23 FPS` sem esse trabalho).
+0. **O buffer de 1280x720 que ocupa a sobra de um alvo de profundidade** custava duas vezes por quadro, e as duas têm política
+   relaxada, com o modo exato no padrão: a sobra da imagem que ele ocupa (`image_to_buffer=forget`, `+0,9 FPS`) e uma posição do
+   heap *bindless* em cima dele que nenhum desenho mostra (`heap_texture_read=known`, `+0,9/+1,3 FPS`). Um clear cheio na mesma
+   memória ainda o trazia de volta antes de apagar tudo: agora larga esses bytes, sem política (`+0,9 FPS`). Sobra a espera pelo
+   `worker` para esquecer a imagem, `~1,5 ms` por quadro.
 
 1. Reuso da memória dos alvos de desenho: `56` passagens de imagem por quadro convertem `740 MB` na placa e deixam sobras
    de `9,3` e `2,8 MB` que pousam de forma síncrona; a placa gasta `16,6 ms` por quadro a meio clock (`~1550 MHz`) contra
@@ -72,8 +75,10 @@ por `35 mil` operações: `40–42 ms` ocupado, `~6 ms` preso no pouso de imagem
    `1,2 M` de vezes por segundo (leituras pelo caminho lento) e a seguram `20%` do tempo.
 4. Cbufs por draw (`5,1 ms`) e `write_inline_cbuf_batch` (`2,7 ms` fora a trava); depois `worker` (`~16 ms` de CPU, draws
    `11 ms`) e `Image` (`~16 ms`, draws `12,7 ms`).
-5. `list_indirect` (listas de comandos escritas pela placa, architecture §5): desligado, porque estraga a folhagem (some e
-   volta, ou caules e galhos saem brancos) e rende só `~0,5 FPS`.
+5. `list_indirect` (listas de comandos escritas pela placa, architecture §5): os caules brancos eram um contador que o guest
+   zerava e a placa não via, corrigido em `806626d7` (architecture §7.2). Sozinha é neutra; com `gpu_pointer_read=known` (o
+   endereço de buffer lido por último vale enquanto a placa deve a tabela) rende `+1,3 FPS`. Falta uma rodada longa olhando
+   as folhas que sumiam e voltavam.
 
 **Próximas ideias para o Switch 1 (hipóteses):** lista de blocos traduzidos guardada entre partidas (`PrecompileShared` já
 existe na biblioteca rápida); ler o código do guest em pedaços na tradução; submissões de Host1x fora da trava do kernel;
@@ -147,7 +152,7 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Jogo | Cena de referência | Âncora | Meta inicial |
 | --- | --- | --- | --- |
 | **Pokopia** (`0400A3A01EE4C000`) | Cena leve (primeiro alvo NX2) | A fixar após abrir em `exact` | 60 FPS estáveis, imagem certa |
-| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `20,6 FPS` (`N=2`: `20,42/20,85`; `1% low` `14–15,5`) com `ungated_inline_writes=on`, `19,4` sem (`19,23/19,62`), e `gpu_threading=split`, `image_alias=gpu`, `gpu_front_back=on`, `gpu_data_image=on`, `list_indirect=on` e os mods do Vibeden (`Max Resolution` ligado), contra `59,4` do Vibeden na mesma máquina; os `25,1 FPS` anteriores eram com `Max Resolution` desligado só no VibeRden. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
+| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `23,8 FPS` em `d7f25008` (`N=2`: `23,87/23,72`; `1% low` `16,5–16,8`) com as políticas relaxadas de [tasks/switch2-60fps.md](tasks/switch2-60fps.md) (`20,6` só com `ungated_inline_writes=on`, `19,4` sem), `gpu_threading=split`, `image_alias=gpu`, `gpu_front_back=on`, `gpu_data_image=on`, `list_indirect=on` e os mods do Vibeden (`Max Resolution` ligado), contra `59,4` do Vibeden na mesma máquina; os `25,1 FPS` anteriores eram com `Max Resolution` desligado só no VibeRden. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
 | **FE** (`04007EF01F8AE000`) | Praça | `43,8 FPS` (uma rodada) com as mesmas políticas (era `26,5–27,5`; [régua por thread](tasks/switch2-60fps.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; 60 FPS |
 | **Bananza** (`040074A01BF12000`) | Caverna | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
 
@@ -171,4 +176,7 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Ocarina: largar o que sobra das imagens antigas numa passagem (como o Vibeden faz, sem cópia nem pouso) | `13,5` contra `20,5 FPS` (1 rodada): as texturas passam a achar os bytes parte na RAM e parte na placa (`texture (mostly_in_memory)` 461 pousos, `target (memory_is_owed)` 259); aqui tudo depende de ficar na placa |
 | Ocarina: leitura do guest pelo caminho lento sem tomar o gate de coerência | `20,76/19,67/20,97` contra `20,44/20,57/19,89 FPS` (alternado, `N=3`) com `112 M` de leituras fora do gate: o guest espera o pipeline de qualquer jeito (`10 ms/quadro` de atraso nos submits não mudam o quadro) |
 | Ocarina: excluir o padding block-linear só das marcas de "desenhado" | `5%` mais lento e os pousos não mudam: quem prende a página é a sobra de `HandOver::plan`, que herda o padding |
+| Ocarina: mexer nas threads (guest em `8` ou `12` núcleos lógicos, threads da GPU soltas ou juntando `Front` e `Image`, girar em vez de dormir na trava do kernel) | `22,8` e `18,6` contra `23,2 FPS`; `-0,95` e `-0,73 FPS`; neutro, e `16,9 FPS` girando sempre. O guest prepara e desenha em série e não rende com mais núcleos |
+| Ocarina: juntar numa operação só os métodos de compute seguidos | `13,9/12,7` contra `22,8 FPS` |
+| Ocarina: contagem de oclusão sem `PRECISE`; não esvaziar a fila cedo quando o guest vai ler (`history-natural`) | `21,75/21,86` contra `21,4–22,0 FPS` (nada); `-1,30 FPS`, porque os pousos atrasam |
 | Cinco atalhos de cache M11–M13 (`1de6a5ea`, `e4ce802b`, `6f9d1a3f`, `63bb9d9f`, `38ce2d7d`, 639 linhas) | A/B `N=3` + aquecimento neutro no Ocarina (`21,41` com vs `21,61 FPS` sem; `Back` `38,0` vs `38,1 ms/f`, `+0,29%`); revertidos em `b41e1c09` |

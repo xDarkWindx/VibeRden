@@ -5,7 +5,8 @@ section). Any redesign has to leave room for save states (architecture §3.1, §
 where a page fault is the only notice of an access. `git rm` this file when both scenes hold 60 FPS.
 
 Ocarina's scene: saved world, standing still. Machine: Ryzen 7 5800X3D + RX 9070 XT, Windows 11. Policies:
-`gpu_threading=split,cpu_threading=multicore,image_alias=gpu,gpu_front_back=on,fastmem_fault_site=by-cause,gpu_data_image=on`, and `list_indirect=on` in every number up to 2026-12-27,
+`gpu_threading=split,cpu_threading=multicore,image_alias=gpu,gpu_front_back=on,fastmem_fault_site=by-cause,gpu_data_image=on`, and `list_indirect=on` in every number up to 2026-12-27.
+Best set now, on top of those: `ungated_inline_writes=on,list_indirect=on,image_to_buffer=forget,gpu_pointer_read=known,heap_texture_read=known`,
 `--vsync immediate --speed-limit 1000 --audio off`, stats medium, no LTO. Scratch tooling, builds and logs (outside git):
 `E:\Temp\oot-60fps\cl\` (`build.ps1` under `pwsh`, `run.py`, `sample.py`, `gprof.py`, `adlmon.py`, `gpuutil.ps1`).
 
@@ -31,6 +32,14 @@ leaves out only `Texture Pool x2` by default; `VR_BENCH_DISABLE_MODS="Max Resolu
 | the same executable, constants written without it (`ungated_inline_writes=on`) | as Vibeden | 20.42 / 20.85 | 48.8 / 48.4 ms | | 14.4 / 15.5 FPS |
 | `image_to_buffer=land`, with `ungated_inline_writes=on` and `list_indirect=off` from here on (`8d398550`) | as Vibeden | 20.33 / 20.63 | 48.7 / 48.1 ms | | 13.3 / 14.5 FPS |
 | the same executable, `image_to_buffer=forget` | as Vibeden | 21.32 / 21.45 | 46.7 / 46.6 ms | | 15.6 / 15.1 FPS |
+| `gpu_pointer_read=wait` and `list_indirect=off`, with `image_to_buffer=forget` from here on (`ba71dce7`) | as Vibeden | 21.07 / 20.79 | 47.2 / 47.4 ms | | 15.5 / 14.1 FPS |
+| the same executable, `gpu_pointer_read=known` and `list_indirect=on` | as Vibeden | 22.08 / 22.33 | 45.0 / 44.7 ms | | 14.8 / 15.7 FPS |
+| both, `heap_texture_read=land` (`3904d2ec`) | as Vibeden | 22.23 / 21.57 | 44.9 / 46.3 ms | | 15.1 / 15.0 FPS |
+| the same executable, `heap_texture_read=known` | as Vibeden | 23.13 / 22.87 | 42.8 / 43.3 ms | | 16.0 / 15.3 FPS |
+| the same set, before the full clear change (`59476e31`) | as Vibeden | 22.76 / 23.51 | 43.7 / 41.6 ms | | 15.7 / 14.8 FPS |
+| + a full clear drops the buffer bytes under it (`244d8a50`) | as Vibeden | 24.25 / 23.76 | 40.6 / 41.3 ms | | 16.4 / 16.2 FPS |
+| + the window outlives the old image over it (`4e49347b`; its base in the same session: 23.84 / 24.12) | as Vibeden | 24.17 / 24.19 | 40.7 / 40.7 ms | | 16.6 / 17.2 FPS |
+| all of it, as pushed (`d7f25008`; the build before the last review fixes in the same session: 23.78) | as Vibeden | 23.87 / 23.72 | 41.6 / 42.1 ms | 47.8 / 47.9 ms | 16.5 / 16.8 FPS |
 | Vibeden, same machine, stats medium | its own | 59.8 capped, 59.4 uncapped | | | |
 
 **A buffer of the scene was never written.** A dispatch writes, and the next one reads, a buffer at `0x8102fef000` that the
@@ -46,15 +55,33 @@ Now the window is planned and watched again after the surface came to memory. Th
 landing left 37 of them and gave 19.46 / 19.68 against 19.76 / 19.95 FPS, dropped). What is left there is the
 wait for the surface itself, ~3.4-4 ms of the Data stage per frame.
 
+**That buffer went to memory and back in every frame, for nobody (fixed, `244d8a50` and `4e49347b`).** A dispatch writes it, another
+reads it, and then a full clear of a 2560x1440 target takes the same memory. The clear brought the 1.8 MB to memory before it
+wrote over them, which also counted as a read, so an early copy brought them after each later write as well. Next frame the
+window was lost to the leftover of that image and made again, 2.7 MB. Now a clear that writes every byte ends what the buffer
+owes there (exact, no key), and the lookup lets go of the leftover before it gives the window up (`image_to_buffer=forget` only).
+Lost windows per run: 1165 -> 9. What is left is the wait for the worker in `forget_leftovers`, ~1.5 ms of the Data stage per
+frame: it has to be sure that the worker is not landing the leftover at that moment.
+
+**The game prepares a frame and draws it one after the other, by its own order.** Its render thread hands over a whole frame in
+~0.7 ms, waits at once for the fence of that same frame (12-20 ms, our Data stage), presents, and only then do the jobs of the
+next frame start (~24-28 ms). So the Data stage and the guest's own CPU add up, and neither hides behind the other. Vibeden
+signals the fence at the same place; at 60 FPS its guest part has to fit in ~5 ms. The guest part makes ~2000 kernel calls and
+does not get faster with more cores: 7.0 ms without workers, 7.3 with one, 10.4 with two or more.
+
 **The 64-row limit is dead.** Cutting what is left of an old image into surfaces of 1 MiB read 23.45 / 23.11 against 19.81 /
 19.97 FPS only because the reader then had 4 bytes too: with the declared size it gives nothing. What it does show is the
 price of that one buffer, ~3 FPS (~7 ms per frame), which is a ceiling for doing its hand-over on the card.
 
-**`list_indirect=on` spoils the foliage, in two ways, and is out of the measurements.** Leaves that go and come back, and stems
-and branches drawn white. The first run of a build from a new folder (shaders cold, frames of seconds) had one or the
-other in 2 of 2 runs with it (`f816df88`), and 3 of 3 were right without it; warm runs mostly hide it. It is worth ~0.5 FPS
-(20.27 / 20.13 against 19.70, one pair and a half). The cause is not known. A picture counts only when somebody looked at
-it: a count of white pixels took the name of the place, which the game writes in white, for the defect.
+**The white stems of `list_indirect=on` are fixed (`806626d7`); the leaves that go and come back are not explained.** A page of
+a buffer that the guest rewrites often is compared with a copy of what was sent last. A counter was 0 there, the card
+counted to N, N came to memory, the guest wrote 0 again, and 0 against 0 read as "nothing changed": the card went on from N
+up to the limit of the list. Now a page that the card wrote goes back whole once after it came to memory. Four runs with
+pictures since then, each the first of its build, show leaves and no white stem. Whether the flicker was the same
+defect is a hypothesis: it was not seen again, and nobody looked for it in a long run. The lists alone are neutral (20.98 / 21.16
+against 21.01 / 21.25 FPS): the wait for the commands (6.8 s per run) came back as waits for two other reads, which the
+next two policies take away. A picture counts only when somebody looked at it: a count of white pixels took the name of
+the place, which the game writes in white, for the defect.
 
 **The bar since 2026-12-28 is a right picture in practice, not the same bytes** (the user's word). Work that nobody can see
 may be skipped by a relaxed policy, with the exact mode still there.
@@ -66,6 +93,19 @@ Landings of leftovers fall from ~945 to ~32 per run. Owes the NVIDIA A/B. Two wa
 19.99 / 20.49 FPS: memory that somebody owes cannot be watched, so the dispatch goes back to the path that waits for the
 card), and taking the leftover out of the worker (`hand_over_source_is_gone`: the Image stage may have planned to use it).
 With it on, the Data stage works ~29 ms per frame and **waits 12 ms for something to do** (26% of a 25 s profile).
+
+**`gpu_pointer_read=known`** (exact mode `wait`): a draw needs the address of a buffer, 8 bytes in a table that a program with
+no provable extent may have written. The last address read there stands for it while guest memory still has it, for 64 uses.
+Never outdated in ~20 thousand uses per run (`[Stop] gpu_pointer_read:`). +1.3 FPS together with the lists; it gave nothing
+without them (finding 3), because the draws then waited for the commands anyway.
+
+**`heap_texture_read=known`** (exact mode `land`): the Image stage prepares every slot of the bindless heap that changed, read by
+a shader or not. Slot 3690 is a 2048x225 texture on the very buffer of finding 1 (`0x8102fef000`, `0x1c2000` bytes), which a
+compute program writes in each frame: 2 MiB came to memory, were decoded and went back to the card, ~3 ms at the end of
+the frame. Painted magenta, it shows nowhere in the scene. Now the slot keeps the texture that it had while the card owes
+bytes there, for 64 looks, and up to 512 while the card goes on writing; a texture that a shader names is still read. +0.9 and +1.3 FPS. A game that does draw with such a
+slot sees it late, so this one needs eyes on the library before it is a default. The reference has no such case: it
+resolves only what the shader asks for, and waits for the buffer there too (`texture_cache.h:2832`, `ReadBlock`).
 
 **One run in a while falls to ~5 FPS** (seen twice, in two builds: rows, 5.19 FPS; declared window, 5.54 FPS on 2026-12-27),
 and the next one is normal. The GPU threads do their usual work per frame (back 34-41 ms); one guest core takes 95-135 ms per
@@ -221,10 +261,9 @@ waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The lengt
    leaves padding out, landing leaves the bytes after the last row alone, discard-by-cover), mutation, texture-side
    queries by rows (`textures.rs` `is_covered`, `resident_textures.rs` `converted`), review, architecture §7.4.
 3. **Pointer-table reads** in `locate_ssbo` (8 bytes at VA `0x1979e64940`, phys `0x172fb4940`, binding 1323) wait for an SSBO
-   readback once per frame (1.8 ms in the trace). **Not worth a design:** with the last known value and no wait at all
-   (`patches/tempexp-known-pointer.patch`, a ceiling, not a fix) 20.18 / 20.09 against 20.02 / 19.83 FPS, median frame 1.0 ms
-   shorter. The value was the same in 548 reads, but a program with 34 written buffers and no provable extent may write
-   there, so an exact way out would have to send the writer to the card earlier. ~7 window misses per frame with no cover at VA `0x100000000`, `0x100001190`, `0x100001200`.
+   readback once per frame (1.8 ms in the trace). Without the lists the last known value gave nothing (20.18 / 20.09 against
+   20.02 / 19.83 FPS); with them it is the policy `gpu_pointer_read=known`. An exact way out would have to send the writer to the
+   card earlier. ~7 window misses per frame with no cover at VA `0x100000000`, `0x100001190`, `0x100001200`.
 4. **Coherence gate**: one mutex for every guest slow-path access and every GPU-side memory operation. Constants no longer
    take it with `ungated_inline_writes=on` (architecture §7.2, off by default): of 2.5 M writes counted in the standing scene
    95.6% go to a page that is watched but `Quiet` or `Untracked`, 4.1% to one that nobody watches, 0.3% to an `Armed` one and none
@@ -253,6 +292,26 @@ waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The lengt
    only the fault), and decided per host page (16 KiB on Android). RAM gets its bytes as before, so save states see no
    difference.
 
+## What Vibeden skips by policy, and what of it fits here
+
+Read in its source at `e6822ae5` (`core/policy_registry.h`, 1381 lines, and the places named); its defaults are the relaxed modes.
+
+| Vibeden | What it does not do | Here |
+| --- | --- | --- |
+| no copy between images of different shapes on one memory (`texture_cache.h:3805` only links them) | the 56 hand-overs and 740 MB per frame | **the largest one left.** Dropping the leftovers alone was a dead end (13.5 FPS, `docs/status.md`): the old image died with them. To try: the old image stays whole and goes on owing its bytes, and the new one takes nothing when a clear covers it |
+| `contained_images=discard`, `superseded_targets=sweep` | bringing back a target that a cleared one covers, or that was replaced and unused for 60 frames | goes with the line above; `image_to_buffer=forget` is this for one case |
+| `gpu_written_lists=indirect` | waiting for the commands that the card writes | `list_indirect` |
+| `native_read_back=trap-early` | copies at fences: a page comes back when the guest reads it, early if it read it before | `readback_eager=history` |
+| `VK_QUERY_CONTROL_PRECISE_BIT` only at its High level (`vk_query_cache.cpp:585`) | exact occlusion counts | tried: 21.75 / 21.86 against 21.41-22.04 FPS, nothing |
+| `gpu_thread_placement=pin` | leaving the GPU threads to the system | tried: 0.7 FPS slower than ours, which gives them four cores of their own |
+| `acquire_answer=noted` | draining the back to answer a semaphore acquire: the last release that the front sent to the word answers | possible; the Front is worth 0.1 ms of frame per ms, so not now |
+| `uniform_keep_reuse=pool` | copying the constants again for each draw: a slice is used again by address and size until something writes there | item 4 of the order below |
+| semaphores written at once and not in GPU order, below High (`accuracy_parts.h`, `QueryOrdering`) | keeping the guest until the card is there | would wake the guest earlier; it may then write over what the Image stage still has to read, so it needs a trap first |
+| `macro_query_reads=stale` | catching the render thread up before a macro reads a count | no: its own registry says that it made the Ocarina flicker |
+
+Vibeden also resolves only the textures that a shader names. Preparing the whole heap is ours, and `heap_texture_read=known`
+takes away the wait of it, not the work.
+
 ## In `dev`, with something still owed
 
 The user asked for one branch with everything on 2026-12-27, before these were finished.
@@ -262,7 +321,13 @@ The user asked for one branch with everything on 2026-12-27, before these were f
 | rows (`c34a5697`, no key) | padding after the last row is not owned nor zeroed: one landing less per frame with Max Resolution off | the tests of finding 2, mutation, review, a clean A/B |
 | queued inline writes by address (`0108870e`, no key) | no 256-run limit in the Front: failed QMD reads 686 -> 367 in the same span of the log, FPS unchanged | a test that fails without it, mutation, review |
 | `image_to_buffer=forget` | what is left of an old image does not come back for a buffer, +0.9 FPS in both pairs | the NVIDIA A/B before it is a default; the whole library |
+| `gpu_pointer_read=known` | no draw waits for a buffer address, +1.3 FPS with the lists | the same |
+| `heap_texture_read=known` | no heap slot waits for a buffer, +0.9 / +1.3 FPS | the same, with the library looked at first |
+| `list_indirect` | no thread waits for the commands that the card writes | a long run with eyes on the leaves; the NVIDIA A/B |
 | `ungated_inline_writes` | the Data stage does not wait to write constants, +1.2 FPS in both pairs | the NVIDIA A/B before it is a default |
+
+Not in `dev`: unmapping GPU memory without waiting for the GPU (`crate::services::nvdrv::drain_gpu_backend` in `graphics_supervisor.rs`). It
+keeps no core of the guest waiting in a call, and measured nothing to +0.2 FPS. It needs a test with an asynchronous backend first.
 
 ## Next, in this order
 
@@ -308,7 +373,9 @@ because the guest has handed nothing over yet; waits inside operations ~11 ms (g
 
 - `DATA_IMAGE_QUEUE_CAP` x `IMAGE_BATCH_LIMIT` lets several frames be in flight (`run.rs`); `SplitDataStage::prepare_compute`
   calls `image_writes.insert_unknown` for compute with writable storage images (rule-2 waits).
-- The foliage with `list_indirect=on` (above; `docs/status.md` keeps it off by default).
+- `readback_eager=off` (an exact mode) stopped the Ocarina once: `gpu_coherence_fault_write_readback [site=image_op]`, then a
+  present fence that never came (`363afbf3`, one run, before the full clear change).
+- The leaves that went and came back with `list_indirect=on` (above).
 
 ## Coherence gate: who waits and who holds (`frame_trace.py <dir> gate`, same run)
 

@@ -1199,6 +1199,10 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 
   O barramento de teste `maxwell_3d_sink/racing_bus.rs` publica cada escrita nessa ordem, um passo por vez,
   no meio de qualquer chamada do cache. Cache novo com contadores entra nele.
+- **Página quente que a placa escreveu (`SsboHotPage::is_behind`).** A sombra guarda o que o guest mandou por último, não o
+  que o buffer tem. Quando a placa escreve numa página quente e isso pousa, os dois deixam de ser iguais: a próxima leitura
+  em que alguém confere a página manda ela inteira, uma vez, mesmo igual à sombra. Sem isso um contador que o guest zera
+  depois do pouso (`0`, a placa conta até `N`, `N` pousa, o guest grava `0`) continuaria em `N` na placa.
 - **Escrita inline da GPU sem a trava (`exp:ungated_inline_writes`, `page_stamps.rs`).** A trava existe para decidir
   quem fica com os bytes, e numa página que nenhum cache vigia e nenhum produtor segura não há o que decidir. O espelho
   sem trava dos carimbos diz isso de cada página com o bit 62 (*fechada*): `Armed`, `Volatile` ou com qualquer byte de
@@ -1466,6 +1470,15 @@ Cada volta à RAM do guest espera a GPU terminar tudo. Estes são os contratos q
   CPU escreve por cima vale até outro buffer escrever ali depois.
 - **Janela que perdeu a memória** (mapeamento desfeito, imagem que não voltou) sai do cache na hora, e a próxima
   ligação cria outra. O buffer antigo espera em `owing` até as escritas dele chegarem à RAM.
+- **Clear cheio em cima de um buffer** (`DirtySsboIndex::take_overwritten`). Um clear que escreve todos os bytes de uma página
+  encerra o que o buffer devia ali, sem trazer nada: a imagem é a dona seguinte e devolve essa memória inteira. Vale só para
+  páginas inteiras onde os texels não deixam buraco (`ResidentSurfaceKey::filled`), e nunca para um buffer que um comando
+  posterior também escreve. O que a CPU escreveu por cima dele ainda vai para a RAM. Até a imagem pousar, a janela guarda
+  bytes que a RAM não tem; o pouso sempre muda a época das páginas, e ela é relida. Entre largar
+  o buffer e marcar a imagem nada protege essas páginas: a CPU que lê ali nesse instante, sem esperar pelo clear, vê bytes
+  velhos. Trocar a dona numa só tomada da trava fecharia isso.
+- **Janela sob uma sobra de imagem.** Com `image_to_buffer=forget`, a procura larga a sobra **antes** de conferir as páginas
+  (`GpuMemoryBus::forget_leftovers`), e a janela volta a valer. No modo exato a imagem pousa e a janela é relida.
 - **Leituras em curso** (`pending_reads.rs`). Um programa que escreve espera, por barreira, quem ainda lê os mesmos
   bytes, inclusive cópias antecipadas. Quem só depende de escritas de outros programas não espera na CPU.
 - **Texturas e imagens de buffer** (`texel_windows.rs`) e **vértices capturados** (`captures.rs`, *transform

@@ -670,6 +670,9 @@ Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
   ```
 - **Boas práticas:** verifique na saída inicial `ParsecVDD display added: index=0` antes de disparar
   os testes Vulkan, e encerre o daemon quando finalizar a rodada de testes.
+- **Não serve para medir com VSync:** o Windows compõe essa tela a cerca de 13 Hz, embora ela diga 60. Com
+  `fifo` todo jogo fica em ~20 FPS, até os leves (Broforce: `19,4` nela, `60,0` no monitor real e com
+  `--vsync immediate`). Sem o monitor, passe `-- --vsync immediate`.
 
 ### 9.2 Coordenação multiagente via Agent Mail (`mail_client.mjs`, `ack_mail.mjs`, `mail_watch.mjs`)
 

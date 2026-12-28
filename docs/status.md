@@ -4,8 +4,8 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-27 · `dev`: `cargo xtask check` GREEN no Windows com a RX 9070 XT em `f31857f7`: `3576` testes em
-`57` suítes, com tela virtual ParsecVDD. Ainda não rodaram neste lote: a porta NVIDIA e a biblioteca de Switch 1 inteira.
+Atualizado: 2026-12-28 · `dev`: `cargo xtask check` GREEN no Windows com a RX 9070 XT em `8d398550`: `3829` testes em
+`65` suítes, com tela virtual ParsecVDD. Ainda não rodaram neste lote: a porta NVIDIA e a biblioteca de Switch 1 inteira.
 A campanha de desempenho do Switch 2 e os experimentos dela estão todos na `dev`; o que cada um ainda deve está em
 [tasks/switch2-60fps.md](tasks/switch2-60fps.md).
 

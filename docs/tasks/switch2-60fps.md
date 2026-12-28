@@ -29,6 +29,8 @@ leaves out only `Texture Pool x2` by default; `VR_BENCH_DISABLE_MODS="Max Resolu
 | leftovers of at most 64 rows, on top of the declared size only | as Vibeden | 19.97 / 19.84 | 49.0 / 49.7 ms | 58.1 / 57.0 ms | 9.7 / 13.8 FPS |
 | constants written under the gate (`c8b6666d`, key off) | as Vibeden | 19.23 / 19.62 | 51.5 / 50.7 ms | | 14.0 / 13.6 FPS |
 | the same executable, constants written without it (`ungated_inline_writes=on`) | as Vibeden | 20.42 / 20.85 | 48.8 / 48.4 ms | | 14.4 / 15.5 FPS |
+| `image_to_buffer=land`, with `ungated_inline_writes=on` and `list_indirect=off` from here on (`8d398550`) | as Vibeden | 20.33 / 20.63 | 48.7 / 48.1 ms | | 13.3 / 14.5 FPS |
+| the same executable, `image_to_buffer=forget` | as Vibeden | 21.32 / 21.45 | 46.7 / 46.6 ms | | 15.6 / 15.1 FPS |
 | Vibeden, same machine, stats medium | its own | 59.8 capped, 59.4 uncapped | | | |
 
 **A buffer of the scene was never written.** A dispatch writes, and the next one reads, a buffer at `0x8102fef000` that the
@@ -56,6 +58,14 @@ it: a count of white pixels took the name of the place, which the game writes in
 
 **The bar since 2026-12-28 is a right picture in practice, not the same bytes** (the user's word). Work that nobody can see
 may be skipped by a relaxed policy, with the exact mode still there.
+
+**First relaxed policy of that kind: `image_to_buffer=forget`** (exact mode `land`, the default). What is left of an old image
+(`SurfaceOrigin::Leftover`) stops owing its bytes when a shader uses its memory as a buffer: no copy and no wait, and the
+buffer sees the bytes from before the image was drawn. +0.9 FPS in both pairs, with the same draws and dispatches per frame.
+Landings of leftovers fall from ~945 to ~32 per run. Owes the NVIDIA A/B. Two ways that do not work: only not landing (17.50 / 18.20 against
+19.99 / 20.49 FPS: memory that somebody owes cannot be watched, so the dispatch goes back to the path that waits for the
+card), and taking the leftover out of the worker (`hand_over_source_is_gone`: the Image stage may have planned to use it).
+With it on, the Data stage works ~29 ms per frame and **waits 12 ms for something to do** (26% of a 25 s profile).
 
 **One run in a while falls to ~5 FPS** (seen twice, in two builds: rows, 5.19 FPS; declared window, 5.54 FPS on 2026-12-27),
 and the next one is normal. The GPU threads do their usual work per frame (back 34-41 ms); one guest core takes 95-135 ms per
@@ -251,6 +261,7 @@ The user asked for one branch with everything on 2026-12-27, before these were f
 | --- | --- | --- |
 | rows (`c34a5697`, no key) | padding after the last row is not owned nor zeroed: one landing less per frame with Max Resolution off | the tests of finding 2, mutation, review, a clean A/B |
 | queued inline writes by address (`0108870e`, no key) | no 256-run limit in the Front: failed QMD reads 686 -> 367 in the same span of the log, FPS unchanged | a test that fails without it, mutation, review |
+| `image_to_buffer=forget` | what is left of an old image does not come back for a buffer, +0.9 FPS in both pairs | the NVIDIA A/B before it is a default; the whole library |
 | `ungated_inline_writes` | the Data stage does not wait to write constants, +1.2 FPS in both pairs | the NVIDIA A/B before it is a default |
 
 ## Next, in this order

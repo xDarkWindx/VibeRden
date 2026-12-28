@@ -58,6 +58,7 @@ use viberden_types::{GpuFenceSeq, ImageHandle};
 
 use crate::bindless_heap::BindlessHeap;
 use crate::cmd_ops::{WaitOutcome, classify_wait_result};
+use crate::context::VkContextHandles;
 use crate::context_probe::vk_err;
 use crate::gpu_profiler::GpuProfiler;
 use crate::maxwell_3d_pool::{
@@ -630,9 +631,9 @@ impl Maxwell3dVkSession {
         );
         let mut format_blend_cache = FxHashMap::default();
         format_blend_cache.insert(target.vk_format, target.supports_blend);
-        let device_local_bytes = context.handles().map_or(0, |h| {
-            crate::context::sum_device_local_vram_bytes(&h.memory_properties)
-        });
+        let device_local_bytes = context
+            .handles()
+            .map_or(0, VkContextHandles::device_local_bytes);
         let image_bytes = recent_pool::image_bytes_to_keep(device_local_bytes);
         Ok(Self {
             context: Some(context),
@@ -851,9 +852,7 @@ impl Maxwell3dVkSession {
         self.context
             .as_ref()
             .and_then(|ctx| ctx.handles().ok())
-            .map_or(0, |h| {
-                crate::context::sum_device_local_vram_bytes(&h.memory_properties)
-            })
+            .map_or(0, VkContextHandles::device_local_bytes)
     }
 
     /// Returns the physical-device limits snapshot captured at session creation.

@@ -903,6 +903,80 @@ const STORAGE_SPEED_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::VramLimit`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VramLimitMode {
+    /// All the memory of the graphics card (`off`).
+    #[default]
+    Off,
+    /// As on a card of 12 GB (`12gb`).
+    Gb12,
+    /// As on a card of 8 GB (`8gb`).
+    Gb8,
+    /// As on a card of 6 GB (`6gb`).
+    Gb6,
+    /// As on a card of 4 GB (`4gb`).
+    Gb4,
+}
+
+impl VramLimitMode {
+    /// Every declared `vram_limit` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Off, Self::Gb12, Self::Gb8, Self::Gb6, Self::Gb4];
+
+    /// Canonical lowercase mode token matching `PolicyId::VramLimit`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Gb12 => "12gb",
+            Self::Gb8 => "8gb",
+            Self::Gb6 => "6gb",
+            Self::Gb4 => "4gb",
+        }
+    }
+
+    /// Parses a `vram_limit` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+
+    /// Bytes of the card that the emulator may use, or `None` without a limit.
+    #[must_use]
+    pub const fn bytes(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Off => None,
+            Self::Gb12 => NonZeroU64::new(12 << 30),
+            Self::Gb8 => NonZeroU64::new(8 << 30),
+            Self::Gb6 => NonZeroU64::new(6 << 30),
+            Self::Gb4 => NonZeroU64::new(4 << 30),
+        }
+    }
+}
+
+impl fmt::Display for VramLimitMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const VRAM_LIMIT_EXACT: PolicyModeSpec = PolicyModeSpec::exact(VramLimitMode::Off.as_str());
+const VRAM_LIMIT_SPEC: PolicySpec = PolicySpec {
+    name: "vram_limit",
+    modes: &[
+        VRAM_LIMIT_EXACT,
+        PolicyModeSpec::alternative(VramLimitMode::Gb12.as_str(), false),
+        PolicyModeSpec::alternative(VramLimitMode::Gb8.as_str(), false),
+        PolicyModeSpec::alternative(VramLimitMode::Gb6.as_str(), false),
+        PolicyModeSpec::alternative(VramLimitMode::Gb4.as_str(), false),
+    ],
+    default_mode: VramLimitMode::Off.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 /// Typed modes declared for `PolicyId::GuestMemory`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GuestMemoryMode {
@@ -1783,6 +1857,8 @@ define_policy_ids! {
     AstcDecode => (astc_decode, ASTC_DECODE_SPEC, ASTC_DECODE_EXACT),
     /// Pace of the storage the games read from (`host | card`).
     StorageSpeed => (storage_speed, STORAGE_SPEED_SPEC, STORAGE_SPEED_EXACT),
+    /// How much of the graphics card's memory there is to use (`off | 12gb | 8gb | 6gb | 4gb`).
+    VramLimit => (vram_limit, VRAM_LIMIT_SPEC, VRAM_LIMIT_EXACT),
     /// When the host backs the memory of the guest with pages (`ahead | on_touch`).
     GuestMemory => (guest_memory, GUEST_MEMORY_SPEC, GUEST_MEMORY_EXACT),
     /// How an image gets what a game drew to another one in the same memory (`land | gpu`).
@@ -2066,6 +2142,12 @@ impl PolicySet {
     pub fn readback_eager_mode(&self) -> ReadbackEagerMode {
         ReadbackEagerMode::from_mode_name(self.mode_name(PolicyId::ReadbackEager))
             .unwrap_or_default()
+    }
+
+    /// Returns the typed [`VramLimitMode`] selected for `PolicyId::VramLimit`.
+    #[must_use]
+    pub fn vram_limit_mode(&self) -> VramLimitMode {
+        VramLimitMode::from_mode_name(self.mode_name(PolicyId::VramLimit)).unwrap_or_default()
     }
 
     /// Returns the typed [`StorageSpeedMode`] selected for `PolicyId::StorageSpeed`.
@@ -2884,6 +2966,17 @@ mod tests {
         ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,
         PolicySpec, ProblemSeverity, validate_registry,
     };
+
+    #[test]
+    fn a_limit_of_video_memory_is_the_size_that_its_name_says() {
+        assert_eq!(PolicySet::fast().vram_limit_mode().bytes(), None);
+        for (mode, gib) in [("12gb", 12), ("8gb", 8), ("6gb", 6), ("4gb", 4)] {
+            let chosen = PolicySet::resolve(&[], Some(&format!("vram_limit={mode}")));
+            assert_eq!(chosen.problems.len(), 0);
+            let bytes = chosen.effective.vram_limit_mode().bytes();
+            assert_eq!(bytes.map(NonZeroU64::get), Some(gib << 30), "{mode}");
+        }
+    }
 
     #[test]
     fn a_profile_found_later_changes_only_what_nobody_chose() {

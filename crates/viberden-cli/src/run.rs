@@ -6564,9 +6564,10 @@ impl KeptShaders {
         {
             let _ = write!(
                 line,
-                " vram_mib={} vram_free_mib={}",
+                " vram_mib={} vram_free_mib={} vram_refusals={}",
                 vram.used_bytes >> 20,
-                vram.free_bytes >> 20
+                vram.free_bytes >> 20,
+                vram.refusals
             );
         }
         line
@@ -21012,6 +21013,7 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::FeedbackBarrier
             | PolicyId::AstcDecode
             | PolicyId::StorageSpeed
+            | PolicyId::VramLimit
             | PolicyId::GuestMemory
             | PolicyId::CpuColdCode
             | PolicyId::ImageAlias

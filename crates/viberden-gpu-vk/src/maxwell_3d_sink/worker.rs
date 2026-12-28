@@ -1480,7 +1480,7 @@ impl WorkerState {
                 extra_device_extensions: Vec::new(),
                 device_name_filter: self.config.device_name_filter.clone(),
             };
-            let ctx = if let Some(wp) = self.config.window_present.as_ref() {
+            let mut ctx = if let Some(wp) = self.config.window_present.as_ref() {
                 VkHeadlessContext::new_for_external_win32_hwnd(&vk_cfg, wp.hwnd)?
             } else {
                 #[cfg(test)]
@@ -1492,6 +1492,7 @@ impl WorkerState {
                     VkHeadlessContext::new(&vk_cfg)?
                 }
             };
+            ctx.set_vram_limit(self.config.policies.vram_limit_mode().bytes());
             let mut session_cfg = Maxwell3dSessionConfig::from_policy_set_rt(
                 target.width,
                 target.height,

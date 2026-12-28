@@ -314,6 +314,11 @@ entram no git nem na pasta de distribuição: `cargo xtask check` reprova `.nca`
 (`dist/profiles/` no repositório); o arquivo de mesmo nome em `<user_root>/config/profiles` toma o lugar dele. Hoje: *Mario Strikers*, com
 `storage_speed=card` (leitura no ritmo de um cartão; o jogo só cabe na memória assim).
 
+**Simular uma placa menor:** `--policy vram_limit=8gb` (`12gb`, `8gb`, `6gb`, `4gb`; na GUI, aba Lab) dá ao emulador só
+essa parte da placa. Os caches encolhem para ela, e o que passar do limite é recusado como numa placa desse
+tamanho e vai para a memória do PC. `[Stop] shader_cache:` conta em `vram_refusals` quantas vezes isso aconteceu. Num
+driver sem `VK_EXT_memory_budget` só os caches encolhem. Não simula a velocidade nem a banda da outra placa.
+
 **Jogo lento, primeira olhada:** cada relatório periódico traz três linhas só dos quadros daquela janela
 (`--stats-window`, ou "Janela de agregação" na GUI); as outras linhas `[Stats]` somam desde o início da partida.
 `window:` dá FPS, mediana, p99 e 1% low; `threads:` dá a thread mais ocupada de cada tipo, em % do tempo e em ms de CPU

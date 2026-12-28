@@ -146,8 +146,7 @@ pub(crate) fn alloc_mem_preferred(
         flags: allocated_flags.as_raw(),
         code: code.as_raw(),
     };
-    // SAFETY: `dev` is live, `req.size > 0`, and `idx` is a valid memory type from `h.memory_properties`.
-    match unsafe { dev.allocate_memory(&info, None) } {
+    match h.allocate_memory(dev, &info) {
         Ok(memory) => Ok((memory, allocated_flags)),
         Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) if allow_fallback => {
             // Spill to a non-DEVICE_LOCAL host-visible heap when VRAM is temporarily full.
@@ -175,8 +174,7 @@ pub(crate) fn alloc_mem_preferred(
                 let fb_info = vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
                     .memory_type_index(fb_idx);
-                // SAFETY: `dev` is live, `req.size > 0`, and `fb_idx` is a valid memory type.
-                if let Ok(memory) = unsafe { dev.allocate_memory(&fb_info, None) } {
+                if let Ok(memory) = h.allocate_memory(dev, &fb_info) {
                     return Ok((memory, fb_flags));
                 }
             }
@@ -351,8 +349,7 @@ impl VkMemoryPool {
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(slab_size)
             .memory_type_index(mem_type);
-        // SAFETY: `dev` is live, `slab_size > 0`, and `mem_type` comes from `h.memory_properties`.
-        let memory = unsafe { dev.allocate_memory(&info, None) }?;
+        let memory = h.allocate_memory(dev, &info)?;
         let host_coherent =
             !is_image && flags.contains(Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT));
         let mapped_base = if host_coherent {
@@ -1258,14 +1255,16 @@ pub(crate) fn create_quad_pipeline(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
     use std::ops::BitOr;
 
     use ash::vk;
     use viberden_gpu_core::PixelFormat;
 
     use super::{
-        VkBufferEntry, VkImageEntry, alloc_mem, create_quad_pipeline, create_quad_pipeline_layout,
-        create_shader_module, find_memory_type, is_host_coherent_mapping, valid_image_extent,
+        VkBufferEntry, VkImageEntry, alloc_mem, alloc_mem_preferred, create_quad_pipeline,
+        create_quad_pipeline_layout, create_shader_module, find_memory_type,
+        is_host_coherent_mapping, valid_image_extent,
     };
     use crate::{VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -1277,6 +1276,49 @@ mod tests {
             device_name_filter: None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn what_a_smaller_card_has_no_room_for_goes_to_the_memory_of_the_pc() {
+        const MIB: u64 = 1 << 20;
+        let mut ctx = val_ctx();
+        let all = ctx.handles().unwrap().device_local_bytes();
+        // What the driver itself took counts as well, so a limit is not always reached exactly.
+        ctx.set_vram_limit(NonZeroU64::new(all));
+        assert_eq!(ctx.handles().unwrap().device_local_bytes(), all);
+        let used = ctx.handles().unwrap().vram_usage().unwrap().used_bytes;
+        ctx.set_vram_limit(NonZeroU64::new(used.saturating_add(64 * MIB)));
+        let h = ctx.handles().unwrap();
+        assert_eq!(h.device_local_bytes(), used + 64 * MIB);
+        assert!(h.vram_usage().unwrap().free_bytes <= 64 * MIB);
+
+        let dev = h.device().unwrap();
+        let card = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let take = |size, may_spill| {
+            let wanted = vk::MemoryRequirements {
+                size,
+                alignment: 256,
+                memory_type_bits: u32::MAX,
+            };
+            let taken = alloc_mem_preferred(h, dev, wanted, card, card, may_spill);
+            taken.map(|(memory, flags)| {
+                // SAFETY: `memory` was just allocated from `dev`, and nothing is bound to it.
+                unsafe { dev.free_memory(memory, None) };
+                flags.contains(card)
+            })
+        };
+        assert_eq!(take(MIB, false), Ok(true));
+        assert_eq!(h.vram_usage().unwrap().refusals, 0);
+        assert!(take(256 * MIB, false).is_err());
+        assert_eq!(h.vram_usage().unwrap().refusals, 1);
+        // A device whose only memory is its own has nowhere else to go.
+        let types = h.memory_properties.memory_types_as_slice();
+        if types
+            .iter()
+            .any(|memory| !memory.property_flags.contains(card))
+        {
+            assert_eq!(take(256 * MIB, true), Ok(false));
+        }
     }
 
     #[test]

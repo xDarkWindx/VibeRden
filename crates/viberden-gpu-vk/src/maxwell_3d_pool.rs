@@ -114,6 +114,8 @@ pub struct VramUsageSnapshot {
     pub used_bytes: u64,
     /// Remaining device-local VRAM budget available to this process, in bytes.
     pub free_bytes: u64,
+    /// Allocations that did not fit in what `vram_limit` leaves of the card.
+    pub refusals: u64,
 }
 
 /// Live `DEVICE_LOCAL` VRAM usage published by the Vulkan worker for the frontend overlay.
@@ -122,6 +124,7 @@ pub struct VramUsageCounters {
     available: AtomicBool,
     used_bytes: AtomicU64,
     free_bytes: AtomicU64,
+    refusals: AtomicU64,
 }
 
 impl VramUsageCounters {
@@ -135,6 +138,7 @@ impl VramUsageCounters {
         Some(VramUsageSnapshot {
             used_bytes: self.used_bytes.load(Ordering::Relaxed),
             free_bytes: self.free_bytes.load(Ordering::Relaxed),
+            refusals: self.refusals.load(Ordering::Relaxed),
         })
     }
 
@@ -142,6 +146,7 @@ impl VramUsageCounters {
     pub(crate) fn store(&self, snap: VramUsageSnapshot) {
         self.used_bytes.store(snap.used_bytes, Ordering::Relaxed);
         self.free_bytes.store(snap.free_bytes, Ordering::Relaxed);
+        self.refusals.store(snap.refusals, Ordering::Relaxed);
         self.available.store(true, Ordering::Release);
     }
 }

@@ -22,7 +22,8 @@ use super::super::texture_cache::{
     is_cacheable_texture_footprint,
 };
 use super::super::textures::{
-    compute_unnormalized_tex_masks, fetch_maxwell_textures_2d, fetch_maxwell_textures_2d_with_cache,
+    compute_unnormalized_tex_masks, fetch_maxwell_textures_2d,
+    fetch_maxwell_textures_2d_with_cache, resolve_tic_texture,
 };
 use super::super::tic::{
     DecodedTexture2d, MAX_CACHEABLE_TEXTURE_BYTES, adjust_tile_size, build_sampler_from_tsc,
@@ -2669,6 +2670,120 @@ fn twin_descriptors_in_one_batch_share_a_content_id() {
         c.content_id, a.content_id,
         "other bytes are another texture"
     );
+}
+
+/// `heap_texture_read=known`. A shader that names the texture still gets what the GPU wrote, and so
+/// does a slot after 64 looks, or once the CPU wrote there or nothing is owed.
+#[test]
+fn a_heap_slot_keeps_its_texture_while_the_gpu_owes_a_buffer_there() {
+    use super::super::bindless_heap::BatchTexPrepare;
+    use super::super::texture_cache::TextureDecodeCache;
+    use crate::maxwell_3d::Vk3dPerfAtomics;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    const TEX: u64 = 0x0040_0000;
+    let words = make_tic_a8b8g8r8(TEX, 4, 2, false, 32, 1);
+    let tic = TicDescriptor::decode(words).unwrap();
+    let batch =
+        |cache: &mut TextureDecodeCache, bus: &mut SparseBus, landed_image: bool| match cache
+            .prepare_batch_decode(&tic, words, bus, landed_image)
+        {
+            Ok(BatchTexPrepare::Hit(decoded)) => decoded.pixels[0],
+            Ok(BatchTexPrepare::Pending(pending)) => {
+                let data = read_tic_texture_data(&tic, bus).unwrap();
+                cache.commit_batch_decode(pending, data).pixels[0]
+            }
+            _ => panic!("a small texture is always kept"),
+        };
+    let resolved = |cache: &mut TextureDecodeCache, bus: &mut SparseBus, heap: bool| {
+        let pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(0x1000),
+            limit: 8,
+        };
+        let mut scratch = DrawScratchBuffers::default();
+        let texture = resolve_tic_texture(
+            ShaderStage::Fragment,
+            1,
+            TexTarget::Color2D,
+            false,
+            1,
+            pool,
+            1,
+            Some(words),
+            Maxwell3dSamplerConfig::default(),
+            false,
+            heap,
+            bus,
+            Some(cache),
+            None,
+            Some(&mut scratch),
+            None,
+            None,
+        );
+        texture.unwrap().unwrap().pixels[0]
+    };
+    let scene = |keeps: bool| {
+        let mut bus = SparseBus::default();
+        bus.write_bytes(TEX, &[7; 64]);
+        let mut cache =
+            TextureDecodeCache::with_residency_mode(viberden_policy::GpuResidencyMode::Resident);
+        cache.keeps_heap_textures = keeps;
+        cache.perf = Some(Arc::new(Vk3dPerfAtomics::default()));
+        assert_eq!(batch(&mut cache, &mut bus, false), 7);
+        // Reading it brings these to memory.
+        let span = [(0, 0x40)];
+        cache
+            .dirty_ssbos
+            .insert_dirty_spans(TEX, 9, 1, &span, &span, &[(0, TEX, 0x40)]);
+        bus.write_bytes(TEX, &[9; 64]);
+        (cache, bus)
+    };
+    let known = |cache: &TextureDecodeCache| {
+        let perf = cache.perf.as_ref().unwrap();
+        perf.known_heap_textures.load(Ordering::Relaxed)
+    };
+
+    let (mut cache, mut bus) = scene(false);
+    assert_eq!(batch(&mut cache, &mut bus, false), 9);
+    assert_eq!(known(&cache), 0);
+
+    let (mut cache, mut bus) = scene(true);
+    assert_eq!(batch(&mut cache, &mut bus, false), 7);
+    assert_eq!(resolved(&mut cache, &mut bus, true), 7);
+    assert_eq!(known(&cache), 2);
+    // The shader asks for this one, and there an image came to memory for it.
+    assert_eq!(resolved(&mut cache, &mut bus, false), 9);
+    let (mut cache, mut bus) = scene(true);
+    assert_eq!(batch(&mut cache, &mut bus, true), 9);
+
+    // It is read again now and then, and stands for the next ones from there on.
+    let (mut cache, mut bus) = scene(true);
+    for _ in 0..64 {
+        assert_eq!(batch(&mut cache, &mut bus, false), 7);
+    }
+    assert_eq!(batch(&mut cache, &mut bus, false), 9);
+    bus.write_bytes(TEX, &[11; 64]);
+    assert_eq!(batch(&mut cache, &mut bus, false), 9);
+    // The same bytes count as a look too.
+    bus.write_bytes(TEX, &[9; 64]);
+    for _ in 1..64 {
+        assert_eq!(batch(&mut cache, &mut bus, false), 9);
+    }
+    assert_eq!(batch(&mut cache, &mut bus, false), 9);
+    let before = known(&cache);
+    assert_eq!(batch(&mut cache, &mut bus, false), 9);
+    assert_eq!(known(&cache), before.saturating_add(1));
+
+    // The CPU wrote there after the GPU did.
+    let (mut cache, mut bus) = scene(true);
+    assert!(cache.dirty_ssbos.try_record_overlays(&[(TEX, &[1; 4])]));
+    assert_eq!(batch(&mut cache, &mut bus, false), 9);
+
+    // Nothing is owed any more.
+    let (mut cache, mut bus) = scene(true);
+    let _ = cache.dirty_ssbos.take_all();
+    assert_eq!(batch(&mut cache, &mut bus, false), 9);
 }
 
 #[test]

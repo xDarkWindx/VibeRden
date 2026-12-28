@@ -72,8 +72,9 @@ use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotTable, SL
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell2dBlitOp};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{
-    AstcDecodeMode, GpuPointerReadMode, GpuProfileConfig, GpuResidencyMode, ImageAliasMode,
-    ImageToBufferMode, LinearClearFillMode, PageRewatchMode, PolicySet, ReadbackEagerMode,
+    AstcDecodeMode, GpuPointerReadMode, GpuProfileConfig, GpuResidencyMode, HeapTextureReadMode,
+    ImageAliasMode, ImageToBufferMode, LinearClearFillMode, PageRewatchMode, PolicySet,
+    ReadbackEagerMode,
 };
 use viberden_session::{DisplayConfig, ResolutionScale, VSyncMode};
 use viberden_shader::{DeviceCaps as ShaderDeviceCaps, TranslateConfig, TranslateResult};
@@ -335,6 +336,8 @@ impl VkMaxwell3dSink {
         let mut texture_cache =
             TextureDecodeCache::with_residency_and_gob_swap(residency_mode, turing_gob_swap);
         texture_cache.gpu_astc_decode = config.policies.astc_decode_mode() == AstcDecodeMode::Gpu;
+        texture_cache.keeps_heap_textures =
+            config.policies.heap_texture_read_mode() == HeapTextureReadMode::Known;
         texture_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
         texture_cache.perf = Some(Arc::clone(&perf));
         let mut descriptor_pool_cache = DescriptorPoolCache::default();

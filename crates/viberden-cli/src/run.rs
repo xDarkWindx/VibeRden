@@ -20836,7 +20836,8 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::CpuColdCode
             | PolicyId::ImageAlias
             | PolicyId::ImageToBuffer
-            | PolicyId::GpuPointerRead => true,
+            | PolicyId::GpuPointerRead
+            | PolicyId::HeapTextureRead => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
             PolicyId::CpuAccuracy => {
                 matches!(selected, "exact" | "fast")
@@ -24468,6 +24469,12 @@ fn finish_run_session_artifacts(
             writer.write_config_line(&format!(
                 "[Stop] gpu_pointer_read: known={} outdated={}",
                 vk_perf.known_pointers, vk_perf.known_pointers_outdated
+            ))?;
+        }
+        if vk_perf.known_heap_textures != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] heap_texture_read: known={}",
+                vk_perf.known_heap_textures
             ))?;
         }
         let read8_total = vk_perf

@@ -991,6 +991,62 @@ const GPU_POINTER_READ_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::HeapTextureRead`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeapTextureReadMode {
+    /// A slot of the bindless heap waits for what the GPU wrote to its memory as a buffer (`land`).
+    #[default]
+    Land,
+    /// It keeps the texture that it had, and looks again now and then (`known`).
+    Known,
+}
+
+impl HeapTextureReadMode {
+    /// Every declared `heap_texture_read` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Land, Self::Known];
+
+    /// Canonical lowercase mode token matching `PolicyId::HeapTextureRead`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Land => "land",
+            Self::Known => "known",
+        }
+    }
+
+    /// Parses a `heap_texture_read` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for HeapTextureReadMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const HEAP_TEXTURE_READ_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(HeapTextureReadMode::Land.as_str());
+const HEAP_TEXTURE_READ_SPEC: PolicySpec = PolicySpec {
+    name: "heap_texture_read",
+    modes: &[
+        HEAP_TEXTURE_READ_EXACT,
+        PolicyModeSpec::relaxed(
+            HeapTextureReadMode::Known.as_str(),
+            "a shader that takes from the bindless heap a texture whose memory the GPU wrote as a buffer sees the one from before, for up to 64 looks at the slot",
+            None,
+            false,
+        ),
+    ],
+    default_mode: HeapTextureReadMode::Land.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 /// Typed modes declared for `PolicyId::ImageToBuffer`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageToBufferMode {
@@ -1650,6 +1706,8 @@ define_policy_ids! {
     ImageToBuffer => (image_to_buffer, IMAGE_TO_BUFFER_SPEC, IMAGE_TO_BUFFER_EXACT),
     /// Whether a draw waits for a buffer address that the GPU may have written (`wait | known`).
     GpuPointerRead => (gpu_pointer_read, GPU_POINTER_READ_SPEC, GPU_POINTER_READ_EXACT),
+    /// What a slot of the bindless heap shows where the GPU wrote a buffer (`land | known`).
+    HeapTextureRead => (heap_texture_read, HEAP_TEXTURE_READ_SPEC, HEAP_TEXTURE_READ_EXACT),
     /// Whether exact full-rect 4-bpp linear clears overlapping cached SSBOs use `vkCmdFillBuffer`.
     LinearClearFill => (linear_clear_fill, LINEAR_CLEAR_FILL_SPEC, LINEAR_CLEAR_FILL_EXACT),
 }
@@ -1923,6 +1981,13 @@ impl PolicySet {
     #[must_use]
     pub fn gpu_pointer_read_mode(&self) -> GpuPointerReadMode {
         GpuPointerReadMode::from_mode_name(self.mode_name(PolicyId::GpuPointerRead))
+            .unwrap_or_default()
+    }
+
+    /// Returns the typed [`HeapTextureReadMode`] selected for `PolicyId::HeapTextureRead`.
+    #[must_use]
+    pub fn heap_texture_read_mode(&self) -> HeapTextureReadMode {
+        HeapTextureReadMode::from_mode_name(self.mode_name(PolicyId::HeapTextureRead))
             .unwrap_or_default()
     }
 

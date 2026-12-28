@@ -695,7 +695,12 @@ pub(super) struct TextureDecodeCacheEntry {
     cpu_invalidation_count: u32,
     unchanged_hits: u32,
     volatile: bool,
+    /// How often it stood for what the GPU wrote there since it was read last.
+    stood_in: u32,
 }
+
+/// After so many uses in a row the bytes are read again, which bounds how old a texture can get.
+const MAX_HEAP_STAND_INS: u32 = 64;
 
 impl TextureDecodeCacheEntry {
     /// The texture is the same as when it was last used.
@@ -834,6 +839,8 @@ pub(super) struct TextureDecodeCache {
     residency_mode: GpuResidencyMode,
     turing_gob_swap: bool,
     pub(super) gpu_astc_decode: bool,
+    /// `heap_texture_read=known`: see [`Self::stand_in`].
+    pub(super) keeps_heap_textures: bool,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     pub(super) perf: Option<Arc<crate::maxwell_3d::Vk3dPerfAtomics>>,
     pub(super) entries: FxHashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
@@ -921,6 +928,7 @@ impl TextureDecodeCache {
             residency_mode,
             turing_gob_swap,
             gpu_astc_decode: false,
+            keeps_heap_textures: false,
             dirty_ssbos: Arc::new(DirtySsboIndex::default()),
             perf: None,
             entries: FxHashMap::default(),
@@ -1308,6 +1316,7 @@ impl TextureDecodeCache {
                 cpu_invalidation_count: history.0,
                 unchanged_hits: 0,
                 volatile: history.1,
+                stood_in: 0,
             },
         );
     }
@@ -1363,6 +1372,40 @@ impl TextureDecodeCache {
         Some(entry.use_again(seq))
     }
 
+    /// The texture that a slot of the bindless heap had, while the GPU has bytes there that it wrote
+    /// as a buffer. Nobody knows whether a shader reads the slot, and those bytes would have to come
+    /// to memory first. What the CPU wrote there meanwhile may be a new texture, which is read.
+    pub(super) fn stand_in(
+        &mut self,
+        tic: &TicDescriptor,
+        raw_header: [u32; 8],
+    ) -> Option<TicDecodedData> {
+        if !self.keeps_heap_textures {
+            return None;
+        }
+        let guest_va = tic.address.get();
+        let key = TextureDecodeCacheKey {
+            guest_va,
+            raw_header,
+        };
+        let entry = self.entries.get_mut(&key)?;
+        let buffers = &self.dirty_ssbos;
+        if entry.stood_in >= MAX_HEAP_STAND_INS
+            || !buffers.overlaps_exact_va(guest_va, entry.footprint)
+            || buffers.overlaps_va_with_pending_overlays(guest_va, entry.footprint)
+        {
+            return None;
+        }
+        entry.stood_in = entry.stood_in.saturating_add(1);
+        self.seq = self.seq.saturating_add(1);
+        entry.last_used = self.seq;
+        if let Some(perf) = &self.perf {
+            perf.known_heap_textures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(entry.decoded.clone())
+    }
+
     /// Watches the memory of a texture that is about to be read, unless `can_watch` is false or it
     /// changes too often.
     fn watch(
@@ -1405,6 +1448,7 @@ impl TextureDecodeCache {
         };
         let entry = self.entries.get_mut(&read.key).filter(same)?;
         entry.written = read.written;
+        entry.stood_in = 0;
         if !entry.volatile && read.watch.as_ref().is_some_and(TextureWatch::is_complete) {
             let content_id = entry.decoded.content_id;
             // They may be others than before.
@@ -1514,7 +1558,7 @@ impl TextureDecodeCache {
 
     /// Checks cache + content hash and, on a cacheable miss, snapshots the raw guest texture
     /// bytes so callers can deswizzle/decode/transcode a batch of textures in parallel across
-    /// CPU cores without holding `&mut dyn GpuMemoryBus`.
+    /// CPU cores without holding `&mut dyn GpuMemoryBus`. Only for slots of the bindless heap.
     pub(super) fn prepare_batch_decode(
         &mut self,
         tic: &TicDescriptor,
@@ -1526,6 +1570,9 @@ impl TextureDecodeCache {
             guest_va: tic.address.get(),
             raw_header,
         };
+        if !force_no_fast_path && let Some(decoded) = self.stand_in(tic, raw_header) {
+            return Ok(BatchTexPrepare::Hit(decoded));
+        }
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
         // Only what this texture reads counts: the watch answers for its own pages.

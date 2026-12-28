@@ -190,6 +190,8 @@ pub(crate) struct Vk3dPerfAtomics {
     /// next look found another one.
     pub(crate) known_pointers: AtomicU64,
     pub(crate) known_pointers_outdated: AtomicU64,
+    /// Slots of the bindless heap that kept their texture (`heap_texture_read=known`).
+    pub(crate) known_heap_textures: AtomicU64,
     pub(crate) ssbo_rb_early_ready: AtomicU64,
     pub(crate) ssbo_rb_early_inflight: AtomicU64,
     pub(crate) ssbo_rb_early_absent: AtomicU64,
@@ -531,6 +533,7 @@ impl Vk3dPerfAtomics {
             forgotten_leftovers: self.forgotten_leftovers.load(Ordering::Relaxed),
             known_pointers: self.known_pointers.load(Ordering::Relaxed),
             known_pointers_outdated: self.known_pointers_outdated.load(Ordering::Relaxed),
+            known_heap_textures: self.known_heap_textures.load(Ordering::Relaxed),
             ssbo_rb_early_ready: self.ssbo_rb_early_ready.load(Ordering::Relaxed),
             ssbo_rb_early_inflight: self.ssbo_rb_early_inflight.load(Ordering::Relaxed),
             ssbo_rb_early_absent: self.ssbo_rb_early_absent.load(Ordering::Relaxed),
@@ -730,6 +733,7 @@ pub struct Vk3dPerfSnapshot {
     pub forgotten_leftovers: u64,
     pub known_pointers: u64,
     pub known_pointers_outdated: u64,
+    pub known_heap_textures: u64,
     pub ssbo_rb_early_ready: u64,
     pub ssbo_rb_early_inflight: u64,
     pub ssbo_rb_early_absent: u64,

@@ -1604,7 +1604,13 @@ pub(super) fn resolve_tic_texture(
         false
     };
 
-    let decoded_res = if let Some(c) = cache {
+    let known = cache
+        .as_deref_mut()
+        .filter(|_| speculative_heap && !overlaps_dirty_resident)
+        .and_then(|cache| cache.stand_in(&tic, header_words));
+    let decoded_res = if let Some(known) = known {
+        Ok(known)
+    } else if let Some(c) = cache {
         if let Some(sc) = scratch {
             c.get_or_decode_with_fast_path(&tic, header_words, bus, sc, overlaps_dirty_resident)
         } else {

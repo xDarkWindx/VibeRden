@@ -365,6 +365,12 @@ fn apply_runtime_settings_to_run(
     {
         args.log.save_dir = Some(PathBuf::from(d.trim()));
     }
+    if args.log.cache_dir.is_none()
+        && let Some(ref d) = rt.cache_dir
+        && !d.trim().is_empty()
+    {
+        args.log.cache_dir = Some(PathBuf::from(d.trim()));
+    }
     if args.log.shared_font_dir.is_none()
         && let Some(ref d) = rt.shared_font_dir
         && !d.trim().is_empty()
@@ -681,6 +687,7 @@ mod tests {
         let mut rt = RuntimeSettings {
             gpu_filter: String::from("AMD"),
             save_dir: Some(String::from("cfg_saves")),
+            cache_dir: Some(String::from("cfg_cache")),
             shared_font_dir: Some(String::from("cfg_fonts")),
             mod_dir: Some(String::from("cfg_mods")),
             nand_dir: Some(String::from("cfg_nand")),
@@ -721,6 +728,7 @@ mod tests {
         );
         assert_eq!(run_nsp.log.gpu.as_deref(), Some("AMD"));
         assert_eq!(run_nsp.log.save_dir, Some(PathBuf::from("cfg_saves")));
+        assert_eq!(run_nsp.log.cache_dir, Some(PathBuf::from("cfg_cache")));
         assert_eq!(
             run_nsp.log.shared_font_dir,
             Some(PathBuf::from("cfg_fonts"))

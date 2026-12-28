@@ -186,6 +186,8 @@ pub(crate) struct RunLogArgs {
     pub(crate) input_tcp: Option<SocketAddr>,
     pub(crate) record_trace: Option<RecordArgs>,
     pub(crate) save_dir: Option<PathBuf>,
+    /// Where the pipelines and shaders of a game are kept between runs.
+    pub(crate) cache_dir: Option<PathBuf>,
     pub(crate) shared_font_dir: Option<PathBuf>,
     /// The player's `prod.keys`, for the firmware when the target has none of its own.
     pub(crate) system_keys: Option<PathBuf>,
@@ -316,7 +318,7 @@ pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
      viberden-cli run (<file.nro> | <file.nup> | <file.nsp> | <file.xci> [--keys <prod.keys>] [--update <path>] [--dlc <path>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
      [--cpu interp|dynarmic|dynarmic-fast|verify-base] [--policy <spec>] [--perf-preset exact|fast] \\\n    \
-     [--sd-dir <dir>] [--save-dir <dir>] \\\n    \
+     [--sd-dir <dir>] [--save-dir <dir>] [--cache-dir <dir>] \\\n    \
      [--shared-font-dir <dir>] [--argv <str>] \\\n    \
      [--max-steps <N>] [--max-frames <N>] [--platform auto|switch1|switch2] [--no-config] [--json] \\\n    \
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] [--jit-map <path>] \\\n    \
@@ -563,6 +565,11 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             "--sd-dir" => set_once(&mut sd_dir, parse_path(next_arg(&mut it, arg)?, arg)?, arg)?,
             "--save-dir" => set_once(
                 &mut log.save_dir,
+                parse_path(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
+            "--cache-dir" => set_once(
+                &mut log.cache_dir,
                 parse_path(next_arg(&mut it, arg)?, arg)?,
                 arg,
             )?,

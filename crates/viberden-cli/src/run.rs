@@ -6487,12 +6487,16 @@ fn resolve_private_pipeline_cache_path(
 
 /// Host-private on-disk `VkPipelineCache` path when `--sd-dir` is configured (`#312 [D6]`, `#322 [B2]`, `#323 [B1]`).
 fn default_pipeline_cache_path(
+    cache_dir: Option<&Path>,
     sd_dir: Option<&Path>,
     save_dir: Option<&Path>,
     nand_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let sd = sd_dir?;
-    let host_root = host_private_pipeline_cache_root()?;
+    let host_root = match cache_dir {
+        Some(chosen) => chosen.to_path_buf(),
+        None => host_private_pipeline_cache_root()?,
+    };
     let mut guest_roots: Vec<&Path> = Vec::with_capacity(2);
     if let Some(save) = save_dir {
         guest_roots.push(save);
@@ -25790,6 +25794,7 @@ fn run_guest_image_with_meta(
                 gpu_adapter: args.log.gpu.clone(),
                 resolution_scale: args.log.display.resolution_scale,
                 pipeline_cache_path: default_pipeline_cache_path(
+                    args.log.cache_dir.as_deref(),
                     args.sd_dir.as_deref(),
                     args.log.save_dir.as_deref(),
                     args.log.nand_dir.as_deref(),
@@ -28775,7 +28780,10 @@ mod tests {
 
     #[test]
     fn w27_d1_b2_pipeline_cache_root_and_containment() {
-        assert_eq!(super::default_pipeline_cache_path(None, None, None), None);
+        assert_eq!(
+            super::default_pipeline_cache_path(None, None, None, None),
+            None
+        );
         assert_eq!(super::fnv1a_64_bytes(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(super::fnv1a_64_bytes(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(super::classify_present_teardown_vl_error(0), None);
@@ -28838,7 +28846,7 @@ mod tests {
         );
         let sd_probe = std::env::temp_dir().join("viberden_w27_d1_b2_sd_probe");
         let resolved_pcache =
-            super::default_pipeline_cache_path(Some(&sd_probe), None, None).unwrap();
+            super::default_pipeline_cache_path(None, Some(&sd_probe), None, None).unwrap();
         assert!(!resolved_pcache.starts_with(&sd_probe));
         assert_eq!(
             resolved_pcache.file_name().and_then(|s| s.to_str()),

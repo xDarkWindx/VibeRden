@@ -37,6 +37,8 @@ pub struct RuntimeSettings {
     pub save_dir: Option<String>,
     /// Optional host mod-load root directory (`--mod-dir`, omitted for `.nro`).
     pub mod_dir: Option<String>,
+    /// Optional host folder of the pipelines and shaders kept between runs (`--cache-dir`).
+    pub cache_dir: Option<String>,
     /// Optional host shared-font / firmware directory (`--shared-font-dir`).
     pub shared_font_dir: Option<String>,
     /// Mod folder names under `<mod_dir>/<TITLE_ID>/` that must not load (`--disable-mod`).
@@ -102,6 +104,9 @@ impl RuntimeSettings {
         if let Some(ref d) = self.mod_dir {
             let _ = writeln!(out, "mod_dir={d}");
         }
+        if let Some(ref d) = self.cache_dir {
+            let _ = writeln!(out, "cache_dir={d}");
+        }
         if let Some(ref d) = self.shared_font_dir {
             let _ = writeln!(out, "shared_font_dir={d}");
         }
@@ -132,6 +137,9 @@ impl RuntimeSettings {
         }
         if let Some(ref d) = self.mod_dir {
             check_no_control_chars("mod_dir", d)?;
+        }
+        if let Some(ref d) = self.cache_dir {
+            check_no_control_chars("cache_dir", d)?;
         }
         if let Some(ref d) = self.shared_font_dir {
             check_no_control_chars("shared_font_dir", d)?;
@@ -263,6 +271,9 @@ impl RuntimeSettings {
                 "mod_dir" => {
                     cfg.mod_dir = (!val.is_empty()).then(|| val.to_owned());
                 }
+                "cache_dir" => {
+                    cfg.cache_dir = (!val.is_empty()).then(|| val.to_owned());
+                }
                 "shared_font_dir" => {
                     cfg.shared_font_dir = (!val.is_empty()).then(|| val.to_owned());
                 }
@@ -281,11 +292,12 @@ impl RuntimeSettings {
     /// leaving host directories and mod toggles to their own owners.
     #[must_use]
     pub fn to_game_override_kv(&self) -> String {
-        const HOST_KEYS: [&str; 6] = [
+        const HOST_KEYS: [&str; 7] = [
             "audio_device=",
             "nand_dir=",
             "save_dir=",
             "mod_dir=",
+            "cache_dir=",
             "shared_font_dir=",
             "disabled_mod=",
         ];
@@ -375,6 +387,7 @@ mod tests {
         rt.nand_dir = Some(String::from("C:/nand"));
         rt.save_dir = Some(String::from("C:/saves"));
         rt.mod_dir = Some(String::from("C:/mods"));
+        rt.cache_dir = Some(String::from("D:/cache"));
         rt.shared_font_dir = Some(String::from("C:/fonts"));
 
         let kv = rt.to_kv_string();

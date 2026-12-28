@@ -25,7 +25,9 @@ use viberden_theme::{
 use viberden_types::Platform;
 
 use crate::gamepad::{capture_pressed_key, friendly_key_label};
-use crate::runner::{ControllerInputState, RuntimeSettings, format_active_buttons};
+use crate::runner::{
+    ControllerInputState, RuntimeSettings, default_cache_dir, format_active_buttons,
+};
 
 /// Active tab inside the Settings window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +143,7 @@ impl SettingsData<'_> {
             SettingsTab::Graphics => "Gráficos e Apresentação (Vulkan 1.3)",
             SettingsTab::Audio => "Áudio (Windows WASAPI / HOS DSP)",
             SettingsTab::System => "Sistema e Região (HOS)",
-            SettingsTab::Filesystem => "Diretórios do Sistema (NAND, SD, Saves e Mods)",
+            SettingsTab::Filesystem => "Diretórios do Sistema (NAND, SD, Saves, Mods e Cache)",
             SettingsTab::Library => "Biblioteca de Jogos",
             SettingsTab::Controls => {
                 let label = self.runtime.controller.spec().label;
@@ -920,6 +922,16 @@ fn render_filesystem_section(
                 user_dirs.root(),
                 actions,
             );
+            if let Some(default_cache) = default_cache_dir() {
+                render_dir_picker_row(
+                    ui,
+                    "Cache em disco: pipelines e shaders (--cache-dir):",
+                    &mut runtime.cache_dir,
+                    &default_cache,
+                    user_dirs.root(),
+                    actions,
+                );
+            }
             ui.label("Configuração:");
             ui.label(
                 RichText::new(user_dirs.gui_config_file().display().to_string())

@@ -2059,13 +2059,23 @@ pub(crate) fn locate_cli_binary() -> PathBuf {
     PathBuf::from(bin_name)
 }
 
-/// Resolves the canonical VibeRden user-data layout for the current host process.
+/// The canonical VibeRden user-data layout for the current host process.
+#[must_use]
+pub(crate) fn resolve_host_user_dirs() -> UserDataDirs {
+    with_host_env(UserDataDirs::resolve)
+}
+
+/// Where the emulator keeps pipelines and shaders between runs unless the player chose a folder.
+#[must_use]
+pub(crate) fn default_cache_dir() -> Option<PathBuf> {
+    with_host_env(viberden_session::resolve_host_private_pipeline_cache_root)
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "GUI entrypoint resolves UserDataDirs from OS standard environment variables"
 )]
-#[must_use]
-pub(crate) fn resolve_host_user_dirs() -> UserDataDirs {
+fn with_host_env<R>(resolve: impl FnOnce(&UserDataEnv<'_>) -> R) -> R {
     // Tests that launch a game must not leave logs among the user's own.
     let viberden_user_dir = if cfg!(test) {
         Some(std::env::temp_dir().join("viberden-gui-tests").into())
@@ -2081,7 +2091,7 @@ pub(crate) fn resolve_host_user_dirs() -> UserDataDirs {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let portable_user_dir_exists = exe_dir.as_deref().is_some_and(|d| d.join("user").is_dir());
-    UserDataDirs::resolve(&UserDataEnv {
+    resolve(&UserDataEnv {
         viberden_user_dir: viberden_user_dir.as_deref(),
         exe_dir: exe_dir.as_deref(),
         portable_user_dir_exists,
@@ -2605,6 +2615,7 @@ mod tests {
         rt.nand_dir = Some(String::from("D:/VibeRden/nand"));
         rt.save_dir = Some(String::from("D:/VibeRden/saves"));
         rt.mod_dir = Some(String::from("D:/VibeRden/mods"));
+        rt.cache_dir = Some(String::from("D:/VibeRden/cache"));
         rt.shared_font_dir = Some(String::from("D:/VibeRden/fonts"));
         rt.controller = ControllerStyle::DualJoycon;
 

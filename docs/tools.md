@@ -285,12 +285,18 @@ buffer, descritor ou shader.
 A lista canônica e sempre atualizada de subcomandos e flags é impressa por `viberden-cli --help`
 (fonte única em `crates/viberden-cli/src/args.rs`). Principais flags de `viberden-cli run`:
 `--keys <prod.keys>`, `--update <arquivo>`, `--mod-dir <dir>`, `--cpu interp|dynarmic|verify-base`,
-`--sd-dir <dir>`, `--save-dir <dir>`, `--shared-font-dir <dir>`, `--argv <str>`, `--max-steps <N>`
+`--sd-dir <dir>`, `--save-dir <dir>`, `--cache-dir <dir>`, `--shared-font-dir <dir>`, `--argv <str>`, `--max-steps <N>`
 (opcional; sem limite quando omitido), `--platform switch1|switch2`, `--no-config`, `--gpu <substring>`, `--resolution-scale 0.5x..4x`,
 `--present-filter ...`, `--present-aa ...`, `--fsr-sharpness 0..100`, `--vsync ...`, `--aspect-ratio ...`,
 `--docked`/`--handheld`, `--json`, `--stats <spec>`, `--log-file <path>`, `--service-gaps <path>`,
 `--dump-failed-shaders <dir>`, `--control-pipe <path>`, `--gamepad off|auto|0..3`,
 `--gamepad-layout nintendo|xbox` e `--frame-tcp <ip:port>`.
+
+**Cache em disco:** `--cache-dir` (Ajustes → Arquivos na janela; padrão `%LOCALAPPDATA%\VibeRden\pipeline-cache`) guarda, por
+pasta de SD, o cache de pipelines do driver (`maxwell3d.vkcache`) e os shaders traduzidos de cada jogo
+(`shaders-<title id>.cache`). Apagar qualquer um é seguro: a partida seguinte traduz ou compila de novo. `[Stop]
+shader_cache:` diz quantos shaders vieram do disco (`loaded`), quantos foram traduzidos (`added`), quantos pipelines o driver
+compilou (`pipelines_built`) e quantos já tinha (`pipelines_reused`), e a VRAM em uso.
 
 **Mods e cheats:** `--mod-dir` aponta para a raiz que contém `<TITLE_ID>/<mod>/{exefs,romfs,cheats}`
 (a pasta `user/load` do Vibeden serve), nunca para a pasta do mod: ali nada casa e o log mostra

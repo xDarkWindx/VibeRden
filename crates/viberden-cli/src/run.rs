@@ -20784,6 +20784,21 @@ fn why_cold_code_is_translated(args: &RunArgs, policies: &PolicySet) -> Option<&
     }
 }
 
+/// Why the GPU has to run in the order and on the thread of the CPU, if it does.
+fn why_the_gpu_runs_in_step(args: &RunArgs, policies: &PolicySet) -> Option<&'static str> {
+    if args.log.record_trace.is_some() {
+        // A live `.vrtrace` logs memory reads and writes in arrival order; asynchronous stages could
+        // read guest bytes ahead of execution (`docs/architecture.md` §5.2).
+        Some("record_trace requires synchronous exact GPU execution")
+    } else if policies.mode_name(PolicyId::CpuBackend) == "verify-base" {
+        Some(
+            "verify-base compares two memories in step, and another thread writes one after the other",
+        )
+    } else {
+        None
+    }
+}
+
 /// Whether the CPU backend of `policies` can run each core of the guest on its own thread.
 fn runs_on_several_cores(policies: &PolicySet) -> bool {
     matches!(
@@ -20794,38 +20809,37 @@ fn runs_on_several_cores(policies: &PolicySet) -> bool {
 
 /// Adapts the chosen policies to the run and refuses the modes it cannot honour.
 fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), String> {
-    if args.log.record_trace.is_some() {
-        // Live `.vrtrace` recording logs memory reads/writes in arrival order; asynchronous GPU
-        // stages could read guest bytes ahead of execution (`docs/architecture.md §5.2`).
-        let _ = policies.downgrade_to_exact(
-            PolicyId::GpuThreading,
-            "record_trace requires synchronous exact GPU execution",
-        );
+    if let Some(reason) = why_the_gpu_runs_in_step(args, policies) {
+        let _ = policies.downgrade_to_exact(PolicyId::GpuThreading, reason);
+    }
+    if policies.mode_name(PolicyId::GpuThreading) != "split" {
         let _ = policies.downgrade_to_exact(
             PolicyId::GpuFrontBack,
-            "record_trace requires synchronous exact GPU execution",
+            "only gpu_threading=split has a thread to divide",
         );
     }
-    if policies.mode_name(PolicyId::GpuThreading) != "split"
-        || !policies.is_on(PolicyId::GpuFrontBack)
-    {
-        let _ = policies.downgrade_to_exact(
-            PolicyId::ListIndirect,
-            "only gpu_threading=split,gpu_front_back=on carries lists",
-        );
-        let _ = policies.downgrade_to_exact(
-            PolicyId::UngatedInlineWrites,
-            "only gpu_threading=split,gpu_front_back=on has a stage that waits for the gate",
-        );
+    if !policies.is_on(PolicyId::GpuFrontBack) {
+        for (id, reason) in [
+            (
+                PolicyId::ListIndirect,
+                "only gpu_front_back=on carries lists",
+            ),
+            (
+                PolicyId::UngatedInlineWrites,
+                "only gpu_front_back=on has a stage that waits for the gate",
+            ),
+            (
+                PolicyId::GpuDataImage,
+                "only gpu_front_back=on has a back to divide",
+            ),
+        ] {
+            let _ = policies.downgrade_to_exact(id, reason);
+        }
     }
-    if args.log.record_trace.is_some()
-        || policies.mode_name(PolicyId::GpuThreading) != "split"
-        || !policies.is_on(PolicyId::GpuFrontBack)
-        || policies.mode_name(PolicyId::GpuResidency) != "resident"
-    {
+    if policies.mode_name(PolicyId::GpuResidency) != "resident" {
         let _ = policies.downgrade_to_exact(
             PolicyId::GpuDataImage,
-            "requires gpu_threading=split,gpu_front_back=on,gpu_residency=resident without record_trace",
+            "only gpu_residency=resident prepares images apart from the data",
         );
     }
 
@@ -20991,13 +21005,16 @@ fn apply_program(
         let title = TitleId::new(npdm.aci.title_id);
         apply_title_profile(args, &mut out, title, &crate::title_profile::host_dirs())?;
     }
-    if out.policies.cpu_cold_code_mode() == CpuColdCodeMode::Interpret
-        && guest_arch_from_npdm(npdm_bytes)? == GuestArch::A32
-    {
-        let _ = out.policies.downgrade_to_exact(
-            PolicyId::CpuColdCode,
-            "a 32-bit program runs on a core without it",
-        );
+    if guest_arch_from_npdm(npdm_bytes)? == GuestArch::A32 {
+        for (id, reason) in [
+            (
+                PolicyId::CpuColdCode,
+                "a 32-bit program runs on a core without it",
+            ),
+            (PolicyId::CpuThreading, "a 32-bit program runs on one core"),
+        ] {
+            let _ = out.policies.downgrade_to_exact(id, reason);
+        }
     }
     out.dram_layout = dram_layout_for_platform(out.platform, &out.policies)?;
     let dram = dram_override.unwrap_or_else(|| resolve_dram_bytes(out.dram_layout));
@@ -38860,9 +38877,14 @@ mod tests {
         let mut npdm = build_synthetic_npdm_64bit(0x0100_0000_0000_4000, 0x10_0000);
         let (of_program, _) = super::apply_program(&args, &config, &npdm, Some(1 << 30)).unwrap();
         assert_eq!(effective(&of_program), (Interpret, false));
+        let cores = |config: &super::ResolvedRunConfig| {
+            (config.policies).mode_name(viberden_policy::PolicyId::CpuThreading)
+        };
+        assert_eq!(cores(&of_program), "multicore");
         npdm[0x0C] = 0; // 32-bit code and address space
         let (of_program, _) = super::apply_program(&args, &config, &npdm, Some(1 << 30)).unwrap();
         assert_eq!(effective(&of_program), (Translate, true));
+        assert_eq!(cores(&of_program), "exact");
 
         args.max_steps = NonZeroU64::new(16);
         assert_eq!(effective(&resolve(&args)), (Translate, true));
@@ -38882,17 +38904,31 @@ mod tests {
         assert_eq!(effective(&resolve(&args)), (Translate, false));
 
         // The preset asks for several cores, and only a backend without them keeps it to one. Who
-        // asks for them by name is told that they do not go together.
+        // asks for them by name is told that they do not go together. The backend that compares two
+        // runs keeps the GPU in step with them.
         args.log.perf_preset = Some(crate::args::PerfPreset::Fast);
         args.log.policy = None;
-        for (cpu, cores) in [
-            (Some(CpuBackend::DynarmicFast), "multicore"),
-            (Some(CpuBackend::Dynarmic), "multicore"),
-            (Some(CpuBackend::Interp), "exact"),
-            (None, "exact"),
+        for (cpu, cores, gpu) in [
+            (Some(CpuBackend::DynarmicFast), "multicore", "split"),
+            (Some(CpuBackend::Dynarmic), "multicore", "split"),
+            (Some(CpuBackend::Interp), "exact", "split"),
+            (Some(CpuBackend::VerifyBase), "exact", "exact"),
+            (None, "exact", "split"),
         ] {
             args.cpu = cpu;
             let policies = resolve(&args).policies;
+            assert_eq!(
+                policies.mode_name(viberden_policy::PolicyId::GpuThreading),
+                gpu
+            );
+            for id in [
+                viberden_policy::PolicyId::GpuFrontBack,
+                viberden_policy::PolicyId::GpuDataImage,
+                viberden_policy::PolicyId::ListIndirect,
+                viberden_policy::PolicyId::UngatedInlineWrites,
+            ] {
+                assert_eq!(policies.is_on(id), gpu == "split", "{cpu:?} {id:?}");
+            }
             assert_eq!(
                 policies.mode_name(viberden_policy::PolicyId::ImageAlias),
                 "gpu"
@@ -38904,6 +38940,16 @@ mod tests {
         }
         args.log.policy = Some(String::from("cpu_threading=multicore"));
         assert!(resolve_run_config(&args, Ok(None)).is_err());
+
+        // Images are prepared apart from the data only where they stay on the card.
+        args.log.policy = Some(String::from("gpu_residency=exact"));
+        let policies = resolve(&args).policies;
+        let [front_back, data_image] = [
+            viberden_policy::PolicyId::GpuFrontBack,
+            viberden_policy::PolicyId::GpuDataImage,
+        ]
+        .map(|id| policies.is_on(id));
+        assert_eq!((front_back, data_image), (true, false));
     }
 
     #[test]
@@ -44574,6 +44620,7 @@ mod tests {
             json: false,
             log: crate::args::RunLogArgs::default(),
         };
+        let front_back = viberden_policy::PolicyId::GpuFrontBack;
         for (chosen, carries) in [
             (
                 "gpu_threading=split,gpu_front_back=on,list_indirect=on",
@@ -44590,6 +44637,9 @@ mod tests {
             let policies = resolved.unwrap().policies;
             let on = policies.is_on(viberden_policy::PolicyId::ListIndirect);
             assert_eq!(on, carries, "{chosen}");
+            // The log names no division of a thread that the run does not have.
+            let is_divided = chosen.contains("=split,gpu_front_back=on");
+            assert_eq!(policies.is_on(front_back), is_divided, "{chosen}");
             let log = policies.format_effective_log();
             let is_told = log.contains("safe_downgrade: list_indirect=off");
             assert_eq!(

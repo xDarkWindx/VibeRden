@@ -3150,6 +3150,27 @@ impl SsboContentCache {
                 } else {
                     bus.find_dirty_gpu_pages(&entry.page_stamps, &mut dirty_pages)
                 };
+                // An image that nobody wants any more may have been drawn over the window. Without it,
+                // most pages are as this buffer knows them, and memory that a buffer and an image take
+                // turns on does not get a new window every frame.
+                if found_ok
+                    && dirty_pages.len().saturating_mul(2) > entry.page_stamps.len()
+                    && bus.forget_leftovers(base, len)?
+                {
+                    self.scratch_dirty_pages = dirty_pages;
+                    self.scratch_dirty_regs = dirty_regs;
+                    self.scratch_dirty_updates = dirty_updates;
+                    return self.get_or_probe_window(
+                        aligned_base,
+                        reach,
+                        min_offset_align,
+                        need_host_cached,
+                        None,
+                        dirty_surfaces,
+                        perf,
+                        bus,
+                    );
+                }
                 if found_ok {
                     if !dirty_pages.is_empty() && !entry.hot_pages.is_empty() {
                         dirty_pages.retain(|p| !entry.is_hot_page(*p));
@@ -5635,6 +5656,9 @@ mod hot_page_tests {
         overtaken: Option<Cell<bool>>,
         /// What the CPU writes, and in which page, right after the next write of the GPU.
         late_write: Option<(usize, u8)>,
+        /// Pages with an image over them, and those of an old one that the policy lets go of.
+        drawn: std::ops::Range<usize>,
+        leftover: std::ops::Range<usize>,
     }
 
     impl TrackedBus {
@@ -5656,7 +5680,10 @@ mod hot_page_tests {
 
         fn changed(&self, page: PageIndex, epoch: ContentEpoch) -> bool {
             let index = usize::try_from(page.get() - (VA >> 12)).unwrap();
-            self.epoch(page) != epoch || (self.waits(index) && !self.beside[index])
+            self.epoch(page) != epoch
+                || (self.waits(index) && !self.beside[index])
+                || self.drawn.contains(&index)
+                || self.leftover.contains(&index)
         }
 
         fn cpu_write(&mut self, page: usize, value: u8) {
@@ -5697,6 +5724,8 @@ mod hot_page_tests {
             for reads in &mut self.reads[off / PAGE..(off + dst.len()).div_ceil(PAGE)] {
                 *reads += 1;
             }
+            // Images come to memory for who reads it.
+            (self.drawn, self.leftover) = (0..0, 0..0);
             for (at, value) in std::mem::take(&mut self.not_landed) {
                 if read.contains(&at) {
                     self.ram[at] = value;
@@ -5778,7 +5807,7 @@ mod hot_page_tests {
             gpu_va: GpuVAddr,
             len: ByteLen,
         ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
-            if !self.can_arm {
+            if !self.can_arm || !self.drawn.is_empty() || !self.leftover.is_empty() {
                 return Ok(None);
             }
             let pages = gpu_va.get() >> 12..=(gpu_va.get() + len.get() - 1) >> 12;
@@ -5793,6 +5822,13 @@ mod hot_page_tests {
                     })
                     .collect(),
             ))
+        }
+        fn forget_leftovers(
+            &mut self,
+            _gpu_va: GpuVAddr,
+            _len: ByteLen,
+        ) -> Result<bool, GpuExecError> {
+            Ok(!std::mem::take(&mut self.leftover).is_empty())
         }
         fn find_dirty_gpu_pages(
             &self,
@@ -5851,6 +5887,8 @@ mod hot_page_tests {
                     unreadable: None,
                     overtaken: None,
                     late_write: None,
+                    drawn: 0..0,
+                    leftover: 0..0,
                 },
                 cache: SsboContentCache {
                     hot_page_cooldown_enabled: true,
@@ -5932,6 +5970,29 @@ mod hot_page_tests {
             let pages = entry.hot_pages.iter().map(|hot| hot.page);
             assert!(pages.eq(entry.hot_page_stamps.iter().map(|stamp| stamp.0)));
             entry.hot_pages.len()
+        }
+    }
+
+    #[test]
+    fn a_window_outlives_an_old_image_that_is_forgotten() {
+        for is_forgotten in [false, true] {
+            let mut window = Window::new(false);
+            let content_id = window.cache.entries[&VA].content_id;
+            window.bus.reads = [0; PAGES];
+            // The image is drawn on both regions, whose numbers this bus only moves for writes.
+            window.bus.has_regions = false;
+            if is_forgotten {
+                window.bus.leftover = 1..PAGES;
+            } else {
+                window.bus.drawn = 1..PAGES;
+            }
+            window.submit(&[(2, 7)]);
+            assert_eq!(window.on_gpu[2 * PAGE], 7);
+            let same = window.cache.entries[&VA].content_id == content_id;
+            assert_eq!(same, is_forgotten);
+            let mut only_the_written_page = [0; PAGES];
+            only_the_written_page[2] = 1;
+            assert_eq!(window.bus.reads == only_the_written_page, is_forgotten);
         }
     }
 

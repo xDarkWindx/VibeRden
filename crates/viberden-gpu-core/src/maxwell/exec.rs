@@ -602,6 +602,13 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         Ok(None)
     }
 
+    /// Ends what the leftovers of old images owe of this memory, which a shader uses as a buffer, if
+    /// the policy `image_to_buffer` allows it. Returns whether there were any: their pages then are
+    /// as they were before the images were drawn.
+    fn forget_leftovers(&mut self, _gpu_va: GpuVAddr, _len: ByteLen) -> Result<bool, GpuExecError> {
+        Ok(false)
+    }
+
     /// Validates whether every `(PageIndex, ContentEpoch)` in `stamps` still matches the current
     /// host-memory ledger epoch (`Lote 3B`).
     fn validate_gpu_page_epochs(&self, _stamps: &[(PageIndex, ContentEpoch)]) -> bool {

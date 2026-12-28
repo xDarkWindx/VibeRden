@@ -2681,12 +2681,13 @@ fn is_buffer_access(tag: &'static str) -> bool {
 }
 
 /// Drops what is left of old images on `phys_ranges`, which a shader uses as a buffer, if the policy
-/// allows it. Those images owe nothing afterwards, as if they had landed.
+/// allows it. Those images owe nothing afterwards, as if they had landed. Tells whether
+/// there were any.
 fn forget_leftovers_on(
     guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
     handle: &VkMaxwell3dLandHandle,
     phys_ranges: &[(u64, u64)],
-) -> Result<(), GpuExecError> {
+) -> Result<bool, GpuExecError> {
     let images = handle
         .forget_leftovers(phys_ranges)?
         .into_iter()
@@ -2700,7 +2701,7 @@ fn forget_leftovers_on(
             .discard_image_producers_batch(&images)
             .map_err(|_| GpuExecError::InvalidSurface("forget_leftovers_failed"))?;
     }
-    Ok(())
+    Ok(!images.is_empty())
 }
 
 /// Lands dirty Vulkan resident surfaces and/or dirty SSBOs overlapping `phys_ranges` into every
@@ -3958,6 +3959,19 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         }
     }
 
+    fn forget_leftovers(&mut self, gpu_va: GpuVAddr, len: ByteLen) -> Result<bool, GpuExecError> {
+        let Some(handle) = self.land_handle else {
+            return Ok(false);
+        };
+        // What the Image stage reads by address may be a texture, which gets the real bytes.
+        if is_image_stage_thread() || !is_buffer_access(self.scratch.borrow().exec_op_tag) {
+            return Ok(false);
+        }
+        let mut phys_ranges = Vec::new();
+        self.resolve_backing_ranges(gpu_va, len.get(), &mut phys_ranges)?;
+        forget_leftovers_on(self.guards, handle, &phys_ranges)
+    }
+
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
         self.guards
             .first()
@@ -4764,6 +4778,10 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         len: ByteLen,
     ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
         self.inner.arm_ro_gpu_range(gpu_va, len)
+    }
+
+    fn forget_leftovers(&mut self, gpu_va: GpuVAddr, len: ByteLen) -> Result<bool, GpuExecError> {
+        self.inner.forget_leftovers(gpu_va, len)
     }
 
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
@@ -8841,6 +8859,10 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
         self.inner.arm_ro_gpu_range(gpu_va, len)
     }
 
+    fn forget_leftovers(&mut self, gpu_va: GpuVAddr, len: ByteLen) -> Result<bool, GpuExecError> {
+        self.inner.forget_leftovers(gpu_va, len)
+    }
+
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
         self.inner.validate_gpu_page_epochs(stamps)
     }
@@ -9729,6 +9751,14 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             }
         }
         self.inner.arm_ro_gpu_range(gpu_va, len)
+    }
+
+    fn forget_leftovers(&mut self, gpu_va: GpuVAddr, len: ByteLen) -> Result<bool, GpuExecError> {
+        let mut phys_ranges = Vec::new();
+        self.inner
+            .resolve_gpu_physical_ranges(gpu_va, len, &mut phys_ranges)?;
+        self.wait_rule2_for_phys(&phys_ranges)?;
+        self.inner.forget_leftovers(gpu_va, len)
     }
 
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {

@@ -256,7 +256,7 @@ impl VkMaxwell3dSink {
                 return Ok(false);
             }
             for snap in surfaces.on(&dst_phys) {
-                if !ranges_cover(&dst_phys, &snap.key.phys_ranges) {
+                if !ranges_cover(&dst_phys, &snap.key.rows()) {
                     self.image
                         .perf
                         .rblit_linear_ssbo_reject_surf
@@ -507,7 +507,7 @@ impl ImageStage {
         if !is_verify_blit
             && src_vk_format == vk::Format::R32_SFLOAT
             && !ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges)
-            && let Some(depth_snap) = surfaces.drawn_on(&src_key.phys_ranges).find(|s| {
+            && let Some(depth_snap) = surfaces.drawn_on(&src_key.rows()).find(|s| {
                 s.key.is_depth_stencil
                     && s.key.bpp_bytes == 4
                     && s.key.zeta_guest_format == Some(0x0A)
@@ -542,7 +542,7 @@ impl ImageStage {
             && !src_is_depth_copy
             && !ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges)
             && surfaces.get(&src_key).is_none()
-            && let Some(src_alias) = surfaces.drawn_on(&src_key.phys_ranges).find(|s| {
+            && let Some(src_alias) = surfaces.drawn_on(&src_key.rows()).find(|s| {
                 !s.key.is_depth_stencil
                     && s.key.bpp_bytes == src_key.bpp_bytes
                     && s.key.width == src_key.width
@@ -712,6 +712,7 @@ impl ImageStage {
 
         let src_phys = Arc::clone(&src_key.phys_ranges);
         let dst_phys = Arc::clone(&dst_key.phys_ranges);
+        let dst_rows = dst_key.rows();
         let dst_key_verify = dst_key.clone();
         let fermi2d_to_z32_meta = |surf: &Fermi2dSurface,
                                    footprint: u64|
@@ -919,7 +920,7 @@ impl ImageStage {
             };
             let dst_newly_dirty = !dst_snap_next.dirty_on_gpu;
             if dst_newly_dirty {
-                pre_mark_ranges.extend_from_slice(&dst_phys);
+                pre_mark_ranges.extend_from_slice(&dst_rows);
             }
             dst_snap_next.dirty_on_gpu = true;
             added_snaps.push(dst_snap_next);
@@ -932,7 +933,7 @@ impl ImageStage {
             if dst_newly_dirty {
                 if let Err(err) = work_seqs
                     .next()
-                    .and_then(|work_seq| self.mark_written(dst_img_id, &dst_phys, work_seq, bus))
+                    .and_then(|work_seq| self.mark_written(dst_img_id, &dst_rows, work_seq, bus))
                 {
                     self.dirty_surfaces.cancel_pre_mark(pre_seq);
                     self.cached_mirror_epoch = 0;
@@ -1008,7 +1009,7 @@ impl ImageStage {
         Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
         if newly_dirty {
             let work_seq = work_seqs.next()?;
-            self.mark_written(dst_img_id, &dst_phys, work_seq, bus)?;
+            self.mark_written(dst_img_id, &dst_rows, work_seq, bus)?;
         }
         self.clear_only_surface_ids.remove(&dst_img_id);
         for old_id in superseded_image_ids {

@@ -126,7 +126,7 @@ impl ImageStage {
         let (drawn, clean): (Vec<_>, Vec<_>) = self
             .mirror
             .surfaces(snapshots)
-            .on(&next.key.phys_ranges)
+            .on(&next.key.rows())
             .into_iter()
             .map(|snap| (snap.image_id, &snap.key, snap.dirty_on_gpu))
             .partition(|&(.., drawn)| drawn);
@@ -189,10 +189,8 @@ impl ImageStage {
         for new in &added {
             removed.extend(surfaces.replaced_by(&new.key));
         }
-        let owed: Vec<(u64, u64)> = added
-            .iter()
-            .flat_map(|snap| snap.key.phys_ranges.iter().copied())
-            .collect();
+        let rows: Vec<Arc<[(u64, u64)]>> = added.iter().map(|snap| snap.key.rows()).collect();
+        let owed: Vec<(u64, u64)> = rows.iter().flat_map(|rows| rows.iter().copied()).collect();
 
         let work_seq = work_seqs.next()?;
         let pre_mark_seq = self.next_pre_mark_seq();
@@ -209,7 +207,14 @@ impl ImageStage {
             heap_new_ids.extend(added.iter().map(|snap| snap.image_id));
             heap_new_ids.as_slice()
         };
-        let taken = take_memory(&added, takes_from_memory, &plan.from_memory, work_seq, bus);
+        let taken = take_memory(
+            &added,
+            &rows,
+            takes_from_memory,
+            &plan.from_memory,
+            work_seq,
+            bus,
+        );
         let from_memory = match taken {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -217,8 +222,8 @@ impl ImageStage {
                 return Err(err);
             }
         };
-        for snap in &added {
-            self.note_written(snap.image_id, &snap.key.phys_ranges, work_seq);
+        for (snap, rows) in added.iter().zip(&rows) {
+            self.note_written(snap.image_id, rows, work_seq);
         }
         let (expected_surface_count, expected_dirty_count) =
             self.apply_optimistic_surface_updates(added, &removed, unknown_storage);
@@ -298,6 +303,7 @@ impl ImageStage {
 /// them. Otherwise the pages stay with the GPU, and what others read from memory stays as it was.
 fn take_memory(
     added: &[ResidentSurfaceSnapshot],
+    rows: &[Arc<[(u64, u64)]>],
     takes_from_memory: bool,
     ranges: &[(u64, u64)],
     work_seq: WorkSeq,
@@ -306,18 +312,22 @@ fn take_memory(
     let mut stack_items: [(u64, &[(u64, u64)], bool); 8] = [(0, &[][..], false); 8];
     let mut heap_items: Vec<(u64, &[(u64, u64)], bool)> = Vec::new();
     let batch_items: &[(u64, &[(u64, u64)], bool)] = if added.len() <= stack_items.len() {
-        for (idx, (slot, snap)) in stack_items.iter_mut().zip(added.iter()).enumerate() {
+        for (idx, (slot, (snap, rows))) in stack_items
+            .iter_mut()
+            .zip(added.iter().zip(rows))
+            .enumerate()
+        {
             // Only `next` (index 0) bumps unchanged epochs when it takes bytes from guest memory;
             // `plan.rest` always moves already-GPU-owned pixels and must not bump unchanged epochs.
             let bump_if_unchanged = idx == 0 && takes_from_memory;
-            *slot = (snap.image_id, &snap.key.phys_ranges, bump_if_unchanged);
+            *slot = (snap.image_id, rows, bump_if_unchanged);
         }
         stack_items.get(..added.len()).unwrap_or(&[])
     } else {
         heap_items.reserve(added.len());
-        for (idx, snap) in added.iter().enumerate() {
+        for (idx, (snap, rows)) in added.iter().zip(rows).enumerate() {
             let bump_if_unchanged = idx == 0 && takes_from_memory;
-            heap_items.push((snap.image_id, &snap.key.phys_ranges, bump_if_unchanged));
+            heap_items.push((snap.image_id, rows, bump_if_unchanged));
         }
         heap_items.as_slice()
     };

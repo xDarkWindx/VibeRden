@@ -6,7 +6,7 @@
 //! the last write.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
@@ -307,7 +307,7 @@ impl ImageStage {
             .into_iter()
             .filter_map(|key| surfaces.get(key))
             .filter(|s| s.dirty_on_gpu && self.drawn_for_cpu.copied.contains(&s.image_id))
-            .map(|s| (s.image_id, Arc::clone(&s.key.phys_ranges)))
+            .map(|s| (s.image_id, s.key.rows()))
             .collect();
         for (image_id, phys_ranges) in again {
             let work_seq = work_seqs.next()?;

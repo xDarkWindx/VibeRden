@@ -48,7 +48,7 @@ impl ImageLandings {
         describe_surface(&mut kind, target, None, SurfaceOrigin::Unknown);
         self.record(
             kind,
-            drawn_on(surfaces, &target.phys_ranges).filter(|(key, _, _)| *key != target),
+            drawn_on(surfaces, &target.rows()).filter(|(key, _, _)| *key != target),
             &target.phys_ranges,
         );
     }

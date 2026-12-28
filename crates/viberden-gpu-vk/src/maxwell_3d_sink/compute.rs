@@ -348,7 +348,7 @@ impl ImageStage {
             }
             let is_drawn = image.writable && !snap.dirty_on_gpu;
             if is_drawn || (image.writable && is_landed) {
-                drawn.push((snap.image_id, Arc::clone(&key.phys_ranges)));
+                drawn.push((snap.image_id, key.rows()));
             }
             if !is_drawn && !is_new && from_memory.is_none() {
                 continue;
@@ -657,7 +657,7 @@ impl ImageStage {
                             .iter()
                             .any(|other| ranges_overlap(&key.phys_ranges, &other.phys_ranges));
                         let overlaps_other_dirty =
-                            surfaces.drawn_on(&key.phys_ranges).any(|s| s.key != key);
+                            surfaces.drawn_on(&key.rows()).any(|s| s.key != key);
                         let packing_meta = ResidentSurfacePackingMeta::Layers {
                             width: layout.width,
                             height: layout.height,

@@ -315,12 +315,16 @@ pub(crate) struct Piece {
 
 /// The pieces of each layer of the surface, which has `layer_len` bytes in each and no others, in
 /// the order of its bytes. `None` when the shader, which moves words, cannot move them.
+///
+/// The pieces are of the rows of the surface ([`ResidentSurfaceKey::rows`]): a layer that ends
+/// before its last block does has no bytes after them.
 fn pieces_of(key: &ResidentSurfaceKey, layer_len: u64) -> Option<Vec<Vec<Piece>>> {
     let mut layers = Vec::new();
     let mut pieces = Vec::new();
     let mut offset = 0_u64;
     let mut count = 0_usize;
-    for &(mut physical, mut left) in key.phys_ranges.iter() {
+    let rows = key.rows();
+    for &(mut physical, mut left) in rows.iter() {
         while left > 0 {
             let len = left.min(layer_len.checked_sub(offset)?);
             count = count.checked_add(1)?;
@@ -341,6 +345,9 @@ fn pieces_of(key: &ResidentSurfaceKey, layer_len: u64) -> Option<Vec<Vec<Piece>>
                 offset = 0;
             }
         }
+    }
+    if layers.is_empty() && key.rows_len() == Some(offset) {
+        layers.push(pieces);
     }
     Some(layers)
 }
@@ -439,21 +446,17 @@ impl HandOver {
         target: &ResidentSurfaceKey,
         sources: &[&ResidentSurfaceKey],
     ) -> Result<Self, &'static str> {
-        let all_reach_the_target = sources
-            .iter()
-            .all(|key| ranges_overlap(&key.phys_ranges, &target.phys_ranges));
+        let rows = target.rows();
+        let all_reach_the_target = sources.iter().all(|key| ranges_overlap(&key.rows(), &rows));
         if sources.is_empty() || !all_reach_the_target {
             return Err("nothing_to_take");
         }
-        let new = sorted_apart(target.phys_ranges.to_vec()).ok_or("a_byte_twice")?;
+        // Only the rows of a surface are its bytes: what a game keeps after them in the last block
+        // is neither taken by the new surface nor left to one of plain bytes.
+        let new = sorted_apart(rows.to_vec()).ok_or("a_byte_twice")?;
         // One byte has one surface that owes it.
-        let old = sorted_apart(
-            sources
-                .iter()
-                .flat_map(|key| key.phys_ranges.iter().copied())
-                .collect(),
-        )
-        .ok_or("a_byte_of_two")?;
+        let old = sorted_apart(sources.iter().flat_map(|key| key.rows().to_vec()).collect())
+            .ok_or("a_byte_of_two")?;
         let from_memory = without(&new, &old);
         let rest = without(&old, &new)
             .into_iter()

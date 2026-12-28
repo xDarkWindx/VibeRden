@@ -69,6 +69,10 @@ use crate::maxwell_3d::{MAX_COLOR_ATTACHMENTS, Maxwell3dTopology, Vk3dPerfAtomic
 use crate::maxwell_3d_state::{BlendState, Maxwell3dSampleCount, RasterizerState, StencilState};
 use crate::resident_surfaces::ranges_overlap;
 
+/// Pairs of shaders kept with their translations. More than a scene uses: once they are too many
+/// all go, and each draw looks its shaders up anew.
+const MAX_DRAW_SHADERS: usize = 4096;
+
 /// Transform feedback layout and its `(buffer, address, size)` targets.
 type TransformFeedback = (Option<Arc<XfbConfig>>, Vec<CaptureTarget>);
 
@@ -1710,18 +1714,21 @@ impl super::data_stage::DataStage {
                         Some((0, 0, false))
                     };
                     if let Some((fs_len, fs_reg_ep, fs_has_tables)) = fs_meta_ok {
-                        let vs_stamps = bus
-                            .arm_ro_gpu_range(cmd.vertex_program.gpu_va, ByteLen::new(vs_len))
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
+                        let vs_stamps = self.shader_bytecode_cache.watched_pages(
+                            cmd.vertex_program.gpu_va,
+                            ShaderStage::Vertex,
+                            cmd.is_ampere_shader,
+                            bus,
+                        );
                         let fs_stamps = if cmd.fragment_program.enabled && fs_len > 0 {
-                            bus.arm_ro_gpu_range(cmd.fragment_program.gpu_va, ByteLen::new(fs_len))
-                                .ok()
-                                .flatten()
-                                .unwrap_or_default()
+                            self.shader_bytecode_cache.watched_pages(
+                                cmd.fragment_program.gpu_va,
+                                ShaderStage::Fragment,
+                                cmd.is_ampere_shader,
+                                bus,
+                            )
                         } else {
-                            Vec::new()
+                            Arc::from([])
                         };
                         let vs_region_epochs = ArmedRegionEpochs::capture(bus, &vs_stamps)
                             .read_since(sh_writes_seen, bus);
@@ -1737,7 +1744,7 @@ impl super::data_stage::DataStage {
                         for (dst, &src) in formats.iter_mut().zip(ctx.formats.iter()) {
                             *dst = src;
                         }
-                        if self.draw_shaders_cache.len() >= 512
+                        if self.draw_shaders_cache.len() >= MAX_DRAW_SHADERS
                             && !self.draw_shaders_cache.contains_key(&sh_pair_key)
                         {
                             self.draw_shaders_cache.clear();

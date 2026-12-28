@@ -633,23 +633,66 @@ impl ShaderBytecodeCache {
         true
     }
 
+    /// Length of a program that is kept, the count of writes to its part of memory, and whether it
+    /// has jump tables.
     pub(super) fn cached_meta(
         &self,
         gpu_va: GpuVAddr,
         expected_stage: ShaderStage,
         is_ampere: bool,
     ) -> Option<(u64, u64, bool)> {
-        let key = ShaderBytecodeCacheKey {
-            gpu_va: gpu_va.get(),
-            stage_tag: Self::stage_tag(expected_stage),
-            is_ampere,
-        };
-        let entry = self.entries.get(&key)?;
+        let entry = self.kept(gpu_va, expected_stage, is_ampere)?;
         Some((
             entry.guest_byte_len,
             entry.region_write_epoch,
             entry.has_brx,
         ))
+    }
+
+    /// The pages of a program that is kept, watched for writes since it was read. None when that is
+    /// over: whoever watches them only now cannot tell which program they have. The program is
+    /// forgotten then, and the next draw reads what is there.
+    pub(super) fn watched_pages(
+        &mut self,
+        gpu_va: GpuVAddr,
+        expected_stage: ShaderStage,
+        is_ampere: bool,
+        bus: &dyn GpuMemoryBus,
+    ) -> Arc<[(PageIndex, ContentEpoch)]> {
+        let Some(entry) = self.kept(gpu_va, expected_stage, is_ampere) else {
+            return Arc::from([]);
+        };
+        let len = ByteLen::new(entry.guest_byte_len);
+        let pages = Arc::clone(&entry.page_stamps);
+        if pages.is_empty() || bus.validate_gpu_page_epochs_for_range(gpu_va, len, &pages) {
+            return pages;
+        }
+        self.drop_entry(Self::key(gpu_va, expected_stage, is_ampere));
+        Arc::from([])
+    }
+
+    fn key(gpu_va: GpuVAddr, stage: ShaderStage, is_ampere: bool) -> ShaderBytecodeCacheKey {
+        ShaderBytecodeCacheKey {
+            gpu_va: gpu_va.get(),
+            stage_tag: Self::stage_tag(stage),
+            is_ampere,
+        }
+    }
+
+    fn drop_entry(&mut self, key: ShaderBytecodeCacheKey) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.phys_index
+                .remove_ranges(key, &old.phys_ranges_cached, old.phys_index_wide);
+        }
+    }
+
+    fn kept(
+        &self,
+        gpu_va: GpuVAddr,
+        expected_stage: ShaderStage,
+        is_ampere: bool,
+    ) -> Option<&CachedShaderBytecode> {
+        (self.entries).get(&Self::key(gpu_va, expected_stage, is_ampere))
     }
 
     #[cfg(test)]
@@ -661,10 +704,7 @@ impl ShaderBytecodeCache {
             .filter(|k| k.gpu_va == gpu_va)
             .collect();
         for key in keys {
-            if let Some(old) = self.entries.remove(&key) {
-                self.phys_index
-                    .remove_ranges(key, &old.phys_ranges_cached, old.phys_index_wide);
-            }
+            self.drop_entry(key);
         }
     }
 
@@ -677,11 +717,8 @@ impl ShaderBytecodeCache {
         bus: &dyn GpuMemoryBus,
     ) -> Option<VerifiedShaderBytecode> {
         let found = self.find_valid(key, gpu_va, bus);
-        if found.is_none()
-            && let Some(old) = self.entries.remove(&key)
-        {
-            self.phys_index
-                .remove_ranges(key, &old.phys_ranges_cached, old.phys_index_wide);
+        if found.is_none() {
+            self.drop_entry(key);
         }
         found
     }

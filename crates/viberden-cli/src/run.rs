@@ -2735,7 +2735,7 @@ fn land_phys_ranges_with_guards(
         };
         let primary_host = primary.host();
         let landed = handle.land_overlapping_phys_ranges_with_rearm(
-            if exact_ssbos { "gpu read" } else { "gpu write" },
+            by,
             phys_ranges,
             &mut |image_id, writes, still_current| {
                 let mut all_committed = true;

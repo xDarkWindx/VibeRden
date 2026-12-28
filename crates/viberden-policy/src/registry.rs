@@ -1035,7 +1035,7 @@ const HEAP_TEXTURE_READ_SPEC: PolicySpec = PolicySpec {
         HEAP_TEXTURE_READ_EXACT,
         PolicyModeSpec::relaxed(
             HeapTextureReadMode::Known.as_str(),
-            "a shader that takes from the bindless heap a texture whose memory the GPU wrote as a buffer sees the one from before, for up to 64 looks at the slot",
+            "a shader that takes from the bindless heap a texture whose memory the GPU wrote as a buffer sees the one from before, for up to 512 looks at the slot",
             None,
             false,
         ),

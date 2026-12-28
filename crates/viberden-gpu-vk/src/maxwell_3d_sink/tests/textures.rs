@@ -2673,7 +2673,7 @@ fn twin_descriptors_in_one_batch_share_a_content_id() {
 }
 
 /// `heap_texture_read=known`. A shader that names the texture still gets what the GPU wrote, and so
-/// does a slot after 64 looks, or once the CPU wrote there or nothing is owed.
+/// does a slot after some looks, or once the CPU wrote there or nothing is owed.
 #[test]
 fn a_heap_slot_keeps_its_texture_while_the_gpu_owes_a_buffer_there() {
     use super::super::bindless_heap::BatchTexPrepare;
@@ -2757,23 +2757,30 @@ fn a_heap_slot_keeps_its_texture_while_the_gpu_owes_a_buffer_there() {
     let (mut cache, mut bus) = scene(true);
     assert_eq!(batch(&mut cache, &mut bus, true), 9);
 
-    // It is read again now and then, and stands for the next ones from there on.
+    // It is read again now and then, and ever more rarely while the GPU goes on writing there. The
+    // same bytes count as a look too.
     let (mut cache, mut bus) = scene(true);
+    let mut shown = 7;
+    for (limit, bytes) in [(64, 9), (128, 9), (256, 11), (512, 12), (512, 13)] {
+        bus.write_bytes(TEX, &[bytes; 64]);
+        let before = known(&cache);
+        for _ in 0..limit {
+            assert_eq!(batch(&mut cache, &mut bus, false), shown);
+        }
+        assert_eq!(known(&cache), before.saturating_add(limit));
+        assert_eq!(batch(&mut cache, &mut bus, false), bytes);
+        assert_eq!(known(&cache), before.saturating_add(limit));
+        shown = bytes;
+    }
+    // A shader read it before the looks were used up, so the next ones are few again.
+    assert_eq!(batch(&mut cache, &mut bus, false), 13);
+    bus.write_bytes(TEX, &[14; 64]);
+    assert_eq!(resolved(&mut cache, &mut bus, false), 14);
+    bus.write_bytes(TEX, &[15; 64]);
     for _ in 0..64 {
-        assert_eq!(batch(&mut cache, &mut bus, false), 7);
+        assert_eq!(batch(&mut cache, &mut bus, false), 14);
     }
-    assert_eq!(batch(&mut cache, &mut bus, false), 9);
-    bus.write_bytes(TEX, &[11; 64]);
-    assert_eq!(batch(&mut cache, &mut bus, false), 9);
-    // The same bytes count as a look too.
-    bus.write_bytes(TEX, &[9; 64]);
-    for _ in 1..64 {
-        assert_eq!(batch(&mut cache, &mut bus, false), 9);
-    }
-    assert_eq!(batch(&mut cache, &mut bus, false), 9);
-    let before = known(&cache);
-    assert_eq!(batch(&mut cache, &mut bus, false), 9);
-    assert_eq!(known(&cache), before.saturating_add(1));
+    assert_eq!(batch(&mut cache, &mut bus, false), 15);
 
     // The CPU wrote there after the GPU did.
     let (mut cache, mut bus) = scene(true);

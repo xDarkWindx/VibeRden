@@ -695,12 +695,38 @@ pub(super) struct TextureDecodeCacheEntry {
     cpu_invalidation_count: u32,
     unchanged_hits: u32,
     volatile: bool,
-    /// How often it stood for what the GPU wrote there since it was read last.
-    stood_in: u32,
+    stand_ins: StandIns,
 }
 
-/// After so many uses in a row the bytes are read again, which bounds how old a texture can get.
-const MAX_HEAP_STAND_INS: u32 = 64;
+/// How often a texture stood for what the GPU wrote there since it was read last, and how often it
+/// may, which bounds how old it can get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StandIns {
+    used: u32,
+    limit: u32,
+}
+
+impl StandIns {
+    const FIRST: Self = Self { used: 0, limit: 64 };
+    const MAX_LIMIT: u32 = 512;
+
+    fn use_one(&mut self) -> bool {
+        let is_left = self.used < self.limit;
+        self.used = self.used.saturating_add(u32::from(is_left));
+        is_left
+    }
+
+    /// The bytes were read again. Twice as many are due where the GPU wrote all the time since.
+    fn renewed(self) -> Self {
+        if self.used < self.limit {
+            return Self::FIRST;
+        }
+        Self {
+            used: 0,
+            limit: self.limit.saturating_mul(2).min(Self::MAX_LIMIT),
+        }
+    }
+}
 
 impl TextureDecodeCacheEntry {
     /// The texture is the same as when it was last used.
@@ -1257,8 +1283,10 @@ impl TextureDecodeCache {
             return;
         }
         let mut history = (0, false);
+        let mut stand_ins = StandIns::FIRST;
         if let Some(prev) = self.entries.remove(&key) {
             history = (prev.cpu_invalidation_count, prev.volatile);
+            stand_ins = prev.stand_ins.renewed();
             self.total_bytes = self.total_bytes.saturating_sub(prev.decoded_bytes);
             self.content_id_to_key.remove(&prev.decoded.content_id);
             self.forget_pages(prev.decoded.content_id);
@@ -1316,7 +1344,7 @@ impl TextureDecodeCache {
                 cpu_invalidation_count: history.0,
                 unchanged_hits: 0,
                 volatile: history.1,
-                stood_in: 0,
+                stand_ins,
             },
         );
     }
@@ -1390,13 +1418,12 @@ impl TextureDecodeCache {
         };
         let entry = self.entries.get_mut(&key)?;
         let buffers = &self.dirty_ssbos;
-        if entry.stood_in >= MAX_HEAP_STAND_INS
-            || !buffers.overlaps_exact_va(guest_va, entry.footprint)
+        if !buffers.overlaps_exact_va(guest_va, entry.footprint)
             || buffers.overlaps_va_with_pending_overlays(guest_va, entry.footprint)
+            || !entry.stand_ins.use_one()
         {
             return None;
         }
-        entry.stood_in = entry.stood_in.saturating_add(1);
         self.seq = self.seq.saturating_add(1);
         entry.last_used = self.seq;
         if let Some(perf) = &self.perf {
@@ -1448,7 +1475,7 @@ impl TextureDecodeCache {
         };
         let entry = self.entries.get_mut(&read.key).filter(same)?;
         entry.written = read.written;
-        entry.stood_in = 0;
+        entry.stand_ins = entry.stand_ins.renewed();
         if !entry.volatile && read.watch.as_ref().is_some_and(TextureWatch::is_complete) {
             let content_id = entry.decoded.content_id;
             // They may be others than before.

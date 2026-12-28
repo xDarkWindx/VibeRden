@@ -158,6 +158,10 @@ pub const EXP_GPU_DATA_IMAGE: &str = "gpu_data_image";
 /// indirect arguments, without waiting for the card. Needs `gpu_front_back=on`.
 pub const EXP_LIST_INDIRECT: &str = "list_indirect";
 
+/// Experimental key letting inline GPU writes to pages that no cache watches and no producer holds
+/// go without the coherence gate. Needs `gpu_front_back=on`.
+pub const EXP_UNGATED_INLINE_WRITES: &str = "ungated_inline_writes";
+
 /// Active temporary experiments on this branch. Must stay empty on `dev`/`main` except for
 /// explicitly dated, short-lived experiments.
 pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[
@@ -190,6 +194,16 @@ pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[
             day: 1,
         },
         reason: "Ocarina's front waits for lists that the card wrote; plants flicker after 10 to 20 s with it",
+    },
+    ExperimentalKeySpec {
+        name: EXP_UNGATED_INLINE_WRITES,
+        owner_branch: "exp/free-constant-writes",
+        expires_on: CalendarDate {
+            year: 2027,
+            month: 2,
+            day: 1,
+        },
+        reason: "the Data stage waits 2.7 ms per frame of Ocarina for the coherence gate to write constants",
     },
 ];
 

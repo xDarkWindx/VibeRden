@@ -1199,6 +1199,25 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 
   O barramento de teste `maxwell_3d_sink/racing_bus.rs` publica cada escrita nessa ordem, um passo por vez,
   no meio de qualquer chamada do cache. Cache novo com contadores entra nele.
+- **Escrita inline da GPU sem a trava (`exp:ungated_inline_writes`, `page_stamps.rs`).** A trava existe para decidir
+  quem fica com os bytes, e numa página que nenhum cache vigia e nenhum produtor segura não há o que decidir. O espelho
+  sem trava dos carimbos diz isso de cada página com o bit 62 (*fechada*): `Armed`, `Volatile` ou com qualquer byte de
+  um produtor, inclusive as carimbadas ao lado dele, que por isso não têm o bit 63. Página sem o bit está *aberta*.
+  1. **Quem grava** sobe a contagem `writing`, e só então confere: mapeamento, nenhuma reserva exclusiva ativa, todas
+     as páginas abertas. Grava os bytes e publica na mesma ordem do item anterior, depois baixa a contagem. Se algo não
+     confere, nada foi escrito e a escrita segue pela trava. Com a contagem alta **nunca** se toma a trava: o dono dela
+     pode estar esperando justamente essa escrita.
+  2. **Quem fecha uma página, troca um mapeamento ou faz uma reserva**, com a trava na mão, primeiro publica a mudança e
+     depois espera a contagem chegar a zero, antes de ler bytes, entregar carimbos ou soltar a página física. O
+     fechamento mora em `flush_dirty_page_stamps_into_mirror`, então toda transição do ledger passa por ele, com uma
+     espera por operação e só quando alguma página aberta fechou.
+  3. A época de uma página aberta pode ser mais nova no espelho que no ledger. O ledger a adota ao sincronizar, e ela
+     nunca volta: dos dois números, fica o maior.
+  4. As escritas sem trava têm o próprio par `begun`/`settled`, porque uma pode acabar no meio de outra. Os leitores veem
+     as somas, e somas iguais (lendo `settled` antes de `begun`) provam que cada par está igual.
+
+  O modo exato é a chave desligada. `mem_diag` mostra `inline_ungated` e `inline_gated`. Sem descarte do `CpuWriteLog`,
+  toda escrita vai pela trava, que é quem dá a ordem do log.
 
 ### 7.3 Comportamento no modo `exact` (oráculo) e contrato de Readback/Landing
 - Antes de cada operação GPU que lê faixas de memória, o estágio `Back` drena o `CpuWriteLog`

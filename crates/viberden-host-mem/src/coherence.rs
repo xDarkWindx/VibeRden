@@ -84,6 +84,9 @@ pub struct HostMemoryCounters {
     pub land_first_retries: u64,
     /// Accesses that kept the GPU's commands away because their page was taken again after it landed.
     pub producers_kept_away: u64,
+    /// Batches of inline GPU writes that went without the gate, and those that took it.
+    pub ungated_inline_write_batches: u64,
+    pub gated_inline_write_batches: u64,
     /// Number of access retries triggered by a mid-operation `MappingEpoch` change.
     pub remap_revalidations: u64,
     /// Number of writes rejected in Phase 1 because `CpuWriteLogBank` lacked `K` free slots.

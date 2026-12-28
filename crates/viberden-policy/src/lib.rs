@@ -12,7 +12,8 @@ pub mod spec;
 
 pub use experiments::{
     ACTIVE_EXPERIMENTS, CalendarDate, EXP_GPU_DATA_IMAGE, EXP_GPU_FRONT_BACK, EXP_LIST_INDIRECT,
-    ExperimentalKeySpec, RETIRED_KEY_NAMES, is_valid_key_token, validate_experiments,
+    EXP_UNGATED_INLINE_WRITES, ExperimentalKeySpec, RETIRED_KEY_NAMES, is_valid_key_token,
+    validate_experiments,
 };
 pub use frame_trace::{
     ENV_FRAME_TRACE_DIR_VAR, ENV_FRAME_TRACE_VAR, FrameTraceRequest, FrameTraceRequestError,

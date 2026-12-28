@@ -7,6 +7,7 @@
 //!   epoch-checked [`ValidatedSpan`].
 //! - [`page_ledger`]: session-owned logical/host page state machine with separated Buffer/Image
 //!   and GPU producer planes (`4`/`16`/`64 KiB` host protection).
+//! - [`page_stamps`]: what a page tells without the gate, and the writes that go without it.
 //! - [`readback`]: safe GPU → host readback landing (`WorkSeq` + `ContentEpoch` sub-range guards).
 //! - [`write_log`]: isolated per-writer `CpuWriteLog` queues drained by `Back` in order.
 //! - [`decision`]: pure coherence decision functions returning typed actions and [`DecisionReason`].
@@ -18,6 +19,7 @@ pub mod decision;
 pub mod guest_access;
 pub mod page_ledger;
 mod page_owners;
+pub mod page_stamps;
 pub mod readback;
 pub mod write_log;
 
@@ -39,12 +41,13 @@ pub use guest_access::{
 pub use page_ledger::{
     ArmRoPagesOutcome, ContentEpochClock, CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind,
     HostMappingEligibility, HostPageAccess, MAX_RECOVERY_DISCARD_RECORDS, PAGE_LEDGER_CHUNK_PAGES,
-    PAGE_STAMP_EPOCH_MASK, PAGE_STAMP_GPU_DIRTY_BIT, PageLedger, PageLedgerCounters,
-    PageLedgerError, PageProtectionState, PageRewatchConfig, PageSnapshot, ProducerArmToken,
-    ProducerDiscardOutcome, ProducerDiscardReason, ProducerDiscardRecord, ProducerDomain,
-    ProducerExtent, ProducerOwner, ProducerSlotSnapshot, ProtectionBatch, ProtectionTransition,
-    ResourceDomain, ResourceOwner, WritePos,
+    PAGE_STAMP_CLOSED_BIT, PAGE_STAMP_EPOCH_MASK, PAGE_STAMP_GPU_DIRTY_BIT, PageLedger,
+    PageLedgerCounters, PageLedgerError, PageProtectionState, PageRewatchConfig, PageSnapshot,
+    ProducerArmToken, ProducerDiscardOutcome, ProducerDiscardReason, ProducerDiscardRecord,
+    ProducerDomain, ProducerExtent, ProducerOwner, ProducerSlotSnapshot, ProtectionBatch,
+    ProtectionTransition, ResourceDomain, ResourceOwner, WritePos,
 };
+pub use page_stamps::{PageStampMirror, UngatedWrite};
 pub use readback::{
     CpuSubrangeWrite, LandingCopy, LandingPlan, ReadbackError, ReadbackLandingResult,
     ReadbackRange, ReadbackSlice, ReadbackTicket, ReadbackWaitStats, apply_landing_to_buffer,

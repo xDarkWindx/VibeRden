@@ -13589,6 +13589,10 @@ fn attach_maxwell_gpu_backend_with_options(
         backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
         backend.carries_lists = policies.experiment_enabled(viberden_policy::EXP_LIST_INDIRECT);
         backend.data_image_split = policies.experiment_enabled(viberden_policy::EXP_GPU_DATA_IMAGE);
+        let ungated = policies.experiment_enabled(viberden_policy::EXP_UNGATED_INLINE_WRITES);
+        for host in &hosts_for_drain {
+            host.set_ungated_inline_writes(ungated);
+        }
         let async_backend = AsyncGpuPipelineBackend::spawn(backend, syncpoint_notify)?;
         let drain_cb = build_gpu_stage_drain_callback(nvdrv_state);
         for host in &hosts_for_drain {
@@ -20696,6 +20700,10 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             viberden_policy::EXP_LIST_INDIRECT,
             "only gpu_threading=split,gpu_front_back=on carries lists",
         );
+        policies.disable_experiment(
+            viberden_policy::EXP_UNGATED_INLINE_WRITES,
+            "only gpu_threading=split,gpu_front_back=on has a stage that waits for the gate",
+        );
     }
     if args.log.record_trace.is_some()
         || policies.mode_name(PolicyId::GpuThreading) != "split"
@@ -23854,7 +23862,7 @@ fn format_host_memory_diag_line(
     small_block_bytes: usize,
 ) -> String {
     let mut line = format!(
-        "mem_diag: lands={} land_waits={ssbo_waits} command_waits={command_waits} command_waited_ms={} remap_retries={} kept_away={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} small_blocks_mib={} land_failures={}",
+        "mem_diag: lands={} land_waits={ssbo_waits} command_waits={command_waits} command_waited_ms={} remap_retries={} kept_away={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} small_blocks_mib={} inline_ungated={} inline_gated={} land_failures={}",
         counters.land_first_retries,
         waited.as_millis(),
         counters.remap_revalidations,
@@ -23864,6 +23872,8 @@ fn format_host_memory_diag_line(
         counters.gate_poison_errors,
         counters.fastmem_vm_failures,
         small_block_bytes >> 20,
+        counters.ungated_inline_write_batches,
+        counters.gated_inline_write_batches,
         failures.count,
     );
     if let Some(first) = &failures.first {
@@ -42376,11 +42386,13 @@ mod tests {
             land_first_retries: 7,
             max_revalidation_retries_exceeded: 2,
             producers_kept_away: 4,
+            ungated_inline_write_batches: 6,
+            gated_inline_write_batches: 8,
             ..Default::default()
         };
         assert_eq!(
             super::format_host_memory_diag_line(&counters, &lander.failures(), 3, waits, 9 << 20),
-            "mem_diag: lands=7 land_waits=3 command_waits=5 command_waited_ms=4 remap_retries=0 kept_away=4 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 small_blocks_mib=9 land_failures=0"
+            "mem_diag: lands=7 land_waits=3 command_waits=5 command_waited_ms=4 remap_retries=0 kept_away=4 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 small_blocks_mib=9 inline_ungated=6 inline_gated=8 land_failures=0"
         );
         for cause in ["device lost", "later"] {
             assert_eq!(

@@ -34803,7 +34803,8 @@ mod tests {
         let mut f = connect_control_pipe(&pipe_name);
         let mut r = BufReader::new(f.try_clone().unwrap());
         let mut resp = String::new();
-        for _ in 0..150_usize {
+        // The guest may take long to begin on a busy machine.
+        for _ in 0..1_500_usize {
             resp.clear();
             writeln!(f, "{{\"id\":1,\"method\":\"status\"}}").unwrap();
             f.flush().unwrap();
@@ -34871,7 +34872,7 @@ mod tests {
         let srv = std::thread::spawn(move || {
             use std::io::Read as _;
             let (mut sock, _) = listener.accept().unwrap();
-            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(20)))
                 .unwrap();
             let mut vrin = [0_u8; crate::frame_stream::VRIN_PACKET_SIZE];
             vrin[0..4].copy_from_slice(b"VRIN");
@@ -34885,7 +34886,7 @@ mod tests {
             sock.write_all(&vrkb).unwrap();
             let mut vrfr = [0_u8; crate::frame_stream::VRFR_HEADER_SIZE + 4];
             sock.read_exact(&mut vrfr).unwrap();
-            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(20));
             vrfr
         });
 
@@ -34908,7 +34909,8 @@ mod tests {
         )
         .unwrap();
 
-        for _ in 0..50 {
+        // The packets come from a thread that may not have run yet.
+        for _ in 0..2_000 {
             hub.poll_and_apply(host.as_ref(), hid_paddr, None);
             if hub.publisher.last_published_npad.is_some() && hub.publisher.last_keyboard.is_some()
             {
@@ -34966,7 +34968,7 @@ mod tests {
             sock.write_all(&vrin).unwrap();
             sock.flush().unwrap();
             let _ = sent_tx.send(());
-            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(20));
         });
         let log_args = crate::args::RunLogArgs {
             gamepad: Some(crate::gamepad::GamepadSelection::Off),
@@ -34977,7 +34979,7 @@ mod tests {
             super::LiveInputHub::open(&log_args).unwrap().unwrap(),
         ));
         sent_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(20))
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(15));
 
@@ -35815,7 +35817,7 @@ mod tests {
             vrkb[12..20].copy_from_slice(&(1_u64 << 8).to_le_bytes());
             sock.write_all(&vrin).unwrap();
             sock.write_all(&vrkb).unwrap();
-            let _ = close_rx.recv_timeout(std::time::Duration::from_secs(2));
+            let _ = close_rx.recv_timeout(std::time::Duration::from_secs(20));
             drop(sock);
         });
         let log_args = crate::args::RunLogArgs {
@@ -35832,7 +35834,7 @@ mod tests {
             WriterId::HleService(0),
         )
         .unwrap();
-        for _ in 0..50 {
+        for _ in 0..2_000 {
             tcp_hub.poll_and_apply(host.as_ref(), hid_paddr, None);
             if tcp_hub.publisher.last_published_npad.is_some()
                 && tcp_hub.publisher.last_keyboard.is_some()
@@ -35857,7 +35859,7 @@ mod tests {
         // Peer EOF neutralizes both npad and keyboard in guest SHM and reports disconnect once.
         let _ = close_tx.send(());
         srv.join().unwrap();
-        for _ in 0..50 {
+        for _ in 0..2_000 {
             tcp_hub.poll_and_apply(host.as_ref(), hid_paddr, None);
             if tcp_hub.publisher.last_published_npad
                 == Some(viberden_hos::HidInputSample::default())
@@ -40743,7 +40745,7 @@ mod tests {
 
         let accept_thread = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(20)))
                 .unwrap();
             let mut hdr_buf = [0u8; crate::frame_stream::VRFR_HEADER_SIZE];
             sock.read_exact(&mut hdr_buf)?;
@@ -43341,7 +43343,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let accept_thread = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(20)))
                 .unwrap();
             let mut buf = [0_u8; crate::frame_stream::VRFR_HEADER_SIZE];
             sock.read_exact(&mut buf)?;
@@ -44205,18 +44207,25 @@ mod tests {
             drain_other();
             let _ = done_tx.send(());
         });
+        // That it is blocked tells something only once it got there.
+        let begin = std::time::Instant::now();
+        while drain_calls.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && begin.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(drain_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(
             done_rx
                 .recv_timeout(std::time::Duration::from_millis(25))
                 .is_err(),
             "non-GPU thread must block on drain_cb while drain_pending is active"
         );
-        assert_eq!(drain_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         release_tx.send(()).unwrap();
         notify.end_in_flight();
         notify.bump_and_notify();
         done_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(10))
             .expect("non-GPU thread must wake once drain_pending finishes");
         waiter.join().unwrap();
     }

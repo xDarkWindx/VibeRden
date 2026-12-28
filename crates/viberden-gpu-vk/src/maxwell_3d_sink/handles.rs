@@ -608,6 +608,20 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.land_waits()
     }
 
+    /// See [`super::SharedImageWrites::known_value`]. A shader may have written the 8 bytes since,
+    /// into a buffer that `writes` does not hold and memory does not have yet: `None` then.
+    #[must_use]
+    pub fn known_value(
+        &self,
+        writes: &super::SharedImageWrites,
+        at: u64,
+        images_seq: u64,
+    ) -> Option<u64> {
+        let (value, op_seq) = writes.known_value(at, images_seq)?;
+        let by_shader = (self.dirty_ssbos).max_op_seq_overlapping_phys(&[(at, 8)], true);
+        (by_shader < op_seq).then_some(value)
+    }
+
     /// Returns `true` if any `ZPass` report page is currently registered whole-page in `HostMemory`.
     #[must_use]
     pub fn has_whole_page_reports(&self) -> bool {

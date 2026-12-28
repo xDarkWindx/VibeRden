@@ -9619,6 +9619,34 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         self.inner.read_gpu(gpu_va, dst)
     }
 
+    /// Games release a semaphore over a report and ask for it right after that. The release writes
+    /// memory only when `Imagens` gets there, but says here already what that will be.
+    fn read_reports(&mut self, gpu_va: GpuVAddr, reports: &mut [u8]) -> Result<(), GpuExecError> {
+        let len = ByteLen::new(reports.len() as u64);
+        let Some(start) = self.inner.resolve_single_span_phys(gpu_va, len) else {
+            return self.read_gpu(gpu_va, reports);
+        };
+        let done = self.images_op_progress.consumed_seq();
+        let known = |at: u64| {
+            let handle = self.inner.land_handle?;
+            handle.known_value(self.image_writes, start.saturating_add(at), done)
+        };
+        let values = [known(0), (reports.len() > 16).then(|| known(16)).flatten()];
+        if values == [None, None] {
+            return self.read_gpu(gpu_va, reports);
+        }
+        for ((report, at), value) in reports.chunks_mut(16).zip([0, 16]).zip(values) {
+            let Some(bytes) = report.get_mut(..8) else {
+                return Err(GpuExecError::InvalidSurface("short_render_report"));
+            };
+            match value {
+                Some(value) => bytes.copy_from_slice(&value.to_le_bytes()),
+                None => self.read_gpu(GpuVAddr::new(gpu_va.get().wrapping_add(at)), bytes)?,
+            }
+        }
+        Ok(())
+    }
+
     fn defers_render_conditions(&self) -> bool {
         self.inner.defers_render_conditions()
     }
@@ -10559,6 +10587,28 @@ fn note_dma_dst_write(
         data.note_image_writes_with_bus(op_seq, &phys, bus);
     } else {
         data.note_unknown_image_write(op_seq);
+    }
+}
+
+/// Like [`note_dma_dst_write`], for a semaphore release, whose value is known already.
+fn note_release(
+    data: &mut viberden_gpu_vk::SplitDataStage,
+    op_seq: u64,
+    addr: GpuVAddr,
+    payload: u32,
+    len: ByteLen,
+    bus: &dyn GpuMemoryBus,
+) {
+    note_dma_dst_write(data, op_seq, addr, len, bus);
+    let mut phys = Vec::new();
+    if len.get() == 16
+        && bus
+            .resolve_gpu_physical_ranges(addr, len, &mut phys)
+            .is_ok()
+        && let [(at, 16)] = phys[..]
+    {
+        let done = data.images_op_progress().consumed_seq();
+        (data.image_writes()).note_known(op_seq, at, u64::from(payload), done);
     }
 }
 
@@ -11926,10 +11976,11 @@ impl AsyncGpuPipelineBackend {
                                                             land_handle: data_land_handle.as_ref(),
                                                             scratch: &data_bus_scratch,
                                                         };
-                                                        note_dma_dst_write(
+                                                        note_release(
                                                             &mut split_data,
                                                             op_seq,
                                                             report.addr,
+                                                            report.payload,
                                                             report.byte_len,
                                                             &bus,
                                                         );
@@ -11965,10 +12016,11 @@ impl AsyncGpuPipelineBackend {
                                                             land_handle: data_land_handle.as_ref(),
                                                             scratch: &data_bus_scratch,
                                                         };
-                                                        note_dma_dst_write(
+                                                        note_release(
                                                             &mut split_data,
                                                             op_seq,
                                                             addr,
+                                                            payload,
                                                             len,
                                                             &bus,
                                                         );
@@ -45902,6 +45954,168 @@ mod tests {
             .unwrap();
         assert_eq!(u32::from_le_bytes(pixel), expected_rgba);
         teardown_host_memory(&host).unwrap();
+    }
+
+    /// Clears a target to red, releases two semaphores over a pair of reports, and clears it to
+    /// green if the reports differ. Gives the pixel, the values of the reports, and how often the
+    /// data stage waited for the image stage.
+    fn clear_if_released_reports_differ(
+        before: [u32; 2],
+        released: [u32; 2],
+    ) -> ([u8; 4], [u32; 2], u64) {
+        use std::sync::{Arc, Mutex};
+        use viberden_gpu_core::maxwell3d_reg as reg;
+        use viberden_hos::memory_types::MemoryPermission;
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_hos::runner::MappingPublisher;
+        use viberden_hos::services::nvdrv::{
+            AsyncGpuSubmitJob, NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView,
+        };
+        use viberden_hw_spec::maxwell::{MaxwellEngineClass, puller_method};
+        use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch, WriterId};
+
+        const REPORTS: u64 = 0x2000;
+        const TARGET: u64 = 0x4000;
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let guest_base = GuestVAddr::new(0x0040_0000);
+        let (gpu_base, phys_base) = (0x0010_0000_u64, 0x0010_0000_u64);
+        let mut pub_host = super::HostMappingPublisher::new(host.as_ref());
+        pub_host
+            .publish_batch(&MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: guest_base,
+                    len: ByteLen::new(0x8000),
+                    paddr: GuestPAddr::new(phys_base),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            })
+            .unwrap();
+        let as_view =
+            OwnedNvGpuAsView::from_mappings(vec![(gpu_base, guest_base.get(), 0x8000)], None);
+        let nvdrv = Arc::new(Mutex::new(NvDrvState::new()));
+        let (sp, notify, published) = {
+            let mut st = nvdrv.lock().unwrap();
+            let sp = st.syncpoints_mut().allocate_syncpoint().unwrap();
+            (sp, st.syncpoint_notify(), st.published_syncpoints())
+        };
+
+        let at = |offset: u64| {
+            let va = gpu_base + offset;
+            [
+                u32::try_from(va >> 32).unwrap(),
+                u32::try_from(va & 0xFFFF_FFFF).unwrap(),
+            ]
+        };
+        let mut words = Vec::new();
+        let mut push = |method: u16, args: &[u32]| {
+            let count = u32::try_from(args.len()).unwrap();
+            words.push((1_u32 << 29) | (count << 16) | u32::from(method));
+            words.extend_from_slice(args);
+        };
+        let one = 1.0_f32.to_bits();
+        let [target_hi, target_lo] = at(TARGET);
+        push(
+            puller_method::SET_OBJECT,
+            &[MaxwellEngineClass::Maxwell3d as u32],
+        );
+        push(
+            reg::RT_BASE,
+            &[target_hi, target_lo, 64 * 4, 64, 0xD5, 1 << 12, 1],
+        );
+        push(reg::RT_CONTROL, &[1]);
+        push(reg::CLEAR_COLOR_BASE, &[one, 0, 0, one]);
+        push(reg::CLEAR_SURFACE, &[0x3C]);
+        for (report, value) in [REPORTS, REPORTS + 16].into_iter().zip(released) {
+            let [high, low] = at(report);
+            push(puller_method::SEMAPHORE_ADDRESS_HIGH, &[high]);
+            push(puller_method::SEMAPHORE_ADDRESS_LOW, &[low]);
+            push(puller_method::SEMAPHORE_SEQUENCE, &[value]);
+            push(puller_method::SEMAPHORE_TRIGGER, &[2]);
+        }
+        push(reg::RENDER_ENABLE_ADDRESS_HIGH, &at(REPORTS));
+        push(reg::RENDER_ENABLE_MODE, &[4]);
+        push(reg::CLEAR_COLOR_BASE, &[0, one, 0, one]);
+        push(reg::CLEAR_SURFACE, &[0x3C]);
+        push(puller_method::SYNCPOINT_ACTION, &[1 | (sp << 8)]);
+        let commands: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut write = |offset: u64, bytes: &[u8]| {
+            let at = GuestPAddr::new(phys_base + offset);
+            pub_host
+                .write_physical(at, bytes, WriterId::CpuCore(0))
+                .unwrap();
+        };
+        write(0, &commands);
+        write(REPORTS, &before[0].to_le_bytes());
+        write(REPORTS + 16, &before[1].to_le_bytes());
+
+        let policies = PolicySet::resolve(
+            &[],
+            Some("gpu_residency=resident,gpu_threading=split,gpu_front_back=on,gpu_data_image=on"),
+        )
+        .effective;
+        let mut inner =
+            super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], policies).unwrap();
+        let diag = inner.diagnostics();
+        inner.nvdrv_state_weak = Some(Arc::downgrade(&nvdrv));
+        let read = |offset: u64| {
+            let mut bytes = [0_u8; 4];
+            host.open_producer_view(WriterId::HleService(0))
+                .unwrap()
+                .read_bytes(GuestVAddr::new(guest_base.get() + offset), &mut bytes)
+                .unwrap();
+            bytes
+        };
+        inner.published_syncpoints = Some(published);
+        inner.data_image_split = true;
+        let (pixel, reports) = {
+            let mut pipeline = super::AsyncGpuPipelineBackend::spawn_with_config(
+                inner,
+                Arc::clone(&notify),
+                4,
+                4,
+                4,
+                std::time::Duration::ZERO,
+            )
+            .unwrap();
+            notify.begin_in_flight();
+            let entry = make_gpfifo_word(gpu_base, words.len());
+            assert_eq!(
+                pipeline.enqueue_async_submit(AsyncGpuSubmitJob {
+                    channel_fd: 1,
+                    channel_syncpoint: sp,
+                    num_entries: 1,
+                    fence_delta: 0,
+                    gpu_ticks: 0,
+                    as_view,
+                    entries: vec![entry],
+                    nvdrv_state: Arc::clone(&nvdrv),
+                }),
+                NvResult::Success
+            );
+            pipeline.drain_pending();
+            // The pixels are on the card for as long as the pipeline lives.
+            let reports = [read(REPORTS), read(REPORTS + 16)].map(u32::from_le_bytes);
+            (read(TARGET), reports)
+        };
+        let d = diag.lock().unwrap();
+        assert!(d.exec_errors.is_empty(), "{:?}", d.exec_errors);
+        let waits = d.vk3d_perf.d2i_img_write_waits;
+        drop(d);
+        teardown_host_memory(&host).unwrap();
+        (pixel, reports, waits)
+    }
+
+    #[test]
+    fn a_condition_knows_what_a_release_writes_before_the_image_stage_gets_there() {
+        let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+        // Memory says the opposite until the releases are done.
+        let told = clear_if_released_reports_differ([0, 1], [5, 5]);
+        assert_eq!(told, (red, [5, 5], 0));
+        let told = clear_if_released_reports_differ([3, 3], [5, 6]);
+        assert_eq!(told, (green, [5, 6], 0));
     }
 
     #[test]

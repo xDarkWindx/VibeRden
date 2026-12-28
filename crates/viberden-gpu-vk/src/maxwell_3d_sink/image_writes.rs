@@ -472,6 +472,9 @@ pub struct ImageWritesInFlight {
     bloom: [u64; PHYS_MASK_WORDS],
     /// Merged active `[start, end)` intervals for fast `newly_covered` and reject queries.
     active_cover: Vec<(u64, u64)>,
+    /// Those of the writes whose first 8 bytes are known before `ImageStage` gets to them, in
+    /// stream order: `(op_seq, address, bytes)`.
+    known: VecDeque<(u64, u64, u64)>,
 }
 
 impl ImageWritesInFlight {
@@ -485,7 +488,26 @@ impl ImageWritesInFlight {
             max_pa: 0,
             bloom: [0; PHYS_MASK_WORDS],
             active_cover: Vec::new(),
+            known: VecDeque::new(),
         }
+    }
+
+    /// The write at `op_seq`, recorded already, begins at `at` with the 8 bytes of `value`.
+    pub fn note_known(&mut self, op_seq: u64, at: u64, value: u64, images_seq: u64) {
+        while (self.known.front()).is_some_and(|&(op_seq, ..)| op_seq <= images_seq) {
+            self.known.pop_front();
+        }
+        self.known.push_back((op_seq, at, value));
+    }
+
+    /// The 8 bytes at `at` as the last write in flight leaves them, and the `op_seq` of that write.
+    /// `None` when there is none, or when nobody knows what it writes there.
+    pub fn known_value(&mut self, at: u64, images_seq: u64) -> Option<(u64, u64)> {
+        let last = self.overlap_op_seq(&[(at, 8)], images_seq)?;
+        let mut known = self.known.iter().rev();
+        known.find_map(|&(op_seq, start, value)| {
+            ((op_seq, start) == (last, at)).then_some((value, op_seq))
+        })
     }
 
     /// Returns `true` when no writes are recorded above `images_seq`.
@@ -889,6 +911,24 @@ impl SharedImageWrites {
             .store(inner.unknown_write_op_seq, Ordering::Release);
     }
 
+    /// See [`ImageWritesInFlight::note_known`].
+    pub fn note_known(&self, op_seq: u64, at: u64, value: u64, images_seq: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.note_known(op_seq, at, value, images_seq);
+    }
+
+    /// See [`ImageWritesInFlight::known_value`].
+    #[must_use]
+    pub fn known_value(&self, at: u64, images_seq: u64) -> Option<(u64, u64)> {
+        if !self.may_overlap_lockfree(&[(at, 8)]) {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let value = inner.known_value(at, images_seq);
+        self.publish_from(&inner);
+        value
+    }
+
     /// Inserts `phys_ranges` at `op_seq` (with optional `sig` fast-coalesce) and returns the
     /// coalesced & sorted newly-covered sub-ranges.
     pub fn insert_with_sig(
@@ -955,6 +995,39 @@ impl SharedImageWrites {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_write_in_flight_tells_its_value_only_if_it_is_a_known_one() {
+        let writes = SharedImageWrites::new();
+        let release = |op_seq: u64, at: u64, value: u64, images_seq: u64| {
+            writes.insert_with_sig(op_seq, 0, &[(at, 16)], images_seq);
+            writes.note_known(op_seq, at, value, images_seq);
+        };
+        assert_eq!(writes.known_value(0x1000, 0), None);
+        release(1, 0x1000, 7, 0);
+        release(2, 0x1010, 8, 0);
+        release(3, 0x1000, 9, 0);
+        assert_eq!(writes.known_value(0x1000, 0), Some((9, 3)));
+        assert_eq!(writes.known_value(0x1010, 0), Some((8, 2)));
+        // The time stamp of a release, and bytes of two of them.
+        assert_eq!(writes.known_value(0x1008, 0), None);
+        assert_eq!(writes.known_value(0x1004, 0), None);
+
+        // Something that nobody knows goes over the first one, and then anywhere.
+        writes.insert_with_sig(4, 0, &[(0x1004, 4)], 0);
+        assert_eq!(writes.known_value(0x1000, 0), None);
+        assert_eq!(writes.known_value(0x1010, 0), Some((8, 2)));
+        writes.insert_unknown(5);
+        assert_eq!(writes.known_value(0x1010, 0), None);
+        release(6, 0x1010, 10, 0);
+        assert_eq!(writes.known_value(0x1010, 0), Some((10, 6)));
+
+        // Once it is done, memory has it.
+        assert_eq!(writes.known_value(0x1010, 6), None);
+        release(7, 0x2000, 11, 6);
+        let inner = writes.inner.lock().unwrap();
+        assert_eq!(inner.known, [(7, 0x2000, 11)]);
+    }
 
     #[test]
     fn repeated_draws_return_empty_newly_covered_and_prune_advances_bbox() {

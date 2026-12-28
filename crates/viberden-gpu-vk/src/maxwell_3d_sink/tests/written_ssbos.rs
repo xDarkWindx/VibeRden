@@ -411,6 +411,44 @@ fn what_came_back_before_a_write_does_not_count_as_that_write() {
 }
 
 #[test]
+fn a_released_value_is_not_known_once_a_shader_wrote_over_it() {
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(COUNTERS_VA, 0x2000);
+    let cmd = counting_draw(&mut bus, &[COUNTERS_VA]);
+    let mut sink = sink(GpuResidencyMode::Resident);
+    sink.draw(&cmd, &mut bus).unwrap();
+    let mut phys = Vec::new();
+    bus.resolve_gpu_physical_ranges(GpuVAddr::new(COUNTERS_VA), ByteLen::new(8), &mut phys)
+        .unwrap();
+    let (&entry_base, entry) = sink.data.ssbo_content_cache.entries.iter().next().unwrap();
+    let start = COUNTERS_VA - entry_base;
+    let written = [WrittenRange {
+        entry_base,
+        content_id: entry.content_id,
+        start,
+        end: start + 4,
+        write_bounded: true,
+    }];
+    let shader = 10;
+    sink.data
+        .register_written_ssbos(&written, &mut Vec::new(), shader, &mut bus)
+        .unwrap();
+
+    let handle = sink.land_handle();
+    let told = |at: u64, release: u64| {
+        let writes = super::super::SharedImageWrites::new();
+        writes.insert_with_sig(release, 0, &[(at, 16)], 0);
+        writes.note_known(release, at, 7, 0);
+        handle.known_value(&writes, at, 0)
+    };
+    let at = phys[0].0;
+    assert_eq!(told(at, shader - 1), None);
+    assert_eq!(told(at, shader + 1), Some(7));
+    assert_eq!(told(at + 0x100, shader - 1), Some(7));
+    assert_clean(sink);
+}
+
+#[test]
 fn a_buffer_whose_window_is_gone_stays_until_every_landing_has_read_it() {
     let mut bus = ResidentTestBus::new(0xF_0000_0000);
     bus.inner.map_zero(COUNTERS_VA, 0x2000);

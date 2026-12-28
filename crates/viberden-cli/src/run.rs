@@ -20835,7 +20835,8 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::GuestMemory
             | PolicyId::CpuColdCode
             | PolicyId::ImageAlias
-            | PolicyId::ImageToBuffer => true,
+            | PolicyId::ImageToBuffer
+            | PolicyId::GpuPointerRead => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
             PolicyId::CpuAccuracy => {
                 matches!(selected, "exact" | "fast")
@@ -24461,6 +24462,12 @@ fn finish_run_session_artifacts(
             writer.write_config_line(&format!(
                 "[Stop] image_to_buffer: forgotten_leftovers={}",
                 vk_perf.forgotten_leftovers
+            ))?;
+        }
+        if vk_perf.known_pointers != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] gpu_pointer_read: known={} outdated={}",
+                vk_perf.known_pointers, vk_perf.known_pointers_outdated
             ))?;
         }
         let read8_total = vk_perf

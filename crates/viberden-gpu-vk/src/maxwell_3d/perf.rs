@@ -186,6 +186,10 @@ pub(crate) struct Vk3dPerfAtomics {
     /// Leftovers of old images dropped because a buffer uses their memory
     /// (`image_to_buffer=forget`).
     pub(crate) forgotten_leftovers: AtomicU64,
+    /// Addresses of tables used as they were read last (`gpu_pointer_read=known`), and how often the
+    /// next look found another one.
+    pub(crate) known_pointers: AtomicU64,
+    pub(crate) known_pointers_outdated: AtomicU64,
     pub(crate) ssbo_rb_early_ready: AtomicU64,
     pub(crate) ssbo_rb_early_inflight: AtomicU64,
     pub(crate) ssbo_rb_early_absent: AtomicU64,
@@ -525,6 +529,8 @@ impl Vk3dPerfAtomics {
             rest_land_same_batch: self.rest_land_same_batch.load(Ordering::Relaxed),
             rest_land_diff_batch: self.rest_land_diff_batch.load(Ordering::Relaxed),
             forgotten_leftovers: self.forgotten_leftovers.load(Ordering::Relaxed),
+            known_pointers: self.known_pointers.load(Ordering::Relaxed),
+            known_pointers_outdated: self.known_pointers_outdated.load(Ordering::Relaxed),
             ssbo_rb_early_ready: self.ssbo_rb_early_ready.load(Ordering::Relaxed),
             ssbo_rb_early_inflight: self.ssbo_rb_early_inflight.load(Ordering::Relaxed),
             ssbo_rb_early_absent: self.ssbo_rb_early_absent.load(Ordering::Relaxed),
@@ -722,6 +728,8 @@ pub struct Vk3dPerfSnapshot {
     pub rest_land_diff_batch: u64,
     /// Leftovers of old images dropped because a buffer uses their memory.
     pub forgotten_leftovers: u64,
+    pub known_pointers: u64,
+    pub known_pointers_outdated: u64,
     pub ssbo_rb_early_ready: u64,
     pub ssbo_rb_early_inflight: u64,
     pub ssbo_rb_early_absent: u64,

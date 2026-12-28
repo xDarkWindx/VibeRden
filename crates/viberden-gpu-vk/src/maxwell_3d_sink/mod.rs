@@ -31,6 +31,7 @@ mod heap_places;
 mod heap_surfaces;
 mod image_stage;
 mod image_writes;
+mod known_pointers;
 mod landings;
 mod lands_in_flight;
 mod left_out;
@@ -71,8 +72,8 @@ use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotTable, SL
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell2dBlitOp};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{
-    AstcDecodeMode, GpuProfileConfig, GpuResidencyMode, ImageAliasMode, ImageToBufferMode,
-    LinearClearFillMode, PageRewatchMode, PolicySet, ReadbackEagerMode,
+    AstcDecodeMode, GpuPointerReadMode, GpuProfileConfig, GpuResidencyMode, ImageAliasMode,
+    ImageToBufferMode, LinearClearFillMode, PageRewatchMode, PolicySet, ReadbackEagerMode,
 };
 use viberden_session::{DisplayConfig, ResolutionScale, VSyncMode};
 use viberden_shader::{DeviceCaps as ShaderDeviceCaps, TranslateConfig, TranslateResult};
@@ -112,6 +113,7 @@ pub use handles::{
 };
 use image_stage::ImageStage;
 pub use image_writes::{ImageWritesInFlight, SharedImageWrites};
+use known_pointers::KnownPointers;
 pub(crate) use landings::{BufferLandings, ImageLandings};
 use mesh_programs::MeshProgramCache;
 use ranges::PhysRangeCache;
@@ -306,7 +308,11 @@ impl VkMaxwell3dSink {
         let perf = Arc::new(Vk3dPerfAtomics::default());
         perf.set_timing_enabled(true);
         let dirty_ssbos = Arc::new(DirtySsboIndex::default());
+        let uses_known_pointers =
+            config.policies.gpu_pointer_read_mode() == GpuPointerReadMode::Known;
         let ssbo_content_cache = SsboContentCache {
+            known_pointers: uses_known_pointers
+                .then(|| KnownPointers::new(Arc::clone(&dirty_ssbos), Arc::clone(&perf))),
             dirty_ssbos: Arc::clone(&dirty_ssbos),
             retain_host_bytes: residency_mode != GpuResidencyMode::Resident,
             hot_page_cooldown_enabled: config.policies.page_rewatch_mode()

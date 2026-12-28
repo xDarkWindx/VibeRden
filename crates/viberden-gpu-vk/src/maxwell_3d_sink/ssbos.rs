@@ -10,6 +10,7 @@ use viberden_shader::{
 };
 use viberden_types::{ByteLen, GpuVAddr};
 
+use super::known_pointers::{KnownPointers, read_pointer};
 use super::pointer_tables::{TableMemories, TableMemory};
 use super::ranges::{gpu_ranges_alias, sorted_end_ranges_overlap};
 use super::ssbo_cache::{BindingReach, SsboContentCache, SsboEpochSnapshot};
@@ -666,11 +667,13 @@ pub(super) fn mapped_or_null<T>(
 /// table that pointer leads to. Zero is a null buffer.
 ///
 /// The entry is read from guest memory on every draw, because the table can change while the
-/// constant buffer that leads to it stays the same. Hardware reads zero through a null or unmapped
-/// pointer, so an entry that cannot be read is a null buffer too.
+/// constant buffer that leads to it stays the same. Where the GPU may have written it, `known` has
+/// one to use without a wait. Hardware reads zero through a null or unmapped pointer, so an entry
+/// that cannot be read is a null buffer too.
 pub(super) fn ssbo_guest_address(
     ssbo: &SsboBinding,
     cbuf: &[u8],
+    known: Option<&mut KnownPointers>,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<u64, GpuExecError> {
     const OOB: GpuExecError = GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob");
@@ -696,14 +699,12 @@ pub(super) fn ssbo_guest_address(
     else {
         return Ok(0);
     };
-    let mut raw = [0u8; 8];
     bus.note_exec_op_tag("ssbo_ptr");
-    let read_res = bus.read_gpu(GpuVAddr::new(entry_va), &mut raw);
+    let read = read_pointer(entry_va, known, bus);
     bus.note_exec_op_tag("");
-    match read_res {
-        Ok(()) => Ok(u64::from_le_bytes(raw)),
+    match read {
         Err(GpuExecError::UnmappedGpuVa { .. }) => Ok(0),
-        Err(e) => Err(e),
+        read => read,
     }
 }
 
@@ -775,6 +776,7 @@ pub(super) fn locate_ssbo(
     cbuf: &[u8],
     align: u64,
     tables: &mut TableMemories,
+    known: Option<&mut KnownPointers>,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<LocatedSsbo, GpuExecError> {
     if let Some((table, part)) = PointerTable::unpack(ssbo.cbuf_byte_offset) {
@@ -789,7 +791,7 @@ pub(super) fn locate_ssbo(
             }),
         });
     }
-    Ok(match ssbo_guest_address(ssbo, cbuf, bus)? {
+    Ok(match ssbo_guest_address(ssbo, cbuf, known, bus)? {
         0 => LocatedSsbo::Null,
         address => LocatedSsbo::Guest(GuestBuffer {
             address,
@@ -871,8 +873,13 @@ fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
         *ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &cache.dirty_ssbos));
     }
     for ssbo in ssbos {
-        let mut locate =
-            |cbuf: &[u8]| locate_ssbo(ssbo, ssbos, cbuf, align_u64, &mut tables, &mut *bus);
+        let mut known = content_cache
+            .as_deref_mut()
+            .and_then(|cache| cache.known_pointers.as_mut());
+        let mut locate = |cbuf: &[u8]| {
+            let known = known.as_deref_mut();
+            locate_ssbo(ssbo, ssbos, cbuf, align_u64, &mut tables, known, &mut *bus)
+        };
         let located = if NativeRootTables::is_bank(ssbo.cbuf_binding) {
             if let Some(words) = native_root_tables.and_then(|rt| rt.data(ssbo.cbuf_binding)) {
                 if cached_rt_bank != ssbo.cbuf_binding {

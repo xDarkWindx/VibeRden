@@ -935,6 +935,62 @@ const IMAGE_ALIAS_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::GpuPointerRead`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GpuPointerReadMode {
+    /// A draw waits for the GPU to finish a table that holds the address of a buffer (`wait`).
+    #[default]
+    Wait,
+    /// It takes the address that it read there last, and looks again now and then (`known`).
+    Known,
+}
+
+impl GpuPointerReadMode {
+    /// Every declared `gpu_pointer_read` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Wait, Self::Known];
+
+    /// Canonical lowercase mode token matching `PolicyId::GpuPointerRead`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::Known => "known",
+        }
+    }
+
+    /// Parses a `gpu_pointer_read` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for GpuPointerReadMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const GPU_POINTER_READ_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(GpuPointerReadMode::Wait.as_str());
+const GPU_POINTER_READ_SPEC: PolicySpec = PolicySpec {
+    name: "gpu_pointer_read",
+    modes: &[
+        GPU_POINTER_READ_EXACT,
+        PolicyModeSpec::relaxed(
+            GpuPointerReadMode::Known.as_str(),
+            "a draw uses the address of a buffer as it was read last from a table that the GPU wrote since; a change is seen some draws late",
+            None,
+            false,
+        ),
+    ],
+    default_mode: GpuPointerReadMode::Wait.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 /// Typed modes declared for `PolicyId::ImageToBuffer`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageToBufferMode {
@@ -1592,6 +1648,8 @@ define_policy_ids! {
     ImageAlias => (image_alias, IMAGE_ALIAS_SPEC, IMAGE_ALIAS_EXACT),
     /// What a buffer sees where the GPU drew an image (`land | forget`).
     ImageToBuffer => (image_to_buffer, IMAGE_TO_BUFFER_SPEC, IMAGE_TO_BUFFER_EXACT),
+    /// Whether a draw waits for a buffer address that the GPU may have written (`wait | known`).
+    GpuPointerRead => (gpu_pointer_read, GPU_POINTER_READ_SPEC, GPU_POINTER_READ_EXACT),
     /// Whether exact full-rect 4-bpp linear clears overlapping cached SSBOs use `vkCmdFillBuffer`.
     LinearClearFill => (linear_clear_fill, LINEAR_CLEAR_FILL_SPEC, LINEAR_CLEAR_FILL_EXACT),
 }
@@ -1858,6 +1916,13 @@ impl PolicySet {
     #[must_use]
     pub fn image_to_buffer_mode(&self) -> ImageToBufferMode {
         ImageToBufferMode::from_mode_name(self.mode_name(PolicyId::ImageToBuffer))
+            .unwrap_or_default()
+    }
+
+    /// Returns the typed [`GpuPointerReadMode`] selected for `PolicyId::GpuPointerRead`.
+    #[must_use]
+    pub fn gpu_pointer_read_mode(&self) -> GpuPointerReadMode {
+        GpuPointerReadMode::from_mode_name(self.mode_name(PolicyId::GpuPointerRead))
             .unwrap_or_default()
     }
 

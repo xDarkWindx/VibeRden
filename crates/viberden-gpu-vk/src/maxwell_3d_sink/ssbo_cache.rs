@@ -10,6 +10,7 @@ use viberden_shader::MAX_SSBO_BIND_RANGE;
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::dirty_ssbo::DirtySsboIndex;
+use super::known_pointers::KnownPointers;
 use super::left_out::{LeftOutPages, bytes_of, is_asked};
 use super::ranges::{effective_mapping_epochs, find_dirty_pages_in_regions};
 use super::ssbos::{
@@ -334,6 +335,8 @@ pub(crate) struct SsboContentCache {
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     /// When `false` (`GpuResidencyMode::Resident`), host RAM copies are dropped immediately after
     /// queuing `ResidentSsboUpdate::Upload` to the Vulkan worker, cutting commit charge by ~2 GiB.
+    /// With `gpu_pointer_read=known`, the addresses that tables led to.
+    pub(super) known_pointers: Option<KnownPointers>,
     pub(super) retain_host_bytes: bool,
     /// When `true` (`page_rewatch=learned`), 4 KiB pages dirtied >= 4 times inside an SSBO window
     /// enter per-page hot cooldown (left `ReadWrite`, checked once per GPFIFO submit via `memcmp`
@@ -731,6 +734,7 @@ impl Default for SsboContentCache {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
+            known_pointers: None,
             dirty_ssbos: Arc::new(DirtySsboIndex::default()),
             retain_host_bytes: true,
             hot_page_cooldown_enabled: false,

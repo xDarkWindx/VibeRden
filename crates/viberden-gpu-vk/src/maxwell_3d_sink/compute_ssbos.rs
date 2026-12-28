@@ -130,8 +130,10 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 }
             };
             let align = u64::from(self.align);
+            let known = lookup.cache.known_pointers.as_mut();
+            let tables = &mut tables;
             let buffer =
-                match locate_ssbo(ssbo, self.bindings, cbuf_bytes, align, &mut tables, bus)? {
+                match locate_ssbo(ssbo, self.bindings, cbuf_bytes, align, tables, known, bus)? {
                     LocatedSsbo::Guest(buffer) => buffer,
                     LocatedSsbo::Null => {
                         acc.push_null(ShaderStage::Compute, ssbo);

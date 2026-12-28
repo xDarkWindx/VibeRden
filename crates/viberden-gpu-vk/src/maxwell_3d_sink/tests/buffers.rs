@@ -1896,17 +1896,26 @@ fn table_entry_ssbo_address_is_read_through_the_table() {
     let entry = |holder| at(viberden_shader::ir::pack_table_entry(holder, 0x18).unwrap());
 
     // Without an entry the pointer itself is the address.
-    assert_eq!(ssbo_guest_address(&at(8), &cbuf, &mut bus), Ok(0x2_0000));
-    assert_eq!(ssbo_guest_address(&entry(8), &cbuf, &mut bus), Ok(0x5_4320));
+    assert_eq!(
+        ssbo_guest_address(&at(8), &cbuf, None, &mut bus),
+        Ok(0x2_0000)
+    );
+    assert_eq!(
+        ssbo_guest_address(&entry(8), &cbuf, None, &mut bus),
+        Ok(0x5_4320)
+    );
     // The table changes while the constant buffer stays the same.
     bus.write_bytes(0x2_0018, &0x6_0000u64.to_le_bytes());
-    assert_eq!(ssbo_guest_address(&entry(8), &cbuf, &mut bus), Ok(0x6_0000));
+    assert_eq!(
+        ssbo_guest_address(&entry(8), &cbuf, None, &mut bus),
+        Ok(0x6_0000)
+    );
     // Null pointer, then a pointer to unmapped memory.
-    assert_eq!(ssbo_guest_address(&entry(0), &cbuf, &mut bus), Ok(0));
-    assert_eq!(ssbo_guest_address(&entry(16), &cbuf, &mut bus), Ok(0));
+    assert_eq!(ssbo_guest_address(&entry(0), &cbuf, None, &mut bus), Ok(0));
+    assert_eq!(ssbo_guest_address(&entry(16), &cbuf, None, &mut bus), Ok(0));
     // The pointer lies past the end of the constant buffer.
     assert_eq!(
-        ssbo_guest_address(&entry(32), &cbuf, &mut bus),
+        ssbo_guest_address(&entry(32), &cbuf, None, &mut bus),
         Err(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))
     );
 }

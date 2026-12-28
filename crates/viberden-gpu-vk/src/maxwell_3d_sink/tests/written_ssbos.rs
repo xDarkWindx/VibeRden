@@ -14,7 +14,7 @@ use viberden_types::{ByteLen, GpuVAddr};
 
 use super::super::compute_ssbos::tests::{GrowingBus, MIB, VA, binding};
 use super::super::dirty_records::PIECE_BYTES;
-use super::super::dirty_ssbo::ssbo_producer_id;
+use super::super::dirty_ssbo::{SpeculativeRead, ssbo_producer_id};
 use super::super::ssbo_cache::SsboContentCache;
 use super::super::ssbos::{
     FetchedDrawSsbos, SsboBytes, SsboRangeOwner, StageSsboAcc, WrittenSlice,
@@ -826,27 +826,13 @@ fn what_others_change_in_the_index_is_not_taken_for_a_change_from_here() {
     assert!(!follow(5, (6, 7)));
 }
 
-#[test]
-fn reading_one_piece_of_a_buffer_leaves_the_others_on_the_gpu() {
-    let policies = PolicySet::resolve(&[], Some("readback_eager=history"));
-    let far = COUNTERS_VA + 2 * PIECE_BYTES;
-    let mut bus = ResidentTestBus::new(0xF_0000_0000);
-    bus.inner.map_zero(COUNTERS_VA, 0x4_0000);
-    let cmd = counting_draw(&mut bus, &[COUNTERS_VA, far]);
-    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-        residency_mode: GpuResidencyMode::Resident,
-        policies: policies.effective,
-        validation: true,
-        ..VkMaxwell3dSinkConfig::default()
-    });
-    let handle = sink.land_handle();
-    sink.draw(&cmd, &mut bus).unwrap();
-    assert_eq!(handle.dirty_ssbo_count(), 1, "one buffer has both");
-
+/// Brings the piece of a buffer at `va` to memory, as a read of 4 bytes there does.
+fn read_piece(sink: &VkMaxwell3dSink, bus: &mut ResidentTestBus, va: u64) {
     let mut near = Vec::new();
-    bus.resolve_gpu_physical_ranges(GpuVAddr::new(COUNTERS_VA), ByteLen::new(4), &mut near)
+    bus.resolve_gpu_physical_ranges(GpuVAddr::new(va), ByteLen::new(4), &mut near)
         .unwrap();
-    let landed = handle
+    let landed = sink
+        .land_handle()
         .readback_overlapping_dirty_ssbos_exact("test", &near)
         .unwrap();
     landed
@@ -865,6 +851,26 @@ fn reading_one_piece_of_a_buffer_leaves_the_others_on_the_gpu() {
             Ok::<_, std::convert::Infallible>(())
         })
         .unwrap();
+}
+
+#[test]
+fn reading_one_piece_of_a_buffer_leaves_the_others_on_the_gpu() {
+    let policies = PolicySet::resolve(&[], Some("readback_eager=history"));
+    let far = COUNTERS_VA + 2 * PIECE_BYTES;
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(COUNTERS_VA, 0x4_0000);
+    let cmd = counting_draw(&mut bus, &[COUNTERS_VA, far]);
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        residency_mode: GpuResidencyMode::Resident,
+        policies: policies.effective,
+        validation: true,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    let handle = sink.land_handle();
+    sink.draw(&cmd, &mut bus).unwrap();
+    assert_eq!(handle.dirty_ssbo_count(), 1, "one buffer has both");
+
+    read_piece(&sink, &mut bus, COUNTERS_VA);
     assert_eq!(counter(&bus, COUNTERS_VA), VERTICES);
     assert_eq!(counter(&bus, far), 0, "nobody read it yet");
     assert_eq!(handle.dirty_ssbo_count(), 1);
@@ -896,6 +902,32 @@ fn reading_one_piece_of_a_buffer_leaves_the_others_on_the_gpu() {
     sink.flush_dirty_ssbos(&mut bus).unwrap();
     assert_eq!(counter(&bus, COUNTERS_VA), 7 + VERTICES);
     assert_eq!(counter(&bus, far), 2 * VERTICES);
+    assert_clean(sink);
+}
+
+#[test]
+fn what_is_read_just_in_case_does_not_come_back_early() {
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(COUNTERS_VA, 0x1000);
+    let cmd = counting_draw(&mut bus, &[COUNTERS_VA]);
+    let mut sink = sink_that_copies_early(true);
+    let is_usually_read = |sink: &VkMaxwell3dSink| {
+        let index = &sink.data.dirty_ssbos;
+        index.is_in_read_history(COUNTERS_VA / PIECE_BYTES)
+    };
+    sink.draw(&cmd, &mut bus).unwrap();
+    {
+        let _outer = SpeculativeRead::enter();
+        drop(SpeculativeRead::enter());
+        read_piece(&sink, &mut bus, COUNTERS_VA);
+    }
+    assert_eq!(counter(&bus, COUNTERS_VA), VERTICES);
+    assert!(!is_usually_read(&sink));
+
+    sink.draw(&cmd, &mut bus).unwrap();
+    read_piece(&sink, &mut bus, COUNTERS_VA);
+    assert_eq!(counter(&bus, COUNTERS_VA), 2 * VERTICES);
+    assert!(is_usually_read(&sink));
     assert_clean(sink);
 }
 

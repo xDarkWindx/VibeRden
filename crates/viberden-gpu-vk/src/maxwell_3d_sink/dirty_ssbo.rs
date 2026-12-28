@@ -333,6 +333,33 @@ thread_local! {
     /// Active `DataStage` write `op_seq` (`S`, `0` = inactive) on the current thread
     /// (`docs/architecture.md` §5.4 Rule 3). Overlays recorded while non-zero stamp `start_op = S`.
     static CURRENT_DATA_OP_SEQ: Cell<u64> = const { Cell::new(0) };
+    /// Whether this thread reads for a [`SpeculativeRead`].
+    static IS_SPECULATIVE_READ: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, what this thread reads of buffers that only the GPU has does not make
+/// `readback_eager=history` copy them back early: nobody knows whether the bytes are of any use.
+#[derive(Debug)]
+pub(super) struct SpeculativeRead {
+    was_one: bool,
+}
+
+impl SpeculativeRead {
+    #[must_use]
+    pub(super) fn enter() -> Self {
+        let was_one = IS_SPECULATIVE_READ.with(|c| c.replace(true));
+        Self { was_one }
+    }
+
+    pub(super) fn is_active() -> bool {
+        IS_SPECULATIVE_READ.with(Cell::get)
+    }
+}
+
+impl Drop for SpeculativeRead {
+    fn drop(&mut self) {
+        IS_SPECULATIVE_READ.with(|c| c.set(self.was_one));
+    }
 }
 
 /// RAII guard binding the current thread's `DataStage` small write `op_seq` (`S`) so overlays

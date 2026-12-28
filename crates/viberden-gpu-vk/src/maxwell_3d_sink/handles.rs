@@ -769,6 +769,9 @@ impl VkMaxwell3dLandHandle {
 
     /// `readback_eager=history` copies these pieces back early from now on.
     fn note_reads(&self, pieces: &[u64]) {
+        if super::dirty_ssbo::SpeculativeRead::is_active() {
+            return;
+        }
         for &piece in pieces {
             self.dirty_ssbos.record_read_history(piece);
         }

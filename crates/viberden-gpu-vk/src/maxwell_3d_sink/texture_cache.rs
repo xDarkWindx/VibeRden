@@ -12,7 +12,7 @@ use viberden_types::{
 };
 
 use super::bindless_heap::{BatchTexPrepare, PendingBatchTexDecode, WatchedHeapRange};
-use super::dirty_ssbo::DirtySsboIndex;
+use super::dirty_ssbo::{DirtySsboIndex, SpeculativeRead};
 use super::texture_watch::{TextureWatch, Watched};
 use super::tic::{
     MAX_CACHEABLE_TEXTURE_BYTES, TicDecodedData, compute_tic_cache_footprint, read_from_snapshot,
@@ -1433,6 +1433,13 @@ impl TextureDecodeCache {
         Some(entry.decoded.clone())
     }
 
+    /// To hold while the bytes of a slot of the bindless heap are read. A slot that keeps its texture
+    /// needs new bytes only now and then. If that counted as a read, the GPU's buffer there would come
+    /// to memory after each write from then on, for nobody.
+    pub(super) fn heap_read(&self) -> Option<SpeculativeRead> {
+        self.keeps_heap_textures.then(SpeculativeRead::enter)
+    }
+
     /// Watches the memory of a texture that is about to be read, unless `can_watch` is false or it
     /// changes too often.
     fn watch(
@@ -1618,6 +1625,7 @@ impl TextureDecodeCache {
         }
         let written = bus.region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint));
         let watch = self.watch(&key, tic, footprint, !force_no_fast_path, bus)?;
+        let _speculative = self.heap_read();
         let mut raw_guest = vec![0u8; len];
         if tic.is_sparse {
             bus.read_gpu_zero_unmapped(tic.address, &mut raw_guest)?;

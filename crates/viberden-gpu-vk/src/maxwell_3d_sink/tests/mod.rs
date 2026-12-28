@@ -110,6 +110,7 @@ fn build_shader_stream(header: [u8; 80], insns: &[u64]) -> Vec<u8> {
 struct SparseBus {
     mem: BTreeMap<u64, u8>,
     syncpoints: Vec<u32>,
+    speculative_reads: u32,
 }
 
 impl SparseBus {
@@ -141,6 +142,7 @@ impl SparseBus {
 
 impl GpuMemoryReader for SparseBus {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        self.speculative_reads += u32::from(super::dirty_ssbo::SpeculativeRead::is_active());
         let len = ByteLen::new(dst.len() as u64);
         for (i, slot) in dst.iter_mut().enumerate() {
             let addr = gpu_va.get().wrapping_add(i as u64);

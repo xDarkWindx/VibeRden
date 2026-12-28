@@ -1611,6 +1611,7 @@ pub(super) fn resolve_tic_texture(
     let decoded_res = if let Some(known) = known {
         Ok(known)
     } else if let Some(c) = cache {
+        let _speculative = speculative_heap.then(|| c.heap_read()).flatten();
         if let Some(sc) = scratch {
             c.get_or_decode_with_fast_path(&tic, header_words, bus, sc, overlaps_dirty_resident)
         } else {

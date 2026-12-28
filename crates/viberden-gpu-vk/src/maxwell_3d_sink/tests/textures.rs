@@ -2746,14 +2746,23 @@ fn a_heap_slot_keeps_its_texture_while_the_gpu_owes_a_buffer_there() {
 
     let (mut cache, mut bus) = scene(false);
     assert_eq!(batch(&mut cache, &mut bus, false), 9);
+    assert_eq!(resolved(&mut cache, &mut bus, true), 9);
     assert_eq!(known(&cache), 0);
+    assert_eq!(bus.speculative_reads, 0);
 
     let (mut cache, mut bus) = scene(true);
     assert_eq!(batch(&mut cache, &mut bus, false), 7);
     assert_eq!(resolved(&mut cache, &mut bus, true), 7);
     assert_eq!(known(&cache), 2);
     // The shader asks for this one, and there an image came to memory for it.
+    let slot_reads = bus.speculative_reads;
+    assert!(slot_reads > 0);
     assert_eq!(resolved(&mut cache, &mut bus, false), 9);
+    assert_eq!(bus.speculative_reads, slot_reads);
+    let _ = cache.dirty_ssbos.take_all();
+    bus.write_bytes(TEX, &[10; 64]);
+    assert_eq!(resolved(&mut cache, &mut bus, true), 10);
+    assert!(bus.speculative_reads > slot_reads);
     let (mut cache, mut bus) = scene(true);
     assert_eq!(batch(&mut cache, &mut bus, true), 9);
 

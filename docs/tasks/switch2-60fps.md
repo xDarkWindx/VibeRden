@@ -38,7 +38,8 @@ view (one picture each).
 **The writer of that buffer waited for the card in every frame.** Watching memory that a surface still owes is refused, so the
 new window became a copy outside the cache: its dispatch ran with a wait for the card, and the reader made the window again.
 Now the window is planned and watched again after the surface came to memory. The reader uses the writer's window in 700 of
-750 frames; in the other 50 the second try is refused too and the old path runs (why is not known). What is left there is the
+750 frames; in the other 50 the second try is refused too and the old path runs (why is not known; a third try after the last
+landing left 37 of them and gave 19.46 / 19.68 against 19.76 / 19.95 FPS, dropped). What is left there is the
 wait for the surface itself, ~3.4-4 ms of the Data stage per frame.
 
 **The 64-row limit is dead.** Cutting what is left of an old image into surfaces of 1 MiB read 23.45 / 23.11 against 19.81 /
@@ -198,8 +199,11 @@ waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The lengt
    Resolution on two runs came out 0.5 FPS ahead. Owed before promotion: tests that fail without it (plan `rest`
    leaves padding out, landing leaves the bytes after the last row alone, discard-by-cover), mutation, texture-side
    queries by rows (`textures.rs` `is_covered`, `resident_textures.rs` `converted`), review, architecture §7.4.
-3. **Pointer-table reads** in `locate_ssbo` (8 bytes at phys `0x172fb4940`, binding 1323) wait for an SSBO readback about
-   once per frame (0.3-0.8 ms). ~7 window misses per frame with no cover at VA `0x100000000`, `0x100001190`, `0x100001200`.
+3. **Pointer-table reads** in `locate_ssbo` (8 bytes at VA `0x1979e64940`, phys `0x172fb4940`, binding 1323) wait for an SSBO
+   readback once per frame (1.8 ms in the trace). **Not worth a design:** with the last known value and no wait at all
+   (`patches/tempexp-known-pointer.patch`, a ceiling, not a fix) 20.18 / 20.09 against 20.02 / 19.83 FPS, median frame 1.0 ms
+   shorter. The value was the same in 548 reads, but a program with 34 written buffers and no provable extent may write
+   there, so an exact way out would have to send the writer to the card earlier. ~7 window misses per frame with no cover at VA `0x100000000`, `0x100001190`, `0x100001200`.
 4. **Coherence gate**: one mutex for every guest slow-path access and every GPU-side memory operation; the Data stage
    alone waits 2.1 ms per frame on it.
 5. **Work repeated every frame** (not yet measured one by one): written SSBO pages protected and opened again
@@ -250,10 +254,15 @@ waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The lengt
      stream get into it (H).
    - Off with `exact` and `verify`: the CPU copy of the window would not see the late patch (H).
    - Tests first: a fault while the operation is on its way, and a landing in the Image stage before it.
-2. Finding 8, the pages opened on the first access.
-3. Constants: what a draw reads again although nothing wrote it. Vibeden skips a binding that is already resolved
+2. The coherence gate: the Data stage waits 4.7 ms per frame for it (`gate`, `b8abd169`). The longest holds are the Image
+   stage changing the owner of memory in a hand-over, `mark_image_producers_batch` 1.56 ms and `discard_image_producers_batch`
+   1.28 ms per frame, ~40 us each. Sampled: no page protection in them, only the ledger going over every page twice, once to
+   add the new owner and once to take the old one out. Idea, not built: one operation that puts the new owner in the place of
+   the old one for whole ranges, with the same state of the pages at the end.
+3. Finding 8, the pages opened on the first access.
+4. Constants: what a draw reads again although nothing wrote it. Vibeden skips a binding that is already resolved
    (`buffer_cache.h` `UpdateUniformBuffers`) and copies an inline write straight to its pool.
-4. Report pages (`prepare_zpass_report`), then the gate held 40-60 us by the image marks.
+5. Report pages (`prepare_zpass_report`).
 
 ## Not re-verified this round (from the earlier handoff)
 

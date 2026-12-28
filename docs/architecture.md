@@ -1437,8 +1437,8 @@ Cada volta à RAM do guest espera a GPU terminar tudo. Estes são os contratos q
   imagem desenhada, que então volta à RAM. **Depois** desse tamanho, acaba na última página antes de uma imagem
   desenhada. `WindowEnd` guarda por que ela acabou ali: uma janela cortada não serve a um buffer maior, e o motivo é
   conferido de novo quando o mapeamento muda. Se a placa devia bytes dali, eles voltam à RAM e a janela é planejada de
-  novo antes de entrar no cache; fora dele, quem escreve espera a GPU. Páginas que uma imagem tomou depois e que nenhuma ligação pediu ficam
-  de fora (`LeftOutPages`) até alguém pedir.
+  novo antes de entrar no cache; fora dele, quem escreve espera a GPU. Páginas que uma imagem tomou depois e que nenhuma
+  ligação pediu ficam de fora (`LeftOutPages`) até alguém pedir.
 - **Dona dos bytes, não das páginas.** Uma janela é dona exatamente do que o programa escreveu. O resto da página é
   da RAM e continua sendo conferido. A memória é avisada de cada byte novo (`mark_gpu_image_producer_ranges`), mesmo
   numa página que a janela já tinha; `advance_gpu_image_producer_work_seq` só serve para bytes já marcados. O que a

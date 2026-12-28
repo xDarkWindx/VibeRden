@@ -6470,13 +6470,19 @@ fn resolve_private_pipeline_cache_path(
 ) -> Option<PathBuf> {
     let (_, sd_key) = normalize_path_for_containment(sd_dir)?;
     let sd_hash = fnv1a_64_bytes(sd_key.to_string_lossy().as_bytes());
-    let candidate = host_cache_root
-        .join(format!("{sd_hash:016x}"))
-        .join("maxwell3d.vkcache");
+    let mut roots = guest_visible_roots.to_vec();
+    roots.push(sd_dir);
+    pipeline_cache_path_outside(&roots, host_cache_root, &format!("{sd_hash:016x}"))
+}
+
+/// The file in `folder` of `host_cache_root`, unless that is in a folder that the guest sees.
+fn pipeline_cache_path_outside(
+    guest_visible_roots: &[&Path],
+    host_cache_root: &Path,
+    folder: &str,
+) -> Option<PathBuf> {
+    let candidate = host_cache_root.join(folder).join("maxwell3d.vkcache");
     let (resolved_candidate, cand_key) = normalize_path_for_containment(&candidate)?;
-    if cand_key.starts_with(&sd_key) {
-        return None;
-    }
     for &root in guest_visible_roots {
         let (_, root_key) = normalize_path_for_containment(root)?;
         if cand_key.starts_with(&root_key) {
@@ -6574,11 +6580,6 @@ fn default_pipeline_cache_path(
     save_dir: Option<&Path>,
     nand_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    let sd = sd_dir?;
-    let host_root = match cache_dir {
-        Some(chosen) => chosen.to_path_buf(),
-        None => host_private_pipeline_cache_root()?,
-    };
     let mut guest_roots: Vec<&Path> = Vec::with_capacity(2);
     if let Some(save) = save_dir {
         guest_roots.push(save);
@@ -6586,7 +6587,16 @@ fn default_pipeline_cache_path(
     if let Some(nand) = nand_dir {
         guest_roots.push(nand);
     }
-    resolve_private_pipeline_cache_path(sd, &guest_roots, &host_root)
+    match (sd_dir, cache_dir) {
+        (Some(sd), Some(chosen)) => resolve_private_pipeline_cache_path(sd, &guest_roots, chosen),
+        (Some(sd), None) => {
+            let own = host_private_pipeline_cache_root()?;
+            resolve_private_pipeline_cache_path(sd, &guest_roots, &own)
+        }
+        (None, Some(chosen)) => pipeline_cache_path_outside(&guest_roots, chosen, "no-sd"),
+        // A run without an SD folder is one of a tool: it leaves nothing behind unasked.
+        (None, None) => None,
+    }
 }
 
 impl CliMaxwellGpuBackend {
@@ -28907,6 +28917,13 @@ mod tests {
         assert_ne!(pipelines, own);
         // Where the game can write is no place for what the emulator reads back.
         assert_eq!(path(&sd.join("cache")), None);
+        // The folder that was asked for also counts in a run without an SD folder.
+        let without_sd = |save: &std::path::Path| {
+            super::default_pipeline_cache_path(Some(&chosen), None, Some(save), None)
+        };
+        let path = without_sd(&tmp.0.join("saves")).unwrap();
+        assert!(path.ends_with("cache/no-sd/maxwell3d.vkcache"));
+        assert_eq!(without_sd(&chosen), None);
 
         let game = viberden_types::TitleId::new(0x0400_4860_24DE_C000);
         let kept = super::KeptShaders::open(Some(&pipelines), game);

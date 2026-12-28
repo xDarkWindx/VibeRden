@@ -332,7 +332,9 @@ keeps no core of the guest waiting in a call, and measured nothing to +0.2 FPS. 
 ## Next, in this order
 
 1. The buffer at `0x8102fef000` on the card: designs (a) and (b) of finding 1. Its bytes go image -> guest memory -> buffer
-   with a wait in each frame. The way back is gone (`b8abd169`), so what is left of the ~7 ms ceiling is ~4 ms.
+   with a wait in each frame. With the relaxed policies only ~1.5 ms is left (`4e49347b`: the wait for the worker in
+   `forget_leftovers`), and being tried against that is to trim the leftover in place, so that nothing has to be forgotten.
+   The design below is for the exact mode, where ~4 ms of the ~7 ms ceiling are left.
    **Design, not built** (second opinion asked and given on 2026-12-27; V = read in the code, H = hypothesis). The Data stage sends the
    Image stage an operation at its place in the stream: "fill these ranges of this window with what the surfaces owe there".
    It marks the window as the owner at once and does not wait. The Image stage moves the bytes on the card, or lands the
@@ -363,6 +365,12 @@ keeps no core of the guest waiting in a call, and measured nothing to +0.2 FPS. 
 4. Constants: the writes are done (finding 4). Left: what a draw reads again although nothing wrote it. Vibeden skips a binding that is already resolved
    (`buffer_cache.h` `UpdateUniformBuffers`) and copies an inline write straight to its pool.
 5. Report pages (`prepare_zpass_report`).
+6. Draws that skip what is kept of a prepared draw. `prepare_draw_with_state_epoch` leaves out both `draw_preambles` and
+   `draw_shaders_cache` for a draw with a mesh, tessellation or geometry program (`has_opt_stages`, read in `exact_draw.rs`). In a
+   trace taken with the relaxed policies (52 ms frames), 549 of 872 `DrawBase` per frame go the long way and 374 look their
+   programs up again; `DrawBase` itself is 5.7 ms and the lookup 0.6. That these 374 are the mesh draws is a hypothesis: count
+   them by kind first. A kept entry for a mesh draw also has to check its primitive header, which is in guest memory.
+   In the same trace: `CounterReport` 3.8 ms, more than half of it in the slowest 5%, and `ComputeMethod/reg_written` 2.6 ms.
 
 Where the Data stage's frame goes (trace of `b8abd169`, 55 ms frames): idle 7.9 ms, of which 5.2 with the `Front` idle too,
 because the guest has handed nothing over yet; waits inside operations ~11 ms (gate 4.7, the surface landing 3.6, the pointer

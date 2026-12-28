@@ -381,7 +381,12 @@ because the guest has handed nothing over yet; waits inside operations ~11 ms (g
 - **Video memory: about twice what Vibeden uses in the same scene** (reported by the user on 2026-12-28, read in the Task
   Manager on both, so it is not our overlay; not measured by us yet). To do: write the device-local use to `[Stop]`, split it
   by owner (images that stay on the card, their CPU copies, buffer windows, staging, descriptor heap) and compare each with
-  what Vibeden keeps for the same thing.
+  what Vibeden keeps for the same thing. `[Stop] shader_cache:` has the total since `92c2426b` (`vram_mib`).
+  **A limit to play as a card of 6 or 8 GB** (asked for by the user): Vibeden has `EDEN_SIMULATE_VRAM_MIB`
+  (`vulkan_device.cpp`), which cuts the size of the card, the budget that the system reports and what the allocator may take.
+  Here: an option of the run and a row in the settings that go into `sum_device_local_vram_bytes` and
+  `sum_device_local_vram_budget` (`context.rs`), from which `cache_budget.rs` takes the limit of each cache, and an
+  allocation beyond it that fails as on the small card. The log says that the limit is on.
 
 ## Not re-verified this round (from the earlier handoff)
 

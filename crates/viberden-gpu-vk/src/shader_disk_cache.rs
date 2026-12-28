@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 
-use viberden_shader::{ShaderCacheKey, TRANSLATOR_SOURCES, TranslateResult};
+use viberden_shader::{
+    ShaderCacheKey, TRANSLATOR_SOURCES, TranslateResult, validate_spirv_structure,
+};
 
 use crate::maxwell_3d::fnv1a_64;
 
@@ -213,13 +215,15 @@ fn record_of(key: &ShaderCacheKey, bytecode: &[u8], shader: &TranslateResult) ->
     (len <= MAX_RECORD_BYTES).then_some(record)
 }
 
-/// The shader in the bytes after the head of a record, if it is the one of `bytecode`.
+/// The shader in the bytes after the head of a record, if it is the one of `bytecode`. Its SPIR-V is
+/// validated like that of a new one: the driver trusts what it gets, and anybody can edit a file.
 fn shader_of(body: &[u8], bytecode: &[u8]) -> Option<TranslateResult> {
     let (len, rest) = body.split_first_chunk()?;
     let (kept, shader) = rest.split_at_checked(usize::try_from(u32::from_le_bytes(*len)).ok()?)?;
     (kept == bytecode)
         .then(|| TranslateResult::from_saved(shader))
         .flatten()
+        .filter(|shader| validate_spirv_structure(&shader.spirv).is_ok())
 }
 
 /// Writes the record at the end of the file, whole or not at all. `false`: the file is full.
@@ -302,9 +306,20 @@ mod tests {
             cache_key: key(number),
             stage: ShaderStage::Vertex,
             resources: ResourceInfo::default(),
-            spirv: vec![number; 100],
+            spirv: module(number),
             stats: TranslateStats::default(),
         }
+    }
+
+    /// The least that is a module, by the generator `number`, and what `OpNop` it takes to be longer
+    /// than all the rest of a record.
+    fn module(number: u32) -> Vec<u32> {
+        let mut words = vec![0x0723_0203, 0x0001_0300, number, 2, 0];
+        words.extend([0x0002_0011, 1]); // OpCapability Shader
+        words.extend([0x0003_000E, 0, 1]); // OpMemoryModel Logical GLSL450
+        words.extend([0x0005_000F, 5, 1, 0x6E69_616D, 0]); // OpEntryPoint GLCompute %1 "main"
+        words.resize(100, 0x0001_0000);
+        words
     }
 
     fn key(number: u32) -> ShaderCacheKey {
@@ -425,6 +440,19 @@ mod tests {
         let cache = open(&path);
         assert_eq!(loaded(&cache, 1), Some(shader(1)));
         assert_eq!(cache.stats().broken, 0);
+    }
+
+    #[test]
+    fn spirv_that_is_not_valid_does_not_come_back() {
+        let path = file_of("invalid");
+        let mut invalid = shader(1);
+        invalid.spirv.push(0);
+        let cache = open(&path);
+        cache.add(key(1), &code(1), &invalid);
+        drop(cache);
+        let cache = open(&path);
+        assert_eq!(loaded(&cache, 1), None);
+        assert_eq!(cache.stats().broken, 1);
     }
 
     #[test]

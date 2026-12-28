@@ -93,8 +93,25 @@ pub(crate) const fn has_content_epoch_headroom(current: ContentEpoch, required: 
 /// An image that the GPU writes: `(image_handle, phys_ranges, bump_epochs_if_unchanged)`.
 pub type ImageProducerMark<'a> = (ImageHandle, &'a [(GuestPAddr, ByteLen)], bool);
 
+/// An image producer whose owned byte ranges are trimmed: `(image_handle, cut_phys_ranges)`.
+pub type ImageProducerTrim<'a> = (ImageHandle, &'a [(GuestPAddr, ByteLen)]);
+
 /// What [`HostMemory::mark_image_producers_batch`] checked of a mark before it changes anything.
 type PreparedImageMark = (ProducerOwner, Vec<(u64, u64)>, bool, bool);
+
+fn collect_transition_pages(
+    batch: &viberden_memory_model::ProtectionBatch,
+    guest_per_host: u64,
+    out: &mut Vec<PageIndex>,
+) {
+    for tr in batch.transitions() {
+        let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
+        let count = tr.host_page_count.saturating_mul(guest_per_host);
+        for idx in p0..p0.saturating_add(count) {
+            out.push(PageIndex::new(idx));
+        }
+    }
+}
 
 /// A batch of inline writes with more bytes than this takes the coherence gate.
 const MAX_UNGATED_BYTES: usize = 64 * 1024;
@@ -2773,18 +2790,41 @@ impl<T, L> HostMemory<T, L> {
         fence_seq: GpuFenceSeq,
         work_seq: WorkSeq,
     ) -> Result<(), HostMemoryError> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let Some(_admission) = self.admission.try_enter() else {
-            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
-            return Err(HostMemoryError::SessionClosing);
-        };
-        if work_seq == WorkSeq::ZERO {
-            return Err(PageLedgerError::InvalidWritePos.into());
-        }
-        let mut prepared: Vec<PreparedImageMark> = Vec::with_capacity(items.len());
-        for &(image_handle, ranges, bump_if_unchanged) in items {
+        self.mark_and_trim_image_producers_batch(items, &[], &[], fence_seq, work_seq)
+    }
+
+    /// Trims overwritten physical byte ranges from multiple GPU image producers under one
+    /// coherence gate lock and one shared fastmem protection sync.
+    pub fn trim_image_producers_batch(
+        &self,
+        trims: &[ImageProducerTrim<'_>],
+    ) -> Result<(), HostMemoryError> {
+        self.mark_and_trim_image_producers_batch(
+            &[],
+            trims,
+            &[],
+            GpuFenceSeq::new(0),
+            WorkSeq::ZERO,
+        )
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal helper returning validated marks and trims for mark_and_trim_image_producers_batch"
+    )]
+    fn prepare_image_marks_and_trims<'a>(
+        &self,
+        marks: &[ImageProducerMark<'_>],
+        trims: &[ImageProducerTrim<'a>],
+    ) -> Result<
+        (
+            Vec<PreparedImageMark>,
+            Vec<(ProducerOwner, &'a [(GuestPAddr, ByteLen)])>,
+        ),
+        HostMemoryError,
+    > {
+        let mut prepared_marks: Vec<PreparedImageMark> = Vec::with_capacity(marks.len());
+        for &(image_handle, ranges, bump_if_unchanged) in marks {
             let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
             for &(paddr, len) in ranges {
                 if len.is_zero() {
@@ -2807,14 +2847,60 @@ impl<T, L> HostMemory<T, L> {
                 }
                 joined
             });
-            prepared.push((
+            prepared_marks.push((
                 ProducerOwner::Image(image_handle),
                 merged,
                 bump_if_unchanged,
                 false,
             ));
         }
-        if prepared.is_empty() {
+        let mut validated_trims: Vec<(ProducerOwner, &'a [(GuestPAddr, ByteLen)])> =
+            Vec::with_capacity(trims.len());
+        for &(image_handle, ranges) in trims {
+            let mut any_non_zero = false;
+            for &(paddr, len) in ranges {
+                if len.is_zero() {
+                    continue;
+                }
+                let _ = self.device_memory.validate_physical_range(paddr, len)?;
+                let _ = page_span_for_range(paddr, len)
+                    .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
+                any_non_zero = true;
+            }
+            if any_non_zero {
+                validated_trims.push((ProducerOwner::Image(image_handle), ranges));
+            }
+        }
+        Ok((prepared_marks, validated_trims))
+    }
+
+    /// Atomically marks new GPU image producers, trims partially overwritten producers, and
+    /// discards fully overwritten producers under one coherence gate lock and at most one
+    /// shared fastmem protection sync.
+    ///
+    /// `marks` run before `trims` and `discards` so overlapping pages stay `NoAccess` throughout
+    /// the ownership handoff without bouncing host protections.
+    pub fn mark_and_trim_image_producers_batch(
+        &self,
+        marks: &[ImageProducerMark<'_>],
+        trims: &[ImageProducerTrim<'_>],
+        discards: &[ImageHandle],
+        fence_seq: GpuFenceSeq,
+        work_seq: WorkSeq,
+    ) -> Result<(), HostMemoryError> {
+        if marks.is_empty() && trims.is_empty() && discards.is_empty() {
+            return Ok(());
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        if !marks.is_empty() && work_seq == WorkSeq::ZERO {
+            return Err(PageLedgerError::InvalidWritePos.into());
+        }
+        let (mut prepared_marks, validated_trims) =
+            self.prepare_image_marks_and_trims(marks, trims)?;
+        if prepared_marks.is_empty() && validated_trims.is_empty() && discards.is_empty() {
             return Ok(());
         }
 
@@ -2824,7 +2910,7 @@ impl<T, L> HostMemory<T, L> {
         let mut any_epoch_bump = false;
         let mut batch_err: Option<HostMemoryError> = None;
 
-        for (owner, merged, bump_if_unchanged, needs_bump) in &mut prepared {
+        for (owner, merged, bump_if_unchanged, needs_bump) in &mut prepared_marks {
             let stamps_before = state.ledger.armed_invalidation_epoch();
             let item_pages_before = changed_pages.len();
             for &(start, end) in merged.iter() {
@@ -2836,13 +2922,7 @@ impl<T, L> HostMemory<T, L> {
                     fence_seq,
                 ) {
                     Ok(batch) => {
-                        for tr in batch.transitions() {
-                            let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
-                            let count = tr.host_page_count.saturating_mul(guest_per_host);
-                            for idx in p0..p0.saturating_add(count) {
-                                changed_pages.push(PageIndex::new(idx));
-                            }
-                        }
+                        collect_transition_pages(&batch, guest_per_host, &mut changed_pages);
                     }
                     Err(err) => {
                         batch_err = Some(err.into());
@@ -2858,6 +2938,27 @@ impl<T, L> HostMemory<T, L> {
             }
             if batch_err.is_some() {
                 break;
+            }
+        }
+        if batch_err.is_none() {
+            for &(owner, ranges) in &validated_trims {
+                let outcome = state.ledger.trim_producer_owner_ranges(owner, ranges);
+                collect_transition_pages(
+                    &outcome.protection_batch,
+                    guest_per_host,
+                    &mut changed_pages,
+                );
+            }
+            for &image_handle in discards {
+                let outcome = state.ledger.discard_producer_owner_for_recovery(
+                    ProducerOwner::Image(image_handle),
+                    ProducerDiscardReason::PolicyEvictionRecovery,
+                );
+                collect_transition_pages(
+                    &outcome.protection_batch,
+                    guest_per_host,
+                    &mut changed_pages,
+                );
             }
         }
         let mut sync_err: Option<HostMemoryError> = None;
@@ -2883,7 +2984,7 @@ impl<T, L> HostMemory<T, L> {
         // Bump region and global epochs AFTER protection sync so ordering matches
         // `mark_image_producer_physical_ranges_inner`.
         if any_epoch_bump && (sync_err.is_none() || batch_err.is_some()) {
-            for (_, merged, _, needs_bump) in &prepared {
+            for (_, merged, _, needs_bump) in &prepared_marks {
                 if *needs_bump {
                     for &(start, end) in merged {
                         self.bump_region_write_epochs(
@@ -7712,5 +7813,132 @@ mod tests {
         assert!(counters.ungated_inline_write_batches > 0);
         assert!(counters.gated_inline_write_batches > 0);
         assert_eq!(host.settled_write_epoch(), host.begun_write_epoch());
+    }
+
+    #[test]
+    fn mark_and_trim_image_producers_batch_hands_off_atomically_without_protection_churn() {
+        let host_page = probe_host_page_size().unwrap();
+        let gran = probe_allocation_granularity().unwrap().max(host_page.get());
+        let dram = gran.max(host_page.get().saturating_mul(8));
+        let (memory, arena) =
+            DeviceMemory::new_shared_with_fastmem(ByteLen::new(dram), host_page, 24).unwrap();
+        let config = config_of(dram, host_page);
+        let host = HostMemory::with_fastmem(
+            config,
+            memory,
+            FlatGuestMap::new(),
+            NoopProducerLander,
+            Arc::clone(&arena),
+        )
+        .unwrap();
+
+        let pages_per_gran = gran.checked_div(GUEST_PAGE_SIZE).unwrap_or(1);
+        let guest_vaddr = GuestVAddr::new(0);
+        let phys_base = GuestPAddr::new(0);
+        let map_len = ByteLen::new(gran);
+        host.apply_va_backing_change(
+            &[(phys_base, map_len)],
+            &[VaBackingUpdate {
+                va_start: guest_vaddr,
+                len: map_len,
+                mapping: Some((phys_base, GuestPagePerms::READ_WRITE)),
+            }],
+            MappingEpoch::new(1),
+            |t| {
+                t.prepare_map_pages(
+                    guest_vaddr,
+                    phys_base,
+                    pages_per_gran,
+                    GuestPagePerms::READ_WRITE,
+                )
+            },
+            |_t, prepared| {
+                let _ = prepared.commit();
+            },
+        )
+        .unwrap();
+
+        let img_a = ImageHandle::from_raw_parts(10, 1).unwrap();
+        let img_b = ImageHandle::from_raw_parts(11, 1).unwrap();
+        let img_c = ImageHandle::from_raw_parts(12, 1).unwrap();
+
+        // Mark C on [page 0, page 1) and A on [page 1, page 3).
+        let range_c = [(page(0), PAGE)];
+        let range_a = [(page(1), ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2)))];
+        host.mark_image_producers_batch(
+            &[(img_c, &range_c, true), (img_a, &range_a, true)],
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+        arena
+            .write_committed(GUEST_PAGE_SIZE.saturating_mul(2), &[0x11; 4])
+            .unwrap_err();
+
+        let updates_before = host.fastmem_protection_updates.load(Ordering::Relaxed);
+
+        // Atomic handoff: B overwrites [page 0, page 2), A is trimmed by [page 1, page 2), C is discarded.
+        let range_b = [(page(0), ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2)))];
+        let trim_a = [(page(1), PAGE)];
+        host.mark_and_trim_image_producers_batch(
+            &[(img_b, &range_b, true)],
+            &[(img_a, &trim_a)],
+            &[img_c],
+            GpuFenceSeq::new(2),
+            WorkSeq::new(2),
+        )
+        .unwrap();
+
+        // Pages 0..2 stayed NoAccess throughout the atomic handoff: zero protection updates.
+        assert_eq!(
+            host.fastmem_protection_updates.load(Ordering::Relaxed),
+            updates_before
+        );
+        let states = host
+            .with_ledger_mut(|ledger| {
+                [
+                    ledger
+                        .page_snapshot(PageIndex::new(0))
+                        .unwrap()
+                        .protection_state,
+                    ledger
+                        .page_snapshot(PageIndex::new(1))
+                        .unwrap()
+                        .protection_state,
+                    ledger
+                        .page_snapshot(PageIndex::new(2))
+                        .unwrap()
+                        .protection_state,
+                ]
+            })
+            .unwrap();
+        assert_eq!(
+            states,
+            [
+                PageProtectionState::Producer,
+                PageProtectionState::Producer,
+                PageProtectionState::Producer,
+            ]
+        );
+
+        // Now trim A's remaining untouched page 2 with no replacement producer -> returns to Untracked
+        // and syncs the host protection transition.
+        let updates_before_release = host.fastmem_protection_updates.load(Ordering::Relaxed);
+        let range_p2 = [(page(2), PAGE)];
+        host.trim_image_producers_batch(&[(img_a, &range_p2)])
+            .unwrap();
+        assert!(host.fastmem_protection_updates.load(Ordering::Relaxed) > updates_before_release);
+        arena
+            .write_committed(GUEST_PAGE_SIZE.saturating_mul(2), &[0x5A; 4])
+            .unwrap();
+        let p2_state = host
+            .with_ledger_mut(|ledger| {
+                ledger
+                    .page_snapshot(PageIndex::new(2))
+                    .unwrap()
+                    .protection_state
+            })
+            .unwrap();
+        assert_eq!(p2_state, PageProtectionState::Untracked);
     }
 }

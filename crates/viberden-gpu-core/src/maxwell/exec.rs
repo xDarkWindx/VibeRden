@@ -346,6 +346,9 @@ pub trait GpuMemoryReader {
 /// An image that the GPU writes: `(image_id, phys_ranges, bump_epochs_if_unchanged)`.
 pub type ImageProducerMark<'a> = (u64, &'a [(u64, u64)], bool);
 
+/// An image producer whose owned byte ranges are trimmed: `(image_id, cut_phys_ranges)`.
+pub type ImageProducerTrim<'a> = (u64, &'a [(u64, u64)]);
+
 /// Synchronous GPU virtual memory and Host1x syncpoint bus used by [`MaxwellChannelExecutor`].
 pub trait GpuMemoryBus: GpuMemoryReader {
     /// Writes `src` bytes starting at `gpu_va`.
@@ -841,6 +844,35 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     fn discard_gpu_image_producers_batch(&mut self, image_ids: &[u64]) -> Result<(), GpuExecError> {
         for &image_id in image_ids {
             self.discard_gpu_image_producer(image_id)?;
+        }
+        Ok(())
+    }
+
+    /// Trims overwritten physical byte ranges from multiple unlanded GPU image producers.
+    fn trim_gpu_image_producers_batch(
+        &mut self,
+        _trims: &[ImageProducerTrim<'_>],
+    ) -> Result<(), GpuExecError> {
+        Ok(())
+    }
+
+    /// Atomically marks new GPU image producers, trims partially overwritten producers, and
+    /// discards fully overwritten producers under one coherence gate lock.
+    fn mark_and_trim_gpu_image_producers_batch(
+        &mut self,
+        marks: &[ImageProducerMark<'_>],
+        trims: &[ImageProducerTrim<'_>],
+        discards: &[u64],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        if !marks.is_empty() {
+            self.mark_gpu_image_producers_batch(marks, work_seq)?;
+        }
+        if !trims.is_empty() {
+            self.trim_gpu_image_producers_batch(trims)?;
+        }
+        if !discards.is_empty() {
+            self.discard_gpu_image_producers_batch(discards)?;
         }
         Ok(())
     }
@@ -13964,5 +13996,68 @@ mod tests {
             front.front_compute_turing_mme.data_ram().get(5).copied(),
             back_snap.data_ram.get(5).copied()
         );
+    }
+
+    #[test]
+    fn mark_and_trim_default_batch_dispatches_only_non_empty_slices() {
+        #[derive(Default)]
+        struct RecordingBatchBus {
+            marks: usize,
+            trims: usize,
+            discards: usize,
+        }
+        impl GpuMemoryReader for RecordingBatchBus {
+            fn read_gpu(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for RecordingBatchBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _syncpoint_id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn mark_gpu_image_producers_batch(
+                &mut self,
+                _items: &[super::ImageProducerMark<'_>],
+                _work_seq: WorkSeq,
+            ) -> Result<(), GpuExecError> {
+                self.marks += 1;
+                Ok(())
+            }
+            fn trim_gpu_image_producers_batch(
+                &mut self,
+                _trims: &[super::ImageProducerTrim<'_>],
+            ) -> Result<(), GpuExecError> {
+                self.trims += 1;
+                Ok(())
+            }
+            fn discard_gpu_image_producers_batch(
+                &mut self,
+                _image_ids: &[u64],
+            ) -> Result<(), GpuExecError> {
+                self.discards += 1;
+                Ok(())
+            }
+        }
+
+        let mut bus = RecordingBatchBus::default();
+        let ranges = [(0x1000_u64, 0x1000_u64)];
+        bus.mark_and_trim_gpu_image_producers_batch(&[], &[], &[], WorkSeq::new(1))
+            .unwrap();
+        assert_eq!((bus.marks, bus.trims, bus.discards), (0, 0, 0));
+
+        bus.mark_and_trim_gpu_image_producers_batch(
+            &[(1, &ranges, true)],
+            &[(2, &ranges)],
+            &[3],
+            WorkSeq::new(2),
+        )
+        .unwrap();
+        assert_eq!((bus.marks, bus.trims, bus.discards), (1, 1, 1));
     }
 }

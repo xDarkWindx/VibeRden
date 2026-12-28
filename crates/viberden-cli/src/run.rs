@@ -9226,6 +9226,48 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         Ok(())
     }
 
+    /// Reads the words of a render condition at `pa`. One that `ImageStage` still has to write is
+    /// taken from the release that writes it: waiting for that would make every condition wait for
+    /// the draws before it. `false`, with nothing read, when only `ImageStage` can tell.
+    fn read_condition_words(&mut self, pa: u64, dst: &mut [u8]) -> Result<bool, GpuExecError> {
+        let consumed = self.images_op_progress.consumed_seq();
+        let (words, rest) = dst.as_chunks_mut::<4>();
+        if !rest.is_empty() {
+            return Ok(false);
+        }
+        let places = || (0_u64..).step_by(4).map(|offset| pa.saturating_add(offset));
+        let mut known = false;
+        for (_, at) in words.iter().zip(places()) {
+            match self.image_writes.word_in_flight(at, consumed) {
+                viberden_gpu_vk::WordInFlight::InMemory => {}
+                viberden_gpu_vk::WordInFlight::Known(_) => known = true,
+                viberden_gpu_vk::WordInFlight::Unknown => return Ok(false),
+            }
+        }
+        if !known {
+            return Ok(false);
+        }
+        for (word, at) in words.iter_mut().zip(places()) {
+            if let viberden_gpu_vk::WordInFlight::Known(value) =
+                self.image_writes.word_in_flight(at, consumed)
+            {
+                *word = value.to_le_bytes();
+                continue;
+            }
+            self.ensure_read_ready_for_phys(&[(at, 4)])?;
+            let Some(primary) = self.inner.guards.first() else {
+                return Ok(false);
+            };
+            if primary
+                .read_physical_bytes(GuestPAddr::new(at), word)
+                .is_err()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn ensure_read_ready_for_phys(
         &mut self,
         phys_ranges: &[(u64, u64)],
@@ -9491,6 +9533,11 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 .first()
                 .map(|p| p.host().translator().invalidation_epoch());
             if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len_bl) {
+                if self.inner.scratch.borrow().exec_op_tag == "rc"
+                    && self.read_condition_words(pa, dst)?
+                {
+                    return Ok(());
+                }
                 let single = [(pa, len_bl.get())];
                 self.ensure_read_ready_for_phys(&single)?;
                 if let Some(primary) = self.inner.guards.first()
@@ -11868,6 +11915,16 @@ impl AsyncGpuPipelineBackend {
                                                             len,
                                                             &bus,
                                                         );
+                                                        if let Some(pa) =
+                                                            bus.resolve_single_span_phys(addr, len)
+                                                        {
+                                                            image_writes_arc.note_known_word(
+                                                                op_seq,
+                                                                pa,
+                                                                payload,
+                                                                prog_ref.consumed_seq(),
+                                                            );
+                                                        }
                                                         if let Err(err) = batch_tx_cell
                                                             .borrow_mut()
                                                             .push(BatchedImageOp::SemaphoreRelease {

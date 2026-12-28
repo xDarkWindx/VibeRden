@@ -814,6 +814,27 @@ pub struct SharedImageWrites {
     max_pa: AtomicU64,
     bloom: [AtomicU64; PHYS_MASK_WORDS],
     inner: Mutex<ImageWritesInFlight>,
+    /// The writes among them whose bytes are known, in the order of the stream.
+    known: Mutex<VecDeque<KnownWrite>>,
+}
+
+/// A write of a small value that `ImageStage` still has to do.
+#[derive(Debug, Clone, Copy)]
+struct KnownWrite {
+    op_seq: u64,
+    pa: u64,
+    value: u32,
+}
+
+/// Where the bytes of a word are, for a reader ahead of `ImageStage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordInFlight {
+    /// In guest memory: nothing in flight writes it.
+    InMemory,
+    /// The last write in flight puts this value there.
+    Known(u32),
+    /// Only `ImageStage` knows, once it did the write.
+    Unknown,
 }
 
 impl Default for SharedImageWrites {
@@ -838,7 +859,35 @@ impl SharedImageWrites {
                 AtomicU64::new(0),
             ],
             inner: Mutex::new(ImageWritesInFlight::new()),
+            known: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Adds the value that the write `op_seq`, entered with its range, puts in the word at `pa`.
+    pub fn note_known_word(&self, op_seq: u64, pa: u64, value: u32, images_seq: u64) {
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        while known
+            .front()
+            .is_some_and(|write| write.op_seq <= images_seq)
+        {
+            let _ = known.pop_front();
+        }
+        known.push_back(KnownWrite { op_seq, pa, value });
+    }
+
+    /// What a reader of the word at `pa` must do while writes after `images_seq` are in flight.
+    #[must_use]
+    pub fn word_in_flight(&self, pa: u64, images_seq: u64) -> WordInFlight {
+        let Some(last) = self.overlap_op_seq(&[(pa, 4)], images_seq) else {
+            return WordInFlight::InMemory;
+        };
+        let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        let write = known.iter().rev().find(|write| write.op_seq <= last);
+        write
+            .filter(|write| write.op_seq == last && write.pa == pa)
+            .map_or(WordInFlight::Unknown, |write| {
+                WordInFlight::Known(write.value)
+            })
     }
 
     fn publish_from(&self, inner: &ImageWritesInFlight) {

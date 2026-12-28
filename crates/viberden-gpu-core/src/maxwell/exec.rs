@@ -4709,8 +4709,14 @@ impl MaxwellBackExecutor {
                 bus.note_exec_op_tag("rc");
                 let t_rc = self.timing_enabled.then(std::time::Instant::now);
                 let mut reports = [0_u8; RENDER_REPORT_BYTES];
-                if let Some(read) = reports.get_mut(..test.byte_len()) {
-                    bus.read_gpu(addr, read)?;
+                // The timestamp between the values may be on its way, and nothing looks at it.
+                if let Some((first, rest)) = reports.split_first_chunk_mut::<8>() {
+                    bus.read_gpu(addr, first)?;
+                    if test.byte_len() > 8
+                        && let Some(second) = rest.last_chunk_mut::<8>()
+                    {
+                        bus.read_gpu(GpuVAddr::new(addr.get().wrapping_add(16)), second)?;
+                    }
                 }
                 self.render_condition = test.paints(&reports);
                 stats.render_conditions = stats.render_conditions.saturating_add(1);

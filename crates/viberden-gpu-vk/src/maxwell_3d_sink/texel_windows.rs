@@ -3,18 +3,19 @@
 //! Unreal Engine games fill such buffers in compute programs and read them in the next ones. Going
 //! through guest memory, each of those would wait for the GPU to finish everything it has to do.
 
-use viberden_gpu_core::KeplerComputeDispatchSnapshot;
 use viberden_gpu_core::maxwell::GpuMemoryBus;
+use viberden_gpu_core::{GpuVAddrRange, KeplerComputeDispatchSnapshot};
 use viberden_hw_spec::maxwell::{TicDescriptor, TicHeaderVersion};
 use viberden_shader::ir::{StorageImageBinding, StorageImageDim, read_handle};
 use viberden_shader::{MAX_SSBO_BIND_RANGE, ShaderStage};
+use viberden_types::{ByteLen, GpuVAddr};
 
 use super::compute_ssbos::BufferTexels;
 use super::dirty_ssbo::DirtySsboIndex;
-use super::tic::tic_format_info;
+use super::tic::{decode_tic_metadata_with_format, tic_format_info};
 use crate::kepler_compute_sink::{
     ComputeDeviceLimits, FetchedComputeSsbos, read_pool_descriptor_words, read_u32_from_cbufs,
-    storage_image_view_format,
+    resolve_storage_image_slice_layout, storage_image_view_format, validate_storage_image_tic_view,
 };
 use crate::maxwell_3d::{TexelWindow, map_tic_format_to_vk};
 use crate::resident_surfaces::DirtySurfaceIndex;
@@ -66,6 +67,52 @@ pub(super) fn buffer_images<C: AsRef<[u8]>>(
             })
         })
         .collect()
+}
+
+/// The guest memory of the images that a dispatch writes, without those `in_buffers`. `None` when
+/// that of one of them cannot be told.
+pub(super) fn written_images<C: AsRef<[u8]>>(
+    images: &[StorageImageBinding],
+    in_buffers: &[u32],
+    cbufs: &[(ShaderStage, u32, C)],
+    snapshot: &KeplerComputeDispatchSnapshot,
+    limits: &ComputeDeviceLimits,
+    bus: &mut dyn GpuMemoryBus,
+) -> Option<Vec<GpuVAddrRange>> {
+    let mut written = Vec::new();
+    let elsewhere = images
+        .iter()
+        .filter(|img| img.writable && !in_buffers.contains(&img.binding));
+    for img in elsewhere {
+        let slot = img.handle.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
+        let handle = read_handle(img.handle.cbuf_byte_offset, |offset| {
+            read_u32_from_cbufs(cbufs, slot, offset)
+        });
+        let pool = snapshot.tex_header_pool;
+        let index = handle.ok()? & 0x000F_FFFF;
+        let words = read_pool_descriptor_words(pool.address, pool.limit, index, bus).ok()?;
+        if TicDescriptor::is_null_header(&words) {
+            continue;
+        }
+        let mut tic = TicDescriptor::decode(words).ok()?;
+        let extended = limits.storage_image_extended_formats;
+        if img.dim == StorageImageDim::Buffer1D {
+            let format = map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb).ok()?;
+            let (_, texel_bytes) = storage_image_view_format(img.format, format, extended).ok()?;
+            let (address, len) = memory_of(&tic, texel_bytes)?;
+            written.push(GpuVAddrRange::new(GpuVAddr::new(address), ByteLen::new(len)).ok()?);
+            continue;
+        }
+        // A storage image is one level of its texture.
+        tic.res_max_mip_level = tic.res_min_mip_level.min(tic.max_mip_level);
+        let texture = decode_tic_metadata_with_format(&tic).ok()?;
+        validate_storage_image_tic_view(img.dim, &tic, &texture).ok()?;
+        let (_, texel_bytes) =
+            storage_image_view_format(img.format, texture.vk_format, extended).ok()?;
+        let level = resolve_storage_image_slice_layout(img.dim, &tic, &texture, texel_bytes);
+        written.append(&mut level.ok()?.slice_ranges);
+    }
+    Some(written)
 }
 
 /// Which of `texels` are in buffers that the GPU keeps, by binding. `None` when one of them shares

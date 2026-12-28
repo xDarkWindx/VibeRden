@@ -116,7 +116,7 @@ pub use handles::{
     ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
 use image_stage::ImageStage;
-pub use image_writes::{ImageWritesInFlight, SharedImageWrites};
+pub use image_writes::{ImageWritesInFlight, SharedImageWrites, WordInFlight};
 use known_pointers::KnownPointers;
 pub(crate) use landings::{BufferLandings, ImageLandings};
 use mesh_programs::MeshProgramCache;

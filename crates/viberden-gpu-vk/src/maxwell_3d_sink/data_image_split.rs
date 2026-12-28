@@ -56,6 +56,7 @@ use super::surface_io::{
     rt_pixel_width_and_format,
 };
 use super::target_layers::DrawnLayers;
+use super::texel_windows::written_images;
 use super::undo_journal::UndoJournal;
 use super::worker::{ActiveSessionKey, CbufData, ResidentDrawInputs, WorkerMsg, ZPassMsg};
 use super::written_ssbos::WrittenRange;
@@ -1139,7 +1140,7 @@ impl SplitDataStage {
             .iter()
             .any(|si| si.writable)
         {
-            self.image_writes.insert_unknown(op_seq);
+            self.note_written_images(&prepared, snapshot, bus);
         }
         Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
         Ok(ImageOp(ImageOpInner::ResidentCompute(Box::new(
@@ -1149,6 +1150,43 @@ impl SplitDataStage {
                 snapshot: Box::new(*snapshot),
             },
         ))))
+    }
+
+    /// Enters the images that a dispatch writes, for whoever reads that memory on this stage before
+    /// `ImageStage` gets there. The ones in buffers are in the list of written buffers.
+    fn note_written_images(
+        &mut self,
+        prepared: &PreparedComputeData,
+        snapshot: &KeplerComputeDispatchSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) {
+        let op_seq = prepared.op_seq;
+        let written = written_images(
+            &prepared.shader.3.resources.storage_images,
+            &prepared.in_buffers,
+            &prepared.cbufs,
+            snapshot,
+            self.compute_sink.compute_limits(),
+            bus,
+        );
+        let Some(written) = written else {
+            self.image_writes.insert_unknown(op_seq);
+            return;
+        };
+        let mut ranges = std::mem::take(&mut self.scratch_img_write_ranges);
+        ranges.clear();
+        for image in written {
+            let cache = &mut self.data.phys_range_cache;
+            if let Ok(memory) = cache.resolve_slice(image.gpu_va(), image.len(), bus) {
+                ranges.extend_from_slice(memory);
+            } else {
+                self.image_writes.insert_unknown(op_seq);
+            }
+        }
+        if !ranges.is_empty() {
+            self.note_image_writes_with_bus(op_seq, &ranges, bus);
+        }
+        self.scratch_img_write_ranges = ranges;
     }
 
     /// Prepares a Fermi 2D blit op and records destination physical ranges in

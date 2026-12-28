@@ -4498,6 +4498,7 @@ struct CliGpuExecDiagnostics {
     image_landings: Vec<(String, u64)>,
     /// Waits for buffers that programs wrote, those that took longest first.
     buffer_landings: Vec<(String, u64, Duration)>,
+    early_land_blocked_in_flight_overlay: u64,
     /// Copies of images made for the CPU, and its reads that they answered.
     cpu_copies: (u64, u64),
     /// Buffer textures: bindings served by a kept buffer, uploads, bytes uploaded.
@@ -4602,6 +4603,7 @@ impl CliGpuExecDiagnostics {
         self.rt_verify_skipped = sink_3d.rt_verify_skipped();
         self.image_landings = sink_3d.image_landings(MAX_IMAGE_LANDINGS_IN_LOG);
         self.buffer_landings = sink_3d.buffer_landings(MAX_IMAGE_LANDINGS_IN_LOG);
+        self.early_land_blocked_in_flight_overlay = sink_3d.early_land_blocked_in_flight_overlay();
         self.cpu_copies = sink_3d.cpu_copy_counts();
         self.texel_buffers = sink_3d.texel_buffer_counts();
         self.list_indirect = sink_3d.list_slots().stats();
@@ -18737,6 +18739,10 @@ fn finish_run_session_artifacts(
                 "[Stop] buffer_landings: count={count} ms={} {kind}",
                 time.as_millis()
             ))?;
+        }
+        let early_land_blk_ovl = summary.gpu_exec_diag.early_land_blocked_in_flight_overlay;
+        if early_land_blk_ovl != 0 || summary.gpu_exec_diag.compute_dispatches != 0 {
+            writer.write_config_line(&format!("[Stop] early_land_blk_ovl={early_land_blk_ovl}"))?;
         }
         let hand_overs = summary.gpu_exec_diag.vk3d_perf.hand_overs;
         if hand_overs != 0 {

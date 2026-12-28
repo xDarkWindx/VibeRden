@@ -688,6 +688,14 @@ pub(super) enum ZPassMsg {
     Read(ChannelHandle, SyncSender<Result<u64, VkBackendError>>),
 }
 
+/// Reply to [`WorkerMsg::ReadbackDirtySsbos`], pairing readback spans with the highest global
+/// `overlay_patch_seq` whose `ResidentSsboUpdate::Patch` had already been applied to resident
+/// buffers before the readback copy ran.
+pub(super) struct DirtySsbosReadback {
+    pub(super) readbacks: Vec<SsboReadback>,
+    pub(super) applied_overlay_patch_seq: u64,
+}
+
 pub(super) enum WorkerMsg {
     QueryDeviceCaps {
         target: ActiveSessionKey,
@@ -799,7 +807,7 @@ pub(super) enum WorkerMsg {
     ReadbackDirtySsbos {
         /// All that the GPU wrote if there are none.
         parts: Option<Vec<SsboPart>>,
-        reply: SyncSender<Result<Vec<SsboReadback>, VkBackendError>>,
+        reply: SyncSender<Result<DirtySsbosReadback, VkBackendError>>,
     },
     /// Lands these parts as soon as the GPU wrote them, unless somebody writes to them again. Replies
     /// after that.
@@ -2266,7 +2274,7 @@ impl WorkerState {
     fn handle_readback_dirty_ssbos(
         &mut self,
         parts: Option<Vec<SsboPart>>,
-    ) -> Result<Vec<SsboReadback>, VkBackendError> {
+    ) -> Result<DirtySsbosReadback, VkBackendError> {
         let all = parts.is_none();
         let is_report = |part: &SsboPart| is_report_page_id(part.content_id);
         let (reports, ssbos): (Vec<_>, Vec<_>) =
@@ -2286,8 +2294,15 @@ impl WorkerState {
                 None => self.zpass_without_session.take_pages(ids),
             });
         }
+        let applied_overlay_patch_seq = self
+            .session
+            .as_ref()
+            .map_or(0, Maxwell3dVkSession::last_applied_overlay_patch_seq);
         self.sync_resident_batch_flushes();
-        Ok(out)
+        Ok(DirtySsbosReadback {
+            readbacks: out,
+            applied_overlay_patch_seq,
+        })
     }
 
     fn land_ssbos_early(&mut self, parts: Vec<SsboPart>) -> Result<(), VkBackendError> {
@@ -2392,7 +2407,18 @@ impl WorkerState {
         self.has_unlanded_eager_ssbos() || self.has_reports_coming() || self.has_cpu_copies_coming()
     }
 
+    /// Acknowledges recorded overlay `Patch` copies on `DirtySsboIndex`.
+    fn ack_applied_overlay_patches(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            let acked = session.take_applied_overlay_patches();
+            if !acked.is_empty() {
+                self.dirty_ssbos.ack_overlay_patches_delivered(&acked);
+            }
+        }
+    }
+
     fn finish_copies(&mut self) {
+        self.ack_applied_overlay_patches();
         self.drain_completed_eager_ssbos();
         self.land_known_reports();
         self.finish_cpu_copies();
@@ -2599,6 +2625,7 @@ impl WorkerState {
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_draw(&mut req, force_flush);
+                self.ack_applied_overlay_patches();
                 self.finish_resident_op(
                     before_rev,
                     before_topo_rev,
@@ -2663,6 +2690,7 @@ impl WorkerState {
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_draw(&mut req, false);
+                self.ack_applied_overlay_patches();
                 let is_err = res.is_err();
                 if let Err(err) = res {
                     let mut slot = self
@@ -2745,6 +2773,7 @@ impl WorkerState {
                 let res = self
                     .ensure_session_resident(&target)
                     .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                self.ack_applied_overlay_patches();
                 if res.is_ok() && mark_eager {
                     self.has_eager_ssbo_pending = true;
                 }
@@ -2770,6 +2799,7 @@ impl WorkerState {
                 let res = self
                     .ensure_session_resident(&target)
                     .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                self.ack_applied_overlay_patches();
                 let is_err = res.is_err();
                 if !is_err && mark_eager {
                     self.has_eager_ssbo_pending = true;
@@ -2853,6 +2883,7 @@ impl WorkerState {
                 let res = self.ensure_session_resident(&target).and_then(|session| {
                     session.snapshot_list_words(slot, &src, count, draw_words, &ssbo_updates)
                 });
+                self.ack_applied_overlay_patches();
                 self.note_async_error(res);
             }
             WorkerMsg::LandListWordAsync {
@@ -2874,6 +2905,7 @@ impl WorkerState {
                         &early_copies,
                     )
                 });
+                self.ack_applied_overlay_patches();
                 self.note_async_error(res);
             }
             WorkerMsg::ReadListSlots { slots, reply } => {

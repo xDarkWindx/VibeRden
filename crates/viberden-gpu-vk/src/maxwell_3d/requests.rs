@@ -412,6 +412,9 @@ pub(crate) enum ResidentSsboUpdate {
     Patch {
         content_id: u64,
         patches: Vec<(u64, Vec<u8>)>,
+        /// Monotonic global sequence for CPU overlay patches taken from `DirtySsboIndex`,
+        /// acknowledged once `VulkanWorker` has recorded the buffer copy into the batch.
+        overlay_patch_seq: Option<u64>,
     },
     Evict {
         content_id: u64,

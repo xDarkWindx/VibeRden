@@ -880,6 +880,7 @@ fn the_last_of_several_writes_to_the_same_bytes_is_the_one_the_buffer_keeps() {
             ResidentSsboUpdate::Patch {
                 content_id: 1,
                 patches: vec![(0, vec![2; 0x34]), (0x30, vec![3; 0x10])],
+                overlay_patch_seq: None,
             },
         ])
         .unwrap();

@@ -880,3 +880,230 @@ fn a_program_reads_a_texture_that_surfaces_and_memory_have_in_pieces() {
     assert_ne!(steps[0][1], steps[1][1], "the guest wrote there");
     assert_eq!(steps[0][3], steps[1][3], "and not there");
 }
+
+#[test]
+fn inline_zero_overlay_then_compute_increment_lands_gpu_value_on_bus_read() {
+    use viberden_gpu_core::maxwell::GpuMemoryBus as _;
+    use viberden_types::ByteLen;
+
+    const LDG_R0_R8: u64 = (0xEED4_u64 << 48) | (1_u64 << 45) | PRED_PT | (8_u64 << 8);
+    const IADD_R0_R0_R1: u64 = (0x5C10_u64 << 48) | PRED_PT | (1_u64 << 20);
+
+    let write_42 = [LOAD_R8, enc_mov32i(0, 42), store_at_r8(0), enc_exit()];
+    let increment = [
+        LOAD_R8,
+        LDG_R0_R8,
+        enc_mov32i(1, 1),
+        IADD_R0_R0_R1,
+        store_at_r8(0),
+        enc_exit(),
+    ];
+    let dummy_header = buffer_of_texels(TEXTURE, 4);
+
+    let mut computer = Computer::new();
+    let mut phys_ranges = Vec::new();
+    computer
+        .scene
+        .bus
+        .resolve_gpu_physical_ranges(GpuVAddr::new(RESULT), ByteLen::new(4), &mut phys_ranges)
+        .unwrap();
+    let &[(pa, 4)] = phys_ranges.as_slice() else {
+        panic!("expected single 4-byte physical range, got {phys_ranges:?}");
+    };
+
+    // Round 1: bus `read_gpu` triggers `readback_dirty_ssbo_records` while the compute dispatch
+    // carrying the overlay `Patch` is still queued (unacked) in `pending_async`.
+    let seed_dispatch = computer.program(&write_42, dummy_header);
+    {
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        assert_eq!(
+            sink.try_resident_compute_dispatch(&seed_dispatch, &mut computer.dispatches, bus),
+            Ok(true),
+            "{:?}",
+            sink.last_vk_error
+        );
+        assert!(
+            sink.land_handle()
+                .try_overlay_cpu_writes(&[(pa, &0_u32.to_le_bytes())]),
+            "inline zero must record as overlay on GPU-dirty RESULT"
+        );
+        bus.cpu_write(RESULT, &0_u32.to_le_bytes());
+    }
+    let inc_dispatch = computer.program(&increment, dummy_header);
+    {
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        assert_eq!(
+            sink.try_resident_compute_dispatch(&inc_dispatch, &mut computer.dispatches, bus),
+            Ok(true),
+            "{:?}",
+            sink.last_vk_error
+        );
+        assert_ne!(
+            sink.pending_async.count.load(Ordering::Relaxed),
+            0,
+            "dispatch carrying overlay Patch must still be queued before bus read"
+        );
+        let landed = sink
+            .land_handle()
+            .readback_overlapping_dirty_ssbos_exact("test", &[(pa, 4)])
+            .unwrap();
+        assert_eq!(landed.entries.len(), 1);
+        for (_, entry_base, _, spans) in &landed.entries {
+            for (offset, bytes) in spans {
+                bus.cpu_write(entry_base.saturating_add(*offset as u64), bytes);
+            }
+        }
+        drop(landed);
+        let mut out = [0_u8; 4];
+        bus.read_gpu(GpuVAddr::new(RESULT), &mut out).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(out),
+            1,
+            "requested landing must keep GPU increment (1) instead of overwriting with old zero overlay"
+        );
+    }
+
+    // Round 2: same sequence landed via `flush_dirty_ssbos`.
+    let seed_dispatch = computer.program(&write_42, dummy_header);
+    {
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        assert_eq!(
+            sink.try_resident_compute_dispatch(&seed_dispatch, &mut computer.dispatches, bus),
+            Ok(true),
+            "{:?}",
+            sink.last_vk_error
+        );
+        assert!(
+            sink.land_handle()
+                .try_overlay_cpu_writes(&[(pa, &0_u32.to_le_bytes())]),
+            "inline zero must record as overlay on GPU-dirty RESULT (round 2)"
+        );
+        bus.cpu_write(RESULT, &0_u32.to_le_bytes());
+    }
+    let inc_dispatch = computer.program(&increment, dummy_header);
+    {
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        assert_eq!(
+            sink.try_resident_compute_dispatch(&inc_dispatch, &mut computer.dispatches, bus),
+            Ok(true),
+            "{:?}",
+            sink.last_vk_error
+        );
+        assert_ne!(
+            sink.pending_async.count.load(Ordering::Relaxed),
+            0,
+            "dispatch carrying overlay Patch must still be queued before flush_dirty_ssbos"
+        );
+        sink.flush_dirty_ssbos(bus).unwrap();
+        let mut out = [0_u8; 4];
+        bus.read_gpu(GpuVAddr::new(RESULT), &mut out).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(out),
+            1,
+            "flush_dirty_ssbos must keep GPU increment (1) instead of overwriting with old zero overlay"
+        );
+    }
+
+    computer.finish();
+}
+
+#[test]
+fn inline_zero_overlay_blocks_early_land_until_read_only_dispatch_reaches_worker() {
+    use viberden_gpu_core::maxwell::GpuMemoryBus as _;
+    use viberden_types::ByteLen;
+
+    const LDG_R0_R8: u64 = (0xEED4_u64 << 48) | (1_u64 << 45) | PRED_PT | (8_u64 << 8);
+
+    let write_42 = [LOAD_R8, enc_mov32i(0, 42), store_at_r8(0), enc_exit()];
+    let read_only = [LOAD_R8, LDG_R0_R8, enc_exit()];
+    let dummy_header = buffer_of_texels(TEXTURE, 4);
+    let all = [(0, u64::MAX)];
+
+    let mut computer = Computer::new();
+    let mut phys_ranges = Vec::new();
+    computer
+        .scene
+        .bus
+        .resolve_gpu_physical_ranges(GpuVAddr::new(RESULT), ByteLen::new(4), &mut phys_ranges)
+        .unwrap();
+    let &[(pa, 4)] = phys_ranges.as_slice() else {
+        panic!("expected single 4-byte physical range, got {phys_ranges:?}");
+    };
+
+    let seed_dispatch = computer.program(&write_42, dummy_header);
+    let (cid, write_seq) = {
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        assert_eq!(
+            sink.try_resident_compute_dispatch(&seed_dispatch, &mut computer.dispatches, bus),
+            Ok(true),
+            "{:?}",
+            sink.last_vk_error
+        );
+        let (cid, write_seq) = {
+            let guard = sink.dirty_ssbos.records();
+            let rec = guard.iter().next().expect("dirty record for RESULT");
+            (rec.content_id, rec.write_seq)
+        };
+        assert!(
+            sink.land_handle()
+                .try_overlay_cpu_writes(&[(pa, &0_u32.to_le_bytes())]),
+            "inline zero must record as overlay on GPU-dirty RESULT"
+        );
+        bus.cpu_write(RESULT, &0_u32.to_le_bytes());
+        (cid, write_seq)
+    };
+
+    let ro_dispatch = computer.program(&read_only, dummy_header);
+    {
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        assert_eq!(
+            sink.try_resident_compute_dispatch(&ro_dispatch, &mut computer.dispatches, bus),
+            Ok(true),
+            "{:?}",
+            sink.last_vk_error
+        );
+        assert_ne!(
+            sink.pending_async.count.load(Ordering::Relaxed),
+            0,
+            "read-only dispatch carrying overlay Patch must still be queued"
+        );
+        assert!(
+            !sink.dirty_ssbos.has_pending_overlays(),
+            "read-only dispatch must have taken pending_overlays"
+        );
+        assert_eq!(
+            sink.dirty_ssbos.records().get(cid).unwrap().write_seq,
+            write_seq,
+            "read-only dispatch must not advance write_seq"
+        );
+        assert!(
+            sink.dirty_ssbos
+                .begin_early_land(cid, write_seq, &all, &[])
+                .is_none(),
+            "early landing must refuse while taken overlay Patch has not reached worker"
+        );
+        assert_eq!(sink.early_land_blocked_in_flight_overlay(), 1);
+
+        // Flush and wait for the worker to record the Patch copy and acknowledge it.
+        sink.flush_pending_batch().unwrap();
+        assert!(
+            sink.dirty_ssbos
+                .begin_early_land(cid, write_seq, &all, &[])
+                .is_some(),
+            "early landing must succeed once worker acknowledged overlay Patch"
+        );
+        sink.dirty_ssbos
+            .finish_early_land(cid, write_seq, &all, false);
+        sink.flush_dirty_ssbos(bus).unwrap();
+
+        let mut out = [0_u8; 4];
+        bus.read_gpu(GpuVAddr::new(RESULT), &mut out).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(out),
+            0,
+            "guest memory must keep CPU zero overlay after patch delivery and landing"
+        );
+    }
+
+    computer.finish();
+}

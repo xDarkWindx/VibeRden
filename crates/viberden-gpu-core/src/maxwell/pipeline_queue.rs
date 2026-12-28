@@ -854,6 +854,8 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
                     self.pools.writes.last_unknown_mem_write_seq = op_seq;
                 }
             }
+            // Methods join only in the queue.
+            BackOp::ComputeMethods(_) => self.pools.writes.last_unknown_mem_write_seq = op_seq,
         }
     }
 
@@ -888,6 +890,20 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         } else {
             self.cpu_sync_pending = false;
         }
+        let may_write = matches!(&op, BackOp::ComputeMethod { dispatch, .. }
+            if MaxwellComputeEngine::method_may_write_memory(*dispatch));
+        let op = match self.pending_ops.last_mut() {
+            Some(last) => match last.join(op) {
+                Ok(()) => {
+                    if may_write {
+                        self.pools.writes.last_unknown_mem_write_seq = *self.seq;
+                    }
+                    return Ok(*self.seq);
+                }
+                Err(op) => op,
+            },
+            None => op,
+        };
         *self.seq = self.seq.saturating_add(1);
         let op_seq = *self.seq;
         self.track_pushed_op(&op, op_seq);

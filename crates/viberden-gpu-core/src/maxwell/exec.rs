@@ -4382,6 +4382,95 @@ impl MaxwellBackExecutor {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input of the method"
+    )]
+    fn execute_compute_method(
+        &mut self,
+        dispatch: super::puller::EngineMethodDispatch,
+        mme_snapshot: Option<Arc<TuringMmeProgramSnapshot>>,
+        front_applied_mme_upload: bool,
+        turing_gob_swap: bool,
+        bus: &mut dyn GpuMemoryBus,
+        sink_3d: &mut dyn Maxwell3dDrawSink,
+        compute_sink: Option<&mut dyn KeplerComputeSink>,
+        stats: &mut SubmitStats,
+    ) -> Result<(), GpuExecError> {
+        self.last_op_tag = "compute_method";
+        bus.note_exec_op_tag("compute");
+        if let Some(upload) = self
+            .maxwell_compute
+            .call_upload_method(dispatch, DEFAULT_MAX_INLINE_UPLOAD_BYTES)?
+        {
+            if let Some(upload) = upload {
+                let t_cp = self.timing_enabled.then(std::time::Instant::now);
+                execute_i2m_upload_on_bus(
+                    &upload,
+                    bus,
+                    self.limits.max_surface_bytes,
+                    turing_gob_swap,
+                )?;
+                if self.timing_enabled {
+                    notify_i2m_upload_phys(&upload, bus, sink_3d);
+                }
+                stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
+                if let Some(t) = t_cp {
+                    stats.mcomp_ns = stats
+                        .mcomp_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
+            }
+            return Ok(());
+        }
+        if let Some(csink) = compute_sink {
+            let t_cp = (self.timing_enabled && MaxwellComputeEngine::method_may_dispatch(dispatch))
+                .then(std::time::Instant::now);
+            let call_res = self.maxwell_compute.call_method_with_sink_and_snapshot(
+                dispatch,
+                mme_snapshot,
+                front_applied_mme_upload,
+                self.queued_mode,
+                bus,
+                csink,
+            );
+            match call_res {
+                Ok(launched) => {
+                    if launched {
+                        stats.compute_dispatches = stats.compute_dispatches.saturating_add(1);
+                        if let Some(t) = t_cp {
+                            stats.mcomp_ns = stats.mcomp_ns.saturating_add(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                        }
+                    }
+                    self.publish_compute_state_if_needed();
+                    Ok(())
+                }
+                Err(err) => {
+                    if matches!(
+                        err,
+                        GpuExecError::UnsupportedOp {
+                            op: "queued_compute_macro_mme_upload"
+                        }
+                    ) {
+                        stats.queued_compute_macro_mme_upload_errors = stats
+                            .queued_compute_macro_mme_upload_errors
+                            .saturating_add(1);
+                    }
+                    self.publish_compute_state_if_needed();
+                    Err(err)
+                }
+            }
+        } else {
+            let res = self
+                .maxwell_compute
+                .call_method_with_front_upload(dispatch, front_applied_mme_upload);
+            self.publish_compute_state_if_needed();
+            res
+        }
+    }
+
     /// Executes a single [`BackOp`] against `bus` and the connected engine sinks.
     #[expect(clippy::too_many_lines, reason = "one arm per BackOp variant")]
     pub fn execute_op(
@@ -4930,81 +5019,35 @@ impl MaxwellBackExecutor {
                 mme_snapshot,
                 front_applied_mme_upload,
                 turing_gob_swap,
-            } => {
-                self.last_op_tag = "compute_method";
-                bus.note_exec_op_tag("compute");
-                if let Some(upload) = self
-                    .maxwell_compute
-                    .call_upload_method(dispatch, DEFAULT_MAX_INLINE_UPLOAD_BYTES)?
-                {
-                    if let Some(upload) = upload {
-                        let t_cp = self.timing_enabled.then(std::time::Instant::now);
-                        execute_i2m_upload_on_bus(
-                            &upload,
-                            bus,
-                            self.limits.max_surface_bytes,
-                            turing_gob_swap,
-                        )?;
-                        if self.timing_enabled {
-                            notify_i2m_upload_phys(&upload, bus, sink_3d);
-                        }
-                        stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
-                        if let Some(t) = t_cp {
-                            stats.mcomp_ns = stats.mcomp_ns.saturating_add(
-                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                            );
-                        }
-                    }
-                    return Ok(());
-                }
-                if let Some(csink) = compute_sink {
-                    let t_cp = (self.timing_enabled
-                        && MaxwellComputeEngine::method_may_dispatch(dispatch))
-                    .then(std::time::Instant::now);
-                    let call_res = self.maxwell_compute.call_method_with_sink_and_snapshot(
+            } => self.execute_compute_method(
+                dispatch,
+                mme_snapshot,
+                front_applied_mme_upload,
+                turing_gob_swap,
+                bus,
+                sink_3d,
+                compute_sink,
+                stats,
+            ),
+
+            BackOp::ComputeMethods(run) => {
+                let mut compute_sink = compute_sink;
+                for dispatch in run.dispatches() {
+                    self.execute_compute_method(
                         dispatch,
-                        mme_snapshot,
-                        front_applied_mme_upload,
-                        self.queued_mode,
+                        None,
+                        false,
+                        run.turing_gob_swap(),
                         bus,
-                        csink,
-                    );
-                    match call_res {
-                        Ok(launched) => {
-                            if launched {
-                                stats.compute_dispatches =
-                                    stats.compute_dispatches.saturating_add(1);
-                                if let Some(t) = t_cp {
-                                    stats.mcomp_ns = stats.mcomp_ns.saturating_add(
-                                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                                    );
-                                }
-                            }
-                            self.publish_compute_state_if_needed();
-                            Ok(())
-                        }
-                        Err(err) => {
-                            if matches!(
-                                err,
-                                GpuExecError::UnsupportedOp {
-                                    op: "queued_compute_macro_mme_upload"
-                                }
-                            ) {
-                                stats.queued_compute_macro_mme_upload_errors = stats
-                                    .queued_compute_macro_mme_upload_errors
-                                    .saturating_add(1);
-                            }
-                            self.publish_compute_state_if_needed();
-                            Err(err)
-                        }
-                    }
-                } else {
-                    let res = self
-                        .maxwell_compute
-                        .call_method_with_front_upload(dispatch, front_applied_mme_upload);
-                    self.publish_compute_state_if_needed();
-                    res
+                        sink_3d,
+                        match &mut compute_sink {
+                            Some(sink) => Some(&mut **sink),
+                            None => None,
+                        },
+                        stats,
+                    )?;
                 }
+                Ok(())
             }
 
             BackOp::SnapshotListWords {

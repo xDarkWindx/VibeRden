@@ -12021,6 +12021,7 @@ impl AsyncGpuPipelineBackend {
                                                             BackOp::InlineCbufBatch(_)
                                                                 | BackOp::I2mUpload { .. }
                                                                 | BackOp::ComputeMethod { .. }
+                                                                | BackOp::ComputeMethods(_)
                                                         ) {
                                                             split_data.allocate_op_seq()
                                                         } else {

@@ -4,9 +4,11 @@
 
 use std::sync::Arc;
 
+use viberden_hw_spec::maxwell::i2m_reg;
 use viberden_memory_model::WritePos;
 use viberden_types::{ChannelHandle, GpuVAddr};
 
+use crate::maxwell_compute_reg;
 use crate::pipeline::GpuVAddrRange;
 
 use super::exec::evaluate_acquire_word;
@@ -15,7 +17,8 @@ use super::{
     DmaClearOp, DmaCopyOp, DmaQueryReport, EngineMethodDispatch, GpuExecError, I2mUploadOp,
     Maxwell3dBlendState, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dCounter,
     Maxwell3dDrawState, Maxwell3dReport, Maxwell3dVertexStream, Maxwell3dZPassCounterOp,
-    NUM_RENDER_TARGETS, NativeRootTables, RenderTest, SemaphoreAcquireOp, TuringMmeProgramSnapshot,
+    MaxwellComputeEngine, NUM_RENDER_TARGETS, NativeRootTables, RenderTest, SemaphoreAcquireOp,
+    TuringMmeProgramSnapshot,
 };
 
 /// Monotonic draw-state generation tuple captured by `GPUFront` for a 3D draw.
@@ -322,6 +325,8 @@ pub enum BackOp {
         /// Whether Turing/Ampere intra-GOB sector bit swap is active for inline I2M uploads.
         turing_gob_swap: bool,
     },
+    /// Compute methods that follow one another and only set registers or upload bytes.
+    ComputeMethods(Box<ComputeMethodRun>),
     /// SL-5: snapshot `count` 32-bit words from `gpu_va` into device-local indirect slot `slot`.
     SnapshotListWords {
         /// Target slot index (`0..SLOT_COUNT`).
@@ -357,7 +362,92 @@ pub enum BackOp {
     CpuMemorySync,
 }
 
+/// The compute methods of one [`BackOp::ComputeMethods`]. The guest sets some hundred registers and
+/// uploaded words for each dispatch, and an operation for each of them costs more than the write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputeMethodRun {
+    /// The first of them, and all that the others have in common with it.
+    first: EngineMethodDispatch,
+    turing_gob_swap: bool,
+    /// Method and argument, the first one included.
+    writes: Vec<(u16, u32)>,
+}
+
+impl ComputeMethodRun {
+    /// The back has something to do meanwhile, and the front does not hold back too much.
+    const MAX_WRITES: usize = 1024;
+
+    /// The methods in the order of the stream.
+    pub fn dispatches(&self) -> impl Iterator<Item = EngineMethodDispatch> + '_ {
+        (self.writes.iter()).map(|&(method, argument)| EngineMethodDispatch {
+            method,
+            argument,
+            ..self.first
+        })
+    }
+
+    /// Whether Turing/Ampere intra-GOB sector bit swap is active for the uploads.
+    #[must_use]
+    pub const fn turing_gob_swap(&self) -> bool {
+        self.turing_gob_swap
+    }
+}
+
 impl BackOp {
+    /// The method of this operation if others may join it: it runs no macro and launches nothing.
+    fn plain_compute_method(&self) -> Option<(EngineMethodDispatch, bool)> {
+        match self {
+            Self::ComputeMethod {
+                dispatch,
+                mme_snapshot: None,
+                front_applied_mme_upload: false,
+                turing_gob_swap,
+            } if dispatch.method < maxwell_compute_reg::MACRO_REGISTERS_START
+                && (dispatch.method == i2m_reg::LOAD_INLINE_DATA
+                    || !MaxwellComputeEngine::method_may_write_memory(*dispatch)) =>
+            {
+                Some((*dispatch, *turing_gob_swap))
+            }
+            _ => None,
+        }
+    }
+
+    /// Makes `next` part of this operation, or gives it back.
+    pub(super) fn join(&mut self, next: Self) -> Result<(), Self> {
+        let Some((dispatch, gob_swap)) = next.plain_compute_method() else {
+            return Err(next);
+        };
+        let write = (dispatch.method, dispatch.argument);
+        let goes_with = |first: EngineMethodDispatch, first_gob_swap: bool| {
+            first.class == dispatch.class
+                && first.subchannel == dispatch.subchannel
+                && first_gob_swap == gob_swap
+        };
+        if let Self::ComputeMethods(run) = self {
+            if run.writes.len() >= ComputeMethodRun::MAX_WRITES
+                || !goes_with(run.first, run.turing_gob_swap)
+            {
+                return Err(next);
+            }
+            run.writes.push(write);
+            return Ok(());
+        }
+        let Some((first, first_gob_swap)) = self.plain_compute_method() else {
+            return Err(next);
+        };
+        if !goes_with(first, first_gob_swap) {
+            return Err(next);
+        }
+        let mut writes = Vec::with_capacity(64);
+        writes.extend([(first.method, first.argument), write]);
+        *self = Self::ComputeMethods(Box::new(ComputeMethodRun {
+            first,
+            turing_gob_swap: gob_swap,
+            writes,
+        }));
+        Ok(())
+    }
+
     /// The variant's name, for diagnostics that tell operations apart by kind.
     #[must_use]
     pub const fn kind_name(&self) -> &'static str {
@@ -380,6 +470,7 @@ impl BackOp {
             Self::DmaQueryReport { .. } => "DmaQueryReport",
             Self::Fermi2dMethod { .. } => "Fermi2dMethod",
             Self::ComputeMethod { .. } => "ComputeMethod",
+            Self::ComputeMethods(_) => "ComputeMethods",
             Self::SnapshotListWords { .. } => "SnapshotListWords",
             Self::ReleaseListSlot { .. } => "ReleaseListSlot",
             Self::LandListWords { .. } => "LandListWords",
@@ -624,7 +715,45 @@ pub trait BackOpSink {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackOp, Front3dOp};
+    use super::{BackOp, EngineMethodDispatch, Front3dOp, i2m_reg, maxwell_compute_reg};
+    use crate::maxwell::MaxwellEngineClass;
+
+    #[test]
+    fn compute_methods_join_until_one_launches() {
+        let method = |method: u16, argument: u32| BackOp::ComputeMethod {
+            dispatch: EngineMethodDispatch {
+                class: MaxwellEngineClass::AmpereCompute,
+                subchannel: 1,
+                method,
+                argument,
+                is_last_call: true,
+            },
+            mme_snapshot: None,
+            front_applied_mme_upload: false,
+            turing_gob_swap: true,
+        };
+        let mut op = method(0x60, 1);
+        assert!(op.join(method(i2m_reg::LOAD_INLINE_DATA, 2)).is_ok());
+        assert!(op.join(method(0x61, 3)).is_ok());
+        let launch = maxwell_compute_reg::SEND_SIGNALING_PCAS_B;
+        let schedule = maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE;
+        for other in [
+            method(launch, schedule),
+            method(maxwell_compute_reg::MACRO_REGISTERS_START, 0),
+            BackOp::CpuMemorySync,
+        ] {
+            assert!(op.join(other).is_err());
+        }
+        assert!(method(launch, schedule).join(method(0x60, 1)).is_err());
+        let BackOp::ComputeMethods(run) = op else {
+            panic!("not joined");
+        };
+        let found: Vec<_> = run.dispatches().map(|d| (d.method, d.argument)).collect();
+        assert_eq!(
+            found,
+            [(0x60, 1), (i2m_reg::LOAD_INLINE_DATA, 2), (0x61, 3)]
+        );
+    }
 
     #[test]
     fn kind_name_is_the_name_of_the_variant() {

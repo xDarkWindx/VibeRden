@@ -24,6 +24,8 @@ const FAST_PRESET_BEFORE: &[(&str, &str)] = &[
     ("producer_cpu_write", "overlay"),
     ("readback_eager", "history"),
 ];
+/// What the last builds with [`FAST_PRESET_BEFORE`] added to it.
+const ADDED_TO_PRESET_BEFORE: (&str, &str) = ("image_alias", "gpu");
 /// A policy with a setting of its own.
 const RESIDENCY: &str = "gpu_residency";
 /// Maximum persisted settings file size (`64 KiB`).
@@ -765,12 +767,14 @@ impl GuiSettings {
         changes
     }
 
-    /// Whether `perf_policies` holds the policies of `set` and no other one.
-    fn has_exactly(&self, set: &[(&str, &str)]) -> bool {
+    /// Whether `perf_policies` holds a fast preset of before and no choice of the player.
+    fn has_exactly_a_preset_of_before(&self) -> bool {
         let has = |&(name, mode): &(&str, &str)| {
             self.perf_policies.get(name).is_some_and(|had| had == mode)
         };
-        set.len() == self.perf_policies.len() && set.iter().all(has)
+        let added = usize::from(has(&ADDED_TO_PRESET_BEFORE));
+        self.perf_policies.len().checked_sub(added) == Some(FAST_PRESET_BEFORE.len())
+            && FAST_PRESET_BEFORE.iter().all(has)
     }
 
     /// Formats `perf_policies` as a deterministic comma-separated `key=mode` list.
@@ -817,7 +821,7 @@ impl GuiSettings {
         match (self.cpu_backend, self.gpu_residency) {
             (GuiCpuBackend::Dynarmic, GpuResidencyMode::Exact) => self.perf_policies.is_empty(),
             (GuiCpuBackend::DynarmicFast, GpuResidencyMode::Resident) => {
-                self.perf_policies.is_empty() || self.has_exactly(FAST_PRESET_BEFORE)
+                self.perf_policies.is_empty() || self.has_exactly_a_preset_of_before()
             }
             _ => false,
         }
@@ -1440,6 +1444,7 @@ mod tests {
             "cpu_backend=dynarmic\ngpu_residency=exact\n",
             fast.as_str(),
             without_cold_code.as_str(),
+            &format!("{without_cold_code}policy_image_alias=gpu\n"),
         ] {
             assert!(GuiSettings::from_kv_str(file).unwrap().is_fast(), "{file}");
         }

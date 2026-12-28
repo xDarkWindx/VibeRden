@@ -102,9 +102,10 @@ use viberden_hos::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc
 use viberden_host_mem::{DeviceMemory, FastmemArena};
 use viberden_host_mem::{
     GuestAddressTranslator, GuestMappedSegment, GuestPagePerms, HostCpuMemoryAdapter, HostMemory,
-    HostMemoryAccessGuard, HostMemoryConfig, HostMemoryError, ImageProducerMark, LandOutcome,
-    LandRequest, PendingIcacheOp, PhysicalCoreTopology, ProducerLander, VaBackingUpdate,
-    pin_current_thread_to_mask, probe_host_page_size, probe_physical_core_topology,
+    HostMemoryAccessGuard, HostMemoryConfig, HostMemoryError, ImageProducerMark, ImageProducerTrim,
+    LandOutcome, LandRequest, PendingIcacheOp, PhysicalCoreTopology, ProducerLander,
+    VaBackingUpdate, pin_current_thread_to_mask, probe_host_page_size,
+    probe_physical_core_topology,
 };
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
@@ -2693,20 +2694,48 @@ fn forget_leftovers_on(
     handle: &VkMaxwell3dLandHandle,
     phys_ranges: &[(u64, u64)],
 ) -> Result<bool, GpuExecError> {
-    let images = handle
-        .forget_leftovers(phys_ranges)?
+    let forgotten = handle.forget_leftovers(phys_ranges)?;
+    if forgotten.is_empty() {
+        return Ok(false);
+    }
+    let discards = forgotten
+        .discarded
         .into_iter()
         .map(|id| {
             image_handle_from_id(id).ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let mut trim_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
+    let mut trim_meta: Vec<(ImageHandle, usize, usize)> =
+        Vec::with_capacity(forgotten.trimmed.len());
+    for (id, cuts) in forgotten.trimmed {
+        let h =
+            image_handle_from_id(id).ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+        let start = trim_ranges.len();
+        trim_ranges.extend(
+            cuts.into_iter()
+                .map(|(s, l)| (GuestPAddr::new(s), ByteLen::new(l))),
+        );
+        let end = trim_ranges.len();
+        trim_meta.push((h, start, end));
+    }
+    let mut trim_refs: Vec<ImageProducerTrim<'_>> = Vec::with_capacity(trim_meta.len());
+    for &(h, start, end) in &trim_meta {
+        trim_refs.push((h, trim_ranges.get(start..end).unwrap_or(&[])));
+    }
     for guard in guards {
         guard
             .host()
-            .discard_image_producers_batch(&images)
+            .mark_and_trim_image_producers_batch(
+                &[],
+                &trim_refs,
+                &discards,
+                GpuFenceSeq::new(0),
+                WorkSeq::ZERO,
+            )
             .map_err(|_| GpuExecError::InvalidSurface("forget_leftovers_failed"))?;
     }
-    Ok(!images.is_empty())
+    Ok(true)
 }
 
 /// Lands dirty Vulkan resident surfaces and/or dirty SSBOs overlapping `phys_ranges` into every
@@ -4509,6 +4538,124 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         Ok(())
     }
 
+    fn trim_gpu_image_producers_batch(
+        &mut self,
+        trims: &[(u64, &[(u64, u64)])],
+    ) -> Result<(), GpuExecError> {
+        self.mark_and_trim_gpu_image_producers_batch(&[], trims, &[], WorkSeq::ZERO)
+    }
+
+    fn mark_and_trim_gpu_image_producers_batch(
+        &mut self,
+        marks: &[(u64, &[(u64, u64)], bool)],
+        trims: &[(u64, &[(u64, u64)])],
+        discards: &[u64],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        if marks.is_empty() && trims.is_empty() && discards.is_empty() {
+            return Ok(());
+        }
+        for &(_image_id, phys_ranges, bump_if_unchanged) in marks {
+            if bump_if_unchanged
+                && !phys_ranges.is_empty()
+                && let Some(h) = self.land_handle
+                && h.may_overlap_whole_page_report_phys(phys_ranges)
+            {
+                narrow_whole_page_reports_on_guards(
+                    self.guards,
+                    h,
+                    phys_ranges,
+                    false,
+                    viberden_gpu_vk::ZPassNarrowReason::Producer,
+                );
+            }
+        }
+        let mark_range_count = marks
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.1.len()));
+        let trim_range_count = trims
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.1.len()));
+        let total_ranges = mark_range_count.saturating_add(trim_range_count);
+        let mut all_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::with_capacity(total_ranges);
+
+        let mut mark_meta: Vec<(ImageHandle, usize, usize, bool)> = Vec::with_capacity(marks.len());
+        for &(image_id, phys_ranges, bump_if_unchanged) in marks {
+            if phys_ranges.is_empty() {
+                continue;
+            }
+            let handle = image_handle_from_id(image_id)
+                .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+            let start = all_ranges.len();
+            all_ranges.extend(
+                phys_ranges
+                    .iter()
+                    .map(|&(s, l)| (GuestPAddr::new(s), ByteLen::new(l))),
+            );
+            let end = all_ranges.len();
+            mark_meta.push((handle, start, end, bump_if_unchanged));
+        }
+
+        let mut trim_meta: Vec<(ImageHandle, usize, usize)> = Vec::with_capacity(trims.len());
+        for &(image_id, phys_ranges) in trims {
+            if phys_ranges.is_empty() {
+                continue;
+            }
+            let handle = image_handle_from_id(image_id)
+                .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+            let start = all_ranges.len();
+            all_ranges.extend(
+                phys_ranges
+                    .iter()
+                    .map(|&(s, l)| (GuestPAddr::new(s), ByteLen::new(l))),
+            );
+            let end = all_ranges.len();
+            trim_meta.push((handle, start, end));
+        }
+
+        let mut discard_handles: Vec<ImageHandle> = Vec::with_capacity(discards.len());
+        for &image_id in discards {
+            discard_handles.push(
+                image_handle_from_id(image_id)
+                    .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?,
+            );
+        }
+
+        if mark_meta.is_empty() && trim_meta.is_empty() && discard_handles.is_empty() {
+            return Ok(());
+        }
+
+        let mut mark_refs: Vec<ImageProducerMark<'_>> = Vec::with_capacity(mark_meta.len());
+        for &(h, start, end, bump) in &mark_meta {
+            mark_refs.push((h, all_ranges.get(start..end).unwrap_or(&[]), bump));
+        }
+        let mut trim_refs: Vec<ImageProducerTrim<'_>> = Vec::with_capacity(trim_meta.len());
+        for &(h, start, end) in &trim_meta {
+            trim_refs.push((h, all_ranges.get(start..end).unwrap_or(&[])));
+        }
+
+        let first_id = marks
+            .first()
+            .map(|x| x.0)
+            .or_else(|| trims.first().map(|x| x.0))
+            .or_else(|| discards.first().copied())
+            .unwrap_or(0);
+        let fence_seq = GpuFenceSeq::new(work_seq.get());
+        for guard in self.guards.iter() {
+            guard
+                .host()
+                .mark_and_trim_image_producers_batch(
+                    &mark_refs,
+                    &trim_refs,
+                    &discard_handles,
+                    fence_seq,
+                    work_seq,
+                )
+                .map_err(|err| write_not_registered(&err, first_id, work_seq))?;
+        }
+        Ok(())
+    }
+
     fn land_gpu_image_producer_ranges(
         &mut self,
         image_id: u64,
@@ -4968,6 +5115,24 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn discard_gpu_image_producers_batch(&mut self, image_ids: &[u64]) -> Result<(), GpuExecError> {
         self.inner.discard_gpu_image_producers_batch(image_ids)
+    }
+
+    fn trim_gpu_image_producers_batch(
+        &mut self,
+        trims: &[(u64, &[(u64, u64)])],
+    ) -> Result<(), GpuExecError> {
+        self.inner.trim_gpu_image_producers_batch(trims)
+    }
+
+    fn mark_and_trim_gpu_image_producers_batch(
+        &mut self,
+        marks: &[(u64, &[(u64, u64)], bool)],
+        trims: &[(u64, &[(u64, u64)])],
+        discards: &[u64],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner
+            .mark_and_trim_gpu_image_producers_batch(marks, trims, discards, work_seq)
     }
 
     fn land_gpu_image_producer_ranges(
@@ -9237,6 +9402,24 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
         self.inner.discard_gpu_image_producers_batch(image_ids)
     }
 
+    fn trim_gpu_image_producers_batch(
+        &mut self,
+        trims: &[(u64, &[(u64, u64)])],
+    ) -> Result<(), GpuExecError> {
+        self.inner.trim_gpu_image_producers_batch(trims)
+    }
+
+    fn mark_and_trim_gpu_image_producers_batch(
+        &mut self,
+        marks: &[(u64, &[(u64, u64)], bool)],
+        trims: &[(u64, &[(u64, u64)])],
+        discards: &[u64],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner
+            .mark_and_trim_gpu_image_producers_batch(marks, trims, discards, work_seq)
+    }
+
     fn land_gpu_image_producer_ranges(
         &mut self,
         image_id: u64,
@@ -10161,6 +10344,24 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
 
     fn discard_gpu_image_producers_batch(&mut self, image_ids: &[u64]) -> Result<(), GpuExecError> {
         self.inner.discard_gpu_image_producers_batch(image_ids)
+    }
+
+    fn trim_gpu_image_producers_batch(
+        &mut self,
+        trims: &[(u64, &[(u64, u64)])],
+    ) -> Result<(), GpuExecError> {
+        self.inner.trim_gpu_image_producers_batch(trims)
+    }
+
+    fn mark_and_trim_gpu_image_producers_batch(
+        &mut self,
+        marks: &[(u64, &[(u64, u64)], bool)],
+        trims: &[(u64, &[(u64, u64)])],
+        discards: &[u64],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner
+            .mark_and_trim_gpu_image_producers_batch(marks, trims, discards, work_seq)
     }
 
     fn land_gpu_image_producer_ranges(
@@ -23060,7 +23261,7 @@ struct PeriodicStatsState {
     selection: viberden_policy::LogSelection,
     quanta: u32,
     threads: ThreadWork,
-    counts: CountsPerFrame<13>,
+    counts: CountsPerFrame<14>,
     /// How long the last report took to make and write.
     last_cost: std::time::Duration,
     diagnostics: Option<Arc<viberden_hos::GuestDiagnostics>>,
@@ -23118,6 +23319,7 @@ impl PeriodicStatsState {
             ("report_pages", vk.report_pages_landed_early),
             ("report_pages_left", vk.report_pages_left),
             ("hand_overs", vk.hand_overs),
+            ("in_place_trims", vk.in_place_trims),
             ("images_made", vk.wk_copy_images_made),
             ("shaders_translated", vk.shader_tr_misses),
             ("overlay_hits", overlay_hits),
@@ -24709,8 +24911,11 @@ fn finish_run_session_artifacts(
             ))?;
         }
         let hand_overs = summary.gpu_exec_diag.vk3d_perf.hand_overs;
-        if hand_overs != 0 {
-            writer.write_config_line(&format!("[Stop] image_hand_overs: count={hand_overs}"))?;
+        let in_place_trims = summary.gpu_exec_diag.vk3d_perf.in_place_trims;
+        if hand_overs != 0 || in_place_trims != 0 {
+            writer.write_config_line(&format!(
+                "[Stop] image_hand_overs: count={hand_overs} in_place_trims={in_place_trims}"
+            ))?;
         }
         let (copies, reads) = summary.gpu_exec_diag.cpu_copies;
         if copies != 0 {

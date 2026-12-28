@@ -65,11 +65,20 @@ impl DispatchTextures<'_> {
             let mut others = self.made.iter().filter(|made| *made != key);
             others.any(|made| ranges_overlap(&made.phys_ranges, &key.phys_ranges))
         };
+        let leaves_any = |key: &ResidentSurfaceKey| {
+            self.made
+                .iter()
+                .any(|made| ranges_overlap(&made.phys_ranges, &key.phys_ranges))
+        };
         match image {
             DrawnTextureImage::Surface(key) => !leaves(key),
-            DrawnTextureImage::Assembled(req) => {
-                !(req.slices.iter().flat_map(MipChainSlice::surfaces)).any(leaves)
-            }
+            DrawnTextureImage::Assembled(req) => !req.slices.iter().any(|slice| {
+                if slice.converted.is_some() {
+                    slice.surfaces().any(leaves_any)
+                } else {
+                    leaves(&slice.surface)
+                }
+            }),
         }
     }
 }
@@ -656,8 +665,9 @@ impl ImageStage {
                         let overlaps_found = found
                             .iter()
                             .any(|other| ranges_overlap(&key.phys_ranges, &other.phys_ranges));
-                        let overlaps_other_dirty =
-                            surfaces.drawn_on(&key.rows()).any(|s| s.key != key);
+                        let overlaps_other_dirty = surfaces
+                            .drawn_on(&key.rows())
+                            .any(|s| s.is_partial() || s.key != key);
                         let packing_meta = ResidentSurfacePackingMeta::Layers {
                             width: layout.width,
                             height: layout.height,

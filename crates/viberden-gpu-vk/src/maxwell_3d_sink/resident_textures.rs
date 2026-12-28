@@ -716,8 +716,14 @@ impl<'a> SampledTexture<'a> {
         let drawn: Vec<_> = ctx.surfaces.drawn_on(phys_ranges).collect();
         let surface = drawn.first().ok_or("nothing_drawn")?;
         let level = self.as_surface(phys_ranges).ok_or("texture_shape")?;
-        let sources: Vec<_> = drawn.iter().map(|surface| &surface.key).collect();
-        let plan = HandOver::plan(&level, &sources)?.only_reading();
+        let owned: Vec<Arc<[(u64, u64)]>> = drawn.iter().map(|s| s.owned_rows()).collect();
+        let sources: Vec<(&ResidentSurfaceKey, &[(u64, u64)])> = drawn
+            .iter()
+            .zip(owned.iter())
+            .map(|(surface, rows)| (&surface.key, rows.as_ref()))
+            .collect();
+        let source_image_ids: Vec<u64> = drawn.iter().map(|s| s.image_id).collect();
+        let plan = HandOver::plan_owned(&level, &sources)?.only_reading();
         if !plan.from_memory.is_empty() && !ctx.completes_from_memory {
             return Err("partly_in_memory");
         }
@@ -731,6 +737,7 @@ impl<'a> SampledTexture<'a> {
             height: self.height(),
             converted: Some(Arc::new(ConvertedLevel {
                 plan,
+                source_image_ids,
                 from_memory,
                 texels,
                 turing_gob_swap,
@@ -1079,8 +1086,9 @@ pub(super) fn try_resolve_resident_tex_binding(
         // for each of them after every draw is work for nothing.
         Some(phys_ranges)
             if speculative_heap
-                && (ctx.surfaces.drawn_on(phys_ranges))
-                    .any(|surface| surface.key.phys_ranges != *phys_ranges) =>
+                && (ctx.surfaces.drawn_on(phys_ranges)).any(|surface| {
+                    surface.is_partial() || surface.key.phys_ranges != *phys_ranges
+                }) =>
         {
             "heap"
         }

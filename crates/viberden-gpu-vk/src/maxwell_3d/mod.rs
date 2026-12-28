@@ -95,7 +95,9 @@ pub use formats::{
 };
 use fused_draw::DrawTransient;
 use hand_over::SurfaceBytesPass;
-pub(crate) use hand_over::{ConvertedLevel, HandOverReq, LevelTexels, TargetFormat};
+pub(crate) use hand_over::{
+    ConvertedLevel, HandOverReq, LevelTexels, TargetFormat, TrimAndCreateSurfaceReq,
+};
 use heap_images::HeapImages;
 pub use limits::Maxwell3dDeviceLimits;
 use list_slots::ListSlotBuffer;
@@ -138,6 +140,7 @@ pub(crate) use ssbos::{
 };
 pub(crate) use surface_images::surface_bytes;
 use surface_pool::SurfaceImagePool;
+pub use surfaces::ForgottenLeftovers;
 use target_io::record_depth_fallback_if_emulated;
 #[cfg(test)]
 pub(crate) use target_io::{
@@ -194,10 +197,15 @@ impl MipChainSlice {
     }
 
     /// The images of [`Self::surfaces`] that `table` still has.
-    fn images_in(&self, table: &ResidentSurfaceTable) -> impl Iterator<Item = ImageHandle> {
-        let handle = self.handle.filter(|_| self.converted.is_none());
-        self.surfaces()
-            .filter_map(move |key| table.find(key, handle))
+    fn images_in(&self, table: &ResidentSurfaceTable) -> Vec<ImageHandle> {
+        if let Some(level) = &self.converted {
+            return level
+                .source_image_ids
+                .iter()
+                .filter_map(|&id| table.find_by_image_id(id).and_then(|entry| entry.handle))
+                .collect();
+        }
+        table.find(&self.surface, self.handle).into_iter().collect()
     }
 }
 

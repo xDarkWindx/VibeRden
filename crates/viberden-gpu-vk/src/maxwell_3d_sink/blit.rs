@@ -249,7 +249,7 @@ impl VkMaxwell3dSink {
             return Ok(false);
         }
         let mut discard_ids: Vec<u64> = Vec::new();
-        let mut discard_surfaces: Vec<ResidentSurfaceKey> = Vec::new();
+        let mut discard_surface_ids: Vec<u64> = Vec::new();
         {
             let surfaces = self.image.mirror.surfaces(snapshots);
             if surfaces.drawn_on(&src_phys).next().is_some() {
@@ -260,7 +260,7 @@ impl VkMaxwell3dSink {
                 return Ok(false);
             }
             for snap in surfaces.on(&dst_phys) {
-                if !ranges_cover(&dst_phys, &snap.key.rows()) {
+                if !ranges_cover(&dst_phys, &snap.owned_rows()) {
                     self.image
                         .perf
                         .rblit_linear_ssbo_reject_surf
@@ -270,8 +270,8 @@ impl VkMaxwell3dSink {
                 if snap.dirty_on_gpu && !discard_ids.contains(&snap.image_id) {
                     discard_ids.push(snap.image_id);
                 }
-                if !discard_surfaces.contains(&snap.key) {
-                    discard_surfaces.push(snap.key.clone());
+                if !discard_surface_ids.contains(&snap.image_id) {
+                    discard_surface_ids.push(snap.image_id);
                 }
             }
         }
@@ -344,7 +344,7 @@ impl VkMaxwell3dSink {
             bus.discard_gpu_image_producer(*img_id)?;
             self.image.clear_only_surface_ids.remove(img_id);
         }
-        if !discard_surfaces.is_empty() {
+        if !discard_surface_ids.is_empty() {
             self.image.cached_mirror_epoch = 0;
         }
         let dst_probed = self.data.ssbo_content_cache.get_or_probe_for_access(
@@ -442,7 +442,7 @@ impl VkMaxwell3dSink {
                 len: copy_bytes,
                 ssbo_updates,
                 early_copies,
-                discard_surfaces,
+                discard_surfaces: discard_surface_ids,
             })?;
         self.image.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
         self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
@@ -512,7 +512,8 @@ impl ImageStage {
             && src_vk_format == vk::Format::R32_SFLOAT
             && !ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges)
             && let Some(depth_snap) = surfaces.drawn_on(&src_key.rows()).find(|s| {
-                s.key.is_depth_stencil
+                !s.is_partial()
+                    && s.key.is_depth_stencil
                     && s.key.bpp_bytes == 4
                     && s.key.zeta_guest_format == Some(0x0A)
                     && s.key.width == src_key.width
@@ -547,7 +548,8 @@ impl ImageStage {
             && !ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges)
             && surfaces.get(&src_key).is_none()
             && let Some(src_alias) = surfaces.drawn_on(&src_key.rows()).find(|s| {
-                !s.key.is_depth_stencil
+                !s.is_partial()
+                    && !s.key.is_depth_stencil
                     && s.key.bpp_bytes == src_key.bpp_bytes
                     && s.key.width == src_key.width
                     && s.key.height == src_key.height
@@ -864,6 +866,7 @@ impl ImageStage {
                 added_snaps.push(ResidentSurfaceSnapshot {
                     handle: None,
                     key: req.src_key.clone(),
+                    owned_rows: None,
                     image_id: new_id,
                     base_format: req.src_vk_format,
                     supports_storage,
@@ -911,6 +914,7 @@ impl ImageStage {
                     ResidentSurfaceSnapshot {
                         handle: None,
                         key: req.dst_key.clone(),
+                        owned_rows: None,
                         image_id: new_id,
                         base_format: req.dst_vk_format,
                         supports_storage,

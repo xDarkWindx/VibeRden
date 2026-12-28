@@ -40,6 +40,34 @@ use crate::resident_surfaces::{
     ResidentSurfacePackingMeta, ResidentSurfaceTable, SurfaceContent,
 };
 use crate::resources::{VkBufferEntry, create_2d_mip_array_image_mutable_with_flags, dev_handles};
+use crate::surface_bytes::subtract_ranges;
+
+/// Outcome of forgetting leftovers / trimmed partial surfaces overlapping a buffer range under
+/// `image_to_buffer=forget`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ForgottenLeftovers {
+    /// Image IDs whose entire remaining producer ownership was cleared.
+    pub discarded: Vec<u64>,
+    /// `(image_id, cut_phys_ranges)` for partial surfaces trimmed further in place.
+    pub trimmed: Vec<(u64, Vec<(u64, u64)>)>,
+}
+
+impl ForgottenLeftovers {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.discarded.is_empty() && self.trimmed.is_empty()
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.discarded.len().saturating_add(self.trimmed.len())
+    }
+
+    #[must_use]
+    pub fn total_count(&self) -> u64 {
+        u64::try_from(self.len()).unwrap_or(u64::MAX)
+    }
+}
 
 impl Maxwell3dVkSession {
     pub(crate) fn resident_surface_snapshots(&self) -> SurfaceList {
@@ -48,6 +76,7 @@ impl Maxwell3dVkSession {
             .map(|e| ResidentSurfaceSnapshot {
                 handle: e.handle,
                 key: e.key.clone(),
+                owned_rows: e.owned_rows.clone(),
                 image_id: e.image_id,
                 base_format: e.base_format,
                 supports_storage: e.supports_storage,
@@ -89,8 +118,8 @@ impl Maxwell3dVkSession {
         )
     }
 
-    pub(crate) fn evict_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> u64 {
-        let retired = self.resident_surfaces.evict_by_keys(keys);
+    pub(crate) fn evict_resident_surfaces(&mut self, image_ids: &[u64]) -> u64 {
+        let retired = self.resident_surfaces.evict_by_image_ids(image_ids);
         if !retired.is_empty() {
             let _ = self.flush_pending_batch();
             let _ = self.wait_swapchain_idle();
@@ -99,34 +128,73 @@ impl Maxwell3dVkSession {
         self.resident_surfaces.dirty_count()
     }
 
-    /// Ends what the leftovers of old images on `phys_ranges` owe to guest memory, as if they had
-    /// landed, and tells which images those are. They stay, because the Image stage may have planned
-    /// already to take bytes from them.
-    pub(crate) fn forget_leftovers(&mut self, phys_ranges: &[(u64, u64)]) -> Vec<u64> {
-        let leftovers: Vec<(u64, u64)> = self
-            .resident_surfaces
-            .find_dirty_keys(Some(phys_ranges))
-            .iter()
-            .filter_map(|key| self.resident_surfaces.get(key))
-            .filter(|entry| entry.origin == crate::resident_surfaces::SurfaceOrigin::Leftover)
-            .map(|entry| (entry.image_id, entry.content.producer_gen()))
-            .collect();
-        for &(image_id, producer_gen) in &leftovers {
-            // No page stamps: guest memory does not have what the image shows.
-            self.mark_resident_surface_clean(image_id, producer_gen, Arc::from([]), None);
+    /// Ends what the leftovers (or in-place trimmed partial surfaces) on `phys_ranges` owe to
+    /// guest memory, as if they had landed, and tells which images were discarded or trimmed.
+    /// They stay in VRAM because the Image stage may have planned already to take bytes from them.
+    pub(crate) fn forget_leftovers(&mut self, phys_ranges: &[(u64, u64)]) -> ForgottenLeftovers {
+        enum Action {
+            Discard(u64, u64),
+            Trim {
+                image_id: u64,
+                new_owned: Arc<[(u64, u64)]>,
+                cut: Vec<(u64, u64)>,
+            },
         }
-        leftovers
+        let actions: Vec<Action> = self
+            .resident_surfaces
+            .find_dirty_image_ids(Some(phys_ranges))
             .into_iter()
-            .map(|(image_id, _)| image_id)
-            .collect()
+            .filter_map(|image_id| {
+                let entry = self.resident_surfaces.find_by_image_id(image_id)?;
+                if entry.origin == crate::resident_surfaces::SurfaceOrigin::Leftover {
+                    return Some(Action::Discard(image_id, entry.content.producer_gen()));
+                }
+                if entry.is_partial() {
+                    let old_owned = entry.owned_rows();
+                    let remaining = subtract_ranges(&old_owned, phys_ranges);
+                    if remaining.is_empty() {
+                        return Some(Action::Discard(image_id, entry.content.producer_gen()));
+                    }
+                    if remaining.as_slice() != old_owned.as_ref() {
+                        let cut = subtract_ranges(&old_owned, &remaining);
+                        return Some(Action::Trim {
+                            image_id,
+                            new_owned: Arc::from(remaining),
+                            cut,
+                        });
+                    }
+                }
+                None
+            })
+            .collect();
+        let mut out = ForgottenLeftovers::default();
+        for action in actions {
+            match action {
+                Action::Discard(image_id, producer_gen) => {
+                    // No page stamps: guest memory does not have what the image shows.
+                    self.mark_resident_surface_clean(image_id, producer_gen, Arc::from([]), None);
+                    out.discarded.push(image_id);
+                }
+                Action::Trim {
+                    image_id,
+                    new_owned,
+                    cut,
+                } => {
+                    if self.resident_surfaces.trim_owned_rows(image_id, new_owned) {
+                        out.trimmed.push((image_id, cut));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Removes and asynchronously retires surfaces whose bytes are completely overwritten (e.g.
     /// by a full-rect linear SSBO fill) without landing them back to guest RAM.
-    pub(crate) fn discard_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> Res<()> {
-        let mut retired = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(entry) = self.resident_surfaces.take_out(key) {
+    pub(crate) fn discard_resident_surfaces(&mut self, image_ids: &[u64]) -> Res<()> {
+        let mut retired = Vec::with_capacity(image_ids.len());
+        for &image_id in image_ids {
+            if let Some(entry) = self.resident_surfaces.take_out_by_image_id(image_id) {
                 retired.push(entry);
             }
         }
@@ -205,6 +273,7 @@ impl Maxwell3dVkSession {
         let entry = ResidentSurfaceEntry {
             handle: None,
             key: key.clone(),
+            owned_rows: None,
             image,
             memory,
             base_format: vk_format,
@@ -271,6 +340,7 @@ impl Maxwell3dVkSession {
         let entry = ResidentSurfaceEntry {
             handle: None,
             key: key.clone(),
+            owned_rows: None,
             image,
             memory,
             base_format: vk_format,
@@ -401,6 +471,7 @@ impl Maxwell3dVkSession {
         let entry = ResidentSurfaceEntry {
             handle: None,
             key: key.clone(),
+            owned_rows: None,
             image,
             memory,
             base_format: vk_format,
@@ -907,15 +978,26 @@ impl Maxwell3dVkSession {
         Ok((color_id, zeta_id, dirty_count))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "reads back color or depth+stencil resident surface via HOST_CACHED staging"
-    )]
     pub(crate) fn readback_resident_surface_by_key(
         &mut self,
         key: &ResidentSurfaceKey,
     ) -> Res<Option<ResidentSurfaceReadbackBytes>> {
+        let Some(image_id) = self.resident_surfaces.get(key).map(|e| e.image_id) else {
+            return Ok(None);
+        };
+        self.readback_resident_surface_by_image_id(image_id)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reads back color or depth+stencil resident surface via HOST_CACHED staging"
+    )]
+    pub(crate) fn readback_resident_surface_by_image_id(
+        &mut self,
+        image_id: u64,
+    ) -> Res<Option<ResidentSurfaceReadbackBytes>> {
         let Some((
+            key,
             image,
             old_layout,
             base_format,
@@ -923,11 +1005,11 @@ impl Maxwell3dVkSession {
             width,
             height,
             bpp,
-            image_id,
             producer_gen,
             origin,
-        )) = self.resident_surfaces.get(key).map(|e| {
+        )) = self.resident_surfaces.find_by_image_id(image_id).map(|e| {
             (
+                e.key.clone(),
                 e.image,
                 e.current_layout,
                 e.base_format,
@@ -935,7 +1017,6 @@ impl Maxwell3dVkSession {
                 e.key.width,
                 e.key.height,
                 e.key.bpp_bytes,
-                e.image_id,
                 e.content.producer_gen(),
                 e.origin,
             )
@@ -1094,7 +1175,7 @@ impl Maxwell3dVkSession {
                 self.submit_and_wait_with_cause(cb, super::perf::SubmitCause::SurfRb)
             }) {
                 Ok(()) => {
-                    if let Some(entry) = self.resident_surfaces.get_mut(key) {
+                    if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id) {
                         entry.current_layout = if self.use_general_resident_layout {
                             Lay::GENERAL
                         } else {
@@ -1206,7 +1287,7 @@ impl Maxwell3dVkSession {
                 self.submit_and_wait_with_cause(cb, super::perf::SubmitCause::SurfRb)
             }) {
                 Ok(()) => {
-                    if let Some(entry) = self.resident_surfaces.get_mut(key) {
+                    if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id) {
                         entry.current_layout = if self.use_general_resident_layout {
                             Lay::GENERAL
                         } else {
@@ -1230,13 +1311,14 @@ impl Maxwell3dVkSession {
         &mut self,
         phys_ranges: Option<&[(u64, u64)]>,
     ) -> Res<Vec<DirtySurfaceReadback>> {
-        let keys = self.resident_surfaces.find_dirty_keys(phys_ranges);
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            let Some((image_id, producer_gen, packing_meta, origin)) =
-                self.resident_surfaces.get(&key).map(|e| {
+        let image_ids = self.resident_surfaces.find_dirty_image_ids(phys_ranges);
+        let mut out = Vec::with_capacity(image_ids.len());
+        for image_id in image_ids {
+            let Some((key, owned_rows, producer_gen, packing_meta, origin)) =
+                self.resident_surfaces.find_by_image_id(image_id).map(|e| {
                     (
-                        e.image_id,
+                        e.key.clone(),
+                        e.owned_rows.clone(),
                         e.content.producer_gen(),
                         e.packing_meta.clone(),
                         e.origin,
@@ -1266,10 +1348,11 @@ impl Maxwell3dVkSession {
                 }
             }
             if let Some((color_or_depth_bytes, stencil_bytes)) =
-                self.readback_resident_surface_by_key(&key)?
+                self.readback_resident_surface_by_image_id(image_id)?
             {
                 out.push(DirtySurfaceReadback {
                     key,
+                    owned_rows,
                     image_id,
                     producer_gen,
                     packing_meta,
@@ -1280,5 +1363,42 @@ impl Maxwell3dVkSession {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod forgotten_leftovers_tests {
+    use super::ForgottenLeftovers;
+
+    #[test]
+    fn forgotten_leftovers_counts_and_is_empty() {
+        let empty = ForgottenLeftovers::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.total_count(), 0);
+
+        let only_discarded = ForgottenLeftovers {
+            discarded: vec![1],
+            trimmed: Vec::new(),
+        };
+        assert!(!only_discarded.is_empty());
+        assert_eq!(only_discarded.len(), 1);
+        assert_eq!(only_discarded.total_count(), 1);
+
+        let only_trimmed = ForgottenLeftovers {
+            discarded: Vec::new(),
+            trimmed: vec![(2, vec![(0x1000, 0x1000)])],
+        };
+        assert!(!only_trimmed.is_empty());
+        assert_eq!(only_trimmed.len(), 1);
+        assert_eq!(only_trimmed.total_count(), 1);
+
+        let combined = ForgottenLeftovers {
+            discarded: vec![1],
+            trimmed: vec![(2, vec![(0x1000, 0x1000)]), (3, vec![(0x2000, 0x1000)])],
+        };
+        assert!(!combined.is_empty());
+        assert_eq!(combined.len(), 3);
+        assert_eq!(combined.total_count(), 3);
     }
 }

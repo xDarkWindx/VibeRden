@@ -111,6 +111,8 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) land_pre_calls: AtomicU64,
     /// Images that took their bytes from others on the GPU.
     pub(crate) hand_overs: AtomicU64,
+    /// Subset of `hand_overs` completed via zero-copy in-place trim (no GPU copy or leftovers).
+    pub(crate) in_place_trims: AtomicU64,
     /// Pages of reports that reached memory before somebody asked, and offers that came too late or
     /// had something in the way.
     pub(crate) report_pages_landed_early: AtomicU64,
@@ -419,6 +421,7 @@ impl Vk3dPerfAtomics {
             ssbo_rw_count: self.ssbo_rw_count.load(Ordering::Relaxed),
             land_pre_calls: self.land_pre_calls.load(Ordering::Relaxed),
             hand_overs: self.hand_overs.load(Ordering::Relaxed),
+            in_place_trims: self.in_place_trims.load(Ordering::Relaxed),
             report_pages_landed_early: self.report_pages_landed_early.load(Ordering::Relaxed),
             report_pages_left: self.report_pages_left.load(Ordering::Relaxed),
             early_land_batches: self.early_land_batches.load(Ordering::Relaxed),
@@ -634,6 +637,7 @@ pub struct Vk3dPerfSnapshot {
     pub ssbo_rw_count: u64,
     pub land_pre_calls: u64,
     pub hand_overs: u64,
+    pub in_place_trims: u64,
     pub report_pages_landed_early: u64,
     pub report_pages_left: u64,
     pub early_land_batches: u64,

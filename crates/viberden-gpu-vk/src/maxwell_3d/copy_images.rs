@@ -268,11 +268,6 @@ impl Maxwell3dVkSession {
         };
         let first_phys = (first.surface.phys_ranges.first().copied()).unwrap_or((0, 0));
         let (format, aspect_all, bytes_key) = {
-            let entry = self
-                .resident_surfaces
-                .find(&first.surface, first.handle)
-                .and_then(|handle| self.resident_surfaces.get_by_handle(handle))
-                .ok_or_else(finished_err)?;
             if let Some(level) = &first.converted {
                 let key = &level.plan.target.key;
                 (
@@ -285,6 +280,11 @@ impl Maxwell3dVkSession {
                     )),
                 )
             } else {
+                let entry = self
+                    .resident_surfaces
+                    .find(&first.surface, first.handle)
+                    .and_then(|handle| self.resident_surfaces.get_by_handle(handle))
+                    .ok_or_else(finished_err)?;
                 (
                     copy_format_for_view(entry.base_format, req.vk_format),
                     entry.aspects(),
@@ -354,11 +354,15 @@ impl Maxwell3dVkSession {
         };
         for slice in slices {
             let content = if let Some(level) = &slice.converted {
-                let sources = level.plan.sources.iter();
                 let key = &level.plan.target.key;
                 LevelContent::Converted {
-                    sources: sources
-                        .map(|part| version_of(&part.key, None))
+                    sources: level
+                        .source_image_ids
+                        .iter()
+                        .map(|&id| {
+                            let entry = surfaces.find_by_image_id(id).ok_or_else(finished_err)?;
+                            Ok((entry.image_id, entry.content.producer_gen()))
+                        })
                         .collect::<Res<_>>()?,
                     from_memory: Arc::clone(&level.from_memory),
                     phys_ranges: Arc::clone(&key.phys_ranges),
@@ -467,8 +471,7 @@ pub(super) fn record_mip_chain_copies(
     let mut sources: Vec<SourceImage> = Vec::new();
     for copy in copies {
         sources.clear();
-        for key in copy.surfaces() {
-            let entry = surfaces.get_mut(key).ok_or_else(finished_err)?;
+        let mut prepare_source = |entry: &mut crate::resident_surfaces::ResidentSurfaceEntry| {
             if entry.current_layout == Lay::GENERAL {
                 // Copies read from the general layout, and earlier writes were already waited
                 // for. A change of layout here would stall the next write to the surface.
@@ -489,6 +492,21 @@ pub(super) fn record_mip_chain_copies(
                 layout: entry.current_layout,
                 format: entry.base_format,
             });
+        };
+        match &copy.source {
+            MipChainCopySource::Surface(key) => {
+                let entry = surfaces.get_mut(key).ok_or_else(finished_err)?;
+                prepare_source(entry);
+            }
+            MipChainCopySource::Converted(level, ..) => {
+                for &image_id in &level.source_image_ids {
+                    let entry = surfaces
+                        .find_by_image_id_mut(image_id)
+                        .ok_or_else(finished_err)?;
+                    prepare_source(entry);
+                }
+            }
+            MipChainCopySource::Buffer(_) => {}
         }
         let barrier = |old_layout, new_layout| {
             cmd_resident_surface_barrier_mip(

@@ -236,6 +236,7 @@ impl Maxwell3dVkSession {
                 self.cpu_copies.recycle(ctx, copy.buffer);
                 let readback = DirtySurfaceReadback {
                     key: copy.key,
+                    owned_rows: None,
                     image_id: copy.image_id,
                     producer_gen: copy.producer_gen,
                     packing_meta: copy.packing_meta,

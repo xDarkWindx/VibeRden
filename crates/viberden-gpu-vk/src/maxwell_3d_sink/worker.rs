@@ -735,6 +735,12 @@ pub(super) enum WorkerMsg {
         req: Box<HandOverReq>,
         optimistic_sync: OptimisticSurfaceSync,
     },
+    /// Zero-copy trim of partially overwritten dirty surfaces on a `full_overwrite` target.
+    TrimAndCreateSurfaceAsync {
+        target: ActiveSessionKey,
+        req: Box<crate::maxwell_3d::TrimAndCreateSurfaceReq>,
+        optimistic_sync: OptimisticSurfaceSync,
+    },
     ResidentCompute {
         target: ActiveSessionKey,
         req: Box<ResidentComputeReq>,
@@ -785,7 +791,7 @@ pub(super) enum WorkerMsg {
         data: u32,
         ssbo_updates: Vec<ResidentSsboUpdate>,
         early_copies: Vec<EarlyCopy>,
-        discard_surfaces: Vec<ResidentSurfaceKey>,
+        discard_surfaces: Vec<u64>,
     },
     CopyResidentSsbo {
         target: ActiveSessionKey,
@@ -796,7 +802,7 @@ pub(super) enum WorkerMsg {
         len: u64,
         ssbo_updates: Vec<ResidentSsboUpdate>,
         early_copies: Vec<EarlyCopy>,
-        discard_surfaces: Vec<ResidentSurfaceKey>,
+        discard_surfaces: Vec<u64>,
     },
     /// SL-5: download raw 3-word payloads for `slots` to host memory.
     ReadListSlots {
@@ -854,13 +860,13 @@ pub(super) enum WorkerMsg {
         reply: SyncSender<Result<Option<PresentPixels>, VkBackendError>>,
     },
     EvictResidentSurfaces {
-        keys: Vec<ResidentSurfaceKey>,
+        image_ids: Vec<u64>,
         reply: SyncSender<u64>,
     },
-    /// Answers with the images that owe nothing any more.
+    /// Answers with the images that owe nothing (or fewer bytes) any more.
     ForgetLeftovers {
         phys_ranges: Vec<(u64, u64)>,
-        reply: SyncSender<Vec<u64>>,
+        reply: SyncSender<crate::maxwell_3d::ForgottenLeftovers>,
     },
     TryPresentResident {
         phys_ranges: Vec<(u64, u64)>,
@@ -919,6 +925,7 @@ impl WorkerMsg {
             Self::ResidentDrawAsync { .. } => "ResidentDrawAsync",
             Self::ResidentBlit2dAsync { .. } => "ResidentBlit2dAsync",
             Self::HandOverAsync { .. } => "HandOverAsync",
+            Self::TrimAndCreateSurfaceAsync { .. } => "TrimAndCreateSurfaceAsync",
             Self::ResidentCompute { .. } => "ResidentCompute",
             Self::ResidentComputeAsync { .. } => "ResidentComputeAsync",
             Self::PreloadTexturesAsync { .. } => "PreloadTexturesAsync",
@@ -2632,9 +2639,9 @@ impl WorkerState {
         }
     }
 
-    fn handle_evict_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> u64 {
+    fn handle_evict_resident_surfaces(&mut self, image_ids: &[u64]) -> u64 {
         let dirty_count = if let Some(s) = self.session.as_mut() {
-            s.evict_resident_surfaces(keys)
+            s.evict_resident_surfaces(image_ids)
         } else {
             0
         };
@@ -2645,13 +2652,19 @@ impl WorkerState {
         dirty_count
     }
 
-    fn handle_forget_leftovers(&mut self, phys_ranges: &[(u64, u64)]) -> Vec<u64> {
+    fn handle_forget_leftovers(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+    ) -> crate::maxwell_3d::ForgottenLeftovers {
         let forgotten = match self.session.as_mut() {
             Some(session) => session.forget_leftovers(phys_ranges),
-            None => Vec::new(),
+            None => crate::maxwell_3d::ForgottenLeftovers::default(),
         };
         if !forgotten.is_empty() {
             self.mirror_epoch.fetch_add(1, Ordering::Release);
+            if !forgotten.trimmed.is_empty() {
+                self.topology_epoch.fetch_add(1, Ordering::Release);
+            }
             self.land_epoch.fetch_add(1, Ordering::Release);
             self.publish_dirty_surfaces();
         }
@@ -3329,6 +3342,35 @@ impl WorkerState {
                 );
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ho_ns, t0);
             }
+            WorkerMsg::TrimAndCreateSurfaceAsync {
+                target,
+                req,
+                optimistic_sync,
+            } => {
+                let t0 = self.perf.start_timer();
+                let before_rev = self.current_snapshot_rev();
+                let before_topo_rev = self.current_topology_rev();
+                let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
+                let res = self
+                    .ensure_session_resident(&target)
+                    .and_then(|session| session.resident_trim_and_create_surface(&req));
+                let failed = res.is_err();
+                if let Err(err) = res {
+                    let mut slot = self
+                        .async_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    slot.get_or_insert_with(|| err.to_string());
+                }
+                self.finish_resident_op(
+                    before_rev,
+                    before_topo_rev,
+                    before_epoch,
+                    failed,
+                    Some(optimistic_sync),
+                );
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ho_ns, t0);
+            }
             WorkerMsg::ResidentCompute { target, req, reply } => {
                 let t0 = self.perf.start_timer();
                 let before_rev = self.current_snapshot_rev();
@@ -3657,8 +3699,8 @@ impl WorkerState {
                 };
                 let _ = reply.send(res);
             }
-            WorkerMsg::EvictResidentSurfaces { keys, reply } => {
-                let _ = reply.send(self.handle_evict_resident_surfaces(&keys));
+            WorkerMsg::EvictResidentSurfaces { image_ids, reply } => {
+                let _ = reply.send(self.handle_evict_resident_surfaces(&image_ids));
             }
             WorkerMsg::ForgetLeftovers { phys_ranges, reply } => {
                 let _ = reply.send(self.handle_forget_leftovers(&phys_ranges));

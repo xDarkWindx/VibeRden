@@ -88,6 +88,9 @@ pub(crate) enum TargetFormat {
 #[derive(Debug)]
 pub(crate) struct HandOverReq {
     pub(crate) plan: HandOver,
+    /// `image_id`s of [`HandOver::sources`] in matching order (works for both whole and detached
+    /// partial surfaces).
+    pub(crate) source_image_ids: Vec<u64>,
     pub(crate) format: TargetFormat,
     pub(crate) packing: ResidentSurfacePackingMeta,
     pub(crate) image_id: u64,
@@ -101,11 +104,29 @@ pub(crate) struct HandOverReq {
     pub(crate) skip_target_fill: bool,
 }
 
+/// Zero-copy ownership handoff for a `full_overwrite` target that partially overlaps existing
+/// dirty surfaces: fully covered sources are retired and partially covered sources shrink their
+/// `owned_rows` in place with zero GPU compute/copy work.
+#[derive(Debug)]
+pub(crate) struct TrimAndCreateSurfaceReq {
+    pub(crate) target_key: ResidentSurfaceKey,
+    pub(crate) format: TargetFormat,
+    pub(crate) packing: ResidentSurfacePackingMeta,
+    pub(crate) image_id: u64,
+    /// Fully covered dirty sources to retire without GPU copy.
+    pub(crate) removed_source_ids: Vec<u64>,
+    /// Partially covered dirty sources to trim in place: `(image_id, new_owned_rows)`.
+    pub(crate) trimmed_sources: Vec<crate::resident_surfaces::TrimmedSurface>,
+}
+
 /// A level of a texture that surfaces hold with another layout or format.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ConvertedLevel {
     /// From the surfaces to the level. They keep their bytes.
     pub(crate) plan: HandOver,
+    /// `image_id`s of [`HandOver::sources`] in matching order (works for both whole and detached
+    /// partial surfaces).
+    pub(crate) source_image_ids: Vec<u64>,
     /// The bytes of [`HandOver::from_memory`], one after the other.
     pub(crate) from_memory: Arc<[u8]>,
     pub(crate) texels: LevelTexels,
@@ -570,13 +591,70 @@ const ANY_STEP: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
 );
 
 impl Maxwell3dVkSession {
+    /// Trims partially overwritten dirty surfaces in place, retires fully covered dirty sources,
+    /// and creates the new `full_overwrite` target without recording any GPU copy/compute work.
+    pub(crate) fn resident_trim_and_create_surface(
+        &mut self,
+        req: &TrimAndCreateSurfaceReq,
+    ) -> Res<()> {
+        let mut retired = Vec::with_capacity(req.removed_source_ids.len());
+        for &source_id in &req.removed_source_ids {
+            let Some(entry) = self.resident_surfaces.take_out_by_image_id(source_id) else {
+                self.retire_resident_surfaces(retired)?;
+                return Err(E::RecorderStateViolation("trim_source_is_gone"));
+            };
+            retired.push(entry);
+        }
+        if !retired.is_empty() {
+            self.retire_resident_surfaces(retired)?;
+        }
+        for (source_id, new_owned) in &req.trimmed_sources {
+            if !self
+                .resident_surfaces
+                .trim_owned_rows(*source_id, Arc::clone(new_owned))
+            {
+                return Err(E::RecorderStateViolation("trim_source_is_gone"));
+            }
+        }
+        let target = &req.target_key;
+        let id = Some(req.image_id);
+        let packing = req.packing.clone();
+        let handle = match req.format {
+            TargetFormat::Color(format) => self.ensure_resident_color_entry_with_id(
+                None,
+                target,
+                format,
+                packing,
+                false,
+                false,
+                &[],
+                id,
+                crate::resident_surfaces::SurfaceOrigin::HandOver,
+            )?,
+            TargetFormat::Depth(format) => self.ensure_resident_zeta_entry_with_id(
+                None,
+                target,
+                format,
+                packing,
+                false,
+                false,
+                &[],
+                id,
+            )?,
+        };
+        handle
+            .and_then(|h| self.resident_surfaces.note_drawn(h))
+            .ok_or(E::RecorderStateViolation("trim_target_is_gone"))?;
+        Ok(())
+    }
+
     /// Makes the new surface and those of the rest, with the bytes that the old ones held.
     pub(crate) fn resident_hand_over(&mut self, req: &HandOverReq) -> Res<()> {
         let mut transient = DrawTransient::empty();
         // The table lets go of the old images first, so that making room cannot take one of them.
-        let mut sources = Vec::with_capacity(req.plan.sources.len());
-        for part in &req.plan.sources {
-            let Some(entry) = self.resident_surfaces.take_out(&part.key) else {
+        let mut sources = Vec::with_capacity(req.source_image_ids.len());
+        for &source_id in &req.source_image_ids {
+            let Some(entry) = self.resident_surfaces.take_out_by_image_id(source_id) else {
                 self.retire_resident_surfaces(sources)?;
                 return Err(E::RecorderStateViolation("hand_over_source_is_gone"));
             };

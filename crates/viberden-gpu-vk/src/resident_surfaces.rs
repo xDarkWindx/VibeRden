@@ -11,6 +11,11 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+/// Physical byte ranges currently owned by a resident surface (`(paddr, len)`).
+pub(crate) type OwnedRows = Arc<[(u64, u64)]>;
+/// An in-place ownership trim on an existing surface: `(image_id, new_owned_rows)`.
+pub(crate) type TrimmedSurface = (u64, OwnedRows);
+
 /// Fast non-cryptographic hasher (`FxHash`) for internal Vulkan cache maps where keys are trusted.
 #[derive(Default)]
 pub(crate) struct FxHasher {
@@ -545,6 +550,32 @@ pub(crate) fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
     false
 }
 
+/// Returns the normalized ascending intersection of `a` and `b`, dropping zero-length spans.
+#[must_use]
+pub(crate) fn intersect_phys_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &(a_start, a_len) in a {
+        if a_len == 0 {
+            continue;
+        }
+        let a_end = a_start.saturating_add(a_len);
+        for &(b_start, b_len) in b {
+            if b_len == 0 {
+                continue;
+            }
+            let b_end = b_start.saturating_add(b_len);
+            let start = a_start.max(b_start);
+            let end = a_end.min(b_end);
+            let len = end.saturating_sub(start);
+            if len != 0 {
+                out.push((start, len));
+            }
+        }
+    }
+    normalize_phys_ranges(&mut out);
+    out
+}
+
 /// Which physical memory currently has its newest bytes on the GPU, as seen from other threads.
 ///
 /// The worker thread owns the surfaces and is the only publisher; it publishes before it replies, so
@@ -983,6 +1014,10 @@ impl SurfaceContent {
 pub(crate) struct ResidentSurfaceEntry {
     pub(crate) handle: Option<ImageHandle>,
     pub(crate) key: ResidentSurfaceKey,
+    /// When `Some`, this surface was partially overwritten in place and owns only these sorted,
+    /// non-overlapping physical byte ranges (a strict subset of `key.rows()`). Detached from
+    /// `key_to_handle` so it is never mistakenly reused as a whole surface.
+    pub(crate) owned_rows: Option<Arc<[(u64, u64)]>>,
     pub(crate) image: vk::Image,
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) base_format: vk::Format,
@@ -1000,6 +1035,22 @@ pub(crate) struct ResidentSurfaceEntry {
 }
 
 impl ResidentSurfaceEntry {
+    /// Whether this surface owns only a trimmed subset of its original `key.rows()`.
+    #[must_use]
+    pub(crate) const fn is_partial(&self) -> bool {
+        self.owned_rows.is_some()
+    }
+
+    /// The physical byte ranges this surface currently owns (`owned_rows` if trimmed, else
+    /// `key.rows()`).
+    #[must_use]
+    pub(crate) fn owned_rows(&self) -> Arc<[(u64, u64)]> {
+        match &self.owned_rows {
+            Some(rows) => Arc::clone(rows),
+            None => self.key.rows(),
+        }
+    }
+
     /// Every aspect of the image.
     pub(crate) fn aspects(&self) -> vk::ImageAspectFlags {
         if !self.key.is_depth_stencil {
@@ -1169,7 +1220,7 @@ impl ResidentSurfaceTable {
 
     #[must_use]
     pub(crate) fn len(&self) -> usize {
-        self.key_to_handle.len()
+        self.by_image.len()
     }
 
     #[must_use]
@@ -1203,9 +1254,10 @@ impl ResidentSurfaceTable {
         let old_seq = entry.last_used_seq;
         entry.content.dirty_on_gpu = true;
         let drawn = (entry.image_id, entry.content.producer_gen, newly);
+        let owned = entry.owned_rows();
         if newly {
             self.clean_lru.remove(&(old_seq, handle));
-            self.drawn.add(handle, &entry.key.rows());
+            self.drawn.add(handle, &owned);
             self.drawn_count = self.drawn_count.saturating_add(1);
             self.mark_snapshot_changed();
         }
@@ -1260,13 +1312,15 @@ impl ResidentSurfaceTable {
             };
         }
         let mut changed = false;
+        let is_partial = entry.is_partial();
+        let owned = entry.owned_rows();
         if std::mem::take(&mut entry.content.dirty_on_gpu) {
-            self.drawn.remove(handle, &entry.key.rows());
+            self.drawn.remove(handle, &owned);
             self.drawn_count = self.drawn_count.saturating_sub(1);
             self.clean_lru.insert((entry.last_used_seq, handle));
             changed = true;
         }
-        if !page_stamps.is_empty() {
+        if !is_partial && !page_stamps.is_empty() {
             changed |=
                 entry.page_stamps != page_stamps || entry.region_write_epoch != region_write_epoch;
             entry.page_stamps = page_stamps;
@@ -1308,7 +1362,11 @@ impl ResidentSurfaceTable {
         last_seen: Option<ImageHandle>,
     ) -> Option<ImageHandle> {
         last_seen
-            .filter(|&handle| self.slots.get(handle).is_ok())
+            .filter(|&handle| {
+                self.slots
+                    .get(handle)
+                    .is_ok_and(|entry| !entry.is_partial() && entry.key == *key)
+            })
             .or_else(|| self.handle_for_key(key))
     }
 
@@ -1358,7 +1416,7 @@ impl ResidentSurfaceTable {
     }
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &ResidentSurfaceEntry> {
-        self.key_to_handle
+        self.by_image
             .values()
             .filter_map(|&h| self.slots.get(h).ok())
     }
@@ -1368,10 +1426,74 @@ impl ResidentSurfaceTable {
         self.slots.get(*self.by_image.get(&image_id)?).ok()
     }
 
+    pub(crate) fn find_by_image_id_mut(
+        &mut self,
+        image_id: u64,
+    ) -> Option<&mut ResidentSurfaceEntry> {
+        let handle = *self.by_image.get(&image_id)?;
+        self.slots.get_mut(handle).ok()
+    }
+
+    /// Shrinks the physical byte ranges owned by `image_id` in place by intersecting with its
+    /// current owned rows, detaches it from `key_to_handle` so it is never mistakenly reused as a
+    /// whole surface, and advances `producer_gen` so any in-flight readback captured before the
+    /// trim cannot land stale bytes over a newer owner.
+    ///
+    /// If the intersection is empty or the surface is no longer dirty on GPU (for example, `Data`
+    /// already forgot or landed it before this message arrived), it transitions to clean with no
+    /// page stamps and empty `owned_rows`, staying in `by_image` until retired.
+    pub(crate) fn trim_owned_rows(&mut self, image_id: u64, new_owned: Arc<[(u64, u64)]>) -> bool {
+        let Some(&handle) = self.by_image.get(&image_id) else {
+            return false;
+        };
+        let Ok(entry) = self.slots.get_mut(handle) else {
+            return false;
+        };
+        let old_owned = entry.owned_rows();
+        let is_drawn = entry.content.dirty_on_gpu;
+        let kept = if is_drawn {
+            intersect_phys_ranges(&old_owned, &new_owned)
+        } else {
+            Vec::new()
+        };
+        if self.key_to_handle.get(&entry.key) == Some(&handle) {
+            self.key_to_handle.remove(&entry.key);
+        }
+        self.on_memory.remove(handle, &old_owned);
+        if kept.is_empty() {
+            if is_drawn {
+                entry.content.dirty_on_gpu = false;
+                self.drawn.remove(handle, &old_owned);
+                self.drawn_count = self.drawn_count.saturating_sub(1);
+                self.clean_lru.insert((entry.last_used_seq, handle));
+            }
+            entry.owned_rows = Some(Arc::from([]));
+        } else {
+            let owned = if kept.as_slice() == new_owned.as_ref() {
+                new_owned
+            } else {
+                Arc::from(kept)
+            };
+            self.on_memory.add(handle, &owned);
+            self.drawn.remove(handle, &old_owned);
+            self.drawn.add(handle, &owned);
+            entry.owned_rows = Some(owned);
+        }
+        entry.page_stamps = Arc::from([]);
+        entry.region_write_epoch = None;
+        entry.content.producer_gen = entry.content.producer_gen.saturating_add(1);
+        self.written.note(&entry.key.phys_ranges);
+        self.mark_topology_changed();
+        self.mark_snapshot_changed();
+        true
+    }
+
     fn remove(&mut self, handle: ImageHandle) -> Option<ResidentSurfaceEntry> {
         let entry = self.slots.remove(handle).ok()?;
-        let rows = entry.key.rows();
-        self.key_to_handle.remove(&entry.key);
+        let rows = entry.owned_rows();
+        if self.key_to_handle.get(&entry.key) == Some(&handle) {
+            self.key_to_handle.remove(&entry.key);
+        }
         self.by_image.remove(&entry.image_id);
         self.on_memory.remove(handle, &rows);
         if entry.content.dirty_on_gpu {
@@ -1398,7 +1520,7 @@ impl ResidentSurfaceTable {
         for handle in there {
             if self
                 .get_by_handle(handle)
-                .is_some_and(|entry| entry.key != *key && which(entry))
+                .is_some_and(|entry| (entry.is_partial() || entry.key != *key) && which(entry))
             {
                 removed.extend(self.remove(handle));
             }
@@ -1441,7 +1563,8 @@ impl ResidentSurfaceTable {
         }
         let presentable = |entry: &ResidentSurfaceEntry| -> bool {
             let key = &entry.key;
-            !key.is_depth_stencil
+            !entry.is_partial()
+                && !key.is_depth_stencil
                 && key.array_layers == 1
                 && key.sample_count == Maxwell3dSampleCount::S1
                 && is_presentable_color_vk_format(key.canonical_format)
@@ -1488,6 +1611,7 @@ impl ResidentSurfaceTable {
     }
 
     /// Returns keys of all dirty surfaces, optionally filtered to those overlapping `phys_ranges`.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn find_dirty_keys(
         &self,
@@ -1504,6 +1628,21 @@ impl ResidentSurfaceTable {
         }
     }
 
+    /// Returns `image_id`s of all dirty surfaces (including detached partial surfaces), optionally
+    /// filtered to those whose owned physical ranges overlap `phys_ranges`.
+    #[must_use]
+    pub(crate) fn find_dirty_image_ids(&self, phys_ranges: Option<&[(u64, u64)]>) -> Vec<u64> {
+        match phys_ranges {
+            Some(ranges) => (self.drawn.on(ranges).into_iter())
+                .filter_map(|handle| Some(self.get_by_handle(handle)?.image_id))
+                .collect(),
+            None => (self.values())
+                .filter(|entry| entry.content.dirty_on_gpu)
+                .map(|entry| entry.image_id)
+                .collect(),
+        }
+    }
+
     /// Evicts clean LRU entries until `incoming_bytes` and one new entry fit within budget,
     /// returning evicted entries so the caller can tear down their Vulkan handles.
     /// Drawn entries and `protected_handles` are never evicted (`[D1]`, `[D3]`).
@@ -1516,14 +1655,17 @@ impl ResidentSurfaceTable {
             return Vec::new();
         }
         let mut evicted = Vec::new();
-        while (self.key_to_handle.len() >= self.max_entries
+        while (self.by_image.len() >= self.max_entries
             || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
             && let Some(&(_, evict_handle)) = self
                 .clean_lru
                 .iter()
                 .find(|&&(_, h)| !protected_handles.contains(&h) && !self.held.is_held(h))
         {
-            evicted.extend(self.remove(evict_handle));
+            let Some(removed) = self.remove(evict_handle) else {
+                break;
+            };
+            evicted.push(removed);
         }
         evicted
     }
@@ -1551,24 +1693,43 @@ impl ResidentSurfaceTable {
         self.remove_others(key, there, |entry| !entry.content.dirty_on_gpu)
     }
 
-    /// Removes and returns any dirty entries whose physical ranges are fully covered by
-    /// `key.phys_ranges` with a different key. Safe only when the upcoming GPU operation
-    /// unconditionally overwrites 100% of `key` (full-surface clear or full-surface blit dst).
+    /// Removes and returns any dirty entries whose owned physical ranges are fully covered by
+    /// `key.rows()` with a different key (or a detached partial surface). Safe only when the
+    /// upcoming GPU operation unconditionally overwrites 100% of `key` (full-surface clear or
+    /// full-surface blit dst).
     pub(crate) fn remove_covered_dirty_overlapping(
         &mut self,
         key: &ResidentSurfaceKey,
     ) -> Vec<ResidentSurfaceEntry> {
         let rows = key.rows();
         let there = self.drawn.on(&rows);
-        self.remove_others(key, there, |entry| ranges_cover(&rows, &entry.key.rows()))
+        self.remove_others(key, there, |entry| ranges_cover(&rows, &entry.owned_rows()))
     }
 
-    /// Takes a surface out whether guest memory has its bytes or not: another one gets them.
-    pub(crate) fn take_out(&mut self, key: &ResidentSurfaceKey) -> Option<ResidentSurfaceEntry> {
-        self.remove(self.handle_for_key(key)?)
+    /// Takes a surface out by `image_id` whether guest memory has its bytes or not (works for
+    /// both whole and detached partial surfaces).
+    pub(crate) fn take_out_by_image_id(&mut self, image_id: u64) -> Option<ResidentSurfaceEntry> {
+        let handle = *self.by_image.get(&image_id)?;
+        self.remove(handle)
     }
 
-    /// Evicts the specified clean entries by key (used for 75% high-watermark trim `[D1]`).
+    /// Evicts the specified clean entries by `image_id` (used for 75% high-watermark trim `[D1]`).
+    pub(crate) fn evict_by_image_ids(&mut self, image_ids: &[u64]) -> Vec<ResidentSurfaceEntry> {
+        let mut evicted = Vec::new();
+        for &image_id in image_ids {
+            if let Some(&handle) = self.by_image.get(&image_id)
+                && self
+                    .get_by_handle(handle)
+                    .is_some_and(|entry| !entry.content.dirty_on_gpu)
+            {
+                evicted.extend(self.remove(handle));
+            }
+        }
+        evicted
+    }
+
+    /// Evicts the specified clean entries by key (used for tests).
+    #[cfg(test)]
     pub(crate) fn evict_by_keys(
         &mut self,
         keys: &[ResidentSurfaceKey],
@@ -1643,14 +1804,14 @@ impl ResidentSurfaceTable {
 
     /// Destroys all resident surface views, images, and memory allocations.
     pub(crate) fn destroy(&mut self, dev: &ash::Device) {
-        let had_entries = !self.key_to_handle.is_empty();
-        let handles: Vec<ImageHandle> = self.key_to_handle.drain().map(|(_, h)| h).collect();
+        let had_entries = !self.by_image.is_empty();
+        let handles: Vec<ImageHandle> = self.by_image.drain().map(|(_, h)| h).collect();
         for h in handles {
             if let Ok(entry) = self.slots.remove(h) {
                 entry.destroy(dev);
             }
         }
-        self.by_image.clear();
+        self.key_to_handle.clear();
         self.on_memory.clear();
         self.drawn.clear();
         self.drawn_count = 0;
@@ -1801,6 +1962,7 @@ pub(crate) mod tests {
         ResidentSurfaceEntry {
             handle: None,
             key: dummy_key(phys_start, len, is_depth_stencil),
+            owned_rows: None,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             base_format: if is_depth_stencil {
@@ -2083,9 +2245,8 @@ pub(crate) mod tests {
         assert_eq!(gone(table.remove_covered_dirty_overlapping(&over)), [2]);
         assert_ne!(table.snapshot_revision(), revisions.0);
         assert_ne!(table.topology_revision(), revisions.1);
-        let key = table.find_by_image_id(3).unwrap().key.clone();
-        assert_eq!(table.take_out(&key).unwrap().image_id, 3);
-        assert!(table.take_out(&key).is_none());
+        assert_eq!(table.take_out_by_image_id(3).unwrap().image_id, 3);
+        assert!(table.take_out_by_image_id(3).is_none());
         check_lookups(&table, &[1]);
     }
 
@@ -2569,5 +2730,180 @@ pub(crate) mod tests {
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].key, k3);
         assert_eq!(table.clean_lru.len(), 1);
+    }
+
+    #[test]
+    fn find_ignores_stale_handle_after_trim_owned_rows() {
+        let mut table = ResidentSurfaceTable::with_limits(4096 * 4, 8);
+        let key = dummy_key(0x10_0000, 0x2000, false);
+        let (handle, _) = table.insert_or_replace_with_handles(
+            dummy_entry(0x10_0000, 0x2000, 0x2000, true, 7, false),
+            &[],
+        );
+        let handle = handle.unwrap();
+        assert_eq!(table.find(&key, Some(handle)), Some(handle));
+
+        assert!(table.trim_owned_rows(7, Arc::from([(0x10_1000, 0x1000)])));
+        assert_eq!(table.handle_for_key(&key), None);
+        assert_eq!(table.find(&key, Some(handle)), None);
+        assert_eq!(table.find_by_image_id(7).unwrap().image_id, 7);
+    }
+
+    #[test]
+    fn partial_surface_table_helpers_and_guards() {
+        let mut table = ResidentSurfaceTable::with_limits(4096 * 16, 16);
+        let k1 = dummy_key(0x10_0000, 0x2000, false);
+        let k2 = dummy_key(0x20_0000, 0x1000, false);
+
+        let (h1, _) = table.insert_or_replace_with_handles(
+            dummy_entry(0x10_0000, 0x2000, 0x2000, true, 10, false),
+            &[],
+        );
+        let h1 = h1.unwrap();
+        // `find` rejects a live whole handle whose key does not match the queried key.
+        assert_eq!(table.find(&k2, Some(h1)), None);
+        assert_eq!(table.find_by_image_id_mut(10).unwrap().image_id, 10);
+
+        // Trim img 10 in place, then insert a fresh whole img 11 with the exact same key `k1`.
+        assert!(table.trim_owned_rows(10, Arc::from([(0x10_1000, 0x1000)])));
+        let (h11, _) = table.insert_or_replace_with_handles(
+            dummy_entry(0x10_0000, 0x2000, 0x2000, true, 11, false),
+            &[],
+        );
+        let h11 = h11.unwrap();
+        let (_, _) = table.insert_or_replace_with_handles(
+            dummy_entry(0x20_0000, 0x1000, 0x1000, false, 12, false),
+            &[],
+        );
+
+        // `find_dirty_image_ids` returns both whole and partial dirty surfaces, never clean ones.
+        let mut all_dirty = table.find_dirty_image_ids(None);
+        all_dirty.sort_unstable();
+        assert_eq!(all_dirty, [10, 11]);
+        let mut partial_hit = table.find_dirty_image_ids(Some(&[(0x10_1000, 0x1000)]));
+        partial_hit.sort_unstable();
+        assert_eq!(partial_hit, [10, 11]);
+        assert_eq!(table.find_dirty_image_ids(Some(&[(0x20_0000, 0x1000)])), []);
+
+        // Removing detached partial img 10 must NOT disturb `key_to_handle` for whole img 11.
+        assert_eq!(table.take_out_by_image_id(10).unwrap().image_id, 10);
+        assert_eq!(table.handle_for_key(&k1), Some(h11));
+
+        // `evict_by_image_ids` evicts only clean entries and preserves dirty ones.
+        let evicted = table.evict_by_image_ids(&[11, 12]);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].image_id, 12);
+        assert!(table.find_by_image_id(11).is_some());
+        assert!(table.find_by_image_id(12).is_none());
+
+        // `destroy` clears non-empty tables and bumps topology revision, and is a no-op on empty.
+        let ctx = crate::VkHeadlessContext::new(&crate::VkHeadlessConfig {
+            require_validation: false,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+            device_name_filter: None,
+        })
+        .unwrap();
+        let (_, dev) = crate::resources::dev_handles(&ctx).unwrap();
+        let rev_before = table.topology_revision();
+        table.destroy(dev);
+        assert_eq!(table.len(), 0);
+        assert_ne!(table.topology_revision(), rev_before);
+        let rev_empty = table.topology_revision();
+        table.destroy(dev);
+        assert_eq!(table.topology_revision(), rev_empty);
+    }
+
+    #[test]
+    fn intersect_phys_ranges_handles_empty_unsorted_overlaps_and_overflow() {
+        assert_eq!(intersect_phys_ranges(&[], &[(0x1000, 0x1000)]), []);
+        assert_eq!(
+            intersect_phys_ranges(&[(0x1000, 0)], &[(0x1000, 0x1000)]),
+            []
+        );
+        assert_eq!(
+            intersect_phys_ranges(&[(0x1000, 0x1000)], &[(0x1000, 0)]),
+            []
+        );
+        assert_eq!(
+            intersect_phys_ranges(&[(0x1000, 0x1000)], &[(0x2000, 0x1000)]),
+            []
+        );
+        assert_eq!(
+            intersect_phys_ranges(&[(u64::MAX, 1)], &[(u64::MAX, 1)]),
+            []
+        );
+        assert_eq!(
+            intersect_phys_ranges(
+                &[(0x3000, 0x2000), (0x1000, 0x1800)],
+                &[(0x2000, 0x2000), (0x1400, 0x1000)],
+            ),
+            [(0x1400, 0x1400), (0x3000, 0x1000)]
+        );
+    }
+
+    #[test]
+    fn trim_owned_rows_intersects_discards_empty_or_clean_and_bumps_producer_gen() {
+        let mut table = ResidentSurfaceTable::with_limits(4096 * 16, 16);
+        let a = (0x10_0000_u64, 0x1000_u64);
+        let r = (0x10_1000_u64, 0x1000_u64);
+        let b = (0x10_2000_u64, 0x1000_u64);
+
+        let (h1, _) = table.insert_or_replace_with_handles(
+            dummy_entry(0x10_0000, 0x3000, 0x3000, true, 20, false),
+            &[],
+        );
+        let h1 = h1.unwrap();
+        let gen0 = table.get_by_handle(h1).unwrap().content.producer_gen();
+
+        // First trim removes R (e.g. Data::ForgetLeftovers), keeping {A, B}.
+        assert!(table.trim_owned_rows(20, Arc::from([a, b])));
+        let e1 = table.find_by_image_id(20).unwrap();
+        assert_eq!(e1.owned_rows().as_ref(), [a, b]);
+        assert_eq!(e1.content.producer_gen(), gen0 + 1);
+
+        // Stale trim passes {A, R} computed before R was dropped: intersection keeps only {A}.
+        assert!(table.trim_owned_rows(20, Arc::from([a, r])));
+        let e2 = table.find_by_image_id(20).unwrap();
+        assert_eq!(e2.owned_rows().as_ref(), [a]);
+        assert_eq!(e2.content.producer_gen(), gen0 + 2);
+        assert_eq!(table.find_dirty_image_ids(Some(&[r])), []);
+        assert_eq!(table.find_dirty_image_ids(Some(&[a])), [20]);
+
+        // Disjoint trim yields empty intersection -> transitions dirty to clean Discard (no stamps).
+        assert!(table.trim_owned_rows(20, Arc::from([b])));
+        let e3 = table.find_by_image_id(20).unwrap();
+        assert!(!e3.content.is_drawn());
+        assert_eq!(e3.owned_rows().as_ref(), []);
+        assert!(e3.page_stamps.is_empty());
+        assert_eq!(e3.region_write_epoch, None);
+        assert_eq!(e3.content.producer_gen(), gen0 + 3);
+        assert_eq!(table.dirty_count(), 0);
+        assert_eq!(table.find_dirty_image_ids(None), []);
+        assert_eq!(table.clean_lru.len(), 1);
+        assert_eq!(table.take_out_by_image_id(20).unwrap().image_id, 20);
+        assert_eq!(table.clean_lru.len(), 0);
+
+        // Already-clean entry with whole-surface stamps also turns into clean Discard (no stamps).
+        let k_clean = dummy_key(0x20_0000, 0x2000, false);
+        let mut clean_entry = dummy_entry(0x20_0000, 0x2000, 0x2000, false, 21, false);
+        clean_entry.page_stamps = Arc::from([(PageIndex::new(1), ContentEpoch::new(5))]);
+        clean_entry.region_write_epoch = Some(9);
+        let (h2, _) = table.insert_or_replace_with_handles(clean_entry, &[]);
+        let h2 = h2.unwrap();
+        let gen_clean = table.get_by_handle(h2).unwrap().content.producer_gen();
+        assert_eq!(table.clean_lru.len(), 1);
+        assert!(table.trim_owned_rows(21, Arc::from([(0x20_0000, 0x1000)])));
+        let e_clean = table.find_by_image_id(21).unwrap();
+        assert!(!e_clean.content.is_drawn());
+        assert_eq!(e_clean.owned_rows().as_ref(), []);
+        assert!(e_clean.page_stamps.is_empty());
+        assert_eq!(e_clean.region_write_epoch, None);
+        assert_eq!(e_clean.content.producer_gen(), gen_clean + 1);
+        assert_eq!(table.handle_for_key(&k_clean), None);
+        assert_eq!(table.dirty_count(), 0);
+        assert_eq!(table.clean_lru.len(), 1);
+        assert_eq!(table.take_out_by_image_id(21).unwrap().image_id, 21);
+        assert_eq!(table.clean_lru.len(), 0);
     }
 }

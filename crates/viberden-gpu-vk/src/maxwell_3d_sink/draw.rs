@@ -63,9 +63,9 @@ use super::worker::{
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
 use crate::maxwell_3d::{
     EarlyCopy, MAX_COLOR_ATTACHMENTS, Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexLayout,
-    Maxwell3dViewport, MipChainSlice, ResidentRtAttachmentReq, ResidentSurfaceSnapshot,
-    ResidentTexBinding, ResidentTexSource, ResidentZetaAttachmentReq, Vk3dPerfAtomics,
-    XfbBufferTarget, is_bc_vk_format, map_rt_format_to_vk, map_tic_format_to_vk,
+    Maxwell3dViewport, ResidentRtAttachmentReq, ResidentSurfaceSnapshot, ResidentTexBinding,
+    ResidentTexSource, ResidentZetaAttachmentReq, Vk3dPerfAtomics, XfbBufferTarget,
+    is_bc_vk_format, map_rt_format_to_vk, map_tic_format_to_vk,
 };
 use crate::maxwell_3d_state::{
     DepthState, Maxwell3dMipCopyRegion, Maxwell3dSampleCount, Maxwell3dSamplerConfig,
@@ -1241,34 +1241,34 @@ impl ImageStage {
                                 true
                             }
                         }),
-                        ResidentTexSource::MipChainAssemble { mips, .. } => mips
-                            .iter()
-                            .flat_map(MipChainSlice::surfaces)
-                            .all(|mip_key| {
-                                surfaces.get(mip_key).is_some_and(|s| {
-                                    if s.dirty_on_gpu {
-                                        true
-                                    } else {
-                                        all_dirty_now = false;
-                                        if s.page_stamps.is_empty() {
-                                            false
-                                        } else {
-                                            if let (Some(s_slot), Some(id_slot)) = (
-                                                inline_stamps.get_mut(inline_len),
-                                                inline_ids.get_mut(inline_len),
-                                            ) {
-                                                *s_slot = &s.page_stamps;
-                                                *id_slot = Some((s.image_id, &s.page_stamps));
-                                                inline_len = inline_len.saturating_add(1);
-                                            } else {
-                                                overflow_stamps.push(&s.page_stamps);
-                                                overflow_ids.push((s.image_id, &s.page_stamps));
-                                            }
+                        ResidentTexSource::MipChainAssemble { mips, .. } => {
+                            mips.iter().all(|slice| {
+                                slice.converted.is_none()
+                                    && surfaces.get(&slice.surface).is_some_and(|s| {
+                                        if s.dirty_on_gpu {
                                             true
+                                        } else {
+                                            all_dirty_now = false;
+                                            if s.page_stamps.is_empty() {
+                                                false
+                                            } else {
+                                                if let (Some(s_slot), Some(id_slot)) = (
+                                                    inline_stamps.get_mut(inline_len),
+                                                    inline_ids.get_mut(inline_len),
+                                                ) {
+                                                    *s_slot = &s.page_stamps;
+                                                    *id_slot = Some((s.image_id, &s.page_stamps));
+                                                    inline_len = inline_len.saturating_add(1);
+                                                } else {
+                                                    overflow_stamps.push(&s.page_stamps);
+                                                    overflow_ids.push((s.image_id, &s.page_stamps));
+                                                }
+                                                true
+                                            }
                                         }
-                                    }
-                                })
-                            }),
+                                    })
+                            })
+                        }
                     });
                     // Capture lock-free region epochs BEFORE validating clean surfaces so any
                     // concurrent CPU write either fails validation or bumps the epoch after.
@@ -1833,7 +1833,7 @@ impl ImageStage {
             let mut all_pages_covered = watched_epochs.all_pages_ok;
             let mut all_tex_pages_covered = watched_epochs.all_tex_pages_ok;
             let all_desc_words_covered = watched_epochs.all_desc_words_ok;
-            let has_converted_from_memory = res_tex_ctx
+            let has_converted_level = res_tex_ctx
                 .out_bindings
                 .get(res_bind_base..)
                 .unwrap_or_default()
@@ -1842,11 +1842,7 @@ impl ImageStage {
                     matches!(
                         &rb.source,
                         ResidentTexSource::MipChainAssemble { mips, .. }
-                            if mips.iter().any(|s| {
-                                s.converted
-                                    .as_ref()
-                                    .is_some_and(|c| !c.from_memory.is_empty())
-                            })
+                            if mips.iter().any(|s| s.converted.is_some())
                     )
                 });
             // Nobody watches the memory of a texture that the decode cache does not hold.
@@ -1857,7 +1853,7 @@ impl ImageStage {
             if capture_memo
                 && !is_verify_mode
                 && !skipped_now
-                && !has_converted_from_memory
+                && !has_converted_level
                 && all_regions_covered
                 && let (Some(sk), Some(mapping_counts), Some(cg)) =
                     (shader_key_opt, mapping_counts, cur_global_tex)

@@ -51,9 +51,11 @@ impl Stretches {
 
 struct Seen {
     ranges: Arc<[(u64, u64)]>,
+    /// Owned subset when the surface has been trimmed in place (`None` = whole surface).
+    owned_rows: Option<Arc<[(u64, u64)]>>,
     /// It holds bytes that guest memory lacks.
     drawn: bool,
-    /// A texture may be read from it: guest memory did not change under it.
+    /// A texture may be read from it directly as a whole surface.
     usable: bool,
     round: u64,
 }
@@ -89,10 +91,13 @@ impl SeenSurfaces {
         for surface in surfaces.iter() {
             let ranges = &surface.key.phys_ranges;
             let drawn = surface.dirty_on_gpu;
+            let partial = surface.is_partial();
             match self.by_image.entry(surface.image_id) {
                 Entry::Occupied(mut seen) => {
                     let seen = seen.get_mut();
-                    let usable = if drawn {
+                    let usable = if partial {
+                        false
+                    } else if drawn {
                         true
                     } else if surface.page_stamps.is_empty() {
                         false
@@ -102,18 +107,23 @@ impl SeenSurfaces {
                     } else {
                         bus.validate_gpu_page_epochs(&surface.page_stamps)
                     };
-                    if (seen.drawn, seen.usable) != (drawn, usable) {
+                    if (seen.drawn, seen.usable) != (drawn, usable)
+                        || seen.owned_rows != surface.owned_rows
+                    {
                         changed.push(Arc::clone(ranges));
                     }
+                    seen.owned_rows.clone_from(&surface.owned_rows);
                     (seen.drawn, seen.usable, seen.round) = (drawn, usable, round);
                 }
                 Entry::Vacant(place) => {
-                    let usable = drawn
-                        || (!surface.page_stamps.is_empty()
-                            && bus.validate_gpu_page_epochs(&surface.page_stamps));
+                    let usable = !partial
+                        && (drawn
+                            || (!surface.page_stamps.is_empty()
+                                && bus.validate_gpu_page_epochs(&surface.page_stamps)));
                     changed.push(Arc::clone(ranges));
                     place.insert(Seen {
                         ranges: Arc::clone(ranges),
+                        owned_rows: surface.owned_rows.clone(),
                         drawn,
                         usable,
                         round,
@@ -221,16 +231,21 @@ impl CachedBindlessHeapState {
         // same key by now.
         let usable: FxHashMap<&ResidentSurfaceKey, bool> = there
             .iter()
+            .filter(|surface| !surface.is_partial())
             .map(|surface| (&surface.key, self.seen_surfaces.is_usable(surface)))
             .collect();
         let mut chains = Vec::new();
         let mut place = 0_usize;
         self.mip_chain_slots.retain(|chain| {
             let mut changed = false;
-            let whole = (chain.mips.iter().flat_map(MipChainSlice::surfaces)).all(|key| {
-                !touched(&key.phys_ranges) || {
-                    changed = true;
-                    usable.get(key).copied().unwrap_or(false)
+            let whole = chain.mips.iter().all(|slice| {
+                if slice.converted.is_some() {
+                    !slice.surfaces().any(|key| touched(&key.phys_ranges))
+                } else {
+                    !touched(&slice.surface.phys_ranges) || {
+                        changed = true;
+                        usable.get(&slice.surface).copied().unwrap_or(false)
+                    }
                 }
             });
             let stays = whole && !has_slot(found, chain.slot);
@@ -289,7 +304,10 @@ impl CachedBindlessHeapState {
         self.followed_clean_keys.clear();
         let mut follows = false;
         let mut overflow_keys = false;
-        for surface in surfaces.iter().filter(|surface| !surface.dirty_on_gpu) {
+        for surface in surfaces
+            .iter()
+            .filter(|surface| !surface.dirty_on_gpu && !surface.is_partial())
+        {
             if self.is_under_a_texture(surface) {
                 follows = true;
                 if self.followed_clean_keys.len() < 512 {
@@ -475,5 +493,36 @@ mod tests {
         seen.follow(&list(std::slice::from_ref(&unknown)), &guest);
         assert!(!seen.is_usable(&unknown));
         assert!(!seen.is_usable(second.get(1).unwrap()));
+    }
+
+    #[test]
+    fn seen_surfaces_detects_in_place_trim_and_marks_partial_unusable() {
+        let guest = Written(Vec::new());
+        let list = |surfaces: &[ResidentSurfaceSnapshot]| surfaces.iter().cloned().collect();
+        let whole = surface(1, &[(0x2000, 0x200)], true);
+        let first: SurfaceList = list(std::slice::from_ref(&whole));
+        let mut seen = SeenSurfaces::of(&first, &guest);
+        assert!(seen.is_usable(&whole));
+        assert_eq!(seen.follow(&first, &guest).0, []);
+
+        // Trimming in place keeps the same image_id and dirty_on_gpu, but detaches the surface
+        // from whole-surface lookup and must emit a change stretch for its range.
+        let trimmed = ResidentSurfaceSnapshot {
+            owned_rows: Some(Arc::from([(0x2100, 0x100)])),
+            ..whole.clone()
+        };
+        let second: SurfaceList = list(std::slice::from_ref(&trimmed));
+        assert_eq!(seen.follow(&second, &guest).0, [(0x2000, 0x2200)]);
+        assert!(!seen.is_usable(&trimmed));
+        assert_eq!(seen.follow(&second, &guest).0, []);
+
+        // A further trim on the already-partial surface must also emit a change stretch.
+        let trimmed_again = ResidentSurfaceSnapshot {
+            owned_rows: Some(Arc::from([(0x2180, 0x80)])),
+            ..whole
+        };
+        let third: SurfaceList = list(std::slice::from_ref(&trimmed_again));
+        assert_eq!(seen.follow(&third, &guest).0, [(0x2000, 0x2200)]);
+        assert!(!seen.is_usable(&trimmed_again));
     }
 }

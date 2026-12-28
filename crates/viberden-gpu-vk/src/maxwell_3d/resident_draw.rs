@@ -504,7 +504,11 @@ impl Maxwell3dVkSession {
                     let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                     let (_, dev) = dev_handles(ctx)?;
                     let resolved_h = (*handle)
-                        .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
+                        .filter(|&h| {
+                            self.resident_surfaces
+                                .get_by_handle(h)
+                                .is_some_and(|e| !e.is_partial() && e.key == *surface_key)
+                        })
                         .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
                         .ok_or_else(finished_err)?;
                     let entry = self
@@ -552,7 +556,11 @@ impl Maxwell3dVkSession {
                     copy_extent,
                 } => {
                     let resolved_h = (*handle)
-                        .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
+                        .filter(|&h| {
+                            self.resident_surfaces
+                                .get_by_handle(h)
+                                .is_some_and(|e| !e.is_partial() && e.key == *surface_key)
+                        })
                         .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
                         .ok_or_else(finished_err)?;
                     let (shape, aspect_all, src_image_id, src_producer_gen) = {

@@ -572,6 +572,7 @@ fn try_hand_over_refuses_stale_snapshots() {
     use std::sync::Arc;
 
     let mut bus = ResidentTestBus::new(0x6_0000_0000);
+    bus.inner.write_bytes(MEMORY, &noise(31, MEMORY_LEN));
     let mut sink = sink_with("gpu");
     let target = sink.image.compute_dummy_target;
     let key = ResidentSurfaceKey {
@@ -617,6 +618,104 @@ fn try_hand_over_refuses_stale_snapshots() {
         .try_hand_over(&next, &[], &[], &target, &stale, &mut work_seqs, &mut bus)
         .unwrap();
     assert_eq!(res, HandedOver::Refused("old_snapshots"));
+}
+
+#[test]
+fn try_hand_over_refuses_in_use_when_superseded_or_kept_whole() {
+    use super::super::hand_over::{HandedOver, NextSurface};
+    use crate::maxwell_3d::TargetFormat;
+    use crate::maxwell_3d_state::Maxwell3dSampleCount;
+    use crate::resident_surfaces::{
+        ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
+    };
+    use std::sync::Arc;
+
+    let mut bus = ResidentTestBus::new(0x6_0000_0000);
+    bus.inner.write_bytes(MEMORY, &noise(31, MEMORY_LEN));
+    let mut sink = sink_with("gpu");
+    let old = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(
+            0x1000,
+            (64, 64),
+            Rows::Blocks(1),
+            MaxwellRtFormat::A8B8G8R8Unorm,
+        )
+        .clear()
+    };
+    sink.clear(&old, &mut bus).unwrap();
+
+    let old_snap = sink.image.mirror.list().iter().next().unwrap().clone();
+    let old_id = old_snap.image_id;
+    let old_key = old_snap.key.clone();
+    let snapshots = sink.image.mirror.list().clone();
+    let target = sink.image.compute_dummy_target;
+
+    let next_key = ResidentSurfaceKey {
+        phys_ranges: Arc::from([(bus.phys_offset + MEMORY + 0x1000, 0x1000)]),
+        width: 64,
+        height: 16,
+        depth: 1,
+        is_3d: false,
+        array_layers: 1,
+        bpp_bytes: 4,
+        layout: ResidentSurfaceLayout::Linear { pitch_bytes: 256 },
+        sample_count: Maxwell3dSampleCount::S1,
+        is_depth_stencil: false,
+        canonical_format: ash::vk::Format::R32_UINT,
+        zeta_guest_format: None,
+    };
+    let packing = ResidentSurfacePackingMeta::Fermi2d {
+        surface: viberden_gpu_core::maxwell::Fermi2dSurface {
+            address: GpuVAddr::new(MEMORY + 0x1000),
+            format: 0xE4,
+            width: 64,
+            height: 16,
+            depth: 1,
+            layer: 0,
+            layout: viberden_gpu_core::maxwell::Fermi2dSurfaceLayout::Linear { pitch: 256 },
+        },
+        bpp_bytes: 4,
+    };
+    let next = NextSurface {
+        key: &next_key,
+        full_overwrite: true,
+        image: Some((TargetFormat::Color(ash::vk::Format::R32_UINT), &packing)),
+    };
+    let kept_old = NextSurface {
+        key: &old_key,
+        full_overwrite: false,
+        image: None,
+    };
+    let mut work_seqs = sink.data.alloc_image_work_seqs();
+    let res_superseded = sink
+        .image
+        .try_hand_over(
+            &next,
+            &[],
+            &[old_id],
+            &target,
+            &snapshots,
+            &mut work_seqs,
+            &mut bus,
+        )
+        .unwrap();
+    assert_eq!(res_superseded, HandedOver::Refused("in_use"));
+
+    let res_kept = sink
+        .image
+        .try_hand_over(
+            &next,
+            &[kept_old],
+            &[],
+            &target,
+            &snapshots,
+            &mut work_seqs,
+            &mut bus,
+        )
+        .unwrap();
+    assert_eq!(res_kept, HandedOver::Refused("in_use"));
+    assert_eq!(sink.finish().unwrap().error_count, 0);
 }
 
 #[test]
@@ -667,4 +766,595 @@ fn chained_hand_overs_in_one_op_use_distinct_work_seqs() {
     assert_eq!((through_memory.0, through_memory.1 > 0), (0, true));
     assert_eq!(on_gpu, (2, 0));
     assert!(expected == got, "guest memory differs");
+}
+
+#[test]
+fn in_place_trim_full_overwrite_keeps_untouched_bytes_without_leftovers() {
+    use MaxwellRtFormat as F;
+    let old = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x1000, (64, 64), Rows::Blocks(1), F::A8B8G8R8Unorm).clear()
+    };
+    let new = color(0x1000, (64, 32), Rows::Blocks(1), F::R32Uint);
+    let whole_new = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..new.clear()
+    };
+    let outcomes = ["land", "gpu"].map(|alias| {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.inner.write_bytes(MEMORY, &noise(11, MEMORY_LEN));
+        let mut sink = sink_with(alias);
+        sink.clear(&old, &mut bus).unwrap();
+        sink.clear(&whole_new, &mut bus).unwrap();
+        let stats = (
+            sink.image.perf.hand_overs.load(Ordering::Relaxed),
+            sink.image.perf.in_place_trims.load(Ordering::Relaxed),
+            bus.land_calls,
+            sink.image.mirror.len(),
+        );
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        (stats, bus.inner.read_bytes(MEMORY, MEMORY_LEN))
+    });
+    let [(_, expected), (on_gpu, got)] = outcomes;
+    assert_eq!(on_gpu, (1, 1, 0, 2));
+    assert!(expected == got, "guest memory differs after in-place trim");
+}
+
+#[test]
+fn second_full_overwrite_covering_remaining_half_retires_trimmed_surface() {
+    use MaxwellRtFormat as F;
+    let old = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x1000, (64, 64), Rows::Blocks(1), F::A8B8G8R8Unorm).clear()
+    };
+    let first = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x1000, (64, 32), Rows::Blocks(1), F::R32Uint).clear()
+    };
+    let second = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x3000, (64, 32), Rows::Blocks(1), F::R32Uint).clear()
+    };
+    let outcomes = ["land", "gpu"].map(|alias| {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.inner.write_bytes(MEMORY, &noise(13, MEMORY_LEN));
+        let mut sink = sink_with(alias);
+        sink.clear(&old, &mut bus).unwrap();
+        sink.clear(&first, &mut bus).unwrap();
+        sink.clear(&second, &mut bus).unwrap();
+        let stats = (
+            sink.image.perf.hand_overs.load(Ordering::Relaxed),
+            sink.image.perf.in_place_trims.load(Ordering::Relaxed),
+            bus.land_calls,
+            sink.image.mirror.len(),
+        );
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        (stats, bus.inner.read_bytes(MEMORY, MEMORY_LEN))
+    });
+    let [(_, expected), (on_gpu, got)] = outcomes;
+    // First full overwrite trims `old` in place; second covers `old`'s remaining half and retires
+    // it directly without another hand-over or landing.
+    assert_eq!(on_gpu, (1, 1, 0, 2));
+    assert!(
+        expected == got,
+        "guest memory differs after retiring trimmed surface"
+    );
+}
+
+#[test]
+fn partial_draw_spanning_trimmed_and_new_surface_combines_both_via_plan_owned() {
+    use MaxwellRtFormat as F;
+    let old = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x1000, (64, 64), Rows::Blocks(1), F::A8B8G8R8Unorm).clear()
+    };
+    let half = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x1000, (64, 32), Rows::Blocks(1), F::R32Uint).clear()
+    };
+    // Partial clear (with scissor -> `full_overwrite == false`) spans both `half` ([0x2000..0x3000))
+    // and the remaining trimmed `old` ([0x3000..0x4000)).
+    let span = color(0x2000, (64, 32), Rows::Blocks(1), F::R16G16Uint).clear();
+    let outcomes = ["land", "gpu"].map(|alias| {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.inner.write_bytes(MEMORY, &noise(17, MEMORY_LEN));
+        let mut sink = sink_with(alias);
+        sink.clear(&old, &mut bus).unwrap();
+        sink.clear(&half, &mut bus).unwrap();
+        sink.clear(&span, &mut bus).unwrap();
+        let stats = (
+            sink.image.perf.hand_overs.load(Ordering::Relaxed),
+            sink.image.perf.in_place_trims.load(Ordering::Relaxed),
+            bus.land_calls,
+        );
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        (stats, bus.inner.read_bytes(MEMORY, MEMORY_LEN))
+    });
+    let [(_, expected), (on_gpu, got)] = outcomes;
+    assert_eq!(on_gpu, (2, 1, 0));
+    assert!(
+        expected == got,
+        "guest memory differs after partial draw over trimmed + new sources"
+    );
+}
+
+#[test]
+fn forget_leftovers_trims_partial_surface_in_place_without_landing() {
+    use MaxwellRtFormat as F;
+    let old = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x1000, (64, 64), Rows::Blocks(1), F::A8B8G8R8Unorm).clear()
+    };
+    let mid = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x2000, (64, 16), Rows::Blocks(1), F::R32Uint).clear()
+    };
+    let before = noise(19, MEMORY_LEN);
+    let exact = {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.inner.write_bytes(MEMORY, &before);
+        let mut sink = sink_with("land");
+        sink.clear(&old, &mut bus).unwrap();
+        sink.clear(&mid, &mut bus).unwrap();
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        bus.inner.read_bytes(MEMORY, MEMORY_LEN)
+    };
+    assert!(exact[0x1000..0x2000] != before[0x1000..0x2000]);
+    assert!(exact[0x3000..0x5000] != before[0x3000..0x5000]);
+
+    let mut bus = ResidentTestBus::new(0x6_0000_0000);
+    bus.inner.write_bytes(MEMORY, &before);
+    let mut sink = sink_with("gpu,image_to_buffer=forget");
+    sink.clear(&old, &mut bus).unwrap();
+    sink.clear(&mid, &mut bus).unwrap();
+    assert_eq!(sink.image.perf.in_place_trims.load(Ordering::Relaxed), 1);
+
+    let handle = sink.land_handle();
+    let lead_phys = bus.phys_offset + MEMORY + 0x1000;
+    // Forget ONLY the leading slice [0x1000..0x2000) of trimmed `old`; keep [0x3000..0x5000).
+    let forgotten = handle.forget_leftovers(&[(lead_phys, 0x1000)]).unwrap();
+    assert_eq!(forgotten.discarded, [] as [u64; 0]);
+    assert_eq!(forgotten.trimmed.len(), 1);
+    assert_eq!(forgotten.trimmed[0].1, [(lead_phys, 0x1000)]);
+    // Re-forgetting the same range is a no-op.
+    assert!(
+        handle
+            .forget_leftovers(&[(lead_phys, 0x1000)])
+            .unwrap()
+            .is_empty()
+    );
+
+    let landed = handle.land_all_dirty_surfaces(&mut bus).unwrap();
+    assert_eq!(landed, 2);
+    let memory = bus.inner.read_bytes(MEMORY, MEMORY_LEN);
+    assert!(
+        memory[..0x2000] == before[..0x2000],
+        "forgotten leading slice was written"
+    );
+    assert!(
+        memory[0x2000..0x3000] == exact[0x2000..0x3000],
+        "mid surface mismatch"
+    );
+    assert!(
+        memory[0x3000..0x5000] == exact[0x3000..0x5000],
+        "untouched trailing slice mismatch"
+    );
+    assert_eq!(sink.finish().unwrap().error_count, 0);
+}
+
+#[test]
+fn redrawing_same_key_after_in_place_trim_succeeds_without_in_use_refusal() {
+    use MaxwellRtFormat as F;
+    // Frame N draws K ([0x1000..0x5000)), then a smaller full overwrite trims K in place.
+    // Frame N+1 redraws the exact same key K (both partial and full): partial K must NOT trigger
+    // a false `in_use` refusal against `kept` containing K.
+    let key_k = color(0x1000, (64, 64), Rows::Blocks(1), F::A8B8G8R8Unorm);
+    let initial_k = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..key_k.clear()
+    };
+    let half = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x1000, (64, 32), Rows::Blocks(1), F::R32Uint).clear()
+    };
+    for full_redraw in [false, true] {
+        let redraw_k = if full_redraw {
+            Maxwell3dClearSnapshot {
+                scissor: None,
+                ..key_k.clear()
+            }
+        } else {
+            key_k.clear()
+        };
+        let outcomes = ["land", "gpu"].map(|alias| {
+            let mut bus = ResidentTestBus::new(0x6_0000_0000);
+            bus.inner.write_bytes(MEMORY, &noise(23, MEMORY_LEN));
+            let mut sink = sink_with(alias);
+            sink.clear(&initial_k, &mut bus).unwrap();
+            sink.clear(&half, &mut bus).unwrap();
+            sink.clear(&redraw_k, &mut bus).unwrap();
+            let stats = (
+                sink.image.perf.hand_overs.load(Ordering::Relaxed),
+                sink.image.perf.in_place_trims.load(Ordering::Relaxed),
+                bus.land_calls,
+            );
+            sink.land_handle()
+                .land_all_dirty_surfaces(&mut bus)
+                .unwrap();
+            assert_eq!(sink.finish().unwrap().error_count, 0);
+            (stats, bus.inner.read_bytes(MEMORY, MEMORY_LEN))
+        });
+        let [(_, expected), (on_gpu, got)] = outcomes;
+        // Partial redraw triggers a second GPU hand-over (combining trimmed K + half) with 0
+        // landings; full redraw supersedes both trimmed K and half directly with 0 landings.
+        let expected_ho = if full_redraw { 1 } else { 2 };
+        assert_eq!(on_gpu, (expected_ho, 1, 0), "full_redraw={full_redraw}");
+        assert!(
+            expected == got,
+            "guest memory mismatch full_redraw={full_redraw}"
+        );
+    }
+}
+
+#[test]
+fn stale_trim_after_forget_leftovers_does_not_restore_forgotten_range_and_advances_gen() {
+    use super::super::worker::{ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg};
+    use crate::maxwell_3d::{TargetFormat, TrimAndCreateSurfaceReq};
+    use crate::maxwell_3d_state::Maxwell3dSampleCount;
+    use crate::resident_surfaces::{
+        ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
+    };
+    use ash::vk;
+    use std::sync::{Arc, mpsc};
+    use viberden_gpu_core::maxwell::{Fermi2dSurface, Fermi2dSurfaceLayout};
+
+    use MaxwellRtFormat as F;
+    let old = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x1000, (64, 64), Rows::Blocks(1), F::A8B8G8R8Unorm).clear()
+    };
+    let mid = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x2000, (64, 16), Rows::Blocks(1), F::R32Uint).clear()
+    };
+    let before = noise(29, MEMORY_LEN);
+    let exact = {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.inner.write_bytes(MEMORY, &before);
+        let mut sink = sink_with("land");
+        sink.clear(&old, &mut bus).unwrap();
+        sink.clear(&mid, &mut bus).unwrap();
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        bus.inner.read_bytes(MEMORY, MEMORY_LEN)
+    };
+
+    let mut bus = ResidentTestBus::new(0x6_0000_0000);
+    bus.inner.write_bytes(MEMORY, &before);
+    let mut sink = sink_with("gpu,image_to_buffer=forget");
+    sink.clear(&old, &mut bus).unwrap();
+    sink.clear(&mid, &mut bus).unwrap();
+    assert_eq!(sink.image.perf.in_place_trims.load(Ordering::Relaxed), 1);
+
+    let old_id = sink
+        .image
+        .mirror
+        .list()
+        .iter()
+        .find(|s| s.is_partial())
+        .unwrap()
+        .image_id;
+    let query_gen = |sink: &mut VkMaxwell3dSink| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        sink.image
+            .ensure_worker_flushed()
+            .unwrap()
+            .send(WorkerMsg::CheckProducerGen {
+                image_id: old_id,
+                reply: tx,
+            })
+            .unwrap();
+        rx.recv().unwrap().unwrap()
+    };
+    let gen1 = query_gen(&mut sink);
+
+    let handle = sink.land_handle();
+    let lead_phys = bus.phys_offset + MEMORY + 0x1000;
+    assert_eq!(
+        handle
+            .forget_leftovers(&[(lead_phys, 0x1000)])
+            .unwrap()
+            .trimmed
+            .len(),
+        1
+    );
+    let gen2 = query_gen(&mut sink);
+    assert!(gen2 > gen1, "forget_leftovers trim must bump producer_gen");
+
+    let sentinel = [0x7Eu8; 0x1000];
+    bus.inner.write_bytes(MEMORY + 0x1000, &sentinel);
+
+    // Send a stale TrimAndCreateSurfaceAsync carrying `{R, A}` computed before `forget_leftovers`
+    // removed `R`: the worker must intersect with current owned rows so `R` is NOT restored.
+    let tail_key = ResidentSurfaceKey {
+        phys_ranges: Arc::from([(lead_phys + 0x3000, 0x1000)]),
+        width: 64,
+        height: 16,
+        depth: 1,
+        is_3d: false,
+        array_layers: 1,
+        bpp_bytes: 4,
+        layout: ResidentSurfaceLayout::Linear { pitch_bytes: 256 },
+        sample_count: Maxwell3dSampleCount::S1,
+        is_depth_stencil: false,
+        canonical_format: vk::Format::R32_UINT,
+        zeta_guest_format: None,
+    };
+    let tail_packing = ResidentSurfacePackingMeta::Fermi2d {
+        surface: Fermi2dSurface {
+            address: GpuVAddr::new(0),
+            format: 0xE4,
+            width: 64,
+            height: 16,
+            depth: 1,
+            layer: 0,
+            layout: Fermi2dSurfaceLayout::Linear { pitch: 256 },
+        },
+        bpp_bytes: 4,
+    };
+    let stale_owned = Arc::from([(lead_phys, 0x1000), (lead_phys + 0x2000, 0x1000)]);
+    let sync = OptimisticSurfaceSync {
+        pre_mark_seq: 0,
+        expected_surface_count: 0,
+        expected_dirty_count: 0,
+    };
+    sink.image
+        .ensure_worker_flushed()
+        .unwrap()
+        .send(WorkerMsg::TrimAndCreateSurfaceAsync {
+            target: ActiveSessionKey::single(64, 16, F::R32Uint, None, Maxwell3dSampleCount::S1),
+            req: Box::new(TrimAndCreateSurfaceReq {
+                target_key: tail_key,
+                format: TargetFormat::Color(vk::Format::R32_UINT),
+                packing: tail_packing,
+                image_id: 999_001,
+                removed_source_ids: Vec::new(),
+                trimmed_sources: vec![(old_id, stale_owned)],
+            }),
+            optimistic_sync: sync,
+        })
+        .unwrap();
+    assert!(
+        query_gen(&mut sink) > gen2,
+        "in-place trim must bump producer_gen"
+    );
+
+    let _ = handle.land_all_dirty_surfaces(&mut bus).unwrap();
+    let memory = bus.inner.read_bytes(MEMORY, MEMORY_LEN);
+    assert_eq!(&memory[0x1000..0x2000], &sentinel[..]);
+    assert_eq!(&memory[0x3000..0x4000], &exact[0x3000..0x4000]);
+    assert_eq!(sink.finish().unwrap().error_count, 0);
+}
+
+#[test]
+fn evict_resident_surfaces_removes_clean_entry_and_reports_remaining_dirty_count() {
+    use super::super::worker::WorkerMsg;
+    use std::sync::mpsc;
+
+    use MaxwellRtFormat as F;
+    let s1 = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x1000, (64, 16), Rows::Blocks(0), F::A8B8G8R8Unorm).clear()
+    };
+    let s2 = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x5000, (64, 16), Rows::Blocks(0), F::A8B8G8R8Unorm).clear()
+    };
+    let s3 = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x9000, (64, 16), Rows::Blocks(0), F::A8B8G8R8Unorm).clear()
+    };
+    let mut bus = ResidentTestBus::new(0x6_0000_0000);
+    bus.inner.write_bytes(MEMORY, &noise(41, MEMORY_LEN));
+    let mut sink = sink_with("gpu");
+
+    // Draw s1 and land it so it becomes clean, then draw s2 and s3 (2 dirty surfaces remain).
+    sink.clear(&s1, &mut bus).unwrap();
+    let clean_id = sink.image.mirror.list().iter().next().unwrap().image_id;
+    sink.land_handle()
+        .land_all_dirty_surfaces(&mut bus)
+        .unwrap();
+    sink.clear(&s2, &mut bus).unwrap();
+    sink.clear(&s3, &mut bus).unwrap();
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    sink.image
+        .ensure_worker_flushed()
+        .unwrap()
+        .send(WorkerMsg::EvictResidentSurfaces {
+            image_ids: vec![clean_id],
+            reply: tx,
+        })
+        .unwrap();
+    let remaining_dirty = rx.recv().unwrap();
+    assert_eq!(remaining_dirty, 2);
+    assert_eq!(sink.finish().unwrap().error_count, 0);
+}
+
+#[test]
+fn pre_land_and_optimistic_trim_handle_partial_eviction_supersede_and_topology() {
+    use super::super::hand_over::NextSurface;
+    use std::sync::Arc;
+
+    use MaxwellRtFormat as F;
+    let key_k = color(0x1000, (64, 64), Rows::Blocks(1), F::A8B8G8R8Unorm);
+    let s1 = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..key_k.clear()
+    };
+    let half = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x1000, (64, 32), Rows::Blocks(1), F::R32Uint).clear()
+    };
+    let s2 = Maxwell3dClearSnapshot {
+        scissor: None,
+        ..color(0x9000, (64, 16), Rows::Blocks(0), F::A8B8G8R8Unorm).clear()
+    };
+    let mut bus = ResidentTestBus::new(0x6_0000_0000);
+    bus.inner.write_bytes(MEMORY, &noise(43, MEMORY_LEN));
+    let mut sink = sink_with("gpu");
+
+    // 1) `apply_optimistic_surface_updates_with_trims` with ONLY `trimmed` non-empty must bump
+    //    `topology_epoch`.
+    sink.clear(&s1, &mut bus).unwrap();
+    let k_snap = sink.image.mirror.list().iter().next().unwrap().clone();
+    let topo_before = sink.image.topology_epoch.load(Ordering::Acquire);
+    let _ = sink.image.apply_optimistic_surface_updates_with_trims(
+        Vec::new(),
+        &[],
+        &[(
+            k_snap.image_id,
+            Arc::from([(bus.phys_offset + MEMORY + 0x3000, 0x2000)]),
+        )],
+        false,
+    );
+    assert!(sink.image.topology_epoch.load(Ordering::Acquire) > topo_before);
+
+    // 2) `pre_land_for_resident_keys` with `full_overwrite = true`:
+    //    - A whole surface with the SAME key `K` is NOT superseded.
+    //    - A partial surface with the SAME key `K` IS superseded.
+    let mut bus2 = ResidentTestBus::new(0x6_0000_0000);
+    bus2.inner.write_bytes(MEMORY, &noise(43, MEMORY_LEN));
+    let mut sink2 = sink_with("gpu");
+    sink2.clear(&s1, &mut bus2).unwrap();
+    let whole_k = sink2.image.mirror.list().iter().next().unwrap().clone();
+    let target = sink2.image.compute_dummy_target;
+    let next_k = NextSurface {
+        key: &whole_k.key,
+        full_overwrite: true,
+        image: None,
+    };
+    let mut snaps2 = sink2.image.mirror.list();
+    let mut work_seqs = sink2.data.alloc_image_work_seqs();
+    let pre_whole = sink2
+        .image
+        .pre_land_for_resident_keys(&[next_k], &mut snaps2, &target, &mut work_seqs, &mut bus2)
+        .unwrap();
+    assert_eq!(pre_whole.superseded, [] as [u64; 0]);
+    assert!(sink2.image.mirror.get(&whole_k.key).is_some());
+
+    // Trim `K` in place via `half`, then call `pre_land_for_resident_keys` for full overwrite `K`:
+    // partial `K` must be superseded.
+    sink2.clear(&half, &mut bus2).unwrap();
+    let partial_k_id = sink2
+        .image
+        .mirror
+        .list()
+        .iter()
+        .find(|s| s.is_partial())
+        .unwrap()
+        .image_id;
+    let next_k_again = NextSurface {
+        key: &whole_k.key,
+        full_overwrite: true,
+        image: None,
+    };
+    let mut snaps2b = sink2.image.mirror.list();
+    let mut work_seqs = sink2.data.alloc_image_work_seqs();
+    let pre_partial = sink2
+        .image
+        .pre_land_for_resident_keys(
+            &[next_k_again],
+            &mut snaps2b,
+            &target,
+            &mut work_seqs,
+            &mut bus2,
+        )
+        .unwrap();
+    assert!(pre_partial.superseded.contains(&partial_k_id));
+
+    // 3) Budget eviction in `pre_land_for_resident_keys`:
+    //    With a tiny VRAM budget, an unrelated surface AND a partial surface with the same key as
+    //    `target_keys[1]` are evicted, while a whole surface matching `target_keys[0]` is kept.
+    let mut bus3 = ResidentTestBus::new(0x6_0000_0000);
+    bus3.inner.write_bytes(MEMORY, &noise(43, MEMORY_LEN));
+    let mut sink3 = sink_with("gpu");
+    sink3.clear(&s1, &mut bus3).unwrap();
+    sink3.clear(&half, &mut bus3).unwrap();
+    sink3.clear(&s2, &mut bus3).unwrap();
+    let s2_snap = sink3
+        .image
+        .mirror
+        .list()
+        .iter()
+        .find(|s| !s.is_partial() && s.key.height == 16)
+        .unwrap()
+        .clone();
+    let evicted_partial_id = sink3
+        .image
+        .mirror
+        .list()
+        .iter()
+        .find(|s| s.is_partial())
+        .unwrap()
+        .image_id;
+    sink3.image.device_local_bytes.store(1, Ordering::Release);
+    sink3.image.pre_land_under_budget = false;
+    let next_s2 = NextSurface {
+        key: &s2_snap.key,
+        full_overwrite: false,
+        image: None,
+    };
+    let next_k_target = NextSurface {
+        key: &whole_k.key,
+        full_overwrite: false,
+        image: None,
+    };
+    let mut snaps3: crate::maxwell_3d::SurfaceList = sink3
+        .image
+        .mirror
+        .list()
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            s.footprint_bytes = if s.image_id == s2_snap.image_id {
+                1
+            } else {
+                2 << 30
+            };
+            s
+        })
+        .collect();
+    let mut work_seqs = sink3.data.alloc_image_work_seqs();
+    let _ = sink3
+        .image
+        .pre_land_for_resident_keys(
+            &[next_s2, next_k_target],
+            &mut snaps3,
+            &target,
+            &mut work_seqs,
+            &mut bus3,
+        )
+        .unwrap();
+    assert_eq!(sink3.image.perf.pre_land_evicts.load(Ordering::Relaxed), 2);
+    assert!(snaps3.iter().any(|s| s.image_id == s2_snap.image_id));
+    assert!(!snaps3.iter().any(|s| s.image_id == evicted_partial_id));
+
+    assert_eq!(sink.finish().unwrap().error_count, 0);
+    assert_eq!(sink2.finish().unwrap().error_count, 0);
+    assert_eq!(sink3.finish().unwrap().error_count, 0);
 }

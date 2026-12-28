@@ -9,7 +9,7 @@ use crate::pipeline::GpuVAddrRange;
 
 use super::list_indirect::ListDrawWords;
 use super::{
-    DRAW_ARRAYS_INDIRECT_COMMAND_BYTES, DRAW_ELEMENTS_INDIRECT_COMMAND_BYTES,
+    ConstantsAhead, DRAW_ARRAYS_INDIRECT_COMMAND_BYTES, DRAW_ELEMENTS_INDIRECT_COMMAND_BYTES,
     DrawArraysIndirectCommand, DrawElementsIndirectCommand, GpuExecError, GpuMemoryBus,
     MAX_CONST_BUFFER_SLOTS, MAX_GPU_VA_40_EXCLUSIVE, Maxwell3dAlphaTestState, Maxwell3dBlendState,
     Maxwell3dClearTargets, Maxwell3dConstBufferBinding, Maxwell3dDepthState,
@@ -94,6 +94,10 @@ pub trait Maxwell3dDrawSink {
     ) -> Result<(), GpuExecError> {
         self.draw(cmd, bus)
     }
+
+    /// Hands over the constants of the next draw that the front looked up, and takes back those of
+    /// an earlier one, whose room the front uses again.
+    fn offer_constants(&mut self, _ahead: &mut Option<Box<ConstantsAhead>>) {}
 
     /// Called when this operation failed. Returning `true` means the failure was recorded and only
     /// this operation is lost; the default `false` rejects the rest of the submission.

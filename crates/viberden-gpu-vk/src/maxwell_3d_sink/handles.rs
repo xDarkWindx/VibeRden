@@ -37,6 +37,7 @@ pub struct VkMaxwell3dPresentHandle {
     pub(super) worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
     pub(super) shader_builds: Arc<ShaderBuildCounters>,
     pub(super) vram_usage: Arc<VramUsageCounters>,
+    pub(super) constants: Arc<viberden_gpu_core::maxwell::ConstantsShared>,
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     pub(super) queued_frames: Arc<QueuedFrames>,
 }
@@ -193,6 +194,12 @@ impl VkMaxwell3dPresentHandle {
     #[must_use]
     pub fn vram_usage(&self) -> Option<VramUsageSnapshot> {
         self.vram_usage.snapshot()
+    }
+
+    /// How often the front had the constants of the draws, for the log.
+    #[must_use]
+    pub fn constants_summary(&self) -> String {
+        self.constants.summary()
     }
 
     /// Who held the memory of the card at that reading.

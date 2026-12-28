@@ -4,12 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use viberden_gpu_core::maxwell::{
-    DEFAULT_MAX_SURFACE_BYTES, GpuExecError, GpuMemoryBus, Maxwell3dConstBufferBinding,
-    Maxwell3dDrawSnapshot, NativeRootTables,
+    ConstantWindow, ConstantsAhead, ConstantsShared, DEFAULT_MAX_SURFACE_BYTES, DrawConstantNeeds,
+    GpuExecError, GpuMemoryBus, Maxwell3dConstBufferBinding, Maxwell3dDrawSnapshot,
+    NativeRootTables,
 };
 use viberden_shader::{CbufBinding, ShaderStage};
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
+use super::constants_ahead::{GivenConstants, add_needs, window_of};
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ssbo_cache::SsboContentCache;
 use super::tic::check_surface_limit;
@@ -583,8 +585,6 @@ fn phys_span_meta(phys_start: Option<u64>, read_usize: usize) -> (u64, u8, u64, 
 }
 
 const CBUF_DIRECT_SLOTS: usize = 8192;
-/// Largest `robustUniformBufferAccessSizeAlignment` that Vulkan allows.
-const UBO_RANGE_ROUNDING: u64 = 256;
 const CBUF_DIRECT_MASK: usize = CBUF_DIRECT_SLOTS - 1;
 
 #[derive(Clone, Copy)]
@@ -2570,20 +2570,9 @@ impl CbufReadCache {
         };
         (arc, id)
     }
-    /// Bytes to bind for a buffer that the shader reads at computed offsets, of which it declares
-    /// `declared` bytes and the guest bound `size`.
-    ///
-    /// Past `size` the hardware reads zero. The host does too past the range of the descriptor, but
-    /// it may round that range up by [`UBO_RANGE_ROUNDING`], so the rest of the last step is filled
-    /// with zeros. A host that promises nothing gets zeros up to `declared`.
+    /// [`ConstantWindow::whole_len`] on this device.
     fn whole_cbuf_len(&self, size: u64, declared: u64) -> u64 {
-        if self.zero_past_range {
-            size.max(1)
-                .next_multiple_of(UBO_RANGE_ROUNDING)
-                .min(declared)
-        } else {
-            declared
-        }
+        ConstantWindow::whole_len(size, declared, self.zero_past_range)
     }
 
     fn zero_cbuf_data(&mut self, len_usize: usize) -> (CbufData, u64) {
@@ -2909,6 +2898,8 @@ pub(super) fn fetch_compute_cbufs_cached_into(
     reason = "resolves inline, resident and copied constant buffers in priority order"
 )]
 fn fetch_stage_cbufs_cached(
+    group: usize,
+    mut given: Option<&mut GivenConstants<'_>>,
     stage: ShaderStage,
     bindings: &[CbufBinding],
     dynamic_cbuf_mask: u32,
@@ -3000,6 +2991,20 @@ fn fetch_stage_cbufs_cached(
             .ok()
             .and_then(|idx| stage_cbufs.get(idx).copied().flatten())
             .filter(|b| b.address.get() != 0 && b.size > 0);
+        let window = window_of(group, cbuf, dynamic_cbuf_mask);
+        let mut expected = None;
+        if let Some(given) = given.as_deref_mut() {
+            let bound = bound.map(|bound| (bound.address.get(), bound.size));
+            if let Some(found) = given.next(window, bound, &*bus) {
+                if given.verifies() {
+                    expected = Some(found);
+                } else {
+                    out.push((stage, cbuf.binding, found.bytes));
+                    out_ids.push(found.id);
+                    continue;
+                }
+            }
+        }
         let Some(bound) = bound else {
             if let Some(c) = zero_cbuf_counter {
                 c.fetch_add(1, Ordering::Relaxed);
@@ -3020,22 +3025,14 @@ fn fetch_stage_cbufs_cached(
             out_ids.push(cid);
             continue;
         };
-        let (read_bytes, buf_bytes) = if is_dynamic {
-            let read_len = u64::from(bound.size).min(65536);
-            (read_len, cbuf_cache.whole_cbuf_len(read_len, min_bytes))
-        } else {
-            (min_bytes.min(u64::from(bound.size)), min_bytes)
+        let (read_bytes, buf_bytes) = window.lens(bound.size, cbuf_cache.zero_past_range);
+        let too_long = |_| GpuExecError::LimitExceeded {
+            field: "max_surface_bytes",
+            actual: usize::MAX,
+            limit: DEFAULT_MAX_SURFACE_BYTES,
         };
-        let len_usize = usize::try_from(buf_bytes).map_err(|_| GpuExecError::LimitExceeded {
-            field: "max_surface_bytes",
-            actual: usize::MAX,
-            limit: DEFAULT_MAX_SURFACE_BYTES,
-        })?;
-        let read_usize = usize::try_from(read_bytes).map_err(|_| GpuExecError::LimitExceeded {
-            field: "max_surface_bytes",
-            actual: usize::MAX,
-            limit: DEFAULT_MAX_SURFACE_BYTES,
-        })?;
+        let len_usize = usize::try_from(buf_bytes).map_err(too_long)?;
+        let read_usize = usize::try_from(read_bytes).map_err(too_long)?;
         check_surface_limit(len_usize)?;
         let is_cpu_read = 1u32
             .checked_shl(cbuf.binding)
@@ -3069,6 +3066,14 @@ fn fetch_stage_cbufs_cached(
             known_overlaps_dirty,
             bus,
         )?;
+        if let Some(expected) = expected
+            && *expected.bytes != *data
+            && let Some(given) = given.as_deref()
+        {
+            let mut now = vec![0; read_usize];
+            let _ = bus.read_gpu(bound.address, &mut now);
+            given.shared.note_wrong(&expected, &data, &now);
+        }
         if zeroed_any && let Some(c) = zero_cbuf_counter {
             c.fetch_add(1, Ordering::Relaxed);
         }
@@ -3275,6 +3280,7 @@ pub(super) fn fetch_all_draw_cbufs_cached(
     zero_cbuf_counter: &AtomicU64,
     cbufs: &mut Vec<(ShaderStage, u32, CbufData)>,
     cbuf_ids: &mut Vec<u64>,
+    ahead: Option<(&mut ConstantsAhead, &ConstantsShared)>,
 ) -> Result<(), GpuExecError> {
     cbufs.clear();
     cbuf_ids.clear();
@@ -3283,7 +3289,13 @@ pub(super) fn fetch_all_draw_cbufs_cached(
     }
     let root_tables = cmd.native_root_tables.as_deref();
     let epochs = CbufEpochSnapshot::capture(bus, &cbuf_cache.dirty_ssbos);
+    let mut given = ahead.map(|(ahead, shared)| {
+        let mapping = (epochs.gmmu, epochs.host);
+        GivenConstants::new(ahead, shared, mapping, cbuf_cache.zero_past_range)
+    });
     fetch_stage_cbufs_cached(
+        BIND_GROUP_STAGE_VERTEX,
+        given.as_mut(),
         vs_tr.stage,
         &vs_tr.resources.cbufs,
         vs_tr.resources.dynamic_cbuf_mask,
@@ -3306,6 +3318,8 @@ pub(super) fn fetch_all_draw_cbufs_cached(
             let stage_cpu_mask =
                 resolve_cpu_read_cbuf_mask(fixed, uses_bindless, cmd.bindless_texture_cb_slot);
             fetch_stage_cbufs_cached(
+                bg_stage,
+                given.as_mut(),
                 stage,
                 &tr.resources.cbufs,
                 tr.resources.dynamic_cbuf_mask,
@@ -3325,6 +3339,8 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         })?;
     }
     fetch_stage_cbufs_cached(
+        BIND_GROUP_STAGE_FRAGMENT,
+        given.as_mut(),
         ShaderStage::Fragment,
         &fs_tr.resources.cbufs,
         fs_tr.resources.dynamic_cbuf_mask,
@@ -3339,6 +3355,23 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         cbuf_ids,
         Some(zero_cbuf_counter),
     )?;
+    if let Some(given) = given {
+        given.finish(|| {
+            let mut needs = DrawConstantNeeds {
+                windows: Vec::new(),
+                is_zero_past_range: cbuf_cache.zero_past_range,
+            };
+            add_needs(&mut needs, BIND_GROUP_STAGE_VERTEX, &vs_tr.resources);
+            if let Some(opt) = opt_stages {
+                let _ = opt.try_for_each_stage(|_, group, tr| {
+                    add_needs(&mut needs, group, &tr.resources);
+                    Ok(())
+                });
+            }
+            add_needs(&mut needs, BIND_GROUP_STAGE_FRAGMENT, &fs_tr.resources);
+            needs
+        });
+    }
     Ok(())
 }
 

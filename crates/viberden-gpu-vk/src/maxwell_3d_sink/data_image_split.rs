@@ -1161,6 +1161,14 @@ impl SplitDataStage {
         ))))
     }
 
+    /// See [`viberden_gpu_core::maxwell::Maxwell3dDrawSink::offer_constants`].
+    pub fn offer_constants(
+        &mut self,
+        ahead: &mut Option<Box<viberden_gpu_core::maxwell::ConstantsAhead>>,
+    ) {
+        std::mem::swap(&mut self.data.constants, ahead);
+    }
+
     /// Prepares a Fermi 2D blit op and records destination physical ranges in
     /// [`ImageWritesInFlight`] (Rule 2).
     pub fn prepare_blit_2d(
@@ -2305,6 +2313,7 @@ impl SplitImageStage {
             worker_tx: Arc::clone(&self.image.worker_tx_shared),
             shader_builds: Arc::clone(&self.image.config.shader_builds),
             vram_usage: Arc::clone(&self.image.config.vram_usage),
+            constants: Arc::clone(&self.image.config.constants),
             swapchain_stats: Arc::clone(&self.image.swapchain_stats),
             queued_frames: Arc::clone(&self.image.queued_frames),
         })

@@ -14,8 +14,9 @@ use viberden_types::GpuVAddr;
 use super::list_indirect::ListEntryProbe;
 use super::queued_releases::{InQueue, QueuedReleases};
 use super::{
-    AcquireCheck, BackDrawDelta, BackOp, BackOpSink, Fermi2dEngine, GpuExecError, InlineCbufBatch,
-    Maxwell3dDrawState, MaxwellComputeEngine, ParkedAcquire, SemaphoreAcquireOp,
+    AcquireCheck, BackDrawDelta, BackOp, BackOpSink, ConstantsMemory, ConstantsShared,
+    ConstantsTracker, Fermi2dEngine, GpuExecError, InlineCbufBatch, Maxwell3dDrawState,
+    MaxwellComputeEngine, ParkedAcquire, SemaphoreAcquireOp,
 };
 
 /// Default maximum [`BackOp`]s buffered on `GPUFront` before publishing a batch to `GPUBack`.
@@ -295,7 +296,7 @@ impl FrontRead {
 /// Enforces the `GPUFront` ownership boundary: `GPUFront` may publish [`BackOp`] batches, wait for
 /// `GPUBack` to reach a sequence number, request `GPUBack` to land dirty GPU ranges or read
 /// syncpoint shim state, and read guest RAM — it never writes guest RAM or lands surfaces itself.
-pub trait FrontReadBridge {
+pub trait FrontReadBridge: ConstantsMemory {
     /// Sends a non-empty batch of [`BackOp`]s ending at `end_seq` to `GPUBack`.
     fn send_batch(&mut self, ops: Vec<BackOp>, end_seq: u64) -> Result<(), GpuExecError>;
 
@@ -390,7 +391,7 @@ struct QueuedWrites {
 
 /// Spreads a piece's number over the table: the numbers are addresses, close to each other.
 #[derive(Debug, Default, Clone, Copy)]
-struct PieceHasher(u64);
+pub(super) struct PieceHasher(u64);
 
 impl std::hash::Hasher for PieceHasher {
     fn finish(&self) -> u64 {
@@ -509,6 +510,7 @@ pub struct FrontRecyclePools {
     writes: QueuedWrites,
     /// What the queue does to semaphores of every address space.
     releases: QueuedReleases,
+    constants: ConstantsTracker,
 }
 
 impl FrontRecyclePools {
@@ -521,6 +523,15 @@ impl FrontRecyclePools {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates empty pools of a front that looks up constants for the data stage of `shared`.
+    #[must_use]
+    pub fn with_constants(shared: std::sync::Arc<ConstantsShared>) -> Self {
+        Self {
+            constants: ConstantsTracker::new(shared),
+            ..Self::default()
+        }
     }
 
     /// Drains all currently queued recycled items from `bridge` into local pools without blocking.
@@ -635,6 +646,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
         if !pools.writes.initialized || pools.writes.last_as_id != as_id {
             pools.writes.reset_for(as_id, last_flushed_seq);
         }
+        pools.constants.begin_submit(as_id);
         Self {
             bridge,
             pools,
@@ -879,8 +891,9 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
 }
 
 impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
-    fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+    fn push_op(&mut self, mut op: BackOp) -> Result<u64, GpuExecError> {
         if matches!(op, BackOp::CpuMemorySync) {
+            self.pools.constants.note_guest_may_have_written();
             if self.cpu_sync_pending {
                 return Ok(*self.seq);
             }
@@ -891,6 +904,13 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         *self.seq = self.seq.saturating_add(1);
         let op_seq = *self.seq;
         self.track_pushed_op(&op, op_seq);
+        let constants = &mut self.pools.constants;
+        match &mut op {
+            BackOp::InlineCbufBatch(batch) => constants.note_inline(batch, op_seq, self.bridge),
+            BackOp::DrawBase(base) => constants.for_base(base, self.bridge),
+            BackOp::DrawDelta(delta) => constants.for_delta(delta, self.bridge),
+            _ => {}
+        }
         self.pending_ops.push(op);
         self.diag.ops_enqueued = self.diag.ops_enqueued.saturating_add(1);
         // One-shot adaptive primer batch: when `GPUBack` has drained everything published so far,
@@ -1037,6 +1057,7 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
                 let est = published.wrapping_add(self.pending_syncpoint_delta(sp_id));
                 let check = AcquireCheck::of(est, payload, op);
                 if check.met {
+                    self.pools.constants.note_guest_may_have_written();
                     return Ok(check);
                 }
             }
@@ -1216,13 +1237,13 @@ mod tests {
         QueuedBackOpSink,
     };
     use crate::maxwell::{
-        BackDrawKind, BackOp, BackOpSink, FailClosed3dSink, GpuExecError, GpuExecLimits,
-        GpuMemoryBus, GpuMemoryReader, KeplerComputeDispatchSnapshot, KeplerComputeSink,
-        LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
-        LOAD_MME_START_ADDRESS_RAM_POINTER, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
-        Maxwell3dDrawSnapshot, MaxwellBackExecutor, MaxwellChannelExecutor, MaxwellFrontExecutor,
-        NativeQmdScheduler, RenderTest, SubmitStats, TuringMmeSharedContext, maxwell_compute_reg,
-        maxwell3d_reg,
+        BackDrawKind, BackOp, BackOpSink, ConstantsMemory, FailClosed3dSink, GpuExecError,
+        GpuExecLimits, GpuMemoryBus, GpuMemoryReader, KeplerComputeDispatchSnapshot,
+        KeplerComputeSink, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
+        LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, Maxwell3dClearSnapshot,
+        Maxwell3dDrawSink, Maxwell3dDrawSnapshot, MaxwellBackExecutor, MaxwellChannelExecutor,
+        MaxwellFrontExecutor, NativeQmdScheduler, RenderTest, SubmitStats, TuringMmeSharedContext,
+        maxwell_compute_reg, maxwell3d_reg,
     };
 
     /// Shared mock guest RAM with optional GPU VA physical-alias mapping and simulated dirty
@@ -1364,6 +1385,8 @@ mod tests {
         progress: Arc<BackStageProgress>,
         ram: Arc<Mutex<SharedTestRam>>,
     }
+
+    impl ConstantsMemory for TestFrontBridge {}
 
     impl FrontReadBridge for TestFrontBridge {
         fn send_batch(&mut self, ops: Vec<BackOp>, end_seq: u64) -> Result<(), GpuExecError> {
@@ -2823,6 +2846,8 @@ mod tests {
             ram: SharedTestRam,
             consumed: u64,
         }
+        impl ConstantsMemory for SlowBridge {}
+
         impl FrontReadBridge for SlowBridge {
             fn send_batch(&mut self, _: Vec<BackOp>, _: u64) -> Result<(), GpuExecError> {
                 Ok(())
@@ -3428,6 +3453,8 @@ mod tests {
             consumed: u64,
             batch_sizes: Vec<usize>,
         }
+        impl ConstantsMemory for CountingBridge {}
+
         impl FrontReadBridge for CountingBridge {
             fn send_batch(&mut self, ops: Vec<BackOp>, _end_seq: u64) -> Result<(), GpuExecError> {
                 self.batch_sizes.push(ops.len());
@@ -3479,6 +3506,8 @@ mod tests {
             shim_va: u64,
             shim_published: u32,
         }
+        impl ConstantsMemory for MockAcquireBridge {}
+
         impl FrontReadBridge for MockAcquireBridge {
             fn send_batch(&mut self, _ops: Vec<BackOp>, _end_seq: u64) -> Result<(), GpuExecError> {
                 Ok(())
@@ -3616,6 +3645,8 @@ mod tests {
         /// Whether the word can be read without somebody who lands it first.
         is_clean: bool,
     }
+
+    impl ConstantsMemory for IdleBridge {}
 
     impl FrontReadBridge for IdleBridge {
         fn send_batch(&mut self, _ops: Vec<BackOp>, _end_seq: u64) -> Result<(), GpuExecError> {
@@ -3940,6 +3971,8 @@ mod tests {
         waited: Vec<u64>,
     }
 
+    impl ConstantsMemory for OvertakingBridge {}
+
     impl FrontReadBridge for OvertakingBridge {
         fn send_batch(&mut self, _ops: Vec<BackOp>, end_seq: u64) -> Result<(), GpuExecError> {
             self.sent = end_seq;
@@ -4034,6 +4067,8 @@ mod tests {
             ram: Arc<Mutex<SharedTestRam>>,
             ops: Vec<BackOp>,
         }
+        impl ConstantsMemory for CollectBridge {}
+
         impl FrontReadBridge for CollectBridge {
             fn send_batch(&mut self, ops: Vec<BackOp>, _end_seq: u64) -> Result<(), GpuExecError> {
                 self.ops.extend(ops);
@@ -4217,6 +4252,8 @@ mod tests {
             batches: Vec<usize>,
             ram_word: u32,
         }
+        impl ConstantsMemory for RecordingBridge {}
+
         impl FrontReadBridge for RecordingBridge {
             fn send_batch(&mut self, ops: Vec<BackOp>, end_seq: u64) -> Result<(), GpuExecError> {
                 self.batches.push(ops.len());
@@ -4390,6 +4427,8 @@ mod tests {
             ram: BTreeMap<u64, u32>,
             sent: Vec<BackOp>,
         }
+        impl ConstantsMemory for RecordingBridge {}
+
         impl FrontReadBridge for RecordingBridge {
             fn send_batch(&mut self, ops: Vec<BackOp>, _end_seq: u64) -> Result<(), GpuExecError> {
                 self.sent.extend(ops);

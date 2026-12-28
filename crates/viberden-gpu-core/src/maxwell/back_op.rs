@@ -12,10 +12,11 @@ use crate::pipeline::GpuVAddrRange;
 use super::exec::evaluate_acquire_word;
 use super::list_indirect::{ComputeListPatches, ListDrawWords, ListEntryProbe};
 use super::{
-    DmaClearOp, DmaCopyOp, DmaQueryReport, EngineMethodDispatch, GpuExecError, I2mUploadOp,
-    Maxwell3dBlendState, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dCounter,
-    Maxwell3dDrawState, Maxwell3dReport, Maxwell3dVertexStream, Maxwell3dZPassCounterOp,
-    NUM_RENDER_TARGETS, NativeRootTables, RenderTest, SemaphoreAcquireOp, TuringMmeProgramSnapshot,
+    ConstantsAhead, DmaClearOp, DmaCopyOp, DmaQueryReport, EngineMethodDispatch, GpuExecError,
+    I2mUploadOp, Maxwell3dBlendState, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding,
+    Maxwell3dCounter, Maxwell3dDrawState, Maxwell3dReport, Maxwell3dVertexStream,
+    Maxwell3dZPassCounterOp, NUM_RENDER_TARGETS, NativeRootTables, RenderTest, SemaphoreAcquireOp,
+    TuringMmeProgramSnapshot,
 };
 
 /// Monotonic draw-state generation tuple captured by `GPUFront` for a 3D draw.
@@ -73,6 +74,8 @@ pub struct BackDrawBase {
     pub conditional: bool,
     /// Full captured Maxwell/Ampere 3D draw state.
     pub state: Box<Maxwell3dDrawState>,
+    /// Constants of the draw that the front looked up.
+    pub ahead: Option<Box<ConstantsAhead>>,
 }
 
 /// Sparse bank-level Ampere `NativeRootTables` update for [`BackDrawDelta`].
@@ -129,6 +132,8 @@ pub struct BackDrawDelta {
     pub const_buffer_updates: Vec<(u8, u8, Option<Maxwell3dConstBufferBinding>)>,
     /// Sparse changed Ampere root-table banks when `ampere_mode` is active.
     pub root_table_updates: Vec<RootTableBankUpdate>,
+    /// Constants of the draw that the front looked up.
+    pub ahead: Option<Box<ConstantsAhead>>,
 }
 
 impl BackDrawDelta {
@@ -162,6 +167,7 @@ impl BackDrawDelta {
             color_mask_common: false,
             const_buffer_updates: Vec::new(),
             root_table_updates: Vec::new(),
+            ahead: None,
         }
     }
 
@@ -172,6 +178,10 @@ impl BackDrawDelta {
         self.blend_changed = false;
         self.const_buffer_updates.clear();
         self.root_table_updates.clear();
+        if let Some(ahead) = &mut self.ahead {
+            ahead.found.clear();
+            ahead.needs = None;
+        }
     }
 }
 

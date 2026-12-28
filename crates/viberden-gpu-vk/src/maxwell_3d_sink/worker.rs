@@ -386,59 +386,9 @@ pub(super) fn empty_bytes_arc() -> Arc<[u8]> {
     Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
 }
 
-pub(super) const INLINE_CBUF_CAP: usize = 128;
+pub(super) const INLINE_CBUF_CAP: usize = CbufData::INLINE;
 
-/// Constant-buffer payload stored inline on the stack up to 128 bytes to avoid cross-thread heap
-/// allocations and frees on per-draw dynamic UBOs, falling back to pooled `Arc<[u8]>` for larger
-/// buffers.
-#[derive(Clone)]
-pub(crate) enum CbufData {
-    Inline {
-        len: u16,
-        data: [u8; INLINE_CBUF_CAP],
-    },
-    Shared(Arc<[u8]>),
-}
-
-impl CbufData {
-    #[inline]
-    pub(super) fn from_slice(slice: &[u8]) -> Self {
-        if slice.len() <= INLINE_CBUF_CAP
-            && let Ok(len) = u16::try_from(slice.len())
-        {
-            let mut data = [0u8; INLINE_CBUF_CAP];
-            if let Some(dst) = data.get_mut(..slice.len()) {
-                dst.copy_from_slice(slice);
-            }
-            return Self::Inline { len, data };
-        }
-        Self::Shared(Arc::from(slice))
-    }
-
-    #[inline]
-    pub(super) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
-            Self::Shared(arc) => arc.as_ref(),
-        }
-    }
-}
-
-impl AsRef<[u8]> for CbufData {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl std::ops::Deref for CbufData {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
+pub(crate) use viberden_gpu_core::maxwell::ConstBytes as CbufData;
 
 /// Immutable shaders + vertex layout + blend states shared across consecutive draws hitting
 /// [`LastDrawPreambleCache`], collapsing per-draw shader/layout/blend clones & swaps into one `Arc`.

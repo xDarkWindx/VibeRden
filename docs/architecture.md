@@ -746,6 +746,27 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
    na mesma thread e sem fila, diário ou espera. Encerramento: `Front` → `Dados` → `Imagens` →
    `VulkanWorker`.
 
+**Constantes procuradas antes, pelo `Front` (política `constants_ahead`).** Ler os cbufs de cada draw
+era a maior fatia de `Dados`, e o `Front` tem folga. Ele guarda uma cópia de cada janela de
+constantes que os shaders leem, aplica nela as escritas inline conforme passam e entrega os bytes
+com o draw (`maxwell/constants_ahead.rs`). O dono das constantes continua sendo `Dados`: o que vem do
+`Front` é um palpite conferido, e recusar um palpite só custa a leitura de sempre.
+
+| Pergunta | Quem responde |
+| --- | --- |
+| Que janelas o par de shaders lê | `Dados` publica (`tell_needs`) na primeira vez e quando mudam; `Front` não traduz shader |
+| Que escritas inline ainda não estão na RAM | `Front` (`PendingWrites`), por endereço físico; saem quando `Dados` publica `note_done(op_seq)` |
+| Uma escrita inline pendente ou uma da CPU veio por último | Ninguém: a janela não é entregue (`order_unknown`) |
+| Os bytes ainda valem na posição do draw | `Dados` (`GivenConstants::next`) |
+
+`Dados` só aceita a janela se: (1) é a que o shader lê, no endereço e com o tamanho que o draw ligou;
+(2) o mapeamento é o mesmo, ou o endereço ainda resolve para os mesmos bytes físicos; (3) a GPU não
+deve bytes dela (`owes_physical_range`: buffer, alvo de draw ou imagem em voo, por endereço físico);
+(4) a época de escritas não inline da região de 2 MiB não mudou, ou a memória tem os mesmos bytes. A
+ordem de (3) e (4) importa: um pouso avança a época antes de a GPU deixar de dever os bytes. Escrita da CPU em página aberta não avisa ninguém: a cópia do `Front` vale até o fim do
+submit, como a de `CbufReadCache`. Com `verify`, `Dados` lê do jeito de sempre, compara e lista as
+diferenças com as três versões (`Front`, `Dados`, RAM). Contadores em `[Stop] constants_ahead:`.
+
 **Testes de contrato na Camada 1**, com atraso semeado em cada estágio e comparação contra `exact`:
 cbuf inline sobre textura ainda não lida; cbuf em cache relido depois de um alvo em voo entrar em
 `ImageWritesInFlight`; textura lida antes **e depois** de escrita inline (a segunda leitura vê o

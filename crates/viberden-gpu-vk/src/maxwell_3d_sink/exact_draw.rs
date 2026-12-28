@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use viberden_gpu_core::Maxwell3dReportWrite;
 use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, placeholder};
 use viberden_gpu_core::maxwell::{
-    BlockLinearRuns, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
-    Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib,
-    Maxwell3dWindowOriginMode,
+    BlockLinearRuns, ConstantsAhead, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot,
+    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout,
+    Maxwell3dVertexAttrib, Maxwell3dWindowOriginMode,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
@@ -771,6 +771,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         self.draw_with_state_epoch(cmd, 0, bus)
     }
 
+    fn offer_constants(&mut self, ahead: &mut Option<Box<ConstantsAhead>>) {
+        std::mem::swap(&mut self.data.constants, ahead);
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "orchestrates full Maxwell 3D draw validation, shader cache, resource fetch, and worker submit"
@@ -1295,6 +1299,7 @@ impl super::data_stage::DataStage {
                         &self.zero_cbuf_bindings,
                         &mut cbufs,
                         &mut cbuf_ids,
+                        Self::constants_of_draw(&mut self.constants, &self.config.constants),
                     );
                     self.scratch_cbuf_ids = cbuf_ids;
                     self.scratch_resident_ubos = resident_ubos;
@@ -1927,6 +1932,7 @@ impl super::data_stage::DataStage {
             &self.zero_cbuf_bindings,
             &mut cbufs,
             &mut cbuf_ids,
+            Self::constants_of_draw(&mut self.constants, &self.config.constants),
         );
         self.scratch_cbuf_ids = cbuf_ids;
         self.scratch_resident_ubos = resident_ubos;

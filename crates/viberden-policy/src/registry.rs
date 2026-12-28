@@ -977,6 +977,61 @@ const VRAM_LIMIT_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::ConstantsAhead`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConstantsAheadMode {
+    /// The data stage reads the constants of every draw (`off`).
+    #[default]
+    Off,
+    /// The front looks them up while the data stage is still busy with earlier commands (`on`).
+    On,
+    /// As `On`, and the data stage reads them too and compares (`verify`).
+    Verify,
+}
+
+impl ConstantsAheadMode {
+    /// Every declared `constants_ahead` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Off, Self::On, Self::Verify];
+
+    /// Canonical lowercase mode token matching `PolicyId::ConstantsAhead`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Verify => "verify",
+        }
+    }
+
+    /// Parses a `constants_ahead` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for ConstantsAheadMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const CONSTANTS_AHEAD_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(ConstantsAheadMode::Off.as_str());
+const CONSTANTS_AHEAD_SPEC: PolicySpec = PolicySpec {
+    name: "constants_ahead",
+    modes: &[
+        CONSTANTS_AHEAD_EXACT,
+        PolicyModeSpec::alternative(ConstantsAheadMode::On.as_str(), false),
+        PolicyModeSpec::verify(ConstantsAheadMode::Verify.as_str()),
+    ],
+    default_mode: ConstantsAheadMode::Off.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: true,
+};
+
 /// Typed modes declared for `PolicyId::GuestMemory`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GuestMemoryMode {
@@ -1859,6 +1914,8 @@ define_policy_ids! {
     StorageSpeed => (storage_speed, STORAGE_SPEED_SPEC, STORAGE_SPEED_EXACT),
     /// How much of the graphics card's memory there is to use (`off | 12gb | 8gb | 6gb | 4gb`).
     VramLimit => (vram_limit, VRAM_LIMIT_SPEC, VRAM_LIMIT_EXACT),
+    /// Whether the front looks up the constants of draws (`off | on | verify`).
+    ConstantsAhead => (constants_ahead, CONSTANTS_AHEAD_SPEC, CONSTANTS_AHEAD_EXACT),
     /// When the host backs the memory of the guest with pages (`ahead | on_touch`).
     GuestMemory => (guest_memory, GUEST_MEMORY_SPEC, GUEST_MEMORY_EXACT),
     /// How an image gets what a game drew to another one in the same memory (`land | gpu`).
@@ -2141,6 +2198,13 @@ impl PolicySet {
     #[must_use]
     pub fn readback_eager_mode(&self) -> ReadbackEagerMode {
         ReadbackEagerMode::from_mode_name(self.mode_name(PolicyId::ReadbackEager))
+            .unwrap_or_default()
+    }
+
+    /// Returns the typed [`ConstantsAheadMode`] selected for `PolicyId::ConstantsAhead`.
+    #[must_use]
+    pub fn constants_ahead_mode(&self) -> ConstantsAheadMode {
+        ConstantsAheadMode::from_mode_name(self.mode_name(PolicyId::ConstantsAhead))
             .unwrap_or_default()
     }
 

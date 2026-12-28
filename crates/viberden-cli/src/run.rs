@@ -25,13 +25,13 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotStatsSnapshot, SLOT_WORDS};
 use viberden_gpu_core::maxwell::{
-    AcquireWaiters, BackOp, BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT,
-    Fermi2dBlitSink, FrontRead, FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits,
-    GpuMemoryBus, GpuMemoryReader, KeplerComputeDispatchSnapshot, KeplerComputeSink,
-    Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
-    MaxwellBackExecutor, MaxwellChannelExecutor, MaxwellFrontExecutor, NativeQmdScheduler,
-    ParkedAcquire, QueuedBackOpSink, QueuedFrontDiag, SharedFrontComputeState, SubmitStats,
-    TuringMmeSharedContext,
+    AcquireWaiters, BackOp, BackReturnItem, BackStageProgress, ConstantsAhead, ConstantsMemory,
+    DEFAULT_FRONT_BATCH_LIMIT, Fermi2dBlitSink, FrontRead, FrontReadBridge, FrontRecyclePools,
+    GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, KeplerComputeDispatchSnapshot,
+    KeplerComputeSink, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
+    Maxwell3dDrawSnapshot, MaxwellBackExecutor, MaxwellChannelExecutor, MaxwellFrontExecutor,
+    NativeQmdScheduler, ParkedAcquire, QueuedBackOpSink, QueuedFrontDiag, SharedFrontComputeState,
+    SubmitStats, TuringMmeSharedContext,
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
 use viberden_gpu_core::{
@@ -6064,6 +6064,13 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
         res
     }
 
+    fn offer_constants(&mut self, ahead: &mut Option<Box<ConstantsAhead>>) {
+        match self.sink.try_borrow_mut() {
+            Ok(mut sink) => sink.offer_constants(ahead),
+            Err(_) => *ahead = None,
+        }
+    }
+
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
         let sink_ref = self.sink.try_borrow().ok();
         let vk_err = sink_ref.as_deref().and_then(|s| s.last_vk_error());
@@ -6584,8 +6591,9 @@ impl KeptShaders {
         if let Some(builds) = &self.builds {
             let _ = write!(
                 line,
-                "\n[Stop] vram_mib_by_holder: {}",
-                builds.vram_holders()
+                "\n[Stop] vram_mib_by_holder: {}\n[Stop] constants_ahead: {}",
+                builds.vram_holders(),
+                builds.constants_summary()
             );
         }
         line
@@ -7850,6 +7858,52 @@ impl CliFrontReadBridge<'_, '_, '_> {
         reply_rx
             .recv()
             .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))?
+    }
+}
+
+impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
+    fn constants_at(&mut self, va: u64, len: u64) -> Option<u64> {
+        let span = &mut self.scratch.span;
+        let found = lookup_or_fill_span_tlb(self.guards, self.as_view, va, len, span)?;
+        let (phys, is_readable, _, _) = found;
+        is_readable.then_some(phys)
+    }
+
+    fn constants_mapping(&self) -> (u64, u64) {
+        let host = self
+            .guards
+            .first()
+            .map_or(0, |guard| guard.host().translator().invalidation_epoch());
+        (self.as_view.invalidation_generation(), host)
+    }
+
+    fn writes_around(&self, phys: u64) -> Option<u64> {
+        let region = usize::try_from(phys >> 21).ok()?;
+        (self.guards.first()?.host()).physical_region_non_inline_write_epoch(region)
+    }
+
+    fn writes_told(&self) -> u64 {
+        (self.guards.first()).map_or(0, |guard| guard.host().settled_write_epoch())
+    }
+
+    fn writes_begun(&self) -> u64 {
+        (self.guards.first()).map_or(0, |guard| guard.host().begun_write_epoch())
+    }
+
+    fn gpu_has_newer(&self, phys: u64, len: u64) -> bool {
+        self.land_handle.is_some_and(|h| {
+            let single = [(phys, len)];
+            (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
+                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
+        })
+    }
+
+    fn read_constants(&mut self, phys: u64, dst: &mut [u8]) -> bool {
+        (self.guards.first()).is_some_and(|guard| {
+            guard
+                .read_physical_bytes(GuestPAddr::new(phys), dst)
+                .is_ok()
+        })
     }
 }
 
@@ -10124,6 +10178,13 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
         self.draw_with_state_epoch(cmd, 0, bus)
     }
 
+    fn offer_constants(&mut self, ahead: &mut Option<Box<ConstantsAhead>>) {
+        match self.data.try_borrow_mut() {
+            Ok(mut data) => data.offer_constants(ahead),
+            Err(_) => *ahead = None,
+        }
+    }
+
     fn draw_with_state_epoch(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
@@ -10522,6 +10583,8 @@ impl AsyncGpuPipelineBackend {
         let list_slots = inner.carries_lists.then(|| inner.sink_3d.list_slots());
         let back_list_slots = list_slots.clone();
         let front_list_slots = list_slots;
+        let front_constants = inner.sink_3d.constants();
+        let back_constants = Arc::clone(&front_constants);
         inner.writer_id = GPU_PULLER_WRITER_ID;
 
         let progress = Arc::new(BackStageProgress::new());
@@ -11702,7 +11765,10 @@ impl AsyncGpuPipelineBackend {
                                                     gpu_ticks,
                                                 ),
                                             );
+                                            let mut done = end_seq.saturating_sub(ops.len() as u64);
                                             for op in ops.drain(..) {
+                                                back_constants.note_done(done);
+                                                done = done.saturating_add(1);
                                                 let prev_emitted_op =
                                                     split_data.last_sent_op_seq();
                                                 let _traced = viberden_frame_trace::labelled(viberden_frame_trace::Kind::Op, op.kind_name());
@@ -12186,6 +12252,7 @@ impl AsyncGpuPipelineBackend {
                                 ops.clear();
                                 let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));
                                 viberden_frame_trace::point(viberden_frame_trace::Kind::DataBatchEnd, end_seq);
+                                back_constants.note_done(end_seq);
                                 let _ = image_tx.send(ImageStageMsg::BatchEnd { end_seq });
                             }
                             BackStageMsg::GpuVisibleForRange {
@@ -12510,7 +12577,11 @@ impl AsyncGpuPipelineBackend {
                                                     timing_enabled,
                                                     blit2d_ns: 0,
                                                 };
+                                                let mut done =
+                                                    end_seq.saturating_sub(ops.len() as u64);
                                                 for op in ops.drain(..) {
+                                                    back_constants.note_done(done);
+                                                    done = done.saturating_add(1);
                                                     let _traced = viberden_frame_trace::labelled(
                                                         viberden_frame_trace::Kind::Op,
                                                         op.kind_name(),
@@ -12588,6 +12659,7 @@ impl AsyncGpuPipelineBackend {
                                     viberden_frame_trace::Kind::BackBatchEnd,
                                     end_seq,
                                 );
+                                back_constants.note_done(end_seq);
                                 back_progress.advance_to(end_seq);
                                 // A full queue needs no message: the front looks after each one.
                                 if back_progress.take_told() {
@@ -12995,7 +13067,7 @@ impl AsyncGpuPipelineBackend {
                 let mut channel_qmd_sched: BTreeMap<i32, Arc<Mutex<NativeQmdScheduler>>> =
                     BTreeMap::new();
                 let mut tsg_shared: BTreeMap<u32, SharedTsgContexts> = BTreeMap::new();
-                let mut pools = FrontRecyclePools::new();
+                let mut pools = FrontRecyclePools::with_constants(front_constants);
                 // Memory of each parked channel as its last submission or request of the guest saw it.
                 let mut parked_views: BTreeMap<i32, (Arc<OwnedNvGpuAsView>, u64)> = BTreeMap::new();
                 let mut seq = 0_u64;
@@ -21067,6 +21139,7 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::AstcDecode
             | PolicyId::StorageSpeed
             | PolicyId::VramLimit
+            | PolicyId::ConstantsAhead
             | PolicyId::GuestMemory
             | PolicyId::CpuColdCode
             | PolicyId::ImageAlias

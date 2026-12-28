@@ -4462,6 +4462,7 @@ impl MaxwellBackExecutor {
                             stats.draws_culled = stats.draws_culled.saturating_add(1);
                             return Ok(());
                         } else if let Some(ref cached) = self.cached_draw_snap {
+                            sink_3d.offer_constants(&mut base.ahead);
                             sink_3d
                                 .select_zpass_counter(self.zpass_counter)
                                 .and_then(|()| {
@@ -4495,7 +4496,7 @@ impl MaxwellBackExecutor {
                 res
             }
 
-            BackOp::DrawDelta(delta) => {
+            BackOp::DrawDelta(mut delta) => {
                 self.last_op_tag = match delta.kind {
                     BackDrawKind::Arrays { .. } => "3d_draw_arrays",
                     BackDrawKind::Indexed { .. } => "3d_draw_indexed",
@@ -4602,6 +4603,7 @@ impl MaxwellBackExecutor {
                     return Ok(());
                 }
                 let state_epoch = delta.state_epoch;
+                sink_3d.offer_constants(&mut delta.ahead);
                 let done = sink_3d
                     .select_zpass_counter(self.zpass_counter)
                     .and_then(|()| sink_3d.draw_with_state_epoch(snap, state_epoch, bus));

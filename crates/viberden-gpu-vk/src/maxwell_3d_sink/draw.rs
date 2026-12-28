@@ -154,11 +154,14 @@ pub(super) struct LastDrawShadersCache {
     pub(super) vs_len: u64,
     pub(super) vs_region_epoch: u64,
     pub(super) vs_region_epochs: ArmedRegionEpochs,
+    /// The pages of the program, as they were when it was read.
+    pub(super) vs_pages: Arc<[(PageIndex, ContentEpoch)]>,
     pub(super) fs_enabled: bool,
     pub(super) fs_va: u64,
     pub(super) fs_len: u64,
     pub(super) fs_region_epoch: u64,
     pub(super) fs_region_epochs: ArmedRegionEpochs,
+    pub(super) fs_pages: Arc<[(PageIndex, ContentEpoch)]>,
     pub(super) armed_invalidation_epoch: Option<u64>,
     pub(super) is_ampere: bool,
     pub(super) gmmu_gen: u64,
@@ -183,6 +186,28 @@ pub(super) struct LastDrawShadersCache {
     pub(super) with_tables: ShadersWithTables,
     pub(super) vs: CachedStageTranslation,
     pub(super) fs: CachedStageTranslation,
+}
+
+impl LastDrawShadersCache {
+    /// Whether the pages of both programs are as they were, however much was written around them.
+    /// If so, the numbers that tell it without a look at the pages are those of now again.
+    pub(super) fn has_same_pages(&mut self, bus: &dyn GpuMemoryBus) -> bool {
+        let seen = WritesSeen::now(bus);
+        let is_same = |va, len, pages: &[(PageIndex, ContentEpoch)]| {
+            let (va, len) = (GpuVAddr::new(va), ByteLen::new(len));
+            !pages.is_empty() && bus.validate_gpu_page_epochs_for_range(va, len, pages)
+        };
+        if !is_same(self.vs_va, self.vs_len, &self.vs_pages)
+            || (self.fs_enabled && !is_same(self.fs_va, self.fs_len, &self.fs_pages))
+        {
+            return false;
+        }
+        self.vs_region_epochs.follow(seen, bus);
+        if self.fs_enabled {
+            self.fs_region_epochs.follow(seen, bus);
+        }
+        true
+    }
 }
 
 /// Textures of one shader stage reused from a previous draw, with their masks.

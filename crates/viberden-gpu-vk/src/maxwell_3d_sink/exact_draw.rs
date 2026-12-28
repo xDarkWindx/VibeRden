@@ -1588,7 +1588,7 @@ impl super::data_stage::DataStage {
                         GpuVAddr::new(m.fs_va),
                         ByteLen::new(m.fs_len),
                     ) == Some(m.fs_region_epoch);
-                if vs_ok && fs_ok {
+                if (vs_ok && fs_ok) || m.has_same_pages(bus) {
                     m.global_write_epoch = cur_sh_global;
                     if m.armed_invalidation_epoch.is_some() {
                         m.armed_invalidation_epoch = cur_sh_armed;
@@ -1756,11 +1756,13 @@ impl super::data_stage::DataStage {
                                 vs_len,
                                 vs_region_epoch: vs_reg_ep,
                                 vs_region_epochs,
+                                vs_pages: vs_stamps,
                                 fs_enabled: cmd.fragment_program.enabled,
                                 fs_va: cmd.fragment_program.gpu_va.get(),
                                 fs_len,
                                 fs_region_epoch: fs_reg_ep,
                                 fs_region_epochs,
+                                fs_pages: fs_stamps,
                                 armed_invalidation_epoch,
                                 is_ampere: cmd.is_ampere_shader,
                                 gmmu_gen,

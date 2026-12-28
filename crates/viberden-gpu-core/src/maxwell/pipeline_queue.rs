@@ -383,12 +383,40 @@ struct QueuedWrites {
     last_unknown_mem_write_seq: u64,
     last_unknown_sem_write_seq: u64,
     last_dma_write_seq: u64,
-    recent_inline_runs: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Last queued write of each 256-byte piece of memory, by position in the queue.
+    inline_pieces: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<PieceHasher>>,
     inline_runs_overflow_seq: u64,
 }
 
+/// Spreads a piece's number over the table: the numbers are addresses, close to each other.
+#[derive(Debug, Default, Clone, Copy)]
+struct PieceHasher(u64);
+
+impl std::hash::Hasher for PieceHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        let mixed = value.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ (mixed >> 29);
+    }
+}
+
 impl QueuedWrites {
-    const MAX_INLINE_RUNS: usize = 256;
+    const PIECE_SHIFT: u32 = 8;
+    /// A write of more pieces than this is kept as one that every read waits for.
+    const MAX_PIECES_OF_A_WRITE: u64 = 4096;
+    /// Pieces kept before those that the back has run are dropped.
+    const PRUNE_AT: usize = 16_384;
+    /// Pieces kept at most.
+    const MAX_PIECES: usize = 262_144;
 
     fn reset_for(&mut self, as_id: u64, base_seq: u64) {
         self.initialized = true;
@@ -396,60 +424,66 @@ impl QueuedWrites {
         self.last_unknown_mem_write_seq = base_seq;
         self.last_unknown_sem_write_seq = base_seq;
         self.last_dma_write_seq = base_seq;
-        self.recent_inline_runs.clear();
+        self.inline_pieces.clear();
         self.inline_runs_overflow_seq = base_seq;
+    }
+
+    fn pieces(start: u64, len: u64) -> std::ops::RangeInclusive<u64> {
+        let last = start.saturating_add(len.saturating_sub(1));
+        (start >> Self::PIECE_SHIFT)..=(last >> Self::PIECE_SHIFT)
     }
 
     fn record_inline_run(&mut self, start: u64, len: u64, op_seq: u64, consumed: u64) {
         if len == 0 {
             return;
         }
-        let end = start.saturating_add(len);
-        while let Some(&(_, _, front_seq)) = self.recent_inline_runs.front() {
-            if front_seq <= consumed {
-                let _ = self.recent_inline_runs.pop_front();
-            } else {
-                break;
-            }
-        }
-        if let Some(back) = self.recent_inline_runs.back_mut()
-            && back.0 == start
-            && back.1 == end
-        {
-            back.2 = op_seq;
+        let pieces = Self::pieces(start, len);
+        let count = pieces
+            .end()
+            .saturating_sub(*pieces.start())
+            .saturating_add(1);
+        if count > Self::MAX_PIECES_OF_A_WRITE {
+            self.inline_runs_overflow_seq = self.inline_runs_overflow_seq.max(op_seq);
             return;
         }
-        if self.recent_inline_runs.len() >= Self::MAX_INLINE_RUNS
-            && let Some((_, _, evicted_seq)) = self.recent_inline_runs.pop_front()
-        {
-            self.inline_runs_overflow_seq = self.inline_runs_overflow_seq.max(evicted_seq);
+        if self.inline_pieces.len() >= Self::PRUNE_AT {
+            self.inline_pieces.retain(|_, seq| *seq > consumed);
+            if self.inline_pieces.len() >= Self::MAX_PIECES {
+                self.inline_pieces.clear();
+                self.inline_runs_overflow_seq = self.inline_runs_overflow_seq.max(op_seq);
+                return;
+            }
         }
-        self.recent_inline_runs.push_back((start, end, op_seq));
+        for piece in pieces {
+            let _ = self.inline_pieces.insert(piece, op_seq);
+        }
     }
 
     fn inline_overlaps_unconsumed(&self, start: u64, len: u64, consumed: u64) -> bool {
         if consumed < self.inline_runs_overflow_seq {
             return true;
         }
-        let end = start.saturating_add(len);
-        self.recent_inline_runs
-            .iter()
-            .rev()
-            .take_while(|&&(_, _, seq)| seq > consumed)
-            .any(|&(rs, re, _)| rs < end && start < re)
+        if len == 0 {
+            return false;
+        }
+        Self::pieces(start, len).any(|piece| {
+            self.inline_pieces
+                .get(&piece)
+                .is_some_and(|&seq| seq > consumed)
+        })
     }
 
     fn latest_inline_overlap_seq(&self, start: u64, len: u64, consumed: u64) -> u64 {
         if consumed < self.inline_runs_overflow_seq || consumed < self.last_dma_write_seq {
             return u64::MAX;
         }
-        let end = start.saturating_add(len);
-        for &(rs, re, seq) in self.recent_inline_runs.iter().rev() {
-            if rs < end && start < re {
-                return seq;
-            }
+        if len == 0 {
+            return 0;
         }
-        0
+        Self::pieces(start, len)
+            .filter_map(|piece| self.inline_pieces.get(&piece).copied())
+            .max()
+            .unwrap_or(0)
     }
 }
 

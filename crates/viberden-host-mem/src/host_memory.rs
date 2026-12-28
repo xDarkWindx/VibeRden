@@ -1650,6 +1650,10 @@ impl<T, L> HostMemory<T, L> {
 
     /// Waits for all admitted in-flight operations to finish, transitions to `Drained`, and
     /// disarms any active host pages in the attached [`FastmemArena`] (`D21`).
+    ///
+    /// A core in the middle of an ungated read (`read_open_page`) is not waited for: it
+    /// changes nothing, and the memory is there for as long as `self`. Whoever needs the cores to
+    /// have stopped, like a save state, stops them first.
     pub fn drain_and_close(&self) {
         self.admission.drain_and_close();
         if let Some(binding) = &self.fastmem {
@@ -4879,21 +4883,22 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             MemoryAccessKind::Read => window.perms.read,
             MemoryAccessKind::Write => false,
         };
-        // One that is closed after this look is closed for what comes after this read.
-        if !is_allowed
-            || !self
-                .page_stamp_mirror
-                .is_open(window.paddr.page_index().get())
-        {
+        let ram_page = window.paddr.page_index().get();
+        let stamp = self.page_stamp_mirror.open_stamp(ram_page)?;
+        if !is_allowed {
             return None;
         }
         let mut bytes = [0_u8; N];
         let paddr = window.paddr.checked_add(ByteLen::new(offset))?;
         self.device_memory.read_physical(paddr, &mut bytes).ok()?;
         // A page is given to others only after its mapping changed, so the bytes are the guest's
-        // own if the mapping is still the one that was looked up.
+        // own if the mapping is still the one that was looked up. And a producer closes the page
+        // before it lands, byte by byte: under the same stamp none did. An ungated inline write
+        // tells of itself only afterwards, to this read as to native code.
         fence(Ordering::Acquire);
-        (self.translator.current_mapping_epoch() == window.epoch).then_some(bytes)
+        (self.translator.current_mapping_epoch() == window.epoch
+            && self.page_stamp_mirror.open_stamp(ram_page) == Some(stamp))
+        .then_some(bytes)
     }
 
     #[cold]

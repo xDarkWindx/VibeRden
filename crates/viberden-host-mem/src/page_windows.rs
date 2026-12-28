@@ -84,6 +84,7 @@ impl PageWindows {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock, Weak};
 
     use viberden_memory_model::{GuestAccessError, PageRewatchConfig, ProducerOwner, ReadTrapMode};
     use viberden_types::cpu::{CpuEnv, MemoryFaultKind};
@@ -324,5 +325,49 @@ mod tests {
             assert_eq!(cpu.read_code(va(0, 0)), Ok(2));
             assert_eq!(host.counters().gated_cpu_reads, 1);
         }
+    }
+
+    /// Has somebody else write page 1 when the mapping epoch is read for the second time, which is
+    /// right after the bytes of the first read.
+    struct Written {
+        map: FlatGuestMap,
+        looks: AtomicU64,
+        host: OnceLock<Weak<HostMemory<Self, NoopProducerLander>>>,
+    }
+
+    impl GuestAddressTranslator for Written {
+        fn current_mapping_epoch(&self) -> MappingEpoch {
+            if self.looks.fetch_add(1, Ordering::Relaxed) == 1 {
+                let host = self.host.get().and_then(Weak::upgrade).unwrap();
+                host.write_physical_bytes(at(1, 0), &9_u32.to_le_bytes(), WriterId::CpuCore(0))
+                    .unwrap();
+            }
+            self.map.current_mapping_epoch()
+        }
+
+        fn translate_range(
+            &self,
+            addr: GuestVAddr,
+            len: ByteLen,
+            out: &mut Vec<GuestMappedSegment>,
+        ) -> Result<MappingEpoch, GuestAccessError> {
+            self.map.translate_range(addr, len, out)
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_closed_and_opened_under_the_read_is_read_again() {
+        let map = Written {
+            map: flat(GuestPagePerms::READ_ONLY),
+            looks: AtomicU64::new(0),
+            host: OnceLock::new(),
+        };
+        let host = Arc::new(host_of(map, NoopProducerLander, ReadTrapMode::default()));
+        host.translator().host.set(Arc::downgrade(&host)).unwrap();
+        let mut cpu = core(&host);
+        assert_eq!(cpu.read_u32(va(1, 0)), Ok(9));
+        assert_eq!(host.counters().gated_cpu_reads, 1);
+        assert_eq!(cpu.read_u32(va(1, 0)), Ok(9));
+        assert_eq!(host.counters().gated_cpu_reads, 1);
     }
 }

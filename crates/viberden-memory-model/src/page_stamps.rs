@@ -55,10 +55,17 @@ impl PageStampMirror {
     #[inline]
     #[must_use]
     pub fn is_open(&self, page: u64) -> bool {
+        self.open_stamp(page).is_some()
+    }
+
+    /// The stamp of `page` while it is open. Whoever finds the same one after a read knows that
+    /// nobody closed the page meanwhile, not even for a moment, as when a producer lands.
+    #[inline]
+    #[must_use]
+    pub fn open_stamp(&self, page: u64) -> Option<u64> {
         let closed = PAGE_STAMP_CLOSED_BIT | PAGE_STAMP_GPU_DIRTY_BIT;
-        let slot = usize::try_from(page).ok();
-        slot.and_then(|at| self.stamps.get(at))
-            .is_some_and(|slot| slot.load(Ordering::Acquire) & closed == 0)
+        let slot = self.stamps.get(usize::try_from(page).ok()?)?;
+        Some(slot.load(Ordering::Acquire)).filter(|stamp| stamp & closed == 0)
     }
 
     /// Begins a write without the gate. The gate must not be taken before the guard is dropped:

@@ -29,6 +29,24 @@ use crate::{VkBackendError as E, VkHeadlessContext};
 /// An eager SSBO readback once its staging buffer exists.
 pub(super) type StagedEagerReadback = (u64, PendingEagerSsboReadback);
 
+/// Flat buffer storing diff runs `(abs_off, data_off, len)` without per-run `Vec` allocations.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct FlatByteDiffs {
+    pub(crate) data: Vec<u8>,
+    pub(crate) runs: Vec<(usize, usize, usize)>,
+}
+
+/// Completed eager SSBO readback awaiting batched landing into `HostMemory`.
+pub(crate) struct PreparedEarlySsboCopy {
+    pub(crate) content_id: u64,
+    pub(crate) write_seq: u64,
+    pub(crate) applied_overlay_patch_seq: u64,
+    pub(crate) part: Vec<(u64, u64)>,
+    pub(crate) copied: Vec<(u64, u64)>,
+    pub(crate) changes: FlatByteDiffs,
+    eager: PendingEagerSsboReadback,
+}
+
 /// Content id, source buffer, `(start, end, staging offset)` copies and sizes of an eager SSBO readback.
 pub(super) type EagerReadbackJob = (u64, vk::Buffer, EarlyCopyPlan);
 
@@ -83,6 +101,45 @@ pub(crate) fn diff_against_shadow(shadow: &[u8], live: &[u8]) -> Vec<(usize, Vec
     out
 }
 
+/// Appends runs of 32-bit words that differ between `shadow` and `live` into `out`, offsetting
+/// absolute positions by `base_off` and coalescing contiguous runs across page boundaries without
+/// per-run heap allocations.
+pub(crate) fn diff_against_shadow_flat_into(
+    shadow: &[u8],
+    live: &[u8],
+    base_off: usize,
+    out: &mut FlatByteDiffs,
+) {
+    const PAGE: usize = 4096;
+    for (page, (old, new)) in shadow.chunks(PAGE).zip(live.chunks(PAGE)).enumerate() {
+        let len = old.len().min(new.len());
+        let (Some(old), Some(new)) = (old.get(..len), new.get(..len)) else {
+            continue;
+        };
+        if old == new {
+            continue;
+        }
+        let page_start = base_off.saturating_add(page.saturating_mul(PAGE));
+        let mut at = 0;
+        while let Some(start) = next_word(old, new, at, false) {
+            at = next_word(old, new, start, true).unwrap_or(len);
+            let abs_start = page_start.saturating_add(start);
+            let bytes = new.get(start..at).unwrap_or_default();
+            let data_off = out.data.len();
+            out.data.extend_from_slice(bytes);
+            match out.runs.last_mut() {
+                Some((prev_abs, prev_data, prev_len))
+                    if prev_abs.saturating_add(*prev_len) == abs_start
+                        && prev_data.saturating_add(*prev_len) == data_off =>
+                {
+                    *prev_len = prev_len.saturating_add(bytes.len());
+                }
+                _ => out.runs.push((abs_start, data_off, bytes.len())),
+            }
+        }
+    }
+}
+
 /// Like [`diff_against_shadow`], and brings `shadow` up to date.
 pub(crate) fn diff_and_update_shadow(shadow: &mut [u8], live: &[u8]) -> Vec<(usize, Vec<u8>)> {
     let spans = diff_against_shadow(shadow, live);
@@ -114,12 +171,6 @@ impl EarlyCopy {
     pub(crate) const fn has_bytes(&self) -> bool {
         !self.part.spans.is_empty()
     }
-}
-
-/// Sparse changed-byte readback for a writable resident compute SSBO.
-pub(crate) struct ResidentComputeSsboDiff {
-    pub(crate) binding: u32,
-    pub(crate) spans: Vec<(usize, Vec<u8>)>,
 }
 
 /// Controls which history-predicted SSBOs are skipped when coalescing eager DMA copies on batch
@@ -228,6 +279,7 @@ impl GeomBufDirectCache {
 }
 
 /// An early copy that the GPU finished and that no later write made stale.
+#[cfg(test)]
 pub(crate) struct FinishedEarlyCopy<'a> {
     pub(crate) content_id: u64,
     /// Number of the last write that it has.
@@ -255,6 +307,8 @@ pub(super) struct PendingEagerSsboReadback {
     pub(super) plan: EarlyCopyPlan,
     pub(super) fence: u64,
     pub(super) staging: VkBufferEntry,
+    /// Highest global `overlay_patch_seq` already recorded on resident buffers before this copy.
+    pub(super) applied_overlay_patch_seq: u64,
     /// It was finished and memory did not take it. It stays for whoever asks for the bytes.
     pub(super) refused: bool,
 }
@@ -489,10 +543,6 @@ impl ResidentSsboBuffers {
     ///
     /// Only [`Maxwell3dVkSession::upload_resident_ssbos`] calls it: the copies have to be recorded
     /// before anything can submit the batch that owns `arena`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "stages updates, transient allocations, copies, and applied overlay patch acks together"
-    )]
     fn apply_updates_into(
         &mut self,
         ctx: &VkHeadlessContext,
@@ -976,10 +1026,135 @@ impl Maxwell3dVkSession {
         copies.any(|early| !early.refused)
     }
 
+    /// Completed eager SSBO readback prepared for batched landing into `HostMemory`.
+    pub(crate) fn collect_completed_eager_ssbo_readbacks(
+        &mut self,
+    ) -> Res<Vec<PreparedEarlySsboCopy>> {
+        if !self.has_pending_eager_readbacks() {
+            return Ok(Vec::new());
+        }
+        let completed = {
+            let Some(ctx) = self.context.as_ref() else {
+                return Ok(Vec::new());
+            };
+            let (h, dev) = dev_handles(ctx)?;
+            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+            unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0)
+        };
+        let ready_cids: Vec<u64> = self
+            .resident_ssbos
+            .eager_readbacks
+            .iter()
+            .filter(|(_, eager)| eager.fence <= completed && !eager.refused)
+            .map(|(&cid, _)| cid)
+            .collect();
+        if ready_cids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prepared = Vec::with_capacity(ready_cids.len());
+        for cid in ready_cids {
+            let Some(mut eager) = self.resident_ssbos.eager_readbacks.remove(&cid) else {
+                continue;
+            };
+            let is_fresh = self.resident_ssbos.buffers.get(&cid).is_some_and(|buf| {
+                eager.is_current(buf)
+                    && buf.shadow.is_some()
+                    && !buf.dirty_on(&eager.plan.part).is_empty()
+            });
+            if !is_fresh {
+                eager.refused = true;
+                let _ = self.resident_ssbos.eager_readbacks.insert(cid, eager);
+                continue;
+            }
+            if eager.plan.puller_write_seq > 0
+                && let Ok(total_usize) = usize::try_from(eager.plan.total_bytes)
+                && let Ok(live_all) = eager.staging.mapped_slice(total_usize)
+                && let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid)
+                && let due = buf.dirty_on(&eager.plan.part)
+                && let Some(ref mut shadow) = buf.shadow
+            {
+                if let Some(&(_, max_end)) = due.last()
+                    && shadow.len() < max_end
+                {
+                    shadow.resize(max_end, 0);
+                }
+                let mut changes = FlatByteDiffs::default();
+                let mut spans_ok = true;
+                for &(start, end) in &due {
+                    let live = eager.place_of(start, end).and_then(|at| live_all.get(at));
+                    let (Some(live), Some(shadow_slice)) = (live, shadow.get(start..end)) else {
+                        spans_ok = false;
+                        break;
+                    };
+                    diff_against_shadow_flat_into(shadow_slice, live, start, &mut changes);
+                }
+                if spans_ok {
+                    let place = |&(start, end): &(usize, usize)| (start as u64, end as u64);
+                    let part = eager.plan.part.clone();
+                    let copied = due.iter().map(place).collect();
+                    let write_seq = eager.plan.puller_write_seq;
+                    let applied_overlay_patch_seq = eager.applied_overlay_patch_seq;
+                    prepared.push(PreparedEarlySsboCopy {
+                        content_id: cid,
+                        write_seq,
+                        applied_overlay_patch_seq,
+                        part,
+                        copied,
+                        changes,
+                        eager,
+                    });
+                    continue;
+                }
+            }
+            eager.refused = true;
+            let _ = self.resident_ssbos.eager_readbacks.insert(cid, eager);
+        }
+        Ok(prepared)
+    }
+
+    /// Applies the landing results for every item returned by [`Self::collect_completed_eager_ssbo_readbacks`].
+    pub(crate) fn finalize_completed_eager_ssbo_readbacks(
+        &mut self,
+        items: Vec<(PreparedEarlySsboCopy, bool)>,
+    ) {
+        for (item, landed) in items {
+            let PreparedEarlySsboCopy {
+                content_id: cid,
+                part,
+                changes,
+                mut eager,
+                ..
+            } = item;
+            if landed
+                && let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid)
+                && let Some(ref mut shadow) = buf.shadow
+            {
+                for &(abs_off, data_off, len) in &changes.runs {
+                    if let (Some(src), Some(dst)) = (
+                        changes.data.get(data_off..data_off.saturating_add(len)),
+                        shadow.get_mut(abs_off..abs_off.saturating_add(len)),
+                    ) {
+                        dst.copy_from_slice(src);
+                    }
+                }
+                buf.landed(&part);
+                if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
+                    self.resident_ssbos.eager_staging_pool.push(eager.staging);
+                } else if let Some(ctx) = self.context.as_ref() {
+                    eager.staging.destroy(ctx);
+                }
+            } else {
+                eager.refused = true;
+                let _ = self.resident_ssbos.eager_readbacks.insert(cid, eager);
+            }
+        }
+    }
+
     /// Polls the timeline semaphore (non-blocking) and invokes `try_land` for any completed fresh
     /// eager SSBO readback so guest CPU reads find the bytes already landed in `HostMemory` without
     /// faulting or draining the Puller. Offers each copy once: one that is refused stays, and
     /// serves [`Self::readback_dirty_resident_ssbos`] until somebody writes to the buffer again.
+    #[cfg(test)]
     pub(crate) fn drain_completed_eager_ssbo_readbacks<F>(&mut self, mut try_land: F) -> Res<()>
     where
         F: FnMut(&FinishedEarlyCopy<'_>) -> bool,
@@ -1143,6 +1318,22 @@ impl Maxwell3dVkSession {
         self.resident_ssbos.last_applied_overlay_patch_seq
     }
 
+    /// Applies pending resident SSBO/geometry buffer updates and registers any eager-copy plans
+    /// without executing a draw or compute dispatch (Rule 7 when `ImageStage` rejects a command).
+    pub(crate) fn apply_buffer_updates(
+        &mut self,
+        ssbo_updates: &[ResidentSsboUpdate],
+        early_copies: &[EarlyCopy],
+    ) -> Res<()> {
+        if !ssbo_updates.is_empty() {
+            self.upload_resident_ssbos(ssbo_updates)?;
+        }
+        if !early_copies.is_empty() {
+            self.resident_ssbos.ask_early_copies(early_copies);
+        }
+        Ok(())
+    }
+
     /// Stages updates of resident buffers and records their copies in the same step.
     ///
     /// The staged bytes live in the upload arena of the batch being recorded, and that starts
@@ -1263,7 +1454,7 @@ impl Maxwell3dVkSession {
         barrier(Stg::TRANSFER, Acc::TRANSFER_WRITE, user_stages, user_access);
     }
 
-    fn wait_for_early_copies(&self, fence: u64) -> Res<()> {
+    pub(super) fn wait_for_early_copies(&self, fence: u64) -> Res<()> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
@@ -1292,7 +1483,7 @@ impl Maxwell3dVkSession {
             let asked: Vec<_> = asked.collect();
             self.resident_ssbos.ask_early_copies(&asked);
             let _ = self.acquire_batched_command_buffer()?;
-            self.submit_pending_batch_async()?;
+            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::SsboRb)?;
         }
         match self.resident_ssbos.early_copies_of(&jobs) {
             Some(fence) => self.wait_for_early_copies(fence),
@@ -1309,12 +1500,31 @@ impl Maxwell3dVkSession {
             return Ok(Vec::new());
         }
         if let Some(fence) = self.resident_ssbos.early_copies_of(&jobs) {
+            if let Some(ctx) = self.context.as_ref()
+                && let Ok((h, dev)) = dev_handles(ctx)
+            {
+                // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+                let completed =
+                    unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0);
+                if completed >= fence {
+                    self.perf
+                        .ssbo_rb_early_ready
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.perf
+                        .ssbo_rb_early_inflight
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             // Every asked byte is on its way: neither a submission nor another copy is needed.
             self.wait_for_early_copies(fence)?;
             let changed = self.resident_ssbos.diff_dirty_from_early_copies(&jobs)?;
             self.resident_ssbos.landed(parts);
             return Ok(changed);
         }
+        self.perf
+            .ssbo_rb_early_absent
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // An early copy that a later write made worthless is not waited for.
         for &(cid, ..) in &jobs {
             let ssbos = &mut self.resident_ssbos;
@@ -1398,7 +1608,7 @@ impl Maxwell3dVkSession {
             None => EagerSkip::All,
         };
         let target_fence = self
-            .submit_pending_batch_async_inner(skip_eager)?
+            .submit_pending_batch_async_inner(skip_eager, super::perf::SubmitCause::SsboRb)?
             .or_else(|| self.in_flight_batches.back().map(|b| b.fence));
         if let Some(fence) = target_fence {
             {
@@ -1505,6 +1715,30 @@ mod tests {
         assert_eq!(updated, spans);
         assert_eq!(shadow, live);
         assert_eq!(diff_against_shadow(&shadow, &live), Vec::new());
+
+        let mut flat = super::FlatByteDiffs::default();
+        super::diff_against_shadow_flat_into(&shadow, &live, 0, &mut flat);
+        assert!(flat.runs.is_empty());
+        assert!(flat.data.is_empty());
+    }
+
+    #[test]
+    fn diff_against_shadow_flat_matches_owned_across_page_boundary() {
+        let shadow = vec![0x11_u8; 8192];
+        let mut live = shadow.clone();
+        live[4088..4104].fill(0x22);
+        live[4120..4128].fill(0x33);
+        let owned = diff_against_shadow(&shadow, &live);
+        let mut flat = super::FlatByteDiffs::default();
+        super::diff_against_shadow_flat_into(&shadow, &live, 128, &mut flat);
+        let reconstructed: Vec<(usize, Vec<u8>)> = flat
+            .runs
+            .iter()
+            .map(|&(abs_off, data_off, len)| {
+                (abs_off - 128, flat.data[data_off..data_off + len].to_vec())
+            })
+            .collect();
+        assert_eq!(reconstructed, owned);
     }
 }
 
@@ -1540,5 +1774,232 @@ mod copy_order_tests {
         assert!(overwrites_unordered_copy(&copies, 1, 4));
         // A barrier before the third copy already orders the ones that came first.
         assert!(!overwrites_unordered_copy(&copies, 2, 4));
+    }
+}
+
+impl Maxwell3dVkSession {
+    /// Records a device-local `vkCmdFillBuffer` into a resident SSBO (used to emulate linear
+    /// 4-bpp buffer clears such as `nvnCommandBufferClearBuffer` without promoting the buffer to
+    /// a `VkImage` in `ResidentSurfaceTable`).
+    ///
+    /// Leaves `buf.shadow` untouched at the last host-RAM state so `diff_against_shadow` reports
+    /// every word whose GPU-filled value differs from guest RAM on readback.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched resident buffer fill carries updates and eager readback requests"
+    )]
+    pub(crate) fn execute_resident_ssbo_fill(
+        &mut self,
+        content_id: u64,
+        offset: u64,
+        len: u64,
+        data: u32,
+        ssbo_updates: &[ResidentSsboUpdate],
+        early_copies: &[EarlyCopy],
+    ) -> Res<()> {
+        if len == 0 || (offset & 3) != 0 || (len & 3) != 0 {
+            return Err(E::RecorderStateViolation("resident_ssbo_fill_unaligned"));
+        }
+        if !ssbo_updates.is_empty() {
+            self.upload_resident_ssbos(ssbo_updates)?;
+        }
+        let cb = self.acquire_batched_command_buffer()?;
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            dev.clone()
+        };
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+        let Some((dst_buf, dst_size)) = self.resident_ssbos.buffer_for_content_id(content_id)
+        else {
+            return Err(E::RecorderStateViolation("resident_ssbo_fill_missing_ssbo"));
+        };
+        if offset.saturating_add(len) > dst_size {
+            return Err(E::RecorderStateViolation("resident_ssbo_fill_oob"));
+        }
+        let before = vk::BufferMemoryBarrier::default()
+            .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+            .dst_access_mask(Acc::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(dst_buf)
+            .offset(offset)
+            .size(len);
+        let all_stages = Stg::ALL_GRAPHICS
+            .bitor(Stg::COMPUTE_SHADER)
+            .bitor(Stg::TRANSFER)
+            .bitor(Stg::DRAW_INDIRECT);
+        // SAFETY: `cb` is recording outside any render pass and `dst_buf` covers `[offset..+len)`.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                all_stages,
+                Stg::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&before),
+                &[],
+            );
+        }
+        // SAFETY: `cb` is recording outside any render pass, `dst_buf` has `TRANSFER_DST`, and
+        // `offset`/`len` are 4-byte aligned within `dst_size`.
+        unsafe { dev.cmd_fill_buffer(cb, dst_buf, offset, len, data) };
+        let after = vk::BufferMemoryBarrier::default()
+            .src_access_mask(Acc::TRANSFER_WRITE)
+            .dst_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(dst_buf)
+            .offset(offset)
+            .size(len);
+        // SAFETY: `cb` is recording outside any render pass; publishes fill to all subsequent users.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::TRANSFER,
+                all_stages,
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&after),
+                &[],
+            );
+        }
+        let len_u =
+            usize::try_from(len).map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
+        self.resident_ssbos
+            .mark_dirty_range(content_id, offset, len_u)?;
+        if !early_copies.is_empty() {
+            self.resident_ssbos.ask_early_copies(early_copies);
+        }
+        self.cp_dirty_ssbos.insert(content_id);
+        self.pending_ops = self.pending_ops.saturating_add(1);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resident SSBO-to-SSBO GPU copy with updates and early copies"
+    )]
+    pub(crate) fn execute_resident_ssbo_copy(
+        &mut self,
+        src_content_id: u64,
+        src_offset: u64,
+        dst_content_id: u64,
+        dst_offset: u64,
+        len: u64,
+        ssbo_updates: &[ResidentSsboUpdate],
+        early_copies: &[EarlyCopy],
+    ) -> Res<()> {
+        if len == 0 {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_empty"));
+        }
+        if !ssbo_updates.is_empty() {
+            self.upload_resident_ssbos(ssbo_updates)?;
+        }
+        let cb = self.acquire_batched_command_buffer()?;
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            dev.clone()
+        };
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+        let Some((src_buf, src_size)) = self.resident_ssbos.buffer_for_content_id(src_content_id)
+        else {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_missing_src"));
+        };
+        let Some((dst_buf, dst_size)) = self.resident_ssbos.buffer_for_content_id(dst_content_id)
+        else {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_missing_dst"));
+        };
+        let src_end = src_offset
+            .checked_add(len)
+            .ok_or(E::RecorderStateViolation("resident_ssbo_copy_src_oob"))?;
+        let dst_end = dst_offset
+            .checked_add(len)
+            .ok_or(E::RecorderStateViolation("resident_ssbo_copy_dst_oob"))?;
+        if src_end > src_size {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_src_oob"));
+        }
+        if dst_end > dst_size {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_dst_oob"));
+        }
+        if src_buf == dst_buf && src_offset < dst_end && dst_offset < src_end {
+            return Err(E::RecorderStateViolation("resident_ssbo_copy_overlap"));
+        }
+        let all_stages = Stg::ALL_GRAPHICS
+            .bitor(Stg::COMPUTE_SHADER)
+            .bitor(Stg::TRANSFER)
+            .bitor(Stg::DRAW_INDIRECT);
+        let before = [
+            vk::BufferMemoryBarrier::default()
+                .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+                .dst_access_mask(Acc::TRANSFER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(src_buf)
+                .offset(src_offset)
+                .size(len),
+            vk::BufferMemoryBarrier::default()
+                .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+                .dst_access_mask(Acc::TRANSFER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(dst_buf)
+                .offset(dst_offset)
+                .size(len),
+        ];
+        // SAFETY: `cb` is recording outside any render pass and both buffer ranges are valid.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                all_stages,
+                Stg::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &before,
+                &[],
+            );
+        }
+        let region = vk::BufferCopy {
+            src_offset,
+            dst_offset,
+            size: len,
+        };
+        // SAFETY: `cb` is recording outside any render pass; `src_buf` has `TRANSFER_SRC`,
+        // `dst_buf` has `TRANSFER_DST`, both ranges are in bounds, and same-buffer copies do not
+        // overlap.
+        unsafe { dev.cmd_copy_buffer(cb, src_buf, dst_buf, std::slice::from_ref(&region)) };
+        let after = vk::BufferMemoryBarrier::default()
+            .src_access_mask(Acc::TRANSFER_WRITE)
+            .dst_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(dst_buf)
+            .offset(dst_offset)
+            .size(len);
+        // SAFETY: `cb` is recording outside any render pass; publishes copy to all subsequent users.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::TRANSFER,
+                all_stages,
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&after),
+                &[],
+            );
+        }
+        let len_u =
+            usize::try_from(len).map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
+        self.resident_ssbos
+            .mark_dirty_range(dst_content_id, dst_offset, len_u)?;
+        if !early_copies.is_empty() {
+            self.resident_ssbos.ask_early_copies(early_copies);
+        }
+        self.cp_dirty_ssbos.insert(dst_content_id);
+        self.pending_ops = self.pending_ops.saturating_add(1);
+        Ok(())
     }
 }

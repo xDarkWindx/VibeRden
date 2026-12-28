@@ -6,13 +6,13 @@
 //! the last write.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_types::WorkSeq;
 
-use super::VkMaxwell3dSink;
+use super::image_stage::ImageStage;
 use super::target_layers::PackedSurface;
 use super::worker::{WorkerMsg, WorkerState};
 use crate::maxwell_3d::{DirtySurfaceReadback, SurfaceList};
@@ -244,7 +244,7 @@ pub(super) struct DrawnForCpu {
     pub(super) copied: Vec<u64>,
 }
 
-impl VkMaxwell3dSink {
+impl ImageStage {
     /// Tells the ledger that the GPU has written `image_id` at `key`.
     pub(super) fn mark_written(
         &mut self,
@@ -254,6 +254,15 @@ impl VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         bus.mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)?;
+        if self.dirty_ssbos.count() > 0 && self.dirty_ssbos.overlaps_phys(phys_ranges) {
+            if self.perf.timing_enabled() {
+                self.perf
+                    .d2i_img_on_dirty_ssbo_rt
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            self.dirty_ssbo_surface_overlap_gen
+                .fetch_add(1, Ordering::Release);
+        }
         self.note_written(image_id, phys_ranges, work_seq);
         Ok(())
     }
@@ -287,6 +296,7 @@ impl VkMaxwell3dSink {
         &mut self,
         keys: impl IntoIterator<Item = &'k ResidentSurfaceKey>,
         surfaces: &SurfaceList,
+        work_seqs: &mut super::data_stage::ImageWorkSeqBudget,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         if self.drawn_for_cpu.copied.is_empty() {
@@ -297,10 +307,10 @@ impl VkMaxwell3dSink {
             .into_iter()
             .filter_map(|key| surfaces.get(key))
             .filter(|s| s.dirty_on_gpu && self.drawn_for_cpu.copied.contains(&s.image_id))
-            .map(|s| (s.image_id, Arc::clone(&s.key.phys_ranges)))
+            .map(|s| (s.image_id, s.key.rows()))
             .collect();
         for (image_id, phys_ranges) in again {
-            let work_seq = self.next_work_seq();
+            let work_seq = work_seqs.next()?;
             self.mark_written(image_id, &phys_ranges, work_seq, bus)?;
         }
         Ok(())

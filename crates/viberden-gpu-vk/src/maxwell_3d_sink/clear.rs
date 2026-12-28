@@ -12,7 +12,9 @@ use viberden_policy::GpuResidencyMode;
 use viberden_types::{ByteLen, GpuVAddr};
 
 use super::VkMaxwell3dSink;
+use super::image_stage::ImageStage;
 use super::residency::{TargetSurface, build_rt_resident_key, build_zeta_resident_key};
+use super::ssbo_cache::BindingReach;
 use super::state::{validate_zeta_capabilities, validate_zeta_matches};
 use super::surface_io::{
     decode_supported_zeta_format, is_full_target_rect, map_zeta_host_depth,
@@ -28,11 +30,128 @@ use super::worker::{
     ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg, WorkerResidentClearColorReq,
     WorkerResidentClearZetaReq,
 };
+use super::written_ssbos::WrittenRange;
 use crate::maxwell_3d::{
-    Maxwell3dClearColor, ResidentSurfaceSnapshot, Vk3dPerfAtomics, map_rt_format_to_vk,
+    Maxwell3dClearColor, ResidentSurfaceSnapshot, SurfaceList, Vk3dPerfAtomics, map_rt_format_to_vk,
 };
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
-use crate::resident_surfaces::{ResidentSurfaceKey, ranges_overlap};
+use crate::resident_surfaces::{ResidentSurfaceKey, ranges_cover, ranges_overlap};
+
+/// Reason a 4-bpp linear clear cannot be packed into a 32-bit `vkCmdFillBuffer` word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinearClearPackReject {
+    Format,
+    Value,
+}
+
+#[inline]
+fn exact_unorm_byte(v: f32) -> Option<u8> {
+    if v == 0.0 {
+        Some(0x00)
+    } else if v == 1.0 {
+        Some(0xFF)
+    } else {
+        None
+    }
+}
+
+/// Packs a 4-bpp linear clear value into a 32-bit `vkCmdFillBuffer` word when exact.
+pub(super) fn pack_linear_4bpp_clear_word(
+    fmt: MaxwellRtFormat,
+    cmd: &Maxwell3dClearSnapshot,
+) -> Result<u32, LinearClearPackReject> {
+    match fmt {
+        MaxwellRtFormat::R32Uint | MaxwellRtFormat::R32Sint => cmd
+            .clear_color_bits
+            .first()
+            .copied()
+            .ok_or(LinearClearPackReject::Value),
+        MaxwellRtFormat::R32Float => cmd
+            .clear_color
+            .first()
+            .copied()
+            .map(f32::to_bits)
+            .ok_or(LinearClearPackReject::Value),
+        MaxwellRtFormat::A8B8G8R8Unorm | MaxwellRtFormat::A8B8G8R8Srgb => {
+            let [r, g, b, a] = cmd.clear_color;
+            let (Some(rb), Some(gb), Some(bb), Some(ab)) = (
+                exact_unorm_byte(r),
+                exact_unorm_byte(g),
+                exact_unorm_byte(b),
+                exact_unorm_byte(a),
+            ) else {
+                return Err(LinearClearPackReject::Value);
+            };
+            Ok(u32::from_le_bytes([rb, gb, bb, ab]))
+        }
+        MaxwellRtFormat::A8R8G8B8Unorm | MaxwellRtFormat::A8R8G8B8Srgb => {
+            // `map_rt_format_to_vk` maps `A8R8G8B8*` to `VK_FORMAT_B8G8R8A8_*`.
+            let [r, g, b, a] = cmd.clear_color;
+            let (Some(rb), Some(gb), Some(bb), Some(ab)) = (
+                exact_unorm_byte(r),
+                exact_unorm_byte(g),
+                exact_unorm_byte(b),
+                exact_unorm_byte(a),
+            ) else {
+                return Err(LinearClearPackReject::Value);
+            };
+            Ok(u32::from_le_bytes([bb, gb, rb, ab]))
+        }
+        MaxwellRtFormat::X8B8G8R8Unorm
+        | MaxwellRtFormat::X8B8G8R8Srgb
+        | MaxwellRtFormat::X8R8G8B8Unorm
+        | MaxwellRtFormat::X8R8G8B8Srgb => {
+            if cmd.clear_color == [0.0; 4] {
+                Ok(0)
+            } else {
+                Err(LinearClearPackReject::Value)
+            }
+        }
+        MaxwellRtFormat::A8B8G8R8Uint => {
+            let [r, g, b, a] = cmd.clear_color_bits;
+            let (Ok(rb), Ok(gb), Ok(bb), Ok(ab)) = (
+                u8::try_from(r),
+                u8::try_from(g),
+                u8::try_from(b),
+                u8::try_from(a),
+            ) else {
+                return Err(LinearClearPackReject::Value);
+            };
+            Ok(u32::from_le_bytes([rb, gb, bb, ab]))
+        }
+        MaxwellRtFormat::A8B8G8R8Sint => {
+            let [r, g, b, a] = cmd.clear_color_bits.map(u32::cast_signed);
+            let (Ok(rb), Ok(gb), Ok(bb), Ok(ab)) = (
+                i8::try_from(r),
+                i8::try_from(g),
+                i8::try_from(b),
+                i8::try_from(a),
+            ) else {
+                return Err(LinearClearPackReject::Value);
+            };
+            Ok(u32::from_le_bytes([
+                rb.cast_unsigned(),
+                gb.cast_unsigned(),
+                bb.cast_unsigned(),
+                ab.cast_unsigned(),
+            ]))
+        }
+        _ => Err(LinearClearPackReject::Format),
+    }
+}
+
+/// Returns `true` only for contiguous linear 4-bpp clears whose address range already overlaps
+/// an existing window in `SsboContentCache` (pure usage criterion; avoids creating new 16 MiB
+/// speculative SSBO windows for ordinary render targets).
+pub(super) fn is_linear_buffer_clear_candidate(
+    rt: &Maxwell3dRenderTarget,
+    pixel_width: u32,
+    overlaps_ssbo_cache: bool,
+) -> bool {
+    rt.layout == Maxwell3dSurfaceLayout::Linear
+        && u64::from(rt.width) == u64::from(pixel_width).saturating_mul(4)
+        && overlaps_ssbo_cache
+}
 
 /// A clear only touches the aspects the bound depth buffer has (`Vibeden`
 /// `vk_rasterizer.cpp` `RasterizerVulkan::Clear`).
@@ -68,25 +187,19 @@ pub(super) const fn clear_color_mask(cmd: &Maxwell3dClearSnapshot) -> u8 {
 }
 
 impl VkMaxwell3dSink {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "resident clear path handles color RT and/or ZETA with optional Verify oracle check"
-    )]
     pub(super) fn resident_clear(
         &mut self,
         cmd: &Maxwell3dClearSnapshot,
+        work_seqs: super::data_stage::ImageWorkSeqBudget,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let t_rclear = self.perf.start_timer();
+        let t_rclear = self.image.perf.start_timer();
         let req_mask = clear_color_mask(cmd);
         let any_color = req_mask != 0;
         let any_ds = cmd.clear_z || cmd.clear_s;
         if !any_color && !any_ds {
             return Ok(());
         }
-        let clear_depth = cmd.clear_z.then_some(cmd.clear_depth);
-        let clear_stencil = cmd.clear_s.then_some(cmd.clear_stencil.to_le_bytes()[0]);
-
         let (rt_opt, pixel_width, height, format_opt) = if any_color {
             let rt = cmd
                 .rt
@@ -140,28 +253,351 @@ impl VkMaxwell3dSink {
             depth_fmt,
             Maxwell3dSampleCount::S1,
         );
-        let mut snapshots = self.query_resident_surfaces(&target)?;
+        let mut snapshots = self.image.query_resident_surfaces(&target)?;
 
         let pre_color_key = if let (Some(rt), Some(fmt)) = (rt_opt, format_opt) {
             let physical_mask = fmt.physical_channel_mask();
             let effective_mask = req_mask & physical_mask;
             if effective_mask != 0 {
                 if effective_mask != physical_mask {
-                    return self.exact_clear(cmd, bus);
+                    if self.data.linear_clear_fill_enabled
+                        && rt.layout == Maxwell3dSurfaceLayout::Linear
+                    {
+                        self.image
+                            .perf
+                            .linear_clear_reject_partial_ds
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    return self.image.exact_clear(cmd, bus);
                 }
-                Some(build_rt_resident_key(
+                let surface = build_rt_resident_key(
                     &rt,
                     fmt,
                     DrawnLayers::First,
-                    &mut self.phys_range_cache,
+                    &mut self.image.phys_range_cache,
                     bus,
-                )?)
+                )?;
+                if any_ds || !is_full_rect {
+                    if self.data.linear_clear_fill_enabled
+                        && rt.layout == Maxwell3dSurfaceLayout::Linear
+                    {
+                        self.image
+                            .perf
+                            .linear_clear_reject_partial_ds
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if self.try_clear_linear_as_ssbo(
+                    &rt,
+                    pixel_width,
+                    fmt,
+                    cmd,
+                    &surface.key,
+                    &mut snapshots,
+                    &target,
+                    bus,
+                )? {
+                    Vk3dPerfAtomics::add_ns_opt(&self.image.perf.clear_ns, t_rclear);
+                    return Ok(());
+                }
+                Some(surface)
             } else {
                 None
             }
         } else {
             None
         };
+        let res = self.image.resident_clear_surfaces(
+            cmd,
+            rt_opt,
+            format_opt,
+            pre_color_key,
+            any_ds,
+            rect,
+            is_full_rect,
+            target,
+            snapshots,
+            work_seqs,
+            t_rclear,
+            bus,
+        );
+        if res.is_ok() && self.image.last_vk_error.is_none() {
+            self.data.last_vk_error = None;
+        }
+        res
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "checks linear buffer clear eligibility against resident surfaces and routes to SSBO fill"
+    )]
+    fn try_clear_linear_as_ssbo(
+        &mut self,
+        rt: &Maxwell3dRenderTarget,
+        pixel_width: u32,
+        fmt: MaxwellRtFormat,
+        cmd: &Maxwell3dClearSnapshot,
+        color_key: &ResidentSurfaceKey,
+        snapshots: &mut SurfaceList,
+        target: &ActiveSessionKey,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        if !self.data.linear_clear_fill_enabled || rt.layout != Maxwell3dSurfaceLayout::Linear {
+            return Ok(false);
+        }
+        let va = rt.address.get();
+        let footprint = u64::from(rt.width).saturating_mul(u64::from(rt.height));
+        if u64::from(rt.width) != u64::from(pixel_width).saturating_mul(4)
+            || footprint < 4
+            || footprint > viberden_shader::MAX_SSBO_BIND_RANGE
+            || (footprint & 3) != 0
+            || (va & 3) != 0
+        {
+            self.image
+                .perf
+                .linear_clear_reject_size
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let fill_word = match pack_linear_4bpp_clear_word(fmt, cmd) {
+            Ok(word) => word,
+            Err(LinearClearPackReject::Format) => {
+                self.image
+                    .perf
+                    .linear_clear_reject_fmt
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+            Err(LinearClearPackReject::Value) => {
+                self.image
+                    .perf
+                    .linear_clear_reject_val
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+        };
+        let overlaps_ssbo = self.data.ssbo_content_cache.overlaps_any_va(va, footprint);
+        if !is_linear_buffer_clear_candidate(rt, pixel_width, overlaps_ssbo) {
+            self.image
+                .perf
+                .linear_clear_reject_no_ssbo
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        if let Some(existing) = self.image.mirror.surfaces(snapshots).get(color_key)
+            && !self
+                .image
+                .clear_only_surface_ids
+                .contains(&existing.image_id)
+        {
+            self.image
+                .perf
+                .linear_clear_reject_exists_drawn
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        if !self.data.device_caps_synced {
+            self.sync_device_caps(target)?;
+        }
+        let phys_ranges =
+            self.image
+                .phys_range_cache
+                .resolve(rt.address, ByteLen::new(footprint), bus)?;
+        let mut partial_phys: Vec<(u64, u64)> = Vec::new();
+        for snap in self.image.mirror.surfaces(snapshots).drawn_on(&phys_ranges) {
+            let rows = snap.key.rows();
+            if !ranges_cover(&phys_ranges, &rows) {
+                partial_phys.extend_from_slice(&rows);
+            }
+        }
+        if !partial_phys.is_empty() {
+            let landed = self
+                .image
+                .cached_land_handle
+                .land_overlapping_phys_ranges(&partial_phys, bus)?;
+            if landed > 0 {
+                *snapshots = self.image.query_resident_surfaces(target)?;
+                if let Some(existing) = self.image.mirror.surfaces(snapshots).get(color_key)
+                    && !self
+                        .image
+                        .clear_only_surface_ids
+                        .contains(&existing.image_id)
+                {
+                    self.image
+                        .perf
+                        .linear_clear_reject_exists_drawn
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(false);
+                }
+            }
+        }
+        let align = u64::from(
+            self.data
+                .translate_config
+                .device_caps
+                .effective_ssbo_offset_align()
+                .max(4),
+        );
+        let align_mask = align.saturating_sub(1);
+        let aligned_base = va & !align_mask;
+        let sub_off = va & align_mask;
+        let needed = sub_off.saturating_add(footprint);
+        if needed > viberden_shader::MAX_SSBO_BIND_RANGE {
+            self.image
+                .perf
+                .linear_clear_reject_size
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        // Discard 100%-covered dirty surfaces (and any clear-only surface at `color_key`) BEFORE
+        // `get_or_probe_for_access` so `arm_ro_gpu_range` never triggers a `watch` landing on bytes
+        // that this full-rect fill is about to overwrite completely.
+        let mut discard_ids: Vec<u64> = Vec::new();
+        let mut discard_surfaces: Vec<ResidentSurfaceKey> = Vec::new();
+        for snap in self.image.mirror.surfaces(snapshots).drawn_on(&phys_ranges) {
+            if ranges_cover(&phys_ranges, &snap.key.rows()) && !discard_surfaces.contains(&snap.key)
+            {
+                discard_ids.push(snap.image_id);
+                discard_surfaces.push(snap.key.clone());
+            }
+        }
+        if let Some(existing) = self.image.mirror.surfaces(snapshots).get(color_key)
+            && self
+                .image
+                .clear_only_surface_ids
+                .contains(&existing.image_id)
+            && !discard_surfaces.contains(&existing.key)
+        {
+            discard_ids.push(existing.image_id);
+            discard_surfaces.push(existing.key.clone());
+        }
+        for img_id in &discard_ids {
+            bus.discard_gpu_image_producer(*img_id)?;
+            self.image.clear_only_surface_ids.remove(img_id);
+        }
+        if !discard_surfaces.is_empty() {
+            self.image.cached_mirror_epoch = 0;
+        }
+        self.data.ssbo_content_cache.sync_landed_ssbos(bus);
+        let probed = self.data.ssbo_content_cache.get_or_probe_for_access(
+            aligned_base,
+            BindingReach::exactly(needed),
+            align,
+            true,
+            Some(&self.data.dirty_surfaces),
+            Some(&self.data.perf),
+            bus,
+        );
+        let (bytes, _) = match probed {
+            Ok(v) => v,
+            Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                self.image
+                    .perf
+                    .linear_clear_reject_probe
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        let needed_usize = usize::try_from(needed).unwrap_or(usize::MAX);
+        if bytes.content_id == 0 || bytes.len() < needed_usize {
+            self.image
+                .perf
+                .linear_clear_reject_probe
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let entry_base = aligned_base.saturating_sub(bytes.offset as u64);
+        let rel_off = va.saturating_sub(entry_base);
+        if (rel_off & 3) != 0 {
+            self.image
+                .perf
+                .linear_clear_reject_probe
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let content_id = bytes.content_id;
+        // Flush any pending CPU overlays on this window BEFORE recording `vkCmdFillBuffer` so
+        // earlier CPU writes outside the filled range stay intact and overlapping ones lose.
+        self.data
+            .ssbo_content_cache
+            .flush_pending_cpu_overlays_for(entry_base, content_id);
+        let mut early_copies = Vec::new();
+        let op_seq = self.data.next_op_seq();
+        self.data.register_written_ssbos(
+            &[WrittenRange {
+                entry_base,
+                content_id,
+                start: rel_off,
+                end: rel_off.saturating_add(footprint),
+                write_bounded: true,
+            }],
+            &mut early_copies,
+            op_seq,
+            bus,
+        )?;
+        let ssbo_updates = self.data.ssbo_content_cache.take_pending_updates();
+        if early_copies
+            .iter()
+            .any(crate::maxwell_3d::EarlyCopy::has_bytes)
+        {
+            self.data
+                .eager_ssbo_written_in_submit
+                .store(true, Ordering::Release);
+        }
+        self.image.check_async_error()?;
+        self.image
+            .send_async_worker_msg(WorkerMsg::FillResidentSsbo {
+                target: *target,
+                content_id,
+                offset: rel_off,
+                len: footprint,
+                data: fill_word,
+                ssbo_updates,
+                early_copies,
+                discard_surfaces,
+            })?;
+        self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
+        if self.image.ssbo_filled_ranges.len() >= 64 {
+            self.image.ssbo_filled_ranges.clear();
+        }
+        self.image
+            .ssbo_filled_ranges
+            .extend_from_slice(&phys_ranges);
+        self.image
+            .perf
+            .linear_clear_fill_ok
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(ref mut heap) = self.image.cached_bindless_heap {
+            heap.mark_crop_dirty_for_ranges(&phys_ranges);
+        }
+        Ok(true)
+    }
+}
+
+impl ImageStage {
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "resident clear path handles color RT and/or ZETA with optional Verify oracle check"
+    )]
+    pub(super) fn resident_clear_surfaces(
+        &mut self,
+        cmd: &Maxwell3dClearSnapshot,
+        rt_opt: Option<Maxwell3dRenderTarget>,
+        format_opt: Option<MaxwellRtFormat>,
+        pre_color_key: Option<TargetSurface>,
+        any_ds: bool,
+        rect: crate::maxwell_3d::Maxwell3dScissor,
+        is_full_rect: bool,
+        target: ActiveSessionKey,
+        mut snapshots: SurfaceList,
+        mut work_seqs: super::data_stage::ImageWorkSeqBudget,
+        t_rclear: Option<std::time::Instant>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let clear_depth = cmd.clear_z.then_some(cmd.clear_depth);
+        let clear_stencil = cmd.clear_s.then_some(cmd.clear_stencil.to_le_bytes()[0]);
         let pre_zeta_key = if any_ds {
             let zeta = cmd
                 .zeta
@@ -178,6 +614,103 @@ impl VkMaxwell3dSink {
         } else {
             None
         };
+        let mut ssbo_overlap_ranges: Vec<(u64, u64)> = Vec::new();
+        if self.dirty_ssbos.count() > 0 {
+            if let Some(ref surface) = pre_color_key
+                && self.dirty_ssbos.overlaps_phys(&surface.key.phys_ranges)
+            {
+                if self.perf.timing_enabled() {
+                    self.perf
+                        .d2i_img_on_dirty_ssbo_rt
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                ssbo_overlap_ranges.extend_from_slice(&surface.key.phys_ranges);
+            }
+            if let Some(ref surface) = pre_zeta_key
+                && self.dirty_ssbos.overlaps_phys(&surface.key.phys_ranges)
+            {
+                if self.perf.timing_enabled() {
+                    self.perf
+                        .d2i_img_on_dirty_ssbo_rt
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                ssbo_overlap_ranges.extend_from_slice(&surface.key.phys_ranges);
+            }
+        }
+        if !ssbo_overlap_ranges.is_empty() {
+            let landed = self.cached_land_handle.readback_overlapping_dirty_ssbos(
+                "target",
+                &ssbo_overlap_ranges,
+                false,
+            )?;
+            let batch_cb = self
+                .cached_land_handle
+                .has_early_ssbo_lander
+                .load(Ordering::Acquire)
+                .then(|| {
+                    self.cached_land_handle
+                        .early_ssbo_lander
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                })
+                .flatten();
+            if let Some(cb) = batch_cb {
+                if !landed.entries.is_empty() {
+                    let items: Vec<super::handles::EarlySsboLandItem<'_>> = landed
+                        .entries
+                        .iter()
+                        .map(|entry| super::handles::EarlySsboLandItem {
+                            producer_id: entry.producer_id,
+                            phys_segments: entry.phys_segments.as_ref(),
+                            spans: super::handles::EarlySsboLandSpans::Owned(
+                                entry.spans.as_slice(),
+                            ),
+                            max_work_seq: u64::MAX,
+                            keep_producer: entry.keep_producer,
+                        })
+                        .collect();
+                    // `commit_ssbo_producer_landing_batch` legitimately returns `false` when an
+                    // async early-land already cleared/superseded that producer's extent.
+                    let _ = cb(&items)?;
+                }
+                landed.commit::<GpuExecError>(|_| Ok(()))?;
+            } else {
+                landed.commit(|entry| {
+                    let mut paddr_writes: Vec<(u64, &[u8])> = Vec::with_capacity(entry.spans.len());
+                    for (span_off, data) in &entry.spans {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        let mut cur_off = *span_off as u64;
+                        let mut rem: &[u8] = data.as_slice();
+                        for &(seg_start, seg_paddr, seg_len) in entry.phys_segments.iter() {
+                            let seg_end = seg_start.saturating_add(seg_len);
+                            if cur_off >= seg_start && cur_off < seg_end && !rem.is_empty() {
+                                let in_seg = cur_off.saturating_sub(seg_start);
+                                let avail = usize::try_from(seg_len.saturating_sub(in_seg))
+                                    .unwrap_or(usize::MAX);
+                                let (head, tail) = rem.split_at(avail.min(rem.len()));
+                                if !head.is_empty() {
+                                    paddr_writes.push((seg_paddr.saturating_add(in_seg), head));
+                                    cur_off = cur_off.saturating_add(head.len() as u64);
+                                    rem = tail;
+                                }
+                            }
+                            if rem.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = bus.land_gpu_image_producer_ranges(
+                        entry.producer_id,
+                        &paddr_writes,
+                        !entry.keep_producer,
+                    )?;
+                    Ok::<(), GpuExecError>(())
+                })?;
+            }
+        }
         let superseded_image_ids = {
             let mut target_keys = Vec::new();
             if let Some(ref surface) = pre_color_key {
@@ -189,8 +722,14 @@ impl VkMaxwell3dSink {
                     && (surface.key.zeta_guest_format == Some(0x0A) || clear_stencil.is_some());
                 target_keys.push(surface.next(full_zeta_clear));
             }
-            self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?
-                .superseded
+            self.pre_land_for_resident_keys(
+                &target_keys,
+                &mut snapshots,
+                &target,
+                &mut work_seqs,
+                bus,
+            )?
+            .superseded
         };
 
         let mut color_req: Option<Box<WorkerResidentClearColorReq>> = None;
@@ -340,6 +879,8 @@ impl VkMaxwell3dSink {
 
         let color_phys = color_req.as_ref().map(|c| c.key.phys_ranges.clone());
         let zeta_phys = zeta_req.as_ref().map(|z| z.key.phys_ranges.clone());
+        let color_rows = color_req.as_ref().map(|c| c.key.rows());
+        let zeta_rows = zeta_req.as_ref().map(|z| z.key.rows());
 
         let force_flush = self.config.residency_mode == GpuResidencyMode::Verify;
         let surfaces = self.mirror.surfaces(&snapshots);
@@ -355,6 +896,7 @@ impl VkMaxwell3dSink {
                 .map(|color| &color.key)
                 .chain(zeta_req.iter().map(|zeta| &zeta.key)),
             &snapshots,
+            &mut work_seqs,
             bus,
         )?;
         if !force_flush && color_already_dirty && zeta_already_dirty {
@@ -416,6 +958,12 @@ impl VkMaxwell3dSink {
                     removed_ids.extend(self.mirror.surfaces(&snapshots).replaced_by(&c.key));
                     let new_id = self.alloc_image_id();
                     c.pre_assigned_image_id = Some(new_id);
+                    if is_full_rect {
+                        if self.clear_only_surface_ids.len() > 1024 {
+                            self.clear_only_surface_ids.clear();
+                        }
+                        self.clear_only_surface_ids.insert(new_id);
+                    }
                     let supports_storage =
                         if let Some(sup) = self.lookup_color_supports_storage(c.vk_format) {
                             sup
@@ -447,8 +995,9 @@ impl VkMaxwell3dSink {
                 };
                 color_id_opt = Some(img_id);
                 if !snap.dirty_on_gpu {
-                    newly_dirty_producers.push((img_id, Arc::clone(&c.key.phys_ranges)));
-                    pre_mark_ranges.extend_from_slice(&c.key.phys_ranges);
+                    let rows = c.key.rows();
+                    pre_mark_ranges.extend_from_slice(&rows);
+                    newly_dirty_producers.push((img_id, rows));
                 }
                 snap.dirty_on_gpu = true;
                 added_snaps.push(snap);
@@ -496,8 +1045,9 @@ impl VkMaxwell3dSink {
                 };
                 zeta_id_opt = Some(img_id);
                 if !snap.dirty_on_gpu {
-                    newly_dirty_producers.push((img_id, Arc::clone(&z.key.phys_ranges)));
-                    pre_mark_ranges.extend_from_slice(&z.key.phys_ranges);
+                    let rows = z.key.rows();
+                    pre_mark_ranges.extend_from_slice(&rows);
+                    newly_dirty_producers.push((img_id, rows));
                 }
                 snap.dirty_on_gpu = true;
                 added_snaps.push(snap);
@@ -510,9 +1060,11 @@ impl VkMaxwell3dSink {
                 self.dirty_surfaces
                     .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
             }
-            let work_seq = self.next_work_seq();
             for (img_id, phys) in &newly_dirty_producers {
-                if let Err(err) = self.mark_written(*img_id, phys, work_seq, bus) {
+                if let Err(err) = work_seqs
+                    .next()
+                    .and_then(|work_seq| self.mark_written(*img_id, phys, work_seq, bus))
+                {
                     self.dirty_surfaces.cancel_pre_mark(pre_seq);
                     self.cached_mirror_epoch = 0;
                     return Err(err);
@@ -582,12 +1134,19 @@ impl VkMaxwell3dSink {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.worker_wait_ns, t_rclear_w);
         Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
 
-        let work_seq = self.next_work_seq();
-        if let (Some((img_id, _, true)), Some(phys)) = (color_id, color_phys) {
-            self.mark_written(img_id, &phys, work_seq, bus)?;
+        if let (Some((img_id, _, true)), Some(rows)) = (color_id, color_rows) {
+            let work_seq = work_seqs.next()?;
+            self.mark_written(img_id, &rows, work_seq, bus)?;
+            if is_full_rect {
+                if self.clear_only_surface_ids.len() > 1024 {
+                    self.clear_only_surface_ids.clear();
+                }
+                self.clear_only_surface_ids.insert(img_id);
+            }
         }
-        if let (Some((img_id, _, true)), Some(phys)) = (zeta_id, zeta_phys) {
-            self.mark_written(img_id, &phys, work_seq, bus)?;
+        if let (Some((img_id, _, true)), Some(rows)) = (zeta_id, zeta_rows) {
+            let work_seq = work_seqs.next()?;
+            self.mark_written(img_id, &rows, work_seq, bus)?;
         }
         for old_id in superseded_image_ids {
             if color_id.map(|(id, _, _)| id) != Some(old_id)
@@ -884,4 +1443,307 @@ pub(super) fn slice_zeta_for_clear_layer(
         range,
         ..*zeta
     }))
+}
+
+#[cfg(test)]
+mod linear_buffer_clear_tests {
+    use super::*;
+    use viberden_gpu_core::GpuVAddrRange;
+
+    fn linear_rt(
+        addr: u64,
+        pixel_width: u32,
+        height: u32,
+        fmt: MaxwellRtFormat,
+    ) -> Maxwell3dRenderTarget {
+        let row_bytes = pixel_width.saturating_mul(4);
+        let len = u64::from(row_bytes)
+            .saturating_mul(u64::from(height))
+            .max(1);
+        Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(addr),
+            width: row_bytes,
+            height,
+            depth: 1,
+            layer_stride: 0,
+            is_volume: false,
+            format: fmt as u32,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(addr), ByteLen::new(len)).unwrap(),
+        }
+    }
+
+    #[test]
+    fn linear_buffer_clear_candidate_and_word_packing() {
+        let strip_4096 = linear_rt(0x10_0000, 4096, 113, MaxwellRtFormat::R32Uint);
+        let strip_1d = linear_rt(0x20_0000, 2048, 1, MaxwellRtFormat::R32Uint);
+        let rt_2d = linear_rt(0x30_0000, 1280, 720, MaxwellRtFormat::A8B8G8R8Unorm);
+
+        // Pure usage criterion: requires an existing SSBO cache overlap (no width/height heuristic).
+        assert!(!is_linear_buffer_clear_candidate(&strip_4096, 4096, false));
+        assert!(is_linear_buffer_clear_candidate(&strip_4096, 4096, true));
+        assert!(!is_linear_buffer_clear_candidate(&strip_1d, 2048, false));
+        assert!(is_linear_buffer_clear_candidate(&strip_1d, 2048, true));
+        assert!(!is_linear_buffer_clear_candidate(&rt_2d, 1280, false));
+        assert!(is_linear_buffer_clear_candidate(&rt_2d, 1280, true));
+
+        let mut cmd = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: None,
+            zeta: None,
+            clear_color: [0.0; 4],
+            clear_color_bits: [0xDEAD_BEEF, 0, 0, 0],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: None,
+            window_origin: viberden_gpu_core::maxwell::Maxwell3dWindowOrigin::default(),
+            surface_clip: viberden_gpu_core::maxwell::Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::R32Uint, &cmd),
+            Ok(0xDEAD_BEEF)
+        );
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Unorm, &cmd),
+            Ok(0)
+        );
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Srgb, &cmd),
+            Ok(0)
+        );
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8R8G8B8Srgb, &cmd),
+            Ok(0)
+        );
+        cmd.clear_color = [1.0, 0.0, 0.0, 1.0];
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Unorm, &cmd),
+            Ok(0xFF00_00FF)
+        );
+        // `A8R8G8B8` maps to `B8G8R8A8` in memory (blue in byte 0, red in byte 2).
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8R8G8B8Unorm, &cmd),
+            Ok(0xFFFF_0000)
+        );
+        cmd.clear_color = [0.0; 4];
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Uint, &cmd),
+            Err(LinearClearPackReject::Value)
+        );
+        cmd.clear_color_bits = [1, 2, 3, 255];
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Uint, &cmd),
+            Ok(u32::from_le_bytes([1, 2, 3, 255]))
+        );
+        cmd.clear_color_bits = [(-1i32).cast_unsigned(), 0, 127, (-128i32).cast_unsigned()];
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Sint, &cmd),
+            Ok(u32::from_le_bytes([0xFF, 0x00, 0x7F, 0x80]))
+        );
+        cmd.clear_color_bits = [0xDEAD_BEEF, 0, 0, 0];
+        cmd.clear_color = [0.5, 0.0, 0.0, 1.0];
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Unorm, &cmd),
+            Err(LinearClearPackReject::Value)
+        );
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::A8B8G8R8Srgb, &cmd),
+            Err(LinearClearPackReject::Value)
+        );
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::R32Float, &cmd),
+            Ok(0.5_f32.to_bits())
+        );
+        assert_eq!(
+            pack_linear_4bpp_clear_word(MaxwellRtFormat::R16Float, &cmd),
+            Err(LinearClearPackReject::Format)
+        );
+    }
+
+    #[test]
+    fn linear_clear_overlay_write_and_draw_bounce_keep_exact_bytes() {
+        use std::sync::Arc;
+        use viberden_gpu_core::maxwell::GpuMemoryReader;
+        use viberden_types::{ContentEpoch, PageIndex};
+
+        struct MemBus {
+            ram: Vec<u8>,
+            base: u64,
+            write_ep: u64,
+            armed_ep: u64,
+            page_ep: ContentEpoch,
+        }
+        impl GpuMemoryReader for MemBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                let off = usize::try_from(gpu_va.get().saturating_sub(self.base)).unwrap();
+                let src = self.ram.get(off..off.saturating_add(dst.len())).ok_or(
+                    GpuExecError::UnmappedGpuVa {
+                        gpu_va,
+                        len: ByteLen::new(dst.len() as u64),
+                    },
+                )?;
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for MemBus {
+            fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+                let off = usize::try_from(gpu_va.get().saturating_sub(self.base)).unwrap();
+                let dst = self.ram.get_mut(off..off.saturating_add(src.len())).ok_or(
+                    GpuExecError::UnmappedGpuVa {
+                        gpu_va,
+                        len: ByteLen::new(src.len() as u64),
+                    },
+                )?;
+                dst.copy_from_slice(src);
+                self.write_ep = self.write_ep.saturating_add(1);
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.write_ep)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                let start = gpu_va.get();
+                let end = start.saturating_add(len.get());
+                let ram_end = self.base.saturating_add(self.ram.len() as u64);
+                if start < self.base || end > ram_end {
+                    return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+                }
+                out.push((start, len.get()));
+                Ok(())
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+            ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+                let first = gpu_va.get() >> 12;
+                let last = gpu_va.get().saturating_add(len.get().saturating_sub(1)) >> 12;
+                Ok(Some(
+                    (first..=last)
+                        .map(|p| (PageIndex::new(p), self.page_ep))
+                        .collect(),
+                ))
+            }
+            fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+                stamps.iter().all(|&(_, ep)| ep == self.page_ep)
+            }
+            fn validate_gpu_page_mapping(
+                &self,
+                _base: GpuVAddr,
+                _len: ByteLen,
+                _stamps: &[(PageIndex, ContentEpoch)],
+            ) -> bool {
+                true
+            }
+            fn discard_gpu_image_producer(&mut self, _image_id: u64) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+        }
+
+        let base = 0x10_0000_u64;
+        let mut bus = MemBus {
+            ram: vec![0x11u8; 0x4000],
+            base,
+            write_ep: 1,
+            armed_ep: 1,
+            page_ep: ContentEpoch::new(1),
+        };
+        let dirty_ssbos = Arc::new(crate::maxwell_3d_sink::dirty_ssbo::DirtySsboIndex::default());
+        let mut cache = crate::maxwell_3d_sink::ssbo_cache::SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty_ssbos),
+            retain_host_bytes: true,
+            ..Default::default()
+        };
+        let (sb, _) = cache
+            .get_or_probe_for_access(
+                base,
+                BindingReach::exactly(0x4000),
+                16,
+                true,
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let cid = sb.content_id;
+        assert!(cid != 0);
+        // Simulate a linear SSBO fill over [0x1000..0x2000) followed by a CPU overlay write at 0x1200.
+        let mut filled = vec![0xCCu8; 0x1000];
+        dirty_ssbos.insert_dirty_spans(
+            base,
+            cid,
+            1,
+            &[(0x1000, 0x2000)],
+            &[(0x1000, 0x2000)],
+            &[(0, base, 0x4000)],
+        );
+        cache.mark_entry_gpu_dirty(base, cid);
+        assert!(dirty_ssbos.try_record_overlays(&[(base + 0x1200, &[0x55, 0x66, 0x77, 0x88])]));
+        // Flushing pending overlays before compute read / landing produces merged bytes.
+        cache.flush_pending_cpu_overlays_for(base, cid);
+        let updates = cache.take_pending_updates();
+        let patch = updates
+            .iter()
+            .find_map(|u| match u {
+                crate::maxwell_3d::ResidentSsboUpdate::Patch {
+                    content_id,
+                    patches,
+                    ..
+                } if *content_id == cid => Some(patches.as_slice()),
+                _ => None,
+            })
+            .expect("expected CPU overlay patch for dirty SSBO");
+        for (off, data) in patch {
+            let rel = usize::try_from(*off).unwrap().saturating_sub(0x1000);
+            if let Some(dst) = filled.get_mut(rel..rel.saturating_add(data.len())) {
+                dst.copy_from_slice(data);
+            }
+        }
+        assert_eq!(&filled[0..4], &[0xCC, 0xCC, 0xCC, 0xCC]);
+        assert_eq!(&filled[0x200..0x204], &[0x55, 0x66, 0x77, 0x88]);
+        assert_eq!(&filled[0x204..0x208], &[0xCC, 0xCC, 0xCC, 0xCC]);
+
+        // Simulate subsequent draw bounce-back landing the dirty SSBO to guest RAM.
+        let landed = dirty_ssbos.take_overlapping_phys(&[(base + 0x1000, 0x1000)]);
+        assert!(!landed.records.is_empty());
+        bus.write_gpu(GpuVAddr::new(base + 0x1000), &filled)
+            .unwrap();
+        let mut readback = [0u8; 4];
+        bus.read_gpu(GpuVAddr::new(base + 0x1200), &mut readback)
+            .unwrap();
+        assert_eq!(readback, [0x55, 0x66, 0x77, 0x88]);
+        bus.read_gpu(GpuVAddr::new(base + 0x1000), &mut readback)
+            .unwrap();
+        assert_eq!(readback, [0xCC, 0xCC, 0xCC, 0xCC]);
+    }
 }

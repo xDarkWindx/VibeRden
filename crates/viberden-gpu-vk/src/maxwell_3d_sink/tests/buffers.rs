@@ -12,7 +12,8 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use super::super::cbufs::{fetch_stage_cbufs, fetch_stage_cbufs_with_counter};
 use super::super::ssbos::{
-    SsboWritebackEntry, StageSsboAcc, fetch_stage_ssbos, trim_greedy_draw_ssbos_against_non_ssbos,
+    SsboWritebackEntry, StageSsboAcc, fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables,
+    trim_greedy_draw_ssbos_against_non_ssbos,
 };
 use super::super::storage_images::{
     check_cross_class_storage_image_aliases, check_cross_class_storage_image_aliases_with_extra_tex,
@@ -27,6 +28,7 @@ use super::{
 };
 use crate::maxwell_3d::Maxwell3dTopology;
 use crate::maxwell_3d_state::{ListRestart, RasterizerState};
+use crate::resident_surfaces::DirtySurfaceIndex;
 
 #[test]
 fn fetch_stage_cbufs_zero_pads_dynamic_indexed_cbuf() {
@@ -566,7 +568,7 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
     // [B1] DeviceCaps propagation: effective_align = 32 -> guest_va 0x10010 aligns to 0x10000
     // (sub_offset = 16) and supports_buffer_f32_atomic_add = true propagates to translate_config.
     let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
-    assert!(!sink.device_caps_synced);
+    assert!(!sink.data.device_caps_synced);
     let custom_caps = viberden_shader::DeviceCaps {
         min_storage_buffer_offset_align: 32,
         supports_buffer_f32_atomic_add: true,
@@ -574,15 +576,17 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
         ..viberden_shader::DeviceCaps::default()
     };
     sink.apply_device_caps(custom_caps);
-    assert!(sink.device_caps_synced);
+    assert!(sink.data.device_caps_synced);
     assert_eq!(
-        sink.translate_config
+        sink.data
+            .translate_config
             .device_caps
             .effective_ssbo_offset_align(),
         32
     );
     assert!(
-        sink.translate_config
+        sink.data
+            .translate_config
             .device_caps
             .supports_buffer_f32_atomic_add
     );
@@ -604,7 +608,8 @@ fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
         &[],
         &[ssbo],
         &[(ShaderStage::Fragment, 0, cbuf32)],
-        sink.translate_config
+        sink.data
+            .translate_config
             .device_caps
             .effective_ssbo_offset_align(),
         &mut bus32,
@@ -732,19 +737,19 @@ fn w22b_b1_ssbo_16mib_cap_hit_and_log_dedup() {
     assert_eq!(sink.ssbo_cap_logs(), &[] as &[String]);
     record_ssbo_bind_range_cap_hit(
         false,
-        &mut sink.ssbo_bind_range_cap_hits,
-        &mut sink.ssbo_cap_logs,
+        &mut sink.data.ssbo_bind_range_cap_hits,
+        &mut sink.data.ssbo_cap_logs,
     );
     assert_eq!(sink.ssbo_bind_range_cap_hits(), 0);
     record_ssbo_bind_range_cap_hit(
         true,
-        &mut sink.ssbo_bind_range_cap_hits,
-        &mut sink.ssbo_cap_logs,
+        &mut sink.data.ssbo_bind_range_cap_hits,
+        &mut sink.data.ssbo_cap_logs,
     );
     record_ssbo_bind_range_cap_hit(
         true,
-        &mut sink.ssbo_bind_range_cap_hits,
-        &mut sink.ssbo_cap_logs,
+        &mut sink.data.ssbo_bind_range_cap_hits,
+        &mut sink.data.ssbo_cap_logs,
     );
     assert_eq!(sink.ssbo_bind_range_cap_hits(), 2);
     assert_eq!(
@@ -863,6 +868,49 @@ fn a_buffer_that_a_draw_writes_is_read_up_to_its_declared_size() {
         )
         .unwrap();
         assert_eq!((acc.slices[0].2.len(), bus.read), (len, len), "{size:#x}");
+    }
+}
+
+/// What follows a buffer may belong to a drawn surface, and so may a part of the buffer.
+#[test]
+fn a_drawn_surface_cuts_the_buffer_of_a_draw_only_past_its_declared_size() {
+    const VA: u64 = 0x4_0000;
+    let mut bus = ResidentTestBus::new(0x10_0000);
+    bus.inner.map_zero(VA, 0x4000);
+    let surfaces = DirtySurfaceIndex::default();
+    let drawn_at = VA + bus.phys_offset + 0x1000;
+    surfaces.pre_mark(1, std::sync::Arc::from([(drawn_at, 0x1000)]));
+    for (size_follows, size, len) in [
+        (true, 0x1800u64, 0x1800usize),
+        (true, 0x800, 0x800),
+        (false, 0x1800, 0x1000),
+    ] {
+        let ssbo = viberden_shader::SsboBinding {
+            binding: 160,
+            cbuf_binding: 0,
+            cbuf_byte_offset: 0,
+            min_byte_range: 16,
+            writable: true,
+            write_extent: viberden_shader::SsboWriteExtent::default(),
+            array: None,
+            size_follows,
+        };
+        let cbuf = [VA.to_le_bytes(), size.to_le_bytes()].concat();
+        let mut acc = StageSsboAcc::default();
+        fetch_stage_ssbos_with_root_tables(
+            ShaderStage::Fragment,
+            &[ssbo],
+            &[(ShaderStage::Fragment, 0u32, cbuf)],
+            None,
+            16,
+            &mut bus,
+            &mut acc,
+            None,
+            Some(&surfaces),
+            None,
+        )
+        .unwrap();
+        assert_eq!(acc.slices[0].2.len(), len, "{size_follows} {size:#x}");
     }
 }
 
@@ -1148,7 +1196,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
         (1u64, 128u64, 0x1_0000u64, 0x5_0000u64, true, true), // Cross-VA RW+RW
         (2, 256, 0x1_0000, 0x5_0000, true, false),            // Cross-VA RW+RO
     ] {
-        let err = sink.fetch_draw_ssbos_recorded(
+        let err = sink.data.fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
             &ssbo_pair(w0, w1),
@@ -1174,6 +1222,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     // 1b) Same/overlapping GPU VA RW+RW and RW+RO coalesce into ONE shared-backing group
     //     (#286(a)) without incrementing ssbo_alias_rejects.
     let coalesced_rw = sink
+        .data
         .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
@@ -1192,6 +1241,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     assert_eq!(sink.ssbo_alias_rejects(), 2);
 
     let coalesced_rw_ro = sink
+        .data
         .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
@@ -1210,6 +1260,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
 
     // 2) Physically aliased RO+RO succeeds without incrementing ssbo_alias_rejects.
     let ro_fetched = sink
+        .data
         .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
@@ -1229,6 +1280,7 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
     // 3) Disjoint RW+RW (64 B + 32 B) succeeds and streams changed spans cleanly to guest RAM.
     let both_writable = ssbo_pair(true, true);
     let disjoint_fetched = sink
+        .data
         .fetch_draw_ssbos_recorded(
             ShaderStage::Vertex,
             &[],
@@ -1857,4 +1909,34 @@ fn table_entry_ssbo_address_is_read_through_the_table() {
         ssbo_guest_address(&entry(32), &cbuf, &mut bus),
         Err(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))
     );
+}
+
+#[test]
+fn land_list_words_marks_caches_used_since_sync() {
+    let mut bus = SparseBus::default();
+    let dst_va = 0x10_0000_u64;
+    bus.write_bytes(dst_va, &0_u32.to_le_bytes());
+
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        residency_mode: viberden_policy::GpuResidencyMode::Resident,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    sink.data.caches_used_since_sync = false;
+    let seq_before = sink.data.submit_seq;
+
+    // Without cache use, sync is a no-op.
+    sink.on_cpu_memory_sync();
+    assert_eq!(sink.data.submit_seq, seq_before);
+
+    // land_list_words probes ssbo_content_cache with current submit_seq; it must mark the flag
+    // so the next CPU memory sync advances submit_seq before any subsequent draw reuses stale bytes.
+    sink.land_list_words(GpuVAddr::new(dst_va), 0, 0, 1, &mut bus)
+        .unwrap();
+    assert!(sink.data.caches_used_since_sync);
+
+    sink.on_cpu_memory_sync();
+    assert_ne!(sink.data.submit_seq, seq_before);
+    assert!(!sink.data.caches_used_since_sync);
+
+    let _ = sink.finish();
 }

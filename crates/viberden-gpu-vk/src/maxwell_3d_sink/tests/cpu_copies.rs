@@ -59,7 +59,7 @@ fn copy_of(scene: &Scene, surface: &Maxwell3dRenderTarget) -> Option<Vec<u8>> {
     let handle = scene.sink.land_handle();
     let mut bytes = vec![0; usize::try_from(len).unwrap()];
     let limit = Instant::now() + Duration::from_secs(20);
-    while scene.sink.cpu_copies.is_coming(image_id, written) {
+    while scene.sink.image.cpu_copies.is_coming(image_id, written) {
         assert!(Instant::now() < limit, "nobody said how the copy went");
         let _ = handle.wait_for_cpu_copy(image_id, written);
     }
@@ -244,13 +244,16 @@ fn a_new_write_is_told_of_an_image_that_the_mirror_does_not_have_yet() {
     scene.paint(surface, 0, GREEN);
     assert_copied(&mut scene, &surface);
     let Scene { sink, bus, .. } = &mut scene;
-    let surfaces = sink.mirror.list();
+    let surfaces = sink.image.mirror.list();
     let key = surfaces.iter().next().unwrap().key.clone();
-    sink.mirror.replace(&SurfaceList::default());
+    sink.image.mirror.replace(&SurfaceList::default());
     let marks = bus.mark_calls;
-    sink.mark_written_again([&key], &surfaces, bus).unwrap();
+    let mut work_seqs = sink.data.alloc_image_work_seqs();
+    sink.image
+        .mark_written_again([&key], &surfaces, &mut work_seqs, bus)
+        .unwrap();
     assert_eq!(bus.mark_calls, marks + 1);
-    sink.mirror.replace(&surfaces);
+    sink.image.mirror.replace(&surfaces);
     scene.finish();
 }
 
@@ -306,10 +309,10 @@ fn images_that_left_the_gpu_are_forgotten_and_those_with_copies_are_not() {
     cpu_reads(&mut scene, &surface);
     scene.paint(surface, 0, GREEN);
     assert_copied(&mut scene, &surface);
-    let there = scene.sink.drawn_for_cpu.copied.clone();
+    let there = scene.sink.image.drawn_for_cpu.copied.clone();
     assert_eq!(there.len(), 1);
     let gone = 1_000_000..1_000_000 + MAX_COPIED as u64;
-    scene.sink.drawn_for_cpu.copied.extend(gone);
+    scene.sink.image.drawn_for_cpu.copied.extend(gone);
     // Another image that is copied, after which only the two are left.
     let other = Maxwell3dRenderTarget {
         address: GpuVAddr::new(TEXTURE + 0x4000),
@@ -320,16 +323,20 @@ fn images_that_left_the_gpu_are_forgotten_and_those_with_copies_are_not() {
     cpu_reads(&mut scene, &other);
     scene.paint(other, 0, BLUE);
     assert_copied(&mut scene, &other);
-    let left = &scene.sink.drawn_for_cpu.copied;
+    let left = &scene.sink.image.drawn_for_cpu.copied;
     assert_eq!((left.len(), left[0]), (2, there[0]));
 
     // What is not up to date does not tell which images left.
     let gone = 1_000_000..1_000_000 + MAX_COPIED as u64;
-    scene.sink.drawn_for_cpu.copied.extend(gone);
+    scene.sink.image.drawn_for_cpu.copied.extend(gone);
     scene.paint(other, 0, GREEN);
-    scene.sink.mirror_epoch.fetch_add(1, Ordering::Release);
+    scene
+        .sink
+        .image
+        .mirror_epoch
+        .fetch_add(1, Ordering::Release);
     assert_copied(&mut scene, &other);
-    assert_eq!(scene.sink.drawn_for_cpu.copied.len(), 2 + MAX_COPIED);
-    assert_eq!(scene.sink.drawn_for_cpu.copied[0], there[0]);
+    assert_eq!(scene.sink.image.drawn_for_cpu.copied.len(), 2 + MAX_COPIED);
+    assert_eq!(scene.sink.image.drawn_for_cpu.copied[0], there[0]);
     scene.finish();
 }

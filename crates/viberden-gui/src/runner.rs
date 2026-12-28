@@ -27,6 +27,7 @@ const VRFR_MAGIC: &[u8; 4] = b"VRFR";
 const VRTM_MAGIC: &[u8; 4] = b"VRTM";
 /// Shader compilation report.
 const VRSH_MAGIC: &[u8; 4] = b"VRSH";
+const VRVM_MAGIC: &[u8; 4] = b"VRVM";
 const VRFW_MAGIC: &[u8; 4] = b"VRFW";
 const VRRT_MAGIC: &[u8; 4] = b"VRRT";
 const VRFR_HEADER_SIZE: usize = 36;
@@ -384,6 +385,13 @@ impl FirmwareNotice {
     }
 }
 
+/// Live per-process `DEVICE_LOCAL` VRAM usage reported by `viberden-cli` via `VRVM`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VramUsage {
+    pub(crate) used_bytes: u64,
+    pub(crate) free_bytes: u64,
+}
+
 /// Real-time telemetry snapshot populated from incoming `VRFR` / `VRTM` stream headers.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LiveTelemetry {
@@ -417,6 +425,8 @@ pub(crate) struct LiveTelemetry {
     pub(crate) missing_firmware: MissingFirmware,
     /// Memory and CPU of the emulator process, when Windows tells.
     pub(crate) usage: Option<ProcessUsage>,
+    /// Live per-process `DEVICE_LOCAL` VRAM usage from `VK_EXT_memory_budget`, when reported.
+    pub(crate) vram: Option<VramUsage>,
 }
 
 impl LiveTelemetry {
@@ -1560,6 +1570,13 @@ fn receive_vrfr_stream<R: Read>(
             egui_ctx.request_repaint();
             continue;
         }
+        if let Some(vram) = decode_vrvm_header(&hdr_buf) {
+            if let Ok(mut t) = telemetry.lock() {
+                t.vram = Some(vram);
+            }
+            egui_ctx.request_repaint();
+            continue;
+        }
         // Zero-pixel `VRTM` telemetry header: 0 payload bytes, 0 heap allocations, 0 ColorImage uploads.
         if let Some((width, height, frame_num, steps, draws_3d, clears_3d)) =
             decode_vrtm_header(&hdr_buf)
@@ -1712,6 +1729,17 @@ fn decode_vrsh_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<(u32, u64)> {
         return None;
     }
     Some((read_le_u32(bytes, 4)?, read_le_u64(bytes, 8)?))
+}
+
+/// Live per-process `DEVICE_LOCAL` VRAM usage and remaining budget, from a zero-pixel `VRVM` packet.
+fn decode_vrvm_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<VramUsage> {
+    if bytes.get(0..4) != Some(VRVM_MAGIC.as_slice()) {
+        return None;
+    }
+    Some(VramUsage {
+        used_bytes: read_le_u64(bytes, 4)?,
+        free_bytes: read_le_u64(bytes, 12)?,
+    })
 }
 
 /// What the game missed of the firmware, from a zero-pixel `VRFW` packet.
@@ -3697,6 +3725,23 @@ mod tests {
     }
 
     #[test]
+    fn vram_usage_packet_roundtrips() {
+        let mut packet = [0u8; VRFR_HEADER_SIZE];
+        copy_bytes(&mut packet, 0, VRVM_MAGIC);
+        copy_bytes(&mut packet, 4, &(3_500_000_000_u64).to_le_bytes());
+        copy_bytes(&mut packet, 12, &(12_000_000_000_u64).to_le_bytes());
+        assert_eq!(
+            decode_vrvm_header(&packet),
+            Some(VramUsage {
+                used_bytes: 3_500_000_000,
+                free_bytes: 12_000_000_000,
+            })
+        );
+        packet[0] = b'X';
+        assert_eq!(decode_vrvm_header(&packet), None);
+    }
+
+    #[test]
     fn missing_firmware_is_told_in_words() {
         let mut packet = [0u8; VRFR_HEADER_SIZE];
         copy_bytes(&mut packet, 0, VRFW_MAGIC);
@@ -3834,6 +3879,7 @@ mod tests {
         let usage = runner.telemetry().usage;
         runner.stop();
         runner.wait_for_stop();
-        assert!(usage.unwrap().memory_bytes > 100_000, "{usage:?}");
+        // `cmd /c pause` private working set right after spawn is ~80–100 KiB without shared DLLs.
+        assert!(usage.unwrap().memory_bytes > 4_096, "{usage:?}");
     }
 }

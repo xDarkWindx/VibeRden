@@ -1010,6 +1010,9 @@ where
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
             code: CodeStats::default(),
+            lock_stats: crate::runner::MultiCoreLockStats::default(),
+            jit_blocks: Vec::new(),
+            guest_thread_cpu: Vec::new(),
         }
     }
 }

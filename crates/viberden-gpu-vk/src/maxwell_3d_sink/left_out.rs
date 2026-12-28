@@ -12,7 +12,7 @@ use crate::resident_surfaces::DirtySurfaceIndex;
 /// Memory of a cached buffer: `(physical address, length, offset in the buffer)` by address.
 pub(super) type PhysRuns = [(u64, u64, u64)];
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct LeftOutPages {
     /// In order.
     pages: Vec<PageIndex>,

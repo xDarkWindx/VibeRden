@@ -5,7 +5,7 @@
 //! applies what each call returns. Decoding is synchronous (the reference path): a picture is
 //! decoded when an image waits for one, so outputs depend only on the guest's calls.
 //!
-//! Fence rules (each fixes a Vibeden bug, see `docs/tasks/video-pipeline.md`):
+//! Fence rules (each fixes a Vibeden bug, see `docs/architecture.md` §8.4.1):
 //! - every image handed to the decoder gets the next completion value; each written frame
 //!   advances the syncpoint by one, filling images in completion order;
 //! - releasing an image the decoder already holds returns the fence it has (no new value);

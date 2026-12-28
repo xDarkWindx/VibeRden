@@ -60,6 +60,34 @@ pub fn block_linear_footprint_bytes(
     Ok(ByteLen::new(total))
 }
 
+/// Bytes from the start of a block-linear surface of one slice to the end of the last GOB that holds
+/// a row of it.
+///
+/// The footprint ends in whole blocks, and the last block has room for rows that the surface
+/// lacks. The hardware writes nothing there, and a game may keep something else in that memory.
+/// Fails like [`block_linear_footprint_bytes`].
+pub fn block_linear_rows_extent_bytes(
+    width_bytes: u32,
+    height: u32,
+    block_height_log2: u8,
+) -> Result<ByteLen, MaxwellFrontError> {
+    let footprint = block_linear_footprint_bytes(width_bytes, height, 1, block_height_log2, 0)?;
+    let block_gobs = 1_u64.wrapping_shl(u32::from(block_height_log2));
+    let rows_in_last_block = u64::from(height)
+        .saturating_sub(1)
+        .checked_rem(GOB_HEIGHT_LINES.wrapping_mul(block_gobs))
+        .unwrap_or(0)
+        .saturating_add(1);
+    // A block holds its GOBs column by column, so the surface ends with the last column of the last
+    // block, and only the empty GOBs of that column come after the last row.
+    let empty_gobs = block_gobs.saturating_sub(rows_in_last_block.div_ceil(GOB_HEIGHT_LINES));
+    Ok(ByteLen::new(
+        footprint
+            .get()
+            .saturating_sub(empty_gobs.saturating_mul(GOB_BYTES)),
+    ))
+}
+
 /// Where the bytes of a block-linear surface are.
 ///
 /// A block holds its slices one after the other, so a lone slice of a volume is a run in each
@@ -1182,7 +1210,8 @@ mod tests {
 
     use super::{
         DmaCopyKind, DmaOperandLayout, DmaRemapPayload, DmaTransferOutcome, I2mLayout,
-        MaxwellDmaState, MaxwellI2mState, block_linear_footprint_bytes, remap_bytes_per_element,
+        MaxwellDmaState, MaxwellI2mState, block_linear_footprint_bytes,
+        block_linear_rows_extent_bytes, remap_bytes_per_element,
     };
     use crate::maxwell::MaxwellFrontError;
 
@@ -1198,6 +1227,27 @@ mod tests {
             | (comp_size_bytes.saturating_sub(1) << 16)
             | (src_comps.saturating_sub(1) << 20)
             | (dst_comps.saturating_sub(1) << 24)
+    }
+
+    #[test]
+    fn rows_end_with_the_last_gob_of_the_last_column_that_holds_one() {
+        let rows = |width_bytes, height, log2| {
+            block_linear_rows_extent_bytes(width_bytes, height, log2).map(ByteLen::get)
+        };
+        // 240x135 of 4 bytes, blocks of 16 GOBs: 15 columns, two blocks, 7 rows in the last one.
+        assert_eq!(rows(960, 135, 4), Ok(0x3_C000 - 15 * 512));
+        // A block that is full of rows has nothing after them.
+        assert_eq!(rows(960, 256, 4), Ok(0x3_C000));
+        assert_eq!(rows(960, 249, 4), Ok(0x3_C000));
+        assert_eq!(rows(960, 248, 4), Ok(0x3_C000 - 512));
+        // Blocks of one GOB never have room left, whatever the height.
+        assert_eq!(rows(64, 9, 0), Ok(2 * 512));
+        assert_eq!(rows(64, 1, 5), Ok(512));
+        assert_eq!(rows(64, 8, 5), Ok(512));
+        assert_eq!(rows(64, 9, 5), Ok(2 * 512));
+        assert!(rows(0, 8, 0).is_err());
+        assert!(rows(64, 0, 0).is_err());
+        assert!(rows(64, 8, 6).is_err());
     }
 
     #[test]

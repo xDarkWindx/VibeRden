@@ -147,13 +147,13 @@ fn the_vertices_that_a_draw_captures_stay_on_the_card_for_the_draws_that_read_th
             for constant in [constant + 1.0, constant] {
                 bus.cpu_write(CONSTANTS, &constant.to_bits().to_le_bytes());
                 let drawn = sink.draw(&captures, &mut bus);
-                assert!(drawn.is_ok(), "{drawn:?} {:?}", sink.last_vk_error);
+                assert!(drawn.is_ok(), "{drawn:?} {:?}", sink.last_vk_error());
                 sink.draw(&copies, &mut bus).unwrap();
             }
             if mode == GpuResidencyMode::Resident {
                 let in_memory = bus.inner.read_bytes(CAPTURED, len);
                 assert_eq!(in_memory, before, "nobody read them yet");
-                let waits = &sink.perf.vk_defer_reject_writable;
+                let waits = &sink.image.perf.vk_defer_reject_writable;
                 assert_eq!(waits.load(Ordering::Relaxed), 0);
             }
             sink.flush_dirty_ssbos(&mut bus).unwrap();
@@ -220,7 +220,7 @@ fn captures_are_kept_together_and_only_in_buffers_that_hold_all_of_them() {
     let mut sink = sink(GpuResidencyMode::Resident);
     let target = |slot, address, size| CaptureTarget::new(slot, GpuVAddr::new(address), size);
     let kept = |sink: &mut VkMaxwell3dSink, bus: &mut ResidentTestBus, targets: &mut [_]| {
-        sink.keep_captures(targets, bus);
+        sink.data.keep_captures(targets, bus);
         targets
             .iter()
             .map(CaptureTarget::is_kept)
@@ -247,13 +247,13 @@ fn captures_are_kept_together_and_only_in_buffers_that_hold_all_of_them() {
     }
 
     // The guest maps what lies between them, so one buffer takes the place of both.
-    sink.check_captures(&mut both);
+    sink.data.check_captures(&mut both);
     assert!(both.iter().all(CaptureTarget::is_kept));
     bus.inner.map_zero(CAPTURED & !0xFFF, 0x10_2000);
     let mut whole = [target(0, CAPTURED, 40), target(1, CAPTURED, 0x10_0000)];
     assert_eq!(kept(&mut sink, &mut bus, &mut whole), [true; 2]);
     assert_eq!(content(&whole[0]), content(&whole[1]));
-    sink.check_captures(&mut both);
+    sink.data.check_captures(&mut both);
     assert!(!both.iter().any(CaptureTarget::is_kept));
     assert_clean(sink);
 }

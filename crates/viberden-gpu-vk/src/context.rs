@@ -78,6 +78,7 @@ pub(crate) struct VkContextHandles {
     pub(crate) physical_device: vk::PhysicalDevice,
     pub(crate) queue_family_index: u32,
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
+    pub(crate) has_memory_budget: bool,
     device: Option<ash::Device>,
     pub(crate) depth_bias_control: Option<ash::ext::depth_bias_control::Device>,
     pub(crate) transform_feedback: Option<ash::ext::transform_feedback::Device>,
@@ -339,6 +340,7 @@ fn create_instance_and_surface(
         physical_device: vk::PhysicalDevice::null(),
         queue_family_index: 0,
         memory_properties: vk::PhysicalDeviceMemoryProperties::default(),
+        has_memory_budget: false,
         device: None,
         depth_bias_control: None,
         transform_feedback: None,
@@ -656,6 +658,7 @@ const EXT_DEPTH_BIAS_CONTROL: &str = "VK_EXT_depth_bias_control";
 const EXT_TRANSFORM_FEEDBACK: &str = "VK_EXT_transform_feedback";
 const EXT_MESH_SHADER: &str = "VK_EXT_mesh_shader";
 const EXT_LIST_RESTART: &str = "VK_EXT_primitive_topology_list_restart";
+const EXT_MEMORY_BUDGET: &str = "VK_EXT_memory_budget";
 
 const fn select_optional_ssbo_atomic_features(
     has_robust2_ext: bool,
@@ -716,6 +719,7 @@ struct ProbedOptionalFeatures {
     storage_buffer_array_indexing: bool,
     list_restart: bool,
     patch_list_restart: bool,
+    memory_budget: bool,
     max_compute_workgroup_subgroups: u32,
 }
 
@@ -768,6 +772,9 @@ fn probe_optional_ssbo_atomic_features(
     let has_list_restart_ext = raw_exts
         .iter()
         .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_LIST_RESTART);
+    let has_memory_budget_ext = raw_exts
+        .iter()
+        .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_MEMORY_BUDGET);
 
     let mut vk11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -891,6 +898,7 @@ fn probe_optional_ssbo_atomic_features(
             && restart_feat.primitive_topology_patch_list_restart == vk::TRUE
             && allow_features.contains(LogicalDeviceFeatureFlags::TESSELLATION_SHADER)
             && allow_features.contains(LogicalDeviceFeatureFlags::PATCH_LIST_RESTART),
+        memory_budget: has_memory_budget_ext,
         max_compute_workgroup_subgroups: props_subgroup_ctrl.max_compute_workgroup_subgroups,
     })
 }
@@ -938,6 +946,10 @@ fn init_logical_device(
     if opt.list_restart {
         append_unique_ext(&mut final_exts, EXT_LIST_RESTART);
     }
+    if opt.memory_budget {
+        append_unique_ext(&mut final_exts, EXT_MEMORY_BUDGET);
+    }
+    h.has_memory_budget = opt.memory_budget;
     let e_cs = to_cstrings(&final_exts)?;
     let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
     let prio = [1.0_f32];
@@ -1160,6 +1172,36 @@ pub(crate) fn sum_device_local_vram_bytes(props: &vk::PhysicalDeviceMemoryProper
         .fold(0u64, |acc, heap| acc.saturating_add(heap.size))
 }
 
+/// Sums per-process `DEVICE_LOCAL` VRAM usage and remaining OS budget from
+/// `VK_EXT_memory_budget` without overflowing.
+#[must_use]
+pub(crate) fn sum_device_local_vram_budget(
+    props: &vk::PhysicalDeviceMemoryProperties,
+    budget: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
+) -> crate::VramUsageSnapshot {
+    let count = usize::try_from(props.memory_heap_count)
+        .unwrap_or(0)
+        .min(props.memory_heaps.len());
+    let mut used = 0u64;
+    let mut total_budget = 0u64;
+    for i in 0..count {
+        let Some(heap) = props.memory_heaps.get(i) else {
+            break;
+        };
+        if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            continue;
+        }
+        let heap_used = budget.heap_usage.get(i).copied().unwrap_or(0);
+        let heap_budget = budget.heap_budget.get(i).copied().unwrap_or(0);
+        used = used.saturating_add(heap_used);
+        total_budget = total_budget.saturating_add(heap_budget);
+    }
+    crate::VramUsageSnapshot {
+        used_bytes: used,
+        free_bytes: total_budget.saturating_sub(used),
+    }
+}
+
 /// Formats driver version metadata using `VkPhysicalDeviceDriverProperties::driver_info` when
 /// non-empty, falling back to hex `driver_version_raw`.
 #[must_use]
@@ -1300,6 +1342,28 @@ impl VkHeadlessContext {
     /// Vulkan instance, until the context is torn down.
     pub(crate) fn raw_instance(&self) -> Option<&ash::Instance> {
         self.handles.as_ref().map(|h| &h.instance)
+    }
+
+    /// Queries per-process `DEVICE_LOCAL` VRAM usage and remaining OS budget via
+    /// `VK_EXT_memory_budget`, returning `None` when the device does not advertise the extension
+    /// or the context was torn down.
+    pub(crate) fn query_vram_usage(&self) -> Option<crate::VramUsageSnapshot> {
+        let h = self.handles.as_ref()?;
+        if !h.has_memory_budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan 1.3 handles,
+        // `VK_EXT_memory_budget` is enabled on this device, and `budget` outlives the call.
+        unsafe {
+            h.instance
+                .get_physical_device_memory_properties2(h.physical_device, &mut props2);
+        }
+        Some(sum_device_local_vram_budget(
+            &props2.memory_properties,
+            &budget,
+        ))
     }
 
     /// Initializes a Vulkan 1.3 headless context (preferring `VK_EXT_headless_surface` and falling
@@ -2928,6 +2992,30 @@ mod tests {
             flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
         };
         assert_eq!(super::sum_device_local_vram_bytes(&sat_props), u64::MAX);
+
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        budget.heap_usage[0] = 3 * 1024 * 1024 * 1024;
+        budget.heap_budget[0] = 15 * 1024 * 1024 * 1024;
+        // Host-only heap must be ignored.
+        budget.heap_usage[1] = 9 * 1024 * 1024 * 1024;
+        budget.heap_budget[1] = 24 * 1024 * 1024 * 1024;
+        budget.heap_usage[2] = 512 * 1024 * 1024;
+        budget.heap_budget[2] = 256 * 1024 * 1024;
+        let snap = super::sum_device_local_vram_budget(&props, &budget);
+        assert_eq!(snap.used_bytes, 3 * 1024 * 1024 * 1024 + 512 * 1024 * 1024);
+        assert_eq!(snap.free_bytes, 12 * 1024 * 1024 * 1024 - 256 * 1024 * 1024);
+
+        // Over-budget usage saturates `free_bytes` to zero.
+        let mut over = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        over.heap_usage[0] = 10 * 1024 * 1024 * 1024;
+        over.heap_budget[0] = 8 * 1024 * 1024 * 1024;
+        assert_eq!(
+            super::sum_device_local_vram_budget(&sat_props, &over),
+            crate::VramUsageSnapshot {
+                used_bytes: 10 * 1024 * 1024 * 1024,
+                free_bytes: 0,
+            }
+        );
 
         assert_eq!(
             super::format_driver_info("  26.1.1 (AMD proprietary)  ", 0x0080_0001),

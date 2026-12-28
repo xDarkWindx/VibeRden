@@ -9,9 +9,9 @@ use std::time::Duration;
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
     CoherenceFaultKind, CpuSubrangeWrite, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr,
-    KernelZeroKind, PageLedger, PageLedgerError, PageProtectionState, PageRewatchConfig,
-    ProducerOwner, ReadTrapMode, ReadbackRange, ResourceDomain, ResourceOwner, WriteLogEntry,
-    build_readback_ticket,
+    KernelZeroKind, PAGE_STAMP_EPOCH_MASK, PageLedger, PageLedgerError, PageProtectionState,
+    PageRewatchConfig, ProducerOwner, ReadTrapMode, ReadbackRange, ResourceDomain, ResourceOwner,
+    WriteLogEntry, build_readback_ticket,
 };
 use viberden_types::cpu::{
     CpuEnv, CpuMemoryFault, DataCacheOp, InstructionCacheOp, MemoryAccessKind, MemoryFaultKind,
@@ -289,15 +289,10 @@ fn device_memory_zeroed_aligned_and_bounds_checked() {
 /// 2. `b4_two_phase_write_atomicity_all_failure_modes`
 #[test]
 fn b4_two_phase_write_atomicity_all_failure_modes() {
-    assert!(has_content_epoch_headroom(
-        ContentEpoch::new(u64::MAX.saturating_sub(2)),
-        2
-    ));
-    assert!(!has_content_epoch_headroom(
-        ContentEpoch::new(u64::MAX.saturating_sub(1)),
-        2
-    ));
-    assert!(!has_content_epoch_headroom(ContentEpoch::new(u64::MAX), 1));
+    let last = PAGE_STAMP_EPOCH_MASK;
+    assert!(has_content_epoch_headroom(ContentEpoch::new(last - 2), 2));
+    assert!(!has_content_epoch_headroom(ContentEpoch::new(last - 1), 2));
+    assert!(!has_content_epoch_headroom(ContentEpoch::new(last), 1));
 
     let host = HostMemory::new(
         small_config(8, 4, 2, 4),
@@ -7512,6 +7507,187 @@ fn mark_image_producer_bumps_region_write_epoch_and_invalidates_ro_stamps() {
     host.drain_and_close();
 }
 
+#[test]
+fn whole_page_report_producer_narrows_so_sibling_watch_succeeds_without_landing() {
+    let hp = probe_host_page_size().unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes: ByteLen::new(4 * GUEST_PAGE_SIZE),
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::new(cfg, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let page_pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let exact_pa = GuestPAddr::new(GUEST_PAGE_SIZE + 0x10);
+    let exact_len = ByteLen::new(0x10);
+    let img = make_image_handle(17);
+
+    let whole = host
+        .try_mark_image_producer_whole_page_if_unwatched(
+            img,
+            page_pa,
+            exact_pa,
+            exact_len,
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+    assert!(whole);
+
+    // Narrow before a sibling arms RO watch on disjoint bytes of the same 4 KiB page.
+    assert!(
+        host.narrow_image_producer_page_extents(img, page_pa, &[(exact_pa, exact_len)])
+            .unwrap()
+    );
+    let sibling_pa = GuestPAddr::new(GUEST_PAGE_SIZE + 0x200);
+    let sibling_stamps = host
+        .try_arm_ro_and_snapshot_physical_pages(&[(sibling_pa, ByteLen::new(0x10))])
+        .unwrap();
+    assert!(sibling_stamps.is_some());
+    assert!(
+        host.try_arm_ro_and_snapshot_physical_pages(&[(exact_pa, exact_len)])
+            .unwrap()
+            .is_none()
+    );
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn whole_page_report_narrows_for_sibling_gpu_producer_on_same_page() {
+    let hp = probe_host_page_size().unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes: ByteLen::new(4 * GUEST_PAGE_SIZE),
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::new(cfg, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let page_pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let exact_pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let exact_len = ByteLen::new(16);
+    let h1 = make_image_handle(19);
+    let h2 = make_image_handle(20);
+
+    let whole = host
+        .try_mark_image_producer_whole_page_if_unwatched(
+            h1,
+            page_pa,
+            exact_pa,
+            exact_len,
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+    assert!(whole);
+
+    // Narrow the whole-page report producer to its exact 16 bytes before a sibling GPU producer
+    // marks a disjoint slice of the same 4 KiB page.
+    assert!(
+        host.narrow_image_producer_page_extents(h1, page_pa, &[(exact_pa, exact_len)])
+            .unwrap()
+    );
+    let sibling_pa = GuestPAddr::new(GUEST_PAGE_SIZE + 256);
+    let sibling_len = ByteLen::new(256);
+    host.mark_image_producer_physical_ranges(
+        h2,
+        &[(sibling_pa, sibling_len)],
+        GpuFenceSeq::new(2),
+        WorkSeq::new(2),
+    )
+    .unwrap();
+
+    // Neither producer's exact bytes can be armed RO, while disjoint bytes remain armable.
+    assert!(
+        host.try_arm_ro_and_snapshot_physical_pages(&[(exact_pa, exact_len)])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        host.try_arm_ro_and_snapshot_physical_pages(&[(sibling_pa, sibling_len)])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        host.try_arm_ro_and_snapshot_physical_pages(&[(
+            GuestPAddr::new(GUEST_PAGE_SIZE + 1024),
+            ByteLen::new(64)
+        )])
+        .unwrap()
+        .is_some()
+    );
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn mark_image_producer_bumps_armed_invalidation_epoch_on_ro_page() {
+    let hp = probe_host_page_size().unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes: ByteLen::new(4 * GUEST_PAGE_SIZE),
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::new(cfg, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let len = ByteLen::new(GUEST_PAGE_SIZE);
+
+    let stamps = host
+        .try_arm_ro_and_snapshot_physical_pages(&[(pa, len)])
+        .unwrap()
+        .expect("fresh page should arm read-only");
+    assert!(host.validate_physical_page_epochs(&stamps));
+
+    let armed_before = host.armed_invalidation_epoch();
+    let img = make_image_handle(21);
+    host.mark_image_producer_physical_ranges(
+        img,
+        &[(pa, len)],
+        GpuFenceSeq::new(3),
+        WorkSeq::new(1),
+    )
+    .unwrap();
+
+    assert!(host.armed_invalidation_epoch() > armed_before);
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn all_region_armed_epochs_match_checks_all_pairs_and_oob() {
+    let hp = probe_host_page_size().unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes: ByteLen::new(4 * 1024 * 1024),
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::new(cfg, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let e0 = host.physical_region_armed_invalidation_epoch(0).unwrap();
+    let e1 = host.physical_region_armed_invalidation_epoch(1).unwrap();
+    assert!(host.all_region_armed_epochs_match(&[(0, e0), (1, e1)]));
+    assert!(!host.all_region_armed_epochs_match(&[(0, e0), (1, e1.wrapping_add(1))]));
+    assert!(!host.all_region_armed_epochs_match(&[(0, e0), (9999, 0)]));
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
 /// `Back` drains a full write log and retries once instead of failing the GPU write
 /// (`write_bytes_draining_full_log`, FE NX2 QMD release stall).
 #[test]
@@ -7855,4 +8031,230 @@ fn a_batch_of_more_constants_than_there_is_room_for_is_left_to_the_caller() {
     let (done, dirty, bytes) = write::<3>(3);
     assert_eq!((done, dirty), (Some(3), [0, 1, 2]));
     assert_eq!((bytes[0], bytes[8], bytes[16]), (1, 2, 3));
+}
+
+#[test]
+fn inline_batch_bumps_each_region_epoch_once_after_writes() {
+    let config = small_config(8, 4, 16, 2);
+    let host = HostMemory::new(config, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let writer = WriterId::HleService(1);
+    host.register_writer(writer).unwrap();
+    let before_reg0 = host.physical_region_write_epoch(0).unwrap();
+    let before_begun = host.begun_write_epoch();
+    let b1 = [0x11_u8; 4];
+    let b2 = [0x22_u8; 4];
+    let b3 = [0x33_u8; 4];
+    let batch = [
+        (GuestPAddr::new(PAGE), &b1[..]),
+        (GuestPAddr::new(PAGE + 0x100), &b2[..]),
+        (GuestPAddr::new(PAGE + 0x1000), &b3[..]),
+    ];
+    let mut dirty = [usize::MAX; 4];
+    let done = host
+        .try_write_physical_gpu_inline_cbuf_batch(&batch, writer, true, &mut dirty, || true)
+        .unwrap();
+    assert_eq!(done, Some(3));
+    assert_eq!(&dirty[..3], &[0, 1, 2]);
+    assert_eq!(
+        host.physical_region_write_epoch(0).unwrap(),
+        before_reg0 + 1
+    );
+    assert_eq!(host.begun_write_epoch(), before_begun + 1);
+    assert_eq!(
+        read_phys_vec(host.device_memory(), GuestPAddr::new(PAGE), 4),
+        b1
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), GuestPAddr::new(PAGE + 0x100), 4),
+        b2
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), GuestPAddr::new(PAGE + 0x1000), 4),
+        b3
+    );
+}
+
+#[test]
+fn region_write_epoch_distinguishes_inline_and_non_inline_writes() {
+    let config = small_config(8, 4, 16, 2);
+    let host = HostMemory::new(config, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let writer = WriterId::HleService(1);
+    host.register_writer(writer).unwrap();
+
+    let reg0 = host.physical_region_write_epoch(0).unwrap();
+    let ni0 = host.physical_region_non_inline_write_epoch(0).unwrap();
+    let b1 = [0xAA_u8; 4];
+    let b2 = [0xBB_u8; 4];
+
+    // Pure inline cbuf write bumps region_write_epoch, NOT non_inline_region_write_epoch.
+    let done = host
+        .try_write_physical_gpu_inline_cbuf_batch(
+            &[(GuestPAddr::new(PAGE), &b1[..])],
+            writer,
+            true,
+            &mut [usize::MAX; 2],
+            || true,
+        )
+        .unwrap();
+    assert_eq!(done, Some(1));
+    assert_eq!(host.physical_region_write_epoch(0).unwrap(), reg0 + 1);
+    assert_eq!(host.physical_region_non_inline_write_epoch(0).unwrap(), ni0);
+
+    // Non-inline batch write bumps BOTH.
+    let done2 = host
+        .try_write_physical_gpu_inline_batch(
+            &[(GuestPAddr::new(PAGE + 0x100), &b2[..])],
+            writer,
+            true,
+            || true,
+        )
+        .unwrap();
+    assert!(done2);
+    assert_eq!(host.physical_region_write_epoch(0).unwrap(), reg0 + 2);
+    assert_eq!(
+        host.physical_region_non_inline_write_epoch(0).unwrap(),
+        ni0 + 1
+    );
+
+    // Normal CPU/HLE write bumps BOTH.
+    let map = FlatGuestMap::new();
+    let va = GuestVAddr::new(0x1000_0000);
+    let _ = map
+        .prepare_map_pages(va, GuestPAddr::new(PAGE), 1, GuestPagePerms::READ_WRITE)
+        .unwrap()
+        .commit();
+    let host2 = HostMemory::new(config, map, NoopProducerLander).unwrap();
+    host2.register_writer(writer).unwrap();
+    let r2 = host2.physical_region_write_epoch(0).unwrap();
+    let n2 = host2.physical_region_non_inline_write_epoch(0).unwrap();
+    host2
+        .open_producer_view(writer)
+        .unwrap()
+        .write_bytes(va, writer, &[0xCC; 4])
+        .unwrap();
+    assert_eq!(host2.physical_region_write_epoch(0).unwrap(), r2 + 1);
+    assert_eq!(
+        host2.physical_region_non_inline_write_epoch(0).unwrap(),
+        n2 + 1
+    );
+}
+
+#[test]
+fn drain_write_log_skips_lock_when_empty_and_still_detects_poisoned_gate() {
+    let config = small_config(8, 4, 16, 2);
+    let host = std::sync::Arc::new(
+        HostMemory::new(config, FlatGuestMap::new(), NoopProducerLander).unwrap(),
+    );
+    let writer = WriterId::CpuCore(0);
+    host.register_writer(writer).unwrap();
+
+    // Initially empty fast path.
+    let empty = host.drain_write_log(|_| ControlFlow::Continue(())).unwrap();
+    assert_eq!(empty.entries_drained, 0);
+
+    // Push before discard=true still drains once, then returns to empty fast path.
+    host.write_physical_bytes(GuestPAddr::new(PAGE), &[1, 2, 3, 4], writer)
+        .unwrap();
+    host.set_write_log_discard(true);
+    let drained = host.drain_write_log(|_| ControlFlow::Continue(())).unwrap();
+    assert_eq!(drained.entries_drained, 1);
+    let empty2 = host.drain_write_log(|_| ControlFlow::Continue(())).unwrap();
+    assert_eq!(empty2.entries_drained, 0);
+
+    // Poisoning the gate while `write_log_non_empty == false` must still surface `GatePoisoned`.
+    let host_clone = std::sync::Arc::clone(&host);
+    let _ = std::thread::spawn(move || {
+        let _guard = host_clone.lock_gate().unwrap();
+        panic!("intentional poison test");
+    })
+    .join();
+    assert!(matches!(
+        host.drain_write_log(|_| ControlFlow::Continue(())),
+        Err(HostMemoryError::GatePoisoned)
+    ));
+}
+
+#[test]
+fn fastmem_page_table_validation_backfill_protect_and_split_tracking() {
+    let mirror = FastmemArena::new(20).unwrap();
+    assert!(matches!(
+        mirror.enable_page_table(),
+        Err(OsVmError::SharedPhysicalBackingRequired)
+    ));
+    assert!(mirror.page_table_ptr().is_null());
+
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let dram_bytes = ByteLen::new(gran.saturating_mul(4));
+    let (dev_mem_too_wide, arena_too_wide) =
+        DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 40).unwrap();
+    assert!(matches!(
+        arena_too_wide.enable_page_table(),
+        Err(OsVmError::InvalidAddressSpaceBits { bits: 40 })
+    ));
+    drop(arena_too_wide);
+    drop(dev_mem_too_wide);
+
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 20).unwrap();
+    let base_addr = arena.reservation_base_addr();
+    // Map `[gran, 4 * gran)` -> `[0, 3 * gran)` RW, then flip `[2 * gran, 3 * gran)` to RO
+    // BEFORE enabling the page table to verify backfill only marks `ReadWrite` pages.
+    arena
+        .map_physical_range(gran, 0, gran.saturating_mul(3), VmProtect::ReadWrite)
+        .unwrap();
+    arena
+        .protect_range(gran.saturating_mul(2), gran, VmProtect::ReadOnly)
+        .unwrap();
+
+    let pt_ptr = arena.enable_page_table().unwrap();
+    assert_eq!(pt_ptr, arena.page_table_ptr());
+    assert!(!pt_ptr.is_null());
+    let read_slot = |va: u64| -> usize {
+        let idx = usize::try_from(va >> 12).unwrap();
+        // SAFETY: `pt_ptr` points to `1 << (20 - 12)` committed `usize` slots owned by `arena`.
+        unsafe { std::ptr::read_volatile(pt_ptr.add(idx).cast::<usize>()) }
+    };
+
+    // Unmapped `[0, gran)` -> 0; RW `[gran, 2*gran)` -> base_addr; RO `[2*gran, 3*gran)` -> 0;
+    // RW `[3*gran, 4*gran)` -> base_addr.
+    assert_eq!(read_slot(0), 0);
+    assert_eq!(read_slot(gran), base_addr);
+    assert_eq!(read_slot(gran.saturating_mul(2)), 0);
+    assert_eq!(read_slot(gran.saturating_mul(3)), base_addr);
+
+    // Protect transitions: RW -> NoAccess -> RW.
+    arena
+        .protect_range(gran, gran, VmProtect::NoAccess)
+        .unwrap();
+    assert_eq!(read_slot(gran), 0);
+    arena
+        .protect_range(gran, gran, VmProtect::ReadWrite)
+        .unwrap();
+    assert_eq!(read_slot(gran), base_addr);
+
+    // Restore middle to RW and split it out via partial unmap: left/right neighbors keep `base_addr`,
+    // cut middle becomes `0`.
+    arena
+        .protect_range(gran.saturating_mul(2), gran, VmProtect::ReadWrite)
+        .unwrap();
+    arena
+        .protect_range(gran.saturating_mul(3), gran, VmProtect::ReadOnly)
+        .unwrap();
+    arena
+        .unmap_physical_range(gran.saturating_mul(2), gran)
+        .unwrap();
+    assert_eq!(read_slot(gran), base_addr);
+    assert_eq!(read_slot(gran.saturating_mul(2)), 0);
+    assert_eq!(read_slot(gran.saturating_mul(3)), 0);
+
+    // Map fresh RW page at `[0, gran)`.
+    arena
+        .map_physical_range(0, 0, gran, VmProtect::ReadWrite)
+        .unwrap();
+    assert_eq!(read_slot(0), base_addr);
+
+    let failures_before = arena_release_failures();
+    drop(arena);
+    drop(dev_mem);
+    assert_eq!(arena_release_failures(), failures_before);
 }

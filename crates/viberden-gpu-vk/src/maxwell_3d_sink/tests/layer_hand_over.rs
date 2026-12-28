@@ -85,7 +85,7 @@ fn draw_in_turn(alias: &str, stride: u32, format: MaxwellZetaFormat) -> (Vec<u8>
         scene.sink.draw(&draw, &mut scene.bus).unwrap();
     }
     let landings = scene.bus.land_calls;
-    let hand_overs = scene.sink.perf.hand_overs.load(Ordering::Relaxed);
+    let hand_overs = scene.sink.image.perf.hand_overs.load(Ordering::Relaxed);
     let land = scene.sink.land_handle();
     land.land_all_dirty_surfaces(&mut scene.bus).unwrap();
     let mut memory = vec![0; MEMORY_LEN];
@@ -132,7 +132,7 @@ fn a_texture_shows_one_layer_of_a_surface_that_has_several() {
     scene.paint(color(0x400, 1), 0, BLUE);
     let painted = [GREEN, RED, GREEN];
     scene.paint_layers(colors(0x400), &painted).unwrap();
-    let surfaces = scene.sink.mirror.list();
+    let surfaces = scene.sink.image.mirror.list();
     let all = surfaces
         .iter()
         .find(|surface| surface.key.array_layers == u32::from(LAYERS));

@@ -229,6 +229,68 @@ impl SvcId {
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
+
+    /// Returns a concise static display name for `imm` (`"Unknown"` when unmapped).
+    #[must_use]
+    pub const fn name_for_imm(imm: u8) -> &'static str {
+        match Self::from_imm(imm) {
+            Some(Self::SetHeapSize) => "SetHeapSize",
+            Some(Self::SetMemoryPermission) => "SetMemoryPermission",
+            Some(Self::SetMemoryAttribute) => "SetMemoryAttribute",
+            Some(Self::MapMemory) => "MapMemory",
+            Some(Self::UnmapMemory) => "UnmapMemory",
+            Some(Self::QueryMemory) => "QueryMemory",
+            Some(Self::ExitProcess) => "ExitProcess",
+            Some(Self::CreateThread) => "CreateThread",
+            Some(Self::StartThread) => "StartThread",
+            Some(Self::ExitThread) => "ExitThread",
+            Some(Self::SleepThread) => "SleepThread",
+            Some(Self::GetThreadPriority) => "GetThreadPriority",
+            Some(Self::SetThreadPriority) => "SetThreadPriority",
+            Some(Self::GetThreadCoreMask) => "GetThreadCoreMask",
+            Some(Self::SetThreadCoreMask) => "SetThreadCoreMask",
+            Some(Self::GetCurrentProcessorNumber) => "GetCurrentProcessorNumber",
+            Some(Self::SignalEvent) => "SignalEvent",
+            Some(Self::ClearEvent) => "ClearEvent",
+            Some(Self::MapSharedMemory) => "MapSharedMemory",
+            Some(Self::UnmapSharedMemory) => "UnmapSharedMemory",
+            Some(Self::CreateTransferMemory) => "CreateTransferMemory",
+            Some(Self::CloseHandle) => "CloseHandle",
+            Some(Self::ResetSignal) => "ResetSignal",
+            Some(Self::WaitSynchronization) => "WaitSynchronization",
+            Some(Self::CancelSynchronization) => "CancelSynchronization",
+            Some(Self::ArbitrateLock) => "ArbitrateLock",
+            Some(Self::ArbitrateUnlock) => "ArbitrateUnlock",
+            Some(Self::WaitProcessWideKeyAtomic) => "WaitProcessWideKeyAtomic",
+            Some(Self::SignalProcessWideKey) => "SignalProcessWideKey",
+            Some(Self::GetSystemTick) => "GetSystemTick",
+            Some(Self::ConnectToNamedPort) => "ConnectToNamedPort",
+            Some(Self::SendSyncRequest) => "SendSyncRequest",
+            Some(Self::SendSyncRequestWithUserBuffer) => "SendSyncRequestWithUserBuffer",
+            Some(Self::GetProcessId) => "GetProcessId",
+            Some(Self::GetThreadId) => "GetThreadId",
+            Some(Self::Break) => "Break",
+            Some(Self::OutputDebugString) => "OutputDebugString",
+            Some(Self::GetInfo) => "GetInfo",
+            Some(Self::FlushEntireDataCache) => "FlushEntireDataCache",
+            Some(Self::FlushDataCache) => "FlushDataCache",
+            Some(Self::MapPhysicalMemory) => "MapPhysicalMemory",
+            Some(Self::UnmapPhysicalMemory) => "UnmapPhysicalMemory",
+            Some(Self::GetResourceLimitLimitValue) => "GetResourceLimitLimitValue",
+            Some(Self::GetResourceLimitCurrentValue) => "GetResourceLimitCurrentValue",
+            Some(Self::SetThreadActivity) => "SetThreadActivity",
+            Some(Self::GetThreadContext3) => "GetThreadContext3",
+            Some(Self::WaitForAddress) => "WaitForAddress",
+            Some(Self::SignalToAddress) => "SignalToAddress",
+            Some(Self::SynchronizePreemptionState) => "SynchronizePreemptionState",
+            Some(Self::CreateEvent) => "CreateEvent",
+            Some(Self::MapTransferMemory) => "MapTransferMemory",
+            Some(Self::UnmapTransferMemory) => "UnmapTransferMemory",
+            Some(Self::FlushProcessDataCache) => "FlushProcessDataCache",
+            Some(Self::SetGpuMemoryAttribute) => "SetGpuMemoryAttribute",
+            None => "Unknown",
+        }
+    }
 }
 
 /// Horizon OS `svcGetInfo` query identifiers (`Vibeden/src/core/hle/kernel/svc_types.h`).
@@ -1197,11 +1259,25 @@ impl KernelState {
         imm: u16,
         caller: KernelObjectHandle,
     ) -> bool {
+        let now_tick = self.system_tick;
+        self.lend_core_during_request_at(imm, caller, now_tick)
+    }
+
+    /// Like [`Self::lend_core_during_request`], stamping the loan start with `now_tick` (clamped
+    /// to at least `self.system_tick`) so slow synchronous IPC handlers do not leave a newly
+    /// granted loan already expired.
+    pub(crate) fn lend_core_during_request_at(
+        &mut self,
+        imm: u16,
+        caller: KernelObjectHandle,
+        now_tick: u64,
+    ) -> bool {
         const REQUESTS: [SvcId; 2] = [SvcId::SendSyncRequest, SvcId::SendSyncRequestWithUserBuffer];
+        let tick = now_tick.max(self.system_tick);
         REQUESTS.iter().any(|id| u16::from(id.as_u8()) == imm)
             && self
                 .scheduler
-                .lend_core_during_request(&mut self.objects, caller)
+                .lend_core_during_request_at(&mut self.objects, caller, tick)
     }
 
     /// Keeps `thread` on `core` until it calls `svcSynchronizePreemptionState`.
@@ -5870,6 +5946,45 @@ mod tests {
         assert_eq!(k.scheduler().running_thread(1), Some(waiter));
         k.end_core_loan();
         assert_eq!(k.scheduler().running_thread(1), Some(sender));
+    }
+
+    #[test]
+    fn lend_core_during_request_at_uses_post_svc_tick_not_stale_system_tick() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let (_, waiter) = spawn_pinned_thread(&mut k, main_t, 50, 1);
+        let (_, sender) = spawn_pinned_thread(&mut k, main_t, 30, 1);
+        let _ = k.set_system_tick(1_000); // next_preemption_tick = 193_000 (10 ms)
+
+        // Simulate a ~5 ms synchronous IPC request whose wall-clock finished at tick 100_000 while
+        // `system_tick` remained at pre-SVC tick 1_000.
+        assert!(k.lend_core_during_request_at(
+            u16::from(SvcId::SendSyncRequest.as_u8()),
+            sender,
+            100_000,
+        ));
+        assert_eq!(k.scheduler().running_thread(1), Some(waiter));
+
+        // 5_000 ticks (< 1 ms at 19.2 MHz = 19_200 ticks) after post-SVC tick: loan stays active.
+        let _ = k.set_system_tick(105_000);
+        assert_eq!(k.scheduler().running_thread(1), Some(waiter));
+        assert_eq!(k.scheduler().core_loan_max_ticks(), 0);
+
+        // 25_000 ticks (>= 1 ms) after post-SVC tick: loan expires with true 25_000-tick duration
+        // (not 124_000 ticks from stale pre-SVC system_tick).
+        let _ = k.set_system_tick(125_000);
+        assert_eq!(k.scheduler().running_thread(1), Some(sender));
+        assert_eq!(k.scheduler().core_loan_max_ticks(), 25_000);
+
+        // Even after a multi-second blocking IPC request past next_preemption_tick, the recorded
+        // loan duration uses the post-SVC timestamp rather than stale pre-SVC system_tick.
+        assert!(k.lend_core_during_request_at(
+            u16::from(SvcId::SendSyncRequest.as_u8()),
+            sender,
+            50_000_000,
+        ));
+        let _ = k.set_system_tick(50_005_000);
+        assert_eq!(k.scheduler().running_thread(1), Some(sender));
+        assert_eq!(k.scheduler().core_loan_max_ticks(), 25_000);
     }
 
     #[test]

@@ -84,6 +84,9 @@ pub struct HostMemoryCounters {
     pub land_first_retries: u64,
     /// Accesses that kept the GPU's commands away because their page was taken again after it landed.
     pub producers_kept_away: u64,
+    /// Batches of inline GPU writes that went without the gate, and those that took it.
+    pub ungated_inline_write_batches: u64,
+    pub gated_inline_write_batches: u64,
     /// Number of access retries triggered by a mid-operation `MappingEpoch` change.
     pub remap_revalidations: u64,
     /// Number of writes rejected in Phase 1 because `CpuWriteLogBank` lacked `K` free slots.
@@ -612,6 +615,12 @@ impl SessionCoherenceGate {
 
     pub(crate) fn lock_state(&self) -> Result<MutexGuard<'_, CoherenceState>, HostMemoryError> {
         self.inner.lock().map_err(|_| HostMemoryError::GatePoisoned)
+    }
+
+    /// Returns `true` when the gate mutex has been poisoned by a panic.
+    #[must_use]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned()
     }
 
     /// Returns `true` when the gate mutex is currently uncontested/unlocked.

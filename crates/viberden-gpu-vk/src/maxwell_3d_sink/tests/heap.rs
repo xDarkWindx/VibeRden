@@ -137,7 +137,7 @@ impl Heap {
 
     /// How many times every descriptor was looked at.
     fn full_walks(&self) -> u64 {
-        let perf = &self.scene.sink.perf;
+        let perf = &self.scene.sink.image.perf;
         [
             &perf.heap_misses_tic,
             &perf.heap_misses_mirror,
@@ -175,7 +175,7 @@ fn a_ring_of_descriptors_is_looked_at_once_and_shows_what_each_slot_says() {
         }
         // Those of the first frame are still there.
         assert_eq!(heap.show(3), color(4), "frame {frame}");
-        let kept = heap.scene.sink.cached_bindless_heap.as_ref().unwrap();
+        let kept = heap.scene.sink.image.cached_bindless_heap.as_ref().unwrap();
         let places = kept.places.taken().count();
         assert_eq!(places, 4 + frame as usize / 4, "frame {frame}");
     }
@@ -341,7 +341,14 @@ fn a_line_over_a_surface_shows_its_latest_first_row_without_a_trip_through_memor
     }
     // Only what was shown, once for each draw.
     assert_eq!(heap.scene.bus.land_calls - before, 6);
-    let copies = |heap: &Heap| heap.scene.sink.perf.wk_mc_copies.load(Ordering::Relaxed);
+    let copies = |heap: &Heap| {
+        heap.scene
+            .sink
+            .image
+            .perf
+            .wk_mc_copies
+            .load(Ordering::Relaxed)
+    };
     assert_eq!(copies(&heap), 3);
 
     // The guest gets the picture and writes over it.
@@ -372,7 +379,7 @@ fn a_line_over_a_surface_shows_its_latest_first_row_without_a_trip_through_memor
         heap.scene
             .paint(block_surface(DRAWN + 0x1000, SIDE, rows, 0), 0, GREEN);
         heap.draw();
-        let known = heap.scene.sink.cached_bindless_heap.as_ref().unwrap();
+        let known = heap.scene.sink.image.cached_bindless_heap.as_ref().unwrap();
         assert_eq!(known.covered.len(), left_out);
         assert_eq!(heap.target(), shown);
     }
@@ -390,17 +397,17 @@ fn a_slot_left_out_shows_a_surface_that_lands_for_another_slot() {
     // The first has a part of the surface. The second has all of it, in a row that it cannot give.
     heap.put(1, make_tic_a8b8g8r8(DRAWN, SIDE, 1, true, 0, 0));
     heap.put(2, make_tic_a8b8g8r8(DRAWN, SIDE * 2, 1, true, 0, 0));
-    heap.scene.sink.cached_bindless_heap = None;
+    heap.scene.sink.image.cached_bindless_heap = None;
     let landings = heap.scene.bus.land_calls;
     heap.draw();
-    let known = heap.scene.sink.cached_bindless_heap.as_ref().unwrap();
+    let known = heap.scene.sink.image.cached_bindless_heap.as_ref().unwrap();
     assert_eq!(known.covered.len(), 1);
     assert_eq!(heap.scene.bus.land_calls - landings, 1);
 
     // Nothing else changes for the next draw.
     heap.draw();
     assert_eq!(heap.target(), bytes_of(RED));
-    let known = heap.scene.sink.cached_bindless_heap.as_ref().unwrap();
+    let known = heap.scene.sink.image.cached_bindless_heap.as_ref().unwrap();
     assert!(known.covered.is_empty());
     assert_eq!(heap.full_walks(), 2);
     heap.finish();
@@ -447,7 +454,7 @@ fn a_surface_that_lands_while_a_draw_is_prepared_is_seen_by_the_next_one() {
             heap.scene.bus.note_change(read, 1);
             heap.scene.bus.land_before_read = Some((read, handle, bytes));
             if walks == 2 {
-                heap.scene.sink.cached_bindless_heap = None;
+                heap.scene.sink.image.cached_bindless_heap = None;
             }
             heap.draw();
             let landed = heap.scene.bus.land_before_read.is_none();
@@ -479,7 +486,7 @@ fn a_slot_over_a_part_of_a_surface_shows_the_memory_that_comes_to_its_address() 
         heap.scene.bus.moved_mappings += 1;
         heap.scene.bus.moved = moved;
         assert_eq!(heap.show(1), [0x55; 4], "{moved:x?}");
-        let known = heap.scene.sink.cached_bindless_heap.as_ref().unwrap();
+        let known = heap.scene.sink.image.cached_bindless_heap.as_ref().unwrap();
         assert!(known.covered.is_empty());
         assert_eq!(heap.full_walks(), 1);
         heap.finish();
@@ -538,7 +545,7 @@ fn a_slot_that_changes_leaves_the_draws_before_it_alone() {
         for (first_row, texture) in [(0, 1), (2, 2)] {
             heap.put(3, header(texture));
             if forget {
-                heap.scene.sink.cached_bindless_heap = None;
+                heap.scene.sink.image.cached_bindless_heap = None;
             }
             let mut draw = heap.scene.show.clone();
             draw.scissor = CoreScissor {

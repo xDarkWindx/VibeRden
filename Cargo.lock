@@ -3145,6 +3145,7 @@ dependencies = [
  "viberden-cpu-dynarmic",
  "viberden-cpu-interp",
  "viberden-cpu-oracle",
+ "viberden-frame-trace",
  "viberden-gpu-core",
  "viberden-gpu-vk",
  "viberden-hos",
@@ -3197,10 +3198,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "viberden-frame-trace"
+version = "0.1.0"
+
+[[package]]
 name = "viberden-gpu-core"
 version = "0.1.0"
 dependencies = [
  "lz4_flex",
+ "viberden-frame-trace",
  "viberden-hw-spec",
  "viberden-memory-model",
  "viberden-policy",
@@ -3213,6 +3219,7 @@ name = "viberden-gpu-vk"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "viberden-frame-trace",
  "viberden-gpu-core",
  "viberden-hw-spec",
  "viberden-policy",
@@ -3246,6 +3253,7 @@ dependencies = [
  "aes",
  "ruzstd",
  "ruzstd-zbic",
+ "viberden-frame-trace",
  "viberden-hw-spec",
  "viberden-memory-model",
  "viberden-types",
@@ -3257,6 +3265,7 @@ name = "viberden-host-mem"
 version = "0.1.0"
 dependencies = [
  "loom",
+ "viberden-frame-trace",
  "viberden-hw-spec",
  "viberden-memory-model",
  "viberden-policy",

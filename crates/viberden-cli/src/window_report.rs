@@ -76,9 +76,10 @@ impl FrameTimes {
 /// What a thread does, told by its name.
 ///
 /// The beginnings have at most 15 bytes, which is what Linux keeps of a name.
-const GROUPS: [(&str, &str); 7] = [
+const GROUPS: [(&str, &str); 8] = [
     ("front", "viberden-gpu-fr"),
     ("back", "viberden-gpu-ba"),
+    ("image", "viberden-gpu-im"),
     ("puller", "viberden-gpu-pu"),
     ("worker", "viberden-vk-max"),
     ("compute", "viberden-vk-com"),

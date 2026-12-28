@@ -131,6 +131,14 @@ impl<T: Copy + Ord> ByAddress<T> {
         })
     }
 
+    /// Whether any id occupying a byte of `ranges` satisfies `pred` (zero allocation).
+    pub(crate) fn any_id_on(&self, ranges: &Ranges, mut pred: impl FnMut(T) -> bool) -> bool {
+        stretches(ranges).any(|(start, end)| {
+            self.between(start, end)
+                .any(|stretch| stretch.there.iter().any(|&id| pred(id)))
+        })
+    }
+
     fn between(&self, start: u64, end: u64) -> impl Iterator<Item = &Stretch<T>> {
         self.0
             .range(..end)
@@ -458,5 +466,28 @@ pub(crate) mod tests {
         changes.note_all();
         assert!(changes.any_since(then, (5000, 5001)));
         assert!(!changes.any_since(changes.now(), (5000, 5001)));
+    }
+
+    #[test]
+    fn any_id_on_matches_collecting_on() {
+        let mut by_addr: ByAddress<u64> = ByAddress::default();
+        by_addr.add(3, &[(10, 8), (30, 6)]);
+        by_addr.add(7, &[(14, 10)]);
+        by_addr.add(11, &[(50, 4)]);
+        for ranges in [
+            vec![(0, 10)],
+            vec![(12, 4)],
+            vec![(18, 4)],
+            vec![(24, 8), (48, 2)],
+            vec![(0, 60)],
+        ] {
+            for target in [3, 7, 11, 99] {
+                assert_eq!(
+                    by_addr.any_id_on(&ranges, |id| id == target),
+                    by_addr.on(&ranges).into_iter().any(|id| id == target),
+                    "ranges={ranges:?} target={target}"
+                );
+            }
+        }
     }
 }

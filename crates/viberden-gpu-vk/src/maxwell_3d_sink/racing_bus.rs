@@ -29,6 +29,7 @@ enum Step {
     Ledger(usize),
     BeginWrite,
     Region(usize),
+    NonInlineRegion(usize),
     BeginArmed,
     ArmedRegion(usize),
     Armed,
@@ -70,9 +71,13 @@ struct Memory {
     is_silent: bool,
     /// How often bytes were read or compared.
     looks: usize,
+    /// The bytes that a read gets from the undo journal, and how many reads did.
+    replayed: (usize, usize),
+    replays: u64,
     is_armed: [bool; PAGES],
     pages: [u64; PAGES],
     regions: [u64; 2],
+    non_inline_regions: [u64; 2],
     armed_regions: [u64; 2],
     armed: u64,
     global: u64,
@@ -94,8 +99,12 @@ impl Memory {
                 .extend([Step::Armed, Step::ArmedRegion(region), Step::BeginArmed]);
         }
         let region = page * 2 / PAGES;
-        self.steps
-            .extend([Step::Region(region), Step::BeginWrite, Step::Ledger(page)]);
+        self.steps.extend([
+            Step::Region(region),
+            Step::NonInlineRegion(region),
+            Step::BeginWrite,
+            Step::Ledger(page),
+        ]);
         if let Some((at, value)) = bytes {
             self.steps.push(Step::Bytes(at, value));
         }
@@ -106,6 +115,7 @@ impl Memory {
             Step::Bytes(at, value) => self.ram[at] = value,
             Step::BeginWrite => self.begun_write += 1,
             Step::Region(region) => self.regions[region] += 1,
+            Step::NonInlineRegion(region) => self.non_inline_regions[region] += 1,
             Step::Ledger(page) => {
                 self.pages[page] += 1;
                 self.is_armed[page] = false;
@@ -208,9 +218,12 @@ impl RacingBus {
             aim: (0, PAGES * PAGE),
             is_silent: false,
             looks: 0,
+            replayed: (0, 0),
+            replays: 0,
             is_armed: [false; PAGES],
             pages: [1; PAGES],
             regions: [1; 2],
+            non_inline_regions: [1; 2],
             armed_regions: [1; 2],
             armed: 1,
             global: 1,
@@ -281,6 +294,12 @@ impl RacingBus {
         self.0.get_mut().looks
     }
 
+    /// From now on a read of any of these bytes gets them from the undo journal: a later command
+    /// already wrote there. None with a `len` of 0.
+    pub(super) fn replay_reads_of(&mut self, start: usize, len: usize) {
+        self.0.get_mut().replayed = (start, len);
+    }
+
     /// A write that is told of everywhere before anybody asks.
     pub(super) fn write(&mut self, at: usize, value: u8) {
         let memory = self.0.get_mut();
@@ -305,11 +324,13 @@ impl RacingBus {
         memory.lock();
         memory.ram[at..at + bytes.len()].copy_from_slice(bytes);
         let non_inline = memory.non_inline;
+        let non_inline_regions = memory.non_inline_regions;
         let left = std::mem::take(&mut memory.steps);
         memory.publish(at / PAGE, None);
         memory.lock();
         memory.steps = left;
         memory.non_inline = non_inline;
+        memory.non_inline_regions = non_inline_regions;
     }
 
     fn now<T>(&self, read: impl FnOnce(&mut Memory) -> T) -> T {
@@ -352,6 +373,10 @@ impl GpuMemoryReader for RacingBus {
             let len = ByteLen::new(dst.len() as u64);
             return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
         }
+        let (replayed, replayed_len) = memory.replayed;
+        if at < replayed + replayed_len && replayed < at + dst.len() {
+            memory.replays += 1;
+        }
         // The guest writes in the middle of long reads, too.
         for (part, bytes) in dst.chunks_mut(PAGE).enumerate() {
             let at = at + part * PAGE;
@@ -368,6 +393,10 @@ impl GpuMemoryBus for RacingBus {
 
     fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
         Ok(())
+    }
+
+    fn undo_reverts(&self) -> u64 {
+        self.0.borrow().replays
     }
 
     fn gpu_ticks(&self) -> u64 {
@@ -400,6 +429,10 @@ impl GpuMemoryBus for RacingBus {
 
     fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
         Some(self.now(|memory| Self::number_of(region_idx, &memory.regions)))
+    }
+
+    fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        Some(self.now(|memory| Self::number_of(region_idx, &memory.non_inline_regions)))
     }
 
     /// One region after the other, as `HostMemory` reads them. The numbers only grow, so a sum
@@ -445,6 +478,22 @@ impl GpuMemoryBus for RacingBus {
     fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
         let at = usize::try_from(phys - VA).unwrap();
         Some(self.look(|ram| ram[at..at + expected.len()] == *expected))
+    }
+
+    fn read_physical_if_changed(&self, phys: u64, expected: &[u8], dst: &mut [u8]) -> Option<bool> {
+        if expected.len() != dst.len() {
+            return None;
+        }
+        let at = usize::try_from(phys - VA).unwrap();
+        Some(self.look(|ram| {
+            let live = &ram[at..at + expected.len()];
+            if live == expected {
+                false
+            } else {
+                dst.copy_from_slice(live);
+                true
+            }
+        }))
     }
 
     fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {

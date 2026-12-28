@@ -204,6 +204,23 @@ pub(crate) fn reserve_virtual_range(size: usize) -> Result<NonNull<u8>, OsVmErro
     })
 }
 
+pub(crate) fn alloc_committed_zero_range(size: usize) -> Result<NonNull<u8>, OsVmError> {
+    // SAFETY: `VirtualAlloc` with a null base address and `MEM_RESERVE | MEM_COMMIT` allocates
+    // fresh demand-zero read/write virtual memory without touching any existing Rust allocation.
+    let raw = unsafe {
+        VirtualAlloc(
+            ptr::null_mut(),
+            size,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    };
+    NonNull::new(raw.cast::<u8>()).ok_or_else(|| OsVmError::OsCallFailed {
+        op: "VirtualAlloc(MEM_RESERVE|MEM_COMMIT)",
+        code: last_error(),
+    })
+}
+
 /// # Safety
 /// `[ptr, ptr + len)` must lie within a live `MEM_RESERVE` region owned by the caller and be
 /// aligned to the host OS page size.

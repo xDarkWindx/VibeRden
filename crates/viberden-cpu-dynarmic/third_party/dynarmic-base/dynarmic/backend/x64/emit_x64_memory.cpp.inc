@@ -165,11 +165,15 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
                 code.jnz(*abort, code.T_NEAR);
             }
         }
-        EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+        const DoNotFastmemMarker page_table_marker = std::make_tuple(ctx.Location(), inst->GetName());
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
             code.call(wrapped_fn);
+            if (exception_handler.SupportsFastmem()) {
+                AddFastmemPatch(location, code.getCurr(), wrapped_fn, page_table_marker, false);
+            }
             EmitCheckMemoryAbort(ctx, inst, end);
             code.jmp(*end, code.T_NEAR);
         });
@@ -266,11 +270,15 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
                 code.jnz(*abort, code.T_NEAR);
             }
         }
-        EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+        const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+        const DoNotFastmemMarker page_table_marker = std::make_tuple(ctx.Location(), inst->GetName());
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
             code.call(wrapped_fn);
+            if (exception_handler.SupportsFastmem()) {
+                AddFastmemPatch(location, code.getCurr(), wrapped_fn, page_table_marker, false);
+            }
             EmitCheckMemoryAbort(ctx, inst, end);
             code.jmp(*end, code.T_NEAR);
         });

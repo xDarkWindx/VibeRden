@@ -843,7 +843,7 @@ fn is_kept(scene: &mut Scene, change: impl FnOnce(&mut ResidentTestBus)) -> bool
     // What a draw finds is kept from the second time on.
     show_again(scene);
     show_again(scene);
-    let found = &mut scene.sink.stage_tex_bank_memo[1];
+    let found = &mut scene.sink.image.stage_tex_bank_memo[1];
     assert!(!found.is_empty());
     for textures in found.values_mut() {
         textures.as_tex_hits = MARK;
@@ -851,7 +851,13 @@ fn is_kept(scene: &mut Scene, change: impl FnOnce(&mut ResidentTestBus)) -> bool
     scene.bus.moved_mappings += 1;
     (scene.bus.moved, scene.bus.moved_physical) = (None, None);
     change(&mut scene.bus);
-    let hits = |scene: &Scene| scene.sink.resident_rt_as_tex_hits.load(Ordering::Relaxed);
+    let hits = |scene: &Scene| {
+        scene
+            .sink
+            .image
+            .resident_rt_as_tex_hits
+            .load(Ordering::Relaxed)
+    };
     let before = hits(scene);
     show_again(scene);
     hits(scene) - before >= MARK
@@ -1374,7 +1380,7 @@ fn the_image_of_a_chain_serves_the_next_surfaces_on_the_same_memory() {
         show(&mut scene, TEXTURE, colors);
         show(&mut scene, stays, [GREEN, BLUE]);
     }
-    let perf = &scene.sink.perf;
+    let perf = &scene.sink.image.perf;
     assert_eq!(perf.wk_copy_images_made.load(Ordering::Relaxed), 2);
     // One for each texture, whatever the surfaces under it are.
     assert_eq!(perf.wk_mc_misses.load(Ordering::Relaxed), 2);
@@ -1638,4 +1644,48 @@ fn a_texture_of_one_dimension_shows_the_first_row_of_what_was_drawn() {
     assert_eq!(land.map(|(color, _)| color), colors);
     let gpu = shown(GpuResidencyMode::Resident, "image_alias=gpu");
     assert_eq!(gpu, colors.map(|color| (color, 0)));
+}
+
+#[test]
+fn volatile_stage_tex_bank_memo_hits_via_desc_region_epochs_within_same_submit() {
+    const OTHER_REGION: u64 = 0x0100_0000;
+    const TEXTURE_B: u64 = TEXTURE + 0x2_0000;
+    let mut scene = scene_with_pools();
+    scene.bus.is_watched = true;
+    scene.bus.inner.map_zero(OTHER_REGION, 0x1000);
+    scene.bus.inner.map_zero(TEXTURE_B, 0x1_0000);
+    scene.paint(block_surface(TEXTURE, SIDE, SIDE, 0), 0, RED);
+    scene.paint(block_surface(TEXTURE_B, SIDE, SIDE, 0), 0, BLUE);
+    let header_red = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE, true, 0, 1);
+    let header_blue = make_tic_a8b8g8r8(TEXTURE_B, SIDE, SIDE, true, 0, 1);
+    assert_eq!(scene.sample(header_red, 0).0, bytes_of(RED));
+    assert_eq!(show_again(&mut scene), bytes_of(RED));
+    assert_eq!(show_again(&mut scene), bytes_of(RED));
+
+    // Repeated sibling writes on the descriptor page hit the re-arm strike cap and latch
+    // `desc_pages_volatile` without modifying TIC 0.
+    for i in 1u8..=6 {
+        scene.bus.cpu_write(HEADERS + 0x800, &[i; 4]);
+        assert_eq!(show_again(&mut scene), bytes_of(RED));
+    }
+    assert!(
+        scene.sink.image.stage_tex_bank_memo[1]
+            .values()
+            .any(|m| m.desc_pages_volatile),
+        "sibling descriptor-page write should latch desc_pages_volatile"
+    );
+
+    // An unrelated 2 MiB region write preserves RED; overwriting TIC 0 loads BLUE.
+    scene.sink.draw(&scene.show, &mut scene.bus).unwrap();
+    scene.bus.cpu_write(OTHER_REGION, &[0xAB; 16]);
+    assert_eq!(show_again(&mut scene), bytes_of(RED));
+
+    // Overwriting TIC 0 in the descriptor region invalidates the memo and loads BLUE.
+    let mut raw_blue = [0u8; 32];
+    for (dst, word) in raw_blue.chunks_exact_mut(4).zip(header_blue) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    scene.bus.cpu_write(HEADERS, &raw_blue);
+    assert_eq!(show_again(&mut scene), bytes_of(BLUE));
+    scene.finish();
 }

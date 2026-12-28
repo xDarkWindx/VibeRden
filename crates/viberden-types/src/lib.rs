@@ -34,8 +34,8 @@ pub use cpu::{
     CpuControlError, CpuCore, CpuCoreA32, CpuEnv, CpuInterruptController, CpuInterruptHandle,
     CpuMemoryFault, CpuStateError, DataCacheOp, FpRoundingMode, Fpcr, Fpscr, Fpsr, GPR_COUNT,
     GuestArch, HaltReason, InstructionCacheOp, InternalFaultKind, InterruptControlError,
-    InterruptMask, InterruptWake, MemoryAccessKind, MemoryFaultKind, Pstate, SIMD_COUNT,
-    u128_from_le_u64_pair, u128_to_le_u64_pair,
+    InterruptMask, InterruptWake, JitBlockMapEntry, MemoryAccessKind, MemoryFaultKind, Pstate,
+    SIMD_COUNT, u128_from_le_u64_pair, u128_to_le_u64_pair,
 };
 pub use facts::{
     ContentEpoch, DepKind, DepTicket, FrameId, GpuFenceSeq, GpuLifetimeEpoch, HostRole,

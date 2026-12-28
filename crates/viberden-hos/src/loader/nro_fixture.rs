@@ -2,7 +2,7 @@
 //!
 //! Gated behind `#[cfg(any(test, feature = "test-fixtures"))]` so integration tests across
 //! `viberden-hos`, `viberden-cli`, and `viberden-cpu-dynarmic` share one deterministic builder
-//! without polluting release binaries (`docs/tasks/fase1-r2-catalog-fixtures.md` §3).
+//! without polluting release binaries.
 
 use viberden_types::{GUEST_PAGE_MASK, GUEST_PAGE_SIZE};
 

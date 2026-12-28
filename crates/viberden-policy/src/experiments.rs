@@ -151,9 +151,16 @@ pub struct ExperimentalKeySpec {
 /// Experimental key enabling the 3-stage `GPUFront || GPUBack || VulkanWorker` pipeline (`P16`).
 pub const EXP_GPU_FRONT_BACK: &str = "gpu_front_back";
 
+/// Experimental key splitting `GPUBack` into concurrent `DataStage || ImageStage` SPSC threads.
+pub const EXP_GPU_DATA_IMAGE: &str = "gpu_data_image";
+
 /// Experimental key letting command lists that the card wrote reach draws and dispatches as
 /// indirect arguments, without waiting for the card. Needs `gpu_front_back=on`.
 pub const EXP_LIST_INDIRECT: &str = "list_indirect";
+
+/// Experimental key letting inline GPU writes to pages that no cache watches and no producer holds
+/// go without the coherence gate. Needs `gpu_front_back=on`.
+pub const EXP_UNGATED_INLINE_WRITES: &str = "ungated_inline_writes";
 
 /// Active temporary experiments on this branch. Must stay empty on `dev`/`main` except for
 /// explicitly dated, short-lived experiments.
@@ -169,6 +176,16 @@ pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[
         reason: "validate 3-stage GPUFront || GPUBack || VulkanWorker pipeline before promoting gpu_threading=split",
     },
     ExperimentalKeySpec {
+        name: EXP_GPU_DATA_IMAGE,
+        owner_branch: "perf/ocarina-60fps",
+        expires_on: CalendarDate {
+            year: 2027,
+            month: 2,
+            day: 1,
+        },
+        reason: "split GPUBack into DataStage || ImageStage SPSC pipeline (docs/architecture.md 5.4)",
+    },
+    ExperimentalKeySpec {
         name: EXP_LIST_INDIRECT,
         owner_branch: "exp/ocarina-60fps",
         expires_on: CalendarDate {
@@ -177,6 +194,16 @@ pub const ACTIVE_EXPERIMENTS: &[ExperimentalKeySpec] = &[
             day: 1,
         },
         reason: "Ocarina's front waits for lists that the card wrote; plants flicker after 10 to 20 s with it",
+    },
+    ExperimentalKeySpec {
+        name: EXP_UNGATED_INLINE_WRITES,
+        owner_branch: "exp/free-constant-writes",
+        expires_on: CalendarDate {
+            year: 2027,
+            month: 2,
+            day: 1,
+        },
+        reason: "the Data stage waits 2.7 ms per frame of Ocarina for the coherence gate to write constants",
     },
 ];
 

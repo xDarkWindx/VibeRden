@@ -6,7 +6,7 @@ use viberden_shader::{ShaderStage, SsboBinding};
 use viberden_types::{ByteLen, GpuVAddr};
 
 use super::pointer_tables::TableMemories;
-use super::ssbo_cache::{BindingReach, SsboContentCache};
+use super::ssbo_cache::{BindingReach, SsboContentCache, SsboEpochSnapshot};
 use super::ssbos::{LocatedSsbo, SsboWritebackEntry, StageSsboAcc, locate_ssbo, mapped_or_null};
 use crate::kepler_compute_sink::{
     FetchedComputeSsbos, coalesce_overlapping_compute_ssbos_resident,
@@ -20,8 +20,8 @@ const SIZE_OVERFLOW: GpuExecError = GpuExecError::InvalidSurface("maxwell3d_ssbo
 /// that too replaces windows; the limit only keeps a defect from becoming an endless loop.
 const SPARE_PASSES: usize = 8;
 
-/// A window that the dispatch writes: `(binding, window base, content id, offset, written bytes)`.
-pub(super) type WrittenWindow = (u32, u64, u64, usize, usize);
+/// A window that the dispatch writes: `(binding, window base, content id, offset, written bytes, bounded)`.
+pub(super) type WrittenWindow = (u32, u64, u64, usize, usize, bool);
 
 /// Guest memory that a dispatch reads or writes as the texels of a buffer image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,13 +70,14 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         for _ in 0..buffers.saturating_add(SPARE_PASSES) {
             acc.clear();
             written.clear();
-            self.look_up(lookup, bus, &mut acc, written)?;
+            let ssbo_epochs = self.look_up(lookup, bus, &mut acc, written)?;
             let bytes = acc.probed_bytes;
             let mut fetched = coalesce_overlapping_compute_ssbos_resident(
                 std::mem::take(&mut acc),
                 bus,
                 Some(&mut *lookup.cache),
                 u64::from(self.align),
+                ssbo_epochs,
                 Some(lookup.dirty_surfaces),
                 Some(lookup.perf),
                 Some(&mut *lookup.last_err),
@@ -102,16 +103,32 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         bus: &mut dyn GpuMemoryBus,
         acc: &mut StageSsboAcc,
         written: &mut Vec<WrittenWindow>,
-    ) -> Result<(), GpuExecError> {
+    ) -> Result<Option<SsboEpochSnapshot>, GpuExecError> {
         let align_mask = u64::from(self.align).saturating_sub(1);
         let mut tables = TableMemories::default();
+        let mut cached_cb_slot: Option<(u32, &[u8])> = None;
+        if self.bindings.is_empty() && self.texels.is_empty() {
+            return Ok(None);
+        }
+        lookup.cache.sync_landed_ssbos(bus);
+        let mut ssbo_epochs = (!self.bindings.is_empty())
+            .then(|| SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
         for ssbo in self.bindings {
-            let cbuf_bytes = self
-                .cbufs
-                .iter()
-                .find(|(st, slot, _)| *st == ShaderStage::Compute && *slot == ssbo.cbuf_binding)
-                .map(|(_, _, data)| data.as_ref())
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
+            let cbuf_bytes = match cached_cb_slot {
+                Some((s, bytes)) if s == ssbo.cbuf_binding => bytes,
+                _ => {
+                    let found = self
+                        .cbufs
+                        .iter()
+                        .find(|(st, slot, _)| {
+                            *st == ShaderStage::Compute && *slot == ssbo.cbuf_binding
+                        })
+                        .map(|(_, _, data)| data.as_ref())
+                        .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
+                    cached_cb_slot = Some((ssbo.cbuf_binding, found));
+                    found
+                }
+            };
             let align = u64::from(self.align);
             let buffer =
                 match locate_ssbo(ssbo, self.bindings, cbuf_bytes, align, &mut tables, bus)? {
@@ -135,15 +152,20 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 .ok_or(SIZE_OVERFLOW)?
                 .max(4);
             let min_aligned = (min_bytes.saturating_add(3)) & !3;
-            let probed = lookup.cache.get_or_probe_for_access(
+            let misses_before = lookup.cache.misses;
+            let probed = lookup.cache.get_or_probe_for_access_with_epochs(
                 aligned_base,
                 buffer.reach(sub_offset, min_bytes),
                 u64::from(self.align),
                 ssbo.writable,
+                ssbo_epochs,
                 Some(lookup.dirty_surfaces),
                 Some(lookup.perf),
                 bus,
             );
+            if lookup.cache.misses != misses_before {
+                ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
+            }
             let Some((mut bytes, cap_hit)) =
                 mapped_or_null(probed, ssbo, aligned_base, bus, Some(lookup.perf))?
             else {
@@ -163,10 +185,12 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
             if ssbo.writable {
                 let sub_usize = usize::try_from(sub_offset).map_err(|_| SIZE_OVERFLOW)?;
                 let logical_avail = phys_len.saturating_sub(sub_offset);
-                let proven_len = ssbo
+                let resolved_extent = ssbo
                     .write_extent
-                    .resolve_bytes(self.cta_thread_dim, self.cta_raster_dim)
-                    .map_or(logical_avail, |reach| reach.min(logical_avail));
+                    .resolve_bytes(self.cta_thread_dim, self.cta_raster_dim);
+                let write_bounded = resolved_extent.is_some();
+                let proven_len =
+                    resolved_extent.map_or(logical_avail, |reach| reach.min(logical_avail));
                 acc.dirty_spans
                     .push((guest_va, guest_va.saturating_add(proven_len)));
                 let upload_logical = if bytes.content_id == 0 {
@@ -178,6 +202,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                         bytes.content_id,
                         sub_usize,
                         usize::try_from(proven_len).map_err(|_| SIZE_OVERFLOW)?,
+                        write_bounded,
                     );
                     if let Some(slot) = written.iter_mut().find(|w| w.0 == ssbo.binding) {
                         *slot = window;
@@ -200,7 +225,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         for texels in self.texels {
             self.look_up_texels(texels, lookup, bus, acc, written)?;
         }
-        Ok(())
+        Ok(ssbo_epochs)
     }
 
     /// How far into the window of a storage buffer the texels start. Windows start where such a
@@ -272,7 +297,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         if texels.writable {
             acc.dirty_spans.push((texels.address, end));
             let base = start.saturating_sub(offset);
-            written.push((texels.binding, base, bytes.content_id, 0, texels_len));
+            written.push((texels.binding, base, bytes.content_id, 0, texels_len, true));
             acc.writebacks.push(SsboWritebackEntry {
                 binding: texels.binding,
                 guest_va: GpuVAddr::new(texels.address),

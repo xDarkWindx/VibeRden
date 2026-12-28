@@ -40,7 +40,7 @@ use super::{
     engine_3d::{DEFAULT_MAX_INLINE_UPLOAD_BYTES, Undrawn},
     engine_compute::{
         AMPERE_COMPUTE_REG_COUNT, ComputeNativeRegOverlay, ComputeOverlayScratch,
-        MAX_COMPUTE_MACRO_PARAMS, QMD_BYTE_SIZE, QMD_WORDS,
+        MAX_COMPUTE_MACRO_PARAMS, QMD_BYTE_SIZE, QMD_WORDS, SharedFrontComputeState,
     },
     exec_3d::{
         build_draw_arrays_snapshot_into, build_draw_indexed_snapshot_into,
@@ -462,11 +462,48 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         self.begun_write_epoch()
     }
 
+    /// Batched snapshot of host-memory and GMMU coherence epochs read in a single vtable call.
+    fn bus_epoch_snapshot(&self, with_effective: bool) -> BusEpochSnapshot {
+        let (gmmu_eff, host_eff) = if with_effective {
+            if let Some((g, h)) = self.mapping_invalidation_epoch() {
+                (Some(g), Some(h))
+            } else {
+                (self.gmmu_mapping_generation(), self.host_mapping_epoch())
+            }
+        } else {
+            (None, None)
+        };
+        BusEpochSnapshot {
+            gmmu_raw: self.gmmu_mapping_generation(),
+            host_raw: self.host_mapping_epoch(),
+            gmmu_eff,
+            host_eff,
+            settled: self.settled_write_epoch(),
+            global: self.global_write_epoch(),
+            non_inline: self.non_inline_write_epoch(),
+            armed: self.armed_invalidation_epoch(),
+        }
+    }
+
+    /// Returns `Some(true)` if every `(region_idx, expected_epoch)` pair matches the live
+    /// armed-invalidation epoch, `Some(false)` if any differs/is OOB, or `None` if unsupported.
+    fn all_physical_region_armed_epochs_match(&self, pairs: &[(usize, u64)]) -> Option<bool> {
+        for &(region_idx, expected) in pairs {
+            if self.physical_region_armed_invalidation_epoch(region_idx)? != expected {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// The same for [`Self::physical_region_armed_invalidation_epoch`] and
     /// [`Self::armed_invalidation_epoch`].
     fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
         self.armed_invalidation_epoch()
     }
+
+    /// Records the active `BackOp` tag for diagnostic landing attribution (no-op by default).
+    fn note_exec_op_tag(&mut self, _tag: &'static str) {}
 
     /// Fast O(1) lookup returning the physical start address when `[gpu_va, gpu_va + len)` is
     /// covered by a single readable contiguous physical span, or `None` otherwise.
@@ -493,6 +530,30 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     /// out of bounds (caller falls back to `read_gpu`).
     fn bytes_equal_physical(&self, _phys: u64, _expected: &[u8]) -> Option<bool> {
         None
+    }
+
+    /// Compares physical guest memory `[phys, phys + expected.len())` against `expected` when no
+    /// dirty GPU producer overlaps it. Returns `Some(false)` without touching `dst` when equal,
+    /// `Some(true)` with `dst` populated when changed, or `None` when unsupported/dirty/OOB.
+    fn read_physical_if_changed(
+        &self,
+        _phys: u64,
+        _expected: &[u8],
+        _dst: &mut [u8],
+    ) -> Option<bool> {
+        None
+    }
+
+    /// Checks whether every `(phys_addr, expected_32b)` descriptor word matches guest RAM in a
+    /// single vtable call. Returns `None` if physical comparison is unsupported or any address
+    /// owes unlanded GPU writes (caller falls back to `read_gpu`).
+    fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {
+        for (pa, expected) in words {
+            if !self.bytes_equal_physical(*pa, expected)? {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// Direct physical read of `[phys, phys + dst.len())` bypassing GMMU lookup when the caller
@@ -601,6 +662,12 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         None
     }
 
+    /// Returns the monotonic non-inline write-epoch counter for 2 MiB physical region `region_idx`
+    /// (`page_index >> 9`), bumped only by non-inline writes (or inline writes marked non-inline).
+    fn physical_region_non_inline_write_epoch(&self, _region_idx: usize) -> Option<u64> {
+        None
+    }
+
     /// Validates whether `stamps` still matches both the exact physical `PageIndex` set currently
     /// backing `[gpu_va, gpu_va + len)` and every page's host-memory ledger epoch (`#378 [D1/D2]`).
     fn validate_gpu_page_epochs_for_range(
@@ -637,6 +704,29 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         false
     }
 
+    /// Scans all `(page, expected_epoch)` sub-slices of `stamps` within `regions` (preferably
+    /// under a single coherence lock). Returns `false` when unsupported.
+    fn find_dirty_gpu_pages_in_regions(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        regions: &[usize],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        regions.iter().all(|&region| {
+            let first_page = (region as u64) << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
+            let end_page =
+                (region as u64).saturating_add(1) << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
+            let lo = stamps.partition_point(|&(p, _)| p.get() < first_page);
+            let hi = stamps.partition_point(|&(p, _)| p.get() < end_page);
+            match stamps.get(lo..hi) {
+                Some(tracked) if !tracked.is_empty() => {
+                    self.find_dirty_gpu_pages(tracked, out_dirty_pages)
+                }
+                _ => true,
+            }
+        })
+    }
+
     /// Updates changed `(PageIndex, ContentEpoch)` entries in `stamps` in place and appends their
     /// indices to `out_dirty_indices`. Returns `false` when unsupported.
     fn refresh_dirty_gpu_page_epochs(
@@ -667,6 +757,19 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         Ok(())
     }
 
+    /// Like [`Self::mark_gpu_image_producer_ranges`], optionally returning `(pre_armed, post_armed)`
+    /// captured inside the coherence gate lock on single-host backends so the caller can recognize
+    /// its own armed invalidation bump.
+    fn mark_gpu_image_producer_ranges_with_armed_epochs(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<Option<(u64, u64)>, GpuExecError> {
+        self.mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)?;
+        Ok(None)
+    }
+
     /// Advances `work_seq` on an already-marked GPU producer without bumping global/region write
     /// epochs when no page protection transitions occur (re-arms normally if concurrently landed).
     ///
@@ -681,9 +784,48 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         self.mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)
     }
 
+    /// Marks the entire 4 KiB `page_paddr` for a report write when no watcher, sibling stamp, or
+    /// other producer shares the page; otherwise marks only `exact_range`. Returns `true` when
+    /// the whole page was registered.
+    fn mark_report_page_or_exact(
+        &mut self,
+        image_id: u64,
+        _page_paddr: u64,
+        exact_range: (u64, u64),
+        work_seq: WorkSeq,
+    ) -> Result<bool, GpuExecError> {
+        self.mark_gpu_image_producer_ranges(image_id, &[exact_range], work_seq)?;
+        Ok(false)
+    }
+
+    /// Marks multiple GPU image producers in one batch; each item is
+    /// `(image_id, phys_ranges, bump_epochs_if_unchanged)`.
+    fn mark_gpu_image_producers_batch(
+        &mut self,
+        items: &[(u64, &[(u64, u64)], bool)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        for &(image_id, phys_ranges, bump_if_unchanged) in items {
+            if bump_if_unchanged {
+                self.mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)?;
+            } else {
+                self.advance_gpu_image_producer_work_seq(image_id, phys_ranges, work_seq)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Retires an unlanded GPU producer `image_id` whose backing pages were completely
     /// overwritten and discarded on the GPU, preventing zombie producer accumulation.
     fn discard_gpu_image_producer(&mut self, _image_id: u64) -> Result<(), GpuExecError> {
+        Ok(())
+    }
+
+    /// Retires multiple unlanded GPU producers in one batch.
+    fn discard_gpu_image_producers_batch(&mut self, image_ids: &[u64]) -> Result<(), GpuExecError> {
+        for &image_id in image_ids {
+            self.discard_gpu_image_producer(image_id)?;
+        }
         Ok(())
     }
 
@@ -696,6 +838,29 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     ) -> Result<bool, GpuExecError> {
         Ok(true)
     }
+
+    /// How many reads through this bus replayed bytes from the `UndoJournal`, or were refused a
+    /// page watch because of it (`docs/architecture.md` §5.4 Rule 3). It only grows.
+    ///
+    /// A result built from undo-replayed bytes is valid only for the current command and must not
+    /// be cached. A cache takes the count before its own reads and compares after them, so a
+    /// replayed read of something else in the same command does not cost it its entry.
+    fn undo_reverts(&self) -> u64 {
+        0
+    }
+}
+
+/// Batched coherence epochs snapshot from [`GpuMemoryBus::bus_epoch_snapshot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BusEpochSnapshot {
+    pub gmmu_raw: Option<u64>,
+    pub host_raw: Option<u64>,
+    pub gmmu_eff: Option<u64>,
+    pub host_eff: Option<u64>,
+    pub settled: Option<u64>,
+    pub global: Option<u64>,
+    pub non_inline: Option<u64>,
+    pub armed: Option<u64>,
 }
 
 /// Pure Layer 1 execution sink for Fermi 2D (`0x902D`) blit operations.
@@ -845,6 +1010,14 @@ pub struct SubmitStats {
     pub m2d_ns: u64,
     /// Wall time spent in Compute engine ops (ns).
     pub mcomp_ns: u64,
+    /// Wall time spent in `GPUBack` report and ZPass counter ops (ns).
+    pub back_rep_ns: u64,
+    /// Wall time spent in `GPUBack` indirect-list snapshot/land/release/patch ops (ns).
+    pub back_list_ns: u64,
+    /// Wall time spent in `GPUBack` semaphore, syncpoint, barrier, and CPU-memory-sync ops (ns).
+    pub back_sem_ns: u64,
+    /// Wall time spent building `DrawBase` snapshots and applying `DrawDelta` state before calling the 3D sink (ns).
+    pub back_dapp_ns: u64,
 }
 
 impl SubmitStats {
@@ -919,9 +1092,14 @@ impl SubmitStats {
         self.dma_i2m_ns = self.dma_i2m_ns.saturating_add(other.dma_i2m_ns);
         self.m2d_ns = self.m2d_ns.saturating_add(other.m2d_ns);
         self.mcomp_ns = self.mcomp_ns.saturating_add(other.mcomp_ns);
+        self.back_rep_ns = self.back_rep_ns.saturating_add(other.back_rep_ns);
+        self.back_list_ns = self.back_list_ns.saturating_add(other.back_list_ns);
+        self.back_sem_ns = self.back_sem_ns.saturating_add(other.back_sem_ns);
+        self.back_dapp_ns = self.back_dapp_ns.saturating_add(other.back_dapp_ns);
     }
 
-    const fn count_uncounted_report(&mut self, kind: u8) {
+    /// Records a report of an unimplemented counter kind (`0..32`).
+    pub const fn count_uncounted_report(&mut self, kind: u8) {
         self.uncounted_reports = self.uncounted_reports.saturating_add(1);
         // The number has 5 bits.
         self.uncounted_report_kinds |= 1_u32.wrapping_shl(kind as u32);
@@ -1931,8 +2109,13 @@ pub struct MaxwellFrontExecutor {
     front_qmd_overlays: Vec<(u64, [u32; QMD_WORDS], u64)>,
     front_qmd_overlay_head: usize,
     back_qmd_sched: Option<Arc<Mutex<NativeQmdScheduler>>>,
+    back_compute_state: Option<Arc<SharedFrontComputeState>>,
     front_qmd_sched: NativeQmdScheduler,
     front_qmd_current: bool,
+    /// `false` once front compute state (`front_compute_regs` / `front_compute_turing_mme` Data
+    /// RAM) diverges from `GPUBack` (e.g. a non-blocking macro snapshot error or malformed macro
+    /// stream), refusing further carried compute calls so dry-runs never read stale front state.
+    front_compute_state_valid: bool,
     native_ampere_seen: bool,
     last_sync_seq: u64,
     last_op_tag: &'static str,
@@ -1955,6 +2138,8 @@ pub struct MaxwellFrontExecutor {
     list_compute_front: ComputeListFront,
     list_emits_scratch: Vec<TaggedWrite>,
     list_releases_scratch: Vec<u16>,
+    pending_compute_owed_lands: Vec<(GpuVAddr, u16, u8)>,
+    pending_compute_owed_releases: Vec<u16>,
 }
 
 impl Drop for MaxwellFrontExecutor {
@@ -2006,8 +2191,10 @@ impl MaxwellFrontExecutor {
             front_qmd_overlays: Vec::new(),
             front_qmd_overlay_head: 0,
             back_qmd_sched: None,
+            back_compute_state: None,
             front_qmd_sched: NativeQmdScheduler::default(),
             front_qmd_current: true,
+            front_compute_state_valid: true,
             native_ampere_seen: false,
             last_sync_seq: 0,
             last_op_tag: "init",
@@ -2026,6 +2213,8 @@ impl MaxwellFrontExecutor {
             list_compute_front: ComputeListFront::default(),
             list_emits_scratch: Vec::new(),
             list_releases_scratch: Vec::new(),
+            pending_compute_owed_lands: Vec::new(),
+            pending_compute_owed_releases: Vec::new(),
         })
     }
 
@@ -2046,6 +2235,22 @@ impl MaxwellFrontExecutor {
     pub fn set_back_qmd_scheduler(&mut self, sched: Arc<Mutex<NativeQmdScheduler>>) {
         self.back_qmd_sched = Some(sched);
         self.front_qmd_current = false;
+    }
+
+    /// Attaches the per-channel `SharedFrontComputeState` so `GPUFront` can resync compute
+    /// registers and MME64 Data RAM from `GPUBack` after a divergence invalidation.
+    pub fn set_back_compute_state(&mut self, state: Arc<SharedFrontComputeState>) {
+        self.back_compute_state = Some(state);
+    }
+
+    fn invalidate_front_compute_state(&mut self, sink: &mut dyn BackOpSink) {
+        if self.front_compute_state_valid {
+            self.front_compute_state_valid = false;
+            sink.note_qmd_diag(5);
+        }
+        if let Some(back) = &self.back_compute_state {
+            back.request_resync();
+        }
     }
 
     /// Decides an acquire by the word that is there now, or by a release that met it since the
@@ -2841,7 +3046,8 @@ impl MaxwellFrontExecutor {
         };
         match kind {
             ListEntryKind::ComputeCall => {
-                if self.front_compute_pending_macro.is_some()
+                if !self.front_compute_state_valid
+                    || self.front_compute_pending_macro.is_some()
                     || !self.front_compute_macro_params.is_empty()
                 {
                     return Ok(false);
@@ -3209,7 +3415,7 @@ impl MaxwellFrontExecutor {
                                 let snap = self.capture_compute_mme_snapshot()?;
                                 front_snap = Some(Arc::clone(&snap));
                                 mme_snapshot = Some(snap);
-                                if !self.front_qmd_current
+                                if (!self.front_qmd_current || !self.front_compute_state_valid)
                                     && sink.back_consumed_seq() >= sink.current_seq()
                                 {
                                     self.try_retake_front_qmd_scheduler();
@@ -3237,7 +3443,7 @@ impl MaxwellFrontExecutor {
                                     .map_err(MaxwellFrontError::from)?;
                                 front_applied_mme_upload = true;
                             }
-                            if !self.front_qmd_current
+                            if (!self.front_qmd_current || !self.front_compute_state_valid)
                                 && sink.back_consumed_seq() >= sink.current_seq()
                             {
                                 self.try_retake_front_qmd_scheduler();
@@ -3312,8 +3518,7 @@ impl MaxwellFrontExecutor {
                                     dispatch.argument = last_param;
                                 }
                                 for rel_slot in carried_releases.drain(..) {
-                                    let _ =
-                                        sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                                    self.push_or_defer_compute_release(rel_slot, sink)?;
                                 }
                             }
                         }
@@ -3330,7 +3535,6 @@ impl MaxwellFrontExecutor {
                         )))?;
                         let mut all_ok = true;
                         let mut last_op_seq = sink.current_seq();
-                        let mut owed_lands: Vec<(GpuVAddr, u16, u8)> = Vec::new();
                         for &tw in &emits_buf {
                             if tw.address >= maxwell_compute_reg::MACRO_REGISTERS_START {
                                 self.front_qmd_current = false;
@@ -3338,17 +3542,17 @@ impl MaxwellFrontExecutor {
                                 all_ok = false;
                                 break;
                             }
-                            if tw.address != UPLOAD_DATA && !owed_lands.is_empty() {
-                                for (dst_va, slot, word) in owed_lands.drain(..) {
-                                    let _ =
-                                        sink.push_op(BackOp::LandListWord { dst_va, slot, word })?;
-                                }
+                            if tw.address != UPLOAD_DATA
+                                && !self.pending_compute_owed_lands.is_empty()
+                                && self.front_compute_i2m.active_progress().is_none()
+                            {
+                                let _ = self.flush_pending_compute_owed_lands(sink)?;
                             }
                             if tw.tagged
                                 && tw.address == UPLOAD_DATA
                                 && let Some(dst_va) = self.front_compute_i2m.next_linear_word_va()
                             {
-                                owed_lands.push((
+                                self.pending_compute_owed_lands.push((
                                     dst_va,
                                     u16::try_from(placeholder_slot(tw.value)).unwrap_or(0),
                                     u8::try_from(placeholder_word(tw.value)).unwrap_or(0),
@@ -3365,6 +3569,9 @@ impl MaxwellFrontExecutor {
                                 front_applied_mme_upload: false,
                                 turing_gob_swap: native_ampere_mode,
                             })?;
+                            // Never `break` when front QMD mirroring misses: `GPUBack` still needs
+                            // every remaining emit in `emits_buf` (including dispatches and QMD
+                            // semaphore releases).
                             if !self.apply_front_ampere_method(
                                 tw.address,
                                 tw.value,
@@ -3373,17 +3580,24 @@ impl MaxwellFrontExecutor {
                                 sink,
                             ) {
                                 all_ok = false;
-                                break;
+                            }
+                            if !self.pending_compute_owed_lands.is_empty()
+                                && self.front_compute_i2m.active_progress().is_none()
+                                && let Some(seq) = self.flush_pending_compute_owed_lands(sink)?
+                            {
+                                last_op_seq = seq;
                             }
                         }
                         emits_buf.clear();
                         self.list_emits_scratch = emits_buf;
-                        for (dst_va, slot, word) in owed_lands {
-                            last_op_seq =
-                                sink.push_op(BackOp::LandListWord { dst_va, slot, word })?;
+                        if !self.pending_compute_owed_lands.is_empty()
+                            && self.front_compute_i2m.active_progress().is_none()
+                            && let Some(seq) = self.flush_pending_compute_owed_lands(sink)?
+                        {
+                            last_op_seq = seq;
                         }
                         for rel_slot in carried_releases.drain(..) {
-                            let _ = sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                            self.push_or_defer_compute_release(rel_slot, sink)?;
                         }
                         if all_ok {
                             sink.note_qmd_diag(0);
@@ -3413,12 +3627,17 @@ impl MaxwellFrontExecutor {
                                     )
                                 } else {
                                     self.front_qmd_current = false;
+                                    self.invalidate_front_compute_state(sink);
                                     sink.note_qmd_diag(1);
                                     false
                                 };
+                                if !self.pending_compute_owed_lands.is_empty()
+                                    && self.front_compute_i2m.active_progress().is_none()
+                                {
+                                    let _ = self.flush_pending_compute_owed_lands(sink)?;
+                                }
                                 for rel_slot in carried_releases.drain(..) {
-                                    let _ =
-                                        sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                                    self.push_or_defer_compute_release(rel_slot, sink)?;
                                 }
                                 sink.finish_compute_release_tracking(op_seq, noted);
                             }
@@ -3430,6 +3649,11 @@ impl MaxwellFrontExecutor {
                                 op_seq,
                                 sink,
                             );
+                            if !self.pending_compute_owed_lands.is_empty()
+                                && (self.front_compute_i2m.active_progress().is_none() || !ok)
+                            {
+                                let _ = self.flush_pending_compute_owed_lands(sink)?;
+                            }
                             if self.list_compute_front.busy()
                                 && let Some(table) = self.list_slots.clone()
                             {
@@ -3440,9 +3664,9 @@ impl MaxwellFrontExecutor {
                                     &table,
                                     &mut self.list_releases_scratch,
                                 );
-                                for rel_slot in self.list_releases_scratch.drain(..) {
-                                    let _ =
-                                        sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                                let releases = std::mem::take(&mut self.list_releases_scratch);
+                                for rel_slot in releases {
+                                    self.push_or_defer_compute_release(rel_slot, sink)?;
                                 }
                             }
                             if may_write {
@@ -3473,6 +3697,20 @@ impl MaxwellFrontExecutor {
         {
             self.front_qmd_sched = guard.clone();
             self.front_qmd_current = true;
+        }
+        if !self.front_compute_state_valid
+            && let Some(back) = &self.back_compute_state
+            && let Some(snap) = back.take_snapshot()
+        {
+            if self.front_compute_regs.len() == snap.native_regs.len() {
+                self.front_compute_regs.copy_from_slice(&snap.native_regs);
+            }
+            let dram = self.front_compute_turing_mme.data_ram_mut();
+            if dram.len() == snap.data_ram.len() {
+                dram.copy_from_slice(&snap.data_ram);
+            }
+            self.front_compute_i2m = snap.upload;
+            self.front_compute_state_valid = true;
         }
     }
 
@@ -3626,6 +3864,7 @@ impl MaxwellFrontExecutor {
             emitted.clear();
             self.front_compute_macro_emitted = emitted;
             self.front_qmd_current = false;
+            self.invalidate_front_compute_state(sink);
             sink.note_qmd_diag(1);
             return false;
         }
@@ -3634,13 +3873,15 @@ impl MaxwellFrontExecutor {
         for &item in &emitted {
             if item.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
                 self.front_qmd_current = false;
+                self.invalidate_front_compute_state(sink);
                 sink.note_qmd_diag(4);
                 all_ok = false;
                 break;
             }
+            // Keep mirroring remaining emits into `front_compute_regs` / `front_compute_i2m`
+            // even after a QMD tracking miss so subsequent carried macros never see stale state.
             if !self.apply_front_ampere_method(item.method, item.arg, true, op_seq, sink) {
                 all_ok = false;
-                break;
             }
         }
         emitted.clear();
@@ -3657,6 +3898,69 @@ impl MaxwellFrontExecutor {
             .get(usize::from(method))
             .copied()
             .unwrap_or(0)
+    }
+
+    fn flush_pending_compute_owed_lands(
+        &mut self,
+        sink: &mut dyn BackOpSink,
+    ) -> Result<Option<u64>, GpuExecError> {
+        if self.pending_compute_owed_lands.is_empty()
+            && self.pending_compute_owed_releases.is_empty()
+        {
+            return Ok(None);
+        }
+        let mut last_seq = None;
+        let mut pending: Option<(GpuVAddr, u16, u8, u8)> = None;
+        for (dst_va, slot, word) in self.pending_compute_owed_lands.drain(..) {
+            if let Some((cur_va, cur_slot, cur_first, cur_count)) = pending {
+                let next_word = cur_first.saturating_add(cur_count);
+                let next_va = cur_va
+                    .get()
+                    .saturating_add(u64::from(cur_count).saturating_mul(4));
+                if slot == cur_slot && word == next_word && dst_va.get() == next_va && next_word < 3
+                {
+                    pending = Some((cur_va, cur_slot, cur_first, cur_count.saturating_add(1)));
+                    continue;
+                }
+                last_seq = Some(sink.push_op(BackOp::LandListWords {
+                    dst_va: cur_va,
+                    slot: cur_slot,
+                    first_word: cur_first,
+                    count: cur_count,
+                })?);
+            }
+            pending = Some((dst_va, slot, word, 1));
+        }
+        if let Some((cur_va, cur_slot, cur_first, cur_count)) = pending {
+            last_seq = Some(sink.push_op(BackOp::LandListWords {
+                dst_va: cur_va,
+                slot: cur_slot,
+                first_word: cur_first,
+                count: cur_count,
+            })?);
+        }
+        for slot in self.pending_compute_owed_releases.drain(..) {
+            let _ = sink.push_op(BackOp::ReleaseListSlot { slot })?;
+        }
+        Ok(last_seq)
+    }
+
+    fn push_or_defer_compute_release(
+        &mut self,
+        rel_slot: u16,
+        sink: &mut dyn BackOpSink,
+    ) -> Result<(), GpuExecError> {
+        if self
+            .pending_compute_owed_lands
+            .iter()
+            .any(|&(_, slot, _)| slot == rel_slot)
+        {
+            self.pending_compute_owed_releases.push(rel_slot);
+            Ok(())
+        } else {
+            let _ = sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+            Ok(())
+        }
     }
 
     /// Mirrors one non-macro Ampere Compute (`0xC7C0`) method on `GPUFront` (register file, I2M
@@ -3877,6 +4181,7 @@ pub struct MaxwellBackExecutor {
     timing_enabled: bool,
     queued_mode: bool,
     list_slots: Option<Arc<ListSlotTable>>,
+    back_compute_state: Option<Arc<SharedFrontComputeState>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled untagged boxes keep allocated Vec capacities across channels"
@@ -3918,10 +4223,25 @@ impl MaxwellBackExecutor {
             timing_enabled: true,
             queued_mode,
             list_slots: None,
+            back_compute_state: None,
             free_draw_states: Vec::new(),
             free_draw_deltas: Vec::new(),
             free_cbuf_batches: Vec::new(),
         })
+    }
+
+    /// Attaches the per-channel `SharedFrontComputeState` used to resync `GPUFront` after an
+    /// invalidation.
+    pub fn set_back_compute_state(&mut self, state: Arc<SharedFrontComputeState>) {
+        self.back_compute_state = Some(state);
+    }
+
+    fn publish_compute_state_if_needed(&self) {
+        if let Some(shared) = &self.back_compute_state
+            && shared.needs_resync()
+        {
+            shared.publish(self.maxwell_compute.front_compute_snapshot());
+        }
     }
 
     /// What the last [`BackOp::RenderCondition`] said.
@@ -3944,9 +4264,7 @@ impl MaxwellBackExecutor {
         payload: u32,
         byte_len: ByteLen,
     ) -> Result<(), GpuExecError> {
-        write_semaphore_release(bus, addr, payload, byte_len)?;
-        self.waiters.landed(addr, payload);
-        Ok(())
+        release_semaphore_on_bus(bus, addr, payload, byte_len, &self.waiters)
     }
 
     /// Writes a report of the 3D engine and meets the acquires that wait for its value.
@@ -4065,9 +4383,11 @@ impl MaxwellBackExecutor {
         sink_2d: Option<&mut dyn Fermi2dBlitSink>,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
+        bus.note_exec_op_tag("");
         match op {
             BackOp::InlineCbufBatch(batch) => {
                 self.last_op_tag = "3d_cbuf_update";
+                bus.note_exec_op_tag("cbuf");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res = flush_cbuf_batch_to_bus(&batch, bus, sink_3d);
                 if let Some(t0) = t {
@@ -4084,7 +4404,9 @@ impl MaxwellBackExecutor {
                     BackDrawKind::Arrays { .. } => "3d_draw_arrays",
                     BackDrawKind::Indexed { .. } => "3d_draw_indexed",
                 };
+                bus.note_exec_op_tag("draw");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
+                let t_dapp = t_3o;
                 stats.draw_bases = stats.draw_bases.saturating_add(1);
                 let build_res = match base.kind {
                     BackDrawKind::Arrays {
@@ -4121,6 +4443,11 @@ impl MaxwellBackExecutor {
                             });
                         }
                         self.recycle_draw_state_box(base.state);
+                        if let Some(t) = t_dapp {
+                            stats.back_dapp_ns = stats.back_dapp_ns.saturating_add(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                        }
                         let done = if base.conditional && !self.render_condition {
                             stats.draws_culled = stats.draws_culled.saturating_add(1);
                             return Ok(());
@@ -4142,6 +4469,11 @@ impl MaxwellBackExecutor {
                     Err(err) => {
                         self.cached_draw_snap = None;
                         self.recycle_draw_state_box(base.state);
+                        if let Some(t) = t_dapp {
+                            stats.back_dapp_ns = stats.back_dapp_ns.saturating_add(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                        }
                         count_or_skip(Err(err), sink_3d, &mut stats.draws_3d)
                     }
                 };
@@ -4158,7 +4490,9 @@ impl MaxwellBackExecutor {
                     BackDrawKind::Arrays { .. } => "3d_draw_arrays",
                     BackDrawKind::Indexed { .. } => "3d_draw_indexed",
                 };
+                bus.note_exec_op_tag("draw");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
+                let t_dapp = t_3o;
                 let Some(ref mut cached) = self.cached_draw_snap else {
                     self.recycle_draw_delta_box(delta);
                     stats.draw_delta_missing_base_errors =
@@ -4247,6 +4581,11 @@ impl MaxwellBackExecutor {
                     }
                 }
                 stats.draw_deltas = stats.draw_deltas.saturating_add(1);
+                if let Some(t) = t_dapp {
+                    stats.back_dapp_ns = stats
+                        .back_dapp_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
                 if delta.conditional && !self.render_condition {
                     self.recycle_draw_delta_box(delta);
                     stats.draws_culled = stats.draws_culled.saturating_add(1);
@@ -4268,6 +4607,7 @@ impl MaxwellBackExecutor {
 
             BackOp::RenderCondition { addr, test } => {
                 self.last_op_tag = "3d_render_condition";
+                bus.note_exec_op_tag("rc");
                 let t_rc = self.timing_enabled.then(std::time::Instant::now);
                 let mut reports = [0_u8; RENDER_REPORT_BYTES];
                 if let Some(read) = reports.get_mut(..test.byte_len()) {
@@ -4285,6 +4625,7 @@ impl MaxwellBackExecutor {
 
             BackOp::ClearSurface { clear, conditional } => {
                 self.last_op_tag = "3d_clear";
+                bus.note_exec_op_tag("clear");
                 if conditional && !self.render_condition {
                     stats.draws_culled = stats.draws_culled.saturating_add(1);
                     return Ok(());
@@ -4305,16 +4646,22 @@ impl MaxwellBackExecutor {
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 let res = sink_3d.barrier(method);
                 if let Some(t) = t_3o {
-                    stats.m3d_op_ns = stats
-                        .m3d_op_ns
-                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(ns);
+                    stats.back_sem_ns = stats.back_sem_ns.saturating_add(ns);
                 }
                 res
             }
 
             BackOp::SyncpointIncrement { id } => {
                 self.last_op_tag = "3d_syncpoint";
+                let t_sem = self.timing_enabled.then(std::time::Instant::now);
                 bus.increment_syncpoint(id)?;
+                if let Some(t) = t_sem {
+                    stats.back_sem_ns = stats
+                        .back_sem_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
                 stats.syncpoint_increments = stats.syncpoint_increments.saturating_add(1);
                 Ok(())
             }
@@ -4325,13 +4672,14 @@ impl MaxwellBackExecutor {
                 byte_len,
             } => {
                 self.last_op_tag = "puller_semaphore_release";
+                bus.note_exec_op_tag("sem_rel");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res =
                     self.release_semaphore(bus, addr, payload, ByteLen::new(u64::from(byte_len)));
                 if let Some(t0) = t {
-                    stats.dma_i2m_ns = stats
-                        .dma_i2m_ns
-                        .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.dma_i2m_ns = stats.dma_i2m_ns.saturating_add(ns);
+                    stats.back_sem_ns = stats.back_sem_ns.saturating_add(ns);
                 }
                 res?;
                 stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
@@ -4344,6 +4692,7 @@ impl MaxwellBackExecutor {
                 byte_len,
             } => {
                 self.last_op_tag = "3d_semaphore_report";
+                bus.note_exec_op_tag("sem_rel");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 let report = Maxwell3dReportWrite {
                     value: Maxwell3dReportValue::Known(payload),
@@ -4352,9 +4701,9 @@ impl MaxwellBackExecutor {
                 };
                 let res = self.write_report(&report, sink_3d, bus);
                 if let Some(t) = t_3o {
-                    stats.m3d_op_ns = stats
-                        .m3d_op_ns
-                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(ns);
+                    stats.back_rep_ns = stats.back_rep_ns.saturating_add(ns);
                 }
                 res?;
                 stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
@@ -4363,13 +4712,20 @@ impl MaxwellBackExecutor {
 
             BackOp::ZPassCounter { channel, op } => {
                 self.last_op_tag = "3d_zpass_counter";
-                match op {
+                let t_rep = self.timing_enabled.then(std::time::Instant::now);
+                let res = match op {
                     Maxwell3dZPassCounterOp::Enable(enabled) => {
                         self.zpass_counter = enabled.then_some(channel);
                         Ok(())
                     }
                     Maxwell3dZPassCounterOp::Clear => sink_3d.clear_zpass_counter(channel),
+                };
+                if let Some(t) = t_rep {
+                    stats.back_rep_ns = stats
+                        .back_rep_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
+                res
             }
 
             BackOp::CounterReport {
@@ -4379,6 +4735,7 @@ impl MaxwellBackExecutor {
                 byte_len,
             } => {
                 self.last_op_tag = "3d_counter_report";
+                bus.note_exec_op_tag("report");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 let value = match counter {
                     Maxwell3dCounter::ZPassPixelCount => Maxwell3dReportValue::ZPass(channel),
@@ -4397,20 +4754,22 @@ impl MaxwellBackExecutor {
                 let done = self.write_report(&report, sink_3d, bus);
                 let res = count_or_skip(done, sink_3d, &mut stats.semaphore_releases);
                 if let Some(t) = t_3o {
-                    stats.m3d_op_ns = stats
-                        .m3d_op_ns
-                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(ns);
+                    stats.back_rep_ns = stats.back_rep_ns.saturating_add(ns);
                 }
                 res
             }
 
             BackOp::SemaphoreReportAcquire { addr, payload } => {
                 self.last_op_tag = "3d_semaphore_report";
+                bus.note_exec_op_tag("sem_acq");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
                 let res = evaluate_semaphore_acquire(bus, addr, payload, SemaphoreAcquireOp::Equal)
                     .and_then(|met| {
                         if met {
+                            sink_3d.on_cpu_memory_sync();
                             Ok(())
                         } else {
                             Err(GpuExecError::UnsupportedOp {
@@ -4419,11 +4778,22 @@ impl MaxwellBackExecutor {
                         }
                     });
                 if let Some(t) = t_3o {
-                    stats.m3d_op_ns = stats
-                        .m3d_op_ns
-                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(ns);
+                    stats.back_sem_ns = stats.back_sem_ns.saturating_add(ns);
                 }
                 res
+            }
+
+            BackOp::CpuMemorySync => {
+                let t_sem = self.timing_enabled.then(std::time::Instant::now);
+                sink_3d.on_cpu_memory_sync();
+                if let Some(t) = t_sem {
+                    stats.back_sem_ns = stats
+                        .back_sem_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
+                Ok(())
             }
 
             BackOp::I2mUpload {
@@ -4431,6 +4801,7 @@ impl MaxwellBackExecutor {
                 turing_gob_swap,
             } => {
                 self.last_op_tag = "puller_i2m_upload";
+                bus.note_exec_op_tag("dma");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res = execute_i2m_upload_on_bus(
                     &upload,
@@ -4444,6 +4815,9 @@ impl MaxwellBackExecutor {
                         .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
                 res?;
+                if self.timing_enabled {
+                    notify_i2m_upload_phys(&upload, bus, sink_3d);
+                }
                 stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
                 Ok(())
             }
@@ -4453,6 +4827,7 @@ impl MaxwellBackExecutor {
                 turing_gob_swap,
             } => {
                 self.last_op_tag = "dma_copy";
+                bus.note_exec_op_tag("dma");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res = self.execute_dma_copy(&copy, turing_gob_swap, bus, stats);
                 if let Some(t0) = t {
@@ -4470,6 +4845,7 @@ impl MaxwellBackExecutor {
                 turing_gob_swap,
             } => {
                 self.last_op_tag = "dma_clear";
+                bus.note_exec_op_tag("dma");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res = self.execute_dma_clear(&clear, turing_gob_swap, bus, stats);
                 if let Some(t0) = t {
@@ -4484,6 +4860,7 @@ impl MaxwellBackExecutor {
 
             BackOp::DmaQueryReport(report) => {
                 self.last_op_tag = "dma_query_report";
+                bus.note_exec_op_tag("report");
                 let t = self.timing_enabled.then(std::time::Instant::now);
                 let res = self.release_semaphore(bus, report.addr, report.payload, report.byte_len);
                 if let Some(t0) = t {
@@ -4502,6 +4879,7 @@ impl MaxwellBackExecutor {
                 dispatch,
                 turing_gob_swap,
             } => {
+                bus.note_exec_op_tag("2d");
                 if let Some(blit) = self.fermi_2d.call_method(pos, channel, dispatch)? {
                     let t_2d = self.timing_enabled.then(std::time::Instant::now);
                     if let Some(sink_2d) = sink_2d {
@@ -4544,6 +4922,7 @@ impl MaxwellBackExecutor {
                 turing_gob_swap,
             } => {
                 self.last_op_tag = "compute_method";
+                bus.note_exec_op_tag("compute");
                 if let Some(upload) = self
                     .maxwell_compute
                     .call_upload_method(dispatch, DEFAULT_MAX_INLINE_UPLOAD_BYTES)?
@@ -4556,6 +4935,9 @@ impl MaxwellBackExecutor {
                             self.limits.max_surface_bytes,
                             turing_gob_swap,
                         )?;
+                        if self.timing_enabled {
+                            notify_i2m_upload_phys(&upload, bus, sink_3d);
+                        }
                         stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
                         if let Some(t) = t_cp {
                             stats.mcomp_ns = stats.mcomp_ns.saturating_add(
@@ -4588,6 +4970,7 @@ impl MaxwellBackExecutor {
                                     );
                                 }
                             }
+                            self.publish_compute_state_if_needed();
                             Ok(())
                         }
                         Err(err) => {
@@ -4601,12 +4984,16 @@ impl MaxwellBackExecutor {
                                     .queued_compute_macro_mme_upload_errors
                                     .saturating_add(1);
                             }
+                            self.publish_compute_state_if_needed();
                             Err(err)
                         }
                     }
                 } else {
-                    self.maxwell_compute
-                        .call_method_with_front_upload(dispatch, front_applied_mme_upload)
+                    let res = self
+                        .maxwell_compute
+                        .call_method_with_front_upload(dispatch, front_applied_mme_upload);
+                    self.publish_compute_state_if_needed();
+                    res
                 }
             }
 
@@ -4617,47 +5004,66 @@ impl MaxwellBackExecutor {
                 gpu_va,
             } => {
                 self.last_op_tag = "list_snapshot";
+                bus.note_exec_op_tag("list");
+                let t_list = self.timing_enabled.then(std::time::Instant::now);
                 if let Some(ref table) = self.list_slots {
                     table.set_draw_words(u32::from(slot), draw_words);
                 }
-                sink_3d.snapshot_list_words(u32::from(slot), gpu_va, count, draw_words, bus)
+                let res =
+                    sink_3d.snapshot_list_words(u32::from(slot), gpu_va, count, draw_words, bus);
+                if let Some(t) = t_list {
+                    stats.back_list_ns = stats
+                        .back_list_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
+                res
             }
 
             BackOp::ReleaseListSlot { slot } => {
                 self.last_op_tag = "list_release";
+                let t_list = self.timing_enabled.then(std::time::Instant::now);
                 if let Some(ref table) = self.list_slots {
                     table.back_drop(u32::from(slot));
+                }
+                if let Some(t) = t_list {
+                    stats.back_list_ns = stats
+                        .back_list_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
                 Ok(())
             }
 
-            BackOp::LandListWord { dst_va, slot, word } => {
-                self.last_op_tag = "list_land_word";
-                sink_3d.land_list_word(dst_va, u32::from(slot), word, bus)
+            BackOp::LandListWords {
+                dst_va,
+                slot,
+                first_word,
+                count,
+            } => {
+                self.last_op_tag = "list_land_words";
+                bus.note_exec_op_tag("list");
+                let t_list = self.timing_enabled.then(std::time::Instant::now);
+                let res = sink_3d.land_list_words(dst_va, u32::from(slot), first_word, count, bus);
+                if let Some(t) = t_list {
+                    stats.back_list_ns = stats
+                        .back_list_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
+                res
             }
 
             BackOp::PatchComputeListState(patches) => {
                 self.last_op_tag = "list_patch_compute";
+                let t_list = self.timing_enabled.then(std::time::Instant::now);
                 self.maxwell_compute.patch_list_state(&patches);
+                self.publish_compute_state_if_needed();
+                if let Some(t) = t_list {
+                    stats.back_list_ns = stats
+                        .back_list_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
                 Ok(())
             }
         }
-    }
-
-    fn check_surface_cap(&self, bytes: u64) -> Result<usize, GpuExecError> {
-        let len = usize::try_from(bytes).map_err(|_| GpuExecError::LimitExceeded {
-            field: "max_surface_bytes",
-            actual: usize::MAX,
-            limit: self.limits.max_surface_bytes,
-        })?;
-        if len > self.limits.max_surface_bytes {
-            return Err(GpuExecError::LimitExceeded {
-                field: "max_surface_bytes",
-                actual: len,
-                limit: self.limits.max_surface_bytes,
-            });
-        }
-        Ok(len)
     }
 }
 
@@ -5153,6 +5559,475 @@ pub(super) fn execute_i2m_upload_on_bus(
     }
 }
 
+fn notify_i2m_upload_phys(
+    upload: &I2mUploadOp,
+    bus: &dyn GpuMemoryBus,
+    sink_3d: &mut dyn Maxwell3dDrawSink,
+) {
+    let mut phys = Vec::new();
+    match upload.layout {
+        I2mLayout::Linear {
+            pitch,
+            line_length,
+            line_count,
+        } => {
+            if line_length == 0 || line_count == 0 {
+                return;
+            }
+            if pitch == line_length {
+                let total = u64::from(line_length).saturating_mul(u64::from(line_count));
+                if total > 0
+                    && bus
+                        .resolve_gpu_physical_ranges(upload.dst_va, ByteLen::new(total), &mut phys)
+                        .is_ok()
+                    && !phys.is_empty()
+                {
+                    sink_3d.notify_i2m_writes(&phys);
+                }
+            } else {
+                let mut line_phys = Vec::new();
+                for line in 0..line_count {
+                    let Some(dst_off) = u64::from(line).checked_mul(u64::from(pitch)) else {
+                        break;
+                    };
+                    let Some(dst_va) = upload.dst_va.get().checked_add(dst_off) else {
+                        break;
+                    };
+                    line_phys.clear();
+                    if bus
+                        .resolve_gpu_physical_ranges(
+                            GpuVAddr::new(dst_va),
+                            ByteLen::new(u64::from(line_length)),
+                            &mut line_phys,
+                        )
+                        .is_ok()
+                    {
+                        phys.extend_from_slice(&line_phys);
+                    }
+                }
+                if !phys.is_empty() {
+                    sink_3d.notify_i2m_writes(&phys);
+                }
+            }
+        }
+        I2mLayout::BlockLinear {
+            block_size,
+            width,
+            height,
+            depth,
+            ..
+        } => {
+            if let Ok(footprint) = block_linear_footprint_bytes(
+                width,
+                height,
+                depth,
+                block_size.height_log2,
+                block_size.depth_log2,
+            ) && footprint.get() > 0
+                && bus
+                    .resolve_gpu_physical_ranges(upload.dst_va, footprint, &mut phys)
+                    .is_ok()
+                && !phys.is_empty()
+            {
+                sink_3d.notify_i2m_writes(&phys);
+            }
+        }
+    }
+}
+
+/// Writes a semaphore release to `bus` and wakes any acquires waiting for its value.
+pub fn release_semaphore_on_bus(
+    bus: &mut dyn GpuMemoryBus,
+    addr: GpuVAddr,
+    payload: u32,
+    byte_len: ByteLen,
+    waiters: &AcquireWaiters,
+) -> Result<(), GpuExecError> {
+    write_semaphore_release(bus, addr, payload, byte_len)?;
+    waiters.landed(addr, payload);
+    Ok(())
+}
+
+fn check_dma_surface_cap(bytes: u64, max_surface_bytes: usize) -> Result<usize, GpuExecError> {
+    let len = usize::try_from(bytes).map_err(|_| GpuExecError::LimitExceeded {
+        field: "max_surface_bytes",
+        actual: usize::MAX,
+        limit: max_surface_bytes,
+    })?;
+    if len > max_surface_bytes {
+        return Err(GpuExecError::LimitExceeded {
+            field: "max_surface_bytes",
+            actual: len,
+            limit: max_surface_bytes,
+        });
+    }
+    Ok(len)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "DMA operand read helper carries layout geometry and row dimensions"
+)]
+fn read_dma_operand_on_bus(
+    bus: &mut dyn GpuMemoryBus,
+    stats: &mut SubmitStats,
+    max_surface_bytes: usize,
+    va: GpuVAddr,
+    layout: DmaOperandLayout,
+    elem_bpp: u32,
+    row_bytes: u32,
+    line_count: u32,
+    turing_gob_swap: bool,
+    dst_tight: &mut [u8],
+) -> Result<(), GpuExecError> {
+    match layout {
+        DmaOperandLayout::Linear1D => dma_read(bus, stats, va, dst_tight),
+        DmaOperandLayout::Pitch2D { pitch } => {
+            let row_len = usize::try_from(row_bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
+            for line in 0..line_count {
+                let row_va = offset_signed_va(va, pitch, line)?;
+                let dst_off = usize::try_from(line)
+                    .ok()
+                    .and_then(|l| l.checked_mul(row_len))
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight offset overflow"))?;
+                let dst_end = dst_off
+                    .checked_add(row_len)
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight end overflow"))?;
+                let slice = dst_tight
+                    .get_mut(dst_off..dst_end)
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
+                dma_read(bus, stats, row_va, slice)?;
+            }
+            Ok(())
+        }
+        DmaOperandLayout::BlockLinear {
+            block_size,
+            width,
+            height,
+            depth,
+            layer,
+            origin_x,
+            origin_y,
+        } => {
+            let width_bytes = width
+                .checked_mul(elem_bpp)
+                .ok_or(GpuExecError::InvalidSurface("BL width_bytes overflow"))?;
+            let origin_x_bytes = u32::from(origin_x)
+                .checked_mul(elem_bpp)
+                .ok_or(GpuExecError::InvalidSurface("BL origin_x_bytes overflow"))?;
+            let footprint = block_linear_footprint_bytes(
+                width_bytes,
+                height,
+                depth,
+                block_size.height_log2,
+                block_size.depth_log2,
+            )?;
+            let surf_len = check_dma_surface_cap(footprint.get(), max_surface_bytes)?;
+            let mut tiled = vec![0u8; surf_len];
+            dma_read(bus, stats, va, &mut tiled)?;
+            unswizzle_subrect_with_gob_swap(
+                dst_tight,
+                &tiled,
+                BlockLinearSubrect {
+                    surface: BlockLinearSurfaceDesc {
+                        width_bytes,
+                        height,
+                        depth,
+                        block_height_log2: block_size.height_log2,
+                        block_depth_log2: block_size.depth_log2,
+                    },
+                    origin_x_bytes,
+                    origin_y: u32::from(origin_y),
+                    origin_z: layer,
+                    extent_x_bytes: row_bytes,
+                    num_lines: line_count,
+                    pitch_linear: row_bytes,
+                    reverse_linear_rows: false,
+                },
+                turing_gob_swap,
+            )
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "DMA operand write helper carries layout geometry and row dimensions"
+)]
+fn write_dma_operand_on_bus(
+    bus: &mut dyn GpuMemoryBus,
+    stats: &mut SubmitStats,
+    max_surface_bytes: usize,
+    va: GpuVAddr,
+    layout: DmaOperandLayout,
+    elem_bpp: u32,
+    row_bytes: u32,
+    line_count: u32,
+    turing_gob_swap: bool,
+    src_tight: &[u8],
+) -> Result<(), GpuExecError> {
+    match layout {
+        DmaOperandLayout::Linear1D => dma_write(bus, stats, va, src_tight),
+        DmaOperandLayout::Pitch2D { pitch } => {
+            let row_len = usize::try_from(row_bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
+            for line in 0..line_count {
+                let row_va = offset_signed_va(va, pitch, line)?;
+                let src_off = usize::try_from(line)
+                    .ok()
+                    .and_then(|l| l.checked_mul(row_len))
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight offset overflow"))?;
+                let src_end = src_off
+                    .checked_add(row_len)
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight end overflow"))?;
+                let slice = src_tight
+                    .get(src_off..src_end)
+                    .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
+                dma_write(bus, stats, row_va, slice)?;
+            }
+            Ok(())
+        }
+        DmaOperandLayout::BlockLinear {
+            block_size,
+            width,
+            height,
+            depth,
+            layer,
+            origin_x,
+            origin_y,
+        } => {
+            let width_bytes = width
+                .checked_mul(elem_bpp)
+                .ok_or(GpuExecError::InvalidSurface("BL width_bytes overflow"))?;
+            let origin_x_bytes = u32::from(origin_x)
+                .checked_mul(elem_bpp)
+                .ok_or(GpuExecError::InvalidSurface("BL origin_x_bytes overflow"))?;
+            let footprint = block_linear_footprint_bytes(
+                width_bytes,
+                height,
+                depth,
+                block_size.height_log2,
+                block_size.depth_log2,
+            )?;
+            let surf_len = check_dma_surface_cap(footprint.get(), max_surface_bytes)?;
+            let mut tiled = vec![0u8; surf_len];
+            dma_read(bus, stats, va, &mut tiled)?;
+            swizzle_subrect_with_gob_swap(
+                &mut tiled,
+                src_tight,
+                BlockLinearSubrect {
+                    surface: BlockLinearSurfaceDesc {
+                        width_bytes,
+                        height,
+                        depth,
+                        block_height_log2: block_size.height_log2,
+                        block_depth_log2: block_size.depth_log2,
+                    },
+                    origin_x_bytes,
+                    origin_y: u32::from(origin_y),
+                    origin_z: layer,
+                    extent_x_bytes: row_bytes,
+                    num_lines: line_count,
+                    pitch_linear: row_bytes,
+                    reverse_linear_rows: false,
+                },
+                turing_gob_swap,
+            )?;
+            dma_write(bus, stats, va, &tiled)
+        }
+    }
+}
+
+/// Executes a Maxwell DMA copy operation directly against `bus`.
+pub fn execute_dma_copy_on_bus(
+    copy: &DmaCopyOp,
+    turing_gob_swap: bool,
+    max_surface_bytes: usize,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    let mut stats = SubmitStats::default();
+    execute_dma_copy_inner(copy, turing_gob_swap, max_surface_bytes, bus, &mut stats)
+}
+
+fn execute_dma_copy_inner(
+    copy: &DmaCopyOp,
+    turing_gob_swap: bool,
+    max_surface_bytes: usize,
+    bus: &mut dyn GpuMemoryBus,
+    stats: &mut SubmitStats,
+) -> Result<(), GpuExecError> {
+    let (src_bpp, dst_bpp) = match copy.remap {
+        Some(remap) => {
+            let comp = u32::from(remap.control.component_size_bytes);
+            (
+                comp.wrapping_mul(u32::from(remap.control.src_component_count)),
+                comp.wrapping_mul(u32::from(remap.control.dst_component_count)),
+            )
+        }
+        None => (1u32, 1u32),
+    };
+
+    let src_row_bytes = copy
+        .line_length_in
+        .checked_mul(src_bpp)
+        .ok_or(GpuExecError::InvalidSurface("DMA src row bytes overflow"))?;
+    let dst_row_bytes = copy
+        .line_length_in
+        .checked_mul(dst_bpp)
+        .ok_or(GpuExecError::InvalidSurface("DMA dst row bytes overflow"))?;
+
+    let src_total = u64::from(src_row_bytes)
+        .checked_mul(u64::from(copy.line_count))
+        .ok_or(GpuExecError::InvalidSurface("DMA src linear size overflow"))?;
+    let dst_total = u64::from(dst_row_bytes)
+        .checked_mul(u64::from(copy.line_count))
+        .ok_or(GpuExecError::InvalidSurface("DMA dst linear size overflow"))?;
+
+    let src_lin_len = check_dma_surface_cap(src_total, max_surface_bytes)?;
+    let dst_lin_len = check_dma_surface_cap(dst_total, max_surface_bytes)?;
+
+    let mut src_linear = vec![0u8; src_lin_len];
+    read_dma_operand_on_bus(
+        bus,
+        stats,
+        max_surface_bytes,
+        copy.src_va,
+        copy.src_layout,
+        src_bpp,
+        src_row_bytes,
+        copy.line_count,
+        turing_gob_swap,
+        &mut src_linear,
+    )?;
+
+    let dst_linear = if let Some(remap) = copy.remap {
+        let needs_dst_read = remap
+            .control
+            .dst_components
+            .iter()
+            .take(usize::from(remap.control.dst_component_count))
+            .any(|&sw| sw == DmaRemapSwizzle::NoWrite);
+        let mut out = vec![0u8; dst_lin_len];
+        if needs_dst_read {
+            read_dma_operand_on_bus(
+                bus,
+                stats,
+                max_surface_bytes,
+                copy.dst_va,
+                copy.dst_layout,
+                dst_bpp,
+                dst_row_bytes,
+                copy.line_count,
+                turing_gob_swap,
+                &mut out,
+            )?;
+        }
+        apply_dma_remap(
+            &src_linear,
+            &mut out,
+            copy.line_length_in,
+            copy.line_count,
+            remap,
+        )?;
+        out
+    } else {
+        src_linear
+    };
+
+    write_dma_operand_on_bus(
+        bus,
+        stats,
+        max_surface_bytes,
+        copy.dst_va,
+        copy.dst_layout,
+        dst_bpp,
+        dst_row_bytes,
+        copy.line_count,
+        turing_gob_swap,
+        &dst_linear,
+    )
+}
+
+/// Executes a Maxwell DMA constant-fill clear operation directly against `bus`.
+pub fn execute_dma_clear_on_bus(
+    clear: &DmaClearOp,
+    turing_gob_swap: bool,
+    max_surface_bytes: usize,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    let mut stats = SubmitStats::default();
+    execute_dma_clear_inner(clear, turing_gob_swap, max_surface_bytes, bus, &mut stats)
+}
+
+fn execute_dma_clear_inner(
+    clear: &DmaClearOp,
+    turing_gob_swap: bool,
+    max_surface_bytes: usize,
+    bus: &mut dyn GpuMemoryBus,
+    stats: &mut SubmitStats,
+) -> Result<(), GpuExecError> {
+    let comp = u32::from(clear.remap.component_size_bytes);
+    let dst_bpp = comp.wrapping_mul(u32::from(clear.remap.dst_component_count));
+    let dst_row_bytes = clear
+        .line_length_in
+        .checked_mul(dst_bpp)
+        .ok_or(GpuExecError::InvalidSurface("DMA clear row bytes overflow"))?;
+    let dst_total = u64::from(dst_row_bytes)
+        .checked_mul(u64::from(clear.line_count))
+        .ok_or(GpuExecError::InvalidSurface(
+            "DMA clear total size overflow",
+        ))?;
+    let dst_lin_len = check_dma_surface_cap(dst_total, max_surface_bytes)?;
+
+    let needs_dst_read = clear
+        .remap
+        .dst_components
+        .iter()
+        .take(usize::from(clear.remap.dst_component_count))
+        .any(|&sw| sw == DmaRemapSwizzle::NoWrite);
+    let mut dst_linear = vec![0u8; dst_lin_len];
+    if needs_dst_read {
+        read_dma_operand_on_bus(
+            bus,
+            stats,
+            max_surface_bytes,
+            clear.dst_va,
+            clear.dst_layout,
+            dst_bpp,
+            dst_row_bytes,
+            clear.line_count,
+            turing_gob_swap,
+            &mut dst_linear,
+        )?;
+    }
+
+    let payload = DmaRemapPayload {
+        control: clear.remap,
+        const_a: clear.const_a,
+        const_b: clear.const_b,
+    };
+    apply_dma_clear(
+        &mut dst_linear,
+        clear.line_length_in,
+        clear.line_count,
+        payload,
+    )?;
+
+    write_dma_operand_on_bus(
+        bus,
+        stats,
+        max_surface_bytes,
+        clear.dst_va,
+        clear.dst_layout,
+        dst_bpp,
+        dst_row_bytes,
+        clear.line_count,
+        turing_gob_swap,
+        &dst_linear,
+    )
+}
+
 impl MaxwellBackExecutor {
     fn execute_dma_copy(
         &self,
@@ -5161,92 +6036,12 @@ impl MaxwellBackExecutor {
         bus: &mut dyn GpuMemoryBus,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
-        let (src_bpp, dst_bpp) = match copy.remap {
-            Some(remap) => {
-                let comp = u32::from(remap.control.component_size_bytes);
-                (
-                    comp.wrapping_mul(u32::from(remap.control.src_component_count)),
-                    comp.wrapping_mul(u32::from(remap.control.dst_component_count)),
-                )
-            }
-            None => (1u32, 1u32),
-        };
-
-        let src_row_bytes = copy
-            .line_length_in
-            .checked_mul(src_bpp)
-            .ok_or(GpuExecError::InvalidSurface("DMA src row bytes overflow"))?;
-        let dst_row_bytes = copy
-            .line_length_in
-            .checked_mul(dst_bpp)
-            .ok_or(GpuExecError::InvalidSurface("DMA dst row bytes overflow"))?;
-
-        let src_total = u64::from(src_row_bytes)
-            .checked_mul(u64::from(copy.line_count))
-            .ok_or(GpuExecError::InvalidSurface("DMA src linear size overflow"))?;
-        let dst_total = u64::from(dst_row_bytes)
-            .checked_mul(u64::from(copy.line_count))
-            .ok_or(GpuExecError::InvalidSurface("DMA dst linear size overflow"))?;
-
-        let src_lin_len = self.check_surface_cap(src_total)?;
-        let dst_lin_len = self.check_surface_cap(dst_total)?;
-
-        let mut src_linear = vec![0u8; src_lin_len];
-        self.read_dma_operand(
+        execute_dma_copy_inner(
+            copy,
+            turing_gob_swap,
+            self.limits.max_surface_bytes,
             bus,
             stats,
-            copy.src_va,
-            copy.src_layout,
-            src_bpp,
-            src_row_bytes,
-            copy.line_count,
-            turing_gob_swap,
-            &mut src_linear,
-        )?;
-
-        let dst_linear = if let Some(remap) = copy.remap {
-            let needs_dst_read = remap
-                .control
-                .dst_components
-                .iter()
-                .take(usize::from(remap.control.dst_component_count))
-                .any(|&sw| sw == DmaRemapSwizzle::NoWrite);
-            let mut out = vec![0u8; dst_lin_len];
-            if needs_dst_read {
-                self.read_dma_operand(
-                    bus,
-                    stats,
-                    copy.dst_va,
-                    copy.dst_layout,
-                    dst_bpp,
-                    dst_row_bytes,
-                    copy.line_count,
-                    turing_gob_swap,
-                    &mut out,
-                )?;
-            }
-            apply_dma_remap(
-                &src_linear,
-                &mut out,
-                copy.line_length_in,
-                copy.line_count,
-                remap,
-            )?;
-            out
-        } else {
-            src_linear
-        };
-
-        self.write_dma_operand(
-            bus,
-            stats,
-            copy.dst_va,
-            copy.dst_layout,
-            dst_bpp,
-            dst_row_bytes,
-            copy.line_count,
-            turing_gob_swap,
-            &dst_linear,
         )
     }
 
@@ -5257,238 +6052,13 @@ impl MaxwellBackExecutor {
         bus: &mut dyn GpuMemoryBus,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
-        let comp = u32::from(clear.remap.component_size_bytes);
-        let dst_bpp = comp.wrapping_mul(u32::from(clear.remap.dst_component_count));
-        let dst_row_bytes = clear
-            .line_length_in
-            .checked_mul(dst_bpp)
-            .ok_or(GpuExecError::InvalidSurface("DMA clear row bytes overflow"))?;
-        let dst_total = u64::from(dst_row_bytes)
-            .checked_mul(u64::from(clear.line_count))
-            .ok_or(GpuExecError::InvalidSurface(
-                "DMA clear total size overflow",
-            ))?;
-        let dst_lin_len = self.check_surface_cap(dst_total)?;
-
-        let needs_dst_read = clear
-            .remap
-            .dst_components
-            .iter()
-            .take(usize::from(clear.remap.dst_component_count))
-            .any(|&sw| sw == DmaRemapSwizzle::NoWrite);
-        let mut dst_linear = vec![0u8; dst_lin_len];
-        if needs_dst_read {
-            self.read_dma_operand(
-                bus,
-                stats,
-                clear.dst_va,
-                clear.dst_layout,
-                dst_bpp,
-                dst_row_bytes,
-                clear.line_count,
-                turing_gob_swap,
-                &mut dst_linear,
-            )?;
-        }
-
-        let payload = DmaRemapPayload {
-            control: clear.remap,
-            const_a: clear.const_a,
-            const_b: clear.const_b,
-        };
-        apply_dma_clear(
-            &mut dst_linear,
-            clear.line_length_in,
-            clear.line_count,
-            payload,
-        )?;
-
-        self.write_dma_operand(
+        execute_dma_clear_inner(
+            clear,
+            turing_gob_swap,
+            self.limits.max_surface_bytes,
             bus,
             stats,
-            clear.dst_va,
-            clear.dst_layout,
-            dst_bpp,
-            dst_row_bytes,
-            clear.line_count,
-            turing_gob_swap,
-            &dst_linear,
         )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "DMA operand read helper carries layout geometry and row dimensions"
-    )]
-    fn read_dma_operand(
-        &self,
-        bus: &mut dyn GpuMemoryBus,
-        stats: &mut SubmitStats,
-        va: GpuVAddr,
-        layout: DmaOperandLayout,
-        elem_bpp: u32,
-        row_bytes: u32,
-        line_count: u32,
-        turing_gob_swap: bool,
-        dst_tight: &mut [u8],
-    ) -> Result<(), GpuExecError> {
-        match layout {
-            DmaOperandLayout::Linear1D => dma_read(bus, stats, va, dst_tight),
-            DmaOperandLayout::Pitch2D { pitch } => {
-                let row_len = usize::try_from(row_bytes)
-                    .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
-                for line in 0..line_count {
-                    let row_va = offset_signed_va(va, pitch, line)?;
-                    let dst_off = usize::try_from(line)
-                        .ok()
-                        .and_then(|l| l.checked_mul(row_len))
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight offset overflow"))?;
-                    let dst_end = dst_off
-                        .checked_add(row_len)
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight end overflow"))?;
-                    let slice = dst_tight
-                        .get_mut(dst_off..dst_end)
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
-                    dma_read(bus, stats, row_va, slice)?;
-                }
-                Ok(())
-            }
-            DmaOperandLayout::BlockLinear {
-                block_size,
-                width,
-                height,
-                depth,
-                layer,
-                origin_x,
-                origin_y,
-            } => {
-                let width_bytes = width
-                    .checked_mul(elem_bpp)
-                    .ok_or(GpuExecError::InvalidSurface("BL width_bytes overflow"))?;
-                let origin_x_bytes = u32::from(origin_x)
-                    .checked_mul(elem_bpp)
-                    .ok_or(GpuExecError::InvalidSurface("BL origin_x_bytes overflow"))?;
-                let footprint = block_linear_footprint_bytes(
-                    width_bytes,
-                    height,
-                    depth,
-                    block_size.height_log2,
-                    block_size.depth_log2,
-                )?;
-                let surf_len = self.check_surface_cap(footprint.get())?;
-                let mut tiled = vec![0u8; surf_len];
-                dma_read(bus, stats, va, &mut tiled)?;
-                unswizzle_subrect_with_gob_swap(
-                    dst_tight,
-                    &tiled,
-                    BlockLinearSubrect {
-                        surface: BlockLinearSurfaceDesc {
-                            width_bytes,
-                            height,
-                            depth,
-                            block_height_log2: block_size.height_log2,
-                            block_depth_log2: block_size.depth_log2,
-                        },
-                        origin_x_bytes,
-                        origin_y: u32::from(origin_y),
-                        origin_z: layer,
-                        extent_x_bytes: row_bytes,
-                        num_lines: line_count,
-                        pitch_linear: row_bytes,
-                        reverse_linear_rows: false,
-                    },
-                    turing_gob_swap,
-                )
-            }
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "DMA operand write helper carries layout geometry and row dimensions"
-    )]
-    fn write_dma_operand(
-        &self,
-        bus: &mut dyn GpuMemoryBus,
-        stats: &mut SubmitStats,
-        va: GpuVAddr,
-        layout: DmaOperandLayout,
-        elem_bpp: u32,
-        row_bytes: u32,
-        line_count: u32,
-        turing_gob_swap: bool,
-        src_tight: &[u8],
-    ) -> Result<(), GpuExecError> {
-        match layout {
-            DmaOperandLayout::Linear1D => dma_write(bus, stats, va, src_tight),
-            DmaOperandLayout::Pitch2D { pitch } => {
-                let row_len = usize::try_from(row_bytes)
-                    .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
-                for line in 0..line_count {
-                    let row_va = offset_signed_va(va, pitch, line)?;
-                    let src_off = usize::try_from(line)
-                        .ok()
-                        .and_then(|l| l.checked_mul(row_len))
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight offset overflow"))?;
-                    let src_end = src_off
-                        .checked_add(row_len)
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight end overflow"))?;
-                    let slice = src_tight
-                        .get(src_off..src_end)
-                        .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
-                    dma_write(bus, stats, row_va, slice)?;
-                }
-                Ok(())
-            }
-            DmaOperandLayout::BlockLinear {
-                block_size,
-                width,
-                height,
-                depth,
-                layer,
-                origin_x,
-                origin_y,
-            } => {
-                let width_bytes = width
-                    .checked_mul(elem_bpp)
-                    .ok_or(GpuExecError::InvalidSurface("BL width_bytes overflow"))?;
-                let origin_x_bytes = u32::from(origin_x)
-                    .checked_mul(elem_bpp)
-                    .ok_or(GpuExecError::InvalidSurface("BL origin_x_bytes overflow"))?;
-                let footprint = block_linear_footprint_bytes(
-                    width_bytes,
-                    height,
-                    depth,
-                    block_size.height_log2,
-                    block_size.depth_log2,
-                )?;
-                let surf_len = self.check_surface_cap(footprint.get())?;
-                let mut tiled = vec![0u8; surf_len];
-                dma_read(bus, stats, va, &mut tiled)?;
-                swizzle_subrect_with_gob_swap(
-                    &mut tiled,
-                    src_tight,
-                    BlockLinearSubrect {
-                        surface: BlockLinearSurfaceDesc {
-                            width_bytes,
-                            height,
-                            depth,
-                            block_height_log2: block_size.height_log2,
-                            block_depth_log2: block_size.depth_log2,
-                        },
-                        origin_x_bytes,
-                        origin_y: u32::from(origin_y),
-                        origin_z: layer,
-                        extent_x_bytes: row_bytes,
-                        num_lines: line_count,
-                        pitch_linear: row_bytes,
-                        reverse_linear_rows: false,
-                    },
-                    turing_gob_swap,
-                )?;
-                dma_write(bus, stats, va, &tiled)
-            }
-        }
     }
 
     fn execute_blit2d(
@@ -5497,38 +6067,38 @@ impl MaxwellBackExecutor {
         turing_gob_swap: bool,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let src_bpp = render_target_format_bpp(blit.src.format).ok_or(
-            GpuExecError::InvalidSurface("unsupported Fermi 2D src format"),
-        )?;
-        let dst_bpp = render_target_format_bpp(blit.dst.format).ok_or(
-            GpuExecError::InvalidSurface("unsupported Fermi 2D dst format"),
-        )?;
-        let src_pixels = read_fermi2d_surface_linear(
-            bus,
-            blit.src,
-            src_bpp,
-            self.limits.max_surface_bytes,
-            turing_gob_swap,
-        )?;
-        let mut dst_pixels = read_fermi2d_surface_linear(
-            bus,
-            blit.dst,
-            dst_bpp,
-            self.limits.max_surface_bytes,
-            turing_gob_swap,
-        )?;
-
-        blit_linear_buffers_fixed(&src_pixels, &mut dst_pixels, blit, src_bpp, dst_bpp)?;
-
-        write_fermi2d_surface_linear(
-            bus,
-            blit.dst,
-            dst_bpp,
-            &dst_pixels,
-            self.limits.max_surface_bytes,
-            turing_gob_swap,
-        )
+        execute_blit2d_on_bus(blit, turing_gob_swap, self.limits.max_surface_bytes, bus)
     }
+}
+
+/// Executes a [`Maxwell2dBlitOp`] directly against `bus` using CPU pitch/block-linear conversion.
+pub fn execute_blit2d_on_bus(
+    blit: &Maxwell2dBlitOp,
+    turing_gob_swap: bool,
+    max_surface_bytes: usize,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    let src_bpp = render_target_format_bpp(blit.src.format).ok_or(GpuExecError::InvalidSurface(
+        "unsupported Fermi 2D src format",
+    ))?;
+    let dst_bpp = render_target_format_bpp(blit.dst.format).ok_or(GpuExecError::InvalidSurface(
+        "unsupported Fermi 2D dst format",
+    ))?;
+    let src_pixels =
+        read_fermi2d_surface_linear(bus, blit.src, src_bpp, max_surface_bytes, turing_gob_swap)?;
+    let mut dst_pixels =
+        read_fermi2d_surface_linear(bus, blit.dst, dst_bpp, max_surface_bytes, turing_gob_swap)?;
+
+    blit_linear_buffers_fixed(&src_pixels, &mut dst_pixels, blit, src_bpp, dst_bpp)?;
+
+    write_fermi2d_surface_linear(
+        bus,
+        blit.dst,
+        dst_bpp,
+        &dst_pixels,
+        max_surface_bytes,
+        turing_gob_swap,
+    )
 }
 
 fn blit_linear_buffers_fixed(
@@ -12477,5 +13047,900 @@ mod tests {
         bus.read_gpu(GpuVAddr::new(dst_lin_va), &mut dst_lin_actual)
             .unwrap();
         assert_eq!(dst_lin_actual, linear_src);
+    }
+
+    #[test]
+    fn carried_compute_macro_keeps_emitting_after_front_qmd_miss() {
+        use std::sync::{Arc, Mutex};
+
+        use super::WritePos;
+        use super::{
+            BackOp, BackOpSink, MaxwellFrontExecutor, MaxwellOp, MaxwellOpKind, PendingCbufWrite,
+            SubmitStats,
+        };
+        use crate::maxwell::EngineMethodDispatch;
+        use crate::maxwell::list_indirect::{INLINE_QMD_GRID_FIRST, ListSlotTable, placeholder};
+        use crate::maxwell::maxwell_compute_reg;
+        use crate::maxwell::mme_turing::TuringMmeSharedContext;
+        use viberden_hw_spec::maxwell::ampere_compute_reg;
+
+        struct RecordingSink {
+            seq: u64,
+            ops: Vec<BackOp>,
+            release_tracking: Vec<(u64, bool)>,
+        }
+
+        impl BackOpSink for RecordingSink {
+            fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+                self.seq += 1;
+                self.ops.push(op);
+                Ok(self.seq)
+            }
+            fn current_seq(&self) -> u64 {
+                self.seq
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                0
+            }
+            fn read_pushbuffer(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _wait_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_macro(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_acquire_u32(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _watch: &dyn Fn(),
+            ) -> Result<u32, GpuExecError> {
+                Ok(0)
+            }
+            fn finish_compute_release_tracking(&mut self, op_seq: u64, all_releases_noted: bool) {
+                self.release_tracking.push((op_seq, all_releases_noted));
+            }
+        }
+
+        // Encode a 3-instruction Turing MME64 macro at PC 0:
+        //   0: imm=SEND_SIGNALING_PCAS_B (0x00AF) -> mthd, imm=1 -> emit (schedule bit set)
+        //   1: imm=INLINE_QMD_GRID_FIRST (0x00D4) -> mthd, load0 -> emit (tagged param 0)
+        //   2: end_next nop
+        // Instruction layout (3 x u32): see `decode_turing_mme_inst`.
+        let mut ctx = TuringMmeSharedContext::default();
+        let encode_inst =
+            |end_next: bool, imm0: u16, imm1: u16, out_mthd: u8, out_emit: u8| -> [u32; 3] {
+                let mut bits = [0_u32; 3];
+                let mut put = |low: u32, count: u32, val: u32| {
+                    let mask = 1_u64.wrapping_shl(count).wrapping_sub(1);
+                    let v = (u64::from(val) & mask).wrapping_shl(low % 32);
+                    let word_idx = (low / 32) as usize;
+                    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+                    bits[word_idx] |= u32::from_le_bytes([b0, b1, b2, b3]);
+                    if word_idx < 2 {
+                        bits[word_idx.wrapping_add(1)] |= u32::from_le_bytes([b4, b5, b6, b7]);
+                    }
+                };
+                put(0, 1, u32::from(end_next));
+                // dst/src_a/src_b = 24 (Zero) on both lanes.
+                for lane in 0..2_u32 {
+                    let base = lane.wrapping_mul(36);
+                    put(15_u32.wrapping_add(base), 5, 24);
+                    put(20_u32.wrapping_add(base), 5, 24);
+                    put(25_u32.wrapping_add(base), 5, 24);
+                }
+                put(30, 16, u32::from(imm0));
+                put(66, 16, u32::from(imm1));
+                put(82, 3, u32::from(out_mthd));
+                put(85, 4, u32::from(out_emit));
+                [bits[2], bits[1], bits[0]]
+            };
+        // out_mthd=5 (imm0), out_emit=6 (imm1) for PCAS; out_mthd=5 (imm0), out_emit=3 (load0) for grid.
+        let pcas_sched =
+            u16::try_from(maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE).unwrap();
+        let i0 = encode_inst(
+            false,
+            maxwell_compute_reg::SEND_SIGNALING_PCAS_B,
+            pcas_sched,
+            5,
+            6,
+        );
+        let i1 = encode_inst(true, INLINE_QMD_GRID_FIRST, 0, 5, 3);
+        let i2 = encode_inst(false, 0, 0, 0, 0);
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER, 0)
+            .unwrap();
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM, 0)
+            .unwrap();
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER, 0)
+            .unwrap();
+        for inst in [i0, i1, i2] {
+            for word in inst {
+                ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM, word)
+                    .unwrap();
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(ctx));
+        let mut front = MaxwellFrontExecutor::with_shared_turing_context(
+            test_channel(),
+            GpuExecLimits::default(),
+            shared,
+        )
+        .unwrap();
+        let table = Arc::new(ListSlotTable::new());
+        front.set_list_slots(Arc::clone(&table));
+        // Force front QMD mirroring to miss on SEND_SIGNALING_PCAS_B.
+        front.front_qmd_current = false;
+
+        let slot = table.acquire().expect("slot");
+        let snap = front.capture_compute_mme_snapshot().unwrap();
+        let mut releases = Vec::new();
+        assert!(front.list_compute_front.prepare_call(
+            &snap,
+            0,
+            slot,
+            1,
+            front.front_compute_turing_mme.data_ram(),
+            &front.front_compute_regs,
+            &table,
+            &mut releases,
+        ));
+
+        let mut sink = RecordingSink {
+            seq: 1,
+            ops: Vec::new(),
+            release_tracking: Vec::new(),
+        };
+        let mut ops_3d = Vec::new();
+        let mut pending_cbuf = PendingCbufWrite::default();
+        let mut stats = SubmitStats::default();
+        let dispatch = EngineMethodDispatch {
+            subchannel: 1,
+            class: MaxwellEngineClass::AmpereCompute,
+            method: maxwell_compute_reg::MACRO_REGISTERS_START,
+            argument: placeholder(slot, 0),
+            is_last_call: true,
+        };
+        front
+            .emit_op(
+                MaxwellOp {
+                    pos: WritePos::new(WorkSeq::new(1), 0),
+                    channel: test_channel(),
+                    reads: Vec::new(),
+                    guest_memory_writes: Vec::new(),
+                    kind: MaxwellOpKind::EngineMethod(dispatch),
+                },
+                true,
+                &mut ops_3d,
+                &mut pending_cbuf,
+                &mut sink,
+                &mut stats,
+            )
+            .unwrap();
+
+        let emitted_methods: Vec<u16> = sink
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                BackOp::ComputeMethod { dispatch, .. } => Some(dispatch.method),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            emitted_methods,
+            vec![
+                maxwell_compute_reg::SEND_SIGNALING_PCAS_B,
+                INLINE_QMD_GRID_FIRST,
+            ],
+            "second emit after front QMD miss must NOT be dropped"
+        );
+        assert_eq!(sink.release_tracking.last().map(|&(_, ok)| ok), Some(false));
+    }
+
+    #[test]
+    fn compute_i2m_owed_lands_defer_across_non_4b_tail_and_across_macros() {
+        use std::sync::{Arc, Mutex};
+
+        use super::{
+            BackOp, BackOpSink, MaxwellFrontExecutor, MaxwellOp, MaxwellOpKind, PendingCbufWrite,
+            SubmitStats, WritePos,
+        };
+        use crate::maxwell::EngineMethodDispatch;
+        use crate::maxwell::list_indirect::{
+            ListSlotTable, UPLOAD_DATA, UPLOAD_EXEC, UPLOAD_LINE_COUNT, placeholder,
+        };
+        use crate::maxwell::maxwell_compute_reg;
+        use crate::maxwell::mme_turing::TuringMmeSharedContext;
+        use viberden_hw_spec::maxwell::{ampere_compute_reg, i2m_reg};
+
+        struct RecordingSink {
+            seq: u64,
+            ops: Vec<BackOp>,
+        }
+        impl BackOpSink for RecordingSink {
+            fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+                self.seq += 1;
+                self.ops.push(op);
+                Ok(self.seq)
+            }
+            fn current_seq(&self) -> u64 {
+                self.seq
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                0
+            }
+            fn read_pushbuffer(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _wait_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_macro(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_acquire_u32(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _watch: &dyn Fn(),
+            ) -> Result<u32, GpuExecError> {
+                Ok(0)
+            }
+        }
+
+        let encode_inst =
+            |end_next: bool, imm0: u16, imm1: u16, out_mthd: u8, out_emit: u8| -> [u32; 3] {
+                let mut bits = [0_u32; 3];
+                let mut put = |low: u32, count: u32, val: u32| {
+                    let mask = 1_u64.wrapping_shl(count).wrapping_sub(1);
+                    let v = (u64::from(val) & mask).wrapping_shl(low % 32);
+                    let word_idx = (low / 32) as usize;
+                    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+                    bits[word_idx] |= u32::from_le_bytes([b0, b1, b2, b3]);
+                    if word_idx < 2 {
+                        bits[word_idx.wrapping_add(1)] |= u32::from_le_bytes([b4, b5, b6, b7]);
+                    }
+                };
+                put(0, 1, u32::from(end_next));
+                for lane in 0..2_u32 {
+                    let base = lane.wrapping_mul(36);
+                    put(15_u32.wrapping_add(base), 5, 24);
+                    put(20_u32.wrapping_add(base), 5, 24);
+                    put(25_u32.wrapping_add(base), 5, 24);
+                }
+                put(30, 16, u32::from(imm0));
+                put(66, 16, u32::from(imm1));
+                put(82, 3, u32::from(out_mthd));
+                put(85, 4, u32::from(out_emit));
+                [bits[2], bits[1], bits[0]]
+            };
+
+        // Macro 0 (PC 0): emits UPLOAD_DATA(load0), then a harmless non-upload method 0x0080=0.
+        let i0 = encode_inst(false, UPLOAD_DATA, 0, 5, 3);
+        let i1 = encode_inst(true, 0x0080, 0, 5, 6);
+        let i2 = encode_inst(false, 0, 0, 0, 0);
+
+        let mut ctx = TuringMmeSharedContext::default();
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER, 0)
+            .unwrap();
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM, 0)
+            .unwrap();
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER, 0)
+            .unwrap();
+        for inst in [i0, i1, i2] {
+            for word in inst {
+                ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM, word)
+                    .unwrap();
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(ctx));
+        let mut front = MaxwellFrontExecutor::with_shared_turing_context(
+            test_channel(),
+            GpuExecLimits::default(),
+            shared,
+        )
+        .unwrap();
+        let table = Arc::new(ListSlotTable::new());
+        front.set_list_slots(Arc::clone(&table));
+
+        let mut sink = RecordingSink {
+            seq: 1,
+            ops: Vec::new(),
+        };
+        let mut ops_3d = Vec::new();
+        let mut pending_cbuf = PendingCbufWrite::default();
+        let mut stats = SubmitStats::default();
+        let mut send = |front: &mut MaxwellFrontExecutor,
+                        sink: &mut RecordingSink,
+                        method: u16,
+                        argument: u32| {
+            let dispatch = EngineMethodDispatch {
+                subchannel: 1,
+                class: MaxwellEngineClass::AmpereCompute,
+                method,
+                argument,
+                is_last_call: true,
+            };
+            front
+                .emit_op(
+                    MaxwellOp {
+                        pos: WritePos::new(WorkSeq::new(1), 0),
+                        channel: test_channel(),
+                        reads: Vec::new(),
+                        guest_memory_writes: Vec::new(),
+                        kind: MaxwellOpKind::EngineMethod(dispatch),
+                    },
+                    true,
+                    &mut ops_3d,
+                    &mut pending_cbuf,
+                    sink,
+                    &mut stats,
+                )
+                .unwrap();
+        };
+
+        // Start a 6-byte (non-4-byte-multiple!) 1-line linear I2M upload to VA 0x2000_0000:
+        // word 0 writes 4 bytes (leaving 2 bytes remaining -> active_progress().is_some(), even
+        // though next_linear_word_va() is None!).
+        send(&mut front, &mut sink, i2m_reg::LINE_LENGTH_IN, 6);
+        send(&mut front, &mut sink, UPLOAD_LINE_COUNT, 1);
+        send(&mut front, &mut sink, i2m_reg::DST_ADDR_HIGH, 0);
+        send(&mut front, &mut sink, i2m_reg::DST_ADDR_LOW, 0x2000_0000);
+        send(&mut front, &mut sink, UPLOAD_EXEC, 1);
+
+        let slot = table.acquire().expect("slot");
+        let snap = front.capture_compute_mme_snapshot().unwrap();
+        let mut releases = Vec::new();
+        assert!(front.list_compute_front.prepare_call(
+            &snap,
+            0,
+            slot,
+            1,
+            front.front_compute_turing_mme.data_ram(),
+            &front.front_compute_regs,
+            &table,
+            &mut releases,
+        ));
+
+        sink.ops.clear();
+        // Run carried macro 0: emits tagged word 0 + interleaved non-upload method 0x0080.
+        // Because 2 bytes remain in the I2M upload, NEITHER LandListWord NOR ReleaseListSlot
+        // may be emitted yet!
+        send(
+            &mut front,
+            &mut sink,
+            maxwell_compute_reg::MACRO_REGISTERS_START,
+            placeholder(slot, 0),
+        );
+        assert!(
+            !sink.ops.iter().any(|op| matches!(
+                op,
+                BackOp::LandListWords { .. } | BackOp::ReleaseListSlot { .. }
+            )),
+            "LandListWords and ReleaseListSlot must wait until I2M upload finishes across macro boundary"
+        );
+
+        // Now send the final untagged UPLOAD_DATA word finishing the 6-byte upload.
+        send(&mut front, &mut sink, UPLOAD_DATA, 0x0000_ABCD);
+
+        // Verify exact ordering: ComputeMethod(UPLOAD_DATA, tail) -> LandListWords -> ReleaseListSlot.
+        let land_pos = sink
+            .ops
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    BackOp::LandListWords {
+                        dst_va,
+                        slot: s,
+                        first_word: 0,
+                        count: 1,
+                    } if dst_va.get() == 0x2000_0000 && u32::from(*s) == slot
+                )
+            })
+            .expect("LandListWords must flush once I2M completes");
+        let rel_pos = sink
+            .ops
+            .iter()
+            .position(
+                |op| matches!(op, BackOp::ReleaseListSlot { slot: s } if u32::from(*s) == slot),
+            )
+            .expect("ReleaseListSlot must flush after LandListWords");
+        assert!(
+            land_pos < rel_pos,
+            "LandListWords must precede ReleaseListSlot"
+        );
+    }
+
+    #[test]
+    fn compute_owed_lands_coalesce_contiguous_words_only() {
+        use crate::maxwell::back_op::{BackOp, BackOpSink};
+        use crate::maxwell::exec::{GpuExecError, GpuExecLimits, MaxwellFrontExecutor};
+
+        #[derive(Default)]
+        struct RecordingSink {
+            seq: u64,
+            ops: Vec<BackOp>,
+        }
+        impl BackOpSink for RecordingSink {
+            fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+                self.seq += 1;
+                self.ops.push(op);
+                Ok(self.seq)
+            }
+            fn current_seq(&self) -> u64 {
+                self.seq
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                0
+            }
+            fn read_pushbuffer(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _wait_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_macro(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_acquire_u32(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _watch: &dyn Fn(),
+            ) -> Result<u32, GpuExecError> {
+                Ok(0)
+            }
+        }
+
+        let mut front =
+            MaxwellFrontExecutor::new(test_channel(), GpuExecLimits::default()).unwrap();
+        let mut sink = RecordingSink::default();
+
+        // 3 contiguous words on slot 7 -> single LandListWords(first=0, count=3).
+        // Non-contiguous word index (slot 8 word 0 then word 2) -> 2 separate ops.
+        // Non-contiguous VA (slot 9 word 0 at +0, word 1 at +8) -> 2 separate ops.
+        front.pending_compute_owed_lands.extend([
+            (GpuVAddr::new(0x1000), 7, 0),
+            (GpuVAddr::new(0x1004), 7, 1),
+            (GpuVAddr::new(0x1008), 7, 2),
+            (GpuVAddr::new(0x2000), 8, 0),
+            (GpuVAddr::new(0x2004), 8, 2),
+            (GpuVAddr::new(0x3000), 9, 0),
+            (GpuVAddr::new(0x3008), 9, 1),
+        ]);
+        front.flush_pending_compute_owed_lands(&mut sink).unwrap();
+
+        let lands: Vec<(u64, u16, u8, u8)> = sink
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                BackOp::LandListWords {
+                    dst_va,
+                    slot,
+                    first_word,
+                    count,
+                } => Some((dst_va.get(), *slot, *first_word, *count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lands,
+            vec![
+                (0x1000, 7, 0, 3),
+                (0x2000, 8, 0, 1),
+                (0x2004, 8, 2, 1),
+                (0x3000, 9, 0, 1),
+                (0x3008, 9, 1, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn front_compute_state_invalidation_counts_and_resyncs_from_back() {
+        use super::{
+            BackOp, BackOpSink, ComputeListPatches, FailClosed3dSink, FailClosedFermi2dSink,
+            MaxwellBackExecutor, MaxwellFrontExecutor, NativeQmdScheduler, SharedFrontComputeState,
+            TuringMmeSharedContext,
+        };
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct CountingDiagSink {
+            notes: Vec<u8>,
+        }
+        impl BackOpSink for CountingDiagSink {
+            fn push_op(&mut self, _op: BackOp) -> Result<u64, GpuExecError> {
+                Ok(1)
+            }
+            fn current_seq(&self) -> u64 {
+                1
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                1
+            }
+            fn read_pushbuffer(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _wait_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_macro(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_acquire_u32(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _watch: &dyn Fn(),
+            ) -> Result<u32, GpuExecError> {
+                Ok(0)
+            }
+            fn note_qmd_diag(&mut self, kind: u8) {
+                self.notes.push(kind);
+            }
+        }
+
+        let shared = Arc::new(SharedFrontComputeState::default());
+        let turing_ctx = TuringMmeSharedContext::new_shared();
+        let sched = Arc::new(Mutex::new(NativeQmdScheduler::default()));
+
+        let mut front = MaxwellFrontExecutor::with_shared_turing_context(
+            test_channel(),
+            GpuExecLimits::default(),
+            Arc::clone(&turing_ctx),
+        )
+        .unwrap();
+        front.set_back_qmd_scheduler(Arc::clone(&sched));
+        front.set_back_compute_state(Arc::clone(&shared));
+
+        let mut back = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            turing_ctx,
+            sched,
+            true,
+        )
+        .unwrap();
+        back.set_back_compute_state(Arc::clone(&shared));
+
+        let mut sink = CountingDiagSink::default();
+        assert!(front.front_compute_state_valid);
+
+        // Two consecutive invalidations only increment the transition counter once.
+        front.invalidate_front_compute_state(&mut sink);
+        front.invalidate_front_compute_state(&mut sink);
+        assert!(!front.front_compute_state_valid);
+        assert!(shared.needs_resync());
+        assert_eq!(sink.notes, vec![5]);
+
+        // Dirty Front shadow state so we prove resync actually overwrites regs and Data RAM.
+        if let Some(reg) = front.front_compute_regs.get_mut(0x20) {
+            *reg = 0xDEAD_BEEF;
+        }
+        if let Some(word) = front.front_compute_turing_mme.data_ram_mut().get_mut(3) {
+            *word = 0xBAD0_CAFE;
+        }
+
+        // Back executes a compute patch while `needs_resync` is active -> publishes snapshot.
+        let mut bus = MockGpuBus::new(0x1000);
+        let mut stats = SubmitStats::default();
+        back.execute_op(
+            BackOp::PatchComputeListState(Box::new(ComputeListPatches {
+                clear_pending_macro: true,
+                macro_params_prefix: Vec::new(),
+                regs: vec![(0x20, 0x1234_5678)],
+                dram: vec![(3, 0x8765_4321)],
+            })),
+            &mut bus,
+            &mut FailClosed3dSink,
+            None,
+            Some(&mut FailClosedFermi2dSink),
+            &mut stats,
+        )
+        .unwrap();
+
+        front.try_retake_front_qmd_scheduler();
+        assert!(front.front_compute_state_valid);
+        assert!(!shared.needs_resync());
+        assert_eq!(
+            front.front_compute_regs.get(0x20).copied(),
+            Some(0x1234_5678)
+        );
+        assert_eq!(
+            front.front_compute_turing_mme.data_ram().get(3).copied(),
+            Some(0x8765_4321)
+        );
+    }
+
+    #[test]
+    fn front_compute_resync_preserves_in_flight_single_word_macro_param() {
+        use super::super::dma::MaxwellI2mState;
+        use super::super::puller::EngineMethodDispatch;
+        use super::super::{MaxwellOp, MaxwellOpKind};
+        use super::{
+            BackOp, BackOpSink, ComputeListPatches, FailClosed3dSink, FailClosedFermi2dSink,
+            MaxwellBackExecutor, MaxwellFrontExecutor, NativeQmdScheduler, PendingCbufWrite,
+            SharedFrontComputeState, TuringMmeSharedContext,
+        };
+        use crate::maxwell::{FailClosedComputeSink, maxwell_compute_reg};
+        use std::sync::{Arc, Mutex};
+        use viberden_hw_spec::maxwell::{MaxwellEngineClass, ampere_compute_reg, i2m_reg};
+
+        #[derive(Default)]
+        struct CaptureSink {
+            notes: Vec<u8>,
+            ops: Vec<BackOp>,
+        }
+        impl BackOpSink for CaptureSink {
+            fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+                self.ops.push(op);
+                Ok(1)
+            }
+            fn current_seq(&self) -> u64 {
+                1
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                1
+            }
+            fn read_pushbuffer(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _wait_seq: u64,
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_macro(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn read_acquire_u32(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _watch: &dyn Fn(),
+            ) -> Result<u32, GpuExecError> {
+                Ok(0)
+            }
+            fn note_qmd_diag(&mut self, kind: u8) {
+                self.notes.push(kind);
+            }
+        }
+
+        // Encode a 1-word Turing MME64 macro at PC 0:
+        //   0: r1 = load0 + 0; emit (method=0x0020, data=load0)
+        //   1: (end_next) dram[5] = r1
+        //   2: nop
+        let encode_inst = |end_next: bool,
+                           op0: u8,
+                           dst0: u8,
+                           src_a0: u8,
+                           src_b0: u8,
+                           imm0: u16,
+                           out_mthd0: u8,
+                           out_emit0: u8|
+         -> [u32; 3] {
+            let mut bits = [0_u32; 3];
+            let mut put = |low: u32, count: u32, val: u32| {
+                let mask = 1_u64.wrapping_shl(count).wrapping_sub(1);
+                let v = (u64::from(val) & mask).wrapping_shl(low % 32);
+                let word_idx = (low / 32) as usize;
+                let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+                if let Some(slot) = bits.get_mut(word_idx) {
+                    *slot |= u32::from_le_bytes([b0, b1, b2, b3]);
+                }
+                if word_idx < 2
+                    && let Some(slot) = bits.get_mut(word_idx.wrapping_add(1))
+                {
+                    *slot |= u32::from_le_bytes([b4, b5, b6, b7]);
+                }
+            };
+            put(0, 1, u32::from(end_next));
+            // Lane 0
+            put(10, 5, u32::from(op0));
+            put(15, 5, u32::from(dst0));
+            put(20, 5, u32::from(src_a0));
+            put(25, 5, u32::from(src_b0));
+            put(30, 16, u32::from(imm0));
+            // Lane 1 NOP (Zero regs)
+            put(51, 5, 24);
+            put(56, 5, 24);
+            put(61, 5, 24);
+            // Output 0
+            put(82, 3, u32::from(out_mthd0));
+            put(85, 4, u32::from(out_emit0));
+            [
+                bits.get(2).copied().unwrap_or(0),
+                bits.get(1).copied().unwrap_or(0),
+                bits.first().copied().unwrap_or(0),
+            ]
+        };
+        let mut ctx = TuringMmeSharedContext::default();
+        let i0 = encode_inst(false, 0, 1, 28, 24, 0x0020, 5, 3);
+        let i1 = encode_inst(true, 31, 24, 25, 1, 5, 0, 0);
+        let i2 = encode_inst(false, 0, 24, 24, 24, 0, 0, 0);
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER, 0)
+            .unwrap();
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM, 0)
+            .unwrap();
+        ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER, 0)
+            .unwrap();
+        for inst in [i0, i1, i2] {
+            for word in inst {
+                ctx.write_compute_upload_method(ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM, word)
+                    .unwrap();
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(ctx));
+        let sched = Arc::new(Mutex::new(NativeQmdScheduler::default()));
+        let state = Arc::new(SharedFrontComputeState::default());
+
+        let mut front = MaxwellFrontExecutor::with_shared_turing_context(
+            test_channel(),
+            GpuExecLimits::default(),
+            Arc::clone(&shared),
+        )
+        .unwrap();
+        front.set_back_qmd_scheduler(Arc::clone(&sched));
+        front.set_back_compute_state(Arc::clone(&state));
+
+        let mut back = MaxwellBackExecutor::with_shared_contexts(
+            GpuExecLimits::default(),
+            shared,
+            sched,
+            true,
+        )
+        .unwrap();
+        back.set_back_compute_state(Arc::clone(&state));
+
+        let mut sink = CaptureSink::default();
+        front.invalidate_front_compute_state(&mut sink);
+        assert!(!front.front_compute_state_valid);
+
+        // Dirty Front's shadow state and start an in-flight I2M upload on Front so resync must
+        // clear it from Back's clean upload state.
+        let _ = front
+            .front_compute_i2m
+            .call_method(i2m_reg::LINE_LENGTH_IN, 4, 1024);
+        let _ = front
+            .front_compute_i2m
+            .call_method(i2m_reg::LINE_COUNT, 1, 1024);
+        let _ = front
+            .front_compute_i2m
+            .call_method(i2m_reg::LAUNCH_EXEC, 1, 1024);
+        assert!(front.front_compute_i2m.active_progress().is_some());
+
+        let mut bus = MockGpuBus::new(0x1000);
+        let mut stats = SubmitStats::default();
+        back.execute_op(
+            BackOp::PatchComputeListState(Box::new(ComputeListPatches {
+                clear_pending_macro: true,
+                macro_params_prefix: Vec::new(),
+                regs: vec![(0x21, 0x1122_3344)],
+                dram: vec![(4, 0x5566_7788)],
+            })),
+            &mut bus,
+            &mut FailClosed3dSink,
+            None,
+            Some(&mut FailClosedFermi2dSink),
+            &mut stats,
+        )
+        .unwrap();
+
+        // Dispatch a 1-word macro (`is_last_call = true`) through Front: hits
+        // `try_retake_front_qmd_scheduler` right before `execute_front_ampere_macro`.
+        let dispatch = EngineMethodDispatch {
+            subchannel: 1,
+            class: MaxwellEngineClass::AmpereCompute,
+            method: maxwell_compute_reg::MACRO_REGISTERS_START,
+            argument: 0xCAFE_1234,
+            is_last_call: true,
+        };
+        let op = MaxwellOp {
+            pos: viberden_memory_model::WritePos::ZERO,
+            channel: test_channel(),
+            reads: Vec::new(),
+            guest_memory_writes: Vec::new(),
+            kind: MaxwellOpKind::EngineMethod(dispatch),
+        };
+        let mut ops_3d = Vec::new();
+        let mut pending_cbuf = PendingCbufWrite::default();
+        front
+            .emit_op(
+                op,
+                true,
+                &mut ops_3d,
+                &mut pending_cbuf,
+                &mut sink,
+                &mut stats,
+            )
+            .unwrap();
+        let pushed_ops = std::mem::take(&mut sink.ops);
+        assert_eq!(pushed_ops.len(), 1);
+        for pushed in pushed_ops {
+            back.execute_op(
+                pushed,
+                &mut bus,
+                &mut FailClosed3dSink,
+                Some(&mut FailClosedComputeSink),
+                Some(&mut FailClosedFermi2dSink),
+                &mut stats,
+            )
+            .unwrap();
+        }
+
+        // Front must recover validity, sync clean I2M state, preserve the 1-word macro param,
+        // and match Back's compute registers and Data RAM.
+        assert!(front.front_compute_state_valid);
+        assert!(!state.needs_resync());
+        assert_eq!(front.front_compute_i2m.active_progress(), None);
+        assert_eq!(
+            MaxwellI2mState::default().active_progress(),
+            back.maxwell_compute
+                .front_compute_snapshot()
+                .upload
+                .active_progress()
+        );
+        let back_snap = back.maxwell_compute.front_compute_snapshot();
+        assert_eq!(
+            front.front_compute_regs.get(0x20).copied(),
+            Some(0xCAFE_1234)
+        );
+        assert_eq!(
+            front.front_compute_regs.get(0x20).copied(),
+            back_snap.native_regs.get(0x20).copied()
+        );
+        assert_eq!(
+            front.front_compute_regs.get(0x21).copied(),
+            Some(0x1122_3344)
+        );
+        assert_eq!(
+            front.front_compute_turing_mme.data_ram().get(4).copied(),
+            Some(0x5566_7788)
+        );
+        assert_eq!(
+            front.front_compute_turing_mme.data_ram().get(5).copied(),
+            Some(0xCAFE_1234)
+        );
+        assert_eq!(
+            front.front_compute_turing_mme.data_ram().get(5).copied(),
+            back_snap.data_ram.get(5).copied()
+        );
     }
 }

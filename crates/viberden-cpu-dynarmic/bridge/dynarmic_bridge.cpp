@@ -10,6 +10,7 @@
 #pragma comment(linker, "/export:viberden_dynarmic_monitor_clear")
 #pragma comment(linker, "/export:viberden_dynarmic_monitor_clear_processor")
 #pragma comment(linker, "/export:viberden_dynarmic_create")
+#pragma comment(linker, "/export:viberden_dynarmic_create_with_page_table")
 #pragma comment(linker, "/export:viberden_dynarmic_destroy")
 #pragma comment(linker, "/export:viberden_dynarmic_run")
 #pragma comment(linker, "/export:viberden_dynarmic_step")
@@ -27,6 +28,7 @@
 #pragma comment(linker, "/export:viberden_dynarmic_keep_exclusive")
 #pragma comment(linker, "/export:viberden_dynarmic_store_exclusive")
 #pragma comment(linker, "/export:viberden_dynarmic_code_stats")
+#pragma comment(linker, "/export:viberden_dynarmic_dump_block_map")
 #endif
 #pragma comment(linker, "/export:viberden_dynarmic_a32_query_abi")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_create")
@@ -125,7 +127,7 @@ void ConfigureFastmemFaultPolicy(UserConfig& uc, const ViberdenCpuConfig* config
                 MEMORY_BASIC_INFORMATION mbi{};
                 if (VirtualQuery(reinterpret_cast<LPCVOID>(fault_addr), &mbi, sizeof(mbi)) != 0) {
                     if (mbi.State == MEM_COMMIT &&
-                        (mbi.Protect & (PAGE_NOACCESS | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0) {
+                        (mbi.Protect & (PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0) {
                         return false;
                     }
                 }
@@ -1131,9 +1133,10 @@ VIBERDEN_API uint32_t viberden_dynarmic_monitor_clear_processor(
     return VIBERDEN_STATUS_OK;
 }
 
-VIBERDEN_API uint32_t viberden_dynarmic_create(
+static uint32_t CreateA64Core(
     const ViberdenCpuConfig* config,
     const ViberdenDynarmicCallbacks* callbacks,
+    void** page_table,
     ViberdenDynarmicHandle** out_handle) {
     if (config == nullptr || callbacks == nullptr || out_handle == nullptr) {
         return VIBERDEN_STATUS_NULL_POINTER;
@@ -1160,6 +1163,9 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
         return VIBERDEN_STATUS_INVALID_CONFIG;
     }
     if (config->address_space_bits < 12u || config->address_space_bits > 48u) {
+        return VIBERDEN_STATUS_INVALID_CONFIG;
+    }
+    if (page_table != nullptr && config->address_space_bits > 39u) {
         return VIBERDEN_STATUS_INVALID_CONFIG;
     }
     if ((config->config_flags & ~kSupportedConfigFlags) != 0) {
@@ -1198,8 +1204,19 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
         uc.code_cache_size = config->code_cache_size;
         uc.page_table_address_space_bits = config->address_space_bits;
         uc.enable_cycle_counting = config->enable_cycle_counting != 0;
+        uc.wall_clock_cntpct = !uc.enable_cycle_counting;
         uc.check_halt_on_memory_access = config->check_halt_on_memory_access != 0;
         uc.detect_misaligned_access_via_page_table = config->detect_misaligned_vaddr != 0 ? 128u : 0u;
+        if (page_table != nullptr) {
+            uc.page_table = page_table;
+            uc.page_table_address_space_bits = config->address_space_bits;
+            uc.page_table_pointer_mask = 0;
+            uc.page_table_marked_bit = std::nullopt;
+            uc.absolute_offset_page_table = true;
+            uc.silently_mirror_page_table = false;
+            uc.detect_misaligned_access_via_page_table = 16u | 32u | 64u | 128u;
+            uc.only_detect_misalignment_via_page_table_on_page_boundary = true;
+        }
         uc.hook_isb = (config->config_flags & VIBERDEN_CFG_HOOK_ISB) != 0;
         uc.hook_data_cache_operations = (config->config_flags & VIBERDEN_CFG_HOOK_DATA_CACHE_OPS) != 0;
         uc.hook_hint_instructions = (config->config_flags & VIBERDEN_CFG_HOOK_HINT_INSTRUCTIONS) != 0;
@@ -1257,6 +1274,24 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
     } catch (...) {
         return VIBERDEN_STATUS_INTERNAL_ERROR;
     }
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_create(
+    const ViberdenCpuConfig* config,
+    const ViberdenDynarmicCallbacks* callbacks,
+    ViberdenDynarmicHandle** out_handle) {
+    return CreateA64Core(config, callbacks, nullptr, out_handle);
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_create_with_page_table(
+    const ViberdenCpuConfig* config,
+    const ViberdenDynarmicCallbacks* callbacks,
+    void** page_table,
+    ViberdenDynarmicHandle** out_handle) {
+    if (page_table == nullptr) {
+        return VIBERDEN_STATUS_NULL_POINTER;
+    }
+    return CreateA64Core(config, callbacks, page_table, out_handle);
 }
 
 VIBERDEN_API void viberden_dynarmic_destroy(ViberdenDynarmicHandle* handle) {
@@ -1460,6 +1495,40 @@ VIBERDEN_API uint32_t viberden_dynarmic_code_stats(
     const auto stats = handle->jit->GetCodeStats();
     *out_stats = {stats.cold_stops, stats.cold_runs, stats.translations, stats.translation_ns, stats.longest_translation_ns};
     return VIBERDEN_STATUS_OK;
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_dump_block_map(
+    const ViberdenDynarmicHandle* handle,
+    ViberdenJitBlockEntry* out_entries,
+    uint32_t capacity,
+    uint32_t* out_count) {
+    if (handle == nullptr || out_count == nullptr || !handle->jit) {
+        return VIBERDEN_STATUS_NULL_POINTER;
+    }
+    try {
+        const auto blocks = handle->jit->GetBlockMap();
+        const uint32_t total = blocks.size() > UINT32_MAX
+                                   ? UINT32_MAX
+                                   : static_cast<uint32_t>(blocks.size());
+        *out_count = total;
+        if (out_entries != nullptr && capacity > 0) {
+            const uint32_t to_copy = total < capacity ? total : capacity;
+            for (uint32_t i = 0; i < to_copy; ++i) {
+                const auto& b = blocks[i];
+                out_entries[i] = {
+                    b.host_addr,
+                    b.guest_pc,
+                    b.host_size,
+                    b.fastmem_sites,
+                    b.page_table_sites,
+                    0u,
+                };
+            }
+        }
+        return VIBERDEN_STATUS_OK;
+    } catch (...) {
+        return VIBERDEN_STATUS_INTERNAL_ERROR;
+    }
 }
 #endif
 

@@ -200,7 +200,7 @@ fn draw_all_on(
         sink.clear(&surface.clear(), &mut bus).unwrap();
     }
     let landings = bus.land_calls;
-    let hand_overs = sink.perf.hand_overs.load(Ordering::Relaxed);
+    let hand_overs = sink.image.perf.hand_overs.load(Ordering::Relaxed);
     sink.land_handle()
         .land_all_dirty_surfaces(&mut bus)
         .unwrap();
@@ -321,7 +321,7 @@ fn bytes_that_the_guest_wrote_later_come_from_memory() {
         sink.clear(&old.clear(), &mut bus).unwrap();
         bus.cpu_write(MEMORY + 0x3000, &noise(77, 0x1000));
         sink.clear(&new.clear(), &mut bus).unwrap();
-        let hand_overs = sink.perf.hand_overs.load(Ordering::Relaxed);
+        let hand_overs = sink.image.perf.hand_overs.load(Ordering::Relaxed);
         assert_eq!(hand_overs, u64::from(alias == "gpu"));
         sink.land_handle()
             .land_all_dirty_surfaces(&mut bus)
@@ -383,7 +383,10 @@ fn a_surface_that_is_written_whole_still_keeps_what_was_around_it() {
             ..new.clear()
         };
         sink.clear(&whole, &mut bus).unwrap();
-        let ways = (sink.perf.hand_overs.load(Ordering::Relaxed), bus.land_calls);
+        let ways = (
+            sink.image.perf.hand_overs.load(Ordering::Relaxed),
+            bus.land_calls,
+        );
         sink.land_handle()
             .land_all_dirty_surfaces(&mut bus)
             .unwrap();
@@ -417,7 +420,7 @@ fn a_write_of_the_guest_at_the_last_moment_is_not_lost() {
     sink.clear(&old.clear(), &mut bus).unwrap();
     bus.write_before_mark = Some((MEMORY + 0x4F00, written.clone()));
     sink.clear(&new.clear(), &mut bus).unwrap();
-    assert_eq!(sink.perf.hand_overs.load(Ordering::Relaxed), 1);
+    assert_eq!(sink.image.perf.hand_overs.load(Ordering::Relaxed), 1);
     sink.land_handle()
         .land_all_dirty_surfaces(&mut bus)
         .unwrap();
@@ -453,4 +456,112 @@ fn an_error_leaves_the_bytes_with_the_old_surface() {
             "mark {failing}"
         );
     }
+}
+
+#[test]
+fn try_hand_over_refuses_stale_snapshots() {
+    use super::super::hand_over::{HandedOver, NextSurface};
+    use crate::maxwell_3d::{SurfaceList, TargetFormat};
+    use crate::maxwell_3d_state::Maxwell3dSampleCount;
+    use crate::resident_surfaces::{
+        ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
+    };
+    use std::sync::Arc;
+
+    let mut bus = ResidentTestBus::new(0x6_0000_0000);
+    let mut sink = sink_with("gpu");
+    let target = sink.image.compute_dummy_target;
+    let key = ResidentSurfaceKey {
+        phys_ranges: Arc::from([(MEMORY + 0x1000, 0x1000)]),
+        width: 64,
+        height: 16,
+        depth: 1,
+        is_3d: false,
+        array_layers: 1,
+        bpp_bytes: 4,
+        layout: ResidentSurfaceLayout::Linear { pitch_bytes: 256 },
+        sample_count: Maxwell3dSampleCount::S1,
+        is_depth_stencil: false,
+        canonical_format: ash::vk::Format::R8G8B8A8_UNORM,
+        zeta_guest_format: None,
+    };
+    let packing = ResidentSurfacePackingMeta::Fermi2d {
+        surface: viberden_gpu_core::maxwell::Fermi2dSurface {
+            address: GpuVAddr::new(MEMORY + 0x1000),
+            format: 0xD5,
+            width: 64,
+            height: 16,
+            depth: 1,
+            layer: 0,
+            layout: viberden_gpu_core::maxwell::Fermi2dSurfaceLayout::Linear { pitch: 256 },
+        },
+        bpp_bytes: 4,
+    };
+    let next = NextSurface {
+        key: &key,
+        full_overwrite: false,
+        image: Some((
+            TargetFormat::Color(ash::vk::Format::R8G8B8A8_UNORM),
+            &packing,
+        )),
+    };
+    // Empty `SurfaceList` with `cached_mirror_epoch == 0` is stale relative to `mirror`.
+    sink.image.cached_mirror_epoch = 0;
+    let stale = SurfaceList::default();
+    let mut work_seqs = sink.data.alloc_image_work_seqs();
+    let res = sink
+        .image
+        .try_hand_over(&next, &[], &[], &target, &stale, &mut work_seqs, &mut bus)
+        .unwrap();
+    assert_eq!(res, HandedOver::Refused("old_snapshots"));
+}
+
+#[test]
+fn chained_hand_overs_in_one_op_use_distinct_work_seqs() {
+    use MaxwellRtFormat as F;
+    // One 64x32 block-linear surface spans 0x1000..0x3000. A single combined clear of color
+    // (0x1000..0x2000) and depth (0x2000..0x3000) triggers two chained hand-overs in one op:
+    // the first splits the old surface into color + rest(0x2000..0x3000), and the second hands
+    // rest over to depth. Both must get distinct WorkSeqs or the page ledger rejects the second
+    // write as "two writers at one position".
+    let old = color(0x1000, (64, 32), Rows::Blocks(0), F::A8B8G8R8Unorm);
+    let rt_clear = color(0x1000, (64, 16), Rows::Blocks(0), F::A8B8G8R8Unorm).clear();
+    let z_clear = depth(
+        0x2000,
+        (64, 16),
+        Rows::Blocks(0),
+        MaxwellZetaFormat::Z32Float,
+    )
+    .clear();
+    let combined = Maxwell3dClearSnapshot {
+        clear_r: true,
+        clear_g: true,
+        clear_b: true,
+        clear_a: true,
+        clear_z: true,
+        clear_s: false,
+        rt: rt_clear.rt,
+        zeta: z_clear.zeta,
+        ..rt_clear
+    };
+    let outcomes = ["land", "gpu"].map(|alias| {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        bus.inner.write_bytes(MEMORY, &noise(9, MEMORY_LEN));
+        let mut sink = sink_with(alias);
+        sink.clear(&old.clear(), &mut bus).unwrap();
+        sink.clear(&combined, &mut bus).unwrap();
+        let ways = (
+            sink.image.perf.hand_overs.load(Ordering::Relaxed),
+            bus.land_calls,
+        );
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        (ways, bus.inner.read_bytes(MEMORY, MEMORY_LEN))
+    });
+    let [(through_memory, expected), (on_gpu, got)] = outcomes;
+    assert_eq!((through_memory.0, through_memory.1 > 0), (0, true));
+    assert_eq!(on_gpu, (2, 0));
+    assert!(expected == got, "guest memory differs");
 }

@@ -13,7 +13,9 @@ use viberden_policy::GpuResidencyMode;
 use viberden_shader::ShaderStage;
 use viberden_types::ByteLen;
 
+use super::data_stage::DataStage;
 use super::hand_over::{HandedOver, NextSurface};
+use super::image_stage::ImageStage;
 use super::ranges::PhysRangeCache;
 use super::shader_code::ShadersWithTables;
 use super::surface_io::{rt_pixel_width_and_format, validate_zeta_surface};
@@ -22,7 +24,8 @@ use super::worker::{
     ActiveSessionKey, CachedDrawPreamblePayload, LastDrawPreambleCache, MAX_RECYCLED_PREAMBLE_ARCS,
     WorkerMsg, empty_bytes_arc,
 };
-use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
+use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
+use crate::by_address::bounds_of;
 use crate::cache_budget::CacheBudget;
 use crate::fermi_2d_sink::map_fermi2d_format_to_vk;
 use crate::maxwell_3d::{
@@ -54,7 +57,7 @@ pub(super) struct SurfaceEpochs {
     pub(super) land: u64,
 }
 
-impl VkMaxwell3dSink {
+impl ImageStage {
     #[expect(
         clippy::too_many_lines,
         reason = "selects, orders and lands the surfaces under one budget"
@@ -64,17 +67,27 @@ impl VkMaxwell3dSink {
         target_keys: &[NextSurface<'_>],
         snapshots: &mut SurfaceList,
         target: &ActiveSessionKey,
+        work_seqs: &mut super::data_stage::ImageWorkSeqBudget,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<PreLanded, GpuExecError> {
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
         let mut cur_mirror_epoch = self.effective_mirror_epoch();
-        if !is_verify
+        let mirror_unchanged =
+            cur_mirror_epoch != 0 && cur_mirror_epoch == self.last_pre_land_mirror_epoch;
+        let mut cache_base_valid = !is_verify
             && cur_mirror_epoch != 0
-            && cur_mirror_epoch == self.last_pre_land_mirror_epoch
+            && self.mirror.surfaces(snapshots).are_current()
+            && self.listed.topology == self.last_pre_land_topology_epoch
+            && self.listed.land == self.last_pre_land_land_epoch;
+        if cache_base_valid
             && self.pre_land_under_budget
-            && target_keys
-                .iter()
-                .all(|next| self.pre_land_clean_keys.contains(next.key))
+            && target_keys.iter().all(|next| {
+                self.pre_land_clean_keys
+                    .get(next.key)
+                    .is_some_and(|&(seen, bounds)| {
+                        mirror_unchanged || !self.mirror.changes().any_since(seen, bounds)
+                    })
+            })
         {
             return Ok(PreLanded::default());
         }
@@ -90,26 +103,27 @@ impl VkMaxwell3dSink {
                 ..
             } = next;
             let surfaces = self.mirror.surfaces(snapshots);
-            if !is_verify
-                && cur_mirror_epoch != 0
-                && cur_mirror_epoch == self.last_pre_land_mirror_epoch
-                && self.pre_land_clean_keys.contains(key)
+            if cache_base_valid
+                && self
+                    .pre_land_clean_keys
+                    .get(key)
+                    .is_some_and(|&(seen, bounds)| {
+                        mirror_unchanged || !self.mirror.changes().any_since(seen, bounds)
+                    })
             {
                 continue;
             }
             let mut has_alias = false;
             let mut skipped_covered = false;
             let superseded_by_others = superseded_image_ids.len();
-            for snap in surfaces.drawn_on(&key.phys_ranges) {
+            let rows = key.rows();
+            for snap in surfaces.drawn_on(&rows) {
                 if snap.key == *key {
                     continue;
                 }
                 if full_overwrite
                     && !is_verify
-                    && crate::resident_surfaces::ranges_cover(
-                        &key.phys_ranges,
-                        &snap.key.phys_ranges,
-                    )
+                    && crate::resident_surfaces::ranges_cover(&rows, &snap.key.rows())
                 {
                     // The upcoming GPU op unconditionally overwrites 100% of `snap`'s physical
                     // pages; the worker discards `snap` without a CPU readback + swizzle.
@@ -127,7 +141,15 @@ impl VkMaxwell3dSink {
                     let by_others = superseded_image_ids
                         .get(..superseded_by_others)
                         .unwrap_or_default();
-                    self.try_hand_over(next, target_keys, by_others, target, bus)?
+                    self.try_hand_over(
+                        next,
+                        target_keys,
+                        by_others,
+                        target,
+                        snapshots,
+                        work_seqs,
+                        bus,
+                    )?
                 } else {
                     HandedOver::Refused("old_snapshots")
                 };
@@ -137,6 +159,7 @@ impl VkMaxwell3dSink {
                         handed_over = handed_over.saturating_add(1);
                         // What is known of the next targets was true before these images.
                         cur_mirror_epoch = 0;
+                        cache_base_valid = false;
                         *snapshots = self.mirror.list();
                     }
                     HandedOver::Refused(why) => {
@@ -214,28 +237,39 @@ impl VkMaxwell3dSink {
         }
         if landed_any {
             self.last_pre_land_mirror_epoch = 0;
+            self.last_pre_land_topology_epoch = 0;
+            self.last_pre_land_land_epoch = 0;
             self.pre_land_under_budget = false;
             self.pre_land_clean_keys.clear();
             *snapshots = self.query_resident_surfaces(target)?;
         } else if !is_verify
             && cur_mirror_epoch != 0
             && cur_mirror_epoch == self.effective_mirror_epoch()
+            && self.mirror.surfaces(snapshots).are_current()
         {
-            if self.last_pre_land_mirror_epoch != cur_mirror_epoch {
-                self.last_pre_land_mirror_epoch = cur_mirror_epoch;
+            self.last_pre_land_mirror_epoch = cur_mirror_epoch;
+            if self.last_pre_land_topology_epoch != self.listed.topology
+                || self.last_pre_land_land_epoch != self.listed.land
+            {
+                self.last_pre_land_topology_epoch = self.listed.topology;
+                self.last_pre_land_land_epoch = self.listed.land;
                 self.pre_land_clean_keys.clear();
             }
             self.pre_land_under_budget = rem_count < high_count && rem_bytes < budget.expected;
             if self.pre_land_clean_keys.len() >= 512 {
                 self.pre_land_clean_keys.clear();
             }
+            let now = self.mirror.changes().now();
             for tk_idx in clean_now {
                 if let Some(next) = target_keys.get(tk_idx) {
-                    self.pre_land_clean_keys.insert(next.key.clone());
+                    self.pre_land_clean_keys
+                        .insert(next.key.clone(), (now, bounds_of(&next.key.phys_ranges)));
                 }
             }
         } else {
             self.last_pre_land_mirror_epoch = 0;
+            self.last_pre_land_topology_epoch = 0;
+            self.last_pre_land_land_epoch = 0;
             self.pre_land_under_budget = false;
             self.pre_land_clean_keys.clear();
         }
@@ -270,7 +304,7 @@ impl VkMaxwell3dSink {
             .res_query_roundtrips
             .fetch_add(1, Ordering::Relaxed);
         // Ensure worker is alive before querying.
-        let _ = self.sync_device_caps(target);
+        let _ = self.sync_image_caps(target);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self
             .ensure_worker_flushed()?
@@ -319,12 +353,14 @@ impl VkMaxwell3dSink {
         self.mirror.update(added, removed_ids);
         self.local_mirror_bumps = self.local_mirror_bumps.wrapping_add(1);
         self.listed.mirror = self.listed.mirror.wrapping_add(1);
+        self.last_pre_land_mirror_epoch = 0;
         if topology_changed {
             self.topology_epoch.fetch_add(1, Ordering::Release);
             self.listed.topology = self.listed.topology.wrapping_add(1);
+            self.last_pre_land_topology_epoch = 0;
+            self.pre_land_under_budget = false;
+            self.pre_land_clean_keys.clear();
         }
-        self.last_pre_land_mirror_epoch = 0;
-        self.pre_land_clean_keys.clear();
         if added_new_color_surface {
             self.has_optimistic_snapshots = true;
         }
@@ -635,7 +671,7 @@ pub(super) fn build_fermi2d_resident_key(
     ))
 }
 
-impl VkMaxwell3dSink {
+impl DataStage {
     pub(super) fn keep_draw_preamble(&mut self, cached: Box<LastDrawPreambleCache>) {
         for unused in self.draw_preambles.keep(cached.state_epoch, cached) {
             self.recycle_missed_preamble(unused);
@@ -684,13 +720,15 @@ impl VkMaxwell3dSink {
     }
 
     pub(super) fn recycle_missed_preamble(&mut self, mut cached: Box<LastDrawPreambleCache>) {
-        cached.ctx.rts.clear();
-        if cached.ctx.rts.capacity() > self.scratch_ctx_rts.capacity() {
-            std::mem::swap(&mut self.scratch_ctx_rts, &mut cached.ctx.rts);
-        }
-        cached.ctx.formats.clear();
-        if cached.ctx.formats.capacity() > self.scratch_ctx_formats.capacity() {
-            std::mem::swap(&mut self.scratch_ctx_formats, &mut cached.ctx.formats);
+        if let Some(ctx) = Arc::get_mut(&mut cached.ctx) {
+            ctx.rts.clear();
+            if ctx.rts.capacity() > self.scratch_ctx_rts.capacity() {
+                std::mem::swap(&mut self.scratch_ctx_rts, &mut ctx.rts);
+            }
+            ctx.formats.clear();
+            if ctx.formats.capacity() > self.scratch_ctx_formats.capacity() {
+                std::mem::swap(&mut self.scratch_ctx_formats, &mut ctx.formats);
+            }
         }
         cached.override_blends.clear();
         if let Some(mut arc) = cached.payload.take()
@@ -721,5 +759,62 @@ impl VkMaxwell3dSink {
             self.local_preamble_arc_pool.extend(guard.drain(..));
         }
         self.local_preamble_arc_pool.pop()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maxwell_3d_sink::surface_mirror::tests::surface;
+    use crate::maxwell_3d_sink::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
+
+    #[test]
+    fn pre_land_clean_keys_survive_disjoint_dirty_and_invalidate_on_overlap_or_topology() {
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        let surf_a = surface(1, &[(0x10_0000, 0x1000)], false);
+        let surf_b = surface(2, &[(0x20_0000, 0x1000)], false);
+        let surf_c = surface(3, &[(0x10_0800, 0x1000)], false);
+        sink.image
+            .mirror
+            .update(vec![surf_a.clone(), surf_b.clone(), surf_c.clone()], &[]);
+        sink.image.cached_mirror_epoch = 1;
+        sink.image.listed = SurfaceEpochs {
+            mirror: 1,
+            topology: 1,
+            land: 1,
+        };
+        sink.image.last_pre_land_topology_epoch = 1;
+        sink.image.last_pre_land_land_epoch = 1;
+        sink.image.pre_land_under_budget = true;
+
+        let now = sink.image.mirror.changes().now();
+        sink.image.pre_land_clean_keys.insert(
+            surf_a.key.clone(),
+            (now, bounds_of(&surf_a.key.phys_ranges)),
+        );
+
+        // Non-topology dirty update on disjoint surface B keeps A's cached entry valid.
+        let mut dirty_b = surf_b.clone();
+        dirty_b.dirty_on_gpu = true;
+        sink.image
+            .apply_optimistic_surface_updates(vec![dirty_b], &[], false);
+        assert_eq!(sink.image.last_pre_land_topology_epoch, 1);
+        let &(seen_a, bounds_a) = sink.image.pre_land_clean_keys.get(&surf_a.key).unwrap();
+        assert!(!sink.image.mirror.changes().any_since(seen_a, bounds_a));
+
+        // Non-topology dirty update on overlapping surface C invalidates A via change bounds.
+        let mut dirty_c = surf_c.clone();
+        dirty_c.dirty_on_gpu = true;
+        sink.image
+            .apply_optimistic_surface_updates(vec![dirty_c], &[], false);
+        assert!(sink.image.mirror.changes().any_since(seen_a, bounds_a));
+
+        // Topology change (new surface D) clears pre_land_clean_keys and resets topology epoch.
+        let surf_d = surface(4, &[(0x30_0000, 0x1000)], true);
+        sink.image
+            .apply_optimistic_surface_updates(vec![surf_d], &[], false);
+        assert_eq!(sink.image.last_pre_land_topology_epoch, 0);
+        assert!(!sink.image.pre_land_under_budget);
+        assert!(sink.image.pre_land_clean_keys.is_empty());
     }
 }

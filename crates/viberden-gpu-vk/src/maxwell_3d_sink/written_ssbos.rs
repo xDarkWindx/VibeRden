@@ -4,15 +4,16 @@
 //! reads that memory finds out that the GPU has it.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_policy::ReadbackEagerMode;
 use viberden_types::{ByteLen, GpuVAddr, WorkSeq};
 
-use super::VkMaxwell3dSink;
+use super::data_stage::{DataStage, LocalDirtySsboState};
 use super::dirty_records::PIECE_BYTES;
 use super::dirty_ssbo::{EarlyLandWriteSeqStatus, ssbo_producer_id};
-use crate::maxwell_3d::{EarlyCopy, SsboPart};
+use crate::maxwell_3d::{EarlyCopy, SsboPart, Vk3dPerfAtomics};
 use crate::spans;
 
 const PAGE_MASK: u64 = 0xFFF;
@@ -24,6 +25,7 @@ pub(super) struct WrittenRange {
     pub(super) content_id: u64,
     pub(super) start: u64,
     pub(super) end: u64,
+    pub(super) write_bounded: bool,
 }
 
 /// Adds `len` bytes at `offset` of a window, joined to a range of the same window that they touch.
@@ -33,6 +35,18 @@ pub(super) fn add_written_range(
     content_id: u64,
     offset: u64,
     len: u64,
+) {
+    add_written_range_bounded(ranges, entry_base, content_id, offset, len, true);
+}
+
+/// Like [`add_written_range`], recording whether the write extent was proven bounded.
+pub(super) fn add_written_range_bounded(
+    ranges: &mut Vec<WrittenRange>,
+    entry_base: u64,
+    content_id: u64,
+    offset: u64,
+    len: u64,
+    write_bounded: bool,
 ) {
     if len == 0 {
         return;
@@ -44,12 +58,14 @@ pub(super) fn add_written_range(
     {
         known.start = known.start.min(offset);
         known.end = known.end.max(end);
+        known.write_bounded &= write_bounded;
     } else {
         ranges.push(WrittenRange {
             entry_base,
             content_id,
             start: offset,
             end,
+            write_bounded,
         });
     }
 }
@@ -97,7 +113,7 @@ impl EarlyPart<'_> {
     }
 }
 
-impl VkMaxwell3dSink {
+impl DataStage {
     /// Registers `ranges` as bytes that only the GPU has. Lists in `early_copies` the pieces of them
     /// that are usually read, which the worker copies back without being asked.
     ///
@@ -107,6 +123,7 @@ impl VkMaxwell3dSink {
         &mut self,
         ranges: &[WrittenRange],
         early_copies: &mut Vec<EarlyCopy>,
+        op_seq: u64,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         early_copies.clear();
@@ -124,7 +141,7 @@ impl VkMaxwell3dSink {
                 spans: self.usually_read(range),
                 copies: &mut *early_copies,
             });
-            self.register_written_range(*range, early, bus)?;
+            self.register_written_range(*range, early, op_seq, bus)?;
         }
         Ok(())
     }
@@ -168,6 +185,7 @@ impl VkMaxwell3dSink {
         &mut self,
         range: WrittenRange,
         early: Option<EarlyPart<'_>>,
+        op_seq: u64,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let WrittenRange {
@@ -175,13 +193,25 @@ impl VkMaxwell3dSink {
             content_id,
             ..
         } = range;
-        let Some(entry_len) = self.ssbo_content_cache.window_len(entry_base, content_id) else {
+        if self.local_dirty_ssbo_gen != self.dirty_ssbos.non_report_inval_gen() {
+            self.forget_dirty_ssbo_copies(self.dirty_ssbos.non_report_inval_gen());
+        }
+        let local_pub_rev = self
+            .local_dirty_ssbo_spans
+            .get(&content_id)
+            .map(|l| l.published_meta_rev);
+        let Some((entry_len, exact, mut cached_meta)) =
+            self.ssbo_content_cache.lookup_for_written_register(
+                entry_base,
+                content_id,
+                range.start,
+                range.end,
+                local_pub_rev,
+                local_pub_rev.is_some(),
+            )
+        else {
             return Ok(());
         };
-        let exact = (range.start.min(entry_len), range.end.min(entry_len));
-        if exact.0 >= exact.1 {
-            return Ok(());
-        }
         // Memory is watched by whole pages, inside the window.
         let first = entry_base.saturating_add(exact.0) & !PAGE_MASK;
         let last = entry_base.saturating_add(exact.1).saturating_add(PAGE_MASK) & !PAGE_MASK;
@@ -189,20 +219,115 @@ impl VkMaxwell3dSink {
             first.saturating_sub(entry_base),
             last.saturating_sub(entry_base).min(entry_len),
         );
-        let missing = match self.unregistered(content_id, pages, exact) {
+        if let Some(local) = self.local_dirty_ssbo_spans.get_mut(&content_id)
+            && spans::covers(&local.held.0, pages)
+            && spans::covers(&local.held.1, exact)
+        {
+            if early.is_none() {
+                if op_seq > local.last_op_seq.load(Ordering::Relaxed) {
+                    local.last_op_seq.store(op_seq, Ordering::Release);
+                }
+                if let Some(meta) = cached_meta {
+                    local.published_meta_rev = meta.meta_rev;
+                    self.dirty_ssbos
+                        .update_written_meta(content_id, meta, op_seq);
+                }
+                return Ok(());
+            }
+            let new_rev = cached_meta.as_ref().map(|m| m.meta_rev);
+            let is_empty_early = early.as_ref().is_some_and(|e| e.spans.is_empty());
+            let t_empty_early = if is_empty_early {
+                self.perf
+                    .written_ssbo_empty_early_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                self.perf.start_timer()
+            } else {
+                None
+            };
+            // `local.held.1` already covers `exact` under the current `non_report_inval_gen`, so
+            // `dirty_span_ops` already covers `exact`; pass `(0, 0)` to skip re-scanning it.
+            let number = self.number_registered_write(
+                content_id,
+                pages,
+                (0, 0),
+                &[],
+                op_seq,
+                cached_meta,
+                bus,
+            )?;
+            if let Some(number) = number {
+                if let Some(rev) = new_rev
+                    && let Some(local) = self.local_dirty_ssbo_spans.get_mut(&content_id)
+                {
+                    local.published_meta_rev = rev;
+                }
+                if let Some(early) = early {
+                    early.ask(content_id, number.get());
+                }
+                if is_empty_early {
+                    Vk3dPerfAtomics::add_ns_opt(
+                        &self.perf.written_ssbo_empty_early_ns,
+                        t_empty_early,
+                    );
+                }
+                return Ok(());
+            }
+            if is_empty_early {
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.written_ssbo_empty_early_ns, t_empty_early);
+            }
+            cached_meta = self
+                .ssbo_content_cache
+                .written_buffer_meta(entry_base, content_id);
+        }
+        let written_meta = cached_meta.or_else(|| {
+            self.ssbo_content_cache
+                .written_buffer_meta(entry_base, content_id)
+        });
+        let published_meta_rev = written_meta.as_ref().map_or(0, |m| m.meta_rev);
+        let missing = match self.unregistered_uncached(
+            content_id,
+            pages,
+            exact,
+            range.write_bounded,
+            op_seq,
+            written_meta.as_ref().map(Arc::clone),
+        ) {
             Unregistered::Pages(missing) => missing,
             Unregistered::Bytes(phys) => {
                 if phys.is_empty() && early.is_none() {
                     (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
                     return Ok(());
                 }
-                let number = self.number_registered_write(content_id, pages, &phys, bus)?;
+                let is_empty_early =
+                    phys.is_empty() && early.as_ref().is_some_and(|e| e.spans.is_empty());
+                let t_empty_early = if is_empty_early {
+                    self.perf
+                        .written_ssbo_empty_early_calls
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.perf.start_timer()
+                } else {
+                    None
+                };
+                let number = self
+                    .number_registered_write(content_id, pages, exact, &phys, op_seq, None, bus)?;
                 if let Some(number) = number {
                     if let Some(early) = early {
                         early.ask(content_id, number.get());
                     }
+                    if is_empty_early {
+                        Vk3dPerfAtomics::add_ns_opt(
+                            &self.perf.written_ssbo_empty_early_ns,
+                            t_empty_early,
+                        );
+                    }
                     (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
                     return Ok(());
+                }
+                if is_empty_early {
+                    Vk3dPerfAtomics::add_ns_opt(
+                        &self.perf.written_ssbo_empty_early_ns,
+                        t_empty_early,
+                    );
                 }
                 vec![pages]
             }
@@ -210,7 +335,7 @@ impl VkMaxwell3dSink {
         let write_seq = self.next_work_seq();
         let mut segments: Vec<(u64, u64, u64)> = Vec::new();
         for &(start, end) in &missing {
-            let Ok(phys) = self.phys_range_cache.resolve(
+            let Ok(phys) = self.phys_range_cache.resolve_slice(
                 GpuVAddr::new(entry_base.saturating_add(start)),
                 ByteLen::new(end.saturating_sub(start)),
                 bus,
@@ -228,22 +353,47 @@ impl VkMaxwell3dSink {
         }
         // The index knows the bytes before memory traps on them: an access that traps looks for
         // them there.
-        let added = self.dirty_ssbos.insert_dirty_spans(
+        let added = self.dirty_ssbos.insert_dirty_spans_with_op(
             entry_base,
             content_id,
             write_seq.get(),
             &missing,
             &[exact],
             &segments,
+            range.write_bounded,
+            op_seq,
+            written_meta,
         );
         (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
         // Only these bytes: something else that is on the same page may be read and watched as if
         // the GPU had not written there.
-        bus.mark_gpu_image_producer_ranges(
+        let armed_pair = bus.mark_gpu_image_producer_ranges_with_armed_epochs(
             ssbo_producer_id(content_id),
             &added.new_phys,
             write_seq,
         )?;
+        let mut final_meta_rev = published_meta_rev;
+        if let Some((pre_armed, post_armed)) = armed_pair
+            && added
+                .new_phys
+                .iter()
+                .all(|&(pa, len)| len > 0 && (pa & 0xFFF) == 0 && (len & 0xFFF) == 0)
+            && self.ssbo_content_cache.note_self_producer_marked(
+                entry_base,
+                content_id,
+                &added.new_phys,
+                pre_armed,
+                post_armed,
+                bus,
+            )
+            && let Some(updated_meta) = self
+                .ssbo_content_cache
+                .written_buffer_meta(entry_base, content_id)
+        {
+            final_meta_rev = updated_meta.meta_rev;
+            self.dirty_ssbos
+                .update_written_meta(content_id, updated_meta, op_seq);
+        }
         if let Some(all) = &added.landing {
             // What was there before may be on its way to memory from before this write.
             bus.advance_gpu_image_producer_work_seq(
@@ -252,43 +402,57 @@ impl VkMaxwell3dSink {
                 write_seq,
             )?;
         }
-        self.follow_dirty_ssbo_gen(added.index_gens);
-        self.local_dirty_ssbo_spans.insert(content_id, added.held);
+        self.follow_dirty_ssbo_gen((added.inval_gen, added.inval_gen));
+        self.local_dirty_ssbo_spans.insert(
+            content_id,
+            LocalDirtySsboState {
+                held: added.held,
+                last_op_seq: added.last_op_seq,
+                published_meta_rev: final_meta_rev,
+            },
+        );
         if let Some(early) = early {
             early.ask(content_id, write_seq.get());
         }
         Ok(())
     }
 
-    fn unregistered(
+    fn unregistered_uncached(
         &mut self,
         content_id: u64,
         pages: (u64, u64),
         exact: (u64, u64),
+        write_bounded: bool,
+        op_seq: u64,
+        written_meta: Option<Arc<super::dirty_records::WrittenBufferMeta>>,
     ) -> Unregistered {
-        if self.local_dirty_ssbo_gen != self.dirty_ssbos.mutation_gen() {
-            self.forget_dirty_ssbo_copies(self.dirty_ssbos.mutation_gen());
-        }
-        let known = self.local_dirty_ssbo_spans.get(&content_id).is_some_and(
-            |(known_pages, known_exact)| {
-                spans::covers(known_pages, pages) && spans::covers(known_exact, exact)
-            },
-        );
-        if known {
-            return Unregistered::Bytes(Arc::from([]));
-        }
+        let published_meta_rev = written_meta.as_ref().map_or(0, |m| m.meta_rev);
         let (live, _) = self.dirty_ssbos.clone_dirty_and_exact_spans(content_id);
         let missing = spans::without(&[pages], &live);
         if !missing.is_empty() {
             return Unregistered::Pages(missing);
         }
-        let added = (self.dirty_ssbos).add_exact_dirty_span(content_id, pages, exact);
+        let added = (self.dirty_ssbos).add_exact_dirty_span_with_op(
+            content_id,
+            pages,
+            exact,
+            write_bounded,
+            op_seq,
+            written_meta,
+        );
         let Some(added) = added else {
             // It landed in between.
             return Unregistered::Pages(vec![pages]);
         };
-        self.follow_dirty_ssbo_gen(added.index_gens);
-        self.local_dirty_ssbo_spans.insert(content_id, added.held);
+        self.follow_dirty_ssbo_gen((added.inval_gen, added.inval_gen));
+        self.local_dirty_ssbo_spans.insert(
+            content_id,
+            LocalDirtySsboState {
+                held: added.held,
+                last_op_seq: added.last_op_seq,
+                published_meta_rev,
+            },
+        );
         Unregistered::Bytes(added.new_phys)
     }
 
@@ -298,16 +462,29 @@ impl VkMaxwell3dSink {
     ///
     /// Every write has its own number, and the index has it before the command is sent: a copy may
     /// land at any moment, and memory takes a number once for a byte.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries write span, op_seq, and read-only WrittenBuffers metadata"
+    )]
     fn number_registered_write(
         &mut self,
         content_id: u64,
         pages: (u64, u64),
+        exact: (u64, u64),
         new: &[(u64, u64)],
+        op_seq: u64,
+        written_meta: Option<Arc<super::dirty_records::WrittenBufferMeta>>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Option<WorkSeq>, GpuExecError> {
         let write_seq = self.next_work_seq();
-        let status =
-            (self.dirty_ssbos).set_write_seq_if_early_landing(content_id, pages, write_seq.get());
+        let status = (self.dirty_ssbos).set_write_seq_if_early_landing_with_op(
+            content_id,
+            pages,
+            exact,
+            write_seq.get(),
+            op_seq,
+            written_meta,
+        );
         let Some(status) = status else {
             return Ok(None);
         };

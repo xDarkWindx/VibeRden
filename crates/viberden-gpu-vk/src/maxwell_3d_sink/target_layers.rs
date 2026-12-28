@@ -4,6 +4,8 @@
 //! Such a draw goes to one image with every layer: a volume for a 3D target, an array otherwise.
 //! All other draws reach the first layer only, which is a surface of its own.
 
+use std::borrow::Cow;
+
 use viberden_gpu_core::Maxwell3dZetaTarget;
 use viberden_gpu_core::maxwell::MaxwellFrontError;
 use viberden_gpu_core::maxwell::{
@@ -45,7 +47,7 @@ impl DrawnLayers {
         let (last, passed_on) = match optional {
             Some(stages) => {
                 let last = stages.gs.as_ref().or(stages.tes.as_ref());
-                (last.map_or(vertex, |(_, tr)| tr), stages.passthrough)
+                (last.map_or(vertex, |(_, tr, _)| tr), stages.passthrough)
             }
             None => (vertex, AttributeWords::default()),
         };
@@ -255,7 +257,7 @@ pub(super) fn read_zeta_layers(
 }
 
 /// The bytes of one layer and the runs of physical memory where they go.
-type LayerBytes<'a> = (Vec<u8>, &'a [(u64, u64)]);
+type LayerBytes<'a> = (Cow<'a, [u8]>, Cow<'a, [(u64, u64)]>);
 
 /// A surface as guest memory has it.
 pub(super) struct PackedSurface<'a>(Vec<LayerBytes<'a>>);
@@ -268,11 +270,14 @@ impl<'a> PackedSurface<'a> {
         Ok(Self(match pack_layers(readback, turing_gob_swap)? {
             Some((layers, places)) => layers
                 .into_iter()
-                .zip(places.iter().map(Vec::as_slice))
+                .map(Cow::Owned)
+                .zip(places.iter().map(|runs| Cow::Borrowed(runs.as_slice())))
                 .collect(),
+            // The bytes are those of the whole place of the surface; the ones after its rows stay
+            // as guest memory has them.
             None => vec![(
                 pack_dirty_surface_for_guest(readback, turing_gob_swap)?,
-                readback.key.phys_ranges.as_ref(),
+                Cow::Owned(readback.key.rows().to_vec()),
             )],
         }))
     }
@@ -281,8 +286,8 @@ impl<'a> PackedSurface<'a> {
     pub(super) fn writes(&self) -> Vec<(u64, &[u8])> {
         let mut writes = Vec::new();
         for (bytes, runs) in &self.0 {
-            let mut left = bytes.as_slice();
-            for &(start, len) in *runs {
+            let mut left: &[u8] = bytes.as_ref();
+            for &(start, len) in runs.iter() {
                 let len = usize::try_from(len).unwrap_or(usize::MAX).min(left.len());
                 let (run, rest) = left.split_at_checked(len).unwrap_or((left, &[]));
                 if run.is_empty() {
@@ -337,8 +342,9 @@ fn pack_layers(
                         Some(bytes) => Some(part(bytes, layer)?),
                         None => None,
                     },
+                    origin: readback.origin,
                 };
-                packed.push(pack_dirty_surface_for_guest(&one, turing_gob_swap)?);
+                packed.push(pack_dirty_surface_for_guest(&one, turing_gob_swap)?.into_owned());
             }
             Ok(Some((packed, layer_phys_ranges)))
         }

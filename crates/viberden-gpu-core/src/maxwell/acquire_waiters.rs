@@ -158,7 +158,7 @@ impl AcquireWaiters {
     }
 
     /// Marks the waits that `word`, just released at `addr`, meets.
-    pub(super) fn landed(&self, addr: GpuVAddr, word: u32) {
+    pub fn landed(&self, addr: GpuVAddr, word: u32) {
         // Pairs with the fence in `wait`: the word is visible before this looks for waits.
         fence(Ordering::SeqCst);
         if self.shared.len.load(Ordering::Acquire) == 0 {

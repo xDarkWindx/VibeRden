@@ -27,7 +27,7 @@ use super::{
 use crate::maxwell_3d::{Maxwell3dTopology, Vk3dPerfAtomics, translate_config_for_rts};
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 
-impl VkMaxwell3dSink {
+impl super::data_stage::DataStage {
     fn dump_failed_shader(
         &self,
         bytecode: &[u8],
@@ -103,17 +103,15 @@ impl VkMaxwell3dSink {
             .map_err(|err| format!("failed to write `{}`: {err}", spv_path.display()))
     }
 
-    #[cfg(test)]
-    pub(super) fn translate_stage_shader(
-        &mut self,
-        bytecode: &[u8],
-        config: &TranslateConfig,
-        err_tag: &'static str,
-    ) -> Result<CachedStageTranslation, GpuExecError> {
-        self.translate_stage_shader_with_digest(bytecode, None, None, config, err_tag)
+    pub(super) fn apply_device_caps(&mut self, caps: ShaderDeviceCaps) {
+        self.translate_config.device_caps = caps;
+        self.cbuf_read_cache.zero_past_range = caps.supports_robust_buffer_access2;
+        self.device_caps_synced = true;
+        self.draw_shaders_cache.clear();
+        self.draw_preambles = ByDrawState::default();
     }
 
-    fn translate_stage_shader_with_digest(
+    pub(super) fn translate_stage_shader_with_digest(
         &mut self,
         bytecode: &[u8],
         bytecode_arc: Option<&Arc<[u8]>>,
@@ -211,67 +209,24 @@ impl VkMaxwell3dSink {
         Ok((cache_key, arc_res, arc_bytecode, digest))
     }
 
-    pub(super) fn apply_device_caps(&mut self, caps: ShaderDeviceCaps) {
-        self.translate_config.device_caps = caps;
-        self.cbuf_read_cache.zero_past_range = caps.supports_robust_buffer_access2;
-        self.device_caps_synced = true;
-        self.draw_shaders_cache.clear();
-        self.draw_preambles = ByDrawState::default();
-    }
-
-    pub(super) fn try_pull_cached_device_caps(&mut self) {
-        if self.device_caps_synced {
-            return;
-        }
-        let cached = *self
-            .synced_device_caps
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(caps) = cached {
-            self.apply_device_caps(caps);
-        }
-    }
-
-    pub(super) fn sync_device_caps(
-        &mut self,
-        target: &ActiveSessionKey,
-    ) -> Result<(), GpuExecError> {
-        self.try_pull_cached_device_caps();
-        if self.device_caps_synced {
-            return Ok(());
-        }
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self
-            .ensure_worker_flushed()?
-            .send(WorkerMsg::QueryDeviceCaps {
-                target: *target,
-                reply: reply_tx,
-            });
-        if send_res.is_err() {
-            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
-            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
-        }
-        let caps = self.finish_worker_reply(reply_rx.recv())?;
-        self.apply_device_caps(caps);
-        Ok(())
-    }
-
-    fn translate_stage_with_device_caps_sync<F>(
+    fn translate_stage_with_caps_sync<F>(
         &mut self,
         bytecode: &Arc<[u8]>,
         digest: Option<ShaderBytecodeDigest>,
         ctx: &ValidatedDrawContext,
         err_tag: &'static str,
+        sync_caps: &mut dyn FnMut(&ActiveSessionKey) -> Result<ShaderDeviceCaps, GpuExecError>,
         build_cfg: F,
     ) -> Result<CachedStageTranslation, GpuExecError>
     where
         F: Fn(&TranslateConfig) -> TranslateConfig,
     {
+        let cfg = build_cfg(&self.translate_config);
         match self.translate_stage_shader_with_digest(
             bytecode,
             Some(bytecode),
             digest,
-            &build_cfg(&self.translate_config),
+            &cfg,
             err_tag,
         ) {
             Ok(tr) => Ok(tr),
@@ -290,12 +245,14 @@ impl VkMaxwell3dSink {
                     None,
                     Maxwell3dSampleCount::S1,
                 );
-                self.sync_device_caps(&target_key)?;
+                let caps = sync_caps(&target_key)?;
+                self.apply_device_caps(caps);
+                let cfg = build_cfg(&self.translate_config);
                 self.translate_stage_shader_with_digest(
                     bytecode,
                     Some(bytecode),
                     digest,
-                    &build_cfg(&self.translate_config),
+                    &cfg,
                     err_tag,
                 )
             }
@@ -319,6 +276,9 @@ impl VkMaxwell3dSink {
         dual_source_blend: bool,
         xfb_config: Option<&Arc<XfbConfig>>,
         mesh: Option<&MeshDrawState>,
+        demote: bool,
+        dual_src_supported: bool,
+        sync_caps: &mut dyn FnMut(&ActiveSessionKey) -> Result<ShaderDeviceCaps, GpuExecError>,
     ) -> Result<(CachedStageTranslation, CachedStageTranslation), GpuExecError> {
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
         let y_negate = cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft;
@@ -327,20 +287,17 @@ impl VkMaxwell3dSink {
         } else {
             ShaderIsa::Maxwell
         };
-        if !self.device_caps_synced {
-            self.try_pull_cached_device_caps();
-        }
         let vertex_input_types = build_vertex_input_types_from_attribs(&cmd.vertex_attribs);
-        let demote = self.demote_supported.load(Ordering::Acquire);
         // Heap samplers are indexed by the TIC index when the sampler pool is linked.
         let linked_tsc = ctx.via_header_index;
-        let dual_src = dual_source_blend && self.dual_src_blend_supported.load(Ordering::Acquire);
+        let dual_src = dual_source_blend && dual_src_supported;
         let vs_is_last_geo = !cmd.tes_program.enabled && !cmd.gs_program.enabled;
-        let vs_tr = self.translate_stage_with_device_caps_sync(
+        let vs_tr = self.translate_stage_with_caps_sync(
             vs_bytecode,
             vs_digest,
             ctx,
             "maxwell3d_vs_translate_failed",
+            sync_caps,
             |base| {
                 let mut c = base.clone();
                 c.isa = shader_isa;
@@ -360,11 +317,12 @@ impl VkMaxwell3dSink {
                 c
             },
         )?;
-        let fs_tr = self.translate_stage_with_device_caps_sync(
+        let fs_tr = self.translate_stage_with_caps_sync(
             fs_bytecode,
             fs_digest,
             ctx,
             "maxwell3d_fs_translate_failed",
+            sync_caps,
             |base| {
                 let mut c = translate_config_for_rts(base, ctx.formats.iter().copied().map(Some));
                 c.isa = shader_isa;
@@ -390,7 +348,8 @@ impl VkMaxwell3dSink {
                 None,
                 Maxwell3dSampleCount::S1,
             );
-            self.sync_device_caps(&target_key)?;
+            let caps = sync_caps(&target_key)?;
+            self.apply_device_caps(caps);
         }
         Ok((vs_tr, fs_tr))
     }
@@ -408,6 +367,7 @@ impl VkMaxwell3dSink {
         mesh: Option<&MeshDrawState>,
         vertex_outputs: &[AttrId],
         bus: &mut dyn GpuMemoryBus,
+        sync_caps: &mut dyn FnMut(&ActiveSessionKey) -> Result<ShaderDeviceCaps, GpuExecError>,
     ) -> Result<OptionalDrawStages, GpuExecError> {
         let y_negate = cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft;
         let shader_isa = if cmd.is_ampere_shader {
@@ -457,8 +417,8 @@ impl VkMaxwell3dSink {
             };
             let passthrough = passthrough_words(&bc, written, cmd.attribute_skip_mask);
             let is_last_geo = stage == last_geo;
-            let (_, tr, bc_out, _) =
-                self.translate_stage_with_device_caps_sync(&bc, dig, ctx, err_op, |base| {
+            let (_, tr, bc_out, dig_out) =
+                self.translate_stage_with_caps_sync(&bc, dig, ctx, err_op, sync_caps, |base| {
                     let mut c = base.clone();
                     c.isa = shader_isa;
                     c.linked_tsc = linked_tsc;
@@ -479,7 +439,7 @@ impl VkMaxwell3dSink {
                     }
                     c
                 })?;
-            Ok(Some((bc_out, tr)))
+            Ok(Some((bc_out, tr, dig_out)))
         };
         let tcs = fetch_one(
             cmd.tcs_program,
@@ -495,7 +455,7 @@ impl VkMaxwell3dSink {
             &[],
             "maxwell3d_tes_translate_failed",
         )?;
-        let written = tes.as_ref().map_or(vertex_outputs, |(_, tr)| {
+        let written = tes.as_ref().map_or(vertex_outputs, |(_, tr, _)| {
             tr.resources.output_attrs.as_slice()
         });
         let gs = fetch_one(
@@ -507,7 +467,7 @@ impl VkMaxwell3dSink {
         )?;
         let passthrough = gs
             .as_ref()
-            .map_or_default(|(bc, _)| passthrough_words(bc, written, cmd.attribute_skip_mask));
+            .map_or_default(|(bc, _, _)| passthrough_words(bc, written, cmd.attribute_skip_mask));
         // Task and mesh are the first and last stages of a mesh pipeline, so the mesh program goes
         // where a geometry program would.
         let out = if mesh.is_some() {
@@ -533,9 +493,72 @@ impl VkMaxwell3dSink {
                 None,
                 Maxwell3dSampleCount::S1,
             );
-            self.sync_device_caps(&target_key)?;
+            let caps = sync_caps(&target_key)?;
+            self.apply_device_caps(caps);
         }
         Ok(out)
+    }
+}
+
+impl VkMaxwell3dSink {
+    #[cfg(test)]
+    pub(super) fn translate_stage_shader(
+        &mut self,
+        bytecode: &[u8],
+        config: &TranslateConfig,
+        err_tag: &'static str,
+    ) -> Result<CachedStageTranslation, GpuExecError> {
+        let res = self
+            .data
+            .translate_stage_shader_with_digest(bytecode, None, None, config, err_tag);
+        if res.is_err() {
+            self.image.last_vk_error = None;
+        }
+        res
+    }
+
+    pub(super) fn apply_device_caps(&mut self, caps: ShaderDeviceCaps) {
+        self.data.apply_device_caps(caps);
+        self.image.device_caps_synced = true;
+    }
+
+    pub(super) fn try_pull_cached_device_caps(&mut self) {
+        if self.data.device_caps_synced {
+            return;
+        }
+        let cached = *self
+            .image
+            .synced_device_caps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(caps) = cached {
+            self.apply_device_caps(caps);
+        }
+    }
+
+    pub(super) fn sync_device_caps(
+        &mut self,
+        target: &ActiveSessionKey,
+    ) -> Result<(), GpuExecError> {
+        self.try_pull_cached_device_caps();
+        if self.data.device_caps_synced {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self
+            .image
+            .ensure_worker_flushed()?
+            .send(WorkerMsg::QueryDeviceCaps {
+                target: *target,
+                reply: reply_tx,
+            });
+        if send_res.is_err() {
+            self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        let caps = self.image.finish_worker_reply(reply_rx.recv())?;
+        self.apply_device_caps(caps);
+        Ok(())
     }
 }
 

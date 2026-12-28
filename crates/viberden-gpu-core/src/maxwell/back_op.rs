@@ -338,17 +338,55 @@ pub enum BackOp {
         /// Slot index (`0..SLOT_COUNT`).
         slot: u16,
     },
-    /// SL-5: copy one carried 32-bit word from `slot[word]` into a GPU-resident buffer at `dst_va`.
-    LandListWord {
-        /// Destination 40-bit GPU VA written by a 1-line linear compute I2M upload.
+    /// SL-5: copy `count` contiguous 32-bit words from `slot[first_word..first_word+count]` into a
+    /// GPU-resident buffer at `dst_va`.
+    LandListWords {
+        /// Destination 40-bit GPU VA written by linear compute I2M uploads.
         dst_va: GpuVAddr,
         /// Source slot index (`0..SLOT_COUNT`).
         slot: u16,
-        /// Word index within `slot` (`0..3`).
-        word: u8,
+        /// First word index within `slot` (`0..3`).
+        first_word: u8,
+        /// Number of contiguous 32-bit words (`1..=3`, `first_word + count <= 3`).
+        count: u8,
     },
     /// SL-5: concretized compute MME64 Data RAM and register patches applied before a macro runs.
     PatchComputeListState(Box<ComputeListPatches>),
+    /// Signals `GPUBack` that a mid-submit semaphore acquire was satisfied by reading guest RAM,
+    /// invalidating per-submit CPU-visibility stamps without triggering end-of-submit flushing.
+    CpuMemorySync,
+}
+
+impl BackOp {
+    /// The variant's name, for diagnostics that tell operations apart by kind.
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::InlineCbufBatch { .. } => "InlineCbufBatch",
+            Self::DrawBase { .. } => "DrawBase",
+            Self::DrawDelta { .. } => "DrawDelta",
+            Self::ClearSurface { .. } => "ClearSurface",
+            Self::RenderCondition { .. } => "RenderCondition",
+            Self::Barrier3d { .. } => "Barrier3d",
+            Self::SyncpointIncrement { .. } => "SyncpointIncrement",
+            Self::SemaphoreRelease { .. } => "SemaphoreRelease",
+            Self::SemaphoreReportRelease { .. } => "SemaphoreReportRelease",
+            Self::ZPassCounter { .. } => "ZPassCounter",
+            Self::CounterReport { .. } => "CounterReport",
+            Self::SemaphoreReportAcquire { .. } => "SemaphoreReportAcquire",
+            Self::I2mUpload { .. } => "I2mUpload",
+            Self::DmaCopy { .. } => "DmaCopy",
+            Self::DmaClear { .. } => "DmaClear",
+            Self::DmaQueryReport { .. } => "DmaQueryReport",
+            Self::Fermi2dMethod { .. } => "Fermi2dMethod",
+            Self::ComputeMethod { .. } => "ComputeMethod",
+            Self::SnapshotListWords { .. } => "SnapshotListWords",
+            Self::ReleaseListSlot { .. } => "ReleaseListSlot",
+            Self::LandListWords { .. } => "LandListWords",
+            Self::PatchComputeListState { .. } => "PatchComputeListState",
+            Self::CpuMemorySync { .. } => "CpuMemorySync",
+        }
+    }
 }
 
 /// Internal lightweight 3D op produced by [`Maxwell3dEngine`](super::Maxwell3dEngine)'s fast Front
@@ -587,6 +625,16 @@ pub trait BackOpSink {
 #[cfg(test)]
 mod tests {
     use super::{BackOp, Front3dOp};
+
+    #[test]
+    fn kind_name_is_the_name_of_the_variant() {
+        assert_eq!(BackOp::CpuMemorySync.kind_name(), "CpuMemorySync");
+        assert_eq!(
+            BackOp::SyncpointIncrement { id: 3 }.kind_name(),
+            "SyncpointIncrement"
+        );
+        assert_eq!(BackOp::Barrier3d { method: 0 }.kind_name(), "Barrier3d");
+    }
 
     #[test]
     fn back_op_is_send_and_compact() {

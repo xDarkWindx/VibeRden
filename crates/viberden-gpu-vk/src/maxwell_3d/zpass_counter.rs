@@ -193,6 +193,8 @@ pub(crate) struct ZPassLedger {
     selected: Option<ChannelHandle>,
     /// Events of the command buffer being recorded.
     recording: Vec<CounterEvent>,
+    /// Reusable cleared event buffer recycled from `settle()` to avoid per-submit allocations.
+    recycled_events: Vec<CounterEvent>,
     /// Events of the submitted command buffers, oldest first.
     submitted: VecDeque<(u64, Vec<CounterEvent>)>,
     totals: FxHashMap<ChannelHandle, u64>,
@@ -232,7 +234,9 @@ impl ZPassLedger {
     /// Ties the events recorded so far to the submission that finishes them.
     pub(crate) fn seal(&mut self, fence: u64) {
         if !self.recording.is_empty() {
-            let events = std::mem::take(&mut self.recording);
+            let mut next_buf = std::mem::take(&mut self.recycled_events);
+            next_buf.clear();
+            let events = std::mem::replace(&mut self.recording, next_buf);
             self.submitted.push_back((fence, events));
         }
     }
@@ -255,10 +259,10 @@ impl ZPassLedger {
             .front()
             .is_some_and(|&(fence, _)| fence <= completed)
         {
-            let Some((_, events)) = self.submitted.pop_front() else {
+            let Some((_, mut events)) = self.submitted.pop_front() else {
                 break;
             };
-            for event in events {
+            for event in events.drain(..) {
                 match event {
                     CounterEvent::Samples(counter, query) => {
                         let total = self.totals.entry(counter).or_insert(0);
@@ -288,6 +292,9 @@ impl ZPassLedger {
                         }
                     }
                 }
+            }
+            if events.capacity() <= 16_384 && events.capacity() > self.recycled_events.capacity() {
+                self.recycled_events = events;
             }
         }
     }
@@ -326,6 +333,41 @@ impl ZPassLedger {
 
     /// Offers each page whose reports are all known to `try_land`, once: its id, the number of its
     /// last report and its bytes. Forgets those that it takes.
+    fn collect_known_pages(&mut self) -> Vec<(u64, u64, Vec<ReportRun>)> {
+        if !std::mem::take(&mut self.has_news) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut news = std::mem::take(&mut self.news_pages);
+        for id in news.drain(..) {
+            let mut empty_remove = false;
+            if let Some(page) = self.pages.get_mut(&id) {
+                if std::mem::take(&mut page.is_news) && page.waiting == 0 {
+                    let runs = page.written_runs();
+                    if runs.is_empty() {
+                        empty_remove = true;
+                    } else {
+                        out.push((id, page.write_seq, runs));
+                    }
+                }
+            }
+            if empty_remove {
+                let _ = self.pages.remove(&id);
+            }
+        }
+        self.news_pages = news;
+        out
+    }
+
+    fn finalize_known_pages(&mut self, landed: &[(u64, bool)]) {
+        for &(id, ok) in landed {
+            if ok {
+                let _ = self.pages.remove(&id);
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn land_known_pages(&mut self, mut try_land: impl FnMut(u64, u64, &[ReportRun]) -> bool) {
         if !std::mem::take(&mut self.has_news) {
             return;
@@ -598,7 +640,7 @@ impl Maxwell3dVkSession {
     }
 
     fn settle_zpass_counters(&mut self) -> Res<()> {
-        self.submit_pending_batch_async()?;
+        self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::ZpassSync)?;
         self.seal_zpass_without_batch();
         while let Some(&(fence, _)) = self.zpass.ledger.submitted.front() {
             self.wait_and_settle_zpass(fence)?;
@@ -617,17 +659,14 @@ impl Maxwell3dVkSession {
     /// Submits what a report still waits for, which nobody else may do before the guest looks.
     pub(crate) fn submit_recorded_reports(&mut self) -> Res<()> {
         if self.zpass.ledger.records_report_of(None) {
-            self.submit_pending_batch_async()?;
+            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::QuietRep)?;
             self.seal_zpass_without_batch();
         }
         Ok(())
     }
 
-    /// Offers the pages whose reports are all known to `try_land`, without a wait for the others.
-    pub(crate) fn land_known_reports(
-        &mut self,
-        try_land: impl FnMut(u64, u64, &[ReportRun]) -> bool,
-    ) -> Res<()> {
+    /// Settles completed timeline fences and returns all known report pages ready to land.
+    pub(crate) fn collect_known_reports(&mut self) -> Res<Vec<(u64, u64, Vec<ReportRun>)>> {
         if let Some(&(fence, _)) = self.zpass.ledger.submitted.front() {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (h, dev) = dev_handles(ctx)?;
@@ -638,8 +677,12 @@ impl Maxwell3dVkSession {
                 self.zpass.settle(dev, completed)?;
             }
         }
-        self.zpass.ledger.land_known_pages(try_land);
-        Ok(())
+        Ok(self.zpass.ledger.collect_known_pages())
+    }
+
+    /// Removes report pages whose batched landing succeeded.
+    pub(crate) fn finalize_known_reports(&mut self, landed: &[(u64, bool)]) {
+        self.zpass.ledger.finalize_known_pages(landed);
     }
 
     fn wait_and_settle_zpass(&mut self, fence: u64) -> Res<()> {
@@ -671,7 +714,7 @@ impl Maxwell3dVkSession {
     pub(crate) fn finish_zpass_reports(&mut self, ids: Option<&[u64]>) -> Res<()> {
         if self.zpass.ledger.waits_for(ids) {
             if self.zpass.ledger.records_report_of(ids) {
-                self.submit_pending_batch_async()?;
+                self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::ZpassSync)?;
                 self.seal_zpass_without_batch();
             }
             while self.zpass.ledger.waits_for(ids) {

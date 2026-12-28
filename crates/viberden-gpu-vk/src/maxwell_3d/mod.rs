@@ -65,9 +65,9 @@ use crate::maxwell_3d_pool::{
     ShaderBuildCounters,
 };
 use crate::maxwell_3d_state::{
-    BlendState, BoundTextureSlot, DepthBiasParams, DepthState, Maxwell3dSampleCount,
-    Maxwell3dSamplerConfig, MaxwellDepthFormat, MaxwellDepthTarget, RasterizerState,
-    ResidentTextureImage, ResidentTextureKey, StencilState,
+    BlendState, DepthBiasParams, DepthState, Maxwell3dSampleCount, Maxwell3dSamplerConfig,
+    MaxwellDepthFormat, MaxwellDepthTarget, RasterizerState, ResidentTextureImage,
+    ResidentTextureKey, StencilState,
 };
 use crate::resident_surfaces::{
     FxHashMap, FxHashSet, ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfaceTable,
@@ -100,8 +100,8 @@ pub use limits::Maxwell3dDeviceLimits;
 use list_slots::ListSlotBuffer;
 pub(crate) use list_slots::ListSnapshotSrc;
 use pending_reads::PendingReads;
-pub(crate) use perf::Vk3dPerfAtomics;
 pub use perf::Vk3dPerfSnapshot;
+pub(crate) use perf::{SubmitCause, Vk3dPerfAtomics};
 use pipeline::create_vk_pipeline_cache;
 pub use pipeline::{
     AsyncPipelineCompileMode, Maxwell3dPipelineKey, Maxwell3dTessellationStages,
@@ -360,6 +360,9 @@ const fn finished_err() -> E {
 
 struct LocalPipelineCacheEntry {
     vs_digest: ShaderBytecodeDigest,
+    tcs_digest: Option<ShaderBytecodeDigest>,
+    tes_digest: Option<ShaderBytecodeDigest>,
+    gs_digest: Option<ShaderBytecodeDigest>,
     fs_digest: ShaderBytecodeDigest,
     target_formats: [Option<MaxwellRtFormat>; MAX_COLOR_ATTACHMENTS],
     target_format_len: u8,
@@ -372,6 +375,7 @@ struct LocalPipelineCacheEntry {
     blend_states: [BlendState; MAX_COLOR_ATTACHMENTS],
     blend_state_len: u8,
     rasterizer_state: RasterizerState,
+    xfb: Option<Arc<viberden_shader::XfbConfig>>,
     pipe: Arc<Maxwell3dVkPipeline>,
 }
 
@@ -410,7 +414,7 @@ pub struct Maxwell3dVkSession {
     use_general_resident_layout: bool,
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
-    bound_textures: FxHashMap<(u8, u32), BoundTextureSlot>,
+    bound_textures: textures::BoundTextureMap,
     /// Bindless texture heap (set 1), created on the first draw whose pipeline reads it.
     bindless_heap: Option<BindlessHeap>,
     /// Lazily-created Vulkan compute ASTC -> BC3 transcoder (`astc_decode=gpu`).
@@ -428,6 +432,11 @@ pub struct Maxwell3dVkSession {
     resident_textures: FxHashMap<ResidentTextureKey, ResidentTextureEntry>,
     pub(crate) resident_ssbos: ResidentSsboBuffers,
     cpu_copies: cpu_copies::CpuCopiesInFlight,
+    ready_rest_copies: FxHashMap<u64, hand_over::ReadyRestCopy>,
+    ready_rest_staging_pool: Vec<VkBufferEntry>,
+    hand_over_rest_history: FxHashMap<u64, u64>,
+    hand_over_seq: u64,
+    hand_over_created_batch: FxHashMap<u64, u64>,
     resident_texture_bytes: usize,
     resident_texture_seq: u64,
     resident_texture_evict_gen: u64,
@@ -639,7 +648,7 @@ impl Maxwell3dVkSession {
             use_general_resident_layout: config.use_general_resident_layout,
             vk_pipeline_cache,
             device_limits,
-            bound_textures: FxHashMap::default(),
+            bound_textures: textures::BoundTextureMap::new(),
             bindless_heap: None,
             astc_gpu: None,
             surface_bytes: None,
@@ -651,6 +660,11 @@ impl Maxwell3dVkSession {
             resident_textures: FxHashMap::default(),
             resident_ssbos: ResidentSsboBuffers::default(),
             cpu_copies: cpu_copies::CpuCopiesInFlight::default(),
+            ready_rest_copies: FxHashMap::default(),
+            ready_rest_staging_pool: Vec::new(),
+            hand_over_rest_history: FxHashMap::default(),
+            hand_over_seq: 0,
+            hand_over_created_batch: FxHashMap::default(),
             resident_texture_bytes: 0,
             resident_texture_seq: 0,
             resident_texture_evict_gen: 0,
@@ -1033,6 +1047,14 @@ impl Maxwell3dVkSession {
         self.resident_ssbos.destroy(ctx);
         self.list_slots.destroy(ctx);
         self.cpu_copies.destroy(ctx);
+        for (_, ready) in std::mem::take(&mut self.ready_rest_copies) {
+            ready.staging.destroy(ctx);
+        }
+        for buf in std::mem::take(&mut self.ready_rest_staging_pool) {
+            buf.destroy(ctx);
+        }
+        self.hand_over_rest_history.clear();
+        self.hand_over_created_batch.clear();
         self.texel_buffers.destroy(ctx);
         self.compute_state.destroy(ctx, dev);
         for cached in self.feedback_copy_cache.remove_all(|_| true) {
@@ -1103,6 +1125,12 @@ impl Maxwell3dVkSession {
                 Err(err)
             }
         }
+    }
+    /// Queries live per-process `DEVICE_LOCAL` VRAM usage via `VK_EXT_memory_budget`.
+    pub(crate) fn query_vram_usage(&self) -> Option<crate::VramUsageSnapshot> {
+        self.context
+            .as_ref()
+            .and_then(VkHeadlessContext::query_vram_usage)
     }
 }
 

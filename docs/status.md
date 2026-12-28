@@ -4,8 +4,10 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-25 · branch `dev` · `cargo xtask check` GREEN no Windows com a RX 9070 XT em `f31857f7`: `3576` testes em
+Atualizado: 2026-12-27 · `dev`: `cargo xtask check` GREEN no Windows com a RX 9070 XT em `f31857f7`: `3576` testes em
 `57` suítes, com tela virtual ParsecVDD. Ainda não rodaram neste lote: a porta NVIDIA e a biblioteca de Switch 1 inteira.
+`perf/ocarina-60fps` (desempenho do Switch 2) está à frente da `dev` e com o passo de clippy do check vermelho: só entra
+na `dev` depois de pago.
 
 ---
 
@@ -35,21 +37,43 @@ Atualizado: 2026-12-25 · branch `dev` · `cargo xtask check` GREEN no Windows c
 - *Switch Sports*: o vídeo é copiado por cima de uma profundidade desenhada (~26 esperas de 14 ms por segundo). Caminhos:
   escrever só os bytes da cópia em `MaxwellBackExecutor::write_dma_operand`, ou um gancho no `Maxwell3dDrawSink` com
   `image_alias=gpu`.
+- *Enter the Gungeon*: sprites espalhados ou repetidos, causa não investigada. *Into the Breach*: tela preta por alvo de cor
+  vazio no meio da lista; `06cab5d1` passou a aceitar esses alvos, e o jogo não foi visto de novo depois disso.
+- Vídeo em HEVC e MPEG-4 Parte 2 (NVDEC do Switch 1): falta recompilar o FFmpeg fixado com os dois.
+- *Fire Emblem*: disco vermelho no painel "Commoner", nunca conferido com a referência. O QMD v3.0 devolve `0` para a parte
+  alta da memória local (`decode_qmd_v3_0_fields`), sem contador: conferir com o cabeçalho da NVIDIA.
 - *Little Nightmares*: a janela de 64 KiB da constante 1 cai em cima do mapa de sombras; só some com conversão na placa.
+
+**Teste devido:** `resolve_global_ssbo_addr` (`frontend/ampere/lower_mem.rs`), que acha a base de um buffer global no Switch 2, tem
+`28` mutantes vivos de `38` (medido em `6b5248a4`): faltam casos em que a base vem de registrador comum, de `UR` e de `RZ`.
 
 **Esperas que ainda sobram:** draws indiretos lidos na CPU (*Rune Factory Guardians*, 27 por segundo; *Switch Sports*, 60 por
 segundo); imagem recusada pelo casador de *storage* quando outra superfície suja a cobre; primeira escrita de uma imagem por
 compute espera o worker; textura do banco com só parte dos níveis desenhados mostra zero no resto; trava do kernel segurada
 por até `2,8 ms` em `nvhost-nvdec`/`nvhost-vic`.
 
-**Fila de desempenho do Switch 2** (a parede é a thread `GPUBack`; por quadro do mundo salvo do Ocarina):
+**Fila de desempenho do Switch 2** (mundo salvo do Ocarina, 5800X3D + RX 9070 XT, com os mesmos mods do Vibeden, isto é,
+`Max Resolution` ligado: quadro de `48–50 ms`. O traço de quadro (`docs/tools.md` §8.6) mostra o `Data` passando uma vez
+por `35 mil` operações: `40–42 ms` ocupado, `~6 ms` preso no pouso de imagem e `~3 ms` parado à espera do `Front`, que fica
+`17 ms` num dreno da fila inteira; o guest está adiantado e espera o pipeline. Com atraso conhecido por draw, `1 ms` no
+`Data` vale `1,0 ms` de quadro, no `worker` `0,73`, no `Image` `0,54` e no `Front` `0,1`; números e método em
+[tasks/switch2-60fps.md](tasks/switch2-60fps.md)):
 
-1. Pousos que o `GPUBack` espera (~23 leituras de volta, `11 ms`) e um pouso de imagem (`6,7 ms`).
-2. Envios à placa: ~50 por quadro contra `21,7` do Vibeden; hipótese: consultas de oclusão.
-3. Relatórios de contador de pixels: 2.300 por quadro.
-4. `list_indirect` (listas de comandos escritas pela placa, architecture §5): desligado, porque a folhagem pisca depois de
+0. **O buffer de 1280x720 que ocupa a sobra de um alvo de profundidade** volta à RAM e à placa a cada quadro: fazer a troca
+   na própria placa vale até `~7 ms` por quadro (teto medido: a cena vai a `~23 FPS` sem esse trabalho).
+
+1. Reuso da memória dos alvos de desenho: `56` passagens de imagem por quadro convertem `740 MB` na placa e deixam sobras
+   de `9,3` e `2,8 MB` que pousam de forma síncrona; a placa gasta `16,6 ms` por quadro a meio clock (`~1550 MHz`) contra
+   `~7,8` do Vibeden.
+
+2. Compute no `Data`: `8,7 ms` por quadro mais `4,9` de esperas, contra `1,8` do Vibeden; um pouso de imagem (`1,6–2,1 ms`) sempre que um
+   buffer ocupa memória que uma imagem ainda deve, e `register_written_ssbos` (`2,7 ms`).
+3. Trava de coerência e `VirtualProtect`: `4,1` e `1,6 ms` por quadro só no `Data`; os núcleos do guest tomam a trava
+   `1,2 M` de vezes por segundo (leituras pelo caminho lento) e a seguram `20%` do tempo.
+4. Cbufs por draw (`5,1 ms`) e `write_inline_cbuf_batch` (`2,7 ms` fora a trava); depois `worker` (`~16 ms` de CPU, draws
+   `11 ms`) e `Image` (`~16 ms`, draws `12,7 ms`).
+5. `list_indirect` (listas de comandos escritas pela placa, architecture §5): desligado, porque a folhagem pisca depois de
    ~10 s.
-5. Dividir o `GPUBack` em conferência e gravação (architecture §5.4).
 
 **Próximas ideias para o Switch 1 (hipóteses):** lista de blocos traduzidos guardada entre partidas (`PrecompileShared` já
 existe na biblioteca rápida); ler o código do guest em pedaços na tradução; submissões de Host1x fora da trava do kernel;
@@ -123,8 +147,8 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Jogo | Cena de referência | Âncora | Meta inicial |
 | --- | --- | --- | --- |
 | **Pokopia** (`0400A3A01EE4C000`) | Cena leve (primeiro alvo NX2) | A fixar após abrir em `exact` | 60 FPS estáveis, imagem certa |
-| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `15,1 FPS` (uma rodada; `12–15` nas builds vizinhas) com `gpu_threading=split`, `image_alias=gpu` e `gpu_front_back=on` (era `0,3–2,3`; `16,5` numa RTX 5060 Ti), contra `49,6` do Vibeden na RTX. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
-| **FE** (`04007EF01F8AE000`) | Praça | `43,8 FPS` (uma rodada) com as mesmas políticas (era `26,5–27,5`; [histórico](tasks/vibeden-parity.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; 60 FPS |
+| **Ocarina** (`0400486024DEC000`) | Mundo salvo, parado | `20,0 FPS` (`N=2`: `19,87/20,05`; `1% low` `14–15`; a base fez `19,2` na mesma sessão e `20,2` em outra) com `gpu_threading=split`, `image_alias=gpu`, `gpu_front_back=on`, `gpu_data_image=on`, `list_indirect=on` e os mods do Vibeden (`Max Resolution` ligado), contra `59,4` do Vibeden na mesma máquina; os `25,1 FPS` anteriores eram com `Max Resolution` desligado só no VibeRden. Imagem certa | ~16,7 ms (60 FPS), `>40 ms/min` ~0 |
+| **FE** (`04007EF01F8AE000`) | Praça | `43,8 FPS` (uma rodada) com as mesmas políticas (era `26,5–27,5`; [régua por thread](tasks/switch2-60fps.md)), contra `60,2` do Vibeden, os dois com o mod de 60 FPS e sem LTO | `1% low` ≥ 25 FPS, imagem certa; 60 FPS |
 | **Bananza** (`040074A01BF12000`) | Caverna | A fixar após abrir em `exact` | `1% low` ≥ 25 FPS, imagem certa |
 
 ---
@@ -133,6 +157,7 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 
 | Ideia tentada | Por que não serviu |
 | --- | --- |
+| Sobras de imagem em superfícies de até 64 linhas (Ocarina, `19,9` para `23,3 FPS`) | O ganho era um buffer que o jogo escreve e lê e que ficava com 4 bytes; com o tamanho declarado, o limite não rende nada |
 | `sokdak/NX-MemTest` como suíte da Fase 1 | Só repete ~6 instruções triviais (NEON load/store + XOR/shift/mul 64-bit), pula `svcGetInfo`, sem GPU/DMA e sem CLI; `nxdiag` + `amberlith` + `viberden-cpu-oracle` cobrem muito mais |
 | Botões extras na UI (`"Copiar Log"`) ou `.console.log` separado para contornar log incompleto | Mascara sintoma e polui a UI; a causa raiz foi corrigida no único `.log` (`[Host]` + `[Stop]` pré-teardown + `[Crash]` + `[Process]` + `[Panic]`) |
 | Criar worktree fria do zero por micro-lote + `cargo-mutants` sem filtro em `viberden-cli` | Paga ~12 min de recompilação C++20 do `dynarmic` + ~10 min rodando todos os 194 testes por mutante; reaproveitar worktree quente e filtrar testes (`--no-default-features` quando `dynarmic` não muda) |
@@ -141,3 +166,9 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Uma `Condvar` por núcleo do guest e thread de prazos com precisão de µs | As esperas do núcleo 0 caem de 58 mil para 18 mil, mas o FPS não sobe (levemente menor nos pares); os prazos atrasados em `~1 ms` também não limitam a Praça |
 | Cache L1 de cbuf de `256` para `2048` posições | Os erros por conflito são baratos: `Back` em `23,6` contra `23,1 ms/f` |
 | LTO para fechar a distância | Excluído por decisão do usuário: o Vibeden de referência também é sem LTO |
+| `exp:hos_fast_yield` (pulo sem trava de `SleepThread(0/-1)` e `GetCurrentProcessorNumber`) | Perdeu nos dois pares do A/B (`20,75/21,64` vs `19,47/21,12 FPS`, `-0,90 FPS`); pular `1,8M` travas baixou `ent` em `~7,2s`, mas elevou `svc` (`+5,2–6,5s`) e `irq` (`+1,3–1,5s`), mantendo a espera total empatada em `~115s` |
+| Ocarina: tirar do `Front` os limites de capacidade (runs inline `256`, overlays de QMD `32`, releases `256`) | Medido sem o yield do host: `24,66/24,36/24,50` contra `25,39/25,32 FPS`; o `Front` não é a parede enquanto o `Data` ocupa o quadro |
+| Ocarina: largar o que sobra das imagens antigas numa passagem (como o Vibeden faz, sem cópia nem pouso) | `13,5` contra `20,5 FPS` (1 rodada): as texturas passam a achar os bytes parte na RAM e parte na placa (`texture (mostly_in_memory)` 461 pousos, `target (memory_is_owed)` 259); aqui tudo depende de ficar na placa |
+| Ocarina: leitura do guest pelo caminho lento sem tomar o gate de coerência | `20,76/19,67/20,97` contra `20,44/20,57/19,89 FPS` (alternado, `N=3`) com `112 M` de leituras fora do gate: o guest espera o pipeline de qualquer jeito (`10 ms/quadro` de atraso nos submits não mudam o quadro) |
+| Ocarina: excluir o padding block-linear só das marcas de "desenhado" | `5%` mais lento e os pousos não mudam: quem prende a página é a sobra de `HandOver::plan`, que herda o padding |
+| Cinco atalhos de cache M11–M13 (`1de6a5ea`, `e4ce802b`, `6f9d1a3f`, `63bb9d9f`, `38ce2d7d`, 639 linhas) | A/B `N=3` + aquecimento neutro no Ocarina (`21,41` com vs `21,61 FPS` sem; `Back` `38,0` vs `38,1 ms/f`, `+0,29%`); revertidos em `b41e1c09` |

@@ -1,8 +1,7 @@
 //! Pure Layer 1 multi-thread guest execution loop (`GuestMachine`), boundary traits, and
 //! deterministic `RunReport`.
 //!
-//! Pure Layer 1 module (`#![forbid(unsafe_code)]`) implementing `docs/tasks/fase1-r2-runner-cli.md`
-//! §4:
+//! Pure Layer 1 module (`#![forbid(unsafe_code)]`):
 //! - Static dispatch (`C: CpuCore<E>`, `E: GuestRunnerEnv`, `P: MappingPublisher`, `I: IpcBridge`)
 //!   with zero `dyn CpuCore` on the hot path.
 //! - Deterministic round-robin core selection, `clear_exclusive_state` on context switch and `SVC`,
@@ -20,7 +19,7 @@ use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
 use viberden_types::{
     ActiveInterrupts, ByteLen, CodeStats, CpuContext, CpuControlError, CpuCore, CpuEnv,
     CpuMemoryFault, CpuStateError, GuestPAddr, GuestVAddr, HaltReason, InternalFaultKind,
-    InterruptControlError, InterruptMask, KernelObjectHandle, WriterId,
+    InterruptControlError, InterruptMask, JitBlockMapEntry, KernelObjectHandle, WriterId,
 };
 
 use crate::cheats::CheatEngine;
@@ -158,6 +157,14 @@ pub struct RunnerConfig {
     /// runner switches to `CpuCore::step` (budget `1`), and otherwise caps `run()` budget to
     /// `steps_left - guard`. Default `0` (exact single-instruction interpreter backends).
     pub max_run_overshoot_guard: u64,
+    /// When `true`, captures compiled JIT block descriptors (`CpuCore::dump_jit_block_map`) at
+    /// session stop for offline ETL/WPR hotspot attribution. Default `false`.
+    pub capture_jit_block_map: bool,
+    /// When `true`, records per-guest-thread `in_guest` wall-clock time (`RunReport::guest_thread_cpu`
+    /// and periodic `GuestDiagnostics::publish_guest_thread_cpu`). Gated behind full perf timing to
+    /// keep `--stats medium` / clean benchmarks free of extra timestamps and map lookups inside the
+    /// shared kernel lock. Default `false`.
+    pub track_guest_thread_cpu: bool,
 }
 
 impl RunnerConfig {
@@ -204,6 +211,8 @@ impl Default for RunnerConfig {
             halt_on_unimplemented_svc: false,
             single_step: false,
             max_run_overshoot_guard: 0,
+            capture_jit_block_map: false,
+            track_guest_thread_cpu: false,
         }
     }
 }
@@ -393,6 +402,72 @@ pub struct HeadlessGpuCounters {
     pub nvdrv_gpfifo_entries_rejected: u64,
 }
 
+/// Per-cause acquire/contention counts and total wait duration for the shared kernel mutex.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LockBucketStats {
+    /// Total lock acquisitions in this bucket.
+    pub acquires: u64,
+    /// Acquisitions where `try_lock` contended (`WouldBlock`) and blocked.
+    pub contended: u64,
+    /// Cumulative wall-clock wait duration spent blocked on contended acquisitions (ns).
+    pub wait_ns: u64,
+}
+
+/// Multi-core `shared.lock()` contention-by-cause and quantum safety-net diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MultiCoreLockStats {
+    /// Re-acquiring `shared` after `HaltReason::TicksExhausted | StepComplete`.
+    pub quantum: LockBucketStats,
+    /// Re-acquiring `shared` after `HaltReason::Svc`.
+    pub svc: LockBucketStats,
+    /// Re-acquiring `shared` after `HaltReason::Interrupt`.
+    pub interrupt: LockBucketStats,
+    /// Top-of-loop `shared` acquisition when `held` was empty.
+    pub entry: LockBucketStats,
+    /// Timer/observer thread acquisitions of `shared`.
+    pub timer: LockBucketStats,
+    /// Other/error-path acquisitions of `shared`.
+    pub other: LockBucketStats,
+    /// Non-loan `TicksExhausted` halts where `scheduled != loaded` or pending icache existed
+    /// BEFORE `set_system_tick` (counts cases where the quantum lock caught a missed `BREAK_LOOP`).
+    pub quantum_safety_catches: u64,
+    /// `TicksExhausted` halts where `set_system_tick` caused this core's scheduled thread to change.
+    pub quantum_tick_switches: u64,
+    /// Cumulative number of IPC core loans granted by the scheduler.
+    pub core_loans: u64,
+    /// Longest observed IPC core loan duration in guest CNTPCT ticks.
+    pub core_loan_max_ticks: u64,
+}
+
+impl MultiCoreLockStats {
+    /// Returns the total number of recorded `shared` lock acquisitions across all buckets.
+    #[must_use]
+    pub const fn total_acquires(&self) -> u64 {
+        self.quantum
+            .acquires
+            .saturating_add(self.svc.acquires)
+            .saturating_add(self.interrupt.acquires)
+            .saturating_add(self.entry.acquires)
+            .saturating_add(self.timer.acquires)
+            .saturating_add(self.other.acquires)
+    }
+}
+
+/// Cumulative guest-mode execution time attributed to a single Horizon `KThread`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuestThreadCpuStat {
+    /// Kernel thread ID (`KThread::thread_id`).
+    pub thread_id: u64,
+    /// Most recent Horizon thread priority (`0..=63`).
+    pub priority: u8,
+    /// Most recent virtual core that executed this thread.
+    pub last_core: u8,
+    /// Guest entry point PC (`KThread::entry`).
+    pub entry_pc: u64,
+    /// Cumulative wall-clock nanoseconds spent in guest execution (`in_guest`).
+    pub run_ns: u64,
+}
+
 /// Structured execution summary returned by [`GuestMachine::run_until_stop`].
 #[derive(Debug, Clone)]
 pub struct RunReport {
@@ -416,6 +491,14 @@ pub struct RunReport {
     pub ipc_diag: IpcDiagStats,
     /// How the cores got through new code, all of them together.
     pub code: CodeStats,
+    /// Multi-core shared kernel mutex contention and quantum safety-net diagnostics.
+    pub lock_stats: MultiCoreLockStats,
+    /// Compiled JIT block descriptors captured at stop when `RunnerConfig::capture_jit_block_map`
+    /// is enabled; empty otherwise.
+    pub jit_blocks: Vec<JitBlockMapEntry>,
+    /// Per-guest-thread cumulative `in_guest` CPU time (sorted descending by `run_ns`; empty in
+    /// single-core runners).
+    pub guest_thread_cpu: Vec<GuestThreadCpuStat>,
 }
 
 /// Per-thread architectural execution state tracked by [`GuestMachine`].
@@ -1384,6 +1467,10 @@ where
                 svc_histogram.insert(imm, count);
             }
         }
+        let mut jit_blocks = Vec::new();
+        if self.config.capture_jit_block_map {
+            self.core.dump_jit_block_map(&mut jit_blocks);
+        }
         RunReport {
             stop_reason,
             total_steps,
@@ -1395,6 +1482,9 @@ where
             gpu_counters: self.ipc.gpu_counters(),
             ipc_diag: self.ipc.ipc_diag_stats(),
             code: self.core.code_stats(),
+            lock_stats: MultiCoreLockStats::default(),
+            jit_blocks,
+            guest_thread_cpu: Vec::new(),
         }
     }
 }
@@ -3987,6 +4077,138 @@ mod tests {
         let report = run_on_parallel_cores(m, main_h);
         assert_eq!(report.stop_reason, StopReason::ProcessExited);
         assert_eq!(report.svc_histogram.get(&0x36).copied(), Some(1));
+    }
+
+    /// The frame trace has one window for the whole process, and the machine with its stand-in
+    /// processor exists only inside this file's tests, so this cannot run in a process of its own:
+    /// the other tests here that run on parallel cores write into the same window while it is open,
+    /// under the same thread names. So this looks, in every file, for the run that only its own
+    /// guest program makes, and waits for it: a core hands its events over as its thread ends,
+    /// which may be a moment after the machine has returned.
+    #[test]
+    fn a_core_leaves_in_the_frame_trace_each_run_of_a_guest_thread_and_what_ended_it() {
+        use viberden_frame_trace::{Kind, NOT_A_CALL, Phase, halt_value};
+
+        const SLEEP_NS: u64 = 1_234_567;
+        let dir =
+            std::env::temp_dir().join(format!("viberden-hos-frame-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        viberden_frame_trace::arm(viberden_frame_trace::Config {
+            start: std::time::Duration::ZERO,
+            length: std::time::Duration::from_secs(600),
+            dir: dir.clone(),
+        })
+        .unwrap();
+
+        // `main` starts the other thread and spins; that one sleeps and then ends the process.
+        let (mut m, main_h, child) = two_thread_machine(
+            &[op_svc(0x09), OP_B_SELF],
+            &[op_svc(0x0B), op_svc(0x07)],
+            0,
+            1_000,
+        );
+        set_gprs(&mut m, child, &[(0, SLEEP_NS)]);
+        let id_of = |m: &TestMachine, handle| {
+            let thread = m.kernel().objects().get(handle).unwrap();
+            thread.as_thread().unwrap().thread_id
+        };
+        let (main_id, child_id) = (id_of(&m, main_h), id_of(&m, child));
+        assert_ne!(main_id, child_id);
+        let report = run_on_parallel_cores(m, main_h);
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+
+        // What the files so far tell: sleeps of that length, starts of a thread by `main`, and runs
+        // of `main` that its time slice ended.
+        let runs_found = || {
+            let (mut slept, mut started, mut ran_out) = (0, 0, 0);
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                // A file has its name only once it is whole.
+                if path.extension().is_none_or(|ext| ext != "vrft") {
+                    continue;
+                }
+                let trace = viberden_frame_trace::read(&path).unwrap();
+                let is = |at: usize, phase, kind: Kind| {
+                    (trace.events.get(at)).is_some_and(|e| e.phase == phase && e.kind == kind.id())
+                };
+                let mut running = None;
+                for (at, event) in trace.events.iter().enumerate() {
+                    if is(at, Phase::Begin, Kind::GuestRun) {
+                        running = Some((event.value, event.t_ns));
+                    }
+                    if !is(at, Phase::Point, Kind::GuestHalt) {
+                        continue;
+                    }
+                    // What ended a run names the thread that ran and is written at the run's end.
+                    let (thread, began_ns) = running.take().unwrap();
+                    assert_eq!(event.value >> 32, thread);
+                    let call = u32::try_from(event.value & 0xffff_ffff).unwrap();
+                    let end = if call == NOT_A_CALL { at + 1 } else { at + 2 };
+                    assert!(is(end, Phase::End, Kind::GuestRun), "{:?}", trace.events);
+                    assert_eq!(trace.events[end].t_ns, event.t_ns);
+                    assert!(event.t_ns >= began_ns);
+                    if call != NOT_A_CALL {
+                        assert!(is(at + 1, Phase::Point, Kind::GuestCallArg));
+                    }
+                    let arg = trace.events[at + 1].value;
+                    if event.value == halt_value(child_id, 0x0B) && arg == SLEEP_NS {
+                        slept += 1;
+                    }
+                    if event.value == halt_value(main_id, 0x09) {
+                        started += 1;
+                    }
+                    if event.value == halt_value(main_id, NOT_A_CALL) {
+                        ran_out += 1;
+                    }
+                }
+            }
+            (slept, started, ran_out)
+        };
+        let waiting = std::time::Instant::now();
+        let (slept, started, ran_out) = loop {
+            viberden_frame_trace::finish();
+            let found = runs_found();
+            if found.0 >= 1 || waiting.elapsed().as_secs() >= 10 {
+                break found;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        // The sleep of that length is this test's alone; the other two any such program leaves.
+        assert_eq!(slept, 1);
+        assert!(started >= 1);
+        assert!(
+            ran_out >= 1,
+            "a spinning thread is stopped by its time slice"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On the console a thread that yields with nobody else to run is back in its code at once. Here
+    /// it used to let go of the kernel lock and of its host processor after each yield, and the host
+    /// gave that processor back as late as a timer tick later, with the other guest threads spinning
+    /// for it all the while.
+    #[test]
+    fn a_yield_that_nobody_takes_goes_back_to_the_guest_as_any_other_call_does() {
+        const YIELDS: u8 = 64;
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        // `x0` is 0 at the start and a sleep leaves it as it is: every call is a yield.
+        let mut ops = vec![op_svc(0x0B); usize::from(YIELDS)];
+        ops.push(op_svc(0x07)); // ExitProcess
+        let mut env = MockRunnerEnv::new();
+        env.load_code(entry, &ops);
+        let (m, main_h) = build_machine(entry, env, RunnerConfig::default());
+        let report = run_on_parallel_cores(m, main_h);
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert_eq!(
+            report.svc_histogram.get(&0x0B).copied(),
+            Some(u64::from(YIELDS))
+        );
+        // The lock is taken anew when a core starts, not once for each yield.
+        let entries = report.lock_stats.entry.acquires;
+        assert!(
+            entries < u64::from(YIELDS) / 2,
+            "{entries} entries for {YIELDS} yields"
+        );
     }
 
     /// A thread on core 1 pauses `main` while it holds a spin lock, and then wants the lock.

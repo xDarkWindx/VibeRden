@@ -114,9 +114,9 @@ impl Computer {
     fn run_beside(&mut self, dispatch: &KeplerComputeDispatchSnapshot) {
         let Scene { sink, bus, .. } = &mut self.scene;
         let done = sink.try_resident_compute_dispatch(dispatch, &mut self.dispatches, bus);
-        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error());
         sink.flush_dirty_ssbos(bus).unwrap();
-        sink.check_async_error().unwrap();
+        sink.image.check_async_error().unwrap();
     }
 
     /// Stores `color` at `coordinates` of the image of `header`, beside the draws.
@@ -130,7 +130,7 @@ impl Computer {
         let dispatch = self.program(&program, header);
         let Scene { sink, bus, .. } = &mut self.scene;
         let done = sink.try_resident_compute_dispatch(&dispatch, &mut self.dispatches, bus);
-        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error());
     }
 
     /// A run of a program that tells what is at `coordinates` of the texture of `header`, seen as
@@ -162,7 +162,7 @@ impl Computer {
         bus.cpu_write(RESULT, &[0; 16]);
         let before = bus.counted_reads;
         let done = sink.try_resident_compute_dispatch(dispatch, &mut self.dispatches, bus);
-        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error());
         self.reads += bus.counted_reads - before;
         sink.flush_dirty_ssbos(bus).unwrap();
         result(bus)
@@ -273,7 +273,7 @@ fn what_a_program_writes_through_a_null_pointer_is_gone_and_nobody_waits_for_it(
         let Scene { sink, bus, .. } = &mut computer.scene;
         bus.cpu_write(RESULT, &[7; 4]);
         let done = sink.try_resident_compute_dispatch(&dispatch, &mut computer.dispatches, bus);
-        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error());
         sink.flush_dirty_ssbos(bus).unwrap();
         assert_eq!(bus.inner.read_bytes(RESULT, 4), [0; 4]);
     }
@@ -326,7 +326,7 @@ fn a_program_waits_for_the_draws_and_the_programs_that_still_read_what_it_writes
     let Scene { sink, bus, .. } = &mut computer.scene;
     let mut run = |sink: &mut VkMaxwell3dSink, bus: &mut ResidentTestBus, dispatch| {
         let done = sink.try_resident_compute_dispatch(dispatch, &mut computer.dispatches, bus);
-        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error());
     };
     sink.draw(&reads, bus).unwrap();
     for dispatch in [&writes, &copies, &writes] {
@@ -374,7 +374,7 @@ fn an_image_that_a_program_writes_takes_what_was_drawn_on_its_memory() {
         }
         let Scene { sink, bus, .. } = &mut computer.scene;
         let landings = bus.land_calls - before;
-        let handed_over = sink.perf.hand_overs.load(Ordering::Relaxed);
+        let handed_over = sink.image.perf.hand_overs.load(Ordering::Relaxed);
         sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
         let mut bytes = vec![0; LEN];
         bus.read_gpu(GpuVAddr::new(TEXTURE), &mut bytes).unwrap();
@@ -395,7 +395,7 @@ fn an_image_that_a_program_writes_takes_what_was_drawn_on_its_memory() {
 }
 
 fn hand_overs(sink: &VkMaxwell3dSink) -> u64 {
-    sink.perf.hand_overs.load(Ordering::Relaxed)
+    sink.image.perf.hand_overs.load(Ordering::Relaxed)
 }
 
 /// Guest memory with one or two images of [`SIDE`] texels at [`TEXTURE`], once the card owes none.
@@ -410,7 +410,7 @@ fn landed(scene: &mut Scene, images: u32) -> Vec<[u8; 4]> {
 /// Stops the worker until the time is up or the result is dropped.
 fn stop_worker(sink: &mut VkMaxwell3dSink, time: Duration) -> mpsc::Sender<()> {
     let (reply, answer) = mpsc::sync_channel(0);
-    let worker = sink.ensure_worker_flushed().unwrap();
+    let worker = sink.image.ensure_worker_flushed().unwrap();
     worker
         .send(WorkerMsg::QueryResidentSurfaces { reply })
         .unwrap();
@@ -435,8 +435,8 @@ fn nobody_waits_for_the_first_write_of_a_program_to_an_image() {
     // The card does not have it, then has it, then has what is also in guest memory.
     for (written, x) in (1..).zip([3, 5, 6]) {
         let sink = &mut computer.scene.sink;
-        let target = sink.compute_dummy_target;
-        sink.query_resident_surfaces(&target).unwrap();
+        let target = sink.image.compute_dummy_target;
+        sink.image.query_resident_surfaces(&target).unwrap();
         let stopped = Duration::from_secs(5);
         let go_on = stop_worker(sink, stopped);
         let start = Instant::now();
@@ -470,8 +470,8 @@ fn an_image_of_a_format_that_programs_cannot_write_goes_through_memory() {
     // This bus leaves to the test what a read of guest memory lands.
     sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
     let format = ash::vk::Format::R8G8B8A8_UNORM;
-    assert_eq!(sink.lookup_color_supports_storage(format), Some(true));
-    sink.local_format_storage_cache.insert(format, false);
+    assert_eq!(sink.image.lookup_color_supports_storage(format), Some(true));
+    sink.image.local_format_storage_cache.insert(format, false);
     let taller = make_tic_a8b8g8r8(TEXTURE, SIDE, SIDE * 2, true, 0, 1);
     computer.store(taller, [3, 2], BLUE);
     let sink = &computer.scene.sink;
@@ -512,7 +512,7 @@ fn an_image_does_not_take_the_place_of_another_one_of_the_same_program() {
         .paint(block_surface(TEXTURE, SIDE, SIDE, 0), 0, RED);
     let Scene { sink, bus, .. } = &mut computer.scene;
     let done = sink.try_resident_compute_dispatch(&dispatch, &mut computer.dispatches, bus);
-    assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+    assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error());
     // The first image takes the texels, which it sees as integers. The other one leaves it there.
     assert_eq!(hand_overs(sink), 1);
     sink.flush_dirty_ssbos(bus).unwrap();
@@ -557,7 +557,7 @@ fn an_image_that_a_program_reads_stays_while_the_others_of_it_are_made() {
         let program = [&load(4, 0)[..], &load(4, 6), &end].concat();
         let dispatch = computer.program_with(&program, &[small]);
         computer.run_beside(&dispatch);
-        assert_eq!(computer.scene.sink.mirror.len(), 1);
+        assert_eq!(computer.scene.sink.image.mirror.len(), 1);
 
         let program = [&reads.concat()[..], &end].concat();
         let dispatch = computer.program_with(&program, &headers);
@@ -599,12 +599,12 @@ fn a_program_waits_for_an_image_that_takes_the_place_of_others() {
     let mut scene = Scene::new(GpuResidencyMode::Resident);
     scene.paint(block_surface(TEXTURE, SIDE, SIDE, 0), 0, RED);
     let sink = &scene.sink;
-    let there = sink.mirror.list();
+    let there = sink.image.mirror.list();
     let small = &there.iter().next().unwrap().key;
     let mut large = small.clone();
-    assert!(sink.has_room_for([small]));
+    assert!(sink.image.has_room_for([small]));
     (large.width, large.height, large.depth) = (0x1000, 0x1000, 0x1000);
-    assert!(!sink.has_room_for([&large]));
+    assert!(!sink.image.has_room_for([&large]));
     let format = ash::vk::Format::R8G8B8A8_UNORM;
     assert_eq!(
         drawn_snapshot(&large, 1, format, true).footprint_bytes,
@@ -618,10 +618,10 @@ fn a_list_of_surfaces_is_current_also_with_work_on_its_way() {
     let mut scene = Scene::new(GpuResidencyMode::Resident);
     let surface = block_surface(TEXTURE, SIDE, SIDE, 0);
     scene.paint(surface, 0, RED);
-    let target = scene.sink.compute_dummy_target;
+    let target = scene.sink.image.compute_dummy_target;
     let Scene { sink, bus, .. } = &mut scene;
     sink.land_handle().land_all_dirty_surfaces(bus).unwrap();
-    let known = sink.query_resident_surfaces(&target).unwrap();
+    let known = sink.image.query_resident_surfaces(&target).unwrap();
     let go_on = stop_worker(sink, Duration::from_millis(50));
     // A landing of another thread ends before the worker gives the list.
     let (reply, _answer) = mpsc::sync_channel(1);
@@ -632,17 +632,22 @@ fn a_list_of_surfaces_is_current_also_with_work_on_its_way() {
         fresh_region_write_epoch: None,
         reply,
     };
-    sink.ensure_worker_flushed().unwrap().send(landing).unwrap();
-    sink.cached_mirror_epoch = 0;
-    let before = sink.mirror_epoch.load(Ordering::Acquire);
-    let list = sink.query_resident_surfaces(&target).unwrap();
+    sink.image
+        .ensure_worker_flushed()
+        .unwrap()
+        .send(landing)
+        .unwrap();
+    sink.image.cached_mirror_epoch = 0;
+    let before = sink.image.mirror_epoch.load(Ordering::Acquire);
+    let list = sink.image.query_resident_surfaces(&target).unwrap();
     drop(go_on);
-    let epoch = sink.mirror_epoch.load(Ordering::Acquire);
+    let epoch = sink.image.mirror_epoch.load(Ordering::Acquire);
     assert_ne!(epoch, before);
-    assert_eq!(sink.cached_mirror_epoch, epoch);
-    assert!(sink.mirror.surfaces(&list).are_current());
-    let now = [&sink.topology_epoch, &sink.land_epoch].map(|epoch| epoch.load(Ordering::Acquire));
-    assert_eq!([sink.listed.topology, sink.listed.land], now);
+    assert_eq!(sink.image.cached_mirror_epoch, epoch);
+    assert!(sink.image.mirror.surfaces(&list).are_current());
+    let now = [&sink.image.topology_epoch, &sink.image.land_epoch]
+        .map(|epoch| epoch.load(Ordering::Acquire));
+    assert_eq!([sink.image.listed.topology, sink.image.listed.land], now);
     assert_eq!(list.len(), 1);
     scene.finish();
 }
@@ -685,7 +690,7 @@ fn a_program_reads_as_integers_the_texels_that_it_writes_as_colors() {
         let dispatch = computer.program(&code, header);
         let Scene { sink, bus, .. } = &mut computer.scene;
         let done = sink.try_resident_compute_dispatch(&dispatch, &mut computer.dispatches, bus);
-        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error());
         sink.flush_dirty_ssbos(bus).unwrap();
         assert_eq!(bus.inner.read_bytes(RESULT, 4), before);
         before = bytes_of(color).to_vec();
@@ -746,8 +751,8 @@ fn the_texels_that_a_program_writes_to_a_buffer_stay_on_the_card_for_programs_an
         let Scene { sink, bus, .. } = &mut computer.scene;
         bus.cpu_write(ARGUMENTS + 8, &second_pointer.to_le_bytes());
         let done = sink.try_resident_compute_dispatch(&dispatch, &mut computer.dispatches, bus);
-        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
-        let unsent = sink.pending_async.count.load(Ordering::Relaxed);
+        assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error());
+        let unsent = sink.image.pending_async.count.load(Ordering::Relaxed);
         assert_ne!(unsent, 0, "it does not wait for the worker");
     };
 
@@ -790,7 +795,7 @@ fn the_texels_that_a_program_writes_to_a_buffer_stay_on_the_card_for_programs_an
         sink.draw(&draws, bus).unwrap();
     }
     sink.flush_dirty_ssbos(bus).unwrap();
-    sink.ssbo_content_cache.budget = CacheBudget {
+    sink.data.ssbo_content_cache.budget = CacheBudget {
         expected: 0,
         minimum: 0,
     };
@@ -815,11 +820,12 @@ fn a_view_of_written_texels_starts_where_the_device_can_start_one() {
     let dispatch = computer.program(&program, buffer_of_texels(TEXTURE, 64));
     let Scene { sink, bus, .. } = &mut computer.scene;
     let done = sink.try_resident_compute_dispatch(&dispatch, &mut computer.dispatches, bus);
-    assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error);
+    assert_eq!(done, Ok(true), "{:?}", sink.last_vk_error());
     let mut texels = |header: [u32; 8], texel_align| {
         let mut written = WrittenBuffers {
-            cache: &mut sink.ssbo_content_cache,
-            dirty_surfaces: &sink.dirty_surfaces,
+            dirty_ssbos: &sink.data.dirty_ssbos,
+            dirty_surfaces: &sink.image.dirty_surfaces,
+            op_seq: u64::MAX,
             texel_align,
         };
         let window = written.texels(&TicDescriptor::decode(header).unwrap(), bus);
@@ -920,7 +926,7 @@ fn inline_zero_overlay_then_compute_increment_lands_gpu_value_on_bus_read() {
             sink.try_resident_compute_dispatch(&seed_dispatch, &mut computer.dispatches, bus),
             Ok(true),
             "{:?}",
-            sink.last_vk_error
+            sink.last_vk_error()
         );
         assert!(
             sink.land_handle()
@@ -936,10 +942,10 @@ fn inline_zero_overlay_then_compute_increment_lands_gpu_value_on_bus_read() {
             sink.try_resident_compute_dispatch(&inc_dispatch, &mut computer.dispatches, bus),
             Ok(true),
             "{:?}",
-            sink.last_vk_error
+            sink.last_vk_error()
         );
         assert_ne!(
-            sink.pending_async.count.load(Ordering::Relaxed),
+            sink.image.pending_async.count.load(Ordering::Relaxed),
             0,
             "dispatch carrying overlay Patch must still be queued before bus read"
         );
@@ -948,9 +954,9 @@ fn inline_zero_overlay_then_compute_increment_lands_gpu_value_on_bus_read() {
             .readback_overlapping_dirty_ssbos_exact("test", &[(pa, 4)])
             .unwrap();
         assert_eq!(landed.entries.len(), 1);
-        for (_, entry_base, _, spans) in &landed.entries {
-            for (offset, bytes) in spans {
-                bus.cpu_write(entry_base.saturating_add(*offset as u64), bytes);
+        for entry in &landed.entries {
+            for (offset, bytes) in &entry.spans {
+                bus.cpu_write(entry.entry_base.saturating_add(*offset as u64), bytes);
             }
         }
         drop(landed);
@@ -971,7 +977,7 @@ fn inline_zero_overlay_then_compute_increment_lands_gpu_value_on_bus_read() {
             sink.try_resident_compute_dispatch(&seed_dispatch, &mut computer.dispatches, bus),
             Ok(true),
             "{:?}",
-            sink.last_vk_error
+            sink.last_vk_error()
         );
         assert!(
             sink.land_handle()
@@ -987,10 +993,10 @@ fn inline_zero_overlay_then_compute_increment_lands_gpu_value_on_bus_read() {
             sink.try_resident_compute_dispatch(&inc_dispatch, &mut computer.dispatches, bus),
             Ok(true),
             "{:?}",
-            sink.last_vk_error
+            sink.last_vk_error()
         );
         assert_ne!(
-            sink.pending_async.count.load(Ordering::Relaxed),
+            sink.image.pending_async.count.load(Ordering::Relaxed),
             0,
             "dispatch carrying overlay Patch must still be queued before flush_dirty_ssbos"
         );
@@ -1037,10 +1043,10 @@ fn inline_zero_overlay_blocks_early_land_until_read_only_dispatch_reaches_worker
             sink.try_resident_compute_dispatch(&seed_dispatch, &mut computer.dispatches, bus),
             Ok(true),
             "{:?}",
-            sink.last_vk_error
+            sink.last_vk_error()
         );
         let (cid, write_seq) = {
-            let guard = sink.dirty_ssbos.records();
+            let guard = sink.data.dirty_ssbos.records();
             let rec = guard.iter().next().expect("dirty record for RESULT");
             (rec.content_id, rec.write_seq)
         };
@@ -1060,24 +1066,25 @@ fn inline_zero_overlay_blocks_early_land_until_read_only_dispatch_reaches_worker
             sink.try_resident_compute_dispatch(&ro_dispatch, &mut computer.dispatches, bus),
             Ok(true),
             "{:?}",
-            sink.last_vk_error
+            sink.last_vk_error()
         );
         assert_ne!(
-            sink.pending_async.count.load(Ordering::Relaxed),
+            sink.image.pending_async.count.load(Ordering::Relaxed),
             0,
             "read-only dispatch carrying overlay Patch must still be queued"
         );
         assert!(
-            !sink.dirty_ssbos.has_pending_overlays(),
+            !sink.data.dirty_ssbos.has_pending_overlays(),
             "read-only dispatch must have taken pending_overlays"
         );
         assert_eq!(
-            sink.dirty_ssbos.records().get(cid).unwrap().write_seq,
+            sink.data.dirty_ssbos.records().get(cid).unwrap().write_seq,
             write_seq,
             "read-only dispatch must not advance write_seq"
         );
         assert!(
-            sink.dirty_ssbos
+            sink.data
+                .dirty_ssbos
                 .begin_early_land(cid, write_seq, &all, &[])
                 .is_none(),
             "early landing must refuse while taken overlay Patch has not reached worker"
@@ -1087,12 +1094,14 @@ fn inline_zero_overlay_blocks_early_land_until_read_only_dispatch_reaches_worker
         // Flush and wait for the worker to record the Patch copy and acknowledge it.
         sink.flush_pending_batch().unwrap();
         assert!(
-            sink.dirty_ssbos
+            sink.data
+                .dirty_ssbos
                 .begin_early_land(cid, write_seq, &all, &[])
                 .is_some(),
             "early landing must succeed once worker acknowledged overlay Patch"
         );
-        sink.dirty_ssbos
+        sink.data
+            .dirty_ssbos
             .finish_early_land(cid, write_seq, &all, false);
         sink.flush_dirty_ssbos(bus).unwrap();
 
@@ -1102,6 +1111,86 @@ fn inline_zero_overlay_blocks_early_land_until_read_only_dispatch_reaches_worker
             u32::from_le_bytes(out),
             0,
             "guest memory must keep CPU zero overlay after patch delivery and landing"
+        );
+    }
+
+    computer.finish();
+}
+
+#[test]
+fn rejected_compute_still_flushes_pending_ssbo_updates_and_overlay_patch_rule7() {
+    use viberden_gpu_core::maxwell::GpuMemoryBus as _;
+    use viberden_types::ByteLen;
+
+    let write_42 = [LOAD_R8, enc_mov32i(0, 42), store_at_r8(0), enc_exit()];
+    // Writes BOTH to RESULT via SSBO (binding 0 -> takes overlay Patch in Data phase) AND to a
+    // 2D storage image aliased onto RESULT (rejected in ImageStage alias check -> Rule 7).
+    let aliased_store = [
+        LOAD_R8,
+        enc_mov32i(0, 777),
+        store_at_r8(0),
+        enc_mov32i(4, 0),
+        enc_mov32i(5, 0),
+        store_color(4),
+        enc_exit(),
+    ];
+    let dummy_header = buffer_of_texels(TEXTURE, 4);
+    let aliased_img_header = header_of(RESULT, (64, 16), 1, 0x08, 2);
+
+    let mut computer = Computer::new();
+    let mut phys_ranges = Vec::new();
+    computer
+        .scene
+        .bus
+        .resolve_gpu_physical_ranges(GpuVAddr::new(RESULT), ByteLen::new(4), &mut phys_ranges)
+        .unwrap();
+    let &[(pa, 4)] = phys_ranges.as_slice() else {
+        panic!("expected single 4-byte physical range, got {phys_ranges:?}");
+    };
+
+    // 1) Make RESULT GPU-dirty with value 42.
+    let seed = computer.program(&write_42, dummy_header);
+    {
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        assert_eq!(
+            sink.try_resident_compute_dispatch(&seed, &mut computer.dispatches, bus),
+            Ok(true),
+            "{:?}",
+            sink.last_vk_error()
+        );
+        // 2) Record an inline overlay writing 99 to RESULT.
+        assert!(
+            sink.land_handle()
+                .try_overlay_cpu_writes(&[(pa, &99_u32.to_le_bytes())]),
+            "inline overlay must record on GPU-dirty RESULT"
+        );
+        bus.cpu_write(RESULT, &99_u32.to_le_bytes());
+    }
+
+    // 3) Dispatch aliased compute: Data phase takes overlay 99 into `ssbo_updates` (Patch), then
+    //    ImageStage rejects due to writable SSBO/storage-image alias -> Rule 7 must still send
+    //    `ApplyBufferUpdates` so the worker applies and acknowledges Patch(99).
+    let bad = computer.program(&aliased_store, aliased_img_header);
+    {
+        let Scene { sink, bus, .. } = &mut computer.scene;
+        let res = sink.try_resident_compute_dispatch(&bad, &mut computer.dispatches, bus);
+        assert!(
+            res.is_err(),
+            "aliased SSBO + writable storage image must fail in ImageStage, got {res:?}"
+        );
+        // Flush and read back: RAM must observe 99 (from the delivered Patch), NOT stale 42 or 777.
+        sink.flush_dirty_ssbos(bus).unwrap();
+        let mut out = [0_u8; 4];
+        bus.read_gpu(GpuVAddr::new(RESULT), &mut out).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(out),
+            99,
+            "Rule 7 ApplyBufferUpdates must deliver overlay Patch (99) even when ImageStage rejects"
+        );
+        assert_eq!(
+            sink.early_land_blocked_in_flight_overlay(),
+            0,
+            "overlay Patch must be acknowledged by ApplyBufferUpdates"
         );
     }
 

@@ -275,7 +275,7 @@ fn shader_watchdog_reports_and_pipelines_evicted_are_surfaced() {
         "unexpected watchdog format: {last}"
     );
 
-    sink.pipelines_evicted.store(3, Ordering::Relaxed);
+    sink.image.pipelines_evicted.store(3, Ordering::Relaxed);
     assert_eq!(sink.pipelines_evicted(), 3);
 }
 
@@ -630,9 +630,9 @@ fn a_draw_state_that_comes_back_is_drawn_with_the_programs_and_tables_of_now() {
         u32::from_le_bytes(bus.inner.read_bytes(OUT, 4).try_into().unwrap())
     };
     let worked_out = |sink: &mut VkMaxwell3dSink, state| {
-        let kept = sink.draw_preambles.take(state).unwrap();
+        let kept = sink.data.draw_preambles.take(state).unwrap();
         let payload = kept.payload.clone().unwrap();
-        sink.keep_draw_preamble(kept);
+        sink.data.keep_draw_preamble(kept);
         payload
     };
 
@@ -674,7 +674,7 @@ fn a_draw_state_that_comes_back_is_drawn_with_the_programs_and_tables_of_now() {
 
     // The shaders of a draw that cannot be kept are not taken for those of the draw before it.
     draw(&mut sink, &mut bus, 10, 0, 0);
-    sink.shader_bytecode_cache.forget(FRAGMENT);
+    sink.data.shader_bytecode_cache.forget(FRAGMENT);
     bus.untold = FRAGMENT..FRAGMENT + 1;
     draw(&mut sink, &mut bus, 11, 0, 1);
     bus.untold = 0..0;
@@ -684,6 +684,31 @@ fn a_draw_state_that_comes_back_is_drawn_with_the_programs_and_tables_of_now() {
     bus.cpu_write(PROGRAMS[0], &shader_with_jump_table(30));
     draw(&mut sink, &mut bus, 1, 0, 0);
     assert_eq!(written(&mut sink, &mut bus), 30);
+
+    // Raw GMMU epoch change without invalidation keeps the preamble payload and caches the new raw
+    // epoch; an actual mapping invalidation misses and rebuilds the preamble payload.
+    // Warm twice so the SSBO producer mark from the first post-readback draw does not bump epochs.
+    draw(&mut sink, &mut bus, 1, 0, 0);
+    draw(&mut sink, &mut bus, 1, 0, 0);
+    let before = worked_out(&mut sink, 1);
+    bus.mapping_gen += 1;
+    draw(&mut sink, &mut bus, 1, 0, 0);
+    let kept = sink.data.draw_preambles.take(1).unwrap();
+    assert_eq!(
+        kept.last_raw_gmmu,
+        Some(bus.mapping_gen + bus.moved_mappings)
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &before,
+        kept.payload.as_ref().unwrap()
+    ));
+    sink.data.keep_draw_preamble(kept);
+
+    bus.moved_mappings += 1;
+    draw(&mut sink, &mut bus, 1, 0, 0);
+    let after = worked_out(&mut sink, 1);
+    assert!(!std::sync::Arc::ptr_eq(&before, &after));
+
     let report = sink.finish().unwrap();
     assert_eq!(report.error_count, 0, "{:?}", report.messages);
     assert_eq!(report.warning_count, 0, "{:?}", report.messages);

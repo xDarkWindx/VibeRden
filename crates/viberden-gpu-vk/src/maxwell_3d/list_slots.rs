@@ -390,19 +390,25 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
-    /// Copies one 32-bit carried word from `slot[word]` into a resident SSBO buffer on GPU.
-    pub(crate) fn copy_list_word_to_ssbo(
+    /// Copies `count` contiguous 32-bit carried words from `slot[first_word..first_word+count]`
+    /// into a resident SSBO buffer on GPU.
+    pub(crate) fn copy_list_words_to_ssbo(
         &mut self,
         slot: u32,
-        word: u8,
+        first_word: u8,
+        count: u8,
         dst_content_id: u64,
         dst_offset: u64,
         ssbo_updates: &[ResidentSsboUpdate],
         early_copies: &[EarlyCopy],
     ) -> Res<()> {
-        if slot >= SLOT_COUNT || u32::from(word) >= SLOT_WORDS {
+        if slot >= SLOT_COUNT
+            || count == 0
+            || u32::from(first_word).saturating_add(u32::from(count)) > SLOT_WORDS
+        {
             return Ok(());
         }
+        let byte_len = u64::from(count).saturating_mul(4);
         if !ssbo_updates.is_empty() {
             self.upload_resident_ssbos(ssbo_updates)?;
         }
@@ -421,17 +427,17 @@ impl Maxwell3dVkSession {
         };
         let Some((dst_buf, dst_size)) = self.resident_ssbos.buffer_for_content_id(dst_content_id)
         else {
-            return Err(E::RecorderStateViolation("list_land_word_missing_ssbo"));
+            return Err(E::RecorderStateViolation("list_land_words_missing_ssbo"));
         };
-        if dst_offset.saturating_add(4) > dst_size {
-            return Err(E::RecorderStateViolation("list_land_word_ssbo_oob"));
+        if dst_offset.saturating_add(byte_len) > dst_size {
+            return Err(E::RecorderStateViolation("list_land_words_ssbo_oob"));
         }
         let copy = vk::BufferCopy {
             src_offset: u64::from(slot)
                 .saturating_mul(SLOT_BYTES)
-                .saturating_add(u64::from(word).saturating_mul(4)),
+                .saturating_add(u64::from(first_word).saturating_mul(4)),
             dst_offset,
-            size: 4,
+            size: byte_len,
         };
         let before = vk::BufferMemoryBarrier::default()
             .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
@@ -440,8 +446,8 @@ impl Maxwell3dVkSession {
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .buffer(dst_buf)
             .offset(dst_offset)
-            .size(4);
-        // SAFETY: `cb` is recording outside any render pass; `dst_buf` covers `[dst_offset..+4)`.
+            .size(byte_len);
+        // SAFETY: `cb` is recording outside any render pass; `dst_buf` covers `[dst_offset..+byte_len)`.
         unsafe {
             dev.cmd_pipeline_barrier(
                 cb,
@@ -465,8 +471,8 @@ impl Maxwell3dVkSession {
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .buffer(dst_buf)
             .offset(dst_offset)
-            .size(4);
-        // SAFETY: `cb` is recording outside any render pass; publishes 4-byte copy to all stages.
+            .size(byte_len);
+        // SAFETY: `cb` is recording outside any render pass; publishes copy to all stages.
         unsafe {
             dev.cmd_pipeline_barrier(
                 cb,
@@ -481,11 +487,11 @@ impl Maxwell3dVkSession {
                 &[],
             );
         }
-        if let Ok(off_u) = usize::try_from(dst_offset) {
+        if let (Ok(off_u), Ok(len_u)) = (usize::try_from(dst_offset), usize::try_from(byte_len)) {
             self.resident_ssbos.mark_dirty_span_for_content_id(
                 dst_content_id,
                 off_u,
-                off_u.saturating_add(4),
+                off_u.saturating_add(len_u),
             );
         }
         if !early_copies.is_empty() {
@@ -576,7 +582,7 @@ impl Maxwell3dVkSession {
                     &[],
                 );
             }
-            self.submit_pending_batch_async()?;
+            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::ListSlot)?;
             self.wait_all_in_flight_batches()?;
             let bytes_len = chunk
                 .len()

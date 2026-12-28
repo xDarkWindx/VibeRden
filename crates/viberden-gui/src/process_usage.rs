@@ -9,7 +9,8 @@ const INTERVAL: Duration = Duration::from_secs(1);
 /// What the emulator uses now.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(crate) struct ProcessUsage {
-    /// Physical memory of the process in bytes.
+    /// Private physical working set of the process in bytes (matches Windows Task Manager
+    /// Memory column without double-counting shared fastmem alias views).
     pub(crate) memory_bytes: u64,
     /// Physical memory the machine still has, in bytes.
     pub(crate) free_bytes: u64,
@@ -77,14 +78,17 @@ impl UsageSampler {
 
 #[cfg(windows)]
 mod imp {
+    use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle as _;
     use std::process::Child;
 
     use super::Reading;
 
+    /// Matches Win32 `PROCESS_MEMORY_COUNTERS_EX2` (Windows 10 2004+).
+    /// Its prefix up to `private_usage` matches `PROCESS_MEMORY_COUNTERS_EX`.
     #[repr(C)]
     #[derive(Default)]
-    struct ProcessMemoryCounters {
+    struct ProcessMemoryCountersEx2 {
         cb: u32,
         page_fault_count: u32,
         peak_working_set_size: usize,
@@ -95,6 +99,9 @@ mod imp {
         quota_non_paged_pool_usage: usize,
         pagefile_usage: usize,
         peak_pagefile_usage: usize,
+        private_usage: usize,
+        private_working_set_size: usize,
+        shared_commit_usage: u64,
     }
 
     #[repr(C)]
@@ -127,11 +134,7 @@ mod imp {
     #[expect(unsafe_code, reason = "Win32 kernel32 process counters")]
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn K32GetProcessMemoryInfo(
-            process: isize,
-            counters: *mut ProcessMemoryCounters,
-            cb: u32,
-        ) -> i32;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut c_void, cb: u32) -> i32;
         fn GetProcessTimes(
             process: isize,
             creation: *mut FileTime,
@@ -148,10 +151,10 @@ mod imp {
     )]
     pub(super) fn read(child: &Child) -> Option<Reading> {
         let process = child.as_raw_handle().addr().cast_signed();
-        let cb = u32::try_from(size_of::<ProcessMemoryCounters>()).ok()?;
-        let mut memory = ProcessMemoryCounters {
-            cb,
-            ..ProcessMemoryCounters::default()
+        let cb_ex2 = u32::try_from(size_of::<ProcessMemoryCountersEx2>()).ok()?;
+        let mut memory = ProcessMemoryCountersEx2 {
+            cb: cb_ex2,
+            ..ProcessMemoryCountersEx2::default()
         };
         let mut status = MemoryStatusEx {
             length: u32::try_from(size_of::<MemoryStatusEx>()).ok()?,
@@ -159,8 +162,24 @@ mod imp {
         };
         let [mut creation, mut exit, mut kernel, mut user] = [FileTime::default(); 4];
         // SAFETY: `child` keeps the handle open, and `memory` has the layout and the size Windows
-        // documents.
-        let memory_read = unsafe { K32GetProcessMemoryInfo(process, &raw mut memory, cb) };
+        // documents for `PROCESS_MEMORY_COUNTERS_EX2`.
+        let mut memory_read =
+            unsafe { K32GetProcessMemoryInfo(process, (&raw mut memory).cast::<c_void>(), cb_ex2) };
+        let mut memory_bytes = u64::try_from(memory.private_working_set_size).unwrap_or(u64::MAX);
+        if memory_read == 0 {
+            // Fallback for older Windows builds (< Win10 2004) where `EX2` is rejected: query
+            // `PROCESS_MEMORY_COUNTERS_EX` prefix (`cb_ex2 - 16`) and report `private_usage`.
+            let cb_ex = cb_ex2.saturating_sub(
+                u32::try_from(size_of::<usize>().saturating_add(size_of::<u64>())).unwrap_or(16),
+            );
+            memory.cb = cb_ex;
+            // SAFETY: The first `cb_ex` bytes of `ProcessMemoryCountersEx2` match
+            // `PROCESS_MEMORY_COUNTERS_EX` verbatim.
+            memory_read = unsafe {
+                K32GetProcessMemoryInfo(process, (&raw mut memory).cast::<c_void>(), cb_ex)
+            };
+            memory_bytes = u64::try_from(memory.private_usage).unwrap_or(u64::MAX);
+        }
         // SAFETY: `status` carries its own size, as Windows asks.
         let status_read = unsafe { GlobalMemoryStatusEx(&raw mut status) };
         // SAFETY: `child` keeps the handle open, and the four times are local `FILETIME`s.
@@ -175,7 +194,7 @@ mod imp {
         };
         let ok = memory_read != 0 && status_read != 0 && times_read != 0;
         ok.then(|| Reading {
-            memory_bytes: u64::try_from(memory.working_set_size).unwrap_or(u64::MAX),
+            memory_bytes,
             free_bytes: status.avail_phys,
             cpu_time: kernel.ticks().saturating_add(user.ticks()),
         })
@@ -256,7 +275,8 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         let usage = usage.unwrap();
-        assert!(usage.memory_bytes > 100_000, "{usage:?}");
+        // `cmd /c pause` private working set right after spawn is ~80–100 KiB without shared DLLs.
+        assert!(usage.memory_bytes > 4_096, "{usage:?}");
         assert!(usage.free_bytes > usage.memory_bytes, "{usage:?}");
     }
 }

@@ -1,0 +1,339 @@
+# Switch 2 at 60 FPS: Ocarina and Fire Emblem (the one live plan)
+
+Branch: `perf/ocarina-60fps`. Ocarina of Time (`0400486024DEC000`) first, then Fire Emblem (`04007EF01F8AE000`, last
+section). Any redesign has to leave room for save states (architecture §3.1, §9.2), Android (§15) and native guest code,
+where a page fault is the only notice of an access. `git rm` this file when both scenes hold 60 FPS.
+
+Ocarina's scene: saved world, standing still. Machine: Ryzen 7 5800X3D + RX 9070 XT, Windows 11. Policies:
+`gpu_threading=split,cpu_threading=multicore,image_alias=gpu,gpu_front_back=on,list_indirect=on,fastmem_fault_site=by-cause,gpu_data_image=on`,
+`--vsync immediate --speed-limit 1000 --audio off`, stats medium, no LTO. Scratch tooling, builds and logs (outside git):
+`E:\Temp\oot-60fps\cl\` (`build.ps1` under `pwsh`, `run.py`, `sample.py`, `gprof.py`, `adlmon.py`, `gpuutil.ps1`).
+
+**Mods, the same on both sides:** Vibeden runs this game with `Max Resolution` and `Dynamic FPS by Dark` on and
+`Texture Pool x2` off (`qt-config.ini`, `[DisabledAddOns]`). The shared runner (`E:\Temp\oot-60fps\routes\oot_gui_runner.py`)
+turned `Max Resolution` off for VibeRden until 2026-12-27, so every number before that date was taken at the lower dynamic
+resolution (864x480 3D targets instead of 2560x1440) and does not compare with Vibeden's. Since that date the runner
+leaves out only `Texture Pool x2` by default; `VR_BENCH_DISABLE_MODS="Max Resolution;Texture Pool x2"` repeats the old runs.
+
+## Where it stands (first run of a suite discarded as warm-up)
+
+| Build | Mods | FPS | median | p95 | 1% low |
+| --- | --- | --- | --- | --- | --- |
+| `hos: take a guest yield ...` (`a15a097e`) | as Vibeden | 20.21 / 20.33 / 19.98 / 20.14 | 48.5-49.9 ms | 54.0-55.8 ms | 13.7-15.2 FPS |
+| + rows experiment (`exp/surface-rows`) | as Vibeden | 20.85 / 20.79 | 47.7-47.8 ms | 52.1-53.1 ms | 13.9-15.4 FPS |
+| `a15a097e` | Max Resolution off | 24.76 / 25.04 / 25.39 | 39.2-40.3 ms | 42.5-44.6 ms | 17.1-17.5 FPS |
+| + rows experiment | Max Resolution off | 25.07 / 24.60 / 24.67 | | 43.9-45.3 ms | 16.5-17.2 FPS |
+| `689f24cc`, base of the next two rows | as Vibeden | 20.34 / 19.60 | 48.5 / 50.6 ms | 56.7 / 57.4 ms | 14.3 / 13.9 FPS |
+| + storage buffers with their declared size (`9971d0cc`; its base in the same session: 19.02 / 19.22) | as Vibeden | 19.06 / 19.01 | 51.7 / 51.9 ms | 59.7 / 61.0 ms | 13.6 / 13.4 FPS |
+| + the window over drawn memory stays in the cache (`b8abd169`; its base in the same session: 19.18 / 19.13) | as Vibeden | 19.87 / 20.05 | 50.4 / 49.6 ms | 56.9 / 58.6 ms | 14.1 / 14.7 FPS |
+| leftovers of at most 64 rows, on top of the declared size only | as Vibeden | 19.97 / 19.84 | 49.0 / 49.7 ms | 58.1 / 57.0 ms | 9.7 / 13.8 FPS |
+| Vibeden, same machine, stats medium | its own | 59.8 capped, 59.4 uncapped | | | |
+
+**A buffer of the scene was never written.** A dispatch writes, and the next one reads, a buffer at `0x8102fef000` that the
+game declares with `0x1c2000` bytes (1280x720 at 2 bytes, inside the tail of finding 1). Its window ended at the first
+surface that still owed memory, so the writer had 4 bytes in 694 of 694 dispatches and the reader old memory. Fixed: a
+window has all that the guest declared (architecture §7.4.4), with FPS unchanged. No difference is visible in the standing
+view (one picture each).
+
+**The writer of that buffer waited for the card in every frame.** Watching memory that a surface still owes is refused, so the
+new window became a copy outside the cache: its dispatch ran with a wait for the card, and the reader made the window again.
+Now the window is planned and watched again after the surface came to memory. The reader uses the writer's window in 700 of
+750 frames; in the other 50 the second try is refused too and the old path runs (why is not known; a third try after the last
+landing left 37 of them and gave 19.46 / 19.68 against 19.76 / 19.95 FPS, dropped). What is left there is the
+wait for the surface itself, ~3.4-4 ms of the Data stage per frame.
+
+**The 64-row limit is dead.** Cutting what is left of an old image into surfaces of 1 MiB read 23.45 / 23.11 against 19.81 /
+19.97 FPS only because the reader then had 4 bytes too: with the declared size it gives nothing. What it does show is the
+price of that one buffer, ~3 FPS (~7 ms per frame), which is a ceiling for doing its hand-over on the card.
+
+**One run in a while falls to ~5 FPS** (seen twice, in two builds: rows, 5.19 FPS; declared window, 5.54 FPS on 2026-12-27),
+and the next one is normal. The GPU threads do their usual work per frame (back 34-41 ms); one guest core takes 95-135 ms per
+frame instead of ~27, so the game waits for its own CPU. Not investigated. Such a run is no measurement.
+
+60 FPS needs every stage under 16.6 ms per frame and no wait for the GPU inside the frame.
+
+## Frame model (Max Resolution on; `VIBERDEN_FRAME_TRACE=105:800`, read with `tools/frame-trace/frame_trace.py`)
+
+One run, 13 frames. The frame is 49-50 ms without the trace and 54.5 ms while its window is open, and classes of many
+small operations read up to 0.1 us per operation high. `docs/tools.md` §8.6 has the commands.
+
+- Front -> Data (`viberden-gpu-back`) -> Image (`viberden-gpu-image`) -> worker (`viberden-vk-maxwell3d`). The guest
+  hands over 12 submits per frame, 35 thousand Data operations (`handovers`): guest thread 3 sends one at the present
+  (19-29 thousand operations) and eight more 21-45 ms later, of which only the last is large (6-16 thousand); the main
+  thread sends three small ones (60-200 operations) with those eight. The cut between the two large ones moves from
+  frame to frame, the stream does not.
+- **The frame is the Data stage going once through that stream** (all 13 frames alike; `gantt 4 0.5` shows one):
+  busy 40-42 ms, then blocked 5.7-6.7 ms in the image landing (2.8-3.1 in two frames), then idle 2.6-3.4 ms until the
+  Front feeds it again. The Front sits 17-18 ms in one `wait_for` on the whole queue, from 32-36 ms after the present
+  until 3.0 ms (2.7-3.1) before the next: a command list entry with the sync bit (`fetch_entry_words` sets
+  `last_sync_seq` to all that the Front has emitted) that it may not read ahead of the back (`pbw` in the `p16=`
+  stats, 4.3 per frame, the other three about 1 ms each). When that wait begins the back is 5.0-5.8 thousand
+  operations behind, and they take 17-18 ms because the landing is among them. Which rule refuses the read without
+  a wait is not measured: the frame's `DmaClear` runs after the wait is over (50.6 ms) and its `DmaQueryReport`
+  before it begins (25-27 ms), so `last_dma_write_seq` is not it; what is left is an entry that is no known list
+  shape (`classify_entry`), one in the middle of a method, or bytes under a dirty surface or SSBO
+  (`try_read_gpu_clean_nonblocking`). The 0.9-7.5 thousand operations that the Front emits after that wait end
+  11-13 ms into the next frame, so the image presented does not have them.
+- **The Front is parked most of the frame, and the Data stage runs dry behind it.** Its 21 ms of idle are 271 short
+  waits per frame (49 of them over 0.1 ms): a channel stopped at a semaphore acquire that nothing in the queue and
+  nothing in memory meets yet, looked at again after every batch of the back (`acqp` in the `p16=` stats, 300 per
+  frame; the frame has 46 `SemaphoreRelease` and 24 `SemaphoreReportRelease`). The Data stage is idle 112 times per
+  frame for 7.1 ms: 50 times (3.8 ms, 76 us each) while the Front is parked, 3.3 times (2.3 ms) while the Front waits
+  for the whole queue, and 59 short ones (1.1 ms) with the Front at work. So the two kinds of wait of the Front cost
+  the frame about 6 ms, and the other 41 are work of the Data stage. Which word each park waits on and who releases
+  it is not measured (the trace has no event for it).
+- The guest is ahead and waits for the pipeline: the main thread runs 6.9 ms per frame and waits 21.7 ms in
+  `WaitSynchronization`, the job threads run 4-7 ms each, thread 3 sleeps between its submits. A delay of 850 us in
+  every guest submit call (10 ms per frame) leaves the frame where it was (medians 49.78 -> 49.19 and 49.47 -> 50.84
+  ms). At real-time speed (`VR_BENCH_SPEED_LIMIT=100`) the scene gives 20.93 FPS (median 47.79 ms), so the fast guest
+  clock of the benchmark does not make the frame either.
+- Where each stage's time goes, ms per frame (`summary`):
+  - Data: draws 15.9 (870 `DrawBase` at a median of 6.9 us, 129 of them over 20 us for 4.2 ms; 2100 `DrawDelta` at
+    2.7 us), compute 8.7 (20,559 `ComputeMethod` operations with a median of 0.1 us: the time is in 116 dispatches
+    over 20 us), `InlineCbufBatch` 7.3 (5517), idle 6.8 (110 times), landing 5.8 (1.0), reports 3.4 (2315), outside any
+    operation 3.5, `wait_for` the Image stage 1.2, SSBO readback 0.8.
+  - Image: idle 29.3, draws 13.8 (2616; 2.6 of them over 200 us for 4.2 ms), clears with hand-overs 3.7, compute 2.5,
+    landing 0.7.
+  - worker: idle 25.2, draws 12.6, `ReadbackDirtySurfaces` 3.4 (1.8), waits for the GPU 2.7 (4.2), hand-overs 1.4,
+    compute 1.3; 33.8 submits.
+  - Front: idle 21.2 (parked at an acquire), `wait_for` 20.3 (4.3), own work 13.0.
+  - Per frame the Data stage also runs 2315 `ZPassCounter` and 2315 `CounterReport` (occlusion counts), 1128
+    `RenderCondition`, 82 `ClearSurface`, 53 list snapshots and 12 list landings.
+  - Guest cores: 115 ms of guest code per frame over six cores (36 of them thread 86, background) and 7.0 ms inside
+    `wait_and_land_outside_gate`.
+- **What a millisecond is worth, measured** (`patches/tempexp-stage-delay.patch`: a busy delay of 4 us per draw in one
+  stage; one run each, base 48.7 ms):
+
+  | Stage | work added per frame | median frame | frame per ms of work |
+  | --- | --- | --- | --- |
+  | Data | 10.5 ms | 58.9 ms | 1.0 |
+  | worker | 10.4 ms | 56.0 ms | 0.73 |
+  | Image | 10.4 ms | 54.0 ms | 0.54 |
+  | Front | 10.4 ms | 49.4 ms | 0.1 |
+
+  The three add up to more than 1: the stages run partly one after the other, because the Data stage stops and waits
+  for the worker several times a frame.
+- Per frame: 2970 draws in the Data stage (2616 reach the Image stage), 146 compute dispatches, 66 clears, 33.8
+  submits, 50 hand-overs.
+- With Max Resolution off the frame is 39.6 ms and the Data stage is the limit there too; the budget below was taken
+  there with the CPU sampler.
+- Yardstick: Vibeden's whole back costs 17.1 ms per frame for the same work on the weaker PC (49.6 FPS there: front
+  11.8, back 17.1 with compute 1.8, render 9.1, worker 9.1 ms). The Data stage alone is busy 2.4 times that.
+
+## GPU side (Max Resolution on)
+
+| | FPS | core clock | driver activity | 3D engine of the process | power |
+| --- | --- | --- | --- | --- | --- |
+| VibeRden | 20.1 | ~1550 MHz | 36-39% | ~32% (16 ms per frame) | ~61 W |
+| Vibeden, capped, 6 s before its guest broke | ~60 | ~1595 MHz | 62-64% | ~46-47% (7.8 ms per frame) | ~65 W |
+| title screen, uncapped | | 3250-3340 MHz | 100% | 99% | 200-230 W |
+
+The driver keeps the card at half clock while its load is under about 65%, so every wait for the GPU is paid at half
+speed, and VibeRden's frame costs the GPU about twice Vibeden's. GPU timestamps over four frames
+(`VIBERDEN_GPU_PROFILE=1 VIBERDEN_GPU_PROFILE_WINDOW=24000:128`, summed by `gprof.py`), 16.6 ms per frame:
+
+| Work | Per frame | GPU ms |
+| --- | --- | --- |
+| render passes | 211 (2120 of the draws at 2560x1440: 4.5 ms) | 6.2 |
+| compute dispatches | 150 (one of the game's, grid 64x36: 2.0 ms) | 4.2 |
+| image hand-overs | 56, converting 740 MB of image -> bytes -> image | 2.9 |
+| between the spans (barriers, copies) | spread thin, no single item over 0.7 | 3.3 |
+
+Passes end mostly for a submit (83 per frame, 3.7 draws each), a list slot (38), SSBO patch copies (35) and a change of
+targets (19); breaking them is not where the GPU time goes.
+
+## Data stage profile (Max Resolution on, before the declared window; `sample.py t8 ... --names viberden-gpu-back`, 30 s)
+
+| Item | % of wall | Notes |
+| --- | --- | --- |
+| draws | 29.9 | cbufs 11.4 (`read_cached_tracked_slow` 6.6), SSBOs 4.4, geometry 2.2, `arm_ro_gpu_range` 1.5, texture handles 1.2 |
+| compute | 22.5 | image landing inside `get_or_probe_window` 9.3, `register_written_ssbos` 5.2, SSBO readback in `locate_ssbo` 2.6, `refresh_gpu_dirty_clean_pages` 2.0 |
+| `write_inline_cbuf_batch` | 11.1 | 6.0 of it waiting on the coherence gate |
+| `prepare_zpass_report` | 6.6 | page marks 3.4 |
+| page protection, all callers | 4.3 | report pages 2.2, written SSBO pages 2.1 |
+| idle | 13.0 | |
+
+No single function has more than about 3% of its own. **Per operation the gap to Vibeden is compute**: 8.7 ms plus 4.9 ms of
+waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The length probe of a buffer
+(`probe_contiguous_mapped_len`) is not the cost: it runs only when a window is missing.
+
+## Verified findings waiting for a design
+
+1. **The game reuses render-target memory all frame long, and each reuse is paid in full.** A hand-over turns the old
+   image into guest bytes and into new images (target plus plain `4096xN` leftovers) on the GPU, 740 MB per frame, and
+   the leftovers are what later lands. With Max Resolution on: `gpu read of 0x4 <- 4096x569` (9.3 MB) 0.9 per frame,
+   `gpu write of 0x4 <- 4096x173` (2.8 MB) 0.9 per frame, `gpu read of 0x21c000 <- 1280x720` 0.2 per frame. The staged
+   copy of a leftover (`should_stage_ready_rest_copy`) is ready for half of them (`rest_copy_diag` `hit_done=1039
+   hit_pend=816 miss=234`); the other half wait for the GPU.
+   **The cycle, traced at one address** (`patches/tempdiag-counter-trace-and-drop-rest.patch`, phys `0x17f5f000`, by
+   operation number over 85 frames): the depth target 2560x1440 at `0x17317000` is made by a full clear and used for
+   the scene (23 thousand operations); then, within 900 operations, the game makes inside its memory a 1280x720
+   target at `+0` (leftover `4096x719`), a 960x540 one at `0x176d8000` (leftover `4096x568`) and a 2560x1440 colour
+   target at `0x1705e000` (leftover `4096x172` at `0x17f5c800`, the tail of the depth target); 150 operations later a
+   compute dispatch binds a buffer at `0x17f5f000`, inside that tail. The bind needs 4 bytes
+   (`probe_contiguous_mapped_len` stops the window at a drawn image, so only the first read is left) and lands the
+   leftover: one sync landing per frame, counted as `gpu read of 0x4 <- 4096x568` or `<- 4096x172` by how far the
+   Image stage got. After it the window is made again from guest memory with 2.8 MB (`DATAREAD len=0x2af000`), every
+   frame, because the next clear takes its memory. Nothing wrote to that address in those frames (no compute write,
+   no release, no upload): the program may not even read the buffer. The other landing, `gpu write of 0x4 <-
+   4096x172 at=-0x2800`, is the Image stage's release of a compute job writing 3 or 4 bytes at the same address
+   (`patches/tempexp-skip-small-landings.patch`). Ceiling: with both left unlanded the scene made 21.89 against 20.57
+   FPS (one run each) while the landing came back twice a frame as `cpu write of 0x1000 <- 4096x172`, so the exact fix
+   is worth more than 6%.
+   **The reference does none of this** (Vibeden `e6822ae5`, verified): an image of another shape over an old one only
+   links them, no copy and no download (`texture_cache.h:3805`); the buffer cache never asks the texture cache
+   (`buffer_cache.h` has no call into it) and a compute write does not touch images. Images and buffers on the same
+   guest memory just live apart on the GPU. Its speed here comes from that accepted incoherence, not from a cheaper
+   conversion.
+   Ways out that keep each byte with one owner, none built: (a) a buffer bound for reading over bytes that a
+   plain-bytes image owes gets them by a copy on the GPU, as a texture gets a converted level, and the image goes on
+   owing them (architecture §7.4.4 sends them through memory today; `ssbo_cache.rs` is built on bytes that the CPU
+   has, so this is a contract change and not a patch); (b) the same for a write, with the window as the target of a
+   `HandOver`; (c) leave what is left of an old image in that image until somebody reads it (ownership per entry and
+   not per key), which would also end the 740 MB of conversions. The game declares `0x1c2000` bytes for that buffer; one dispatch writes it and the
+   next reads it.
+2. **Rows experiment** (`exp/surface-rows` `c34a5697`, not promoted): `ResidentSurfaceKey::rows()` is the memory that
+   holds rows, `phys_ranges` stays the place; every owner mark, `HandOver::plan` and the landing writes use rows. The
+   padding after the last row is no longer owned nor zeroed (the console writes only rows), and image landings fall from
+   2 to 1 per frame with Max Resolution off (`surf_rb` submits 1729 -> 705). FPS does not move there; with Max
+   Resolution on two runs came out 0.5 FPS ahead. Owed before promotion: tests that fail without it (plan `rest`
+   leaves padding out, landing leaves the bytes after the last row alone, discard-by-cover), mutation, texture-side
+   queries by rows (`textures.rs` `is_covered`, `resident_textures.rs` `converted`), review, architecture §7.4.
+3. **Pointer-table reads** in `locate_ssbo` (8 bytes at VA `0x1979e64940`, phys `0x172fb4940`, binding 1323) wait for an SSBO
+   readback once per frame (1.8 ms in the trace). **Not worth a design:** with the last known value and no wait at all
+   (`patches/tempexp-known-pointer.patch`, a ceiling, not a fix) 20.18 / 20.09 against 20.02 / 19.83 FPS, median frame 1.0 ms
+   shorter. The value was the same in 548 reads, but a program with 34 written buffers and no provable extent may write
+   there, so an exact way out would have to send the writer to the card earlier. ~7 window misses per frame with no cover at VA `0x100000000`, `0x100001190`, `0x100001200`.
+4. **Coherence gate**: one mutex for every guest slow-path access and every GPU-side memory operation; the Data stage
+   alone waits 2.1 ms per frame on it.
+5. **Work repeated every frame** (not yet measured one by one): written SSBO pages protected and opened again
+   (`early_land=20442/227879`), 171 report pages, cbufs read again with equal bytes (`cbuf_diag` `unarm_eq=1.58M`, 4.5 GB
+   per run), 32 submits against 21.7 in Vibeden (`idle_eager` two thirds of them).
+6. **Kernel lock** (for when the guest phase is the limit): `hos_lock svc=` 9.25M acquires, 4.0M contended, 92 s waited
+   per run summed over the cores; the timer thread is not starved (1.28-1.34 s per run).
+7. **Front capacity cliffs**: `QueuedWrites::recent_inline_runs` (256), `front_qmd_overlays` (32), `QueuedReleases` (256)
+   and the 64-slot Front queue filling with `ResumeParked`. No gain until the Data stage is faster. About two failed
+   non-blocking QMD reads per frame leave the Front without its copy of the compute scheduler for a third of the
+   signals, and it parks at acquires. Most failures are the 256-run overflow (1.16 M of 1.22 M refused reads in one
+   instrumented run); letting DMA block only the bytes that it writes changed nothing. Taking the scheduler back while only
+   `CpuMemorySync` is queued broke the scene twice with `gpu_coherence_fault_write_readback`, as did never parking:
+   no ceiling was measured, and why that error appears is open.
+8. **Pages closed and opened again every frame for data that the CPU never reads.** The GPU's write takes the page from the
+   guest (2.2 ms per frame on the Data stage, under the gate) and the landing gives it back. Idea, not built: the landing
+   leaves the page closed and the first CPU access opens it. Being closed for longer is always safe. Verified in
+   `read_bytes_internal`: a slow read of such a page gives the right bytes but never opens it, so today each later access
+   would stay slow. The opening has to be one function, called by the slow path and by the fault handler (native code has
+   only the fault), and decided per host page (16 KiB on Android). RAM gets its bytes as before, so save states see no
+   difference.
+
+## Live experiments (branches, local)
+
+| Branch | What it makes possible | Waits for |
+| --- | --- | --- |
+| `exp/surface-rows` | padding after the last row is not owned nor zeroed: one landing less per frame with Max Resolution off | the tests of finding 2, a clean A/B |
+| `exp/front-inline-pieces` | no 256-run limit in the Front: failed QMD reads 686 -> 367 in the same span of the log, FPS unchanged | a faster Data stage, a test that fails without it, review |
+
+## Next, in this order
+
+1. The buffer at `0x8102fef000` on the card: designs (a) and (b) of finding 1. Its bytes go image -> guest memory -> buffer
+   with a wait in each frame. The way back is gone (`b8abd169`), so what is left of the ~7 ms ceiling is ~4 ms.
+   **Design, not built** (second opinion asked and given on 2026-12-27; V = read in the code, H = hypothesis). The Data stage sends the
+   Image stage an operation at its place in the stream: "fill these ranges of this window with what the surfaces owe there".
+   It marks the window as the owner at once and does not wait. The Image stage moves the bytes on the card, or lands the
+   surfaces and patches the window from memory when it cannot.
+   - First case: only a surface of plain bytes (the `4096x172` leftover), one `vkCmdCopyImageToBuffer`. The contract between the
+     stages does not depend on how the bytes are copied, so tiled and depth surfaces come later without changing it.
+   - Fill a window that exists: `LeftOutPages` already knows which pages a surface owes. Making a new one goes through
+     `bus.read_gpu` (V, `ssbo_cache.rs`), which lands the surface, the wait that this removes.
+   - Order: the window's `WritePos` has to be above that of every surface it takes from, or the page ledger refuses it
+     (V, `check_write_order_after`). So only from surfaces already marked when the operation is sent.
+   - A guest fault waits for the operation (V, `wait_images_for_dirty_ssbos`). It must have left the batch by then: `push_immediate`.
+   - The Image stage lands buffers without a cutoff (V, `run.rs` `is_image_stage_thread`, `None`): at an earlier operation it
+     would read the window before it is filled. It has to pass its own position.
+   - A refusal patches only the ranges of the surfaces, through `UndoJournal::apply_undo_after`, or bytes written later in the
+     stream get into it (H).
+   - Off with `exact` and `verify`: the CPU copy of the window would not see the late patch (H).
+   - Tests first: a fault while the operation is on its way, and a landing in the Image stage before it.
+2. The coherence gate: the Data stage waits 4.7 ms per frame for it (`gate`, `b8abd169`). The longest holds are the Image
+   stage changing the owner of memory in a hand-over, `mark_image_producers_batch` 1.56 ms and `discard_image_producers_batch`
+   1.28 ms per frame, ~40 us each. Sampled: no page protection in them, only the ledger going over every page twice, once to
+   add the new owner and once to take the old one out. Idea, not built: one operation that puts the new owner in the place of
+   the old one for whole ranges, with the same state of the pages at the end.
+   **Ceiling ~+1 FPS, for removing these holds whole:** 40 us more in each of the 104 calls per frame
+   (`patches/tempexp-longer-owner-change.patch`) took the holds from 2.84 to 7.15 ms and the median frame from 50.5 to
+   54.2 ms (18.41 / 18.39 against 19.69 / 19.75 FPS), 0.87 ms of frame per ms held. One pass in place of two would win
+   about half of it (H), so the constants (item 4) come first.
+3. Finding 8, the pages opened on the first access.
+4. Constants: what a draw reads again although nothing wrote it. Vibeden skips a binding that is already resolved
+   (`buffer_cache.h` `UpdateUniformBuffers`) and copies an inline write straight to its pool.
+5. Report pages (`prepare_zpass_report`).
+
+Where the Data stage's frame goes (trace of `b8abd169`, 55 ms frames): idle 7.9 ms, of which 5.2 with the `Front` idle too,
+because the guest has handed nothing over yet; waits inside operations ~11 ms (gate 4.7, the surface landing 3.6, the pointer
+1.8, the Image stage 1.2); work ~35 ms. With every wait gone the work alone is still twice the 16.6 ms of 60 FPS. Of
+20 336 compute methods per frame, 2.5 take 7.1 ms, nearly all of it those waits; 19 993 take under 1 us each, 1.5 ms in all.
+
+## Not re-verified this round (from the earlier handoff)
+
+- `DATA_IMAGE_QUEUE_CAP` x `IMAGE_BATCH_LIMIT` lets several frames be in flight (`run.rs`); `SplitDataStage::prepare_compute`
+  calls `image_writes.insert_unknown` for compute with writable storage images (rule-2 waits).
+- Agent Mail task `#253` (`agy-quarto`, thread `ocarina-60fps`): port the overlay fix onto `origin/dev` as one commit.
+- Deferred visual item: flickering fern leaf with `list_indirect=on` (`docs/status.md` keeps it off by default).
+
+## Coherence gate: who waits and who holds (`frame_trace.py <dir> gate`, same run)
+
+Waits over 3 us and holds over 5 us, per frame; the function is the one that took the gate (`host_memory.rs`).
+
+| Waits | per frame | ms | | Holds | per frame | ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| guest `read_bytes_internal` | 91.9 | 4.43 | | Image `mark_image_producers_batch` | 34.8 | 1.46 |
+| guest `prepare_write_phase1` | 45.9 | 4.35 | | worker `commit_ssbo_producer_landing_batch` | 22.1 | 1.38 |
+| Data `try_write_physical_gpu_inline_inner` | 41.8 | 2.11 | | Data `mark_image_producer_physical_ranges_inner` | 118.5 | 1.30 |
+| guest `atomic_load_u32_with_scratch` | 62.2 | 1.77 | | Image `discard_image_producers_batch` | 31.2 | 1.22 |
+| Data `try_write_physical_gpu_inline_batch_inner` | 17.5 | 1.01 | | Data `try_mark_image_producer_whole_page_if_unwatched` | 122.7 | 0.98 |
+| Image `try_write_physical_gpu_inline_inner` | 7.7 | 0.96 | | Data `commit_image_producer_landing_bytes` | 1.0 | 0.55 |
+| Data `arm_ro_and_snapshot_physical_pages_inner` | 16.4 | 0.87 | | guest `apply_va_backing_change` | 4.7 | 0.45 |
+
+The Data stage waits 4.7 ms per frame, about 50 us a time, which is the length of the batch holds of the Image stage and
+the worker and not of the guest's short ones (who it waits behind is a hypothesis). Over a whole run the guest cores take the gate 136 M times (1.2 M per
+second: `read_bytes_internal` 113 M, `prepare_write_phase1` 18.8 M, atomic loads 4.5 M), instructions that faulted
+once and now ask the gate on every access. **Measured dead ends:** letting a guest read skip the gate while the stamp
+mirror shows no GPU owner on its pages (`patches/tempexp-lockfree-guest-reads.patch`, 112.0 of 112.1 M reads) gave
+20.76 / 19.67 / 20.97 against 20.44 / 20.57 / 19.89 FPS (alternating, N=3): the guest waits for the pipeline anyway.
+Spinning before blocking on the gate (`VR_EXP_GATE_SPIN=400` in `patches/tempdiag-frame-trace-and-gate-spin.patch`)
+left the Data stage's waits at 4.19 against 4.80 ms per frame.
+
+## Measuring traps
+
+- The first run of a suite is slower. A leftover `viberden-cli` or a monitor that is off spoils the numbers (Parsec virtual
+  display, `docs/tools.md` §9.1).
+- Vibeden on this PC breaks the guest (`svcBreak`, "Userspace PANIC") 40 to 86 s after start, then runs at full GPU load
+  without the game and does not close by itself. Only what comes before the break is a measurement.
+- GPU usage alone misleads: compare GPU time per frame at the same clock (`adlmon.py` reads clock, activity and power
+  from the AMD driver; `gpuutil.ps1` reads the 3D engine of one process).
+- `cargo xtask check` is red on this branch since the Stage 3 checkpoint: the format step is fixed, the clippy step fails
+  (`viberden-host-mem` 11 errors, `viberden-gpu-core` 5, `viberden-gpu-vk` at least 2 in `maxwell_3d/hand_over.rs`).
+  Nothing here goes to `dev` before that is paid.
+
+## Fire Emblem, the plaza
+
+`43.8 FPS` (one run, 2026-12-25) against `60.2` of Vibeden, both with the 60 FPS mod. Goal beyond parity: 20% over Vibeden on
+equal terms. Image equal to the reference.
+
+| Thread, ms per frame | Vibeden `bbee4246` (59.3 FPS) | VibeRden `85346907` (32.0 FPS, dirty tree) |
+| --- | --- | --- |
+| front | 10.8 | 10.5-13 |
+| back | 14.8 (4.07 us per draw, 3737 draws) | 23-27 |
+| render + worker | 8.9 + 8.1 | ~19 in one thread |
+| guest core 0 | 11.8 | 17-20 |
+
+- In Vibeden compute is 1.25 ms per frame for ~204 dispatches; here it was ~5 ms for ~200. The same gap as in Ocarina.
+- How Vibeden avoids the work there: 99.7% of its buffer syncs and 99.6% of its storage syncs are skipped, 85.8% of the
+  geometry bindings kept, 56.5% of the constant writes dropped as equal, 236 M macro calls answered without running them.
+- A frame was its slowest stage plus ~8 ms, once per frame with every GPU stage stopped ~5 ms while guest core 0 ran alone
+  (hypothesis: the game starts that part only when the emulated GPU ends the frame before).
+- The image fixes of 2026-12-23 cost ~7 FPS; one part was a defect and is fixed, the rest is 3-4 ms of CPU in the back
+  (largest step `fa74c811`, the CPU copy of an SSBO window) and guest reads of the current report page (~1500 landings).
+- `dk_probe` serves for the cost per draw (10,000 draws in ~21 ms). `TegraBurn` counts dispatches that were refused, so its GPU
+  numbers are false. `Furmark-NX` PathTracing shows a flat screen (`2D blit source rect empty or exceeds surface bounds`).
+- `--stats perf` takes the plaza from ~32 to 27.2 FPS: good to split cost, never to compare FPS.

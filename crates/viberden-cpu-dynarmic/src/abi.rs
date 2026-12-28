@@ -790,6 +790,13 @@ pub type CoreCreateFn = unsafe extern "C" fn(
     *const ViberdenDynarmicCallbacks,
     *mut *mut ViberdenDynarmicHandle,
 ) -> u32;
+/// `viberden_dynarmic_create_with_page_table` symbol signature (optional additive export).
+pub type CoreCreateWithPageTableFn = unsafe extern "C" fn(
+    *const ViberdenCpuConfig,
+    *const ViberdenDynarmicCallbacks,
+    *mut *mut c_void,
+    *mut *mut ViberdenDynarmicHandle,
+) -> u32;
 /// `viberden_dynarmic_destroy` symbol signature.
 pub type CoreDestroyFn = unsafe extern "C" fn(*mut ViberdenDynarmicHandle);
 /// `viberden_dynarmic_run` symbol signature.
@@ -909,6 +916,35 @@ pub struct ViberdenCodeStats {
 
 const _: () = assert!(size_of::<ViberdenCodeStats>() == 40);
 
+/// `ViberdenJitBlockEntry` — 32-byte compiled block descriptor returned by
+/// `viberden_dynarmic_dump_block_map`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViberdenJitBlockEntry {
+    /// Host entrypoint address inside the core's JIT code cache.
+    pub host_addr: u64,
+    /// Guest A64 starting PC.
+    pub guest_pc: u64,
+    /// Emitted x86-64 machine code size in bytes.
+    pub host_size: u32,
+    /// Number of emitted fastmem access sites (`recompile=1`).
+    pub fastmem_sites: u32,
+    /// Number of emitted page-table access sites (`recompile=0`).
+    pub page_table_sites: u32,
+    /// Reserved padding (always 0).
+    pub reserved: u32,
+}
+
+const _: () = assert!(size_of::<ViberdenJitBlockEntry>() == 32);
+
+/// Optional `viberden_dynarmic_dump_block_map(handle, out_entries, capacity, out_count)`.
+pub type DumpBlockMapFn = unsafe extern "C" fn(
+    *const ViberdenDynarmicHandle,
+    *mut ViberdenJitBlockEntry,
+    u32,
+    *mut u32,
+) -> u32;
+
 /// `ViberdenExclusiveStoreFn(store_data, expected_lo, expected_hi)`: makes the store and returns 1 if
 /// memory held that value.
 pub type ExclusiveStoreFn = unsafe extern "C" fn(*mut c_void, u64, u64) -> u32;
@@ -952,6 +988,10 @@ pub struct ViberdenDynarmicVtable {
     pub monitor_clear_processor: MonitorClearProcessorFn,
     /// `viberden_dynarmic_create`.
     pub create: CoreCreateFn,
+    /// Optional `viberden_dynarmic_create_with_page_table`.
+    pub create_with_page_table: Option<CoreCreateWithPageTableFn>,
+    /// Optional `viberden_dynarmic_dump_block_map` (`dynarmic-fast` diagnostic export).
+    pub dump_block_map: Option<DumpBlockMapFn>,
     /// `viberden_dynarmic_destroy`.
     pub destroy: CoreDestroyFn,
     /// `viberden_dynarmic_run`.

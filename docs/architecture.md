@@ -90,6 +90,7 @@ tradução ou política pode depender de Vulkan, janela, OS ou FFI.**
 │   viberden-cpu-interp     interpretador AArch64 puro (oráculo diferencial) │
 │   viberden-hos            kernel HOS, SVCs, IPC, loaders, serviços HLE     │
 │   viberden-control        protocolo de controle, perfis por título, estado │
+│   viberden-frame-trace    traço de quadro por thread (janela, diagnóstico) │
 └───────────────────────────────┬────────────────────────────────────────────┘
                                 │ traits/interfaces finas sem despacho quente
 ┌───────────────────────────────▼────────────────────────────────────────────┐
@@ -590,8 +591,7 @@ os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `fa
 - **O caminho quente do kernel entra no orçamento do quadro.** O jogo limitado pela própria thread
   principal (FE, §8.5) paga SVC e wake a cada quadro: 33 mil SVCs/s medidos, `Kernel::Svc` em 25,5%
   do núcleo 0 e ~11 µs por wake de worker (as duas últimas são medidas do `Vibeden`,
-  `docs/tasks/perf-round-handoff.md` e `docs/status.md`, não refeitas aqui). Fixado agora, por ser
-  barato: (a) histograma por SVC e por comando IPC — contagem e tempo, incluindo a saída e a volta
+  não refeitas aqui). Fixado agora, por ser barato: (a) histograma por SVC e por comando IPC — contagem e tempo, incluindo a saída e a volta
   ao JIT — no nível `Frame` da telemetria; (b) a trava do kernel é detalhe interno de
   `viberden-hos`: handler de SVC recebe o estado travado por parâmetro e nunca toma trava por conta
   própria, de modo que estreitar a trava depois não reescreve handlers. **Aberto até medir aqui:**
@@ -599,10 +599,11 @@ os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `fa
   `ArbitrateLock`/`Unlock`, `WaitProcessWideKeyAtomic`, `SignalProcessWideKey`) e espera ativa
   limitada antes de dormir. O caminho de referência é a trava única.
 
-### 5.4 Divisão do `Back` em `Dados` e `Imagens` (proposta, não implementada)
+### 5.4 Divisão do `Back` em `Dados` e `Imagens` (implementada, atrás de `gpu_data_image`)
 
-Motivo, teto medido e ordem das etapas: `docs/tasks/vibeden-parity.md` §9. Até a promoção, vale a
-matriz de §5.2 com um `Back` só.
+Motivo: o `Back` estava no caminho crítico quase 1 para 1 (`+9,4 ms` de CPU nele deram `+9,6 ms` no
+quadro da Praça do FE). Medidas e plano em `docs/tasks/switch2-60fps.md`. A chave é experimental: até a
+promoção, o padrão é a matriz de §5.2 com um `Back` só.
 
 ```text
 Front ──BackOp──► Dados ──ImageOp──► Imagens ──WorkerMsg──► VulkanWorker
@@ -619,47 +620,142 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
 | --- | --- | --- |
 | `CbufReadCache`, `SsboContentCache`, `GeomBufferCache`, `ShaderBytecodeCache`, tradução inicial, `MaxwellComputeEngine`, `NativeQmdScheduler` | `Dados` | Resultado por valor ou `Arc` imutável dentro do `ImageOp` |
 | `TextureDecodeCache`, heap bindless, `StageTexBankMemo`, snapshots de superfícies residentes, `Fermi2dEngine`, retradução por tipo de textura, envio ao `VulkanWorker` | `Imagens` | `Dados` não lê; consulta só as publicações abaixo |
-| `WorkSeq` de toda escrita da GPU | `Dados`, na ordem do guest | Viaja no `ImageOp`; `Imagens` nunca cria posição própria |
-| `DirtySsboIndex` | `Dados` insere; o pouso retira | Registro com a **primeira** e a **última** posição de escrita |
+| `Posição de comando (op_seq)` | `Dados`, monotônica em todo `BackOp` | Régua única de *overlays*, diário de desfazimento, `ImageWritesInFlight`, `images_seq` (último `op_seq` consumido por `Imagens`) e `P` (`op_seq` do comando atual em `Imagens`) |
+| `WorkSeq` de escrita da GPU | `Dados`, só em escritas da GPU | Continua exclusivamente como identificador do produtor em `HostMemory`/`DirtySsboIndex`/`DirtySurfaceIndex`. Cada registro em `DirtySsboIndex` guarda também `(first_op_seq, last_op_seq)` das escritas da GPU que o alimentam, ligando as duas réguas |
+| `DirtySsboIndex` e tabela somente-leitura de `WrittenBuffers` | `Dados` insere (SSBOs e páginas de relatório de query); pousos (`Imagens`, CPU e pouso antecipado no `VulkanWorker`) retiram | Registro com `(first_op_seq, last_op_seq)`, `WorkSeq` da GPU e metadados somente-leitura para `WrittenBuffers` (`va_base`, `entry_len`, `content_id`, `gmmu_gen`, `host_epoch`, `dirty_spans` com `first_written_op`, stamps das páginas limpas enviadas em `< P` e `left_out`); cada *overlay* (`pending_overlays` e `in_flight_overlays`) leva `start_op` e só sai do registro quando o `VulkanWorker` confirma que aplicou o `Patch` |
 | `DirtySurfaceIndex` | `Imagens` marca; o pouso retira | `Dados` consulta depois de verificar `ImageWritesInFlight` |
-| `ImageWritesInFlight` (faixas físicas de alvos, clears, blits e imagens de compute já enviados) | `Dados` | Privado de `Dados`; item sai quando `images_seq` passa da posição |
-| Syncpoint, semáforo, relatório de query e fim de submit | `Imagens` | Só publica depois que os **dois** estágios consumiram tudo o que vem antes |
+| `ImageWritesInFlight` (faixas físicas de alvos, clears, blits, imagens de compute, `DmaCopy`/`DmaClear` e relatórios síncronos já enviados) | `Dados` | Privado de `Dados`, indexado por `op_seq`; item sai quando `images_seq` passa do `op_seq` do escritor |
+| Relatório de query (`ZPassReports`) | `Dados` (decisão e registro) e `Imagens` (envio) | `Dados` decide se adia (depende de `DirtySurfaceIndex` via regra 2): se adia, cria o `WorkSeq`, insere no `DirtySsboIndex` com `op_seq` e marca a página em `HostMemory`, e `Imagens` só envia `ZPassMsg::Report` ao `VulkanWorker`; se síncrono, `Dados` registra a faixa em `ImageWritesInFlight` (como `DmaCopy`) e `Imagens` escreve na RAM na ordem |
+| Syncpoint, semáforo e fim de submit | `Imagens` | Só publica depois que os **dois** estágios consumiram tudo o que vem antes |
 
 **Regras:**
 1. **Espera só para jusante.** `Front` espera `Dados` ou `Imagens`; `Dados` espera `Imagens`;
    `Imagens` espera o `VulkanWorker`. Nunca o contrário, senão há ciclo. Toda espera nomeia a posição
-   (`data_seq` ou `images_seq`) e publica antes o lote parcial, como já faz `QueuedBackOpSink`.
-2. **`Dados` lê memória que uma imagem em voo escreve:** se a faixa cruza `ImageWritesInFlight`, espera
-   `images_seq` chegar à posição do escritor e só então consulta `DirtySurfaceIndex` e pousa.
+   (`data_seq` ou `images_seq`, ambos em `op_seq`) e publica antes o lote parcial, como já faz
+   `QueuedBackOpSink`.
+2. **`Dados` lê ou escreve (`InlineCbufBatch`, `I2mUpload`) memória que uma imagem em voo escreve:**
+   se a faixa cruza `ImageWritesInFlight`, espera `images_seq` chegar ao `op_seq` do escritor e só
+   então consulta `DirtySurfaceIndex` e pousa antes de ler ou escrever (evitando que o pouso de uma
+   imagem ainda em voo sobrescreva uma escrita já aplicada em RAM por `Dados`). **Acerto de cache
+   em `Dados` também é leitura:** quando uma faixa física entra como **nova** em
+   `ImageWritesInFlight`, `Dados` invalida os acertos de cache daquelas páginas em `CbufReadCache`,
+   `SsboContentCache`, `GeomBufferCache` e `ShaderBytecodeCache` (só quando a faixa é nova na
+   tabela, evitando invalidar a cada draw repetido no mesmo alvo), impedindo que um acerto devolva
+   bytes velhos antes de `Imagens` marcar a página como produtora.
 3. **`Dados` está adiantado, então uma escrita dele não pode mudar o que `Imagens` ainda vai ler.**
-   - Escrita pequena (`InlineCbufBatch`, `I2mUpload`): `Dados` registra `(faixa, bytes anteriores,
-     posição)` em um diário limitado, publica o registro e só depois escreve. `Imagens` lê a RAM e **em
-     seguida** o diário, e repõe os bytes de toda escrita posterior à sua posição. Só o caminho de
-     falha de cache consulta o diário; o item sai quando `images_seq` passa da posição.
-   - Escrita grande ou guiada por imagem (`DmaCopy`, `DmaClear`, blit no caminho da CPU): quem executa é
-     `Imagens`, na ordem. `Dados` guarda a faixa como pendente e espera se for lê-la.
-   - Diário cheio é espera nomeada com contador, nunca descarte.
-4. **`Imagens` lê memória que um compute escreve:** produtor cuja **primeira** posição é posterior à de
-   `Imagens` é ignorado, porque a RAM ainda tem os bytes corretos. Esperar por ele travaria. Se a
-   primeira posição é anterior, pousa pelo `VulkanWorker`; quando a última é posterior, grava os bytes
-   mas mantém a página como produtor.
-5. **Pouso pedido por falha de página da CPU, ou por `Dados`:** antes de falar com o `VulkanWorker`,
-   espera `images_seq` alcançar a última posição do registro. `Dados` marca a página antes de o comando
-   chegar ao `VulkanWorker`; sem essa espera, o pouso devolveria conteúdo antigo como se fosse novo.
-   `Drain` atravessa os dois estágios.
+   - **Dono e estrutura do diário de desfazimento:** um único `UndoJournal` limitado
+     (`Arc<Mutex<UndoJournal>>`) é compartilhado entre `Dados`, `Imagens`, falhas de página da CPU e
+     pousos antecipados do `VulkanWorker` (`land_ready_early_copies_batched`), com a trava segurada
+     apenas para anexar, ler, corrigir bytes anteriores e podar. Como pousos nunca criam entradas
+     novas (apenas atualizam entradas já existentes), "diário cheio é espera nomeada com contador,
+     nunca descarte" vale **apenas** para `Dados` e **nenhum pouso pode travar em diário cheio**.
+     Dimensionar o teto contando os ~7,5 mil *overlays* por quadro (acompanhar esperas por diário
+     cheio).
+   - Escrita pequena em RAM (`InlineCbufBatch`, `I2mUpload`, inclusive *overlays* em SSBO sujo):
+     `commit_write_segments` (`host_memory.rs`) grava sempre na RAM na hora (§7.2 regra 2). Por
+     isso, **toda** escrita pequena em `op_seq = S` (inclusive *overlay*) grava `(faixa, bytes
+     anteriores, S)` no `UndoJournal` **antes** de escrever na RAM. `Imagens`, no comando `P`, lê a
+     RAM e **em seguida** o diário, repondo os bytes de toda escrita com `op_seq > P`. Só o caminho
+     de falha de cache consulta o diário; a entrada sai quando `images_seq` passa de `S`.
+   - **Leitura corrigida pelo diário não entra em cache com vigia válida:** se o diário repôs ao
+     menos um byte numa leitura em `P`, o resultado vale apenas para o comando `P` e **não** pode ser
+     armazenado em `TextureDecodeCache`, `DescriptorPoolCache`, `StageTexBankMemo` ou
+     `CachedBindlessHeapState` com vigia de página/região armada (vale também para TIC e TSC) — uma
+     vigia armada depois da escrita adiantada veria época limpa no comando seguinte e devolveria
+     bytes antigos para sempre.
+   - ***Overlay* em SSBO sujo (`pending_overlays` + `in_flight_overlays`) e pouso em `P`:** além da
+     entrada no `UndoJournal` acima, o run de *overlay* (com `start_op = S`) entra em
+     `DirtySsboRecord::pending_overlays`. Quando um draw ou compute o leva via `take_overlays_for`,
+     ele **não é apagado**: passa para `in_flight_overlays` (com sequência monotônica de `Patch`) e
+     só sai do registro quando o `VulkanWorker` confirma que gravou o `ResidentSsboUpdate::Patch` no
+     command buffer (`upload_resident_ssbos` + `ack_overlay_patches_delivered`). Enquanto houver run
+     em `pending_overlays` ou `in_flight_overlays`, `begin_early_land_batch` no `VulkanWorker`
+     recusa o pouso antecipado (contado em `early_land_blocked_in_flight_overlay`) e pousos
+     síncronos consideram ambos. Num pouso na posição `P` (por `Imagens`, falha de página da CPU,
+     `Dados` ou pouso antecipado no `VulkanWorker`), para cada byte devolvido pela GPU:
+     1. coberto por run de *overlay* com `start_op <= P` **cujo `Patch` ainda não havia sido
+        aplicado no buffer quando o `VulkanWorker` fez a leitura** (`patch_seq >
+        applied_overlay_patch_seq` ou ainda em `pending_overlays`): **descarta** — a RAM já contém o
+        valor mais novo gravado pela CPU. Se o `Patch` já estava aplicado no buffer antes da leitura
+        (`patch_seq <= applied_overlay_patch_seq`), o byte devolvido pela GPU já incorpora o
+        *overlay* e qualquer escrita posterior da GPU sobre ele, seguindo então a regra normal (vai
+        para a RAM ou, se coberto por *overlay* mais novo `start_op > P`, corrige a entrada
+        correspondente no `UndoJournal`);
+     2. coberto apenas por runs de *overlay* com `start_op > P`: grava nos `"bytes anteriores"` da
+        **primeira** entrada do `UndoJournal` para aquele byte com `op_seq > P` (e **não** na RAM,
+        que já tem o valor de `> P`) — assim `Imagens` em `P` vê o byte da GPU pelo diário sem
+        apagar a escrita adiantada da RAM;
+     3. sem run de *overlay*: grava normalmente na RAM.
+     Acompanhar `overlay_fallbacks` (teto 16.384; base ~32 por rodada) e
+     `early_land_blocked_in_flight_overlay`.
+   - Escrita grande ou guiada por imagem (`DmaCopy`, `DmaClear`, blit no caminho da CPU, relatório de
+     query síncrono): quem executa é `Imagens`, na ordem. `Dados` guarda a faixa como pendente em
+     `ImageWritesInFlight` e espera se for lê-la ou escrevê-la.
+4. **`Imagens` lê memória que um compute escreve:** produtor cuja `first_op_seq` é posterior a `P` é
+   ignorado, porque a RAM ainda tem os bytes corretos. Esperar por ele travaria. Se `first_op_seq < P`,
+   pousa pelo `VulkanWorker` na posição `P`; quando `last_op_seq > P`, grava os bytes mas mantém a
+   página como produtor.
+   - **Textura 1D-buffer sobre SSBO sujo (`WrittenBuffers`, somente leitura):** antes de pousar uma
+     textura 1D-buffer em `P`, `Imagens` consulta a visão somente-leitura de `DirtySsboIndex` (sem
+     tocar `&mut SsboContentCache`, sem drenar *overlays* e sem gerar `pending_updates`). Só vincula
+     `TexelWindow { content_id, offset, len }` se: (a) `first_op_seq < P`, a faixa cabe em
+     `[va_base, va_base + entry_len)` e `offset % texel_align == 0`; (b) `gmmu_gen` e `host_epoch`
+     batem com o snapshot de `P` (regra 6); (c) nenhum run de *overlay* não confirmado
+     (`pending_overlays` ou `in_flight_overlays`) intercepta `[offset, offset + len)`; e (d) cada byte de
+     `[offset, offset + len)` está coberto por `dirty_spans` gravados em `first_written_op < P`,
+     **ou** está em páginas limpas sem `left_out`, sem interseção em `DirtySurfaceIndex` e cujos
+     stamps enviados antes de `P` ainda batem com a RAM. Fora disso retorna `None` e cai no pouso
+     normal da regra 4 (ou RAM + diário da regra 3).
+5. **Pouso pedido por falha de página da CPU, ou por `Dados` (como leituras `ssbo_ptr` de compute):**
+   a ordem obrigatória para evitar deadlock com `Imagens` (preservando o invariante de
+   `lands_in_flight.rs` de nunca segurar um pouso enquanto espera) é: (1) ler `last_op_seq` do
+   registro, (2) esperar `images_seq >= last_op_seq` **sem segurar trava nem `InFlightLand`**, e
+   (3) só então chamar `take_*` e falar com o `VulkanWorker`. Se `last_op_seq` cresceu durante a
+   espera porque `Dados` seguiu em frente, **não** persiga o novo valor (evita inanição da CPU):
+   pouse na posição já alcançada (`images_seq`) e mantenha a página como produtora, como na regra 4.
+   **Mesma regra do diário para qualquer pouso:** os três casos da regra 3 (descartar GPU sob
+   `start_op <= P` apenas quando o `Patch` ainda não estava aplicado na leitura do `VulkanWorker`,
+   gravar GPU sob `start_op > P` na primeira entrada `> P` do `UndoJournal` sem tocar a RAM, gravar
+   GPU sem run não aplicado na RAM) valem para todo pouso (`Imagens`, falha de página da CPU,
+   `Dados` e pouso antecipado no `VulkanWorker`), sem criar entradas novas no diário e mantendo
+   leituras futuras de `Imagens` em `P < start_op` corretas. `Drain` atravessa os dois estágios. Desde o primeiro dia,
+   contadores dedicados registram: (a) em cada pouso pedido por `Dados`, a distância
+   `current_op_seq - last_op_seq` (mostrando quando `Imagens` já passou do escritor e a espera
+   some); (b) em falhas de página do guest, contagem e tempo acumulados especificamente da espera em
+   `images_seq`.
 6. **Mapeamento:** `as_view` e gerações de GMMU viajam com o lote; cada estágio usa os do comando que
    está executando, não os mais recentes.
-7. **Erro em `Dados`** vira item em ordem e aparece no mesmo `SubmitEnd` de hoje. `Imagens` não executa
-   comando cujos dados falharam.
+7. **Erro em `Dados` ou `Imagens`:** erro em `Dados` vira item em ordem e aparece no mesmo
+   `SubmitEnd` de hoje; `Imagens` não executa comando cujos dados falharam. Se `Imagens` recusar um
+   comando (ex.: formato de textura ou imagem sem suporte) depois que `Dados` já registrou SSBOs
+   sujos e drenou as atualizações de buffer (`ssbo_updates` / `geom_updates`) para o `ImageOp`,
+   `Imagens` **ainda envia essas atualizações de buffer ao `VulkanWorker` na ordem do stream**
+   (`WorkerMsg::ApplyBufferUpdates`) antes de devolver o erro, descartando apenas o draw ou
+   dispatch — assim um pouso posterior daquele SSBO devolve os bytes corretos que já estavam no
+   buffer.
 8. **`exact` continua sendo o oráculo:** as mesmas duas funções, chamadas em sequência para cada comando,
    na mesma thread e sem fila, diário ou espera. Encerramento: `Front` → `Dados` → `Imagens` →
    `VulkanWorker`.
 
 **Testes de contrato na Camada 1**, com atraso semeado em cada estágio e comparação contra `exact`:
-cbuf inline sobre textura ainda não lida; compute que escreve textura lida antes e depois; draw em alvo
-lido como cbuf; semáforo publicado só depois de `Imagens`; falha de página entre a marcação e o envio;
-diário cheio; canal de capacidade 1; erro em `Dados`; encerramento com espera pendente. Depois, o mesmo
-`.vrtrace` em `exact` e dividido, sob Validation Layers.
+cbuf inline sobre textura ainda não lida; cbuf em cache relido depois de um alvo em voo entrar em
+`ImageWritesInFlight`; textura lida antes **e depois** de escrita inline (a segunda leitura vê o
+byte novo, sem cache envenenado por vigia); compute escreve SSBO, cbuf inline escreve *overlay* por
+cima em `op2 > op1` e textura lê em `op1` entre os dois (pouso em `op1` corrige a primeira entrada
+`> op1` do diário sem sobrescrever a RAM; `op1` vê os bytes da GPU e leituras `>= op2` veem o
+*overlay*); pouso em `P` com *overlay* em `S <= P` descarta o byte da GPU preservando o valor da
+RAM; *overlay* levado por draw (`take_overlays_for`) bloqueia pouso antecipado no `VulkanWorker` e
+entra em pouso síncrono até a worker confirmar a aplicação do `Patch`; falha de página da CPU pousa
+SSBO com *overlay* adiantado e textura lê depois em posição anterior ao *overlay*; pouso pedido por
+`Imagens` com o `UndoJournal` cheio (sem deadlock, pois pouso não cria entradas); pouso por falha de
+página da CPU e pouso de `Imagens` disputando a mesma faixa com atraso semeado (sem deadlock); inline
+sobre alvo de draw ainda em voo (regra 2 na escrita); compute que escreve textura lida antes e
+depois; draw em alvo lido como cbuf; semáforo publicado só depois de `Imagens`; falha de página entre
+a marcação e o envio; diário cheio em `Dados`; canal de capacidade 1; erro em `Dados`; comando
+recusado por `Imagens` carregando atualizações de buffer e SSBO já registrado como sujo, seguido de
+leitura do mesmo SSBO; textura 1D-buffer (`WrittenBuffers`) lida em `P` sobre SSBO escrito pela GPU
+antes de `P`, com e sem *overlay* pendente cruzando a faixa; encerramento com espera pendente.
+Depois, o mesmo `.vrtrace` em `exact` e dividido, sob Validation Layers.
 
 ---
 
@@ -820,13 +916,15 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
      passam pelo callback (Ocarina / FE / Bananza) e só 50 mil / 9,8 mil / 704 alcançam um cache;
      no FE, `Write<u32>` é 4,0% do núcleo que limita o jogo (medida do `Vibeden`). *Hipótese para a
      diferença: site recompilado depois de uma falta segue no callback com a página já quieta.*
-     Aqui é política `fastmem_fault_site=recompile|keep|by-cause`: `by-cause` mantém o site no
-     fastmem quando a falta se resolveu por transição de estado (write-watch → `Quiet`) e só
-     recompila quando a página segue sem acesso depois do acesso (`Producer`, fora da arena).
+     Aqui é política `fastmem_fault_site=recompile|keep|by-cause`: `by-cause` decide pela
+     proteção do SO antes do callback — mantém o site no fastmem em `PAGE_READONLY` e
+     `PAGE_READWRITE` (`Armed` e `Quiet`) e recompila para a `page_table` em software quando a
+     página está em `PAGE_NOACCESS` (`Producer`) ou fora da arena, mantendo stores em RAM RW
+     inline e evitando faltas de SO em páginas `Producer`.
      Manter o site troca callbacks por faltas (uma por página por rearme), então decide-se junto
      com `page_rewatch` (§7.2) no primeiro trace, com três contadores sempre ligados: escritas pelo
      callback, escritas pelo callback em página observada e faltas de write-watch. Começa em
-     `recompile`, o comportamento conhecido. *Grau: hipótese quanto a qual ganha.*
+     `keep` na política atual (`recompile` em `exact`). *Grau: hipótese quanto a qual ganha.*
    - **Uma imagem de `dynarmic` por processo:** `cpu_backend` tem fronteira `Process`. Duas
      bibliotecas carregadas juntas seriam dois tratadores globais de sinal no POSIX (o singleton
      `sig_handler` existe por imagem).
@@ -1101,6 +1199,25 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 
   O barramento de teste `maxwell_3d_sink/racing_bus.rs` publica cada escrita nessa ordem, um passo por vez,
   no meio de qualquer chamada do cache. Cache novo com contadores entra nele.
+- **Escrita inline da GPU sem a trava (`exp:ungated_inline_writes`, `page_stamps.rs`).** A trava existe para decidir
+  quem fica com os bytes, e numa página que nenhum cache vigia e nenhum produtor segura não há o que decidir. O espelho
+  sem trava dos carimbos diz isso de cada página com o bit 62 (*fechada*): `Armed`, `Volatile` ou com qualquer byte de
+  um produtor, inclusive as carimbadas ao lado dele, que por isso não têm o bit 63. Página sem o bit está *aberta*.
+  1. **Quem grava** sobe a contagem `writing`, e só então confere: mapeamento, nenhuma reserva exclusiva ativa, todas
+     as páginas abertas. Grava os bytes e publica na mesma ordem do item anterior, depois baixa a contagem. Se algo não
+     confere, nada foi escrito e a escrita segue pela trava. Com a contagem alta **nunca** se toma a trava: o dono dela
+     pode estar esperando justamente essa escrita.
+  2. **Quem fecha uma página, troca um mapeamento ou faz uma reserva**, com a trava na mão, primeiro publica a mudança e
+     depois espera a contagem chegar a zero, antes de ler bytes, entregar carimbos ou soltar a página física. O
+     fechamento mora em `flush_dirty_page_stamps_into_mirror`, então toda transição do ledger passa por ele, com uma
+     espera por operação e só quando alguma página aberta fechou.
+  3. A época de uma página aberta pode ser mais nova no espelho que no ledger. O ledger a adota ao sincronizar, e ela
+     nunca volta: dos dois números, fica o maior.
+  4. As escritas sem trava têm o próprio par `begun`/`settled`, porque uma pode acabar no meio de outra. Os leitores veem
+     as somas, e somas iguais (lendo `settled` antes de `begun`) provam que cada par está igual.
+
+  O modo exato é a chave desligada. `mem_diag` mostra `inline_ungated` e `inline_gated`. Sem descarte do `CpuWriteLog`,
+  toda escrita vai pela trava, que é quem dá a ordem do log.
 
 ### 7.3 Comportamento no modo `exact` (oráculo) e contrato de Readback/Landing
 - Antes de cada operação GPU que lê faixas de memória, o estágio `Back` drena o `CpuWriteLog`
@@ -1335,8 +1452,12 @@ jogos abaixo de 10 FPS.
 Cada volta à RAM do guest espera a GPU terminar tudo. Estes são os contratos que evitam as voltas sem mudar os bytes:
 
 - **Janelas de buffer** (`ssbo_cache.rs`). Um buffer do guest é ligado como parte de uma janela maior, reaproveitada
-  por outros. Ela acaba na última página antes de uma imagem desenhada. Páginas que uma imagem tomou depois e que
-  nenhuma ligação pediu ficam de fora (`LeftOutPages`) até alguém pedir.
+  por outros. Ela tem sempre o tamanho que o jogo declarou para o buffer, até onde há memória mapeada, mesmo sob uma
+  imagem desenhada, que então volta à RAM. **Depois** desse tamanho, acaba na última página antes de uma imagem
+  desenhada. `WindowEnd` guarda por que ela acabou ali: uma janela cortada não serve a um buffer maior, e o motivo é
+  conferido de novo quando o mapeamento muda. Se a placa devia bytes dali, eles voltam à RAM e a janela é planejada de
+  novo antes de entrar no cache; fora dele, quem escreve espera a GPU. Páginas que uma imagem tomou depois e que nenhuma
+  ligação pediu ficam de fora (`LeftOutPages`) até alguém pedir.
 - **Dona dos bytes, não das páginas.** Uma janela é dona exatamente do que o programa escreveu. O resto da página é
   da RAM e continua sendo conferido. A memória é avisada de cada byte novo (`mark_gpu_image_producer_ranges`), mesmo
   numa página que a janela já tinha; `advance_gpu_image_producer_work_seq` só serve para bytes já marcados. O que a
@@ -1513,6 +1634,12 @@ estourar o L2 em `e7713307` → `346935d1`):
     bounds reais** (`VK_KHR_buffer_device_address` / `VK_EXT_descriptor_indexing` no Vulkan 1.3+),
     **descritores bindless carregados de buffer ou memória (incluindo `clamp`/`select`/`phi` de
     handle)**, **estágios mesh/task** e **descritores nulos tipados**.
+  - **Banco de texturas (`BINDLESS_HEAP_*`, `ir/mod.rs`):** handle que não se rastreia até uma palavra de
+    constante vira acesso ao banco quando `DeviceCaps::supports_bindless_texture_heap`; sem ele, erro
+    explícito. Conjunto `1`: binding `0` com `4096` amostradores, `1..=7` com `32768` imagens por tipo de
+    alvo e `8` com a posição de cada slot do pool do guest. Posição sem textura válida lê zero, como um
+    TIC de outro tipo. Alvo multiamostrado ou de buffer por ali é recusado. Pipeline que não usa o banco
+    não paga nada.
   - **Zero teto fixo arbitrário silencioso** (ex.: 16 slots estáticos quebrando ponteiros fora de
     ordem na RE Engine / PRAGMATA — relato de sessão local no `Vibeden`, 2026-12-09): limites reais
     de hardware são escalados ou contados/logados, nunca truncados ou zerados em silêncio.
@@ -1804,8 +1931,8 @@ storage e extensões de amostragem (Wave 22B/22C).
   incrementos os comandos farão: sobe o valor prometido (`max`), nunca o alcançado (`min`). Submissão sem
   comandos entra na fila atrás das anteriores. O driver do Switch 2 é que incrementa por conta própria.
   Contar duas vezes adiantava todas as esperas e mostrava quadros vazios (*Pokémon Shield*).
-- O mesmo contrato vale para `NVDEC` (quando implementado): memória de bitstream e frames
-  decodificados nunca são liberados ao guest enquanto o decodificador ou compositor ainda os lê.
+- O mesmo contrato vale para o vídeo (§8.4.1): memória de bitstream e frames decodificados nunca são
+  liberados ao guest enquanto o decodificador ou compositor ainda os lê.
 - **Abstração mínima de destino (`PresentTarget`):**
   - `WindowSurface(NativeWindowHandle)` — swapchain Vulkan na janela/slot do frontend;
   - `HeadlessTarget` (prefere `VK_EXT_headless_surface` onde exposto — ex.: Mesa/llvmpipe na nuvem
@@ -1830,6 +1957,28 @@ storage e extensões de amostragem (Wave 22B/22C).
     o compositor do sistema operacional).
   - Na suíte Vulkan e no replay com validação, as Validation Layers habilitam explicitamente
     `SYNCHRONIZATION_VALIDATION` via `VkValidationFeaturesEXT` e falham fechado se ausente.
+
+#### 8.4.1 Vídeo (NVDEC/VIC no Switch 1, `INativeVideoCodec` no Switch 2)
+
+`viberden-video-core` (Camada 1) tem a sessão, as filas, as imagens e as fences; `viberden-video-dec` (Camada 2)
+decodifica com FFmpeg (`libavcodec` + `libdav1d`, `docs/tools.md` §8). A sessão é uma máquina de estados pura: quem chama aplica
+os incrementos de syncpoint e as escritas que ela devolve. Hoje a decodificação é síncrona, no passo de IPC que escreve a
+memória do guest, e segura a trava do kernel (`PendingVideo::execute` recebe `&mut KernelState`); esse é o caminho de
+referência.
+
+As regras nasceram de defeitos que o `Vibeden` corrigiu um codec e um jogo por vez (`21064159`, `db1bbf87`, `e75ce0c2`,
+`141643e8`, `1207e2b7`, `8a5a9c61`, `e8674d5d`):
+
+- Fence só nasce com caminho real de conclusão. `Stop` e `Finalize` alcançam todas as que foram entregues.
+- Devolver uma imagem que o decodificador já tem devolve a fence que ela tem, sem valor novo. Devolver com a sessão
+  parada, ou depois do fim do fluxo sem nada na fila, conclui na hora. Nenhuma variável de ambiente muda isso.
+- Imagem cuja fence de devolução ainda não passou nunca é escrita: a sessão espera. Nenhum prazo vira "escreve assim mesmo".
+- `Flush` descarta entrada e quadros prontos e devolve ao decodificador as imagens que o cliente não buscou.
+- O fim do fluxo vai na última imagem de verdade. As filas têm limite, e fila cheia devolve `Busy`.
+
+**Aberto:** decodificar numa thread própria, que também tira esse tempo da trava do kernel. Nela, todo `Start` depois de `Configure`, `Flush` ou `Stop` sobe uma geração que
+entradas, quadros e fim de fluxo carregam, e o que for de geração velha é descartado e contado, nunca publicado. A espera
+pela fence do guest fica nessa thread, nunca na de IPC. O FFmpeg fixado não traz HEVC nem MPEG-4 Parte 2.
 
 ### 8.5 Carga e gargalos medidos no `Vibeden` (entrada do desenho, não meta)
 
@@ -2225,7 +2374,8 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   mesma sessão (`Quiescent` recusa voltar a modo relaxado). Nunca promove para modo relaxado
   automaticamente.
 - **Chave temporária (experimento):** marcada como `experimental` ou env descartável com prazo;
-  ou vira política formal após provar ganho e passar em testes/mutação, ou é apagada.
+  ou vira política formal após provar ganho (ou habilitar outra mudança, `AGENTS.md` §4) e passar em
+  testes/mutação, ou é apagada.
   **O prazo é cobrado por teste, não por promessa:** toda chave experimental é uma linha numa
   lista com data de validade, e um teste quebra quando ela vence. No `Vibeden`, de 14 chaves de
   experimento abertas entre 29/11 e 01/12, 11 ainda aparecem em `src/` em 09/12, uma delas com
@@ -2303,6 +2453,15 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   - Medições de caminho quente (timers por draw/pass/zona) ficam atrás de guarda barata e medida
     e **nunca podem alterar o caminho de execução** (proibido forçar sync/flush/fallback ao ligar
     estatísticas; evidência: `LendReason::Diagnostic` em `Vibeden/docs/status.md`).
+  - **Traço de quadro (`viberden-frame-trace`, `VIBERDEN_FRAME_TRACE`):** um gravador por processo,
+    fora do estado de sessão (como o log e o gancho de pânico: nada do que o guest vê passa por
+    ele), com uma janela só por execução. Nunca armado, antes da janela e depois que toda thread
+    entregou, um ponto custa uma leitura atômica relaxada; dentro dela, uma leitura de relógio e um
+    `push` no buffer da própria thread, que depois da janela, entre dois spans, é entregue à thread
+    do traço, a única que escreve no disco, e só com a janela fechada.
+    O cabeçalho do log declara a janela e a rodada sai com `benchmark_valid=false` no log e no
+    status ao vivo (`docs/tools.md` §8.6). O que derrubaria "por processo": um host que rode duas
+    sessões no mesmo processo.
   - Ferramentas intrusivas (`verify`, `trace_record`, `frame_dump`, Validation Layers, captura de
     save state em §9.2), modos que sintetizam quadros (`frame_gen != off`) e transporte de rede
     externo ativo (§3.2) declaram interferência no log e marcam `benchmark_valid = false` no
@@ -2441,7 +2600,7 @@ regra de conduta de agente pertence a `AGENTS.md`. *Grau: os hashes foram confer
 | Harness verde e jogo travado: uma peça entrou com 800+ casos e 42 mutantes mortos, e o FE pendurou na carga por uma busca quadrática (`f30b7932` → `31cb5ab2`) | Nada vira padrão sem replay de trace real; a fila "aguardando validação no alvo" tem teto. **Onde os traces reais rodam é decisão pendente (`docs/status.md`, D4).** |
 | "Verde" sem definição: suíte parcial, falha antiga tolerada, check atrás de pipe perdendo o status, relato não conferido no painel (`Vibeden/docs/status.md:31`) | Um único comando define verde: sai ≠ 0 em qualquer falha e imprime contagens. Check quebrado é consertado ou apagado no mesmo dia. |
 | Versão que mentia e build misto: `-dirty` só no configure (`3f34a7c`), dois MSVC entre os PCs, Ninja sem rastrear headers | `build.rs` reavalia `-dirty` a cada build e o wrapper `xtask` do `rustc` confirma flags efetivos do binário (§10.2); o cabeçalho do log traz versão do `rustc` e do compilador C++; a ponte `dynarmic` declara `rerun-if-changed`; `benchmark_valid = false` com árvore suja ou build avulso. |
-| Âncora frouxa: jogos "a fixar", hash de âncora que não resolve, decisão por 1 rodada, ruído de ~5% não declarado | Âncora é dado versionado: trace, máquina, build alcançável do `main`, N ≥ 3 e ruído. A ferramenta de medida recusa comparar máquina ou configuração diferentes. |
+| Âncora frouxa: jogos "a fixar", hash de âncora que não resolve, decisão por 1 rodada, ruído de ~5% não declarado | Âncora é dado versionado: trace, máquina, build alcançável do `main`, rodadas conforme `AGENTS.md` §4 e ruído. A ferramenta de medida recusa comparar máquina ou configuração diferentes. |
 | Jogo de referência 10 dias sem rodar; a quebra do Bananza custou 4 hipóteses (JIT, flag, 17 políticas, LTCG) e era configuração (`ea12da23`, `3cf42171`) | Todos os traces de referência rodam a cada promoção; o primeiro passo de qualquer regressão é o diff do bloco fixo de configuração entre o log bom e o ruim. |
 | Commits com 5–8 efeitos e até +4.313 linhas (`5531e8c5`, `f334540b`, `d45aa989`); o pânico do Ocarina só foi isolado porque existia chave por otimização (`56a4d2dc`) | 1 efeito por commit; toda otimização — CPU **e GPU** — nasce desligável por nome; `git bisect run` sobre replay de trace. |
 | Experimento isento de testes morando na branch de integração quebrou a verificação alheia por 3 dias (`6fc7c346`) | Experimento vive em branch própria; na integração o comando único continua verde. |
@@ -2500,8 +2659,8 @@ com o trabalho que as satisfez até o present. Medir o caminho crítico sem soma
 sobrepostos entre threads nem subtrair relógios de CPU e GPU sem calibração. Sem evidência
 suficiente, declarar o trecho desconhecido. Registrar por cena bytes reenviados, lidos de
 volta e aposentados, pico residente, misses por motivo, custo por draw, p95/p99 e 1% low.
-Uma queda local de barreiras ou misses só justifica promoção com ganho acima do ruído e
-imagem validada nas duas famílias de GPU.
+Uma queda local de barreiras ou misses só justifica promoção com ganho acima do ruído, ou por
+habilitar outra mudança (`AGENTS.md` §4), e com imagem validada nas duas famílias de GPU.
 
 **Validação em 8 GB (§7.4.2).** Em dois logs de FE no Vibeden `8f45ec8666` (uma execução
 por configuração, 15.282 MiB informados pelo log), o último uso amostrado passou

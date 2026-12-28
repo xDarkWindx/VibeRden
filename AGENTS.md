@@ -140,10 +140,15 @@ atraso desnecessários.
 - **Experimentos e promoção:**
   - Experimento barato e descartável em branch própria pula mutação/revisão até provar ganho real;
     sem ganho, apaga a branch.
+  - **Exceção, a mudança que habilita outras:** fica mesmo com FPS neutro se for exata, não piorar a
+    cena medida e disser por escrito o que habilita e o que espera. Fica guardada na `exp/` ou é
+    promovida com os mesmos testes, mutação e revisão.
   - Toda chave experimental entra na lista versionada com **data de validade cobrada por teste** —
     ou vira política formal na promoção, ou é apagada.
-  - **Padrão relaxado só muda com A/B registrado** (N ≥ 3, ruído declarado, mesma máquina/config) e
-    porta de dois fabricantes (NVIDIA + AMD). Nunca promover padrão com "A/B devido".
+  - **Padrão relaxado só muda com A/B registrado** (duas duplas alternadas após o aquecimento, ruído
+    declarado, mesma máquina/config; terceira dupla só sob suspeita: as duas discordam, o ganho fica
+    perto do ruído ou uma rodada sai inválida ou fora da curva) e porta de dois fabricantes
+    (NVIDIA + AMD). Nunca promover padrão com "A/B devido".
 - **Primeira ação em regressão ou defeito visual:**
   - Em regressão: comece pelo diff do bloco fixo de configuração/build entre o log bom e o ruim.
   - Em defeito visual: encontre a **primeira divergência** contra o oráculo/referência antes de

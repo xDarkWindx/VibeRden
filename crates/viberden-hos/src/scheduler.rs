@@ -78,6 +78,9 @@ pub struct KernelScheduler {
     ready_queue: VecDeque<KernelObjectHandle>,
     sync_waiters: Vec<KernelObjectHandle>,
     timed_waiters: Vec<KernelObjectHandle>,
+    /// Earliest `wake_tick` among `timed_waiters` (or `u64::MAX` when empty); may be conservatively
+    /// earlier if a waiter was cancelled before its deadline and refreshes on the next scan.
+    next_wake_tick: u64,
     mutex_waiters: Vec<KernelObjectHandle>,
     condvar_waiters: Vec<KernelObjectHandle>,
     address_arbiter_waiters: Vec<KernelObjectHandle>,
@@ -96,6 +99,19 @@ pub struct KernelScheduler {
     /// `candidates`. Kept between calls for their room only.
     runnable: Vec<KernelObjectHandle>,
     candidates: Vec<Candidate>,
+    /// Maximum duration (in CNTPCT ticks, ~1 ms) a core loan may last before `advance_tick`
+    /// reschedules to restore the higher-priority sender.
+    core_loan_max_duration_ticks: u64,
+    /// Guest tick when each core entered an active IPC core loan (`None` when not lent).
+    loan_started_tick: [Option<u64>; MAX_CORES as usize],
+    /// Number of cores currently holding an active IPC core loan (O(1) guard for `advance_tick`).
+    active_loans: u8,
+    /// Most recent monotonic guest tick observed by `advance_tick` or `lend_core_during_request_at`.
+    last_tick: u64,
+    /// Cumulative number of core loans granted during the session.
+    core_loans: u64,
+    /// Longest observed core loan duration in guest CNTPCT ticks.
+    core_loan_max_ticks: u64,
 }
 
 impl KernelScheduler {
@@ -103,12 +119,14 @@ impl KernelScheduler {
     #[must_use]
     pub fn new(platform: PlatformFacts) -> Self {
         let core_count = platform.application_cores.clamp(1, MAX_CORES);
+        let core_loan_max_duration_ticks = (u64::from(platform.cntfrq_hz) / 1_000).max(1);
         Self {
             core_count,
             running: vec![None; usize::from(core_count)],
             ready_queue: VecDeque::new(),
             sync_waiters: Vec::new(),
             timed_waiters: Vec::new(),
+            next_wake_tick: u64::MAX,
             mutex_waiters: Vec::new(),
             condvar_waiters: Vec::new(),
             address_arbiter_waiters: Vec::new(),
@@ -120,6 +138,12 @@ impl KernelScheduler {
             turns: 0,
             runnable: Vec::new(),
             candidates: Vec::new(),
+            core_loan_max_duration_ticks,
+            loan_started_tick: [None; MAX_CORES as usize],
+            active_loans: 0,
+            last_tick: 0,
+            core_loans: 0,
+            core_loan_max_ticks: 0,
         }
     }
 
@@ -127,6 +151,51 @@ impl KernelScheduler {
     #[must_use]
     pub const fn core_count(&self) -> u8 {
         self.core_count
+    }
+
+    /// Returns the earliest tracked timed-waiter wake tick (`u64::MAX` when none are pending).
+    #[must_use]
+    pub const fn next_wake_tick_hint(&self) -> u64 {
+        self.next_wake_tick
+    }
+
+    /// Returns the cumulative number of IPC core loans granted.
+    #[must_use]
+    pub const fn core_loans(&self) -> u64 {
+        self.core_loans
+    }
+
+    /// Returns the maximum observed IPC core loan duration in guest ticks.
+    #[must_use]
+    pub const fn core_loan_max_ticks(&self) -> u64 {
+        self.core_loan_max_ticks
+    }
+
+    fn close_all_loans(&mut self, now_tick: u64) {
+        if self.active_loans == 0 {
+            return;
+        }
+        for slot in &mut self.loan_started_tick {
+            if let Some(started) = slot.take() {
+                let dur = now_tick.saturating_sub(started);
+                self.core_loan_max_ticks = self.core_loan_max_ticks.max(dur);
+            }
+        }
+        self.active_loans = 0;
+    }
+
+    #[inline]
+    fn track_timed_waiter(&mut self, handle: KernelObjectHandle, wake_tick: u64) {
+        self.timed_waiters.push(handle);
+        self.next_wake_tick = self.next_wake_tick.min(wake_tick);
+    }
+
+    #[inline]
+    fn untrack_timed_waiter(&mut self, handle: KernelObjectHandle) {
+        self.timed_waiters.retain(|&h| h != handle);
+        if self.timed_waiters.is_empty() {
+            self.next_wake_tick = u64::MAX;
+        }
     }
 
     /// Returns the thread currently executing on `core`, if any.
@@ -491,71 +560,91 @@ impl KernelScheduler {
         thread.state = ThreadState::Sleeping;
         thread.current_core = None;
         thread.wake_tick = Some(wake_tick);
-        self.timed_waiters.push(handle);
+        self.track_timed_waiter(handle, wake_tick);
         self.reschedule(objects);
         Ok(())
     }
 
-    /// Advances virtual kernel time to `now_tick`, waking expired sleepers and timed waiters.
+    /// Advances virtual kernel time to `now_tick`, waking expired sleepers and timed waiters, and
+    /// ending any active IPC core loan that has exceeded the 1 ms cap.
     ///
     /// Returns the number of threads woken.
     pub fn advance_tick(&mut self, objects: &mut KernelObjectStore, now_tick: u64) -> usize {
+        self.last_tick = self.last_tick.max(now_tick);
+        let loan_expired = self.active_loans > 0
+            && self.loan_started_tick.iter().any(|slot| {
+                slot.is_some_and(|started| {
+                    now_tick.saturating_sub(started) >= self.core_loan_max_duration_ticks
+                })
+            });
         // Every system call comes here, and most find nothing due.
-        let mut expired = Vec::new();
-        self.timed_waiters.retain(|&handle| {
-            let thread = objects.get(handle).ok().and_then(KObject::as_thread);
-            let deadline = thread.and_then(|thread| thread.wake_tick);
-            let is_expired = deadline.is_some_and(|deadline| deadline <= now_tick);
-            if is_expired {
-                expired.push(handle);
-            }
-            !is_expired
-        });
-
+        let timers_due = !self.timed_waiters.is_empty() && now_tick >= self.next_wake_tick;
+        if !timers_due && !loan_expired {
+            return 0;
+        }
         let mut woken = 0usize;
-        for handle in expired {
-            if let Ok(thread) = get_thread_mut(objects, handle) {
-                match thread.state {
-                    ThreadState::Sleeping => {
-                        thread.state = ThreadState::Runnable;
-                        thread.wake_tick = None;
-                        thread.wait_result = ResultCode::SUCCESS;
-                        if !self.is_held_back(handle) {
-                            self.ready_queue.push_back(handle);
+        if timers_due {
+            let mut expired = Vec::new();
+            let mut next_min = u64::MAX;
+            self.timed_waiters.retain(|&handle| {
+                let thread = objects.get(handle).ok().and_then(KObject::as_thread);
+                let deadline = thread.and_then(|thread| thread.wake_tick);
+                let is_expired = deadline.is_some_and(|deadline| deadline <= now_tick);
+                if is_expired {
+                    expired.push(handle);
+                } else if let Some(d) = deadline {
+                    next_min = next_min.min(d);
+                }
+                !is_expired
+            });
+            self.next_wake_tick = next_min;
+
+            for handle in expired {
+                if let Ok(thread) = get_thread_mut(objects, handle) {
+                    match thread.state {
+                        ThreadState::Sleeping => {
+                            thread.state = ThreadState::Runnable;
+                            thread.wake_tick = None;
+                            thread.wait_result = ResultCode::SUCCESS;
+                            if !self.is_held_back(handle) {
+                                self.ready_queue.push_back(handle);
+                            }
+                            woken = woken.saturating_add(1);
                         }
-                        woken = woken.saturating_add(1);
-                    }
-                    ThreadState::WaitingSync => {
-                        thread.state = ThreadState::Runnable;
-                        thread.wake_tick = None;
-                        thread.wait_objects.clear();
-                        thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
-                        thread.wait_index = None;
-                        self.sync_waiters.retain(|&h| h != handle);
-                        if !self.is_held_back(handle) {
-                            self.ready_queue.push_back(handle);
+                        ThreadState::WaitingSync => {
+                            thread.state = ThreadState::Runnable;
+                            thread.wake_tick = None;
+                            thread.wait_objects.clear();
+                            thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
+                            thread.wait_index = None;
+                            self.sync_waiters.retain(|&h| h != handle);
+                            if !self.is_held_back(handle) {
+                                self.ready_queue.push_back(handle);
+                            }
+                            woken = woken.saturating_add(1);
                         }
-                        woken = woken.saturating_add(1);
-                    }
-                    ThreadState::WaitingCondVar => {
-                        thread.state = ThreadState::Runnable;
-                        thread.wake_tick = None;
-                        thread.waiting_condvar_addr = None;
-                        thread.waiting_mutex_addr = None;
-                        thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
-                        self.condvar_waiters.retain(|&h| h != handle);
-                        self.address_arbiter_waiters.retain(|&h| h != handle);
-                        if !self.is_held_back(handle) {
-                            self.ready_queue.push_back(handle);
+                        ThreadState::WaitingCondVar => {
+                            thread.state = ThreadState::Runnable;
+                            thread.wake_tick = None;
+                            thread.waiting_condvar_addr = None;
+                            thread.waiting_mutex_addr = None;
+                            thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
+                            self.condvar_waiters.retain(|&h| h != handle);
+                            self.address_arbiter_waiters.retain(|&h| h != handle);
+                            if !self.is_held_back(handle) {
+                                self.ready_queue.push_back(handle);
+                            }
+                            woken = woken.saturating_add(1);
                         }
-                        woken = woken.saturating_add(1);
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
 
-        self.reschedule(objects);
+        if woken > 0 || loan_expired {
+            self.reschedule(objects);
+        }
         woken
     }
 
@@ -617,8 +706,8 @@ impl KernelScheduler {
         caller_mut.wait_result = ResultCode::SUCCESS;
 
         self.sync_waiters.push(caller);
-        if wake_tick.is_some() {
-            self.timed_waiters.push(caller);
+        if let Some(deadline) = wake_tick {
+            self.track_timed_waiter(caller, deadline);
         }
         self.reschedule(objects);
         Ok(WaitSyncOutcome::Blocked)
@@ -711,7 +800,7 @@ impl KernelScheduler {
             thread.wait_result = ResultCode::KERNEL_CANCELLED;
             thread.wait_index = None;
             self.sync_waiters.retain(|&h| h != target);
-            self.timed_waiters.retain(|&h| h != target);
+            self.untrack_timed_waiter(target);
             if !self.is_held_back(target) {
                 self.ready_queue.push_back(target);
             }
@@ -832,8 +921,8 @@ impl KernelScheduler {
         t.mutex_owner_handle = guest_handle;
         t.wake_tick = wake_tick;
         self.condvar_waiters.push(thread);
-        if wake_tick.is_some() {
-            self.timed_waiters.push(thread);
+        if let Some(deadline) = wake_tick {
+            self.track_timed_waiter(thread, deadline);
         }
         self.reschedule(objects);
         Ok(())
@@ -966,7 +1055,7 @@ impl KernelScheduler {
         if let Some(pos) = self.condvar_waiters.iter().position(|&h| h == thread) {
             let _ = self.condvar_waiters.remove(pos);
         }
-        self.timed_waiters.retain(|&w| w != thread);
+        self.untrack_timed_waiter(thread);
     }
 
     /// Returns `true` if at least one thread is currently blocked on `condvar_addr`.
@@ -1030,8 +1119,8 @@ impl KernelScheduler {
         t.mutex_owner_handle = 0;
         t.wake_tick = wake_tick;
         self.address_arbiter_waiters.push(thread);
-        if wake_tick.is_some() {
-            self.timed_waiters.push(thread);
+        if let Some(deadline) = wake_tick {
+            self.track_timed_waiter(thread, deadline);
         }
         self.reschedule(objects);
         Ok(())
@@ -1089,11 +1178,12 @@ impl KernelScheduler {
         {
             let _ = self.address_arbiter_waiters.remove(pos);
         }
-        self.timed_waiters.retain(|&w| w != thread);
+        self.untrack_timed_waiter(thread);
     }
 
     /// Gives every core the thread that the console would run there ([`place`]).
     pub fn reschedule(&mut self, objects: &mut KernelObjectStore) {
+        self.close_all_loans(self.last_tick);
         if self.ready_queue.is_empty() {
             return;
         }
@@ -1255,11 +1345,23 @@ impl KernelScheduler {
     /// thread that waits for a state its busier neighbour only holds between requests never sees
     /// it. The sender stays first in line: the caller ends the loan with [`Self::reschedule`]
     /// after at most [`CORE_LOAN_TICKS`]. Returns `false`, at no cost, when nobody waits for the core.
+    #[cfg(test)]
     pub(crate) fn lend_core_during_request(
         &mut self,
         objects: &mut KernelObjectStore,
         handle: KernelObjectHandle,
     ) -> bool {
+        let now_tick = self.last_tick;
+        self.lend_core_during_request_at(objects, handle, now_tick)
+    }
+
+    pub(crate) fn lend_core_during_request_at(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+        now_tick: u64,
+    ) -> bool {
+        self.last_tick = self.last_tick.max(now_tick);
         if self.ready_queue.is_empty() {
             return false;
         }
@@ -1279,6 +1381,12 @@ impl KernelScheduler {
         self.back_to_ready(objects, handle);
         self.ready_queue.push_front(handle);
         self.assign_running(objects, core, next);
+        if let Some(slot) = self.loan_started_tick.get_mut(usize::from(core)) {
+            if slot.replace(now_tick).is_none() {
+                self.active_loans = self.active_loans.saturating_add(1);
+            }
+            self.core_loans = self.core_loans.saturating_add(1);
+        }
         true
     }
 
@@ -1473,7 +1581,7 @@ impl KernelScheduler {
         self.sync_waiters = remaining;
 
         for (waiter, idx) in woken {
-            self.timed_waiters.retain(|&h| h != waiter);
+            self.untrack_timed_waiter(waiter);
             if let Ok(t) = get_thread_mut(objects, waiter) {
                 t.state = ThreadState::Runnable;
                 t.wake_tick = None;
@@ -1519,7 +1627,7 @@ impl KernelScheduler {
     ) {
         self.detach_from_running_and_ready(objects, handle);
         self.sync_waiters.retain(|&h| h != handle);
-        self.timed_waiters.retain(|&h| h != handle);
+        self.untrack_timed_waiter(handle);
         self.mutex_waiters.retain(|&h| h != handle);
         self.condvar_waiters.retain(|&h| h != handle);
         self.address_arbiter_waiters.retain(|&h| h != handle);
@@ -3176,5 +3284,77 @@ mod tests {
         }
         sched.resume_thread(&mut objects, t1).unwrap();
         assert_eq!(sched.running_thread(0), Some(t1));
+    }
+
+    #[test]
+    fn advance_tick_tracks_next_wake_tick_and_resets_when_empty() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t1 = sched
+            .create_thread(&mut objects, make_params(44, 0, 1))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(44, 1, 2))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+        sched.start_thread(&mut objects, t2).unwrap();
+        assert_eq!(sched.next_wake_tick_hint(), u64::MAX);
+
+        sched.sleep_thread_until(&mut objects, t1, 500).unwrap();
+        assert_eq!(sched.next_wake_tick_hint(), 500);
+        sched.sleep_thread_until(&mut objects, t2, 200).unwrap();
+        assert_eq!(sched.next_wake_tick_hint(), 200);
+
+        // Before earliest deadline: fast exit, zero woken, next_wake_tick_hint unchanged.
+        assert_eq!(sched.advance_tick(&mut objects, 199), 0);
+        assert_eq!(sched.next_wake_tick_hint(), 200);
+
+        // At 200: wakes t2 and refreshes next_wake_tick_hint to t1's deadline (500).
+        assert_eq!(sched.advance_tick(&mut objects, 200), 1);
+        assert_eq!(sched.next_wake_tick_hint(), 500);
+
+        // At 500: wakes t1 and resets next_wake_tick_hint to u64::MAX.
+        assert_eq!(sched.advance_tick(&mut objects, 500), 1);
+        assert_eq!(sched.next_wake_tick_hint(), u64::MAX);
+
+        // Early cancel resets next_wake_tick_hint to u64::MAX when last timed waiter leaves.
+        assert_eq!(
+            sched.wait_synchronization(&mut objects, t1, &[], 1_000, 600, PlatformFacts::SWITCH1),
+            Ok(WaitSyncOutcome::Blocked)
+        );
+        assert!(sched.next_wake_tick_hint() < u64::MAX);
+        sched.cancel_synchronization(&mut objects, t1).unwrap();
+        assert_eq!(sched.next_wake_tick_hint(), u64::MAX);
+    }
+
+    #[test]
+    fn advance_tick_without_wakes_preserves_active_core_loan_until_reschedule() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let sender = sched
+            .create_thread(&mut objects, make_params(20, 0, 1))
+            .unwrap();
+        let borrower = sched
+            .create_thread(&mut objects, make_params(44, 0, 1))
+            .unwrap();
+        sched.start_thread(&mut objects, sender).unwrap();
+        sched.start_thread(&mut objects, borrower).unwrap();
+        assert_eq!(sched.running_thread(0), Some(sender));
+
+        let loan_start = 1_000_u64;
+        assert!(sched.lend_core_during_request_at(&mut objects, sender, loan_start));
+        assert_eq!(sched.running_thread(0), Some(borrower));
+        assert_eq!(sched.core_loans(), 1);
+
+        // Idle advance_tick before the 1 ms ceiling (19,200 ticks on Switch 1) keeps the loan active.
+        assert_eq!(sched.advance_tick(&mut objects, loan_start + 500), 0);
+        assert_eq!(sched.running_thread(0), Some(borrower));
+
+        // Once the loan reaches 1 ms, advance_tick ends it and restores the higher-priority sender.
+        assert_eq!(sched.advance_tick(&mut objects, loan_start + 19_200), 0);
+        assert_eq!(sched.running_thread(0), Some(sender));
+        assert_eq!(sched.core_loan_max_ticks(), 19_200);
     }
 }

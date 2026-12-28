@@ -20,6 +20,7 @@ use super::perf::Vk3dPerfAtomics;
 use super::pipeline::{Maxwell3dVkPipeline, MergedStageBindings, StageSpirvSet, stage_to_vk_flags};
 use super::ssbos::ResidentSsboBuffers;
 use super::targets::TransientGraphicsStorageImage;
+use super::textures::BoundTextureMap;
 use super::vertex::{
     DUMMY_ZERO_VERTEX_INDEX_BYTES, Maxwell3dTopology, Maxwell3dVertexLayout,
     find_vertex_buffer_bytes,
@@ -30,7 +31,7 @@ use crate::context_probe::vk_err;
 use crate::kepler_compute_sink::{
     storage_image_linear_vk_format, validate_storage_image_format_compat_with_caps,
 };
-use crate::maxwell_3d_state::{BoundTextureSlot, Tex2dBindingSpec, tex_target_to_vk_types};
+use crate::maxwell_3d_state::{Tex2dBindingSpec, tex_target_to_vk_types};
 use crate::resident_surfaces::FxHashMap;
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::upload_arena::UploadArena;
@@ -1226,19 +1227,60 @@ impl DescSetCacheKey {
         image_infos: &[(u32, vk::DescriptorImageInfo)],
         storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
     ) -> bool {
-        self.pipe_layout_raw == vk::Handle::as_raw(pipe_layout)
-            && self
-                .bufs()
-                .iter()
-                .copied()
-                .eq(buffer_infos.iter().chain(ssbo_infos).map(buffer_key))
-            && self
-                .imgs()
-                .iter()
-                .copied()
-                .eq(image_infos.iter().chain(storage_img_infos).map(image_key))
+        let total_bufs = buffer_infos.len().saturating_add(ssbo_infos.len());
+        let total_imgs = image_infos.len().saturating_add(storage_img_infos.len());
+        if self.pipe_layout_raw != vk::Handle::as_raw(pipe_layout)
+            || usize::from(self.buf_len) != total_bufs
+            || usize::from(self.img_len) != total_imgs
+        {
+            return false;
+        }
+        let ubo_len = buffer_infos.len();
+        if let Some(ubo_slots) = self.buf_slots.get(..ubo_len) {
+            for (slot, info) in ubo_slots.iter().zip(buffer_infos.iter()) {
+                if *slot != buffer_key(info) {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
+        if !ssbo_infos.is_empty() {
+            if let Some(ssbo_slots) = self.buf_slots.get(ubo_len..total_bufs) {
+                for (slot, info) in ssbo_slots.iter().zip(ssbo_infos.iter()) {
+                    if *slot != buffer_key(info) {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+        let tex_len = image_infos.len();
+        if let Some(tex_slots) = self.img_slots.get(..tex_len) {
+            for (slot, info) in tex_slots.iter().zip(image_infos.iter()) {
+                if *slot != image_key(info) {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
+        if !storage_img_infos.is_empty() {
+            if let Some(simg_slots) = self.img_slots.get(tex_len..total_imgs) {
+                for (slot, info) in simg_slots.iter().zip(storage_img_infos.iter()) {
+                    if *slot != image_key(info) {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+        true
     }
 
+    #[inline]
     fn hash_infos(
         pipe_layout: vk::PipelineLayout,
         buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
@@ -1246,22 +1288,43 @@ impl DescSetCacheKey {
         image_infos: &[(u32, vk::DescriptorImageInfo)],
         storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
     ) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = crate::resident_surfaces::FxHasher::default();
-        vk::Handle::as_raw(pipe_layout).hash(&mut h);
-        buffer_infos
-            .len()
-            .saturating_add(ssbo_infos.len())
-            .hash(&mut h);
-        for info in buffer_infos.iter().chain(ssbo_infos) {
-            buffer_key(info).hash(&mut h);
+        use std::hash::Hasher;
+        #[inline]
+        fn hash_buf_slice(
+            h: &mut crate::resident_surfaces::FxHasher,
+            slice: &[(u32, vk::DescriptorBufferInfo)],
+        ) {
+            for &(binding, ref info) in slice {
+                h.write_u64(u64::from(binding));
+                h.write_u64(vk::Handle::as_raw(info.buffer));
+                h.write_u64(info.offset);
+                h.write_u64(info.range);
+            }
         }
-        image_infos
-            .len()
-            .saturating_add(storage_img_infos.len())
-            .hash(&mut h);
-        for info in image_infos.iter().chain(storage_img_infos) {
-            image_key(info).hash(&mut h);
+        #[inline]
+        fn hash_img_slice(
+            h: &mut crate::resident_surfaces::FxHasher,
+            slice: &[(u32, vk::DescriptorImageInfo)],
+        ) {
+            for &(binding, ref info) in slice {
+                let layout_bits = u64::from(info.image_layout.as_raw().cast_unsigned());
+                h.write_u64(u64::from(binding) | layout_bits.wrapping_shl(32));
+                h.write_u64(vk::Handle::as_raw(info.image_view));
+                h.write_u64(vk::Handle::as_raw(info.sampler));
+            }
+        }
+        let total_bufs = buffer_infos.len().saturating_add(ssbo_infos.len()) as u64;
+        let total_imgs = image_infos.len().saturating_add(storage_img_infos.len()) as u64;
+        let mut h = crate::resident_surfaces::FxHasher::default();
+        h.write_u64(vk::Handle::as_raw(pipe_layout));
+        h.write_u64(total_bufs | total_imgs.wrapping_shl(32));
+        hash_buf_slice(&mut h, buffer_infos);
+        if !ssbo_infos.is_empty() {
+            hash_buf_slice(&mut h, ssbo_infos);
+        }
+        hash_img_slice(&mut h, image_infos);
+        if !storage_img_infos.is_empty() {
+            hash_img_slice(&mut h, storage_img_infos);
         }
         h.finish()
     }
@@ -1325,19 +1388,19 @@ impl DescSetCache {
         self.last_idx = None;
     }
 
+    /// Checks the L0 `last_idx` slot before computing a hash; on miss returns `Err(hash)` so
+    /// [`Self::insert_from_infos`] can reuse the computed hash directly.
     #[inline]
-    fn get_hit(
+    fn get_hit_or_compute_hash(
         &mut self,
-        hash: u64,
         pipe_layout: vk::PipelineLayout,
         buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
         ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
         image_infos: &[(u32, vk::DescriptorImageInfo)],
         storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
-    ) -> Option<vk::DescriptorSet> {
+    ) -> Result<vk::DescriptorSet, u64> {
         if let Some(idx) = self.last_idx
             && let Some(entry) = self.slab.get(idx)
-            && entry.hash == hash
             && entry.key.matches_infos(
                 pipe_layout,
                 buffer_infos,
@@ -1346,8 +1409,15 @@ impl DescSetCache {
                 storage_img_infos,
             )
         {
-            return Some(entry.set);
+            return Ok(entry.set);
         }
+        let hash = DescSetCacheKey::hash_infos(
+            pipe_layout,
+            buffer_infos,
+            ssbo_infos,
+            image_infos,
+            storage_img_infos,
+        );
         let mut cur = self.buckets.get(&hash).copied();
         while let Some(idx_u32) = cur {
             let idx = idx_u32 as usize;
@@ -1364,11 +1434,33 @@ impl DescSetCache {
                 )
             {
                 self.last_idx = Some(idx);
-                return Some(entry.set);
+                return Ok(entry.set);
             }
             cur = entry.next;
         }
-        None
+        Err(hash)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn get_hit(
+        &mut self,
+        hash: u64,
+        pipe_layout: vk::PipelineLayout,
+        buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+        ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+        image_infos: &[(u32, vk::DescriptorImageInfo)],
+        storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+    ) -> Option<vk::DescriptorSet> {
+        let _ = hash;
+        self.get_hit_or_compute_hash(
+            pipe_layout,
+            buffer_infos,
+            ssbo_infos,
+            image_infos,
+            storage_img_infos,
+        )
+        .ok()
     }
 
     #[expect(
@@ -1427,7 +1519,7 @@ pub(super) fn prepare_descriptors(
     shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
     storage_images: &[Maxwell3dStorageImageInput<'_>],
     resident_storage_views: &[(ShaderStage, u32, vk::ImageView)],
-    bound_textures: &FxHashMap<(u8, u32), BoundTextureSlot>,
+    bound_textures: &BoundTextureMap,
     max_uniform_buffer_range: u32,
     ubo_offset_align: u64,
     min_ssbo_offset_align: u64,
@@ -1683,36 +1775,29 @@ pub(super) fn prepare_descriptors(
         && texel_buf_infos.is_empty()
         && buffer_infos.len().saturating_add(ssbo_infos.len()) <= 16
         && image_infos.len().saturating_add(storage_img_infos.len()) <= 16;
-    let cache_hash = if cacheable_set && desc_set_cache.is_some() {
-        Some(DescSetCacheKey::hash_infos(
+    let cache_hash = if cacheable_set && let Some(cache) = desc_set_cache.as_deref_mut() {
+        match cache.get_hit_or_compute_hash(
             pipe.pipeline_layout,
             buffer_infos,
             ssbo_infos,
             image_infos,
             &storage_img_infos,
-        ))
+        ) {
+            Ok(cached_set) => {
+                if let (Some(p), Some(t)) = (perf, t_dset) {
+                    Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
+                }
+                return Ok(Some(PreparedSet0 {
+                    set: cached_set,
+                    dyn_offset_count,
+                    dyn_offsets,
+                }));
+            }
+            Err(hash) => Some(hash),
+        }
     } else {
         None
     };
-    if let (Some(hash), Some(cache)) = (cache_hash, desc_set_cache.as_deref_mut())
-        && let Some(cached_set) = cache.get_hit(
-            hash,
-            pipe.pipeline_layout,
-            buffer_infos,
-            ssbo_infos,
-            image_infos,
-            &storage_img_infos,
-        )
-    {
-        if let (Some(p), Some(t)) = (perf, t_dset) {
-            Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
-        }
-        return Ok(Some(PreparedSet0 {
-            set: cached_set,
-            dyn_offset_count,
-            dyn_offsets,
-        }));
-    }
     let res = allocate_and_write_set0_descriptor_set(
         dev,
         pipe,
@@ -2374,5 +2459,91 @@ mod cache_tests {
         );
         dcache.clear();
         assert_eq!(dcache.get_hit(ha, layout, &bufs_a, &[], &[], &[]), None);
+
+        // Single-field mismatches (pipe_layout, binding, buffer, offset, range, image_view,
+        // sampler, image_layout) plus non-empty SSBO/storage-image slices must all miss.
+        let ssbos_a = [(
+            1u32,
+            vk::DescriptorBufferInfo::default()
+                .buffer(b1)
+                .offset(16)
+                .range(256),
+        )];
+        let view_a = vk::ImageView::from_raw(100);
+        let view_b = vk::ImageView::from_raw(101);
+        let samp_a = vk::Sampler::from_raw(200);
+        let samp_b = vk::Sampler::from_raw(201);
+        let imgs_a = [(
+            2u32,
+            vk::DescriptorImageInfo::default()
+                .image_view(view_a)
+                .sampler(samp_a)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        )];
+        let simgs_a = [(
+            3u32,
+            vk::DescriptorImageInfo::default()
+                .image_view(view_b)
+                .sampler(vk::Sampler::null())
+                .image_layout(vk::ImageLayout::GENERAL),
+        )];
+        let h_full = dcache
+            .get_hit_or_compute_hash(layout, &bufs_a, &ssbos_a, &imgs_a, &simgs_a)
+            .unwrap_err();
+        assert_ne!(h_full, ha);
+        dcache.insert_from_infos(h_full, layout, &bufs_a, &ssbos_a, &imgs_a, &simgs_a, set_a);
+        // L0 consecutive hit without needing hash equality check.
+        assert_eq!(
+            dcache.get_hit_or_compute_hash(layout, &bufs_a, &ssbos_a, &imgs_a, &simgs_a),
+            Ok(set_a)
+        );
+        // Mutate each field one at a time -> must miss.
+        assert!(
+            dcache
+                .get_hit_or_compute_hash(
+                    vk::PipelineLayout::from_raw(2),
+                    &bufs_a,
+                    &ssbos_a,
+                    &imgs_a,
+                    &simgs_a,
+                )
+                .is_err()
+        );
+        let ssbos_diff_off = [(
+            1u32,
+            vk::DescriptorBufferInfo::default()
+                .buffer(b1)
+                .offset(32)
+                .range(256),
+        )];
+        assert!(
+            dcache
+                .get_hit_or_compute_hash(layout, &bufs_a, &ssbos_diff_off, &imgs_a, &simgs_a)
+                .is_err()
+        );
+        let imgs_diff_samp = [(
+            2u32,
+            vk::DescriptorImageInfo::default()
+                .image_view(view_a)
+                .sampler(samp_b)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        )];
+        assert!(
+            dcache
+                .get_hit_or_compute_hash(layout, &bufs_a, &ssbos_a, &imgs_diff_samp, &simgs_a)
+                .is_err()
+        );
+        let simgs_diff_layout = [(
+            3u32,
+            vk::DescriptorImageInfo::default()
+                .image_view(view_b)
+                .sampler(vk::Sampler::null())
+                .image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+        )];
+        assert!(
+            dcache
+                .get_hit_or_compute_hash(layout, &bufs_a, &ssbos_a, &imgs_a, &simgs_diff_layout)
+                .is_err()
+        );
     }
 }

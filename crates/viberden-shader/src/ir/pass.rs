@@ -775,13 +775,14 @@ fn static_ssbo_min_range(program: &IrProgram, byte_offset: ValueId, width_bytes:
 
 /// Affine + non-negative upper-bound term for proving exact SSBO write extents (`[0..end)`).
 ///
-/// When `max_extra == 0`, the value equals
+/// When `exact && max_extra == 0`, the value equals
 /// `(pointer * base_lo + exact_const + sum(local[i]*tid[i]) + sum(group[i]*gid[i])) mod 2^32`.
-/// When `max_extra > 0`, `exact_const.cast_signed() >= 0` and the non-pointer part lies in
+/// Otherwise, `exact_const.cast_signed() >= 0` and the non-pointer part lies in
 /// `[exact_const, exact_const + max_extra + sum(local[i]*tid[i]) + sum(group[i]*gid[i])]`.
 #[derive(Debug, Clone, Copy)]
 struct WriteExtentTerm {
     pointer: i64,
+    exact: bool,
     exact_const: u32,
     max_extra: u64,
     local: [u64; 3],
@@ -792,6 +793,7 @@ impl WriteExtentTerm {
     const fn constant(c: u32) -> Self {
         Self {
             pointer: 0,
+            exact: true,
             exact_const: c,
             max_extra: 0,
             local: [0; 3],
@@ -802,6 +804,7 @@ impl WriteExtentTerm {
     const fn bounded_range(max_val: u64) -> Self {
         Self {
             pointer: 0,
+            exact: false,
             exact_const: 0,
             max_extra: max_val,
             local: [0; 3],
@@ -810,7 +813,25 @@ impl WriteExtentTerm {
     }
 
     const fn is_exact_affine(&self) -> bool {
-        self.max_extra == 0
+        self.exact && self.max_extra == 0
+    }
+
+    fn upper_bound_from(self) -> Option<Self> {
+        if self.pointer != 0 || !self.is_nonneg_const() {
+            return None;
+        }
+        let max_extra = u64::from(self.exact_const).checked_add(self.max_extra)?;
+        if max_extra > u64::from(u32::MAX) {
+            return None;
+        }
+        Some(Self {
+            pointer: 0,
+            exact: false,
+            exact_const: 0,
+            max_extra,
+            local: self.local,
+            group: self.group,
+        })
     }
 
     const fn is_nonneg_const(&self) -> bool {
@@ -848,6 +869,7 @@ impl WriteExtentTerm {
         if self.is_exact_affine() && rhs.is_exact_affine() {
             return Some(Self {
                 pointer,
+                exact: true,
                 exact_const: self.exact_const.wrapping_add(rhs.exact_const),
                 max_extra: 0,
                 local,
@@ -866,6 +888,7 @@ impl WriteExtentTerm {
         }
         Some(Self {
             pointer,
+            exact: false,
             exact_const: 0,
             max_extra: total_const,
             local,
@@ -884,6 +907,7 @@ impl WriteExtentTerm {
         if self.is_exact_affine() {
             return Some(Self {
                 pointer,
+                exact: true,
                 exact_const: self.exact_const.wrapping_sub(rhs.exact_const),
                 max_extra: 0,
                 local: self.local,
@@ -891,11 +915,16 @@ impl WriteExtentTerm {
             });
         }
         if rhs.exact_const == 0 {
-            return Some(Self { pointer, ..self });
+            return Some(Self {
+                pointer,
+                exact: self.exact,
+                ..self
+            });
         }
         if self.exact_const >= rhs.exact_const {
             return Some(Self {
                 pointer,
+                exact: false,
                 exact_const: self.exact_const.wrapping_sub(rhs.exact_const),
                 ..self
             });
@@ -928,6 +957,7 @@ impl WriteExtentTerm {
         if self.is_exact_affine() {
             return Some(Self {
                 pointer: 0,
+                exact: true,
                 exact_const: self.exact_const.wrapping_mul(factor),
                 max_extra: 0,
                 local,
@@ -945,6 +975,7 @@ impl WriteExtentTerm {
         }
         Some(Self {
             pointer: 0,
+            exact: false,
             exact_const: 0,
             max_extra: total,
             local,
@@ -968,6 +999,7 @@ impl WriteExtentTerm {
         let c_sum = u64::from(self.exact_const).checked_add(self.max_extra)?;
         Some(Self {
             pointer: 0,
+            exact: false,
             exact_const: 0,
             max_extra: c_sum >> shift,
             local,
@@ -999,6 +1031,7 @@ impl WriteExtentTerm {
         }
         Some(Self {
             pointer: self.pointer,
+            exact: false,
             exact_const: 0,
             max_extra: joined_const,
             local: [
@@ -1290,6 +1323,7 @@ impl WriteExtentEval<'_> {
                 if binding == self.ssbo_cb && byte_offset == self.ssbo_off {
                     Some(WriteExtentTerm {
                         pointer: 1,
+                        exact: true,
                         exact_const: 0,
                         max_extra: 0,
                         local: [0; 3],
@@ -1394,7 +1428,16 @@ impl WriteExtentEval<'_> {
                 {
                     return None;
                 }
-                ta.add(tb)
+                if ta.is_exact_affine()
+                    && tb.is_exact_affine()
+                    && ta.local == [0; 3]
+                    && ta.group == [0; 3]
+                    && tb.local == [0; 3]
+                    && tb.group == [0; 3]
+                {
+                    return Some(WriteExtentTerm::constant(ta.exact_const | tb.exact_const));
+                }
+                ta.add(tb).and_then(WriteExtentTerm::upper_bound_from)
             }
             Inst::UMin(a, b) => {
                 let ta = self.eval(a, depth.saturating_add(1));
@@ -1411,12 +1454,12 @@ impl WriteExtentEval<'_> {
                             let ym = u64::from(y.exact_const).saturating_add(y.max_extra);
                             Some(WriteExtentTerm::bounded_range(xm.min(ym)))
                         } else if x_is_const {
-                            Some(x)
+                            x.upper_bound_from()
                         } else {
-                            Some(y)
+                            y.upper_bound_from()
                         }
                     }
-                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (Some(x), None) | (None, Some(x)) => x.upper_bound_from(),
                     (None, None) => None,
                 }
             }
@@ -2751,5 +2794,206 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn write_extent_umin_constant_is_not_exact_for_subtraction() {
+        let mut budget = IrPassBudget::new(1024);
+
+        // `0x100 - UMin(unknown, 0xff)` must NOT prove bounded (real write reaches 0x100).
+        let mut p_sub = IrProgram::new(ShaderStage::Compute);
+        let blk = p_sub.new_block();
+        let c100 = p_sub.emit(blk, Some(IrType::U32), Inst::ConstU32(0x100));
+        let cff = p_sub.emit(blk, Some(IrType::U32), Inst::ConstU32(0xFF));
+        let unk = p_sub.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 1,
+                byte_offset: 0,
+            },
+        );
+        let m = p_sub.emit(blk, Some(IrType::U32), Inst::UMin(unk, cff));
+        let off = p_sub.emit(blk, Some(IrType::U32), Inst::ISub(c100, m));
+        let val = p_sub.emit(blk, Some(IrType::U32), Inst::ConstU32(1));
+        p_sub.emit(
+            blk,
+            None,
+            Inst::StoreGlobalU32 {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                byte_offset: off,
+                value: val,
+            },
+        );
+        p_sub.emit(blk, None, Inst::Return);
+        collect_resources(&mut p_sub, &mut budget).unwrap();
+        assert!(!p_sub.resources.ssbos[0].write_extent.bounded);
+
+        // `UMin(unknown, 0xff)` directly proves `[0, 0x103)`.
+        let mut p_dir = IrProgram::new(ShaderStage::Compute);
+        let blk = p_dir.new_block();
+        let cff = p_dir.emit(blk, Some(IrType::U32), Inst::ConstU32(0xFF));
+        let unk = p_dir.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 1,
+                byte_offset: 0,
+            },
+        );
+        let off = p_dir.emit(blk, Some(IrType::U32), Inst::UMin(unk, cff));
+        let val = p_dir.emit(blk, Some(IrType::U32), Inst::ConstU32(1));
+        p_dir.emit(
+            blk,
+            None,
+            Inst::StoreGlobalU32 {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                byte_offset: off,
+                value: val,
+            },
+        );
+        p_dir.emit(blk, None, Inst::Return);
+        collect_resources(&mut p_dir, &mut budget).unwrap();
+        let ext = p_dir.resources.ssbos[0].write_extent;
+        assert!(ext.bounded);
+        assert_eq!(ext.const_end, 0x103);
+        assert_eq!(ext.local_stride, [0; 3]);
+        assert_eq!(ext.group_stride, [0; 3]);
+    }
+
+    #[test]
+    fn write_extent_umin_strided_is_not_exact_for_subtraction() {
+        let mut budget = IrPassBudget::new(1024);
+
+        // `0x100 - UMin(tid.x * 4, unknown)` must NOT prove bounded.
+        let mut p_sub = IrProgram::new(ShaderStage::Compute);
+        let blk = p_sub.new_block();
+        let c100 = p_sub.emit(blk, Some(IrType::U32), Inst::ConstU32(0x100));
+        let c4 = p_sub.emit(blk, Some(IrType::U32), Inst::ConstU32(4));
+        let tidx = p_sub.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::LocalInvocationId(0)),
+        );
+        let strided = p_sub.emit(blk, Some(IrType::U32), Inst::IMul(tidx, c4));
+        let unk = p_sub.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 1,
+                byte_offset: 0,
+            },
+        );
+        let m = p_sub.emit(blk, Some(IrType::U32), Inst::UMin(strided, unk));
+        let off = p_sub.emit(blk, Some(IrType::U32), Inst::ISub(c100, m));
+        let val = p_sub.emit(blk, Some(IrType::U32), Inst::ConstU32(1));
+        p_sub.emit(
+            blk,
+            None,
+            Inst::StoreGlobalU32 {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                byte_offset: off,
+                value: val,
+            },
+        );
+        p_sub.emit(blk, None, Inst::Return);
+        collect_resources(&mut p_sub, &mut budget).unwrap();
+        assert!(!p_sub.resources.ssbos[0].write_extent.bounded);
+
+        // `UMin(tid.x * 4, unknown)` directly proves bounded with `local_stride = [4, 0, 0]`.
+        let mut p_dir = IrProgram::new(ShaderStage::Compute);
+        let blk = p_dir.new_block();
+        let c4 = p_dir.emit(blk, Some(IrType::U32), Inst::ConstU32(4));
+        let tidx = p_dir.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::LocalInvocationId(0)),
+        );
+        let strided = p_dir.emit(blk, Some(IrType::U32), Inst::IMul(tidx, c4));
+        let unk = p_dir.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 1,
+                byte_offset: 0,
+            },
+        );
+        let off = p_dir.emit(blk, Some(IrType::U32), Inst::UMin(strided, unk));
+        let val = p_dir.emit(blk, Some(IrType::U32), Inst::ConstU32(1));
+        p_dir.emit(
+            blk,
+            None,
+            Inst::StoreGlobalU32 {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                byte_offset: off,
+                value: val,
+            },
+        );
+        p_dir.emit(blk, None, Inst::Return);
+        collect_resources(&mut p_dir, &mut budget).unwrap();
+        let ext = p_dir.resources.ssbos[0].write_extent;
+        assert!(ext.bounded);
+        assert_eq!(ext.const_end, 4);
+        assert_eq!(ext.local_stride, [4, 0, 0]);
+        assert_eq!(ext.group_stride, [0; 3]);
+    }
+
+    #[test]
+    fn write_extent_bitor_non_const_is_not_exact_for_subtraction() {
+        let mut budget = IrPassBudget::new(1024);
+
+        // `0x100 - BitOr(tid.x, 4)` must NOT prove bounded (or is not addition).
+        let mut p_sub = IrProgram::new(ShaderStage::Compute);
+        let blk = p_sub.new_block();
+        let c100 = p_sub.emit(blk, Some(IrType::U32), Inst::ConstU32(0x100));
+        let c4 = p_sub.emit(blk, Some(IrType::U32), Inst::ConstU32(4));
+        let tidx = p_sub.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::LocalInvocationId(0)),
+        );
+        let o = p_sub.emit(blk, Some(IrType::U32), Inst::BitOr(tidx, c4));
+        let off = p_sub.emit(blk, Some(IrType::U32), Inst::ISub(c100, o));
+        let val = p_sub.emit(blk, Some(IrType::U32), Inst::ConstU32(1));
+        p_sub.emit(
+            blk,
+            None,
+            Inst::StoreGlobalU32 {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                byte_offset: off,
+                value: val,
+            },
+        );
+        p_sub.emit(blk, None, Inst::Return);
+        collect_resources(&mut p_sub, &mut budget).unwrap();
+        assert!(!p_sub.resources.ssbos[0].write_extent.bounded);
+
+        // `BitOr(Const(0x10), Const(0x4))` is exact `0x14`, so store end is `0x18`.
+        let mut p_const = IrProgram::new(ShaderStage::Compute);
+        let blk = p_const.new_block();
+        let c10 = p_const.emit(blk, Some(IrType::U32), Inst::ConstU32(0x10));
+        let c4 = p_const.emit(blk, Some(IrType::U32), Inst::ConstU32(0x4));
+        let off = p_const.emit(blk, Some(IrType::U32), Inst::BitOr(c10, c4));
+        let val = p_const.emit(blk, Some(IrType::U32), Inst::ConstU32(1));
+        p_const.emit(
+            blk,
+            None,
+            Inst::StoreGlobalU32 {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                byte_offset: off,
+                value: val,
+            },
+        );
+        p_const.emit(blk, None, Inst::Return);
+        collect_resources(&mut p_const, &mut budget).unwrap();
+        let ext = p_const.resources.ssbos[0].write_extent;
+        assert!(ext.bounded);
+        assert_eq!(ext.const_end, 0x18);
     }
 }

@@ -59,6 +59,8 @@ pub enum DecisionReason {
     GuestAuthoritative,
     /// CPU/HLE write hit a `Producer` or `Landing` page; `exact`/`land-first` lands before writing.
     ProducerNeverQuietLandFirst,
+    /// RO write-watch arming encountered a live GPU producer on the bytes being watched.
+    WatchArmProducer,
     /// Armed write-watch page transitions to `Quiet` on first CPU write and logs to `CpuWriteLog`.
     WriteWatchTriggered,
     /// Page is `Volatile` (`page_rewatch=learned`): always stays unprotected and must be re-read.
@@ -94,6 +96,7 @@ impl DecisionReason {
             Self::ReadTrapVerifyOracle => "read_trap_verify_oracle",
             Self::GuestAuthoritative => "guest_authoritative",
             Self::ProducerNeverQuietLandFirst => "producer_never_quiet_land_first",
+            Self::WatchArmProducer => "watch_arm_producer",
             Self::WriteWatchTriggered => "write_watch_triggered",
             Self::VolatilePageAlwaysReread => "volatile_page_always_reread",
             Self::AlreadyUnprotected => "already_unprotected",

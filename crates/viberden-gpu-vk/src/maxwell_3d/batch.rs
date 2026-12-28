@@ -16,7 +16,7 @@ use super::barriers::{
 };
 use super::descriptors::create_reusable_descriptor_pool;
 use super::fused_draw::DrawTransient;
-use super::perf::Vk3dPerfAtomics;
+use super::perf::{SubmitCause, Vk3dPerfAtomics};
 use super::present::LastPresentedSource;
 use super::ssbos::{EagerReadbackJob, EagerSkip, PendingEagerSsboReadback, StagedEagerReadback};
 use super::targets::PooledFeedbackImage;
@@ -24,6 +24,7 @@ use super::{Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context_probe::vk_err;
+use crate::gpu_profiler::ProfileSpan;
 use crate::resident_surfaces::{ResidentSurfaceEntry, ResidentSurfaceKey};
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::upload_arena::UploadArena;
@@ -129,6 +130,7 @@ impl Maxwell3dVkSession {
         self.gpu_prof_pass_begins = 0;
         self.gpu_prof_pass_reuses = 0;
         self.gpu_profiler.command_buffer_span = None;
+        self.gpu_profiler.pass_span = None;
         if self
             .gpu_profiler
             .profiles_command_buffers(self.perf.vk_submits.load(Ordering::Relaxed))
@@ -139,12 +141,27 @@ impl Maxwell3dVkSession {
         Ok(cb)
     }
 
+    #[track_caller]
     pub(super) fn end_active_render_pass(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
         self.active_pass_fast = None;
         if self.active_render_pass.take().is_some() {
             self.zpass.end_query(dev, cb);
             // SAFETY: `cb` is recording with an open dynamic rendering pass started by `cmd_begin_rendering`.
             unsafe { dev.cmd_end_rendering(cb) };
+            if let Some((span, draws, size)) = self.gpu_profiler.pass_span.take() {
+                self.gpu_profiler.end(dev, cb, span);
+                // Who ended the pass is why it ended.
+                let by = std::panic::Location::caller();
+                let file = by.file().rsplit(['/', '\\']).next().unwrap_or_default();
+                let label = format!(
+                    "RP draws={draws} size={}x{} ended_by={file}:{}",
+                    size.width,
+                    size.height,
+                    by.line()
+                );
+                let submit = self.perf.vk_submits.load(Ordering::Relaxed);
+                self.gpu_profiler.label(submit, span, label);
+            }
             if self.use_general_resident_layout {
                 cmd_post_render_pass_general_barrier(dev, cb);
             }
@@ -323,6 +340,44 @@ impl Maxwell3dVkSession {
         let (_, dev) = dev_handles(ctx)?;
         let counted = self.zpass.settle(dev, completed);
         self.recycle_stale_eager_readbacks(completed);
+        let stale_rest_ids: Vec<u64> = self
+            .ready_rest_copies
+            .iter()
+            .filter_map(|(&id, copy)| {
+                let done = copy.fence.is_some_and(|f| f <= completed);
+                let live = self
+                    .resident_surfaces
+                    .find_by_image_id(id)
+                    .is_some_and(|e| {
+                        e.content.is_drawn() && e.content.producer_gen() == copy.producer_gen
+                    });
+                (done && !live).then_some(id)
+            })
+            .collect();
+        if !stale_rest_ids.is_empty()
+            && let Some(ctx) = self.context.as_ref()
+        {
+            for id in stale_rest_ids {
+                if let Some(copy) = self.ready_rest_copies.remove(&id) {
+                    if self.ready_rest_staging_pool.len()
+                        < super::hand_over::MAX_READY_REST_STAGING_POOL
+                    {
+                        self.ready_rest_staging_pool.push(copy.staging);
+                    } else {
+                        copy.staging.destroy(ctx);
+                    }
+                }
+            }
+        }
+        let dead_ids: Vec<u64> = self
+            .hand_over_created_batch
+            .keys()
+            .copied()
+            .filter(|&id| self.resident_surfaces.find_by_image_id(id).is_none())
+            .collect();
+        for id in dead_ids {
+            self.hand_over_created_batch.remove(&id);
+        }
         counted
     }
 
@@ -368,9 +423,16 @@ impl Maxwell3dVkSession {
             &self.last_presented,
             LastPresentedSource::Resident { key, .. } if retired.iter().any(|r| r.key == *key)
         );
-        if hits_last_presented {
+        let hits_in_flight_present = self.swapchain.as_ref().is_some_and(|sc| {
+            retired
+                .iter()
+                .any(|r| sc.references_in_flight_image(r.image))
+        });
+        if hits_last_presented || hits_in_flight_present {
             self.wait_swapchain_idle()?;
-            self.last_presented = LastPresentedSource::None;
+            if hits_last_presented {
+                self.last_presented = LastPresentedSource::None;
+            }
         }
         self.retire(DrawTransient {
             retired_surfaces: retired,
@@ -414,6 +476,21 @@ impl Maxwell3dVkSession {
         }
     }
 
+    /// Opens a GPU profile span for one operation of the submit being recorded, when its window
+    /// asks for them. `cb` must be recording outside any render pass.
+    pub(super) fn begin_operation_profile(
+        &mut self,
+        cb: vk::CommandBuffer,
+    ) -> Res<Option<(u64, ProfileSpan)>> {
+        let submit = self.perf.vk_submits.load(Ordering::Relaxed);
+        if !self.gpu_profiler.profiles_operations(submit) {
+            return Ok(None);
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let span = self.gpu_profiler.begin(ctx, cb)?;
+        Ok(span.map(|span| (submit, span)))
+    }
+
     /// Closes the profiled span of a command buffer about to be submitted.
     fn end_command_buffer_profile(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
         if let Some(span) = self.gpu_profiler.command_buffer_span.take() {
@@ -422,8 +499,14 @@ impl Maxwell3dVkSession {
                 "CB_TOTAL ops={} pass_begins={} pass_reuses={}",
                 self.pending_ops, self.gpu_prof_pass_begins, self.gpu_prof_pass_reuses
             );
-            self.gpu_profiler.label(span, label);
+            let submit = self.perf.vk_submits.load(Ordering::Relaxed);
+            self.gpu_profiler.label(submit, span, label);
         }
+    }
+
+    /// Returns the number of operations recorded into the currently open command-buffer batch.
+    pub(crate) const fn pending_ops(&self) -> u32 {
+        self.pending_ops
     }
 
     /// Returns `true` when at least one dirty history-predicted SSBO has not yet had its current
@@ -445,26 +528,30 @@ impl Maxwell3dVkSession {
         if self.pending_cb.is_none() {
             return Ok(());
         }
-        if self.has_pending_eager_ssbo_readbacks()
-            || (self.pending_ops >= 256 && self.active_render_pass.is_none())
-        {
-            self.submit_pending_batch_async()?;
+        if self.has_pending_eager_ssbo_readbacks() {
+            self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
+        } else if self.pending_ops >= 256 && self.active_render_pass.is_none() {
+            self.submit_pending_batch_async_with_cause(SubmitCause::IdleOps)?;
         }
         Ok(())
     }
 
     /// Submits one coalesced eager DMA readback batch if any history-predicted dirty SSBO is
     /// awaiting copy (called at compute-to-graphics phase boundaries or `EndSubmitEagerLand`).
-    pub(crate) fn submit_if_eager_ssbo_pending(&mut self) -> Res<()> {
+    pub(crate) fn submit_if_eager_ssbo_pending(&mut self, cause: SubmitCause) -> Res<()> {
         if self.has_unsubmitted_eager_ssbo_readbacks() {
             let _ = self.acquire_batched_command_buffer()?;
-            let _ = self.submit_pending_batch_async_inner(EagerSkip::None)?;
+            let _ = self.submit_pending_batch_async_inner(EagerSkip::None, cause)?;
         }
         Ok(())
     }
 
     pub(crate) fn submit_pending_batch_async(&mut self) -> Res<()> {
-        let _ = self.submit_pending_batch_async_inner(EagerSkip::None)?;
+        self.submit_pending_batch_async_with_cause(SubmitCause::Other)
+    }
+
+    pub(crate) fn submit_pending_batch_async_with_cause(&mut self, cause: SubmitCause) -> Res<()> {
+        let _ = self.submit_pending_batch_async_inner(EagerSkip::None, cause)?;
         Ok(())
     }
 
@@ -475,6 +562,7 @@ impl Maxwell3dVkSession {
     pub(super) fn submit_pending_batch_async_inner(
         &mut self,
         skip_eager: EagerSkip<'_>,
+        cause: SubmitCause,
     ) -> Res<Option<GpuFenceSeq>> {
         let Some(cb) = self.pending_cb else {
             return Ok(None);
@@ -559,11 +647,13 @@ impl Maxwell3dVkSession {
                 // SAFETY: `vk_buf` and `stg.buffer` are live and all copy ranges are bounds-checked.
                 unsafe { dev.cmd_copy_buffer(cb, vk_buf, stg.buffer, &regions) };
                 self.pending_reads.copy_buffer(cid);
+                let applied_overlay_patch_seq = self.last_applied_overlay_patch_seq();
                 let early = PendingEagerSsboReadback {
                     plan,
                     // Known once it is submitted.
                     fence: u64::MAX,
                     staging: stg,
+                    applied_overlay_patch_seq,
                     refused: false,
                 };
                 staged_eager.push((cid, early));
@@ -590,7 +680,7 @@ impl Maxwell3dVkSession {
         let _ = self.active_batch_cb.take();
         self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
         self.perf.vk_batch_flushes.fetch_add(1, Ordering::Relaxed);
-        let submit_res = self.submit_async(cb);
+        let submit_res = self.submit_async(cb, cause);
         let next_fence = match submit_res {
             Ok(f) => {
                 if let Some(heap) = self.bindless_heap.as_mut() {
@@ -601,6 +691,11 @@ impl Maxwell3dVkSession {
                     early.fence = f.get();
                     if let Some(old) = self.resident_ssbos.eager_readbacks.insert(cid, early) {
                         self.pending_transient.owned_buffers.push(old.staging);
+                    }
+                }
+                for copy in self.ready_rest_copies.values_mut() {
+                    if copy.fence.is_none() {
+                        copy.fence = Some(f.get());
                     }
                 }
                 f
@@ -663,8 +758,12 @@ impl Maxwell3dVkSession {
     }
 
     pub(crate) fn flush_pending_batch(&mut self) -> Res<()> {
+        self.flush_pending_batch_with_cause(SubmitCause::Other)
+    }
+
+    pub(crate) fn flush_pending_batch_with_cause(&mut self, cause: SubmitCause) -> Res<()> {
         if self.pending_cb.is_some() {
-            self.submit_pending_batch_async()?;
+            self.submit_pending_batch_async_with_cause(cause)?;
         }
         self.wait_all_in_flight_batches()
     }
@@ -809,7 +908,9 @@ impl Maxwell3dVkSession {
         self.wait_for_writes(dev, cb, pending, (readers, reads));
     }
 
-    fn submit_async(&mut self, cb: vk::CommandBuffer) -> Res<GpuFenceSeq> {
+    fn submit_async(&mut self, cb: vk::CommandBuffer, cause: SubmitCause) -> Res<GpuFenceSeq> {
+        viberden_frame_trace::point(viberden_frame_trace::Kind::VkSubmit, self.fence_seq.get());
+        let t0 = self.perf.start_timer();
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         let dev = dev.clone();
@@ -840,14 +941,26 @@ impl Maxwell3dVkSession {
         self.fence_seq = next_fence;
         self.seal_zpass_of_submission(cb, next_fence);
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
+        if let Some(counter) = self.perf.vk_submits_by_cause.get(cause as usize) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_sub_ns, t0);
         Ok(next_fence)
     }
 
     /// Runs `cb`, which has all that was recorded: no batch may be open beside it.
     pub(super) fn submit_and_wait(&mut self, cb: vk::CommandBuffer) -> Res<()> {
+        self.submit_and_wait_with_cause(cb, SubmitCause::Other)
+    }
+
+    pub(super) fn submit_and_wait_with_cause(
+        &mut self,
+        cb: vk::CommandBuffer,
+        cause: SubmitCause,
+    ) -> Res<()> {
         debug_assert!(self.pending_cb.is_none(), "a batch is open");
         let t0 = Instant::now();
-        let sent = self.submit_async(cb);
+        let sent = self.submit_async(cb, cause);
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_batch_submitted(sent.as_ref().map_or(0, |fence| fence.get()));
         }
@@ -862,8 +975,6 @@ impl Maxwell3dVkSession {
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(fence.get());
         }
-        let counted = self.zpass.settle(&dev, fence.get());
-        self.flush_gpu_prof_timestamps();
-        counted
+        self.zpass.settle(&dev, fence.get())
     }
 }

@@ -166,6 +166,8 @@ pub(crate) struct RunLogArgs {
     pub(crate) policy: Option<String>,
     pub(crate) perf_preset: Option<PerfPreset>,
     pub(crate) log_file: Option<PathBuf>,
+    /// Dump compiled JIT block map TSV at session stop for offline ETL/WPR attribution.
+    pub(crate) jit_map: Option<PathBuf>,
     pub(crate) frametimes_csv: Option<PathBuf>,
     pub(crate) service_gaps: Option<PathBuf>,
     pub(crate) dump_failed_shaders: Option<PathBuf>,
@@ -317,7 +319,7 @@ pub(crate) const fn usage() -> &'static str {
      [--sd-dir <dir>] [--save-dir <dir>] \\\n    \
      [--shared-font-dir <dir>] [--argv <str>] \\\n    \
      [--max-steps <N>] [--max-frames <N>] [--platform auto|switch1|switch2] [--no-config] [--json] \\\n    \
-     [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
+     [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] [--jit-map <path>] \\\n    \
      [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] [--dump-shaders <dir>] \\\n    \
      [--control-pipe <path>] [--allow-read-mem] \\\n    \
      [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] \\\n    \
@@ -594,6 +596,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
                 arg,
             )?,
             "--log-file"
+            | "--jit-map"
             | "--frametimes-csv"
             | "--service-gaps"
             | "--dump-failed-shaders"
@@ -754,6 +757,7 @@ fn parse_run_log_path_flag(
     let val = parse_path(next_arg(it, flag)?, flag)?;
     let slot = match flag {
         "--log-file" => &mut log.log_file,
+        "--jit-map" => &mut log.jit_map,
         "--frametimes-csv" => &mut log.frametimes_csv,
         "--service-gaps" => &mut log.service_gaps,
         "--dump-failed-shaders" => &mut log.dump_failed_shaders,
@@ -1830,6 +1834,8 @@ mod tests {
             "10",
             "--log-file",
             "out/run.log",
+            "--jit-map",
+            "out/jit_blocks.tsv",
             "--frametimes-csv",
             "out/run.frametimes.csv",
             "--service-gaps",
@@ -1855,6 +1861,7 @@ mod tests {
                     stats: Some(String::from("medium,shaders,hos")),
                     stats_window: Some(10),
                     log_file: Some(PathBuf::from("out/run.log")),
+                    jit_map: Some(PathBuf::from("out/jit_blocks.tsv")),
                     frametimes_csv: Some(PathBuf::from("out/run.frametimes.csv")),
                     service_gaps: Some(PathBuf::from("out/gaps.json")),
                     dump_failed_shaders: Some(PathBuf::from("out/bad_shaders")),

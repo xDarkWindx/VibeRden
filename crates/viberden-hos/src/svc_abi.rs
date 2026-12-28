@@ -1,7 +1,6 @@
 //! AArch64 Horizon OS SVC register marshaler, lock-free guest RAM pre-copy, and [`GuestWordMemory`].
 //!
-//! Pure Layer 1 module (`#![forbid(unsafe_code)]`) implementing `docs/tasks/fase1-r2-runner-cli.md`
-//! §3:
+//! Pure Layer 1 module (`#![forbid(unsafe_code)]`):
 //! - Exact A64 `X0..X7` input/output register marshaling for all 53 core [`SvcId`]s.
 //! - [`GuestWordMemory`]: [`UserWordMemory`] adapter over `&mut dyn GuestMemoryAccess` attributing
 //!   all kernel/HLE writes to `WriterId::HleService(0)`.

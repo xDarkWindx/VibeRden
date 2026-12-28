@@ -68,6 +68,7 @@ pub struct QueuedFrontDiag {
     pub qmd_miss_read: u64,
     pub qmd_miss_sched: u64,
     pub qmd_miss_other: u64,
+    pub qmd_state_invalidated: u64,
 }
 
 impl QueuedFrontDiag {
@@ -101,6 +102,9 @@ impl QueuedFrontDiag {
         self.qmd_miss_read = self.qmd_miss_read.saturating_add(other.qmd_miss_read);
         self.qmd_miss_sched = self.qmd_miss_sched.saturating_add(other.qmd_miss_sched);
         self.qmd_miss_other = self.qmd_miss_other.saturating_add(other.qmd_miss_other);
+        self.qmd_state_invalidated = self
+            .qmd_state_invalidated
+            .saturating_add(other.qmd_state_invalidated);
     }
 }
 
@@ -222,6 +226,7 @@ impl BackStageProgress {
         if target_seq == 0 || self.consumed_seq.load(Ordering::Acquire) >= target_seq {
             return Ok(());
         }
+        let _traced = viberden_frame_trace::span(viberden_frame_trace::Kind::WaitStage, target_seq);
         for _ in 0..WAIT_SPIN_ITERS {
             std::hint::spin_loop();
             if self.consumed_seq.load(Ordering::Acquire) >= target_seq {
@@ -378,12 +383,40 @@ struct QueuedWrites {
     last_unknown_mem_write_seq: u64,
     last_unknown_sem_write_seq: u64,
     last_dma_write_seq: u64,
-    recent_inline_runs: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Last queued write of each 256-byte piece of memory, by position in the queue.
+    inline_pieces: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<PieceHasher>>,
     inline_runs_overflow_seq: u64,
 }
 
+/// Spreads a piece's number over the table: the numbers are addresses, close to each other.
+#[derive(Debug, Default, Clone, Copy)]
+struct PieceHasher(u64);
+
+impl std::hash::Hasher for PieceHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        let mixed = value.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ (mixed >> 29);
+    }
+}
+
 impl QueuedWrites {
-    const MAX_INLINE_RUNS: usize = 256;
+    const PIECE_SHIFT: u32 = 8;
+    /// A write of more pieces than this is kept as one that every read waits for.
+    const MAX_PIECES_OF_A_WRITE: u64 = 4096;
+    /// Pieces kept before those that the back has run are dropped.
+    const PRUNE_AT: usize = 16_384;
+    /// Pieces kept at most.
+    const MAX_PIECES: usize = 262_144;
 
     fn reset_for(&mut self, as_id: u64, base_seq: u64) {
         self.initialized = true;
@@ -391,60 +424,66 @@ impl QueuedWrites {
         self.last_unknown_mem_write_seq = base_seq;
         self.last_unknown_sem_write_seq = base_seq;
         self.last_dma_write_seq = base_seq;
-        self.recent_inline_runs.clear();
+        self.inline_pieces.clear();
         self.inline_runs_overflow_seq = base_seq;
+    }
+
+    fn pieces(start: u64, len: u64) -> std::ops::RangeInclusive<u64> {
+        let last = start.saturating_add(len.saturating_sub(1));
+        (start >> Self::PIECE_SHIFT)..=(last >> Self::PIECE_SHIFT)
     }
 
     fn record_inline_run(&mut self, start: u64, len: u64, op_seq: u64, consumed: u64) {
         if len == 0 {
             return;
         }
-        let end = start.saturating_add(len);
-        while let Some(&(_, _, front_seq)) = self.recent_inline_runs.front() {
-            if front_seq <= consumed {
-                let _ = self.recent_inline_runs.pop_front();
-            } else {
-                break;
-            }
-        }
-        if let Some(back) = self.recent_inline_runs.back_mut()
-            && back.0 == start
-            && back.1 == end
-        {
-            back.2 = op_seq;
+        let pieces = Self::pieces(start, len);
+        let count = pieces
+            .end()
+            .saturating_sub(*pieces.start())
+            .saturating_add(1);
+        if count > Self::MAX_PIECES_OF_A_WRITE {
+            self.inline_runs_overflow_seq = self.inline_runs_overflow_seq.max(op_seq);
             return;
         }
-        if self.recent_inline_runs.len() >= Self::MAX_INLINE_RUNS
-            && let Some((_, _, evicted_seq)) = self.recent_inline_runs.pop_front()
-        {
-            self.inline_runs_overflow_seq = self.inline_runs_overflow_seq.max(evicted_seq);
+        if self.inline_pieces.len() >= Self::PRUNE_AT {
+            self.inline_pieces.retain(|_, seq| *seq > consumed);
+            if self.inline_pieces.len() >= Self::MAX_PIECES {
+                self.inline_pieces.clear();
+                self.inline_runs_overflow_seq = self.inline_runs_overflow_seq.max(op_seq);
+                return;
+            }
         }
-        self.recent_inline_runs.push_back((start, end, op_seq));
+        for piece in pieces {
+            let _ = self.inline_pieces.insert(piece, op_seq);
+        }
     }
 
     fn inline_overlaps_unconsumed(&self, start: u64, len: u64, consumed: u64) -> bool {
         if consumed < self.inline_runs_overflow_seq {
             return true;
         }
-        let end = start.saturating_add(len);
-        self.recent_inline_runs
-            .iter()
-            .rev()
-            .take_while(|&&(_, _, seq)| seq > consumed)
-            .any(|&(rs, re, _)| rs < end && start < re)
+        if len == 0 {
+            return false;
+        }
+        Self::pieces(start, len).any(|piece| {
+            self.inline_pieces
+                .get(&piece)
+                .is_some_and(|&seq| seq > consumed)
+        })
     }
 
     fn latest_inline_overlap_seq(&self, start: u64, len: u64, consumed: u64) -> u64 {
         if consumed < self.inline_runs_overflow_seq || consumed < self.last_dma_write_seq {
             return u64::MAX;
         }
-        let end = start.saturating_add(len);
-        for &(rs, re, seq) in self.recent_inline_runs.iter().rev() {
-            if rs < end && start < re {
-                return seq;
-            }
+        if len == 0 {
+            return 0;
         }
-        0
+        Self::pieces(start, len)
+            .filter_map(|piece| self.inline_pieces.get(&piece).copied())
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -561,6 +600,8 @@ pub struct QueuedBackOpSink<'a, B: FrontReadBridge> {
     syncpoint_deltas_overflowed: bool,
     batch_limit: usize,
     pending_ops: Vec<BackOp>,
+    /// True when a `BackOp::CpuMemorySync` was pushed and no subsequent cache-using op has run yet.
+    cpu_sync_pending: bool,
     timing_enabled: bool,
     diag: QueuedFrontDiag,
 }
@@ -606,6 +647,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
             syncpoint_deltas_overflowed: false,
             batch_limit: cap,
             pending_ops,
+            cpu_sync_pending: false,
             timing_enabled,
             diag: QueuedFrontDiag::default(),
         }
@@ -760,7 +802,8 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
             | BackOp::ZPassCounter { .. }
             | BackOp::SnapshotListWords { .. }
             | BackOp::ReleaseListSlot { .. }
-            | BackOp::PatchComputeListState(_) => {}
+            | BackOp::PatchComputeListState(_)
+            | BackOp::CpuMemorySync => {}
             BackOp::SemaphoreRelease {
                 addr,
                 payload,
@@ -783,7 +826,9 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
             BackOp::CounterReport { addr, byte_len, .. } => {
                 self.note_ranged_write(*addr, u64::from(*byte_len), op_seq);
             }
-            BackOp::LandListWord { dst_va, .. } => self.note_ranged_write(*dst_va, 4, op_seq),
+            BackOp::LandListWords { dst_va, count, .. } => {
+                self.note_ranged_write(*dst_va, u64::from(*count).saturating_mul(4), op_seq);
+            }
             BackOp::DrawBase(_) | BackOp::DrawDelta(_) | BackOp::ClearSurface { .. } => {
                 self.pools.writes.last_unknown_mem_write_seq = op_seq;
             }
@@ -835,6 +880,14 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
 
 impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
     fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+        if matches!(op, BackOp::CpuMemorySync) {
+            if self.cpu_sync_pending {
+                return Ok(*self.seq);
+            }
+            self.cpu_sync_pending = true;
+        } else {
+            self.cpu_sync_pending = false;
+        }
         *self.seq = self.seq.saturating_add(1);
         let op_seq = *self.seq;
         self.track_pushed_op(&op, op_seq);
@@ -1020,6 +1073,9 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
                         self.diag.acquires_met_in_memory.saturating_add(1);
                 }
                 if check.met || is_over {
+                    if check.met {
+                        let _ = self.push_op(BackOp::CpuMemorySync)?;
+                    }
                     return Ok(check);
                 }
                 // The queue has no release of the front's own to this word. Another channel may have
@@ -1032,7 +1088,11 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             }
         }
         let word = self.read_acquire_u32(gpu_va, watch)?;
-        Ok(AcquireCheck::of(word, payload, op))
+        let check = AcquireCheck::of(word, payload, op);
+        if check.met {
+            let _ = self.push_op(BackOp::CpuMemorySync)?;
+        }
+        Ok(check)
     }
 
     fn back_consumed_seq(&self) -> u64 {
@@ -1084,6 +1144,9 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             1 => self.diag.qmd_miss_macro = self.diag.qmd_miss_macro.saturating_add(1),
             2 => self.diag.qmd_miss_read = self.diag.qmd_miss_read.saturating_add(1),
             3 => self.diag.qmd_miss_sched = self.diag.qmd_miss_sched.saturating_add(1),
+            5 => {
+                self.diag.qmd_state_invalidated = self.diag.qmd_state_invalidated.saturating_add(1);
+            }
             _ => self.diag.qmd_miss_other = self.diag.qmd_miss_other.saturating_add(1),
         }
     }
@@ -2830,9 +2893,10 @@ mod tests {
         assert_eq!(retry(1, 0), (true, Some(2)));
         // They ran, and the word is what it was: more looks would never end.
         assert_eq!(retry(2, 0), (true, None));
-        // The next acquire has commands of its own before it: three of others and one more.
-        assert_eq!(retry(2, 7), (true, Some(6)));
-        assert_eq!(retry(6, 9), (false, None));
+        // The next acquire has commands of its own before it: three of others, the
+        // `CpuMemorySync` emitted by the RAM-satisfied acquire, and one more.
+        assert_eq!(retry(2, 7), (true, Some(7)));
+        assert_eq!(retry(7, 9), (false, None));
     }
 
     /// Contract Test #9: Queue capacity = 1 with `batch_limit = 64` proves partial flush executes
@@ -4315,5 +4379,118 @@ mod tests {
         assert_eq!(diag.acquire_waits_other_value, 1);
         assert_eq!(diag.acquires_met_in_queue, 1);
         assert_eq!(diag.acquires_met_in_memory, 2);
+    }
+
+    #[test]
+    fn cpu_memory_sync_emitted_only_for_ram_satisfied_acquires() {
+        use crate::maxwell::SemaphoreAcquireOp;
+
+        struct RecordingBridge {
+            consumed: u64,
+            ram: BTreeMap<u64, u32>,
+            sent: Vec<BackOp>,
+        }
+        impl FrontReadBridge for RecordingBridge {
+            fn send_batch(&mut self, ops: Vec<BackOp>, _end_seq: u64) -> Result<(), GpuExecError> {
+                self.sent.extend(ops);
+                Ok(())
+            }
+            fn back_consumed_seq(&self) -> u64 {
+                self.consumed
+            }
+            fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
+                self.consumed = self.consumed.max(target_seq);
+                Ok(())
+            }
+            fn read_gpu_coherent(
+                &mut self,
+                gpu_va: GpuVAddr,
+                dst: &mut [u8],
+                _by: FrontRead,
+            ) -> Result<(), GpuExecError> {
+                let w = self.ram.get(&gpu_va.get()).copied().unwrap_or(0);
+                dst.copy_from_slice(&w.to_le_bytes());
+                Ok(())
+            }
+        }
+
+        let sem_q = GpuVAddr::new(0x5523_9000);
+        let sem_m = GpuVAddr::new(0x5523_9010);
+        let mut bridge = RecordingBridge {
+            consumed: 0,
+            ram: BTreeMap::from([(sem_m.get(), 42)]),
+            sent: Vec::new(),
+        };
+        let mut seq = 0u64;
+        let mut pools = FrontRecyclePools::default();
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            // 1) Satisfied in-queue: must NOT emit CpuMemorySync.
+            sink.push_op(BackOp::SemaphoreRelease {
+                addr: sem_q,
+                payload: 7,
+                byte_len: 4,
+            })
+            .unwrap();
+            assert!(
+                sink.check_acquire(sem_q, 7, SemaphoreAcquireOp::Equal, &|| {})
+                    .unwrap()
+                    .met
+            );
+            sink.flush_pending().unwrap();
+        }
+        let syncs_after_queue = bridge
+            .sent
+            .iter()
+            .filter(|op| matches!(op, BackOp::CpuMemorySync))
+            .count();
+        assert_eq!(syncs_after_queue, 0);
+
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            // 2) Satisfied by reading guest RAM: MUST emit CpuMemorySync.
+            assert!(
+                sink.check_acquire(sem_m, 42, SemaphoreAcquireOp::Equal, &|| {})
+                    .unwrap()
+                    .met
+            );
+            sink.flush_pending().unwrap();
+        }
+        let syncs_after_mem = bridge
+            .sent
+            .iter()
+            .filter(|op| matches!(op, BackOp::CpuMemorySync))
+            .count();
+        assert_eq!(syncs_after_mem, 1);
+
+        // 3) Back-to-back RAM-satisfied acquires must coalesce to a single CpuMemorySync;
+        //    an intervening op resets coalescing so the next acquire emits a fresh one.
+        bridge.sent.clear();
+        {
+            let mut sink = QueuedBackOpSink::new(&mut bridge, &mut pools, &mut seq, 64, false);
+            assert!(
+                sink.check_acquire(sem_m, 42, SemaphoreAcquireOp::Equal, &|| {})
+                    .unwrap()
+                    .met
+            );
+            assert!(
+                sink.check_acquire(sem_m, 42, SemaphoreAcquireOp::Equal, &|| {})
+                    .unwrap()
+                    .met
+            );
+            sink.push_op(BackOp::SyncpointIncrement { id: 1 }).unwrap();
+            assert!(
+                sink.check_acquire(sem_m, 42, SemaphoreAcquireOp::Equal, &|| {})
+                    .unwrap()
+                    .met
+            );
+            sink.flush_pending().unwrap();
+        }
+        let syncs_coalesced = bridge
+            .sent
+            .iter()
+            .filter(|op| matches!(op, BackOp::CpuMemorySync))
+            .count();
+        assert_eq!(syncs_coalesced, 2);
     }
 }

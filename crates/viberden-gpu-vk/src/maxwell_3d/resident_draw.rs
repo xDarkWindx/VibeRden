@@ -764,7 +764,10 @@ impl Maxwell3dVkSession {
                 req.vs_digest,
                 req.vs_pretranslated,
                 req.tessellation,
+                req.tcs_digest,
+                req.tes_digest,
                 req.desc.gs_bytecode,
+                req.gs_digest,
                 req.desc.fs_bytecode,
                 req.fs_digest,
                 req.fs_pretranslated,
@@ -806,6 +809,7 @@ impl Maxwell3dVkSession {
                 rsi.initial_pixels.is_some(),
                 protected_handles,
                 None,
+                crate::resident_surfaces::SurfaceOrigin::DrawStorage,
             )?;
             let h = h_opt.ok_or_else(finished_err)?;
             rsi_handles.push(h);
@@ -1393,6 +1397,9 @@ impl Maxwell3dVkSession {
                 };
                 if fast_reuse_hit {
                     self.gpu_prof_pass_reuses = self.gpu_prof_pass_reuses.saturating_add(1);
+                    if let Some((_, draws, _)) = self.gpu_profiler.pass_span.as_mut() {
+                        *draws = draws.saturating_add(1);
+                    }
                 } else {
                     let mut color_atts =
                         [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
@@ -1608,6 +1615,9 @@ impl Maxwell3dVkSession {
                     if reuse_pass {
                         self.active_pass_fast = fast_pass_key;
                         self.gpu_prof_pass_reuses = self.gpu_prof_pass_reuses.saturating_add(1);
+                        if let Some((_, draws, _)) = self.gpu_profiler.pass_span.as_mut() {
+                            *draws = draws.saturating_add(1);
+                        }
                     } else {
                         self.end_active_render_pass(&dev, cb);
                         let rt_layout = if self.use_general_resident_layout {
@@ -1693,6 +1703,8 @@ impl Maxwell3dVkSession {
                             }
                             ri
                         };
+                        let span = self.begin_operation_profile(cb)?;
+                        self.gpu_profiler.pass_span = span.map(|(_, span)| (span, 1, area.extent));
                         // SAFETY: `dev` has `dynamicRendering` enabled and all attachment views are in attachment-optimal layout.
                         unsafe { dev.cmd_begin_rendering(cb, &info) };
                         self.active_render_pass = Some(desired_pass_key);
@@ -1920,7 +1932,7 @@ impl Maxwell3dVkSession {
         } else if !has_writable_resources && !force_flush {
             self.pending_transient.merge_from(transient);
             self.pending_ops = self.pending_ops.saturating_add(1);
-            self.submit_pending_batch_async()?;
+            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::BatchCap)?;
             (Vec::new(), Vec::new(), Vec::new())
         } else {
             let submit_res = if let Some(cb) = self.pending_cb.take() {

@@ -13,13 +13,13 @@ use super::dirty_ssbo::DirtySsboIndex;
 use super::left_out::{LeftOutPages, bytes_of, is_asked};
 use super::ranges::{effective_mapping_epochs, find_dirty_pages_in_regions};
 use super::ssbos::{
-    SsboBytes, probe_contiguous_mapped_len, probe_contiguous_mapped_ssbo_fallback,
-    probe_ssbo_aligned_start, ssbo_tail_extended,
+    SsboBytes, WindowEnd, probe_contiguous_mapped_len, probe_contiguous_mapped_ssbo_fallback,
+    probe_ssbo_aligned_start,
 };
 use super::texture_cache::{ArmedRegionEpochs, WritesSeen};
 use crate::cache_budget::{CacheBudget, collect_lru};
 use crate::maxwell_3d::{ResidentSsboUpdate, Vk3dPerfAtomics};
-use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
+use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap, FxHashSet};
 use crate::spans;
 
 pub(crate) const SSBO_BIND_RANGE_CAP_LOG: &str =
@@ -49,7 +49,109 @@ pub(super) fn record_ssbo_bind_range_cap_hit(
 const SSBO_HOT_PAGE_STRIKE_THRESHOLD: u8 = 2;
 const SSBO_MAX_HOT_PAGES_PER_ENTRY: usize = 2048;
 const SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS: u16 = 1024;
-const SSBO_MRU_SLOTS: usize = 4;
+const SSBO_LOOKUP_CACHE_SLOTS: usize = 256;
+const SSBO_LOOKUP_CACHE_MASK: usize = SSBO_LOOKUP_CACHE_SLOTS - 1;
+
+/// Covers no binding.
+const NO_WINDOW: (u64, u64, WindowEnd) = (0, 0, WindowEnd::Unmapped);
+
+#[inline]
+fn lookup_cache_idx(aligned_base: u64) -> usize {
+    usize::try_from((aligned_base >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56).unwrap_or(0)
+        & SSBO_LOOKUP_CACHE_MASK
+}
+
+#[inline]
+fn covering_entry_matches(
+    (entry_base, entry_len, end): (u64, u64, WindowEnd),
+    aligned_base: u64,
+    min_aligned: u64,
+    wanted: u64,
+    align: u64,
+) -> bool {
+    if entry_len == 0 || aligned_base < entry_base {
+        return false;
+    }
+    let rel_off = aligned_base.saturating_sub(entry_base);
+    if !rel_off.is_multiple_of(align) {
+        return false;
+    }
+    let Some(avail) = entry_len.checked_sub(rel_off) else {
+        return false;
+    };
+    if avail < min_aligned || (avail < wanted && end != WindowEnd::Unmapped) {
+        return false;
+    }
+    !(end.is_cap()
+        && entry_len >= MAX_SSBO_BIND_RANGE
+        && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2))
+}
+
+/// A window that no entry has yet.
+struct NewWindow {
+    base: u64,
+    len: u64,
+    end: WindowEnd,
+    host_cached: bool,
+    joined: Option<JoinedWindow>,
+    /// Its bytes, where the bus could only find its length by reading them.
+    bytes: Option<Vec<u8>>,
+}
+
+/// What memory had of a window after the card gave back what it owed there.
+struct LandedBytes {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl LandedBytes {
+    fn is_all_of(&self, plan: &NewWindow) -> bool {
+        (self.base, self.bytes.len() as u64) == (plan.base, plan.len)
+    }
+}
+
+/// What tells a new window of the writes to its memory, taken before its bytes are read.
+struct NewWindowWatch {
+    write_epoch: Option<u64>,
+    /// Of the GPU's mappings and of the host's.
+    mapping: (Option<u64>, Option<u64>),
+    armed: Option<u64>,
+    /// `None` while the card owes some of the bytes, or where no memory is mapped.
+    stamps: Option<Vec<(PageIndex, ContentEpoch)>>,
+    regions: ArmedRegionEpochs,
+}
+
+impl NewWindowWatch {
+    fn begin(plan: &NewWindow, bus: &mut dyn GpuMemoryBus) -> Result<Self, GpuExecError> {
+        let (base, len) = (GpuVAddr::new(plan.base), ByteLen::new(plan.len));
+        let writes_seen = WritesSeen::now(bus);
+        let write_epoch = bus
+            .region_write_epoch_for_gpu_range(base, len)
+            .or_else(|| bus.global_write_epoch());
+        let mapping = if plan.end.is_cap() {
+            effective_mapping_epochs(bus)
+        } else {
+            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+        };
+        let armed = bus.armed_invalidation_epoch();
+        let stamps = match bus.arm_ro_gpu_range(base, len) {
+            Ok(stamps) => stamps,
+            Err(GpuExecError::UnmappedGpuVa { .. }) => None,
+            Err(err) => return Err(err),
+        };
+        let regions = stamps.as_deref().map_or(ArmedRegionEpochs::NONE, |st| {
+            ArmedRegionEpochs::capture(bus, st).read_since(writes_seen, bus)
+        });
+        Ok(Self {
+            write_epoch,
+            mapping,
+            armed,
+            stamps,
+            regions,
+        })
+    }
+}
+
 /// Longest window that joining may create. Its pages stay far below what `ArmedRegionEpochs` can
 /// track, so a joined window is still validated by region and not page by page.
 const SSBO_MAX_JOINED_BYTES: u64 = 4 * MAX_SSBO_BIND_RANGE;
@@ -78,6 +180,10 @@ struct SsboHotPage {
     len: usize,
     shadow: Box<[u8]>,
     clean_submits: u16,
+    last_clean_submit_seq: u64,
+    /// `SsboContentCache::submit_seq` at which this hot page was last verified against
+    /// `hot_region_epochs` captured on `entry.hot_regions_submit_seq`.
+    checked_submit_seq: u64,
 }
 
 impl SsboHotPage {
@@ -216,9 +322,11 @@ pub(crate) struct SsboContentCache {
     pub(super) scratch_phys_runs: Vec<(u64, u64)>,
     pub(super) scratch_hot_dirty: Vec<usize>,
     pub(super) scratch_hot_sub_dirty: Vec<usize>,
-    /// 4-entry MRU lookup cache `(entry_base, entry_len, cap_hit)` checked before `BTreeMap::range`
-    /// in [`Self::find_covering_entry_base`].
-    pub(super) mru_entries: [(u64, u64, bool); SSBO_MRU_SLOTS],
+    /// L0 last-hit window `(entry_base, entry_len, end)` and O(1) direct-mapped lookup cache
+    /// `(entry_base, entry_len, end, clear_gen)` checked before `BTreeMap::range`.
+    pub(super) last_entry: (u64, u64, WindowEnd),
+    pub(super) lookup_cache: Box<[(u64, u64, WindowEnd, u32)]>,
+    pub(super) lookup_clear_gen: u32,
     /// 2 KiB (16,384-bit, 2-hash) L1-resident bloom filter of physical 4 KiB pages currently in
     /// `hot_pages` across all entries, used to ignore unrelated `InlineCbufBatch` writes in O(1).
     pub(super) hot_pages_bloom: Box<[u64; SSBO_HOT_BLOOM_WORDS]>,
@@ -232,13 +340,19 @@ pub(crate) struct SsboContentCache {
     pub(super) owing: Vec<(u64, u64)>,
     /// [`Self::seq`] when the command being prepared began.
     pub(super) command_seq: u64,
+    pub(super) phys_index: super::image_writes::PhysChunkIndex<u64>,
+    pub(super) inval_scratch: Vec<u64>,
+    pub(super) inval_pages_scratch: Vec<PageIndex>,
+    pub(super) inval_set_aside_scratch: Vec<u64>,
+    pub(super) inval_dirty_hits_scratch: Vec<u64>,
+    pub(super) local_ro_hits: u64,
 }
 
 /// Window that replaces every cached window it overlaps.
 struct JoinedWindow {
     base: u64,
     len: u64,
-    cap_hit: bool,
+    end: WindowEnd,
     host_cached: bool,
     members: Vec<u64>,
 }
@@ -263,6 +377,12 @@ impl BindingReach {
         Self { needed, end }
     }
 
+    /// The bytes that a window should have for it, as far as memory is mapped.
+    fn wanted(self) -> u64 {
+        let end = self.end.unwrap_or(0).min(MAX_SSBO_BIND_RANGE);
+        end.max(self.needed).saturating_add(3) & !3
+    }
+
     /// The bytes that it may use at `offset` of a buffer of `len` bytes.
     fn within(self, offset: usize, len: usize) -> Range<usize> {
         let end = self.end.map(|end| end.max(self.needed));
@@ -274,7 +394,7 @@ impl BindingReach {
 pub(super) struct SsboContentEntry {
     byte_len: usize,
     bytes: Option<Arc<Vec<u8>>>,
-    cap_hit: bool,
+    end: WindowEnd,
     pub(super) content_id: u64,
     host_cached: bool,
     pub(super) gpu_dirty: bool,
@@ -287,6 +407,8 @@ pub(super) struct SsboContentEntry {
     /// Lazily populated `(paddr_start, run_len, va_off)` sorted by `paddr_start` for O(K log R)
     /// dirty-page-to-VA span conversion without walking all 4 KiB pages on every refresh.
     phys_runs_by_pa: Vec<(u64, u64, u64)>,
+    phys_ranges_cached: Vec<(u64, u64)>,
+    phys_index_wide: bool,
     left_out: LeftOutPages,
     /// Per-page re-arm strike counters for `page_rewatch=learned` hot-page promotion.
     rearm_strikes: FxHashMap<PageIndex, u8>,
@@ -304,25 +426,102 @@ pub(super) struct SsboContentEntry {
     hot_non_inline_write_epoch: u64,
     /// Snapshot of `SsboContentCache::hot_inline_hit_gen` at last hot-page check.
     hot_inline_hit_gen: u64,
-    /// `SsboContentCache::submit_seq` when `hot_pages` was last synchronized.
+    /// `SsboContentCache::submit_seq` when ALL `hot_pages` were last synchronized.
     hot_checked_submit_seq: u64,
+    /// `SsboContentCache::submit_seq` when `hot_region_epochs` was captured.
+    hot_regions_submit_seq: u64,
+    /// `SsboContentCache::submit_seq` when `leave_out_drawn_hot_pages` last checked `DirtySurfaceIndex`.
+    hot_surfaces_checked_submit_seq: u64,
+    /// Inclusive start of the window-relative VA envelope covering all `hot_pages` (`usize::MAX` when empty).
+    hot_va_min: usize,
+    /// Exclusive end of the window-relative VA envelope covering all `hot_pages` (`0` when empty).
+    hot_va_max: usize,
+    /// Physical 4 KiB pages recently landed by GPU `ReadbackLanding`; suppressed once from
+    /// incrementing `rearm_strikes` so GPU landings never promote into CPU `hot_pages`.
+    recently_landed_pages: Vec<PageIndex>,
+    /// Physical 4 KiB pages proven 100% covered by this window's own GPU writes, skipped on
+    /// repeated `refresh_gpu_dirty_clean_pages` calls until landed.
+    gpu_written_pages: FxHashSet<PageIndex>,
+    /// Per-submit fast validation stamp:
+    /// `(submit_seq, gmmu, host, armed, non_inline_or_global, dirty_ssbo_land_gen, hot_inline_hit_gen)`.
+    last_validated_fast: (
+        u64,
+        Option<u64>,
+        Option<u64>,
+        Option<u64>,
+        Option<u64>,
+        u64,
+        u64,
+    ),
+    /// Incremented whenever `page_stamps`, `left_out`, or hot-page membership changes so
+    /// `DirtySsboRecord::written_meta` only refreshes on actual metadata changes.
+    meta_rev: u64,
+    /// Cached `Arc` view of `page_stamps` for O(1) publishing into `DirtySsboRecord::written_meta`.
+    page_stamps_arc: Option<Arc<[(PageIndex, ContentEpoch)]>>,
+    /// Cached `Arc<WrittenBufferMeta>` for O(1) zero-alloc publishing into `DirtySsboRecord`.
+    written_meta_arc: Option<Arc<super::dirty_records::WrittenBufferMeta>>,
     last_used: u64,
 }
 
 impl SsboContentEntry {
+    #[inline]
+    fn bump_meta_rev(&mut self) {
+        self.meta_rev = self.meta_rev.wrapping_add(1).max(1);
+        self.page_stamps_arc = None;
+        self.written_meta_arc = None;
+    }
+
+    #[inline]
+    fn bump_meta_header_rev(&mut self) {
+        self.meta_rev = self.meta_rev.wrapping_add(1).max(1);
+        self.written_meta_arc = None;
+    }
+
+    fn written_buffer_meta(&mut self) -> Arc<super::dirty_records::WrittenBufferMeta> {
+        let has_hot = !self.hot_pages.is_empty();
+        if let Some(ref arc) = self.written_meta_arc
+            && arc.meta_rev == self.meta_rev
+            && arc.armed_invalidation_epoch == self.armed_invalidation_epoch
+            && arc.has_hot_pages == has_hot
+        {
+            return Arc::clone(arc);
+        }
+        let stamps = if let Some(ref arc) = self.page_stamps_arc {
+            Arc::clone(arc)
+        } else {
+            let arc: Arc<[(PageIndex, ContentEpoch)]> = Arc::from(self.page_stamps.as_slice());
+            self.page_stamps_arc = Some(Arc::clone(&arc));
+            arc
+        };
+        let arc = Arc::new(super::dirty_records::WrittenBufferMeta {
+            meta_rev: self.meta_rev,
+            entry_len: u64::try_from(self.byte_len).unwrap_or(0),
+            gmmu_gen: self.gmmu_mapping_gen,
+            host_epoch: self.host_mapping_epoch,
+            cap_hit: self.end.is_cap(),
+            armed_invalidation_epoch: self.armed_invalidation_epoch,
+            has_hot_pages: has_hot,
+            page_stamps: stamps,
+            left_out: self.left_out.clone(),
+        });
+        self.written_meta_arc = Some(Arc::clone(&arc));
+        arc
+    }
     /// Whether nothing can have written the hot pages since this submission looked at them.
-    /// `global_write_epoch` was read before: a write while this looks must not pass for seen.
+    /// `global_write_epoch` and `non_inline_write_epoch` were read before: a write while this
+    /// looks must not pass for seen.
     fn hot_pages_are_as_checked(
         &mut self,
         submit_seq: u64,
         global_write_epoch: Option<u64>,
+        non_inline_write_epoch: Option<u64>,
         inline_hit_gen: u64,
         bus: &dyn GpuMemoryBus,
     ) -> bool {
         if self.hot_checked_submit_seq != submit_seq {
             return false;
         }
-        let non_inline = bus.non_inline_write_epoch();
+        let non_inline = non_inline_write_epoch.or_else(|| bus.non_inline_write_epoch());
         let no_write = inline_hit_gen == self.hot_inline_hit_gen
             && non_inline.is_some_and(|ni| ni == self.hot_non_inline_write_epoch);
         let mut regions = self.hot_region_epochs.iter();
@@ -392,6 +591,35 @@ impl SsboContentEntry {
                 .is_ok()
     }
 
+    #[inline]
+    fn hot_overlaps(&self, asked: &Range<usize>) -> bool {
+        !self.hot_pages.is_empty() && asked.end > self.hot_va_min && asked.start < self.hot_va_max
+    }
+
+    #[inline]
+    fn recompute_hot_va_bounds(&mut self) {
+        if self.hot_pages.is_empty() {
+            self.hot_va_min = usize::MAX;
+            self.hot_va_max = 0;
+            return;
+        }
+        let mut lo = usize::MAX;
+        let mut hi = 0_usize;
+        for h in &self.hot_pages {
+            lo = lo.min(h.va_off);
+            hi = hi.max(h.va_off.saturating_add(h.len));
+        }
+        self.hot_va_min = lo;
+        self.hot_va_max = hi;
+    }
+
+    #[inline]
+    fn all_hot_checked_for(&self, submit_seq: u64) -> bool {
+        self.hot_pages
+            .iter()
+            .all(|h| h.checked_submit_seq == submit_seq)
+    }
+
     fn insert_hot_page_sorted(
         hot_pages: &mut Vec<SsboHotPage>,
         hot_page_stamps: &mut Vec<(PageIndex, ContentEpoch)>,
@@ -437,6 +665,10 @@ impl SsboContentEntry {
     /// writes nobody has looked at in this submit, and marking the entry as checked would hide them.
     fn forget_hot_page_regions(&mut self) {
         self.hot_region_epochs.clear();
+        self.hot_checked_submit_seq = 0;
+        self.hot_regions_submit_seq = 0;
+        self.hot_surfaces_checked_submit_seq = 0;
+        self.recompute_hot_va_bounds();
     }
 
     fn clear_hot_pages(&mut self) {
@@ -444,10 +676,16 @@ impl SsboContentEntry {
         self.hot_pages.clear();
         self.hot_page_stamps.clear();
         self.hot_region_epochs.clear();
+        self.recently_landed_pages.clear();
         self.hot_global_write_epoch = 0;
         self.hot_non_inline_write_epoch = 0;
         self.hot_inline_hit_gen = 0;
         self.hot_checked_submit_seq = 0;
+        self.hot_regions_submit_seq = 0;
+        self.hot_surfaces_checked_submit_seq = 0;
+        self.hot_va_min = usize::MAX;
+        self.hot_va_max = 0;
+        self.last_validated_fast = (0, None, None, None, None, 0, 0);
     }
 }
 
@@ -475,18 +713,275 @@ impl Default for SsboContentCache {
             scratch_phys_runs: Vec::new(),
             scratch_hot_dirty: Vec::new(),
             scratch_hot_sub_dirty: Vec::new(),
-            mru_entries: [(0, 0, false); SSBO_MRU_SLOTS],
+            last_entry: NO_WINDOW,
+            lookup_cache: vec![(0, 0, WindowEnd::Unmapped, 0); SSBO_LOOKUP_CACHE_SLOTS]
+                .into_boxed_slice(),
+            lookup_clear_gen: 1,
             hot_pages_bloom: Box::new([0; SSBO_HOT_BLOOM_WORDS]),
             any_hot_pages: false,
             hot_inline_hit_gen: 0,
             retired: Vec::new(),
             owing: Vec::new(),
             command_seq: 0,
+            phys_index: super::image_writes::PhysChunkIndex::new(),
+            inval_scratch: Vec::new(),
+            inval_pages_scratch: Vec::new(),
+            inval_set_aside_scratch: Vec::new(),
+            inval_dirty_hits_scratch: Vec::new(),
+            local_ro_hits: 0,
         }
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SsboEpochSnapshot {
+    gmmu_raw: Option<u64>,
+    host_raw: Option<u64>,
+    armed: Option<u64>,
+    global: Option<u64>,
+    non_inline: Option<u64>,
+    dirty_ssbo_land_gen: u64,
+    has_pending_overlays: bool,
+}
+
+impl SsboEpochSnapshot {
+    #[inline]
+    pub(super) fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
+        let ep = bus.bus_epoch_snapshot(false);
+        Self {
+            gmmu_raw: ep.gmmu_raw,
+            host_raw: ep.host_raw,
+            armed: ep.armed,
+            global: ep.global,
+            non_inline: ep.non_inline,
+            dirty_ssbo_land_gen: dirty_ssbos.land_gen(),
+            has_pending_overlays: dirty_ssbos.has_pending_overlays.load(Ordering::Acquire),
+        }
+    }
+}
+
+#[inline]
+fn bump_ssbo_ro_hit(local_ro_hits: &mut u64, perf: Option<&Vk3dPerfAtomics>) {
+    *local_ro_hits = local_ro_hits.wrapping_add(1);
+    if (*local_ro_hits & 63) == 0
+        && let Some(p) = perf
+    {
+        p.ssbo_ro_hits.fetch_add(64, Ordering::Relaxed);
+        *local_ro_hits = 0;
+    }
+}
+
 impl SsboContentCache {
+    /// Monotonic counter bumped whenever an SSBO window is inserted into `phys_index`.
+    #[inline]
+    pub(super) fn phys_insert_gen(&self) -> u64 {
+        self.phys_index.insert_gen()
+    }
+
+    /// Expires or sets aside any cached entry whose physical backing overlaps `sorted_pa_len`
+    /// (`docs/architecture.md` §5.4 Rule 2). When `bus` (or cached `phys_runs_by_pa`) is available
+    /// for a stamped entry, only the overlapping 4 KiB pages are moved into `entry.left_out` so
+    /// disjoint slices keep hitting without re-arming or evicting the window.
+    pub(super) fn invalidate_phys_ranges(
+        &mut self,
+        sorted_pa_len: &[(u64, u64)],
+        mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
+        bus: Option<&dyn GpuMemoryBus>,
+    ) -> bool {
+        if sorted_pa_len.is_empty() || self.entries.is_empty() {
+            return false;
+        }
+        let mut candidates = std::mem::take(&mut self.inval_scratch);
+        self.phys_index
+            .collect_candidates(sorted_pa_len, mask, &mut candidates);
+        if candidates.is_empty() {
+            self.inval_scratch = candidates;
+            return false;
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut to_set_aside = std::mem::take(&mut self.inval_set_aside_scratch);
+        to_set_aside.clear();
+        let mut dirty_hits = std::mem::take(&mut self.inval_dirty_hits_scratch);
+        dirty_hits.clear();
+        let mut overlapping_pages = std::mem::take(&mut self.inval_pages_scratch);
+        let mut touched = false;
+        let mut removed_any_hot = false;
+        for &base in &candidates {
+            let Some(entry) = self.entries.get_mut(&base) else {
+                continue;
+            };
+            let has_runs = !entry.phys_runs_by_pa.is_empty()
+                || (!entry.page_stamps.is_empty()
+                    && bus.is_some_and(|b| {
+                        entry.find_phys_runs(base, &mut self.scratch_phys_runs, b)
+                    }));
+            if !entry.page_stamps.is_empty() && has_runs {
+                let first_pa = entry.phys_runs_by_pa.first().map_or(u64::MAX, |r| r.0);
+                let last_end = entry
+                    .phys_runs_by_pa
+                    .last()
+                    .map_or(0, |r| r.0.saturating_add(r.1));
+                if last_end <= mask.0 || mask.1 <= first_pa {
+                    continue;
+                }
+                if !entry.phys_runs_by_pa.iter().any(|&(pa, len, _)| {
+                    super::image_writes::sorted_ranges_overlap(
+                        sorted_pa_len,
+                        pa,
+                        pa.saturating_add(len),
+                    )
+                }) {
+                    continue;
+                }
+                overlapping_pages.clear();
+                for &(pa, len) in sorted_pa_len {
+                    let end_pa = pa.saturating_add(len);
+                    if len == 0 || end_pa <= first_pa || pa >= last_end {
+                        continue;
+                    }
+                    let start_pg = pa >> 12;
+                    let end_pg = end_pa.saturating_add(0xFFF) >> 12;
+                    let lo = entry
+                        .page_stamps
+                        .partition_point(|&(p, _)| p.get() < start_pg);
+                    if let Some(tail) = entry.page_stamps.get_mut(lo..) {
+                        for stamp in tail {
+                            if stamp.0.get() >= end_pg {
+                                break;
+                            }
+                            overlapping_pages.push(stamp.0);
+                            stamp.1 = ContentEpoch::ZERO;
+                        }
+                    }
+                }
+                let stamps_len = overlapping_pages.len();
+                for hp in &entry.hot_pages {
+                    let pa0 = hp.page.get() << 12;
+                    let pa1 = pa0.saturating_add(0x1000);
+                    if pa1 > mask.0
+                        && pa0 < mask.1
+                        && super::image_writes::sorted_ranges_overlap(sorted_pa_len, pa0, pa1)
+                    {
+                        overlapping_pages.push(hp.page);
+                    }
+                }
+                if overlapping_pages.is_empty() {
+                    continue;
+                }
+                // Only binary-search `page_stamps` for any hot pages appended after the stamp scan.
+                if overlapping_pages.len() > stamps_len
+                    && let Some(extra_hot) = overlapping_pages.get(stamps_len..)
+                {
+                    for &pg in extra_hot {
+                        if let Ok(at) = entry.page_stamps.binary_search_by_key(&pg, |&(p, _)| p)
+                            && let Some(stamp) = entry.page_stamps.get_mut(at)
+                        {
+                            stamp.1 = ContentEpoch::ZERO;
+                        }
+                    }
+                }
+                overlapping_pages.sort_unstable();
+                overlapping_pages.dedup();
+                entry
+                    .left_out
+                    .add(&overlapping_pages, &entry.phys_runs_by_pa);
+                if !entry.hot_pages.is_empty() {
+                    let prev_hot = entry.hot_pages.len();
+                    let stays_hot = |pg: &PageIndex| overlapping_pages.binary_search(pg).is_err();
+                    entry.hot_pages.retain(|hp| stays_hot(&hp.page));
+                    entry.hot_page_stamps.retain(|(pg, _)| stays_hot(pg));
+                    if entry.hot_pages.len() != prev_hot {
+                        entry.recompute_hot_va_bounds();
+                        entry.forget_hot_page_regions();
+                        removed_any_hot = true;
+                    }
+                }
+                entry.last_validated_fast = (0, None, None, None, None, 0, 0);
+                entry.bump_meta_rev();
+                touched = true;
+                continue;
+            }
+            let hit = if !entry.phys_runs_by_pa.is_empty() {
+                let first_pa = entry.phys_runs_by_pa.first().map_or(u64::MAX, |r| r.0);
+                let last_end = entry
+                    .phys_runs_by_pa
+                    .last()
+                    .map_or(0, |r| r.0.saturating_add(r.1));
+                if last_end <= mask.0 || mask.1 <= first_pa {
+                    false
+                } else {
+                    entry.phys_runs_by_pa.iter().any(|&(pa, len, _)| {
+                        super::image_writes::sorted_ranges_overlap(
+                            sorted_pa_len,
+                            pa,
+                            pa.saturating_add(len),
+                        )
+                    })
+                }
+            } else if !entry.phys_ranges_cached.is_empty() {
+                entry.phys_ranges_cached.iter().any(|&(pa, len)| {
+                    super::image_writes::sorted_ranges_overlap(
+                        sorted_pa_len,
+                        pa,
+                        pa.saturating_add(len),
+                    )
+                })
+            } else if !entry.page_stamps.is_empty() {
+                sorted_pa_len.iter().any(|&(pa, len)| {
+                    let end_pa = pa.saturating_add(len);
+                    if len == 0 || end_pa <= mask.0 || pa >= mask.1 {
+                        return false;
+                    }
+                    let start_pg = pa >> 12;
+                    let end_pg = end_pa.saturating_add(0xFFF) >> 12;
+                    let lo = entry
+                        .page_stamps
+                        .partition_point(|&(p, _)| p.get() < start_pg);
+                    entry
+                        .page_stamps
+                        .get(lo)
+                        .is_some_and(|&(p, _)| p.get() < end_pg)
+                })
+            } else {
+                // Without physical stamps, conservatively expire epochs so the next read re-checks.
+                true
+            };
+            if hit {
+                if entry.gpu_dirty {
+                    dirty_hits.push(base);
+                } else {
+                    to_set_aside.push(base);
+                }
+            }
+        }
+        candidates.clear();
+        self.inval_scratch = candidates;
+        overlapping_pages.clear();
+        self.inval_pages_scratch = overlapping_pages;
+        if removed_any_hot {
+            self.rebuild_hot_pages_bloom();
+        }
+        touched |= !to_set_aside.is_empty();
+        for &base in &to_set_aside {
+            let _ = self.set_aside(base);
+        }
+        to_set_aside.clear();
+        self.inval_set_aside_scratch = to_set_aside;
+        // For GPU-dirty entries overlapping `sorted_pa_len`, force epoch revalidation on next lookup.
+        for &base in &dirty_hits {
+            if let Some(entry) = self.entries.get_mut(&base) {
+                entry.armed_invalidation_epoch = None;
+                entry.region_epochs = ArmedRegionEpochs::NONE;
+                entry.last_validated_fast = (0, None, None, None, None, 0, 0);
+                touched = true;
+            }
+        }
+        dirty_hits.clear();
+        self.inval_dirty_hits_scratch = dirty_hits;
+        touched
+    }
+
     pub(crate) fn on_submit_boundary(&mut self) {
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
     }
@@ -549,28 +1044,21 @@ impl SsboContentCache {
     }
 
     #[inline]
-    fn promote_mru(&mut self, base: u64, byte_len: u64, cap_hit: bool) {
-        if let Some(pos) = self
-            .mru_entries
-            .iter()
-            .position(|&(b, l, _)| l > 0 && b == base)
-        {
-            if let Some(prefix) = self.mru_entries.get_mut(..=pos) {
-                prefix.rotate_right(1);
-            }
-            self.mru_entries[0] = (base, byte_len, cap_hit);
-            return;
+    fn record_lookup(&mut self, aligned_base: u64, (base, byte_len, end): (u64, u64, WindowEnd)) {
+        self.last_entry = (base, byte_len, end);
+        let idx = lookup_cache_idx(aligned_base);
+        if let Some(slot) = self.lookup_cache.get_mut(idx) {
+            *slot = (base, byte_len, end, self.lookup_clear_gen);
         }
-        self.mru_entries.rotate_right(1);
-        self.mru_entries[0] = (base, byte_len, cap_hit);
     }
 
     #[inline]
-    fn invalidate_mru_base(&mut self, base: u64) {
-        for slot in &mut self.mru_entries {
-            if slot.1 > 0 && slot.0 == base {
-                *slot = (0, 0, false);
-            }
+    fn invalidate_lookup(&mut self) {
+        self.last_entry = NO_WINDOW;
+        self.lookup_clear_gen = self.lookup_clear_gen.wrapping_add(1);
+        if self.lookup_clear_gen == 0 {
+            self.lookup_clear_gen = 1;
+            self.lookup_cache.fill((0, 0, WindowEnd::Unmapped, 0));
         }
     }
 
@@ -609,6 +1097,7 @@ impl SsboContentCache {
         let stays_hot = |page: &PageIndex| drawn.binary_search(page).is_err();
         entry.hot_pages.retain(|hot| stays_hot(&hot.page));
         entry.hot_page_stamps.retain(|(page, _)| stays_hot(page));
+        entry.recompute_hot_va_bounds();
         for page in &drawn {
             // Found as changed until it is read again.
             if let Ok(at) = entry.page_stamps.binary_search_by_key(page, |&(p, _)| p)
@@ -617,6 +1106,7 @@ impl SsboContentCache {
                 stamp.1 = ContentEpoch::ZERO;
             }
         }
+        entry.bump_meta_rev();
         let _ = capture_hot_page_region_epochs(&entry.hot_pages, bus, &mut entry.hot_region_epochs);
         self.rebuild_hot_pages_bloom();
     }
@@ -640,11 +1130,27 @@ impl SsboContentCache {
         let cur_submit_seq = self.submit_seq;
         let cur_global = bus.global_write_epoch();
         let cur_inline_gen = self.hot_inline_hit_gen;
+        let need_surface_check = surfaces.is_some()
+            && self.entries.get(&entry_base).is_some_and(|e| {
+                !e.hot_pages.is_empty() && e.hot_surfaces_checked_submit_seq != cur_submit_seq
+            });
+        if need_surface_check && let Some(surfaces) = surfaces {
+            self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus);
+            if let Some(entry) = self.entries.get_mut(&entry_base) {
+                entry.hot_surfaces_checked_submit_seq = cur_submit_seq;
+            }
+        }
         let was_checked = self.entries.get_mut(&entry_base).is_none_or(|entry| {
-            entry.hot_pages.is_empty()
+            !entry.hot_overlaps(asked)
                 || (entry.hot_checked_submit_seq == cur_submit_seq
                     && cur_global == Some(entry.hot_global_write_epoch))
-                || entry.hot_pages_are_as_checked(cur_submit_seq, cur_global, cur_inline_gen, bus)
+                || entry.hot_pages_are_as_checked(
+                    cur_submit_seq,
+                    cur_global,
+                    None,
+                    cur_inline_gen,
+                    bus,
+                )
         });
         if was_checked {
             return;
@@ -656,18 +1162,24 @@ impl SsboContentCache {
         let same_submit_check = self
             .entries
             .get(&entry_base)
-            .is_some_and(|e| e.hot_checked_submit_seq == cur_submit_seq);
-        if !same_submit_check && let Some(surfaces) = surfaces {
+            .is_some_and(|e| e.hot_regions_submit_seq == cur_submit_seq);
+        if !same_submit_check
+            && !need_surface_check
+            && let Some(surfaces) = surfaces
+        {
             self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus);
+            if let Some(entry) = self.entries.get_mut(&entry_base) {
+                entry.hot_surfaces_checked_submit_seq = cur_submit_seq;
+            }
         }
         let (is_new_submit, content_id, dirty_hot_only) = {
             let Some(entry) = self.entries.get_mut(&entry_base) else {
                 return;
             };
-            if entry.hot_pages.is_empty() {
+            if !entry.hot_overlaps(asked) {
                 return;
             }
-            let same_submit = entry.hot_checked_submit_seq == cur_submit_seq;
+            let same_submit = entry.hot_regions_submit_seq == cur_submit_seq;
             if same_submit {
                 // One or more 2 MiB regions containing hot pages changed mid-submit (typically an
                 // unrelated inline CB write in the same 2 MiB region): check exact 4 KiB epochs
@@ -680,6 +1192,13 @@ impl SsboContentCache {
                         &mut entry.hot_page_stamps,
                         &mut dirty_indices,
                     );
+                    if refreshed_ok {
+                        for &hot_idx in &dirty_indices {
+                            if let Some(hp) = entry.hot_pages.get_mut(hot_idx) {
+                                hp.checked_submit_seq = 0;
+                            }
+                        }
+                    }
                 } else {
                     let mut sub_dirty = std::mem::take(&mut self.scratch_hot_sub_dirty);
                     for (reg, ep) in &mut entry.hot_region_epochs {
@@ -705,7 +1224,11 @@ impl SsboContentCache {
                             sub_dirty.clear();
                             if bus.refresh_dirty_gpu_page_epochs(slice, &mut sub_dirty) {
                                 for sub_i in &sub_dirty {
-                                    dirty_indices.push(lo.saturating_add(*sub_i));
+                                    let hot_idx = lo.saturating_add(*sub_i);
+                                    if let Some(hp) = entry.hot_pages.get_mut(hot_idx) {
+                                        hp.checked_submit_seq = 0;
+                                    }
+                                    dirty_indices.push(hot_idx);
                                 }
                             } else {
                                 refreshed_ok = false;
@@ -716,6 +1239,17 @@ impl SsboContentCache {
                     self.scratch_hot_sub_dirty = sub_dirty;
                 }
                 if refreshed_ok {
+                    // Also include any hot page overlapping `asked` not yet checked in this submit.
+                    for (idx, hp) in entry.hot_pages.iter().enumerate() {
+                        let end = hp.va_off.saturating_add(hp.len);
+                        if hp.checked_submit_seq != cur_submit_seq
+                            && asked.end > hp.va_off
+                            && asked.start < end
+                            && !dirty_indices.contains(&idx)
+                        {
+                            dirty_indices.push(idx);
+                        }
+                    }
                     if let Some(g) = cur_global {
                         entry.hot_global_write_epoch = g;
                     }
@@ -724,25 +1258,35 @@ impl SsboContentCache {
                     }
                     entry.hot_inline_hit_gen = cur_inline_gen;
                     if dirty_indices.is_empty() {
+                        if entry.all_hot_checked_for(cur_submit_seq) {
+                            entry.hot_checked_submit_seq = cur_submit_seq;
+                        }
                         self.scratch_hot_dirty = dirty_indices;
                         return;
                     }
                     (false, entry.content_id, Some(dirty_indices))
                 } else {
+                    for hp in &mut entry.hot_pages {
+                        hp.checked_submit_seq = 0;
+                    }
                     self.scratch_hot_dirty = dirty_indices;
                     (false, entry.content_id, None)
                 }
             } else {
-                // New GPFIFO submit: snapshot epochs BEFORE reading guest memory (`[D3]`).
+                // New GPFIFO submit or mid-submit region recapture: snapshot region epochs BEFORE
+                // reading guest memory (`[D3]`). Clear every hot page's `checked_submit_seq` so
+                // pages checked before a mid-submit recapture are re-verified against the new
+                // baseline rather than skipped on `checked_submit_seq == cur_submit_seq`.
+                for hp in &mut entry.hot_pages {
+                    hp.checked_submit_seq = 0;
+                }
+                entry.hot_checked_submit_seq = 0;
                 let _ = capture_hot_page_region_epochs(
                     &entry.hot_pages,
                     bus,
                     &mut entry.hot_region_epochs,
                 );
-                let mut ignored = std::mem::take(&mut self.scratch_hot_sub_dirty);
-                ignored.clear();
-                let _ = bus.refresh_dirty_gpu_page_epochs(&mut entry.hot_page_stamps, &mut ignored);
-                self.scratch_hot_sub_dirty = ignored;
+                entry.hot_regions_submit_seq = cur_submit_seq;
                 if let Some(g) = cur_global {
                     entry.hot_global_write_epoch = g;
                 }
@@ -799,6 +1343,10 @@ impl SsboContentCache {
                     if hot.len == 0 || hot.len > tmp.len() {
                         continue;
                     }
+                    let hot_end = hot.va_off.saturating_add(hot.len);
+                    if asked.end <= hot.va_off || asked.start >= hot_end {
+                        continue;
+                    }
                     let va = entry_base.saturating_add(hot.va_off as u64);
                     let (start, end) = hot.span();
                     if spans_overlap_interval(&written, start, end) {
@@ -815,20 +1363,19 @@ impl SsboContentCache {
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
                         continue;
                     };
-                    match bus.bytes_equal_physical(hot.phys_addr, &hot.shadow) {
-                        Some(true) => continue,
+                    match bus.read_physical_if_changed(hot.phys_addr, &hot.shadow, tmp_slice) {
                         Some(false) => {
-                            if !bus.read_physical_bytes(hot.phys_addr, tmp_slice)
-                                && bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err()
-                            {
-                                continue;
-                            }
+                            hot.checked_submit_seq = cur_submit_seq;
+                            continue;
                         }
+                        Some(true) => {}
                         None => {
                             if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
+                                unchecked.push(idx);
                                 continue;
                             }
                             if tmp_slice == &*hot.shadow {
+                                hot.checked_submit_seq = cur_submit_seq;
                                 continue;
                             }
                         }
@@ -840,11 +1387,19 @@ impl SsboContentCache {
                         let abs_off = hot.va_off.saturating_add(rel);
                         patches.push((abs_off as u64, bytes));
                     }
+                    hot.checked_submit_seq = cur_submit_seq;
                 }
                 self.scratch_hot_dirty = only_indices;
             } else {
                 for (idx, hot) in entry.hot_pages.iter_mut().enumerate() {
                     if hot.len == 0 || hot.len > tmp.len() {
+                        continue;
+                    }
+                    let hot_end = hot.va_off.saturating_add(hot.len);
+                    if asked.end <= hot.va_off || asked.start >= hot_end {
+                        continue;
+                    }
+                    if !is_new_submit && hot.checked_submit_seq == cur_submit_seq {
                         continue;
                     }
                     let va = entry_base.saturating_add(hot.va_off as u64);
@@ -863,23 +1418,18 @@ impl SsboContentCache {
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
                         continue;
                     };
-                    let changed = match bus.bytes_equal_physical(hot.phys_addr, &hot.shadow) {
-                        Some(true) => false,
-                        Some(false) => {
-                            if !bus.read_physical_bytes(hot.phys_addr, tmp_slice)
-                                && bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err()
-                            {
-                                continue;
+                    let changed =
+                        match bus.read_physical_if_changed(hot.phys_addr, &hot.shadow, tmp_slice) {
+                            Some(false) => false,
+                            Some(true) => true,
+                            None => {
+                                if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
+                                    unchecked.push(idx);
+                                    continue;
+                                }
+                                tmp_slice != &*hot.shadow
                             }
-                            true
-                        }
-                        None => {
-                            if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
-                                continue;
-                            }
-                            tmp_slice != &*hot.shadow
-                        }
-                    };
+                        };
                     if changed {
                         hot.clean_submits = 0;
                         if let Some((rel, bytes)) =
@@ -888,10 +1438,15 @@ impl SsboContentCache {
                             let abs_off = hot.va_off.saturating_add(rel);
                             patches.push((abs_off as u64, bytes));
                         }
-                    } else if is_new_submit {
-                        hot.clean_submits = hot.clean_submits.saturating_add(1);
-                        if hot.clean_submits >= SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS {
-                            cooled.push((idx, vec![(start, end)]));
+                        hot.checked_submit_seq = cur_submit_seq;
+                    } else {
+                        hot.checked_submit_seq = cur_submit_seq;
+                        if is_new_submit && hot.last_clean_submit_seq != cur_submit_seq {
+                            hot.last_clean_submit_seq = cur_submit_seq;
+                            hot.clean_submits = hot.clean_submits.saturating_add(1);
+                            if hot.clean_submits >= SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS {
+                                cooled.push((idx, vec![(start, end)]));
+                            }
                         }
                     }
                 }
@@ -910,6 +1465,9 @@ impl SsboContentCache {
             for &idx in written_covered_unchecked.iter().chain(unchecked.iter()) {
                 if let Some(stamp) = entry.hot_page_stamps.get_mut(idx) {
                     stamp.1 = ContentEpoch::ZERO;
+                }
+                if let Some(hp) = entry.hot_pages.get_mut(idx) {
+                    hp.checked_submit_seq = 0;
                 }
             }
             // A page that nothing wrote for a while is worth watching again. One that this window wrote
@@ -953,6 +1511,7 @@ impl SsboContentCache {
                         *slot = (page, epoch);
                     }
                 }
+                entry.bump_meta_rev();
                 entry.armed_invalidation_epoch = None;
                 if let Ok(reg) = usize::try_from(hot.page.get() >> 9) {
                     entry.region_epochs.invalidate_regions(&[reg]);
@@ -962,7 +1521,12 @@ impl SsboContentCache {
                 need_rebuild_regions = true;
             }
             entry.patch_host_bytes(&patches);
-            entry.hot_checked_submit_seq = cur_submit_seq;
+            if need_rebuild_regions {
+                entry.recompute_hot_va_bounds();
+            }
+            if entry.all_hot_checked_for(cur_submit_seq) && unchecked.is_empty() {
+                entry.hot_checked_submit_seq = cur_submit_seq;
+            }
             if need_rebuild_regions {
                 let _ = capture_hot_page_region_epochs(
                     &entry.hot_pages,
@@ -976,6 +1540,7 @@ impl SsboContentCache {
                 }
                 entry.hot_global_write_epoch = u64::MAX;
                 entry.hot_non_inline_write_epoch = u64::MAX;
+                entry.hot_checked_submit_seq = 0;
             }
         }
         if need_rebuild_regions {
@@ -989,10 +1554,34 @@ impl SsboContentCache {
             });
         }
     }
+    /// Returns `true` if any cached resident SSBO window overlaps `[va, va + len)`.
+    #[inline]
+    pub(super) fn overlaps_any_va(&self, va: u64, len: u64) -> bool {
+        if len == 0 || self.entries.is_empty() {
+            return false;
+        }
+        let end = va.saturating_add(len);
+        self.entries
+            .range(..end)
+            .rev()
+            .take(16)
+            .any(|(&base, entry)| {
+                let entry_end = base.saturating_add(u64::try_from(entry.byte_len).unwrap_or(0));
+                entry_end > va
+            })
+    }
+
+    #[inline]
+    pub(super) fn contains_content_id(&self, entry_base: u64, content_id: u64) -> bool {
+        self.entries
+            .get(&entry_base)
+            .is_some_and(|e| e.content_id == content_id)
+    }
+
     /// Hands the CPU writes over a dirty window to its GPU buffer and to the host copy that the
     /// window at `entry_base` may keep.
-    fn flush_pending_cpu_overlays_for(&mut self, entry_base: u64, content_id: u64) {
-        if !self.dirty_ssbos.has_pending_overlays() {
+    pub(super) fn flush_pending_cpu_overlays_for(&mut self, entry_base: u64, content_id: u64) {
+        if !self.dirty_ssbos.has_pending_overlays_for(content_id) {
             return;
         }
         if let Some((patch_seq, patches)) = self.dirty_ssbos.take_overlays_for(content_id) {
@@ -1021,6 +1610,9 @@ impl SsboContentCache {
 
     pub(crate) fn take_pending_updates(&mut self) -> Vec<ResidentSsboUpdate> {
         self.command_seq = self.seq;
+        if self.pending_updates.is_empty() && self.retired.is_empty() {
+            return Vec::new();
+        }
         let updates = std::mem::take(&mut self.pending_updates);
         self.pending_updates.extend(
             self.retired
@@ -1044,7 +1636,9 @@ impl SsboContentCache {
         let Some(old) = self.entries.remove(&base) else {
             return false;
         };
-        self.invalidate_mru_base(base);
+        self.phys_index
+            .remove_ranges(base, &old.phys_ranges_cached, old.phys_index_wide);
+        self.invalidate_lookup();
         let len = u64::try_from(old.byte_len).unwrap_or(u64::MAX);
         if old.gpu_dirty {
             self.owing.push((old.content_id, len));
@@ -1067,6 +1661,73 @@ impl SsboContentCache {
         host_cached
     }
 
+    /// Plans the window for a binding that none of the cached ones can serve.
+    fn plan_window(
+        &self,
+        aligned_base: u64,
+        reach: BindingReach,
+        min_offset_align: u64,
+        need_host_cached: bool,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<NewWindow, GpuExecError> {
+        let min_bytes = reach.needed;
+        let min_aligned = (min_bytes.saturating_add(3)) & !3;
+        let wanted = reach.wanted();
+        // Align the cached window base downward (up to 4 MiB, bounded so at least half the 16 MiB
+        // window remains past `aligned_base`) so dynamic ring/pool offsets in any order share one
+        // backing `VkBuffer` and incremental 4 KiB page tracker instead of cloning 16 MiB windows.
+        let base = probe_ssbo_aligned_start(
+            aligned_base,
+            min_aligned,
+            wanted,
+            min_offset_align,
+            dirty_surfaces,
+            bus,
+        );
+        // So has a shorter window that starts there and is replaced.
+        let host_cached = need_host_cached
+            || (self.entries.get(&base)).is_some_and(|replaced| replaced.host_cached);
+        let prefix = aligned_base.saturating_sub(base);
+        let min_bytes = min_bytes.saturating_add(prefix);
+        let wanted = wanted.saturating_add(prefix);
+        // Discover the mapped extent without copying guest bytes when the bus exposes GMMU ranges,
+        // then snapshot epochs/stamps before the single `bus.read_gpu` (`[D3]`).
+        let Some((len, end)) =
+            probe_contiguous_mapped_len(base, min_bytes, wanted, dirty_surfaces, bus)?
+        else {
+            let (bytes, cap_hit) = probe_contiguous_mapped_ssbo_fallback(base, min_bytes, bus)?;
+            return Ok(NewWindow {
+                base,
+                len: u64::try_from(bytes.len())
+                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?,
+                end: WindowEnd::at_cap(cap_hit),
+                host_cached,
+                joined: None,
+                bytes: Some(bytes),
+            });
+        };
+        let joined = self.plan_join(
+            (base, len),
+            host_cached,
+            min_offset_align,
+            dirty_surfaces,
+            bus,
+        );
+        let (base, len, end, host_cached) =
+            joined.as_ref().map_or((base, len, end, host_cached), |j| {
+                (j.base, j.len, j.end, j.host_cached)
+            });
+        Ok(NewWindow {
+            base,
+            len,
+            end,
+            host_cached,
+            joined,
+            bytes: None,
+        })
+    }
+
     /// Plans one window over `[base, base + len)` and every cached window that overlaps it.
     ///
     /// Two buffers over the same guest bytes disagree as soon as a shader writes one of them, and
@@ -1074,7 +1735,7 @@ impl SsboContentCache {
     /// read never disagree, so they are left alone.
     fn plan_join(
         &self,
-        (base, len, cap_hit): (u64, u64, bool),
+        (base, len): (u64, u64),
         writable: bool,
         min_offset_align: u64,
         dirty_surfaces: Option<&DirtySurfaceIndex>,
@@ -1083,7 +1744,6 @@ impl SsboContentCache {
         let align = min_offset_align.max(16);
         let mut start = base;
         let mut end = base.checked_add(len)?;
-        let mut cap_hit = cap_hit;
         let mut host_cached = writable;
         let mut members: Vec<u64> = Vec::new();
         loop {
@@ -1099,9 +1759,6 @@ impl SsboContentCache {
                     || new_end.saturating_sub(new_start) > SSBO_MAX_JOINED_BYTES
                 {
                     continue;
-                }
-                if other_end >= end {
-                    cap_hit = entry.cap_hit;
                 }
                 host_cached |= entry.host_cached;
                 members.push(other);
@@ -1125,7 +1782,7 @@ impl SsboContentCache {
         Some(JoinedWindow {
             base: start,
             len,
-            cap_hit,
+            end: WindowEnd::of_joined(len, end, dirty_surfaces, bus),
             host_cached,
             members,
         })
@@ -1145,11 +1802,57 @@ impl SsboContentCache {
     }
 
     /// The length of the window at `entry_base`, unless another one has taken its place.
+    #[cfg(test)]
     pub(super) fn window_len(&self, entry_base: u64, content_id: u64) -> Option<u64> {
         let entry = self.entries.get(&entry_base)?;
         (entry.content_id == content_id)
             .then(|| u64::try_from(entry.byte_len).ok())
             .flatten()
+    }
+
+    /// Single-lookup helper for `register_written_range`: validates the cached window, clamps
+    /// `[start, end)` to `entry_len`, optionally marks `gpu_dirty = true` when already tracked
+    /// locally, and returns a cached `Arc<WrittenBufferMeta>` only when `meta_rev` changed (or
+    /// when `local_published_rev` is `None`).
+    #[inline]
+    pub(super) fn lookup_for_written_register(
+        &mut self,
+        entry_base: u64,
+        content_id: u64,
+        start: u64,
+        end: u64,
+        local_published_rev: Option<u64>,
+        mark_dirty: bool,
+    ) -> Option<(
+        u64,
+        (u64, u64),
+        Option<Arc<super::dirty_records::WrittenBufferMeta>>,
+    )> {
+        let entry = self.window_of(entry_base, content_id)?;
+        let entry_len = u64::try_from(entry.byte_len).ok()?;
+        let exact = (start.min(entry_len), end.min(entry_len));
+        if exact.0 >= exact.1 {
+            return None;
+        }
+        if mark_dirty {
+            entry.gpu_dirty = true;
+        }
+        let need_meta = match local_published_rev {
+            Some(pub_rev) => entry.meta_rev != 0 && entry.meta_rev != pub_rev,
+            None => true,
+        };
+        let meta = need_meta.then(|| entry.written_buffer_meta());
+        Some((entry_len, exact, meta))
+    }
+
+    /// Publishes a read-only metadata snapshot for `WrittenBuffers` (`DirtySsboRecord::written_meta`).
+    pub(super) fn written_buffer_meta(
+        &mut self,
+        entry_base: u64,
+        content_id: u64,
+    ) -> Option<Arc<super::dirty_records::WrittenBufferMeta>> {
+        self.window_of(entry_base, content_id)
+            .map(SsboContentEntry::written_buffer_meta)
     }
 
     /// The card has bytes of the window that memory lacks. They are registered by now: only their
@@ -1158,6 +1861,95 @@ impl SsboContentCache {
         if let Some(entry) = self.window_of(entry_base, content_id) {
             entry.gpu_dirty = true;
         }
+    }
+
+    /// Records whole-page physical ranges that this window itself just marked as GPU-produced
+    /// (`pre_armed -> post_armed`), avoiding self-invalidation on the next RO lookup when no
+    /// concurrent armed invalidation intervened. Returns `true` when `armed_invalidation_epoch`
+    /// changed and `DirtySsboRecord::written_meta` needs refreshing.
+    pub(super) fn note_self_producer_marked(
+        &mut self,
+        entry_base: u64,
+        content_id: u64,
+        new_phys: &[(u64, u64)],
+        pre_armed: u64,
+        post_armed: u64,
+        bus: &dyn GpuMemoryBus,
+    ) -> bool {
+        const MAX_SELF_MARK_PAGES: usize = 4096;
+        let Some(entry) = self.window_of(entry_base, content_id) else {
+            return false;
+        };
+        if new_phys.is_empty() {
+            return false;
+        }
+        let mut total_pages = 0_usize;
+        for &(pa, len) in new_phys {
+            if len == 0 || (pa & 0xFFF) != 0 || (len & 0xFFF) != 0 {
+                return false;
+            }
+            let pages_u64 = len >> 12;
+            let Ok(pages) = usize::try_from(pages_u64) else {
+                return false;
+            };
+            total_pages = total_pages.saturating_add(pages);
+            if total_pages > MAX_SELF_MARK_PAGES {
+                return false;
+            }
+            let mut cur_pa = pa;
+            let end_pa = pa.saturating_add(len);
+            while cur_pa < end_pa {
+                if entry.is_hot_page(PageIndex::new(cur_pa >> 12)) {
+                    return false;
+                }
+                cur_pa = cur_pa.saturating_add(0x1000);
+            }
+        }
+        let mut capped = false;
+        let mut affected_regs: Vec<usize> = Vec::new();
+        for &(pa, len) in new_phys {
+            let mut cur_pa = pa;
+            let end_pa = pa.saturating_add(len);
+            while cur_pa < end_pa {
+                let pg = PageIndex::new(cur_pa >> 12);
+                if !entry.gpu_written_pages.contains(&pg) {
+                    if entry.gpu_written_pages.len() >= MAX_SELF_MARK_PAGES {
+                        capped = true;
+                        break;
+                    }
+                    entry.gpu_written_pages.insert(pg);
+                }
+                if let Ok(reg) = usize::try_from(cur_pa >> viberden_types::REGION_WRITE_EPOCH_SHIFT)
+                    && !affected_regs.contains(&reg)
+                {
+                    affected_regs.push(reg);
+                }
+                cur_pa = cur_pa.saturating_add(0x1000);
+            }
+            if capped {
+                break;
+            }
+        }
+        if capped {
+            return false;
+        }
+        if entry.armed_invalidation_epoch == Some(pre_armed) {
+            let prev = entry.armed_invalidation_epoch;
+            let updated = entry.region_epochs.update_regions(bus, &affected_regs);
+            let cur_armed = bus.armed_invalidation_epoch();
+            let cur_begun = bus.begun_armed_invalidation_epoch();
+            if updated && cur_armed == Some(post_armed) && cur_begun == Some(post_armed) {
+                entry.armed_invalidation_epoch = Some(post_armed);
+            } else {
+                entry.region_epochs.expire_regions(&affected_regs);
+                entry.armed_invalidation_epoch = None;
+            }
+            if entry.armed_invalidation_epoch != prev {
+                entry.bump_meta_header_rev();
+                return true;
+            }
+        }
+        false
     }
 
     /// The window at `entry_base`, unless another one has taken its place.
@@ -1169,7 +1961,9 @@ impl SsboContentCache {
         if let Some(entry) = self.window_of(entry_base, content_id) {
             entry.gpu_dirty = false;
             entry.region_epochs = ArmedRegionEpochs::NONE;
-            entry.armed_invalidation_epoch = None;
+            if entry.armed_invalidation_epoch.take().is_some() {
+                entry.bump_meta_header_rev();
+            }
         }
         self.release_landed(content_id);
     }
@@ -1280,6 +2074,12 @@ impl SsboContentCache {
         {
             dirty_pages.retain(|p| !entry.is_hot_page(*p));
         }
+        if !dirty_pages.is_empty()
+            && let Some(entry) = self.entries.get(&entry_base)
+            && !entry.gpu_written_pages.is_empty()
+        {
+            dirty_pages.retain(|p| !entry.gpu_written_pages.contains(p));
+        }
         if let Some(entry) = self.entries.get_mut(&entry_base)
             && !entry.phys_runs_by_pa.is_empty()
         {
@@ -1336,19 +2136,27 @@ impl SsboContentCache {
                     is_whole &= beside == [(bytes.start, bytes.end)];
                     spans.extend(beside);
                 }
-                if allow_hot && is_whole {
-                    let strike = entry.rearm_strikes.entry(page).or_insert(0);
-                    *strike = strike.saturating_add(1);
-                    if *strike >= SSBO_HOT_PAGE_STRIKE_THRESHOLD
-                        && hot_count < SSBO_MAX_HOT_PAGES_PER_ENTRY
-                        && spans.len() == first_span_idx.saturating_add(1)
-                        && let Some(&(s, e)) = spans.get(first_span_idx)
-                        && e > s
-                        && e.saturating_sub(s) <= 4096
-                    {
-                        spans.pop();
-                        promote_pages.push((page, entry.phys_of(s), s, e));
-                        hot_count = hot_count.saturating_add(1);
+                if !is_whole && spans.len() == first_span_idx {
+                    if entry.gpu_written_pages.len() < 4096 {
+                        entry.gpu_written_pages.insert(page);
+                    }
+                } else if allow_hot && is_whole {
+                    if let Some(pos) = entry.recently_landed_pages.iter().position(|&p| p == page) {
+                        entry.recently_landed_pages.swap_remove(pos);
+                    } else {
+                        let strike = entry.rearm_strikes.entry(page).or_insert(0);
+                        *strike = strike.saturating_add(1);
+                        if *strike >= SSBO_HOT_PAGE_STRIKE_THRESHOLD
+                            && hot_count < SSBO_MAX_HOT_PAGES_PER_ENTRY
+                            && spans.len() == first_span_idx.saturating_add(1)
+                            && let Some(&(s, e)) = spans.get(first_span_idx)
+                            && e > s
+                            && e.saturating_sub(s) <= 4096
+                        {
+                            spans.pop();
+                            promote_pages.push((page, entry.phys_of(s), s, e));
+                            hot_count = hot_count.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -1435,6 +2243,8 @@ impl SsboContentCache {
                             len: len_u,
                             shadow: buf.into_boxed_slice(),
                             clean_submits: 0,
+                            last_clean_submit_seq: 0,
+                            checked_submit_seq: 0,
                         },
                     );
                     promoted_bloom_pages.push(pg);
@@ -1456,6 +2266,7 @@ impl SsboContentCache {
             entry
                 .left_out
                 .forget(&self.scratch_dirty_pages, &entry.phys_runs_by_pa);
+            entry.bump_meta_rev();
             entry.patch_host_bytes(&patches);
             // From before the search, too.
             entry.armed_invalidation_epoch = cur_armed;
@@ -1495,13 +2306,14 @@ impl SsboContentCache {
         let rel_end = rel_off.checked_add(len)?;
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
+        let asked = usize::try_from(rel_off).ok()?..usize::try_from(rel_end).ok()?;
         {
             let entry = self.entries.get_mut(&entry_base)?;
             let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(0);
             if entry.content_id != content_id || rel_end > entry_len_u64 {
                 return None;
             }
-            let (cur_gmmu_opt, cur_host) = if entry.cap_hit {
+            let (cur_gmmu_opt, cur_host) = if entry.end.is_cap() {
                 effective_mapping_epochs(bus)
             } else {
                 (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
@@ -1514,12 +2326,11 @@ impl SsboContentCache {
                         ByteLen::new(entry_len_u64),
                         &entry.page_stamps,
                     )
-                    || (!entry.cap_hit
-                        && ssbo_tail_extended(
-                            entry_base.saturating_add(entry_len_u64),
-                            dirty_surfaces,
-                            bus,
-                        ))
+                    || !entry.end.still_ends(
+                        entry_base.saturating_add(entry_len_u64),
+                        dirty_surfaces,
+                        bus,
+                    )
                 {
                     return None;
                 }
@@ -1528,13 +2339,15 @@ impl SsboContentCache {
                 entry.phys_runs_by_pa.clear();
             }
             if fully_covered_by_dirty {
+                if entry.left_out.overlaps(&asked) {
+                    return None;
+                }
                 entry.last_used = seq;
                 let cid = entry.content_id;
                 self.flush_pending_cpu_overlays_for(entry_base, cid);
                 return Some((cid, rel_off));
             }
         }
-        let asked = usize::try_from(rel_off).ok()?..usize::try_from(rel_end).ok()?;
         if !self.refresh_gpu_dirty_clean_pages(entry_base, &asked, dirty_surfaces, bus) {
             return None;
         }
@@ -1556,25 +2369,47 @@ impl SsboContentCache {
         if !self.dirty_ssbos.has_pending_syncs() {
             return;
         }
-        for (entry_base, content_id, landed_regions) in self.dirty_ssbos.take_host_syncs() {
+        for (entry_base, content_id, landed_regions, landed_pages) in
+            self.dirty_ssbos.take_host_syncs()
+        {
             let owes = self.dirty_ssbos.owes_memory(content_id);
             if let Some(entry) = self.window_of(entry_base, content_id) {
                 entry.gpu_dirty &= owes;
+                if !entry.gpu_dirty || landed_pages.is_empty() {
+                    entry.gpu_written_pages.clear();
+                } else {
+                    for &pg in &landed_pages {
+                        entry.gpu_written_pages.remove(&pg);
+                    }
+                }
+                entry.last_validated_fast = (0, None, None, None, None, 0, 0);
                 if landed_regions.is_empty() {
                     entry.region_epochs = ArmedRegionEpochs::NONE;
                 } else {
                     entry.region_epochs.invalidate_regions(&landed_regions);
                 }
                 entry.armed_invalidation_epoch = None;
+                for &pg in &landed_pages {
+                    if entry.recently_landed_pages.len() >= 512 {
+                        break;
+                    }
+                    if !entry.recently_landed_pages.contains(&pg) {
+                        entry.recently_landed_pages.push(pg);
+                    }
+                }
                 if !entry.hot_pages.is_empty()
-                    && (landed_regions.is_empty()
-                        || entry.hot_region_epochs.is_empty()
+                    && (landed_pages.is_empty()
                         || entry
-                            .hot_region_epochs
+                            .hot_pages
                             .iter()
-                            .any(|&(r, _)| landed_regions.contains(&r)))
+                            .any(|h| landed_pages.contains(&h.page)))
                 {
                     entry.hot_checked_submit_seq = 0;
+                    entry.hot_regions_submit_seq = 0;
+                    entry.hot_surfaces_checked_submit_seq = 0;
+                    for h in &mut entry.hot_pages {
+                        h.checked_submit_seq = 0;
+                    }
                 }
             }
             self.release_landed(content_id);
@@ -1600,9 +2435,16 @@ impl SsboContentCache {
             return Ok(());
         };
         entry.gpu_dirty = false;
+        entry.gpu_written_pages.clear();
         entry.region_epochs = ArmedRegionEpochs::NONE;
         entry.armed_invalidation_epoch = None;
         entry.hot_checked_submit_seq = 0;
+        entry.hot_regions_submit_seq = 0;
+        entry.hot_surfaces_checked_submit_seq = 0;
+        for h in &mut entry.hot_pages {
+            h.checked_submit_seq = 0;
+        }
+        entry.last_validated_fast = (0, None, None, None, None, 0, 0);
         if spans.is_empty() {
             return Ok(());
         }
@@ -1628,71 +2470,35 @@ impl SsboContentCache {
         &mut self,
         aligned_base: u64,
         min_aligned: u64,
+        wanted: u64,
         min_offset_align: u64,
     ) -> Option<u64> {
         let align = min_offset_align.max(16);
-        let mut mru_hit: Option<(usize, u64)> = None;
-        for (i, &(entry_base, entry_len, cap_hit)) in self.mru_entries.iter().enumerate() {
-            if entry_len == 0 || aligned_base < entry_base {
-                continue;
-            }
-            let rel_off = aligned_base.saturating_sub(entry_base);
-            if !rel_off.is_multiple_of(align) {
-                continue;
-            }
-            let Some(avail) = entry_len.checked_sub(rel_off) else {
-                continue;
-            };
-            if avail < min_aligned {
-                continue;
-            }
-            if cap_hit
-                && entry_len >= MAX_SSBO_BIND_RANGE
-                && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2)
-            {
-                continue;
-            }
-            mru_hit = Some((i, entry_base));
-            break;
+        let matches =
+            |window| covering_entry_matches(window, aligned_base, min_aligned, wanted, align);
+        if matches(self.last_entry) {
+            return Some(self.last_entry.0);
         }
-        if let Some((i, entry_base)) = mru_hit {
-            if i > 0
-                && let Some(prefix) = self.mru_entries.get_mut(..=i)
-            {
-                prefix.rotate_right(1);
-            }
-            return Some(entry_base);
+        let idx = lookup_cache_idx(aligned_base);
+        if let Some(&(cb, cl, cend, cgen)) = self.lookup_cache.get(idx)
+            && cgen == self.lookup_clear_gen
+            && matches((cb, cl, cend))
+        {
+            self.last_entry = (cb, cl, cend);
+            return Some(cb);
         }
-        let mut found: Option<(u64, u64, bool)> = None;
+        let mut found: Option<(u64, u64, WindowEnd)> = None;
         for (&entry_base, entry) in self.entries.range(..=aligned_base).rev().take(16) {
-            let rel_off = aligned_base.saturating_sub(entry_base);
-            if !rel_off.is_multiple_of(align) {
-                continue;
-            }
             let entry_len = u64::try_from(entry.byte_len).unwrap_or(0);
-            let Some(avail) = entry_len.checked_sub(rel_off) else {
-                continue;
-            };
-            if avail < min_aligned {
-                continue;
+            let window = (entry_base, entry_len, entry.end);
+            if matches(window) {
+                found = Some(window);
+                break;
             }
-            // When the cached window hit the 16 MiB cap (mapping continues past the window),
-            // require at least half the cap to remain after `aligned_base` so dynamic indexing
-            // near the tail is never truncated.
-            if entry.cap_hit
-                && entry_len >= MAX_SSBO_BIND_RANGE
-                && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2)
-            {
-                continue;
-            }
-            found = Some((entry_base, entry_len, entry.cap_hit));
-            break;
         }
-        if let Some((entry_base, entry_len, cap_hit)) = found {
-            self.promote_mru(entry_base, entry_len, cap_hit);
-            return Some(entry_base);
-        }
-        None
+        let window = found?;
+        self.record_lookup(aligned_base, window);
+        Some(window.0)
     }
 
     /// Looks up a live GPU-dirty resident SSBO covering `[gpu_va, gpu_va + len)` so a pure-UBO
@@ -1709,7 +2515,7 @@ impl SsboContentCache {
             return None;
         }
         let min_aligned = (len.saturating_add(3)) & !3;
-        let entry_base = self.find_covering_entry_base(gpu_va, min_aligned, 4)?;
+        let entry_base = self.find_covering_entry_base(gpu_va, min_aligned, min_aligned, 4)?;
         let entry = self.entries.get_mut(&entry_base)?;
         if !entry.gpu_dirty {
             return None;
@@ -1721,23 +2527,50 @@ impl SsboContentCache {
         }
         let base = GpuVAddr::new(entry_base);
         let full_len = ByteLen::new(entry_len_u64);
-        let (cur_gmmu_opt, cur_host) = if entry.cap_hit {
+        let ep = bus.bus_epoch_snapshot(false);
+        let (cur_gmmu_opt, cur_host) = if entry.end.is_cap() {
             effective_mapping_epochs(bus)
         } else {
-            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+            (ep.gmmu_raw, ep.host_raw)
         };
-        let mut same_gmmu = cur_gmmu_opt == Some(entry.gmmu_mapping_gen);
-        let mut same_host = cur_host == entry.host_mapping_epoch;
+        let end = usize::try_from(rel_off.saturating_add(len)).ok()?;
+        let asked = usize::try_from(rel_off).ok()?..end;
+        let same_gmmu = cur_gmmu_opt == Some(entry.gmmu_mapping_gen);
+        let same_host = cur_host == entry.host_mapping_epoch;
+        // O(1) fast path when mappings match, the RO-armed epoch is untouched, no hot pages need
+        // re-probing, and no requested bytes were left out.
+        if same_gmmu
+            && same_host
+            && entry.hot_pages.is_empty()
+            && !entry.page_stamps.is_empty()
+            && ep.armed.is_some()
+            && entry.armed_invalidation_epoch == ep.armed
+            && !entry.left_out.overlaps(&asked)
+        {
+            self.seq = self.seq.saturating_add(1);
+            entry.last_used = self.seq;
+            let cid = entry.content_id;
+            self.hits = self.hits.saturating_add(1);
+            if self
+                .dirty_ssbos
+                .has_pending_overlays
+                .load(Ordering::Acquire)
+            {
+                self.flush_pending_cpu_overlays_for(entry_base, cid);
+            }
+            return Some((cid, rel_off));
+        }
+        let mut same_gmmu = same_gmmu;
+        let mut same_host = same_host;
         if (!same_gmmu || !same_host)
             && let Some(cur_gmmu) = cur_gmmu_opt
             && !entry.page_stamps.is_empty()
             && bus.validate_gpu_page_mapping(base, full_len, &entry.page_stamps)
-            && (entry.cap_hit
-                || !ssbo_tail_extended(
-                    entry_base.saturating_add(entry_len_u64),
-                    dirty_surfaces,
-                    bus,
-                ))
+            && entry.end.still_ends(
+                entry_base.saturating_add(entry_len_u64),
+                dirty_surfaces,
+                bus,
+            )
         {
             entry.gmmu_mapping_gen = cur_gmmu;
             entry.host_mapping_epoch = cur_host;
@@ -1748,8 +2581,6 @@ impl SsboContentCache {
         if !same_gmmu || !same_host {
             return None;
         }
-        let end = usize::try_from(rel_off.saturating_add(len)).ok()?;
-        let asked = usize::try_from(rel_off).ok()?..end;
         if !self.refresh_gpu_dirty_clean_pages(entry_base, &asked, dirty_surfaces, bus) {
             return None;
         }
@@ -1779,11 +2610,39 @@ impl SsboContentCache {
         perf: Option<&Vk3dPerfAtomics>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(SsboBytes, bool), GpuExecError> {
+        self.get_or_probe_for_access_with_epochs(
+            aligned_base,
+            reach,
+            min_offset_align,
+            need_host_cached,
+            None,
+            dirty_surfaces,
+            perf,
+            bus,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "range-shared SSBO cache lookup needs alignment, access mode, optional pre-captured epochs, dirty-surface guard, perf atomics, and memory bus"
+    )]
+    pub(crate) fn get_or_probe_for_access_with_epochs(
+        &mut self,
+        aligned_base: u64,
+        reach: BindingReach,
+        min_offset_align: u64,
+        need_host_cached: bool,
+        epochs: Option<SsboEpochSnapshot>,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        perf: Option<&Vk3dPerfAtomics>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(SsboBytes, bool), GpuExecError> {
         let (mut bytes, cap_hit) = self.get_or_probe_window(
             aligned_base,
             reach,
             min_offset_align,
             need_host_cached,
+            epochs,
             dirty_surfaces,
             perf,
             bus,
@@ -1809,17 +2668,23 @@ impl SsboContentCache {
         reach: BindingReach,
         min_offset_align: u64,
         need_host_cached: bool,
+        epochs: Option<SsboEpochSnapshot>,
         dirty_surfaces: Option<&DirtySurfaceIndex>,
         perf: Option<&Vk3dPerfAtomics>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(SsboBytes, bool), GpuExecError> {
         let min_bytes = reach.needed;
-        self.sync_landed_ssbos(bus);
+        if epochs.is_none() {
+            self.sync_landed_ssbos(bus);
+        }
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
         let retain_host_bytes = self.retain_host_bytes;
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
-        let covering = self.find_covering_entry_base(aligned_base, min_aligned, min_offset_align);
+        let mut miss_reason: u8 = 0;
+        let wanted = reach.wanted();
+        let covering =
+            self.find_covering_entry_base(aligned_base, min_aligned, wanted, min_offset_align);
         if let Some(entry_base) = covering
             && let Some(entry) = self.entries.get_mut(&entry_base)
         {
@@ -1829,23 +2694,111 @@ impl SsboContentCache {
             let base = GpuVAddr::new(entry_base);
             let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(u64::MAX);
             let len = ByteLen::new(entry_len_u64);
-            let (cur_gmmu_opt, cur_host) = if entry.cap_hit {
-                effective_mapping_epochs(bus)
+            let (
+                cur_gmmu_opt,
+                cur_host,
+                cur_armed_fast,
+                cur_global_fast,
+                cur_non_inline_fast,
+                cur_dirty_ssbo_land_gen,
+                maybe_overlays,
+            ) = if let Some(ep) = epochs {
+                let (g, h) = if entry.end.is_cap() {
+                    effective_mapping_epochs(bus)
+                } else {
+                    (ep.gmmu_raw, ep.host_raw)
+                };
+                (
+                    g,
+                    h,
+                    ep.armed,
+                    ep.global,
+                    ep.non_inline,
+                    ep.dirty_ssbo_land_gen,
+                    ep.has_pending_overlays,
+                )
             } else {
-                (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+                let (g, h) = if entry.end.is_cap() {
+                    effective_mapping_epochs(bus)
+                } else {
+                    (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+                };
+                let armed_ep = bus.armed_invalidation_epoch();
+                let g_ep = bus.global_write_epoch();
+                (
+                    g,
+                    h,
+                    armed_ep,
+                    g_ep,
+                    None,
+                    self.dirty_ssbos.land_gen(),
+                    self.dirty_ssbos
+                        .has_pending_overlays
+                        .load(Ordering::Acquire),
+                )
             };
+            let cur_hot_epoch_fast = cur_non_inline_fast.or(cur_global_fast);
+            // RO-armed zero-hot-page fast hit: independent of `submit_seq`, `global_write_epoch`,
+            // and unrelated `dirty_ssbos` span additions. Any write to a watched page (CPU store
+            // or GPU producer write through another window) bumps `armed_invalidation_epoch`,
+            // while overlays and async landings are guarded directly below.
+            if entry.hot_pages.is_empty()
+                && !entry.page_stamps.is_empty()
+                && cur_armed_fast.is_some()
+                && entry.armed_invalidation_epoch == cur_armed_fast
+                && cur_gmmu_opt == Some(entry.gmmu_mapping_gen)
+                && cur_host == entry.host_mapping_epoch
+                && !entry.left_out.overlaps(&asked)
+                && (!need_host_cached || entry.host_cached)
+                && !self.dirty_ssbos.has_pending_syncs()
+                && (!maybe_overlays || !self.dirty_ssbos.has_pending_overlays_for(entry.content_id))
+            {
+                entry.last_used = seq;
+                self.hits = self.hits.saturating_add(1);
+                if let Some(p) = perf {
+                    bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
+                }
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.end.is_cap()));
+            }
+            let hot_checked_this_submit =
+                entry.hot_pages.is_empty() || entry.hot_checked_submit_seq == self.submit_seq;
+            let can_use_fast_stamp = cur_gmmu_opt.is_some()
+                && cur_hot_epoch_fast.is_some()
+                && hot_checked_this_submit
+                && (!entry.page_stamps.is_empty() || cur_armed_fast.is_none());
+            let fast_stamp = (
+                self.submit_seq,
+                cur_gmmu_opt,
+                cur_host,
+                cur_armed_fast,
+                cur_hot_epoch_fast,
+                cur_dirty_ssbo_land_gen,
+                self.hot_inline_hit_gen,
+            );
+            if can_use_fast_stamp
+                && entry.last_validated_fast == fast_stamp
+                && !entry.left_out.overlaps(&asked)
+                && (!need_host_cached || entry.host_cached)
+                && (!maybe_overlays || !self.dirty_ssbos.has_pending_overlays_for(entry.content_id))
+            {
+                entry.last_used = seq;
+                self.hits = self.hits.saturating_add(1);
+                if let Some(p) = perf {
+                    bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
+                }
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.end.is_cap()));
+            }
             let mut same_gmmu = cur_gmmu_opt == Some(entry.gmmu_mapping_gen);
             let mut same_host = cur_host == entry.host_mapping_epoch;
             if (!same_gmmu || !same_host)
                 && let Some(cur_gmmu) = cur_gmmu_opt
                 && !entry.page_stamps.is_empty()
                 && bus.validate_gpu_page_mapping(base, len, &entry.page_stamps)
-                && (entry.cap_hit
-                    || !ssbo_tail_extended(
-                        entry_base.saturating_add(entry_len_u64),
-                        dirty_surfaces,
-                        bus,
-                    ))
+                && entry.end.still_ends(
+                    entry_base.saturating_add(entry_len_u64),
+                    dirty_surfaces,
+                    bus,
+                )
             {
                 // Unrelated global GMMU/host mapping change did not affect this SSBO's backing
                 // physical pages or tail boundary: keep the resident VkBuffer and epochs alive.
@@ -1855,12 +2808,23 @@ impl SsboContentCache {
                 same_gmmu = true;
                 same_host = true;
             }
+            miss_reason = if !same_gmmu || !same_host {
+                1
+            } else if !entry.page_stamps.is_empty() {
+                2
+            } else {
+                3
+            };
             if entry.gpu_dirty && same_gmmu && same_host {
                 // Inline O(1) fast path: keep the borrowed `&mut SsboContentEntry` alive and
                 // avoid 4 extra BTreeMap lookups when clean pages, hot pages, and CPU overlays
                 // are all already synchronized.
                 let has_all = !entry.left_out.overlaps(&asked);
-                let cur_armed = bus.armed_invalidation_epoch();
+                let cur_armed = if epochs.is_some() {
+                    cur_armed_fast
+                } else {
+                    bus.armed_invalidation_epoch()
+                };
                 let armed_clean = entry.armed_invalidation_epoch.is_some()
                     && cur_armed == entry.armed_invalidation_epoch;
                 let clean_ok = has_all
@@ -1870,26 +2834,62 @@ impl SsboContentCache {
                     if !armed_clean && cur_armed.is_some() && !entry.page_stamps.is_empty() {
                         entry.armed_invalidation_epoch = cur_armed;
                     }
-                    let hot_ok = entry.hot_pages.is_empty() || {
-                        let cur_global = bus.global_write_epoch();
-                        (entry.hot_checked_submit_seq == self.submit_seq
-                            && cur_global == Some(entry.hot_global_write_epoch))
+                    let need_surf_hot = dirty_surfaces.is_some()
+                        && !entry.hot_pages.is_empty()
+                        && entry.hot_surfaces_checked_submit_seq != self.submit_seq;
+                    let hot_ok = (!need_surf_hot && !entry.hot_overlaps(&asked)) || {
+                        let hot_global = if epochs.is_some() {
+                            cur_global_fast
+                        } else {
+                            bus.global_write_epoch()
+                        };
+                        let hot_ni = epochs.is_some().then_some(cur_non_inline_fast).flatten();
+                        let hot_fast_match = entry.hot_checked_submit_seq == self.submit_seq
+                            && entry.hot_inline_hit_gen == self.hot_inline_hit_gen
+                            && hot_ni.map_or_else(
+                                || hot_global == Some(entry.hot_global_write_epoch),
+                                |ni| entry.hot_non_inline_write_epoch == ni,
+                            );
+                        hot_fast_match
                             || entry.hot_pages_are_as_checked(
                                 self.submit_seq,
-                                cur_global,
+                                hot_global,
+                                hot_ni,
                                 self.hot_inline_hit_gen,
                                 bus,
                             )
                     };
-                    if hot_ok && !self.dirty_ssbos.has_pending_overlays() {
+                    if hot_ok {
+                        let cid = entry.content_id;
                         entry.last_used = seq;
-                        let sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                        let cap = entry.cap_hit;
+                        let cap = entry.end.is_cap();
                         self.hits = self.hits.saturating_add(1);
                         if let Some(p) = perf {
-                            p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                            bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                         }
-                        return Ok((sb, cap));
+                        if !maybe_overlays || !self.dirty_ssbos.has_pending_overlays_for(cid) {
+                            let hot_epoch_matches = cur_non_inline_fast.map_or(
+                                Some(entry.hot_global_write_epoch) == cur_global_fast,
+                                |ni| entry.hot_non_inline_write_epoch == ni,
+                            );
+                            if cur_gmmu_opt.is_some()
+                                && cur_hot_epoch_fast.is_some()
+                                && (entry.hot_pages.is_empty()
+                                    || (entry.hot_checked_submit_seq == self.submit_seq
+                                        && entry.hot_inline_hit_gen == self.hot_inline_hit_gen
+                                        && hot_epoch_matches))
+                                && (!entry.page_stamps.is_empty() || cur_armed_fast.is_none())
+                            {
+                                entry.last_validated_fast = fast_stamp;
+                            }
+                            return Ok((entry.to_ssbo_bytes(rel_off, avail_len), cap));
+                        }
+                        self.flush_pending_cpu_overlays_for(entry_base, cid);
+                        let entry = self
+                            .entries
+                            .get(&entry_base)
+                            .ok_or(GpuExecError::InvalidSurface("ssbo_gpu_dirty_missing"))?;
+                        return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.end.is_cap()));
                     }
                 }
                 // Latest GPU-written bytes live on the GPU from a deferred compute write:
@@ -1898,6 +2898,9 @@ impl SsboContentCache {
                 let cid = entry.content_id;
                 entry.last_used = seq;
                 if !self.refresh_gpu_dirty_clean_pages(entry_base, &asked, dirty_surfaces, bus) {
+                    if let Some(p) = perf {
+                        p.ssbo_ro_miss_set_aside.fetch_add(1, Ordering::Relaxed);
+                    }
                     // Its buffer lacks bytes that the binding asks for, and memory has the rest.
                     let need_host_cached = self.set_aside(entry_base) || need_host_cached;
                     return self.get_or_probe_window(
@@ -1905,6 +2908,7 @@ impl SsboContentCache {
                         reach,
                         min_offset_align,
                         need_host_cached,
+                        None,
                         dirty_surfaces,
                         perf,
                         bus,
@@ -1912,16 +2916,20 @@ impl SsboContentCache {
                 }
                 self.hits = self.hits.saturating_add(1);
                 if let Some(p) = perf {
-                    p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                    bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                 }
                 self.flush_pending_cpu_overlays_for(entry_base, cid);
                 let entry = self
                     .entries
                     .get(&entry_base)
                     .ok_or(GpuExecError::InvalidSurface("ssbo_gpu_dirty_missing"))?;
-                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.end.is_cap()));
             }
-            let cur_armed = bus.armed_invalidation_epoch();
+            let cur_armed = if epochs.is_some() {
+                cur_armed_fast
+            } else {
+                bus.armed_invalidation_epoch()
+            };
             let has_all = !entry.left_out.overlaps(&asked);
             let armed_fast_hit = has_all
                 && same_gmmu
@@ -1952,29 +2960,67 @@ impl SsboContentCache {
                 entry.last_used = seq;
                 self.hits = self.hits.saturating_add(1);
                 if let Some(p) = perf {
-                    p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                    bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                 }
-                let need_hot = !entry.hot_pages.is_empty() && {
-                    let cur_global = bus.global_write_epoch();
-                    !((entry.hot_checked_submit_seq == self.submit_seq
-                        && cur_global == Some(entry.hot_global_write_epoch))
-                        || entry.hot_pages_are_as_checked(
-                            self.submit_seq,
-                            cur_global,
-                            self.hot_inline_hit_gen,
-                            bus,
-                        ))
-                };
+                let need_surf_hot = dirty_surfaces.is_some()
+                    && !entry.hot_pages.is_empty()
+                    && entry.hot_surfaces_checked_submit_seq != self.submit_seq;
+                let need_hot = need_surf_hot
+                    || (entry.hot_overlaps(&asked) && {
+                        let hot_global = if epochs.is_some() {
+                            cur_global_fast
+                        } else {
+                            bus.global_write_epoch()
+                        };
+                        let hot_ni = epochs.is_some().then_some(cur_non_inline_fast).flatten();
+                        let hot_fast_match = entry.hot_checked_submit_seq == self.submit_seq
+                            && entry.hot_inline_hit_gen == self.hot_inline_hit_gen
+                            && hot_ni.map_or_else(
+                                || hot_global == Some(entry.hot_global_write_epoch),
+                                |ni| entry.hot_non_inline_write_epoch == ni,
+                            );
+                        !(hot_fast_match
+                            || entry.hot_pages_are_as_checked(
+                                self.submit_seq,
+                                hot_global,
+                                hot_ni,
+                                self.hot_inline_hit_gen,
+                                bus,
+                            ))
+                    });
                 let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                let out_cap = entry.cap_hit;
+                let out_cap = entry.end.is_cap();
                 if need_hot {
                     drop(out_sb);
                     self.refresh_hot_pages_if_needed(entry_base, &asked, dirty_surfaces, bus);
-                    if let Some(e) = self.entries.get(&entry_base) {
+                    if let Some(e) = self.entries.get_mut(&entry_base) {
+                        let hot_epoch_matches = cur_non_inline_fast
+                            .map_or(Some(e.hot_global_write_epoch) == cur_global_fast, |ni| {
+                                e.hot_non_inline_write_epoch == ni
+                            });
+                        if cur_gmmu_opt.is_some()
+                            && cur_hot_epoch_fast.is_some()
+                            && e.hot_checked_submit_seq == self.submit_seq
+                            && e.hot_inline_hit_gen == self.hot_inline_hit_gen
+                            && hot_epoch_matches
+                            && (!e.page_stamps.is_empty() || cur_armed_fast.is_none())
+                        {
+                            e.last_validated_fast = fast_stamp;
+                        }
                         out_sb = e.to_ssbo_bytes(rel_off, avail_len);
                     } else {
                         return Err(GpuExecError::InvalidSurface("ssbo_hot_refresh_missing"));
                     }
+                } else if can_use_fast_stamp
+                    && (entry.hot_pages.is_empty()
+                        || (entry.hot_checked_submit_seq == self.submit_seq
+                            && entry.hot_inline_hit_gen == self.hot_inline_hit_gen
+                            && cur_non_inline_fast.map_or(
+                                Some(entry.hot_global_write_epoch) == cur_global_fast,
+                                |ni| entry.hot_non_inline_write_epoch == ni,
+                            )))
+                {
+                    entry.last_validated_fast = fast_stamp;
                 }
                 return Ok((out_sb, out_cap));
             }
@@ -2008,11 +3054,14 @@ impl SsboContentCache {
                 entry.last_used = seq;
                 self.hits = self.hits.saturating_add(1);
                 if let Some(p) = perf {
-                    p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                    bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                 }
-                let need_hot = !entry.hot_pages.is_empty();
+                let need_hot = entry.hot_overlaps(&asked)
+                    || (dirty_surfaces.is_some()
+                        && !entry.hot_pages.is_empty()
+                        && entry.hot_surfaces_checked_submit_seq != self.submit_seq);
                 let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                let out_cap = entry.cap_hit;
+                let out_cap = entry.end.is_cap();
                 if need_hot {
                     drop(out_sb);
                     self.refresh_hot_pages_if_needed(entry_base, &asked, dirty_surfaces, bus);
@@ -2111,11 +3160,14 @@ impl SsboContentCache {
                         entry.last_used = seq;
                         self.hits = self.hits.saturating_add(1);
                         if let Some(p) = perf {
-                            p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                            bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                         }
-                        let need_hot = !entry.hot_pages.is_empty();
+                        let need_hot = entry.hot_overlaps(&asked)
+                            || (dirty_surfaces.is_some()
+                                && !entry.hot_pages.is_empty()
+                                && entry.hot_surfaces_checked_submit_seq != self.submit_seq);
                         let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                        let out_cap = entry.cap_hit;
+                        let out_cap = entry.end.is_cap();
                         self.scratch_dirty_pages = dirty_pages;
                         self.scratch_dirty_regs = dirty_regs;
                         self.scratch_dirty_updates = dirty_updates;
@@ -2155,18 +3207,24 @@ impl SsboContentCache {
                                 let bytes = bytes_of(page, &entry.phys_runs_by_pa);
                                 spans.extend(bytes.map(|b| (b.start, b.end)));
                                 if allow_hot {
-                                    let strike = entry.rearm_strikes.entry(page).or_insert(0);
-                                    *strike = strike.saturating_add(1);
-                                    if *strike >= SSBO_HOT_PAGE_STRIKE_THRESHOLD
-                                        && hot_count < SSBO_MAX_HOT_PAGES_PER_ENTRY
-                                        && spans.len() == first_span_idx.saturating_add(1)
-                                        && let Some(&(s, e)) = spans.get(first_span_idx)
-                                        && e > s
-                                        && e.saturating_sub(s) <= 4096
+                                    if let Some(pos) =
+                                        entry.recently_landed_pages.iter().position(|&p| p == page)
                                     {
-                                        spans.pop();
-                                        promote_pages.push((page, entry.phys_of(s), s, e));
-                                        hot_count = hot_count.saturating_add(1);
+                                        entry.recently_landed_pages.swap_remove(pos);
+                                    } else {
+                                        let strike = entry.rearm_strikes.entry(page).or_insert(0);
+                                        *strike = strike.saturating_add(1);
+                                        if *strike >= SSBO_HOT_PAGE_STRIKE_THRESHOLD
+                                            && hot_count < SSBO_MAX_HOT_PAGES_PER_ENTRY
+                                            && spans.len() == first_span_idx.saturating_add(1)
+                                            && let Some(&(s, e)) = spans.get(first_span_idx)
+                                            && e > s
+                                            && e.saturating_sub(s) <= 4096
+                                        {
+                                            spans.pop();
+                                            promote_pages.push((page, entry.phys_of(s), s, e));
+                                            hot_count = hot_count.saturating_add(1);
+                                        }
                                     }
                                 }
                             }
@@ -2253,6 +3311,8 @@ impl SsboContentCache {
                                                     len: len_u,
                                                     shadow: buf.into_boxed_slice(),
                                                     clean_submits: 0,
+                                                    last_clean_submit_seq: 0,
+                                                    checked_submit_seq: 0,
                                                 },
                                             );
                                             promoted_bloom.push(pg);
@@ -2280,6 +3340,7 @@ impl SsboContentCache {
                                         }
                                     }
                                     entry.left_out.forget(&dirty_pages, &entry.phys_runs_by_pa);
+                                    entry.bump_meta_rev();
                                     entry.patch_host_bytes(&patches);
                                     // From before the search, too.
                                     if cur_armed.is_some() && !entry.page_stamps.is_empty() {
@@ -2314,11 +3375,15 @@ impl SsboContentCache {
                                     entry.last_used = seq;
                                     self.hits = self.hits.saturating_add(1);
                                     if let Some(p) = perf {
-                                        p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                                        bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                                     }
-                                    let need_hot = !entry.hot_pages.is_empty();
+                                    let need_hot = entry.hot_overlaps(&asked)
+                                        || (dirty_surfaces.is_some()
+                                            && !entry.hot_pages.is_empty()
+                                            && entry.hot_surfaces_checked_submit_seq
+                                                != self.submit_seq);
                                     let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                                    let out_cap = entry.cap_hit;
+                                    let out_cap = entry.end.is_cap();
                                     self.scratch_new_stamps = new_stamps;
                                     self.scratch_spans = spans;
                                     self.scratch_dirty_pages = dirty_pages;
@@ -2362,6 +3427,7 @@ impl SsboContentCache {
                         if bus.read_gpu(base, &mut full_buf).is_ok() {
                             entry.clear_hot_pages();
                             entry.page_stamps = new_stamps;
+                            entry.bump_meta_rev();
                             entry.region_epochs = pre_bulk_regions;
                             entry.armed_invalidation_epoch = pre_bulk_armed;
                             if entry.region_epochs.is_empty()
@@ -2394,10 +3460,10 @@ impl SsboContentCache {
                             entry.last_used = seq;
                             self.hits = self.hits.saturating_add(1);
                             if let Some(p) = perf {
-                                p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                                bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                             }
                             let out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                            let out_cap = entry.cap_hit;
+                            let out_cap = entry.end.is_cap();
                             self.scratch_dirty_pages = dirty_pages;
                             if had_hot {
                                 self.rebuild_hot_pages_bloom();
@@ -2435,10 +3501,10 @@ impl SsboContentCache {
                     entry.last_used = seq;
                     self.hits = self.hits.saturating_add(1);
                     if let Some(p) = perf {
-                        p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                        bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                     }
                     let out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
-                    let out_cap = entry.cap_hit;
+                    let out_cap = entry.end.is_cap();
                     self.scratch_dirty_pages = dirty_pages;
                     self.scratch_dirty_regs = dirty_regs;
                     self.scratch_dirty_updates = dirty_updates;
@@ -2452,83 +3518,81 @@ impl SsboContentCache {
         self.misses = self.misses.saturating_add(1);
         if let Some(p) = perf {
             p.ssbo_ro_misses.fetch_add(1, Ordering::Relaxed);
+            match miss_reason {
+                0 => p.ssbo_ro_miss_no_cover.fetch_add(1, Ordering::Relaxed),
+                1 => p.ssbo_ro_miss_mapping.fetch_add(1, Ordering::Relaxed),
+                2 => p.ssbo_ro_miss_arm_fail.fetch_add(1, Ordering::Relaxed),
+                _ => p.ssbo_ro_miss_unarmed.fetch_add(1, Ordering::Relaxed),
+            };
         }
         // Who writes there has its writes read back from the next window too.
         let need_host_cached =
             covering.is_some_and(|base| self.set_aside(base)) || need_host_cached;
-        // Align the cached window base downward (up to 4 MiB, bounded so at least half the 16 MiB
-        // window remains past `aligned_base`) so dynamic ring/pool offsets in any order share one
-        // backing `VkBuffer` and incremental 4 KiB page tracker instead of cloning 16 MiB windows.
-        let probe_base = probe_ssbo_aligned_start(
-            aligned_base,
-            min_aligned,
-            min_offset_align,
-            dirty_surfaces,
-            bus,
-        );
-        let probe_min_bytes = min_bytes.saturating_add(aligned_base.saturating_sub(probe_base));
-        // Discover the mapped extent without copying guest bytes when the bus exposes GMMU ranges,
-        // then snapshot epochs/stamps before the single `bus.read_gpu` (`[D3]`).
-        let (len_u64, cap_hit, fallback_bytes) = if let Some((len_u64, cap_hit)) =
-            probe_contiguous_mapped_len(probe_base, probe_min_bytes, dirty_surfaces, bus)?
-        {
-            (len_u64, cap_hit, None)
-        } else {
-            let (probed, cap_hit) =
-                probe_contiguous_mapped_ssbo_fallback(probe_base, probe_min_bytes, bus)?;
-            let len_u64 = u64::try_from(probed.len())
-                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-            (len_u64, cap_hit, Some(probed))
+        let to_usize = |bytes: u64| {
+            usize::try_from(bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))
         };
-        let joined = if fallback_bytes.is_none() {
-            self.plan_join(
-                (probe_base, len_u64, cap_hit),
-                need_host_cached,
+        let mut landed: Option<LandedBytes> = None;
+        let (plan, watch) = loop {
+            let plan = self.plan_window(
+                aligned_base,
+                reach,
                 min_offset_align,
+                need_host_cached,
                 dirty_surfaces,
                 bus,
-            )
-        } else {
-            None
-        };
-        let (probe_base, len_u64, cap_hit, need_host_cached) = joined
-            .as_ref()
-            .map_or((probe_base, len_u64, cap_hit, need_host_cached), |j| {
-                (j.base, j.len, j.cap_hit, j.host_cached)
+            )?;
+            let watch = NewWindowWatch::begin(&plan, bus)?;
+            let is_same = |landed: &LandedBytes| landed.is_all_of(&plan);
+            if watch.stamps.is_some()
+                || plan.bytes.is_some()
+                || landed.as_ref().is_some_and(is_same)
+            {
+                break (plan, watch);
+            }
+            // The card owes some of these bytes. They come to memory here in any case, and then the
+            // window can be watched like any other. Without one, a dispatch that writes the buffer
+            // waits for the card, and whoever reads it next makes a window again. What was drawn
+            // there also decided where the window begins and ends, so that is looked at again.
+            let mut bytes = vec![0u8; to_usize(plan.len)?];
+            bus.read_gpu(GpuVAddr::new(plan.base), &mut bytes)?;
+            self.sync_landed_ssbos(bus);
+            let is_last = landed.is_some();
+            landed = Some(LandedBytes {
+                base: plan.base,
+                bytes,
             });
-        let prefix_u64 = aligned_base.saturating_sub(probe_base);
+            if is_last {
+                break (plan, watch);
+            }
+        };
+        let landed = landed.filter(|landed| landed.is_all_of(&plan));
+        let NewWindow {
+            base: probe_base,
+            len: len_u64,
+            end: window_end,
+            host_cached: need_host_cached,
+            joined,
+            bytes: fallback_bytes,
+        } = plan;
+        let cap_hit = window_end.is_cap();
         let base = GpuVAddr::new(probe_base);
-        let len = ByteLen::new(len_u64);
-        let writes_seen = WritesSeen::now(bus);
-        let pre_epoch = bus
-            .region_write_epoch_for_gpu_range(base, len)
-            .or_else(|| bus.global_write_epoch());
-        let (pre_gen, pre_host_epoch) = if cap_hit {
-            effective_mapping_epochs(bus)
-        } else {
-            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
-        };
-        let pre_armed = bus.armed_invalidation_epoch();
-        let stamps = match bus.arm_ro_gpu_range(base, len) {
-            Ok(stamps) => stamps,
-            Err(GpuExecError::UnmappedGpuVa { .. }) => None,
-            Err(err) => return Err(err),
-        };
-        let pre_region_epochs = stamps.as_deref().map_or(ArmedRegionEpochs::NONE, |st| {
-            ArmedRegionEpochs::capture(bus, st).read_since(writes_seen, bus)
-        });
-        let total_usize = usize::try_from(len_u64)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-        let rel_off = usize::try_from(prefix_u64)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+        let total_usize = to_usize(len_u64)?;
+        let rel_off = to_usize(aligned_base.saturating_sub(probe_base))?;
         let avail_len = total_usize.saturating_sub(rel_off);
-        let (Some(write_epoch), Some(gmmu_mapping_gen), Some(page_stamps)) =
-            (pre_epoch, pre_gen, stamps)
+        let room = fallback_bytes.or(landed.map(|landed| landed.bytes));
+        let NewWindowWatch {
+            write_epoch: Some(write_epoch),
+            mapping: (Some(gmmu_mapping_gen), pre_host_epoch),
+            armed: pre_armed,
+            stamps: Some(page_stamps),
+            regions: pre_region_epochs,
+        } = watch
         else {
             if self.retire(probe_base) {
                 self.rebuild_hot_pages_bloom();
             }
-            let buf = if let Some(b) = fallback_bytes {
+            let buf = if let Some(b) = room {
                 b
             } else {
                 let mut b = vec![0u8; total_usize];
@@ -2540,10 +3604,7 @@ impl SsboContentCache {
                 cap_hit,
             ));
         };
-        let mut kept = match fallback_bytes {
-            Some(b) => b,
-            None => vec![0u8; total_usize],
-        };
+        let mut kept = room.unwrap_or_else(|| vec![0u8; total_usize]);
         bus.read_gpu(base, &mut kept)?;
         self.sync_landed_ssbos(bus);
         let byte_len = kept.len();
@@ -2589,12 +3650,41 @@ impl SsboContentCache {
             bytes,
             host_cached: need_host_cached,
         });
+        let mut phys_ranges_cached = Vec::new();
+        if !page_stamps.is_empty() {
+            phys_ranges_cached.reserve(page_stamps.len());
+            for &(pg, _) in &page_stamps {
+                phys_ranges_cached.push((pg.get() << 12, 0x1000));
+            }
+            super::image_writes::coalesce_pa_len_ranges(&mut phys_ranges_cached);
+        } else if bus
+            .resolve_gpu_physical_ranges(
+                GpuVAddr::new(probe_base),
+                ByteLen::new(len_u64),
+                &mut phys_ranges_cached,
+            )
+            .is_ok()
+        {
+            super::image_writes::coalesce_pa_len_ranges(&mut phys_ranges_cached);
+        } else {
+            phys_ranges_cached.clear();
+        }
+        if let Some(prev) = self.entries.get(&probe_base) {
+            self.phys_index.remove_ranges(
+                probe_base,
+                &prev.phys_ranges_cached,
+                prev.phys_index_wide,
+            );
+        }
+        let phys_index_wide = self
+            .phys_index
+            .insert_ranges(probe_base, &phys_ranges_cached);
         self.entries.insert(
             probe_base,
             SsboContentEntry {
                 byte_len,
                 bytes: entry_bytes,
-                cap_hit,
+                end: window_end,
                 content_id,
                 host_cached: need_host_cached,
                 gpu_dirty: false,
@@ -2605,6 +3695,8 @@ impl SsboContentCache {
                 armed_invalidation_epoch: pre_armed,
                 page_stamps,
                 phys_runs_by_pa: Vec::new(),
+                phys_ranges_cached,
+                phys_index_wide,
                 left_out: LeftOutPages::default(),
                 rearm_strikes: FxHashMap::default(),
                 hot_pages: Vec::new(),
@@ -2614,10 +3706,20 @@ impl SsboContentCache {
                 hot_non_inline_write_epoch: 0,
                 hot_inline_hit_gen: 0,
                 hot_checked_submit_seq: 0,
+                hot_regions_submit_seq: 0,
+                hot_surfaces_checked_submit_seq: 0,
+                hot_va_min: usize::MAX,
+                hot_va_max: 0,
+                recently_landed_pages: Vec::new(),
+                gpu_written_pages: FxHashSet::default(),
+                last_validated_fast: (0, None, None, None, None, 0, 0),
+                meta_rev: 1,
+                page_stamps_arc: None,
+                written_meta_arc: None,
                 last_used: seq,
             },
         );
-        self.promote_mru(probe_base, len_u64, cap_hit);
+        self.record_lookup(aligned_base, (probe_base, len_u64, window_end));
         Ok((out_sb, cap_hit))
     }
 }
@@ -2697,6 +3799,27 @@ mod ssbo_fastpath_tests {
             dst.copy_from_slice(src);
             true
         }
+        fn read_physical_if_changed(
+            &self,
+            phys: u64,
+            expected: &[u8],
+            dst: &mut [u8],
+        ) -> Option<bool> {
+            if expected.len() != dst.len() {
+                return None;
+            }
+            self.bytes_eq_calls.fetch_add(1, Ordering::Relaxed);
+            let off = usize::try_from(phys).ok()?;
+            let src = off
+                .checked_add(expected.len())
+                .and_then(|end| self.ram.get(off..end))?;
+            if src == expected {
+                return Some(false);
+            }
+            self.read_phys_calls.fetch_add(1, Ordering::Relaxed);
+            dst.copy_from_slice(src);
+            Some(true)
+        }
         fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
             Ok(())
         }
@@ -2726,6 +3849,21 @@ mod ssbo_fastpath_tests {
         }
         fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
             Some((1, 1))
+        }
+        fn find_dirty_gpu_pages(
+            &self,
+            stamps: &[(PageIndex, ContentEpoch)],
+            out_dirty_pages: &mut Vec<PageIndex>,
+        ) -> bool {
+            self.refresh_calls.fetch_add(1, Ordering::Relaxed);
+            for (pg, expected) in stamps {
+                let p = usize::try_from(pg.get()).unwrap_or(usize::MAX);
+                let cur = self.page_epochs.get(p).copied().unwrap_or(0);
+                if cur != expected.get() {
+                    out_dirty_pages.push(*pg);
+                }
+            }
+            true
         }
         fn refresh_dirty_gpu_page_epochs(
             &self,
@@ -2757,7 +3895,7 @@ mod ssbo_fastpath_tests {
         let mut entry = SsboContentEntry {
             byte_len: 0x2000,
             bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
-            cap_hit: false,
+            end: WindowEnd::Unmapped,
             content_id: 7,
             host_cached: false,
             gpu_dirty: false,
@@ -2771,6 +3909,8 @@ mod ssbo_fastpath_tests {
                 (PageIndex::new(1), ContentEpoch::new(1)),
             ],
             phys_runs_by_pa: Vec::new(),
+            phys_ranges_cached: Vec::new(),
+            phys_index_wide: false,
             left_out: LeftOutPages::default(),
             rearm_strikes: FxHashMap::default(),
             hot_pages: vec![SsboHotPage {
@@ -2780,6 +3920,8 @@ mod ssbo_fastpath_tests {
                 len: 4096,
                 shadow: vec![0x33u8; 4096].into_boxed_slice(),
                 clean_submits: 0,
+                last_clean_submit_seq: 0,
+                checked_submit_seq: cache.submit_seq,
             }],
             hot_page_stamps: vec![(hot_pg, ContentEpoch::new(1))],
             hot_region_epochs: vec![(0, 1)],
@@ -2787,16 +3929,26 @@ mod ssbo_fastpath_tests {
             hot_non_inline_write_epoch: 1,
             hot_inline_hit_gen: 0,
             hot_checked_submit_seq: cache.submit_seq,
+            hot_regions_submit_seq: cache.submit_seq,
+            hot_surfaces_checked_submit_seq: cache.submit_seq,
+            hot_va_min: 0,
+            hot_va_max: 4096,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
+            written_meta_arc: None,
             last_used: 1,
         };
         cache.record_hot_page_bloom(hot_pg);
         entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
         cache.entries.insert(base, entry);
-        cache.promote_mru(base, 0x2000, false);
+        cache.record_lookup(base, (base, 0x2000, WindowEnd::Unmapped));
 
         // MRU hit returns covering base immediately.
         assert_eq!(
-            cache.find_covering_entry_base(base + 0x100, 64, 16),
+            cache.find_covering_entry_base(base + 0x100, 64, 64, 16),
             Some(base)
         );
 
@@ -2843,6 +3995,636 @@ mod ssbo_fastpath_tests {
         assert_eq!(bus.read_phys_calls.load(Ordering::Relaxed), 1);
         assert!(cache.take_pending_updates().is_empty());
     }
+
+    #[test]
+    fn hot_page_mid_submit_write_not_missed_after_other_page_becomes_hot() {
+        let mut bus = HotInlineBus::new();
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            hot_page_cooldown_enabled: true,
+            ..SsboContentCache::default()
+        };
+        let base = bus.va_base;
+        let p_pg = PageIndex::new(0);
+        let q_pg = PageIndex::new(1);
+        let mut entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
+            end: WindowEnd::Unmapped,
+            content_id: 77,
+            host_cached: false,
+            gpu_dirty: false,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::NONE,
+            armed_invalidation_epoch: Some(1),
+            page_stamps: vec![(p_pg, ContentEpoch::new(1)), (q_pg, ContentEpoch::new(1))],
+            phys_runs_by_pa: Vec::new(),
+            phys_ranges_cached: Vec::new(),
+            phys_index_wide: false,
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: vec![SsboHotPage {
+                page: p_pg,
+                phys_addr: 0,
+                va_off: 0,
+                len: 4096,
+                shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                clean_submits: 0,
+                last_clean_submit_seq: 0,
+                checked_submit_seq: 0,
+            }],
+            hot_page_stamps: vec![(p_pg, ContentEpoch::new(1))],
+            hot_region_epochs: Vec::new(),
+            hot_global_write_epoch: 0,
+            hot_non_inline_write_epoch: 0,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: 0,
+            hot_regions_submit_seq: 0,
+            hot_surfaces_checked_submit_seq: 0,
+            hot_va_min: 0,
+            hot_va_max: 4096,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
+            written_meta_arc: None,
+            last_used: 1,
+        };
+        cache.record_hot_page_bloom(p_pg);
+        entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
+        cache.entries.insert(base, entry);
+
+        // Step 1: submit S checks hot page P, marking P.checked_submit_seq = S and capturing region epochs.
+        cache.refresh_hot_pages_if_needed(base, &(0..4096), None, &mut bus);
+        assert!(cache.take_pending_updates().is_empty());
+
+        // Step 2: mid-submit write modifies P (bumping page/region/global epochs).
+        bus.ram[0x20..0x30].fill(0xAB);
+        bus.page_epochs[0] = 2;
+        bus.global_ep = 2;
+        bus.region_ep_0 = 2;
+
+        // Step 3: another page Q in the same window becomes hot and calls `forget_hot_page_regions`.
+        if let Some(e) = cache.entries.get_mut(&base) {
+            SsboContentEntry::insert_hot_page_sorted(
+                &mut e.hot_pages,
+                &mut e.hot_page_stamps,
+                SsboHotPage {
+                    page: q_pg,
+                    phys_addr: 0x1000,
+                    va_off: 4096,
+                    len: 4096,
+                    shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                    clean_submits: 0,
+                    last_clean_submit_seq: 0,
+                    checked_submit_seq: 0,
+                },
+            );
+            e.forget_hot_page_regions();
+        }
+        cache.record_hot_page_bloom(q_pg);
+
+        // Step 4: lookup for Q (disjoint from P) recaptures region epochs WITH P's write already inside.
+        cache.refresh_hot_pages_if_needed(base, &(4096..8192), None, &mut bus);
+        assert!(cache.take_pending_updates().is_empty());
+
+        // Step 5: lookup for P in the same submit S MUST observe P's modified bytes and emit a patch.
+        cache.refresh_hot_pages_if_needed(base, &(0..4096), None, &mut bus);
+        let updates = cache.take_pending_updates();
+        assert_eq!(
+            updates.len(),
+            1,
+            "mid-submit write to P was hidden after Q became hot and recaptured region epochs"
+        );
+        let host = cache.entries.get(&base).unwrap().bytes.as_ref().unwrap();
+        assert_eq!(&host[0x20..0x30], &[0xAB; 16]);
+
+        // Unchanged mid-submit recapture on Q in the same submit S must NOT increment clean_submits twice.
+        if let Some(e) = cache.entries.get_mut(&base) {
+            e.forget_hot_page_regions();
+        }
+        cache.refresh_hot_pages_if_needed(base, &(4096..8192), None, &mut bus);
+        let q_clean = cache
+            .entries
+            .get(&base)
+            .unwrap()
+            .hot_pages
+            .iter()
+            .find(|h| h.page == q_pg)
+            .unwrap()
+            .clean_submits;
+        assert_eq!(
+            q_clean, 1,
+            "clean_submits must count at most once per submit"
+        );
+    }
+
+    #[test]
+    fn hot_page_mid_submit_write_not_missed_after_partial_landing() {
+        let mut bus = HotInlineBus::new();
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            hot_page_cooldown_enabled: true,
+            ..SsboContentCache::default()
+        };
+        let base = bus.va_base;
+        let p_pg = PageIndex::new(0);
+        let q_pg = PageIndex::new(1);
+        let mut entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
+            end: WindowEnd::Unmapped,
+            content_id: 78,
+            host_cached: false,
+            gpu_dirty: true,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::NONE,
+            armed_invalidation_epoch: Some(1),
+            page_stamps: vec![(p_pg, ContentEpoch::new(1)), (q_pg, ContentEpoch::new(1))],
+            phys_runs_by_pa: Vec::new(),
+            phys_ranges_cached: Vec::new(),
+            phys_index_wide: false,
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: vec![
+                SsboHotPage {
+                    page: p_pg,
+                    phys_addr: 0,
+                    va_off: 0,
+                    len: 4096,
+                    shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                    clean_submits: 0,
+                    last_clean_submit_seq: 0,
+                    checked_submit_seq: 0,
+                },
+                SsboHotPage {
+                    page: q_pg,
+                    phys_addr: 0x1000,
+                    va_off: 4096,
+                    len: 4096,
+                    shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                    clean_submits: 0,
+                    last_clean_submit_seq: 0,
+                    checked_submit_seq: 0,
+                },
+            ],
+            hot_page_stamps: vec![(p_pg, ContentEpoch::new(1)), (q_pg, ContentEpoch::new(1))],
+            hot_region_epochs: Vec::new(),
+            hot_global_write_epoch: 0,
+            hot_non_inline_write_epoch: 0,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: 0,
+            hot_regions_submit_seq: 0,
+            hot_surfaces_checked_submit_seq: 0,
+            hot_va_min: 0,
+            hot_va_max: 8192,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
+            written_meta_arc: None,
+            last_used: 1,
+        };
+        cache.record_hot_page_bloom(p_pg);
+        cache.record_hot_page_bloom(q_pg);
+        entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
+        cache.entries.insert(base, entry);
+
+        // Step 1: submit S checks hot page P (marks P.checked_submit_seq = S, captures region epochs).
+        cache.refresh_hot_pages_if_needed(base, &(0..4096), None, &mut bus);
+        assert!(cache.take_pending_updates().is_empty());
+
+        // Step 2: mid-submit write modifies P (bumping page/region/global epochs).
+        bus.ram[0x40..0x50].fill(0xCD);
+        bus.page_epochs[0] = 2;
+        bus.global_ep = 2;
+        bus.region_ep_0 = 2;
+
+        // Step 3: partial landing on Q only via `take_host_syncs` resets `hot_regions_submit_seq = 0`.
+        dirty.insert_dirty_spans(
+            base,
+            78,
+            1,
+            &[(4096, 8192)],
+            &[(4096, 8192)],
+            &[(4096, 0x1000, 4096)],
+        );
+        let taken = dirty.take_overlapping_phys(&[(0x1000, 4096)]);
+        assert_eq!(taken.records.len(), 1);
+        drop(taken);
+        dirty.push_host_sync_regions(base, 78, vec![0], vec![q_pg]);
+        cache.sync_landed_ssbos(&mut bus);
+
+        // Step 4: lookup for Q recaptures region epochs WITH P's write already inside.
+        cache.refresh_hot_pages_if_needed(base, &(4096..8192), None, &mut bus);
+        assert!(cache.take_pending_updates().is_empty());
+
+        // Step 5: lookup for P in the same submit S MUST observe P's modified bytes and emit a patch.
+        cache.refresh_hot_pages_if_needed(base, &(0..4096), None, &mut bus);
+        let updates = cache.take_pending_updates();
+        assert_eq!(
+            updates.len(),
+            1,
+            "mid-submit write to P was hidden after partial landing on Q recaptured region epochs"
+        );
+        let host = cache.entries.get(&base).unwrap().bytes.as_ref().unwrap();
+        assert_eq!(&host[0x40..0x50], &[0xCD; 16]);
+    }
+
+    #[test]
+    fn hot_page_fast_path_survives_unrelated_inline_and_mutation_churn() {
+        let mut bus = HotInlineBus::new();
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            hot_page_cooldown_enabled: true,
+            ..SsboContentCache::default()
+        };
+        let base = bus.va_base;
+        let hot_pg = PageIndex::new(0);
+        let mut entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
+            end: WindowEnd::Unmapped,
+            content_id: 42,
+            host_cached: false,
+            gpu_dirty: false,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::NONE,
+            armed_invalidation_epoch: Some(1),
+            page_stamps: vec![
+                (PageIndex::new(0), ContentEpoch::new(1)),
+                (PageIndex::new(1), ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            phys_ranges_cached: Vec::new(),
+            phys_index_wide: false,
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: vec![SsboHotPage {
+                page: hot_pg,
+                phys_addr: 0,
+                va_off: 0,
+                len: 4096,
+                shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                clean_submits: 0,
+                last_clean_submit_seq: 0,
+                checked_submit_seq: cache.submit_seq,
+            }],
+            hot_page_stamps: vec![(hot_pg, ContentEpoch::new(1))],
+            hot_region_epochs: vec![(0, 1)],
+            hot_global_write_epoch: 1,
+            hot_non_inline_write_epoch: 1,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: cache.submit_seq,
+            hot_regions_submit_seq: cache.submit_seq,
+            hot_surfaces_checked_submit_seq: cache.submit_seq,
+            hot_va_min: 0,
+            hot_va_max: 4096,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
+            written_meta_arc: None,
+            last_used: 1,
+        };
+        cache.record_hot_page_bloom(hot_pg);
+        entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
+        cache.entries.insert(base, entry);
+        cache.record_lookup(base, (base, 0x2000, WindowEnd::Unmapped));
+
+        // Unrelated inline cbuf write + unrelated dirty SSBO span bump `global_ep` and `mutation_gen`,
+        // but NOT `non_inline_ep`, `armed_ep`, or `inval_gen`.
+        bus.global_ep = 55;
+        dirty.insert_dirty_spans(
+            0x90_0000,
+            99,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x100)],
+            &[(0, 0x90_0000, 0x1000)],
+        );
+        let snap = SsboEpochSnapshot::capture(&bus, &dirty);
+        let (sb, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(sb.content_id, 42);
+        assert_eq!(bus.refresh_calls.load(Ordering::Relaxed), 0);
+        // `last_validated_fast` keys on `non_inline_write_epoch` and `land_gen` (unchanged by
+        // unrelated inline cbuf write, unrelated dirty SSBO span addition, or `begin_early_land`).
+        let stamped = cache.entries.get(&base).unwrap().last_validated_fast;
+        assert_eq!(stamped.4, Some(bus.non_inline_ep));
+        assert_eq!(stamped.5, dirty.land_gen());
+    }
+
+    #[test]
+    fn fast_stamp_survives_begin_and_report_early_land_and_ubo_slice_uses_armed_fast_path() {
+        let mut bus = HotInlineBus::new();
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            hot_page_cooldown_enabled: true,
+            ..SsboContentCache::default()
+        };
+        let base = bus.va_base;
+        let hot_pg = PageIndex::new(0);
+        let entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
+            end: WindowEnd::Unmapped,
+            content_id: 42,
+            host_cached: false,
+            gpu_dirty: false,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::NONE,
+            armed_invalidation_epoch: Some(1),
+            page_stamps: vec![
+                (PageIndex::new(0), ContentEpoch::new(1)),
+                (PageIndex::new(1), ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            phys_ranges_cached: Vec::new(),
+            phys_index_wide: false,
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: vec![SsboHotPage {
+                page: hot_pg,
+                phys_addr: 0,
+                va_off: 0,
+                len: 4096,
+                shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                clean_submits: 0,
+                last_clean_submit_seq: 0,
+                checked_submit_seq: cache.submit_seq,
+            }],
+            hot_page_stamps: vec![(hot_pg, ContentEpoch::new(1))],
+            hot_region_epochs: vec![(0, 1)],
+            hot_global_write_epoch: 1,
+            hot_non_inline_write_epoch: 1,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: cache.submit_seq,
+            hot_regions_submit_seq: cache.submit_seq,
+            hot_surfaces_checked_submit_seq: u64::MAX,
+            hot_va_min: 0,
+            hot_va_max: 4096,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
+            written_meta_arc: None,
+            last_used: 1,
+        };
+        cache.record_hot_page_bloom(hot_pg);
+        cache.entries.insert(base, entry);
+        cache.record_lookup(base, (base, 0x2000, WindowEnd::Unmapped));
+
+        // Initial lookup populates `last_validated_fast`.
+        let snap0 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let _ = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap0),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let reads0 = bus.refresh_calls.load(Ordering::Relaxed);
+
+        // Report-page `begin_early_land` + `finish_early_land_batch` bump `inval_gen` but MUST
+        // NOT invalidate `fast_stamp` (`land_gen` stays unchanged).
+        let rep_id = crate::maxwell_3d::report_page_id(9);
+        let _ = dirty.try_insert_report(rep_id, (0x8000_0000, 0x80_0000), (0, 16), 1, false);
+        assert!(
+            dirty
+                .begin_early_land(rep_id, 1, &[(0, 0x1000)], &[(0, 0x1000)])
+                .is_some()
+        );
+        dirty.finish_early_land_batch(&[(rep_id, 1, &[(0, 0x1000)], true)]);
+        let snap1 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let _ = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap1),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(bus.refresh_calls.load(Ordering::Relaxed), reads0);
+
+        // Verify `try_get_dirty_resident_ubo_slice` O(1) armed-clean fast path vs invalidation.
+        let ubo_entry = cache.entries.get_mut(&base).unwrap();
+        ubo_entry.gpu_dirty = true;
+        ubo_entry.hot_pages.clear();
+        ubo_entry.armed_invalidation_epoch = Some(bus.armed_ep);
+        assert_eq!(
+            cache.try_get_dirty_resident_ubo_slice(base + 0x100, 0x40, None, &mut bus),
+            Some((42, 0x100))
+        );
+        assert_eq!(bus.refresh_calls.load(Ordering::Relaxed), reads0);
+
+        // Advancing `armed_ep` must fall through the O(1) fast path and probe dirty pages.
+        bus.armed_ep += 1;
+        assert_eq!(
+            cache.try_get_dirty_resident_ubo_slice(base + 0x100, 0x40, None, &mut bus),
+            Some((42, 0x100))
+        );
+        assert!(bus.refresh_calls.load(Ordering::Relaxed) > reads0);
+    }
+
+    #[test]
+    fn fast_stamp_invalidates_on_inline_cbuf_write_to_hot_page() {
+        let mut bus = HotInlineBus::new();
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            hot_page_cooldown_enabled: true,
+            ..SsboContentCache::default()
+        };
+        let base = bus.va_base;
+        let hot_pg = PageIndex::new(0);
+        let mut entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
+            end: WindowEnd::Unmapped,
+            content_id: 42,
+            host_cached: false,
+            gpu_dirty: false,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::NONE,
+            armed_invalidation_epoch: Some(1),
+            page_stamps: vec![
+                (PageIndex::new(0), ContentEpoch::new(1)),
+                (PageIndex::new(1), ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            phys_ranges_cached: Vec::new(),
+            phys_index_wide: false,
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: vec![SsboHotPage {
+                page: hot_pg,
+                phys_addr: 0,
+                va_off: 0,
+                len: 4096,
+                shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                clean_submits: 0,
+                last_clean_submit_seq: 0,
+                checked_submit_seq: cache.submit_seq,
+            }],
+            hot_page_stamps: vec![(hot_pg, ContentEpoch::new(1))],
+            hot_region_epochs: vec![(0, 1)],
+            hot_global_write_epoch: 1,
+            hot_non_inline_write_epoch: 1,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: cache.submit_seq,
+            hot_regions_submit_seq: cache.submit_seq,
+            hot_surfaces_checked_submit_seq: cache.submit_seq,
+            hot_va_min: 0,
+            hot_va_max: 4096,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
+            written_meta_arc: None,
+            last_used: 1,
+        };
+        cache.record_hot_page_bloom(hot_pg);
+        entry.hot_inline_hit_gen = cache.hot_inline_hit_gen;
+        cache.entries.insert(base, entry);
+        cache.record_lookup(base, (base, 0x2000, WindowEnd::Unmapped));
+
+        // Initial lookup populates `last_validated_fast`.
+        let snap0 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let _ = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap0),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let initial_gen = cache.hot_inline_hit_gen;
+        assert_eq!(
+            cache.entries.get(&base).unwrap().last_validated_fast.6,
+            initial_gen
+        );
+
+        // 1. Unrelated inline cbuf write on PA 0x2100 hits `fast_stamp`.
+        bus.global_ep = 2;
+        bus.region_ep_0 = 2;
+        cache.on_inline_cbuf_writes(&[(0x2100, &[0xAA; 16])]);
+        let snap1 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let _ = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap1),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(bus.refresh_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(bus.bytes_eq_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            cache.entries.get(&base).unwrap().last_validated_fast.6,
+            initial_gen
+        );
+
+        // 2. Inline cbuf write ON hot page 0 misses `fast_stamp`, refreshes, and emits Patch.
+        bus.ram[0x40..0x50].fill(0xEF);
+        bus.page_epochs[0] = 2;
+        bus.global_ep = 3;
+        bus.region_ep_0 = 3;
+        cache.on_inline_cbuf_writes(&[(0x40, &[0xEF; 16])]);
+        assert_ne!(cache.hot_inline_hit_gen, initial_gen);
+        let snap2 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let (sb2, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap2),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert!(bus.refresh_calls.load(Ordering::Relaxed) >= 1);
+        assert_eq!(&sb2[0x40..0x50], &[0xEF; 16]);
+        assert!(!cache.take_pending_updates().is_empty());
+        assert_eq!(
+            cache.entries.get(&base).unwrap().last_validated_fast.6,
+            cache.hot_inline_hit_gen
+        );
+
+        // 3. Non-inline write misses `fast_stamp`, emits Patch, and advances `last_validated_fast.4`.
+        bus.ram[0x40..0x50].fill(0xCD);
+        bus.page_epochs[0] = 3;
+        bus.non_inline_ep = 2;
+        bus.global_ep = 4;
+        bus.region_ep_0 = 4;
+        let snap3 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let (sb3, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap3),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(&sb3[0x40..0x50], &[0xCD; 16]);
+        assert!(!cache.take_pending_updates().is_empty());
+        assert_eq!(
+            cache.entries.get(&base).unwrap().last_validated_fast.4,
+            Some(2)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2862,6 +4644,13 @@ mod joined_window_tests {
         ram: Vec<u8>,
         split_at: Option<u64>,
         mapping: u64,
+        surfaces: Arc<DirtySurfaceIndex>,
+        /// Where a surface was drawn, and with what. Reading any of it brings all of it to memory.
+        owed: Vec<(Range<u64>, u8)>,
+        /// How often that happened.
+        landings: u32,
+        can_arm: bool,
+        reads: u32,
     }
 
     impl FlatBus {
@@ -2870,7 +4659,47 @@ mod joined_window_tests {
                 ram: vec![0; usize::try_from(mib * MIB).unwrap()],
                 split_at: None,
                 mapping: 1,
+                surfaces: Arc::default(),
+                owed: Vec::new(),
+                landings: 0,
+                can_arm: true,
+                reads: 0,
             }
+        }
+
+        fn draw(&mut self, place: Range<u64>, value: u8) {
+            let range = (VA + place.start, place.end - place.start);
+            self.surfaces.pre_mark(1, Arc::from([range]));
+            self.owed.push((place, value));
+        }
+
+        fn owes(&self, gpu_va: GpuVAddr, len: u64) -> bool {
+            let start = gpu_va.get() - VA;
+            let is_read = |place: &Range<u64>| start < place.end && place.start < start + len;
+            self.owed.iter().any(|(place, _)| is_read(place))
+        }
+
+        /// Binds a buffer that the guest declared, or one without a size.
+        fn bind(
+            &mut self,
+            cache: &mut SsboContentCache,
+            (off, size): (u64, Option<u64>),
+            writable: bool,
+        ) -> (u64, u64) {
+            let surfaces = Arc::clone(&self.surfaces);
+            let reach = BindingReach::declared(4, size);
+            let (bytes, _) = cache
+                .get_or_probe_for_access(
+                    VA + off,
+                    reach,
+                    256,
+                    writable,
+                    Some(&surfaces),
+                    None,
+                    self,
+                )
+                .unwrap();
+            (bytes.content_id, bytes.len() as u64)
         }
 
         /// The guest unmaps what is at `at`.
@@ -2883,6 +4712,19 @@ mod joined_window_tests {
     impl GpuMemoryReader for FlatBus {
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let off = usize::try_from(gpu_va.get() - VA).unwrap();
+            self.reads += 1;
+            if self.owes(gpu_va, dst.len() as u64) {
+                let read = gpu_va.get() - VA..gpu_va.get() - VA + dst.len() as u64;
+                let is_read = |(place, _): &mut (Range<u64>, u8)| {
+                    read.start < place.end && place.start < read.end
+                };
+                for (place, value) in self.owed.extract_if(.., is_read) {
+                    let at = |at: u64| usize::try_from(at).unwrap();
+                    self.ram[at(place.start)..at(place.end)].fill(value);
+                }
+                self.surfaces.cancel_pre_mark(1);
+                self.landings += 1;
+            }
             dst.copy_from_slice(&self.ram[off..off + dst.len()]);
             Ok(())
         }
@@ -2941,6 +4783,9 @@ mod joined_window_tests {
             gpu_va: GpuVAddr,
             len: ByteLen,
         ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+            if !self.can_arm || self.owes(gpu_va, len.get()) {
+                return Ok(None);
+            }
             let pages = gpu_va.get() >> 12..=(gpu_va.get() + len.get() - 1) >> 12;
             Ok(Some(
                 pages
@@ -3205,7 +5050,7 @@ mod joined_window_tests {
 
         let (first, _) = bind(&mut cache, &mut bus, 6 * MIB, 16, true);
         assert_eq!(windows(&cache)[0], (4 * MIB, 16 * MIB));
-        cache.mru_entries = SsboContentCache::default().mru_entries;
+        cache.invalidate_lookup();
         let (again, _) = bind(&mut cache, &mut bus, 6 * MIB, 16, true);
         assert_eq!(first.content_id, again.content_id);
 
@@ -3276,6 +5121,345 @@ mod joined_window_tests {
         assert_eq!(windows(&cache), [(0, 16 * MIB)]);
     }
 
+    /// Binds a buffer at `off` that the guest gave `size` bytes and the shader is known to read four
+    /// of. Returns the window that holds it and how much of it the shader can reach.
+    fn bind_declared(
+        cache: &mut SsboContentCache,
+        bus: &mut FlatBus,
+        (off, size): (u64, u64),
+        writable: bool,
+        surfaces: &DirtySurfaceIndex,
+    ) -> (u64, u64) {
+        let reach = BindingReach::declared(4, Some(size));
+        let (bytes, _) = cache
+            .get_or_probe_for_access(VA + off, reach, 256, writable, Some(surfaces), None, bus)
+            .unwrap();
+        (bytes.content_id, bytes.len() as u64)
+    }
+
+    #[test]
+    fn a_window_has_all_that_the_guest_declared_also_where_a_surface_is_drawn() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        surfaces.pre_mark(1, Arc::from([(VA + 0x2000, 0x1000)]));
+        surfaces.pre_mark(2, Arc::from([(VA + 8 * MIB, 0x1000)]));
+        let buffer = (0x1000, 2 * MIB);
+        let _ = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        // The second surface is past the buffer and still ends the window.
+        assert_eq!(windows(&cache), [(0, 8 * MIB)]);
+
+        // One that starts with the last word of the buffer is under it, and one behind it is not.
+        for (drawn_at, end) in [
+            (2 * MIB + 0xFFC, 16 * MIB),
+            (2 * MIB + 0x1000, 2 * MIB + 0x1000),
+        ] {
+            let mut cache = SsboContentCache::default();
+            let surfaces = DirtySurfaceIndex::default();
+            surfaces.pre_mark(1, Arc::from([(VA + drawn_at, 4)]));
+            let _ = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+            assert_eq!(windows(&cache), [(0, end)], "{drawn_at:#x}");
+        }
+    }
+
+    #[test]
+    fn a_buffer_over_drawn_memory_gets_a_window_that_the_next_one_finds() {
+        let mut bus = FlatBus::new(4);
+        bus.draw(0..2 * MIB, 7);
+        let mut cache = SsboContentCache::default();
+        let (written, _) = bus.bind(&mut cache, (0x1000, Some(MIB)), true);
+        // A copy of its own would make the dispatch wait for what it writes.
+        assert_ne!(written, 0);
+        let updates = cache.take_pending_updates();
+        let uploaded = updates.iter().find_map(|update| match update {
+            ResidentSsboUpdate::Upload { bytes, .. } => Some((bytes.len() as u64, bytes[0x1000])),
+            _ => None,
+        });
+        // The surface that would have ended it in the middle is in memory now.
+        assert_eq!(uploaded, Some((4 * MIB, 7)));
+        bus.mapping += 1;
+        let read = bus.bind(&mut cache, (0x1000, Some(MIB)), false);
+        let late = bus.bind(&mut cache, (MIB, None), false);
+        assert_eq!((read.0, late), (written, (written, 3 * MIB)));
+        assert_eq!((cache.misses, bus.landings), (1, 1));
+    }
+
+    #[test]
+    fn a_window_over_drawn_memory_takes_the_place_of_the_shorter_one() {
+        for writable in [false, true] {
+            let mut bus = FlatBus::new(4);
+            let mut cache = SsboContentCache::default();
+            bus.surfaces.pre_mark(2, Arc::from([(VA, 0x1000)]));
+            bus.draw(MIB..2 * MIB, 7);
+            let _ = bus.bind(&mut cache, (0x1000, None), true);
+            assert_eq!(windows(&cache), [(0x1000, MIB - 0x1000)]);
+            bus.surfaces.cancel_pre_mark(2);
+            let _ = bus.bind(&mut cache, (0x1000, Some(2 * MIB)), writable);
+            assert_eq!(windows(&cache), [(0, 4 * MIB)]);
+            assert!(cache.entries[&VA].host_cached);
+            assert_eq!(bus.landings, 1);
+        }
+    }
+
+    /// What was drawn last is not in the index before the Image stage gets there.
+    #[test]
+    fn a_window_that_grew_over_newer_drawn_memory_is_read_and_not_tried_again() {
+        let mut bus = FlatBus::new(4);
+        bus.draw(0..2 * MIB, 7);
+        bus.owed.push((3 * MIB..3 * MIB + 0x1000, 9));
+        let mut cache = SsboContentCache::default();
+        let (written, len) = bus.bind(&mut cache, (0x1000, Some(MIB)), true);
+        assert_eq!((written, len), (0, 4 * MIB - 0x1000));
+        assert_eq!((windows(&cache).len(), bus.landings, bus.reads), (0, 2, 2));
+    }
+
+    #[test]
+    fn a_buffer_that_needs_half_a_window_starts_its_own() {
+        for (needed, start) in [(8 * MIB - 4, 0), (8 * MIB, MIB)] {
+            let mut bus = FlatBus::new(20);
+            let mut cache = SsboContentCache::default();
+            let reach = BindingReach::declared(needed, None);
+            let _ = cache
+                .get_or_probe_for_access(VA + MIB, reach, 256, false, None, None, &mut bus)
+                .unwrap();
+            assert_eq!(windows(&cache), [(start, 16 * MIB)]);
+        }
+    }
+
+    #[test]
+    fn a_buffer_that_cannot_be_watched_is_read_once() {
+        let mut bus = FlatBus::new(4);
+        bus.ram[0x100] = 7;
+        bus.can_arm = false;
+        let mut cache = SsboContentCache::default();
+        let (bytes, _) = bind(&mut cache, &mut bus, 0, 16, true);
+        assert_eq!((bytes.content_id, bytes[0x100]), (0, 7));
+        assert_eq!((windows(&cache).len(), bus.reads), (0, 1));
+    }
+
+    #[test]
+    fn a_window_that_a_surface_cut_is_made_again_for_a_longer_buffer() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        surfaces.pre_mark(1, Arc::from([(VA + MIB, 0x1000)]));
+        let short = bind_beside(&mut cache, &mut bus, 0x1000, &surfaces);
+        assert_eq!(windows(&cache), [(0, MIB)]);
+        let buffer = (0x1000, 2 * MIB);
+        let (long, _) = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_ne!(short, long);
+        assert_eq!(windows(&cache), [(0, 16 * MIB)]);
+        // From then on it serves both.
+        let (again, _) = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_eq!(long, again);
+        assert_eq!(long, bind_beside(&mut cache, &mut bus, 0x1000, &surfaces));
+    }
+
+    #[test]
+    fn a_buffer_declared_past_the_mapped_memory_keeps_its_window() {
+        let mut bus = FlatBus::new(8);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let buffer = (0x1000, 10 * MIB);
+        let first = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_eq!(first.1, 8 * MIB - 0x1000);
+        assert_eq!(
+            first,
+            bind_declared(&mut cache, &mut bus, buffer, true, &surfaces)
+        );
+    }
+
+    #[test]
+    fn a_window_at_the_cap_does_not_shorten_a_buffer_that_starts_late_in_it() {
+        let mut bus = FlatBus::new(40);
+        let surfaces = DirtySurfaceIndex::default();
+        for writable in [false, true] {
+            let mut cache = SsboContentCache::default();
+            let small = (3 * MIB, 0x100);
+            let _ = bind_declared(&mut cache, &mut bus, small, writable, &surfaces);
+            assert_eq!(windows(&cache), [(0, 16 * MIB)]);
+            let large = (3 * MIB, 15 * MIB);
+            let first = bind_declared(&mut cache, &mut bus, large, writable, &surfaces);
+            assert_eq!(first.1, 15 * MIB);
+            // Two buffers that take turns do not take the window from each other.
+            for _ in 0..2 {
+                let misses = cache.misses;
+                let _ = bind_declared(&mut cache, &mut bus, small, writable, &surfaces);
+                let again = bind_declared(&mut cache, &mut bus, large, writable, &surfaces);
+                assert_eq!((again, cache.misses), (first, misses));
+            }
+        }
+    }
+
+    #[test]
+    fn a_buffer_declared_longer_than_a_window_can_be_keeps_its_window() {
+        let mut bus = FlatBus::new(40);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let buffer = (MIB, 20 * MIB);
+        let first = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_eq!(first.1, 16 * MIB);
+        let again = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_eq!((again, cache.misses), (first, 1));
+    }
+
+    #[test]
+    fn a_joined_window_knows_that_no_memory_follows_it_any_more() {
+        // The first window ends at the cap in one case and before a drawn surface in the other.
+        for (mapped, drawn_at, left, buffer) in [
+            (40, None, 16, (3 * MIB, 15 * MIB)),
+            (2, Some(MIB), 1, (0x1000, 2 * MIB)),
+        ] {
+            let mut bus = FlatBus::new(mapped);
+            let mut cache = SsboContentCache::default();
+            let surfaces = DirtySurfaceIndex::default();
+            if let Some(at) = drawn_at {
+                surfaces.pre_mark(1, Arc::from([(VA + at, 0x1000)]));
+            }
+            let _ = bind_beside(&mut cache, &mut bus, buffer.0, &surfaces);
+            assert_eq!(windows(&cache), [(0, left * MIB)]);
+            bus.ram.truncate(usize::try_from(left * MIB).unwrap());
+            bus.mapping += 1;
+            let first = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+            let misses = cache.misses;
+            let again = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+            assert_eq!((again, cache.misses), (first, misses), "{buffer:?}");
+        }
+    }
+
+    /// Binds a buffer without a declared size at `off`.
+    fn bind_undeclared(
+        cache: &mut SsboContentCache,
+        bus: &mut FlatBus,
+        off: u64,
+        surfaces: &DirtySurfaceIndex,
+    ) -> (u64, u64) {
+        let four = BindingReach::declared(4, None);
+        let (bytes, _) = cache
+            .get_or_probe_for_access(VA + off, four, 256, true, Some(surfaces), None, bus)
+            .unwrap();
+        (bytes.content_id, bytes.len() as u64)
+    }
+
+    #[test]
+    fn a_joined_window_knows_of_a_surface_drawn_behind_it_since() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let _ = bind_undeclared(&mut cache, &mut bus, 0, &surfaces);
+        assert_eq!(windows(&cache), [(0, 16 * MIB)]);
+        surfaces.pre_mark(1, Arc::from([(VA + 16 * MIB, 0x1000)]));
+        // The two buffers of one dispatch, looked up again until neither replaces the other's window.
+        let _ = bind_undeclared(&mut cache, &mut bus, 12 * MIB, &surfaces);
+        let misses = cache.misses;
+        let start = bind_undeclared(&mut cache, &mut bus, 0, &surfaces);
+        let late = bind_undeclared(&mut cache, &mut bus, 12 * MIB, &surfaces);
+        assert_eq!((start.0, late.1), (late.0, 4 * MIB));
+        assert_eq!(cache.misses, misses);
+        assert!(!cache.any_retired([start.0, late.0].into_iter()));
+    }
+
+    #[test]
+    fn a_joined_window_knows_of_the_memory_mapped_behind_it_since() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let none = DirtySurfaceIndex::default();
+        let _ = bind_undeclared(&mut cache, &mut bus, 12 * MIB, &none);
+        assert_eq!(windows(&cache), [(12 * MIB, 8 * MIB)]);
+        bus.ram.resize(usize::try_from(28 * MIB).unwrap(), 0);
+        bus.mapping += 1;
+        let _ = bind_undeclared(&mut cache, &mut bus, 0, &none);
+        assert_eq!(windows(&cache), [(0, 20 * MIB)]);
+        // One near its end gets what follows, not just the rest of it.
+        let (_, len) = bind_undeclared(&mut cache, &mut bus, 19 * MIB, &none);
+        assert_eq!(len, 9 * MIB);
+    }
+
+    #[test]
+    fn a_buffer_gets_the_drawn_memory_that_was_mapped_behind_its_window() {
+        let mut bus = FlatBus::new(8);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        let _ = bind_beside(&mut cache, &mut bus, 0x1000, &surfaces);
+        bus.ram.resize(bus.ram.len() * 2, 0);
+        bus.mapping += 1;
+        surfaces.pre_mark(1, Arc::from([(VA + 8 * MIB, 0x1000)]));
+        // One that has enough of the window sees the change first.
+        let _ = bind_beside(&mut cache, &mut bus, 0x1000, &surfaces);
+        assert_eq!(windows(&cache), [(0, 8 * MIB)]);
+        let buffer = (0x1000, 10 * MIB);
+        let (_, len) = bind_declared(&mut cache, &mut bus, buffer, true, &surfaces);
+        assert_eq!(len, 16 * MIB - 0x1000);
+    }
+
+    #[test]
+    fn a_window_that_replaces_a_written_one_keeps_a_copy_for_the_host() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        surfaces.pre_mark(1, Arc::from([(VA + MIB, 0x1000)]));
+        let _ = bind_beside(&mut cache, &mut bus, 0x1000, &surfaces);
+        let buffer = (0x1000, 2 * MIB);
+        let _ = bind_declared(&mut cache, &mut bus, buffer, false, &surfaces);
+        assert_eq!(windows(&cache), [(0, 16 * MIB)]);
+        assert!(cache.entries[&VA].host_cached);
+    }
+
+    #[test]
+    fn a_draw_without_the_cache_reports_the_cap_only_for_a_buffer_that_it_cuts() {
+        use super::super::ssbos::{StageSsboAcc, fetch_stage_ssbos};
+        use viberden_shader::{ShaderStage, SsboBinding, SsboWriteExtent};
+        for (mapped, size_follows, len, is_cut) in [
+            (20, false, 16 * MIB, true),
+            (20, true, 0x100, false),
+            (8, false, 8 * MIB, false),
+        ] {
+            let mut bus = FlatBus::new(mapped);
+            let ssbo = SsboBinding {
+                binding: 160,
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                min_byte_range: 16,
+                writable: true,
+                write_extent: SsboWriteExtent::default(),
+                array: None,
+                size_follows,
+            };
+            let cbuf = [VA.to_le_bytes(), 0x100u64.to_le_bytes()].concat();
+            let cbufs = [(ShaderStage::Fragment, 0, cbuf)];
+            let mut acc = StageSsboAcc::default();
+            fetch_stage_ssbos(
+                ShaderStage::Fragment,
+                &[ssbo],
+                &cbufs,
+                16,
+                &mut bus,
+                &mut acc,
+            )
+            .unwrap();
+            let bound = (acc.slices[0].2.len() as u64, acc.any_cap_hit);
+            assert_eq!(bound, (len, is_cut));
+        }
+    }
+
+    #[test]
+    fn a_constant_buffer_comes_from_the_window_that_holds_all_of_it() {
+        let mut bus = FlatBus::new(20);
+        let mut cache = SsboContentCache::default();
+        let surfaces = DirtySurfaceIndex::default();
+        surfaces.pre_mark(1, Arc::from([(VA + 5 * MIB, 0x1000)]));
+        let near = (4 * MIB + 0x1000, 0x100);
+        let _ = bind_declared(&mut cache, &mut bus, near, false, &surfaces);
+        let none = DirtySurfaceIndex::default();
+        let (long, _) = bind_declared(&mut cache, &mut bus, (0x1000, 0x100), false, &none);
+        assert_eq!(windows(&cache), [(0, 16 * MIB), (4 * MIB, MIB)]);
+        cache.mark_entry_gpu_dirty(VA, long);
+        cache.invalidate_lookup();
+        let slice =
+            cache.try_get_dirty_resident_ubo_slice(VA + near.0, 2 * MIB, Some(&none), &mut bus);
+        assert_eq!(slice, Some((long, near.0)));
+    }
+
     #[test]
     fn no_join_over_a_surface_that_only_the_gpu_holds() {
         let mut bus = FlatBus::new(40);
@@ -3307,7 +5491,7 @@ mod joined_window_tests {
                 let _ = bind(&mut cache, &mut bus, off * MIB, 16, true);
             }
             assert_eq!(windows(&cache), [(0, 28 * MIB)]);
-            assert!(!cache.entries[&VA].cap_hit);
+            assert!(!cache.entries[&VA].end.is_cap());
         }
     }
 
@@ -3766,6 +5950,82 @@ mod hot_page_tests {
     }
 
     #[test]
+    fn a_write_in_the_middle_of_a_look_with_epochs_is_found_by_the_next_one() {
+        use crate::maxwell_3d_sink::racing_bus::{PAGE, PAGES, RacingBus, VA};
+        for seed in 0..300 {
+            let mut bus = RacingBus::new(seed);
+            let mut cache = SsboContentCache {
+                hot_page_cooldown_enabled: seed % 2 == 0,
+                ..SsboContentCache::default()
+            };
+            let mut on_gpu = Vec::new();
+            let mut draw = |cache: &mut SsboContentCache, bus: &mut RacingBus| {
+                cache.sync_landed_ssbos(bus);
+                if seed % 3 == 0
+                    && let Some(content_id) = cache.entries.get(&VA).map(|entry| entry.content_id)
+                {
+                    cache.mark_entry_gpu_dirty(VA, content_id);
+                }
+                let epochs = SsboEpochSnapshot::capture(bus, &cache.dirty_ssbos);
+                let reach = BindingReach::declared(4, None);
+                let _ = cache
+                    .get_or_probe_for_access_with_epochs(
+                        VA,
+                        reach,
+                        16,
+                        false,
+                        Some(epochs),
+                        None,
+                        None,
+                        bus,
+                    )
+                    .unwrap();
+                for update in cache.take_pending_updates() {
+                    match update {
+                        ResidentSsboUpdate::Upload { bytes, .. } => on_gpu = bytes.to_vec(),
+                        ResidentSsboUpdate::Patch { patches, .. } => {
+                            for (at, bytes) in patches {
+                                let at = usize::try_from(at).unwrap();
+                                on_gpu[at..at + bytes.len()].copy_from_slice(&bytes);
+                            }
+                        }
+                        ResidentSsboUpdate::Evict { .. } => {}
+                    }
+                }
+                on_gpu.clone()
+            };
+            for round in 0..60 {
+                if bus.roll(8) == 0 {
+                    bus.map_elsewhere();
+                }
+                if bus.roll(4) == 0 {
+                    cache.on_submit_boundary();
+                }
+                if bus.roll(8) == 0 {
+                    for _ in 0..bus.roll(16) {
+                        cache.on_submit_boundary();
+                        draw(&mut cache, &mut bus);
+                    }
+                }
+                if bus.roll(8) == 0 {
+                    let value = u8::try_from(bus.roll(256)).unwrap();
+                    for page in 0..PAGES {
+                        bus.write(page * PAGE, value);
+                    }
+                }
+                bus.race();
+                for _ in 0..=bus.roll(2) {
+                    draw(&mut cache, &mut bus);
+                }
+                if bus.settle() {
+                    cache.on_submit_boundary();
+                }
+                assert!(draw(&mut cache, &mut bus) == bus.ram(), "{seed} {round}");
+            }
+        }
+    }
+
+    #[test]
     fn a_write_in_the_middle_of_a_look_beside_a_surface_is_found_by_the_next_one() {
         use crate::maxwell_3d_sink::racing_bus::{PAGE, RacingBus, VA};
         // The GPU draws to this page. What the window has there matters only to who asks for it.
@@ -4127,10 +6387,10 @@ mod hot_page_tests {
                     scene.window.bus.cpu_write(5, step);
                     scene.bind(0, BindingReach::exactly(3 * page));
                     assert_eq!(scene.landed(), (false, 0), "gpu_dirty={gpu_dirty}");
-                    assert_eq!(scene.window.on_gpu[5 * PAGE], step);
                     // It ends where the surface starts, or starts where that ends.
                     scene.bind(2, BindingReach::declared(4, Some(page)));
                     scene.bind(4, BindingReach::declared(4, None));
+                    assert_eq!(scene.window.on_gpu[5 * PAGE], step);
                     assert_eq!(scene.landed(), (false, 0), "gpu_dirty={gpu_dirty}");
                 }
                 assert!(scene.left_out());
@@ -4172,6 +6432,8 @@ mod hot_page_tests {
                 scene.draw_surface(step);
                 scene.window.bus.cpu_write(5, step);
                 scene.bind(0, BindingReach::exactly(3 * page));
+                assert_eq!(scene.landed(), (false, last), "gpu_dirty={gpu_dirty}");
+                scene.bind(5, BindingReach::exactly(page));
                 assert_eq!(scene.landed(), (false, last), "gpu_dirty={gpu_dirty}");
                 assert_eq!(scene.window.on_gpu[5 * PAGE], step);
                 assert_eq!(scene.window.hot_pages(), 1);
@@ -4639,5 +6901,1400 @@ mod hot_page_tests {
         assert_eq!(window.hot_pages(), 0);
         window.submit(&[(3, 0xA2)]);
         assert_eq!(window.on_gpu[3 * PAGE], 0xA2);
+    }
+
+    #[test]
+    fn gpu_landed_pages_do_not_promote_to_hot_pages_and_fast_stamp_skips_revalidation() {
+        let mut window = Window::new(false);
+        window.draw();
+        let cid = window.cache.entries.get(&VA).unwrap().content_id;
+        let landed_page = PageIndex::new((VA >> 12) + 3);
+        // Repeatedly deliver early-landed sync notifications for page 3 before dirtying page 3:
+        // each landing suppresses one strike increment so page 3 never promotes to `hot_pages`.
+        for step in 1..=(SSBO_HOT_PAGE_STRIKE_THRESHOLD + 2) {
+            window
+                .cache
+                .dirty_ssbos
+                .push_host_sync_regions(VA, cid, vec![0], vec![landed_page]);
+            window.cache.sync_landed_ssbos(&mut window.bus);
+            window.bus.copy(3, step);
+            window.draw();
+        }
+        assert_eq!(
+            window.hot_pages(),
+            0,
+            "GPU-landed pages must not become hot_pages"
+        );
+
+        // Repeated clean lookups (including across submit boundaries) hit the RO-armed fast path
+        // with zero guest RAM re-reads; a CPU write bumps epochs and invalidates immediately.
+        let hits_before = window.cache.hits;
+        let reads_before = window.bus.reads[3];
+        window.draw();
+        window.cache.on_submit_boundary();
+        window.draw();
+        assert_eq!(window.cache.hits, hits_before.saturating_add(2));
+        assert_eq!(window.bus.reads[3], reads_before);
+        let armed_before = window
+            .cache
+            .entries
+            .get(&VA)
+            .unwrap()
+            .armed_invalidation_epoch;
+        assert_eq!(armed_before, window.bus.armed_invalidation_epoch());
+        // A CPU write bumps write/page/armed epochs and triggers a re-read of page 3.
+        window.bus.cpu_write(3, 0xFE);
+        assert_ne!(armed_before, window.bus.armed_invalidation_epoch());
+        window.draw();
+        assert!(window.bus.reads[3] > reads_before);
+    }
+
+    #[test]
+    fn hot_page_entry_hits_fast_stamp_and_invalidates_on_inline_hit_gen_or_submit() {
+        let mut window = Window::new(false);
+        for step in 1..=SSBO_HOT_PAGE_STRIKE_THRESHOLD {
+            window.submit(&[(3, step)]);
+        }
+        assert_eq!(window.hot_pages(), 1);
+        window.draw();
+        let s1 = window.cache.entries.get(&VA).unwrap().last_validated_fast;
+        assert_eq!(s1.0, window.cache.submit_seq);
+        assert_eq!(s1.6, window.cache.hot_inline_hit_gen);
+        // Same-submit lookup with unchanged epochs hits fast stamp without re-reading page 3.
+        let reads_before = window.bus.reads[3];
+        window.draw();
+        assert_eq!(window.bus.reads[3], reads_before);
+        // Bumping `hot_inline_hit_gen` invalidates `fast_stamp`.
+        window.cache.hot_inline_hit_gen = window.cache.hot_inline_hit_gen.wrapping_add(1);
+        window.draw();
+        assert_eq!(
+            window.cache.entries.get(&VA).unwrap().last_validated_fast.6,
+            window.cache.hot_inline_hit_gen
+        );
+        // Advancing `submit_seq` invalidates `fast_stamp`.
+        window.cache.on_submit_boundary();
+        window.draw();
+        assert_eq!(
+            window.cache.entries.get(&VA).unwrap().last_validated_fast.0,
+            window.cache.submit_seq
+        );
+    }
+
+    #[test]
+    fn fast_stamp_survives_unrelated_inline_cbuf_write_on_hot_page_window() {
+        let mut window = Window::new(false);
+        for step in 1..=SSBO_HOT_PAGE_STRIKE_THRESHOLD {
+            window.submit(&[(3, step)]);
+        }
+        assert_eq!(window.hot_pages(), 1);
+        let draw_with_epochs = |w: &mut Window| {
+            let epochs = SsboEpochSnapshot::capture(&w.bus, &w.cache.dirty_ssbos);
+            let (seen, _) = w
+                .cache
+                .get_or_probe_for_access_with_epochs(
+                    VA,
+                    BindingReach::declared(4, None),
+                    16,
+                    false,
+                    Some(epochs),
+                    None,
+                    None,
+                    &mut w.bus,
+                )
+                .unwrap();
+            assert!(seen[..] == w.bus.ram, "host copy");
+            w.in_flight = Some(seen);
+            w.apply_updates();
+        };
+        draw_with_epochs(&mut window);
+        let stamped = window.cache.entries.get(&VA).unwrap().last_validated_fast;
+        let reads_before = window.bus.reads[3];
+        // Simulate an unrelated inline cbuf write: `global_write_epoch` bumps, while
+        // `non_inline_write_epoch` and `hot_inline_hit_gen` stay unchanged.
+        window.bus.writes_seen += 1;
+        window.bus.inline_writes += 1;
+        draw_with_epochs(&mut window);
+        assert_eq!(window.bus.reads[3], reads_before);
+        assert_eq!(
+            window.cache.entries.get(&VA).unwrap().last_validated_fast.4,
+            stamped.4
+        );
+        // A non-inline write (e.g. CPU store on another page) bumps `non_inline_write_epoch`
+        // and invalidates `fast_stamp`.
+        window.bus.writes_seen += 1;
+        draw_with_epochs(&mut window);
+        assert_ne!(
+            window.cache.entries.get(&VA).unwrap().last_validated_fast.4,
+            stamped.4
+        );
+    }
+
+    #[test]
+    fn direct_mapped_lookup_cache_invalidates_across_pages_and_wraps() {
+        let mut cache = SsboContentCache::default();
+        let base = 0x4000_0000u64;
+        let len = 0x4000u64;
+        cache.record_lookup(base, (base, len, WindowEnd::Unmapped));
+        cache.record_lookup(base + 0x2000, (base, len, WindowEnd::Unmapped));
+        // Evicting L0 (`last_entry`) still hits L1 `lookup_cache` for both pages.
+        cache.last_entry = NO_WINDOW;
+        assert_eq!(cache.find_covering_entry_base(base, 16, 16, 16), Some(base));
+        cache.last_entry = NO_WINDOW;
+        assert_eq!(
+            cache.find_covering_entry_base(base + 0x2000, 16, 16, 16),
+            Some(base)
+        );
+        // Generation bump invalidates ALL pages of the multi-page entry at once.
+        cache.invalidate_lookup();
+        assert_eq!(cache.find_covering_entry_base(base, 16, 16, 16), None);
+        assert_eq!(
+            cache.find_covering_entry_base(base + 0x2000, 16, 16, 16),
+            None
+        );
+        // Wrap-around at `u32::MAX` resets generation to 1 and clears the table.
+        cache.lookup_clear_gen = u32::MAX;
+        cache.record_lookup(base, (base, len, WindowEnd::Unmapped));
+        cache.invalidate_lookup();
+        assert_eq!(cache.lookup_clear_gen, 1);
+        assert_eq!(cache.find_covering_entry_base(base, 16, 16, 16), None);
+        assert!(cache.lookup_cache.iter().all(|&(_, _, _, g)| g == 0));
+    }
+
+    #[test]
+    fn epoch_snapshot_skips_effective_mapping_epochs_until_cap_hit() {
+        struct CountingEpochBus {
+            inval_calls: std::cell::Cell<usize>,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for CountingEpochBus {
+            fn read_gpu(&mut self, _gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                dst.fill(0);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for CountingEpochBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+                self.inval_calls
+                    .set(self.inval_calls.get().saturating_add(1));
+                Some((1, 1))
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+        }
+        let bus = CountingEpochBus {
+            inval_calls: std::cell::Cell::new(0),
+        };
+        let dirty = DirtySsboIndex::default();
+        let snap = SsboEpochSnapshot::capture(&bus, &dirty);
+        assert_eq!(snap.gmmu_raw, Some(1));
+        assert_eq!(snap.host_raw, Some(1));
+        assert_eq!(bus.inval_calls.get(), 0);
+    }
+
+    #[test]
+    fn ro_armed_zero_hot_page_ssbo_fast_hit_survives_submit_and_invalidates_on_armed_overlay_or_sync()
+     {
+        struct ArmedTestBus {
+            ram: Vec<u8>,
+            base: u64,
+            armed_ep: u64,
+            global_ep: u64,
+            page_ep: u64,
+            read_calls: usize,
+        }
+        impl GpuMemoryReader for ArmedTestBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.read_calls = self.read_calls.saturating_add(1);
+                let off = usize::try_from(gpu_va.get().saturating_sub(self.base)).unwrap();
+                let src = self.ram.get(off..off.saturating_add(dst.len())).ok_or(
+                    GpuExecError::UnmappedGpuVa {
+                        gpu_va,
+                        len: ByteLen::new(dst.len() as u64),
+                    },
+                )?;
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for ArmedTestBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                let start = gpu_va.get();
+                let end = start.saturating_add(len.get());
+                let ram_end = self.base.saturating_add(self.ram.len() as u64);
+                if start < self.base || end > ram_end {
+                    return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+                }
+                out.push((start, len.get()));
+                Ok(())
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+            ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+                let first = gpu_va.get() >> 12;
+                let last = gpu_va.get().saturating_add(len.get().saturating_sub(1)) >> 12;
+                Ok(Some(
+                    (first..=last)
+                        .map(|p| (PageIndex::new(p), ContentEpoch::new(self.page_ep)))
+                        .collect(),
+                ))
+            }
+            fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+                stamps.iter().all(|&(_, ep)| ep.get() == self.page_ep)
+            }
+            fn find_dirty_gpu_pages(
+                &self,
+                stamps: &[(PageIndex, ContentEpoch)],
+                out: &mut Vec<PageIndex>,
+            ) -> bool {
+                for &(pg, ep) in stamps {
+                    if ep.get() != self.page_ep {
+                        out.push(pg);
+                    }
+                }
+                true
+            }
+        }
+
+        let base = 0x20_0000_u64;
+        let mut bus = ArmedTestBus {
+            ram: vec![0xAAu8; 0x2000],
+            base,
+            armed_ep: 10,
+            global_ep: 100,
+            page_ep: 5,
+            read_calls: 0,
+        };
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            retain_host_bytes: true,
+            ..Default::default()
+        };
+        let (sb, _) = cache
+            .get_or_probe_for_access(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                true,
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let cid = sb.content_id;
+        assert_eq!(bus.read_calls, 1);
+        let hits_after_miss = cache.hits;
+
+        // Advance submit_seq, global_write_epoch, and record an unrelated dirty SSBO mutation:
+        // RO-armed zero-hot-page entry must stay a fast hit with zero guest RAM re-reads.
+        cache.on_submit_boundary();
+        cache.on_submit_boundary();
+        bus.global_ep = 999;
+        dirty.insert_dirty_spans(
+            0x90_0000,
+            cid.saturating_add(7),
+            1,
+            &[(0, 0x100)],
+            &[(0, 0x100)],
+            &[(0, 0x90_0000, 0x1000)],
+        );
+        let snap = SsboEpochSnapshot::capture(&bus, &dirty);
+        let (sb2, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(sb2.content_id, cid);
+        assert_eq!(bus.read_calls, 1);
+        assert_eq!(cache.hits, hits_after_miss.saturating_add(1));
+
+        // 1) Bump armed_invalidation_epoch (e.g. overlapping GPU producer write): must re-read.
+        bus.ram[0] = 0xBB;
+        bus.armed_ep = 11;
+        bus.page_ep = 6;
+        let snap2 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let (sb3, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap2),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(sb3.content_id, cid);
+        assert!(bus.read_calls >= 2);
+        let reads_after_armed_bump = bus.read_calls;
+
+        // 2) Record a pending CPU overlay for THIS window: must NOT take the fast hit that skips overlays.
+        dirty.insert_dirty_spans(
+            base,
+            cid,
+            2,
+            &[(0, 0x1000)],
+            &[(0, 0x1000)],
+            &[(0, base, 0x2000)],
+        );
+        cache.mark_entry_gpu_dirty(base, cid);
+        assert!(dirty.try_record_overlays(&[(base + 0x10, &[0xCC, 0xDD])]));
+        let snap3 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let _ = cache
+            .get_or_probe_for_access_with_epochs(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap3),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let updates = cache.take_pending_updates();
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                ResidentSsboUpdate::Patch { content_id, patches, .. }
+                    if *content_id == cid && patches.iter().any(|(off, bytes)| *off == 0x10 && bytes == &[0xCC, 0xDD])
+            )),
+            "expected pending CPU overlay to be flushed rather than bypassed by RO-armed fast hit"
+        );
+        let _ = reads_after_armed_bump;
+
+        // 3) Pending host sync (async landing) must bypass the fast hit and clear `armed_invalidation_epoch`.
+        let landed = dirty.take_overlapping_phys(&[(base, 0x1000)]);
+        assert!(!landed.records.is_empty());
+        dirty.push_host_sync_regions(base, cid, vec![], vec![]);
+        assert!(dirty.has_pending_syncs());
+        cache.sync_landed_ssbos(&mut bus);
+        assert!(
+            cache
+                .entries
+                .get(&base)
+                .is_some_and(|e| e.armed_invalidation_epoch.is_none())
+        );
+    }
+
+    #[test]
+    fn gpu_written_pages_skip_recheck_and_clear_on_landing() {
+        use viberden_gpu_core::maxwell::GpuMemoryReader;
+        struct GpuWrittenBus {
+            ram: Vec<u8>,
+            base: u64,
+            armed_ep: u64,
+            page_eps: [u64; 2],
+        }
+        impl GpuMemoryReader for GpuWrittenBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                let off = usize::try_from(gpu_va.get().saturating_sub(self.base)).unwrap();
+                let src = self.ram.get(off..off.saturating_add(dst.len())).ok_or(
+                    GpuExecError::UnmappedGpuVa {
+                        gpu_va,
+                        len: ByteLen::new(dst.len() as u64),
+                    },
+                )?;
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for GpuWrittenBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                let off = gpu_va
+                    .get()
+                    .checked_sub(self.base)
+                    .ok_or(GpuExecError::UnmappedGpuVa { gpu_va, len })?;
+                if off.saturating_add(len.get()) > self.ram.len() as u64 {
+                    return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+                }
+                out.push((off, len.get()));
+                Ok(())
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                gpu_va: GpuVAddr,
+                len: ByteLen,
+            ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+                let off = gpu_va.get().saturating_sub(self.base);
+                let first = off >> 12;
+                let last = off.saturating_add(len.get().saturating_sub(1)) >> 12;
+                Ok(Some(
+                    (first..=last)
+                        .map(|p| {
+                            let ep = self.page_eps.get(p as usize).copied().unwrap_or(1);
+                            (PageIndex::new(p), ContentEpoch::new(ep))
+                        })
+                        .collect(),
+                ))
+            }
+            fn find_dirty_gpu_pages(
+                &self,
+                stamps: &[(PageIndex, ContentEpoch)],
+                out_dirty_pages: &mut Vec<PageIndex>,
+            ) -> bool {
+                for &(pg, expected) in stamps {
+                    let cur = self.page_eps.get(pg.get() as usize).copied().unwrap_or(1);
+                    if cur != expected.get() {
+                        out_dirty_pages.push(pg);
+                    }
+                }
+                true
+            }
+        }
+
+        let base = 0x1_0000_0000_u64;
+        let mut bus = GpuWrittenBus {
+            ram: vec![0x33u8; 0x2000],
+            base,
+            armed_ep: 1,
+            page_eps: [1, 1],
+        };
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            retain_host_bytes: true,
+            ..SsboContentCache::default()
+        };
+        let (sb, _) = cache
+            .get_or_probe_for_access(
+                base,
+                BindingReach::exactly(0x2000),
+                16,
+                true,
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let cid = sb.content_id;
+        // Mark full page 0 as GPU-written by this window.
+        dirty.insert_dirty_spans(
+            base,
+            cid,
+            1,
+            &[(0, 0x1000)],
+            &[(0, 0x1000)],
+            &[(0, 0, 0x1000)],
+        );
+        cache.mark_entry_gpu_dirty(base, cid);
+        bus.page_eps[0] = 2;
+        bus.armed_ep = 2;
+        assert!(cache.refresh_gpu_dirty_clean_pages(base, &(0..0x2000), None, &mut bus));
+        // Page 0 was 100% covered by `written`, so it must now be recorded in `gpu_written_pages`.
+        assert!(
+            cache
+                .entries
+                .get(&base)
+                .unwrap()
+                .gpu_written_pages
+                .contains(&PageIndex::new(0))
+        );
+        // Landing page 0 clears it from `gpu_written_pages`.
+        let taken = dirty.take_overlapping_phys(&[(0, 0x1000)]);
+        assert!(!taken.records.is_empty());
+        dirty.push_host_sync_regions(base, cid, vec![0], vec![PageIndex::new(0)]);
+        cache.sync_landed_ssbos(&mut bus);
+        assert!(
+            !cache
+                .entries
+                .get(&base)
+                .unwrap()
+                .gpu_written_pages
+                .contains(&PageIndex::new(0))
+        );
+    }
+
+    #[test]
+    fn note_self_producer_marked_advances_armed_epoch_only_without_concurrent_invalidation() {
+        struct SelfMarkBus {
+            armed: u64,
+            begun_armed: u64,
+            reg_armed: u64,
+        }
+        impl GpuMemoryReader for SelfMarkBus {
+            fn read_gpu(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for SelfMarkBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed)
+            }
+            fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.begun_armed)
+            }
+            fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
+                (region_idx == 0).then_some(self.reg_armed)
+            }
+        }
+
+        let base = 0x10_0000_u64;
+        let cid = 99_u64;
+        let mut bus = SelfMarkBus {
+            armed: 5,
+            begun_armed: 5,
+            reg_armed: 2,
+        };
+        let mut cache = SsboContentCache::default();
+        let entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0u8; 0x2000])),
+            end: WindowEnd::Unmapped,
+            content_id: cid,
+            host_cached: false,
+            gpu_dirty: true,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::from_region_indices(&bus, [0]),
+            armed_invalidation_epoch: Some(5),
+            page_stamps: vec![
+                (PageIndex::new(0), ContentEpoch::new(1)),
+                (PageIndex::new(1), ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            phys_ranges_cached: Vec::new(),
+            phys_index_wide: false,
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: Vec::new(),
+            hot_page_stamps: Vec::new(),
+            hot_region_epochs: Vec::new(),
+            hot_global_write_epoch: 0,
+            hot_non_inline_write_epoch: 0,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: 0,
+            hot_regions_submit_seq: 0,
+            hot_surfaces_checked_submit_seq: 0,
+            hot_va_min: usize::MAX,
+            hot_va_max: 0,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
+            written_meta_arc: None,
+            last_used: 1,
+        };
+        cache.entries.insert(base, entry);
+
+        // Matching own bump (5 -> 6): advances `armed_invalidation_epoch` and updates region epoch.
+        bus.armed = 6;
+        bus.begun_armed = 6;
+        bus.reg_armed = 3;
+        cache.note_self_producer_marked(base, cid, &[(0, 0x1000)], 5, 6, &bus);
+        let e = cache.entries.get(&base).unwrap();
+        assert_eq!(e.armed_invalidation_epoch, Some(6));
+        assert!(e.gpu_written_pages.contains(&PageIndex::new(0)));
+        assert!(e.region_epochs.is_valid(&bus));
+
+        // Concurrent unrelated armed bump (7 != post_armed 6): must NOT advance; clears epoch and expires region.
+        bus.armed = 7;
+        bus.begun_armed = 7;
+        bus.reg_armed = 4;
+        cache.note_self_producer_marked(base, cid, &[(0x1000, 0x1000)], 6, 7, &bus);
+        bus.armed = 8;
+        bus.begun_armed = 8;
+        cache
+            .entries
+            .get_mut(&base)
+            .unwrap()
+            .armed_invalidation_epoch = Some(6);
+        cache.note_self_producer_marked(base, cid, &[(0x1000, 0x1000)], 6, 7, &bus);
+        let e2 = cache.entries.get(&base).unwrap();
+        assert_eq!(e2.armed_invalidation_epoch, None);
+        assert!(!e2.region_epochs.is_valid(&bus));
+    }
+
+    #[test]
+    fn cross_va_same_submit_gpu_write_invalidates_hot_page_fast_stamp_and_disjoint_lookup_skips_read()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        struct AliasHotBus {
+            ram: Vec<u8>,
+            reads: AtomicUsize,
+            armed_ep: u64,
+            non_inline_ep: u64,
+            global_ep: u64,
+            reg_write_ep: u64,
+        }
+        impl GpuMemoryReader for AliasHotBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let off = usize::try_from(gpu_va.get() & 0x3FFF).unwrap_or(0);
+                if let Some(src) = self.ram.get(off..off.saturating_add(dst.len())) {
+                    dst.copy_from_slice(src);
+                    Ok(())
+                } else {
+                    Err(GpuExecError::UnmappedGpuVa {
+                        gpu_va,
+                        len: ByteLen::new(dst.len() as u64),
+                    })
+                }
+            }
+        }
+        impl GpuMemoryBus for AliasHotBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn non_inline_write_epoch(&self) -> Option<u64> {
+                Some(self.non_inline_ep)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+                (region_idx == 0).then_some(self.reg_write_ep)
+            }
+            fn physical_region_armed_invalidation_epoch(&self, region_idx: usize) -> Option<u64> {
+                (region_idx == 0).then_some(self.armed_ep)
+            }
+            fn refresh_dirty_gpu_page_epochs(
+                &self,
+                stamps: &mut [(PageIndex, ContentEpoch)],
+                out_dirty_indices: &mut Vec<usize>,
+            ) -> bool {
+                for (i, _) in stamps.iter().enumerate() {
+                    out_dirty_indices.push(i);
+                }
+                true
+            }
+            fn read_physical_if_changed(
+                &self,
+                phys: u64,
+                expected: &[u8],
+                dst: &mut [u8],
+            ) -> Option<bool> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let off = usize::try_from(phys).ok()?;
+                let src = self.ram.get(off..off.saturating_add(expected.len()))?;
+                if src == expected {
+                    Some(false)
+                } else {
+                    dst.copy_from_slice(src);
+                    Some(true)
+                }
+            }
+        }
+
+        let va_a = 0x10_0000_u64;
+        let va_b = 0x20_0000_u64;
+        let cid_a = 10_u64;
+        let cid_b = 20_u64;
+        let dirty = Arc::new(DirtySsboIndex::default());
+        let mut cache = SsboContentCache {
+            dirty_ssbos: Arc::clone(&dirty),
+            ..Default::default()
+        };
+        let hot_pg = PageIndex::new(0);
+        let mut bus = AliasHotBus {
+            ram: vec![0x11u8; 0x4000],
+            reads: AtomicUsize::new(0),
+            armed_ep: 1,
+            non_inline_ep: 1,
+            global_ep: 1,
+            reg_write_ep: 1,
+        };
+        let entry_a = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x11u8; 0x2000])),
+            end: WindowEnd::Unmapped,
+            content_id: cid_a,
+            host_cached: false,
+            gpu_dirty: false,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::from_region_indices(&bus, [0]),
+            armed_invalidation_epoch: Some(1),
+            page_stamps: vec![
+                (PageIndex::new(0), ContentEpoch::new(1)),
+                (PageIndex::new(1), ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            phys_ranges_cached: Vec::new(),
+            phys_index_wide: false,
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: vec![SsboHotPage {
+                page: hot_pg,
+                phys_addr: 0,
+                va_off: 0,
+                len: 0x1000,
+                shadow: vec![0x11u8; 0x1000].into_boxed_slice(),
+                clean_submits: 0,
+                last_clean_submit_seq: 0,
+                checked_submit_seq: cache.submit_seq,
+            }],
+            hot_page_stamps: vec![(hot_pg, ContentEpoch::new(1))],
+            hot_region_epochs: vec![(0, 1)],
+            hot_global_write_epoch: 1,
+            hot_non_inline_write_epoch: 1,
+            hot_inline_hit_gen: cache.hot_inline_hit_gen,
+            hot_checked_submit_seq: cache.submit_seq,
+            hot_regions_submit_seq: cache.submit_seq,
+            hot_surfaces_checked_submit_seq: cache.submit_seq,
+            hot_va_min: 0,
+            hot_va_max: 0x1000,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
+            written_meta_arc: None,
+            last_used: 1,
+        };
+        cache.record_hot_page_bloom(hot_pg);
+        cache.entries.insert(va_a, entry_a);
+        cache.record_lookup(va_a, (va_a, 0x2000, WindowEnd::Unmapped));
+
+        // 1) Initial lookup validates Entry A and populates `last_validated_fast`.
+        let snap0 = SsboEpochSnapshot::capture(&bus, &dirty);
+        let _ = cache
+            .get_or_probe_for_access_with_epochs(
+                va_a,
+                BindingReach::exactly(0x2000),
+                16,
+                false,
+                Some(snap0),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let reads_after_init = bus.reads.load(Ordering::Relaxed);
+
+        // 2) New submit: lookup disjoint page [0x1000, 0x2000) skips hot-page DRAM reads entirely.
+        cache.submit_seq = cache.submit_seq.wrapping_add(1);
+        bus.ram.as_mut_slice().first_mut().map(|b| *b = 0x22);
+        let snap_disjoint = SsboEpochSnapshot::capture(&bus, &dirty);
+        let _ = cache
+            .get_or_probe_for_access_with_epochs(
+                va_a + 0x1000,
+                BindingReach::exactly(0x1000),
+                16,
+                false,
+                Some(snap_disjoint),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(bus.reads.load(Ordering::Relaxed), reads_after_init);
+        assert_ne!(
+            cache.entries.get(&va_a).unwrap().hot_checked_submit_seq,
+            cache.submit_seq
+        );
+
+        // 3) Overlapping lookup in same submit checks hot page 0 and picks up 0x22.
+        let snap_ov = SsboEpochSnapshot::capture(&bus, &dirty);
+        let (sb_ov, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                va_a,
+                BindingReach::exactly(0x1000),
+                16,
+                false,
+                Some(snap_ov),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert!(bus.reads.load(Ordering::Relaxed) > reads_after_init);
+        assert_eq!(
+            cache
+                .entries
+                .get(&va_a)
+                .unwrap()
+                .bytes
+                .as_deref()
+                .and_then(|b| b.first())
+                .copied(),
+            Some(0x22)
+        );
+        assert_eq!(sb_ov.content_id, cid_a);
+        assert_eq!(
+            cache.entries.get(&va_a).unwrap().hot_checked_submit_seq,
+            cache.submit_seq
+        );
+
+        // 4) Reviewer #216 regression: Entry B on a different VA aliasing physical page 0 is
+        // written by the GPU in the SAME submit -> Entry A MUST NOT hit `last_validated_fast`!
+        let prev_fast = cache.entries.get(&va_a).unwrap().last_validated_fast;
+        bus.ram.as_mut_slice().first_mut().map(|b| *b = 0x99);
+        dirty.insert_dirty_spans(
+            va_b,
+            cid_b,
+            2,
+            &[(0, 0x1000)],
+            &[(0, 0x1000)],
+            &[(0, 0, 0x1000)],
+        );
+        bus.reg_write_ep = 2;
+        bus.non_inline_ep = 2;
+        bus.global_ep = 2;
+        let snap_after_gpu = SsboEpochSnapshot::capture(&bus, &dirty);
+        let reads_before_alias = bus.reads.load(Ordering::Relaxed);
+        let (sb_alias, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                va_a,
+                BindingReach::exactly(0x1000),
+                16,
+                false,
+                Some(snap_after_gpu),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_ne!(prev_fast.4, Some(bus.non_inline_ep));
+        assert!(bus.reads.load(Ordering::Relaxed) > reads_before_alias);
+        assert_eq!(sb_alias.content_id, cid_a);
+        assert_eq!(
+            cache
+                .entries
+                .get(&va_a)
+                .unwrap()
+                .bytes
+                .as_deref()
+                .and_then(|b| b.first())
+                .copied(),
+            Some(0x99)
+        );
+
+        // 5) Taking the overlapping dirty span bumps `dirty.land_gen()` -> also invalidates `fast_stamp`.
+        let prev_fast2 = cache.entries.get(&va_a).unwrap().last_validated_fast;
+        let _ = dirty.take_overlapping_phys(&[(0, 0x1000)]);
+        assert_ne!(prev_fast2.5, dirty.land_gen());
+        bus.ram.as_mut_slice().first_mut().map(|b| *b = 0xAA);
+        let snap_after_inval = SsboEpochSnapshot::capture(&bus, &dirty);
+        let reads_before_inval = bus.reads.load(Ordering::Relaxed);
+        let (sb_inval, _) = cache
+            .get_or_probe_for_access_with_epochs(
+                va_a,
+                BindingReach::exactly(0x1000),
+                16,
+                false,
+                Some(snap_after_inval),
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(sb_inval.content_id, cid_a);
+        // `non_inline_ep` did NOT change in step 5, only `dirty.land_gen()` did.
+        assert_eq!(prev_fast2.4, Some(bus.non_inline_ep));
+        assert_eq!(bus.reads.load(Ordering::Relaxed), reads_before_inval);
+        let _ = sb_inval;
+    }
+
+    #[test]
+    fn written_buffer_meta_arc_cached_and_refreshed_on_armed_epoch_change() {
+        struct ArmedMetaBus {
+            armed_ep: u64,
+            region_ep: u64,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for ArmedMetaBus {
+            fn read_gpu(&mut self, _gpu_va: GpuVAddr, out: &mut [u8]) -> Result<(), GpuExecError> {
+                out.fill(0x33);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for ArmedMetaBus {
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _data: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn begun_armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn physical_region_write_epoch(&self, _region_idx: usize) -> Option<u64> {
+                Some(self.region_ep)
+            }
+            fn physical_region_armed_invalidation_epoch(&self, _region_idx: usize) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+        }
+
+        let va = 0x4_0000_0000_u64;
+        let cid = 77_u64;
+        let mut cache = SsboContentCache::default();
+        let mut bus = ArmedMetaBus {
+            armed_ep: 10,
+            region_ep: 1,
+        };
+        let entry = SsboContentEntry {
+            byte_len: 0x2000,
+            bytes: Some(Arc::new(vec![0x33u8; 0x2000])),
+            end: WindowEnd::Unmapped,
+            content_id: cid,
+            host_cached: false,
+            gpu_dirty: true,
+            write_epoch: 1,
+            gmmu_mapping_gen: 1,
+            host_mapping_epoch: Some(1),
+            region_epochs: ArmedRegionEpochs::from_region_indices(&bus, [0]),
+            armed_invalidation_epoch: Some(10),
+            page_stamps: vec![
+                (PageIndex::new(0), ContentEpoch::new(1)),
+                (PageIndex::new(1), ContentEpoch::new(1)),
+            ],
+            phys_runs_by_pa: Vec::new(),
+            phys_ranges_cached: Vec::new(),
+            phys_index_wide: false,
+            left_out: LeftOutPages::default(),
+            rearm_strikes: FxHashMap::default(),
+            hot_pages: Vec::new(),
+            hot_page_stamps: Vec::new(),
+            hot_region_epochs: Vec::new(),
+            hot_global_write_epoch: 0,
+            hot_non_inline_write_epoch: 0,
+            hot_inline_hit_gen: 0,
+            hot_checked_submit_seq: 0,
+            hot_regions_submit_seq: 0,
+            hot_surfaces_checked_submit_seq: 0,
+            hot_va_min: usize::MAX,
+            hot_va_max: 0,
+            recently_landed_pages: Vec::new(),
+            gpu_written_pages: FxHashSet::default(),
+            last_validated_fast: (0, None, None, None, None, 0, 0),
+            meta_rev: 1,
+            page_stamps_arc: None,
+            written_meta_arc: None,
+            last_used: 1,
+        };
+        cache.entries.insert(va, entry);
+
+        let meta1 = cache.written_buffer_meta(va, cid).unwrap();
+        let meta2 = cache.written_buffer_meta(va, cid).unwrap();
+        assert!(Arc::ptr_eq(&meta1, &meta2));
+        assert_eq!(meta1.armed_invalidation_epoch, Some(10));
+
+        // Self producer marking updates `armed_invalidation_epoch` -> invalidates `written_meta_arc`
+        // and bumps `meta_rev` while keeping `page_stamps` Arc shared.
+        bus.armed_ep = 11;
+        let changed = cache.note_self_producer_marked(va, cid, &[(0, 0x1000)], 10, 11, &bus);
+        assert!(changed);
+        let meta3 = cache.written_buffer_meta(va, cid).unwrap();
+        assert!(!Arc::ptr_eq(&meta1, &meta3));
+        assert!(Arc::ptr_eq(&meta1.page_stamps, &meta3.page_stamps));
+        assert_eq!(meta3.armed_invalidation_epoch, Some(11));
+        assert!(meta3.meta_rev > meta1.meta_rev);
+
+        // Calling again with stale `pre_armed` returns false and preserves cached `Arc`.
+        assert!(!cache.note_self_producer_marked(va, cid, &[(0, 0x1000)], 10, 12, &bus));
+        let meta4 = cache.written_buffer_meta(va, cid).unwrap();
+        assert!(Arc::ptr_eq(&meta3, &meta4));
+    }
+
+    #[test]
+    fn invalidate_phys_ranges_leaves_out_only_overlapping_pages_without_eviction() {
+        use std::cell::Cell;
+
+        struct FourPageBus {
+            va_base: u64,
+            pa_base: u64,
+            ram: Vec<u8>,
+            armed_ep: u64,
+            global_ep: u64,
+            arm_calls: Cell<usize>,
+            read_calls: Cell<usize>,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for FourPageBus {
+            fn read_gpu(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.read_calls.set(self.read_calls.get() + 1);
+                let off = va
+                    .get()
+                    .checked_sub(self.va_base)
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va: va,
+                        len: ByteLen::new(dst.len() as u64),
+                    })? as usize;
+                let end = off
+                    .checked_add(dst.len())
+                    .filter(|&e| e <= self.ram.len())
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va: va,
+                        len: ByteLen::new(dst.len() as u64),
+                    })?;
+                dst.copy_from_slice(&self.ram[off..end]);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for FourPageBus {
+            fn write_gpu(&mut self, _: GpuVAddr, _: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+                let end = self.va_base + self.ram.len() as u64;
+                if va.get() < self.va_base || va.get() >= end {
+                    return None;
+                }
+                let avail = (end - va.get()) as usize;
+                Some((avail.min(len), true))
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                let off = va
+                    .get()
+                    .checked_sub(self.va_base)
+                    .ok_or(GpuExecError::UnmappedGpuVa { gpu_va: va, len })?;
+                if off.saturating_add(len.get()) > self.ram.len() as u64 {
+                    return Err(GpuExecError::UnmappedGpuVa { gpu_va: va, len });
+                }
+                out.push((self.pa_base + off, len.get()));
+                Ok(())
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.global_ep)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(self.armed_ep)
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                va: GpuVAddr,
+                len: ByteLen,
+            ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+                self.arm_calls.set(self.arm_calls.get() + 1);
+                let first = (self.pa_base + (va.get() - self.va_base)) >> 12;
+                let count = len.get().div_ceil(4096);
+                let mut stamps = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    stamps.push((PageIndex::new(first + i), ContentEpoch::new(1)));
+                }
+                Ok(Some(stamps))
+            }
+            fn find_dirty_gpu_pages(
+                &self,
+                stamps: &[(PageIndex, ContentEpoch)],
+                out: &mut Vec<PageIndex>,
+            ) -> bool {
+                for &(pg, ep) in stamps {
+                    if ep == ContentEpoch::ZERO {
+                        out.push(pg);
+                    }
+                }
+                true
+            }
+        }
+
+        let va = 0x20_0000_u64;
+        let pa = 0x80_0000_u64;
+        let mut ram = vec![0x11_u8; 4 * 4096];
+        for p in 0..4 {
+            ram[p * 4096..(p + 1) * 4096].fill(0x10 + p as u8);
+        }
+        let mut bus = FourPageBus {
+            va_base: va,
+            pa_base: pa,
+            ram,
+            armed_ep: 1,
+            global_ep: 1,
+            arm_calls: Cell::new(0),
+            read_calls: Cell::new(0),
+        };
+        let mut cache = SsboContentCache::default();
+        let (sb0, _) = cache
+            .get_or_probe_window(
+                va,
+                BindingReach::exactly(4 * 4096),
+                16,
+                false,
+                None,
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let cid0 = sb0.content_id;
+        assert!(cache.entries.contains_key(&va));
+
+        // Update page 2 in guest RAM and invalidate only page 2's physical range.
+        bus.ram[2 * 4096..3 * 4096].fill(0xEE);
+        let inval = [(pa + 2 * 4096, 4096)];
+        let mask = crate::maxwell_3d_sink::image_writes::phys_mask_for_ranges(&inval);
+        assert!(cache.invalidate_phys_ranges(&inval, mask, Some(&bus)));
+        assert!(
+            cache.entries.contains_key(&va),
+            "SSBO window must remain cached instead of being set aside"
+        );
+        assert!(!cache.entries[&va].left_out.is_empty());
+
+        // Reading disjoint page 0 must hit in O(1) without re-arming or reading page 2.
+        bus.arm_calls.set(0);
+        bus.read_calls.set(0);
+        let (sb_p0, _) = cache
+            .get_or_probe_window(
+                va,
+                BindingReach::exactly(4096),
+                16,
+                false,
+                None,
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(sb_p0.content_id, cid0);
+        assert_eq!(bus.arm_calls.get(), 0);
+        assert_eq!(bus.read_calls.get(), 0);
+
+        // Reading page 2 must bring it back and observe the new 0xEE bytes.
+        let (sb_p2, _) = cache
+            .get_or_probe_window(
+                va + 2 * 4096,
+                BindingReach::exactly(4096),
+                16,
+                false,
+                None,
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(sb_p2.content_id, cid0);
+        assert!(bus.read_calls.get() >= 1);
+        let host_bytes = cache.entries[&va].bytes.as_ref().unwrap();
+        assert_eq!(host_bytes[2 * 4096], 0xEE);
+        assert_eq!(host_bytes[0], 0x10);
+    }
+
+    #[test]
+    fn invalidate_phys_ranges_binary_search_zeroes_only_overlapping_pages_in_large_window() {
+        struct MultiPageBus {
+            ram: Vec<u8>,
+            va_base: u64,
+            pa_base: u64,
+        }
+        impl viberden_gpu_core::maxwell::GpuMemoryReader for MultiPageBus {
+            fn read_gpu(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                let off = (va.get() - self.va_base) as usize;
+                dst.copy_from_slice(&self.ram[off..off + dst.len()]);
+                Ok(())
+            }
+        }
+        impl GpuMemoryBus for MultiPageBus {
+            fn write_gpu(&mut self, _va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn gpu_ticks(&self) -> u64 {
+                0
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn host_mapping_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn armed_invalidation_epoch(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn resolve_gpu_physical_ranges(
+                &self,
+                va: GpuVAddr,
+                len: ByteLen,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                let off = va
+                    .get()
+                    .checked_sub(self.va_base)
+                    .ok_or(GpuExecError::UnmappedGpuVa { gpu_va: va, len })?;
+                if off.saturating_add(len.get()) > self.ram.len() as u64 {
+                    return Err(GpuExecError::UnmappedGpuVa { gpu_va: va, len });
+                }
+                out.push((self.pa_base + off, len.get()));
+                Ok(())
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                va: GpuVAddr,
+                len: ByteLen,
+            ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+                let off = va
+                    .get()
+                    .checked_sub(self.va_base)
+                    .ok_or(GpuExecError::UnmappedGpuVa { gpu_va: va, len })?;
+                let start_pg = (self.pa_base + off) >> 12;
+                let count = len.get().div_ceil(4096);
+                let stamps = (0..count)
+                    .map(|i| (PageIndex::new(start_pg + i), ContentEpoch::new(7)))
+                    .collect();
+                Ok(Some(stamps))
+            }
+        }
+
+        let va = 0x40_0000_u64;
+        let pa = 0x100_0000_u64;
+        let pages = 64_usize;
+        let mut bus = MultiPageBus {
+            ram: vec![0x55_u8; pages * 4096],
+            va_base: va,
+            pa_base: pa,
+        };
+        let mut cache = SsboContentCache::default();
+        let _ = cache
+            .get_or_probe_window(
+                va,
+                BindingReach::exactly((pages * 4096) as u64),
+                16,
+                false,
+                None,
+                None,
+                None,
+                &mut bus,
+            )
+            .unwrap();
+        let inval = [(pa + 17 * 4096, 3 * 4096)];
+        let mask = crate::maxwell_3d_sink::image_writes::phys_mask_for_ranges(&inval);
+        assert!(cache.invalidate_phys_ranges(&inval, mask, Some(&bus)));
+        let entry = &cache.entries[&va];
+        assert_eq!(entry.page_stamps.len(), pages);
+        for (i, &(_, ep)) in entry.page_stamps.iter().enumerate() {
+            if (17..20).contains(&i) {
+                assert_eq!(ep, ContentEpoch::ZERO, "page {i} should be zeroed");
+            } else {
+                assert_ne!(ep, ContentEpoch::ZERO, "page {i} must stay armed");
+            }
+        }
+        assert!(entry.left_out.overlaps(&(17 * 4096..20 * 4096)));
+        assert!(!entry.left_out.overlaps(&(0..17 * 4096)));
+        assert!(!entry.left_out.overlaps(&(20 * 4096..pages * 4096)));
     }
 }

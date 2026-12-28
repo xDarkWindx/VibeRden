@@ -1000,6 +1000,7 @@ impl VkHeadlessRenderer {
             .map_err(|e| vk_err("vkQueuePresentKHR", e));
         if res.is_ok() {
             sc.on_present_succeeded(img_idx, idx, present_fence.is_some(), fence_seq);
+            viberden_frame_trace::point(viberden_frame_trace::Kind::Present, 0);
         }
         res
     }

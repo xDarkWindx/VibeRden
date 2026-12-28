@@ -353,7 +353,8 @@ fn resident_srgb_unorm_alias_views_share_single_vk_image() {
 fn end_submit_and_sync_worker(sink: &mut VkMaxwell3dSink) {
     sink.flush_pending_async_msgs().unwrap();
     let (reply, done) = std::sync::mpsc::sync_channel(1);
-    sink.ensure_worker()
+    sink.image
+        .ensure_worker()
         .unwrap()
         .send(WorkerMsg::QueryResidentSurfaces { reply })
         .unwrap();
@@ -534,6 +535,7 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
     let _ = (vb_len, ib_len, ib_va, cb_va);
     // Verify RT-as-texture lookup directly via `try_resolve_resident_tex_binding` and feedback guard.
     let snapshots = sink
+        .image
         .query_resident_surfaces(&ActiveSessionKey::single(
             w,
             h,
@@ -548,7 +550,7 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
     let land_handle_direct = sink.land_handle();
     let mut lookup_direct = ResidentTexLookupCtx {
         written: None,
-        surfaces: sink.mirror.surfaces(&snapshots),
+        surfaces: sink.image.mirror.surfaces(&snapshots),
         topology_epoch: 0,
         land_epoch: 0,
         active_write_ranges: &rt1_write_ranges,
@@ -556,8 +558,8 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
         phys_range_cache: &mut phys_cache,
         out_bindings: Vec::new(),
         out_guest_ranges: Vec::new(),
-        as_tex_hits: &sink.resident_rt_as_tex_hits,
-        feedback_copies: &sink.resident_rt_feedback_copies,
+        as_tex_hits: &sink.image.resident_rt_as_tex_hits,
+        feedback_copies: &sink.image.resident_rt_feedback_copies,
         skipped_stale_resident: false,
         any_clean_resident_hit: false,
         converts_with_gob_swap: None,
@@ -566,6 +568,7 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
         out_heap_candidates: Vec::new(),
         out_heap_mip_candidates: Vec::new(),
         out_covered: Vec::new(),
+        perf: None,
     };
     assert!(
         try_resolve_resident_tex_binding(
@@ -616,7 +619,7 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
     let land_handle_fb = sink.land_handle();
     let mut lookup_feedback = ResidentTexLookupCtx {
         written: None,
-        surfaces: sink.mirror.surfaces(&snapshots),
+        surfaces: sink.image.mirror.surfaces(&snapshots),
         topology_epoch: 0,
         land_epoch: 0,
         active_write_ranges: &rt0_write_ranges,
@@ -624,8 +627,8 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
         phys_range_cache: &mut phys_cache,
         out_bindings: Vec::new(),
         out_guest_ranges: Vec::new(),
-        as_tex_hits: &sink.resident_rt_as_tex_hits,
-        feedback_copies: &sink.resident_rt_feedback_copies,
+        as_tex_hits: &sink.image.resident_rt_as_tex_hits,
+        feedback_copies: &sink.image.resident_rt_feedback_copies,
         skipped_stale_resident: false,
         any_clean_resident_hit: false,
         converts_with_gob_swap: None,
@@ -634,6 +637,7 @@ fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
         out_heap_candidates: Vec::new(),
         out_heap_mip_candidates: Vec::new(),
         out_covered: Vec::new(),
+        perf: None,
     };
     assert!(
         try_resolve_resident_tex_binding(
@@ -931,11 +935,11 @@ fn probe_b1_texture_2d_no_mipmap_sees_updated_rt_after_clear() {
     {
         clear_cmd.clear_color = color;
         sink.clear(&clear_cmd, &mut bus).unwrap();
-        let snaps = sink.query_resident_surfaces(&session_key).unwrap();
+        let snaps = sink.image.query_resident_surfaces(&session_key).unwrap();
         let land_handle = sink.land_handle();
         let mut ctx = ResidentTexLookupCtx {
             written: None,
-            surfaces: sink.mirror.surfaces(&snaps),
+            surfaces: sink.image.mirror.surfaces(&snaps),
             topology_epoch: 0,
             land_epoch: 0,
             active_write_ranges: &[],
@@ -943,8 +947,8 @@ fn probe_b1_texture_2d_no_mipmap_sees_updated_rt_after_clear() {
             phys_range_cache: &mut phys_cache,
             out_bindings: Vec::new(),
             out_guest_ranges: Vec::new(),
-            as_tex_hits: &sink.resident_rt_as_tex_hits,
-            feedback_copies: &sink.resident_rt_feedback_copies,
+            as_tex_hits: &sink.image.resident_rt_as_tex_hits,
+            feedback_copies: &sink.image.resident_rt_feedback_copies,
             skipped_stale_resident: false,
             any_clean_resident_hit: false,
             converts_with_gob_swap: None,
@@ -953,6 +957,7 @@ fn probe_b1_texture_2d_no_mipmap_sees_updated_rt_after_clear() {
             out_heap_candidates: Vec::new(),
             out_heap_mip_candidates: Vec::new(),
             out_covered: Vec::new(),
+            perf: None,
         };
         let decoded = fetch_maxwell_textures_2d_inner(
             ShaderStage::Fragment,
@@ -965,7 +970,7 @@ fn probe_b1_texture_2d_no_mipmap_sees_updated_rt_after_clear() {
             smp_pool,
             false,
             &mut bus,
-            Some(&mut sink.texture_cache),
+            Some(&mut sink.image.texture_cache),
             None,
             None,
             Some(&mut ctx),
@@ -1381,6 +1386,7 @@ fn probe_b4_mip_view_res_min_mip_level_1_returns_mip1_not_mip0() {
     sink.clear(&clear_cmd, &mut bus).unwrap();
 
     let snaps = sink
+        .image
         .query_resident_surfaces(&ActiveSessionKey::single(
             w,
             h,
@@ -1398,7 +1404,7 @@ fn probe_b4_mip_view_res_min_mip_level_1_returns_mip1_not_mip0() {
     let lh = sink.land_handle();
     let mut ctx = ResidentTexLookupCtx {
         written: None,
-        surfaces: sink.mirror.surfaces(&snaps),
+        surfaces: sink.image.mirror.surfaces(&snaps),
         topology_epoch: 0,
         land_epoch: 0,
         active_write_ranges: &[],
@@ -1406,8 +1412,8 @@ fn probe_b4_mip_view_res_min_mip_level_1_returns_mip1_not_mip0() {
         phys_range_cache: &mut phys_cache,
         out_bindings: Vec::new(),
         out_guest_ranges: Vec::new(),
-        as_tex_hits: &sink.resident_rt_as_tex_hits,
-        feedback_copies: &sink.resident_rt_feedback_copies,
+        as_tex_hits: &sink.image.resident_rt_as_tex_hits,
+        feedback_copies: &sink.image.resident_rt_feedback_copies,
         skipped_stale_resident: false,
         any_clean_resident_hit: false,
         converts_with_gob_swap: None,
@@ -1416,6 +1422,7 @@ fn probe_b4_mip_view_res_min_mip_level_1_returns_mip1_not_mip0() {
         out_heap_candidates: Vec::new(),
         out_heap_mip_candidates: Vec::new(),
         out_covered: Vec::new(),
+        perf: None,
     };
     assert!(
         !try_resolve_resident_tex_binding(
@@ -1485,6 +1492,7 @@ fn probe_d1_high_watermark_evicts_to_75pct() {
         sink.clear(&clear_cmd, &mut bus).unwrap();
     }
     let snaps = sink
+        .image
         .query_resident_surfaces(&ActiveSessionKey::single(
             w,
             h,
@@ -1532,6 +1540,7 @@ fn resident_draw_without_clear_triggers_rdc_capture_start() {
     sink.set_rdc_capture(Some(std::sync::Arc::clone(&capture)));
     // Warm up session so `vk_instance()` is live on the first draw without clear.
     let _ = sink
+        .image
         .query_resident_surfaces(&ActiveSessionKey::single(
             w,
             h,
@@ -1827,13 +1836,13 @@ fn resident_blit_2d_stays_on_gpu_and_matches_exact_with_zero_landings() {
     assert!(sink.try_resident_blit_2d(&op, &mut res_bus).unwrap());
     assert_eq!(sink.resident_2d_blits(), 1);
     assert_eq!(res_bus.land_calls, 0);
-    assert_eq!(sink.land_handle().dirty_surface_count(), 1);
+    // Packed linear 1:1 non-overlapping copies stay on GPU as resident SSBO vkCmdCopyBuffer.
+    assert_eq!(sink.perf_snapshot().rblit_linear_ssbo_ok, 1);
+    assert_eq!(sink.land_handle().dirty_surface_count(), 0);
+    assert_eq!(sink.land_handle().dirty_ssbo_count(), 1);
 
-    let landed = sink
-        .land_handle()
-        .land_all_dirty_surfaces(&mut res_bus)
-        .unwrap();
-    assert_eq!(landed, 1);
+    sink.flush_dirty_ssbos(&mut res_bus).unwrap();
+    assert_eq!(sink.land_handle().dirty_ssbo_count(), 0);
     let mut res_dst = vec![0u8; bytes];
     res_bus
         .read_gpu(GpuVAddr::new(dst_va), &mut res_dst)
@@ -3031,7 +3040,8 @@ fn resident_mixed_rt_formats_sizes_and_depth_only_zero_flushes_and_exact_parity(
     // Draws are queued to the worker, so its counter only means something once it has caught up.
     let synced_flushes = |sink: &mut VkMaxwell3dSink| {
         let (reply, done) = std::sync::mpsc::sync_channel(1);
-        sink.ensure_worker_flushed()
+        sink.image
+            .ensure_worker_flushed()
             .unwrap()
             .send(WorkerMsg::QueryResidentSurfaces { reply })
             .unwrap();
@@ -3267,8 +3277,8 @@ fn resident_steady_state_draws_and_clears_keep_mirror_epoch_warm() {
     let draw_rt1 = make_draw(rt1, 16, 16);
     sink.draw(&draw_rt0, &mut bus).unwrap();
 
-    let steady_epoch = sink.mirror_epoch.load(Ordering::Acquire);
-    assert_eq!(sink.cached_mirror_epoch, steady_epoch);
+    let steady_epoch = sink.image.mirror_epoch.load(Ordering::Acquire);
+    assert_eq!(sink.image.cached_mirror_epoch, steady_epoch);
 
     // Steady-state alternating clears and draws on already-dirty RTs must NOT bump mirror_epoch.
     for _ in 0..8 {
@@ -3280,11 +3290,11 @@ fn resident_steady_state_draws_and_clears_keep_mirror_epoch_warm() {
         sink.draw(&draw_rt1, &mut bus).unwrap();
     }
     assert_eq!(
-        sink.mirror_epoch.load(Ordering::Acquire),
+        sink.image.mirror_epoch.load(Ordering::Acquire),
         steady_epoch,
         "steady-state ops on already-dirty resident RTs must not invalidate cached snapshots"
     );
-    assert_eq!(sink.cached_mirror_epoch, steady_epoch);
+    assert_eq!(sink.image.cached_mirror_epoch, steady_epoch);
     assert_eq!(sink.resident_batch_flushes(), 0);
 
     // Landing marks surfaces clean -> mirror_epoch MUST advance.
@@ -3294,15 +3304,15 @@ fn resident_steady_state_draws_and_clears_keep_mirror_epoch_warm() {
             .unwrap(),
         2
     );
-    let epoch_after_land = sink.mirror_epoch.load(Ordering::Acquire);
+    let epoch_after_land = sink.image.mirror_epoch.load(Ordering::Acquire);
     assert!(epoch_after_land > steady_epoch);
 
     // Re-clearing a now-clean RT makes it dirty again. The sink updates its own snapshots, so the
     // epoch their users compare (shared + local) MUST advance without waiting for the worker.
-    let effective_after_land = sink.effective_mirror_epoch();
+    let effective_after_land = sink.image.effective_mirror_epoch();
     sink.clear(&make_clear(rt0, [0.5, 0.5, 0.5, 1.0]), &mut bus)
         .unwrap();
-    assert!(sink.effective_mirror_epoch() > effective_after_land);
+    assert!(sink.image.effective_mirror_epoch() > effective_after_land);
     end_submit_and_sync_worker(&mut sink);
     assert_eq!(sink.land_handle().dirty_surface_count(), 1);
 
@@ -3505,9 +3515,10 @@ fn rtx_depth_test_counter_reports_reach_memory_in_stream_order() {
                 .unwrap();
             assert_eq!(landed.entries.len(), 1);
             landed
-                .commit(|(_, page_va, _, spans)| {
-                    for (offset, bytes) in spans {
-                        bus.inner.write_bytes(page_va + *offset as u64, bytes);
+                .commit(|entry| {
+                    for (offset, bytes) in &entry.spans {
+                        bus.inner
+                            .write_bytes(entry.entry_base + *offset as u64, bytes);
                     }
                     Ok::<_, std::convert::Infallible>(())
                 })
@@ -3622,9 +3633,9 @@ fn a_report_goes_to_the_worker_after_memory_knows_whose_bytes_it_has() {
             addr: GpuVAddr::new(REPORTS + slot * 16),
             byte_len: 16,
         };
-        let before = sink.pending_async.count.load(Ordering::Relaxed);
+        let before = sink.image.pending_async.count.load(Ordering::Relaxed);
         let done = sink.write_report_in_order(&report, bus);
-        let after = sink.pending_async.count.load(Ordering::Relaxed);
+        let after = sink.image.pending_async.count.load(Ordering::Relaxed);
         (done.is_ok(), after - before)
     };
     assert_eq!(report(&mut bus, 0), (true, 1));

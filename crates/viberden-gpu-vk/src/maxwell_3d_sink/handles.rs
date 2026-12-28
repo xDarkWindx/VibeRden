@@ -12,7 +12,9 @@ use viberden_session::DisplayConfig;
 use viberden_types::{ContentEpoch, PageIndex, WorkSeq};
 
 use super::cpu_copies::CpuCopies;
-use super::dirty_ssbo::{DirtySsboIndex, TakenSsbos, merge_record_overlays, ssbo_producer_id};
+use super::dirty_ssbo::{
+    DirtySsboIndex, TakenSsbos, merge_record_overlays, merge_record_overlays_at, ssbo_producer_id,
+};
 use super::landings::WrittenBytes;
 use super::lands_in_flight::InFlightLand;
 use super::surface_mirror::Surfaces;
@@ -22,7 +24,9 @@ use super::vk_err_to_exec_err;
 use super::worker::{PendingAsyncMsgs, PresentPixels, WorkerMsg};
 use crate::VkBackendError;
 use crate::maxwell_3d::{Vk3dPerfAtomics, is_report_page_id};
-use crate::maxwell_3d_pool::{ShaderBuildCounters, ShaderBuildSnapshot};
+use crate::maxwell_3d_pool::{
+    ShaderBuildCounters, ShaderBuildSnapshot, VramUsageCounters, VramUsageSnapshot,
+};
 use crate::resident_surfaces::{DirtySurfaceIndex, ResidentSurfaceKey, join_phys_ranges};
 use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
 
@@ -32,6 +36,7 @@ use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
 pub struct VkMaxwell3dPresentHandle {
     pub(super) worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
     pub(super) shader_builds: Arc<ShaderBuildCounters>,
+    pub(super) vram_usage: Arc<VramUsageCounters>,
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     pub(super) queued_frames: Arc<QueuedFrames>,
 }
@@ -184,6 +189,12 @@ impl VkMaxwell3dPresentHandle {
         self.shader_builds.snapshot()
     }
 
+    /// Returns the latest per-process `DEVICE_LOCAL` VRAM usage reading, when available.
+    #[must_use]
+    pub fn vram_usage(&self) -> Option<VramUsageSnapshot> {
+        self.vram_usage.snapshot()
+    }
+
     /// Captures a canonical `RGBA8` screenshot of the frame on screen, or of the next one shown when
     /// the guest already queued it.
     pub fn capture_screenshot(&self) -> Result<PresentedScreenshot, VkBackendError> {
@@ -210,15 +221,81 @@ impl VkMaxwell3dPresentHandle {
     }
 }
 
+/// Payload spans for an [`EarlySsboLandItem`], supporting either owned per-run vectors or a flat
+/// contiguous byte buffer indexed by `(abs_off, data_off, len)`.
+#[derive(Debug, Clone, Copy)]
+pub enum EarlySsboLandSpans<'a> {
+    Owned(&'a [(usize, Vec<u8>)]),
+    Flat {
+        data: &'a [u8],
+        runs: &'a [(usize, usize, usize)],
+    },
+}
+
+impl<'a> EarlySsboLandSpans<'a> {
+    #[must_use]
+    pub fn total_bytes(self) -> usize {
+        match self {
+            Self::Owned(spans) => spans
+                .iter()
+                .fold(0usize, |acc, (_, bytes)| acc.saturating_add(bytes.len())),
+            Self::Flat { runs, .. } => runs
+                .iter()
+                .fold(0usize, |acc, &(_, _, len)| acc.saturating_add(len)),
+        }
+    }
+
+    pub fn for_each(self, mut f: impl FnMut(usize, &'a [u8])) {
+        match self {
+            Self::Owned(spans) => {
+                for (off, bytes) in spans {
+                    f(*off, bytes.as_slice());
+                }
+            }
+            Self::Flat { data, runs } => {
+                for &(abs_off, data_off, len) in runs {
+                    if let Some(slice) = data.get(data_off..data_off.saturating_add(len)) {
+                        f(abs_off, slice);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Thread-safe handle for on-demand landing of dirty resident GPU surfaces (`Lote 3C-1`).
+/// One early SSBO or ZPass report landing offered in a single batch to [`EarlySsboBatchLandCallback`].
+#[derive(Debug)]
+pub struct EarlySsboLandItem<'a> {
+    pub producer_id: u64,
+    pub phys_segments: &'a [(u64, u64, u64)],
+    pub spans: EarlySsboLandSpans<'a>,
+    pub max_work_seq: u64,
+    pub keep_producer: bool,
+}
+
 /// Callback invoked by `VulkanWorker` on timeline fence retirement to asynchronously land
 /// completed history-predicted eager SSBO readbacks into `HostMemory` iff `work_seq <= max_work_seq`.
 pub type EarlySsboLandCallback = dyn Fn(u64, &[(u64, u64, u64)], &[(usize, Vec<u8>)], u64) -> Result<bool, GpuExecError>
     + Send
     + Sync;
 
-/// Producer id, cache entry base, backing `(va_offset, paddr, len)` segments and changed spans.
-pub type LandedSsbo = (u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>);
+/// Batched callback invoked by `VulkanWorker` to commit multiple ready eager SSBO / report
+/// landings under one coherence gate lock and one epoch bump.
+pub type EarlySsboBatchLandCallback =
+    dyn Fn(&[EarlySsboLandItem<'_>]) -> Result<Vec<bool>, GpuExecError> + Send + Sync;
+
+/// Producer id, cache entry base, backing `(va_offset, paddr, len)` segments, changed spans, and
+/// whether the host must keep the `HostMemory` producer extent armed (`docs/architecture.md` §5.4
+/// Rule 4: landing `< P` bytes while command `P` or later still owns the buffer as a GPU writer).
+#[derive(Debug)]
+pub struct LandedSsbo {
+    pub producer_id: u64,
+    pub entry_base: u64,
+    pub phys_segments: Arc<[(u64, u64, u64)]>,
+    pub spans: Vec<(usize, Vec<u8>)>,
+    pub keep_producer: bool,
+}
 
 /// GPU-written storage buffers read back, whose bytes [`Self::commit`] writes to guest RAM. Until
 /// then other threads stay off these bytes.
@@ -243,11 +320,15 @@ impl LandedSsbos {
         self.entries.iter().try_for_each(write)?;
         // The cache keeps a buffer for as long as a landing has it, so this one ends first.
         drop(self.in_flight);
-        for &(producer_id, entry_base, ..) in &self.entries {
-            let content_id = producer_id & 0xFFFF_FFFF;
+        for entry in &self.entries {
+            if entry.keep_producer {
+                continue;
+            }
+            let content_id = entry.producer_id & 0xFFFF_FFFF;
             // A page of reports has no storage buffer of its own, only maybe one at the same address.
             if !is_report_page_id(content_id) {
-                self.dirty_ssbos.push_host_sync(entry_base, content_id);
+                self.dirty_ssbos
+                    .push_host_sync(entry.entry_base, content_id);
             }
         }
         Ok(())
@@ -260,13 +341,17 @@ pub struct VkMaxwell3dLandHandle {
     pub(super) pending_async: Arc<PendingAsyncMsgs>,
     pub(super) dirty_surfaces: Arc<DirtySurfaceIndex>,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
-    pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>>,
+    pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboBatchLandCallback>>>>,
     pub(super) has_early_ssbo_lander: Arc<AtomicBool>,
     pub(super) resident_rt_landings: Arc<AtomicU64>,
     pub(super) turing_gob_swap: bool,
     pub(super) perf: Arc<Vk3dPerfAtomics>,
     /// Copies of the images that the CPU reads, unless `readback_eager` is off.
     pub(super) cpu_copies: Arc<CpuCopies>,
+    pub(super) undo_journal: Arc<Mutex<Option<Arc<super::undo_journal::UndoJournal>>>>,
+    pub(super) images_op_progress:
+        Arc<Mutex<Option<Arc<viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress>>>>,
+    pub(super) last_sent_image_op: Arc<Mutex<Option<Arc<AtomicU64>>>>,
 }
 
 /// Names the CPU as the one that wants the memory of an image, to read it.
@@ -290,14 +375,42 @@ pub type ResidentRearmFn<'a> =
     dyn FnMut(&[(u64, u64)]) -> (Vec<(PageIndex, ContentEpoch)>, Option<u64>) + 'a;
 
 impl VkMaxwell3dLandHandle {
-    /// Attaches an asynchronous early-landing callback invoked by `VulkanWorker` when a
-    /// history-predicted eager SSBO readback fence retires.
-    pub fn attach_early_ssbo_lander(&self, cb: Arc<EarlySsboLandCallback>) {
+    /// Attaches an asynchronous batched early-landing callback invoked by `VulkanWorker` when
+    /// eager SSBO readbacks or ZPass reports retire.
+    pub fn attach_early_ssbo_batch_lander(&self, cb: Arc<EarlySsboBatchLandCallback>) {
         *self
             .early_ssbo_lander
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(cb);
         self.has_early_ssbo_lander.store(true, Ordering::Release);
+    }
+
+    /// Attaches an asynchronous early-landing callback invoked by `VulkanWorker` when a
+    /// history-predicted eager SSBO readback fence retires.
+    pub fn attach_early_ssbo_lander(&self, cb: Arc<EarlySsboLandCallback>) {
+        self.attach_early_ssbo_batch_lander(Arc::new(move |items| {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let owned: Vec<(usize, Vec<u8>)>;
+                let spans: &[(usize, Vec<u8>)] = match item.spans {
+                    EarlySsboLandSpans::Owned(s) => s,
+                    EarlySsboLandSpans::Flat { .. } => {
+                        let mut tmp = Vec::new();
+                        item.spans
+                            .for_each(|off, bytes| tmp.push((off, bytes.to_vec())));
+                        owned = tmp;
+                        owned.as_slice()
+                    }
+                };
+                out.push(cb(
+                    item.producer_id,
+                    item.phys_segments,
+                    spans,
+                    item.max_work_seq,
+                )?);
+            }
+            Ok(out)
+        }));
     }
 
     /// Detaches the asynchronous early-landing callback (called on session teardown).
@@ -307,6 +420,149 @@ impl VkMaxwell3dLandHandle {
             .early_ssbo_lander
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Attaches the shared [`UndoJournal`], `images_op_progress`, and `last_sent_image_op` used by
+    /// `DataStage || ImageStage` (`docs/architecture.md` §5.4 Rules 3–5).
+    pub fn attach_data_image_sync(
+        &self,
+        undo_journal: Arc<super::undo_journal::UndoJournal>,
+        images_op_progress: Arc<viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress>,
+        last_sent_image_op: Arc<AtomicU64>,
+    ) {
+        *self
+            .undo_journal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&undo_journal));
+        *self
+            .images_op_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&images_op_progress));
+        *self
+            .last_sent_image_op
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(last_sent_image_op);
+        if let Some(tx) = self
+            .worker_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            let _ = tx.send(WorkerMsg::AttachDataImageSync {
+                undo_journal,
+                images_op_progress,
+            });
+        }
+    }
+
+    /// Drains `ImageStage` up to the highest `op_seq` already sent to it (and any dirty SSBO
+    /// overlapping `phys_ranges`). Used by guest CPU fault retries while `keep_commands_away()`
+    /// holds `DataStage` paused so subsequent `access_results()` never waits on an unconsumed op.
+    pub fn wait_images_drain_sent(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        from_host: bool,
+    ) -> Result<Option<u64>, GpuExecError> {
+        let progress = self
+            .images_op_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(progress) = progress else {
+            return Ok(None);
+        };
+        let sent = self
+            .last_sent_image_op
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |a| a.load(Ordering::Acquire));
+        let ssbo_last = self
+            .dirty_ssbos
+            .max_op_seq_overlapping_phys(phys_ranges, false);
+        let target = sent.max(ssbo_last);
+        if target > 0 && progress.consumed_seq() < target {
+            let t0 = from_host.then(Instant::now);
+            progress.wait_for(target)?;
+            if let Some(started) = t0 {
+                self.perf
+                    .d2i_cpu_fault_img_waits
+                    .fetch_add(1, Ordering::Relaxed);
+                Vk3dPerfAtomics::add_ns(&self.perf.d2i_cpu_fault_img_wait_ns, started);
+            }
+        }
+        Ok(Some(progress.consumed_seq()))
+    }
+
+    /// Rule 5: waits for `ImageStage` to consume up to the current `last_op_seq` of any dirty
+    /// SSBO overlapping `phys_ranges`, **before** acquiring `SubmitGate` or `InFlightLand`.
+    /// Returns `Ok(Some(cutoff_op_seq))` when split mode is active (non-chasing snapshot of
+    /// `images_op_progress.consumed_seq()`), or `Ok(None)` in sequential mode.
+    pub fn wait_images_for_dirty_ssbos(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        exact: bool,
+        from_host: bool,
+        current_data_op_seq: Option<u64>,
+    ) -> Result<Option<u64>, GpuExecError> {
+        let progress = self
+            .images_op_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(progress) = progress else {
+            return Ok(None);
+        };
+        let last_op = self
+            .dirty_ssbos
+            .max_op_seq_overlapping_phys(phys_ranges, exact);
+        if last_op == 0 {
+            return Ok(Some(progress.consumed_seq()));
+        }
+        if progress.consumed_seq() < last_op {
+            if let Some(cur_data) = current_data_op_seq {
+                self.perf
+                    .d2i_data_land_waits
+                    .fetch_add(1, Ordering::Relaxed);
+                self.perf
+                    .d2i_data_land_dist_sum
+                    .fetch_add(cur_data.saturating_sub(last_op), Ordering::Relaxed);
+            }
+            let t0 = from_host.then(Instant::now);
+            progress.wait_for(last_op)?;
+            if let Some(started) = t0 {
+                self.perf
+                    .d2i_cpu_fault_img_waits
+                    .fetch_add(1, Ordering::Relaxed);
+                Vk3dPerfAtomics::add_ns(&self.perf.d2i_cpu_fault_img_wait_ns, started);
+            }
+        }
+        Ok(Some(progress.consumed_seq()))
+    }
+
+    /// Lands GPU-dirty SSBOs overlapping `phys_ranges` using a non-chasing `cutoff_op_seq`
+    /// (`docs/architecture.md` §5.4 Rules 3–5).
+    pub fn readback_overlapping_dirty_ssbos_at(
+        &self,
+        by: &'static str,
+        phys_ranges: &[(u64, u64)],
+        from_host: bool,
+        exact: bool,
+        cutoff_op_seq: Option<u64>,
+    ) -> Result<LandedSsbos, GpuExecError> {
+        let start = Instant::now();
+        let taken = self
+            .dirty_ssbos
+            .take_overlapping_phys_at(phys_ranges, exact, cutoff_op_seq);
+        let written = taken.written();
+        let label = if by == "gpu write" && !taken.records.is_empty() {
+            classify_gpu_write_overlap(&taken.records, phys_ranges)
+        } else {
+            by
+        };
+        let landed = self.readback_dirty_ssbo_records_at(taken, from_host, cutoff_op_seq);
+        self.count_buffer_landing(label, phys_ranges, written, start);
+        landed
     }
 
     /// Returns the current dirty-surface publication generation (lock-free atomic).
@@ -331,6 +587,36 @@ impl VkMaxwell3dLandHandle {
     #[must_use]
     pub fn ssbo_land_waits(&self) -> u64 {
         self.dirty_ssbos.land_waits()
+    }
+
+    /// Returns `true` if any ZPass report page is currently registered whole-page in `HostMemory`.
+    #[must_use]
+    pub fn has_whole_page_reports(&self) -> bool {
+        self.dirty_ssbos.has_whole_page_reports()
+    }
+
+    /// Lock-free bounding-box check against active whole-page ZPass report pages only.
+    #[inline]
+    #[must_use]
+    pub fn may_overlap_whole_page_report_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.dirty_ssbos
+            .may_overlap_whole_page_report_phys(phys_ranges)
+    }
+
+    /// Transitions any whole-page ZPass report records overlapping `phys_ranges` to exact-byte
+    /// tracking and returns `(producer_id, page_paddr, exact_phys_ranges)` to narrow in `HostMemory`.
+    #[must_use]
+    pub fn take_whole_page_reports_to_narrow(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        only_for_sibling_bytes: bool,
+        reason: super::dirty_ssbo::ZPassNarrowReason,
+    ) -> Vec<(u64, u64, Arc<[(u64, u64)]>)> {
+        self.dirty_ssbos.take_whole_page_reports_to_narrow(
+            phys_ranges,
+            only_for_sibling_bytes,
+            reason,
+        )
     }
 
     /// Returns `true` if any GPU-dirty resident SSBO overlaps `phys_ranges` at 4 KiB page
@@ -392,6 +678,18 @@ impl VkMaxwell3dLandHandle {
         if writes.is_empty() || self.dirty_ssbos.count() == 0 {
             return false;
         }
+        if let &[(pa, bytes)] = writes {
+            if bytes.is_empty() {
+                return false;
+            }
+            if self.dirty_surfaces.overlaps(&[(pa, bytes.len() as u64)]) {
+                self.dirty_ssbos
+                    .overlay_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            return self.dirty_ssbos.try_record_overlays(writes);
+        }
         let mut phys_ranges: Vec<(u64, u64)> = Vec::with_capacity(writes.len());
         for &(pa, bytes) in writes {
             if !bytes.is_empty() {
@@ -421,8 +719,13 @@ impl VkMaxwell3dLandHandle {
         let start = Instant::now();
         let taken = self.dirty_ssbos.take_overlapping_phys(phys_ranges);
         let written = taken.written();
+        let label = if by == "gpu write" && !taken.records.is_empty() {
+            classify_gpu_write_overlap(&taken.records, phys_ranges)
+        } else {
+            by
+        };
         let landed = self.readback_dirty_ssbo_records(taken, from_host);
-        self.count_buffer_landing(by, phys_ranges, written, start);
+        self.count_buffer_landing(label, phys_ranges, written, start);
         landed
     }
 
@@ -464,6 +767,15 @@ impl VkMaxwell3dLandHandle {
         }
     }
 
+    /// Records whether an 8-byte compute pointer read landed identical bytes from GPU.
+    pub fn record_compute_ptr8_diff(&self, same: bool) {
+        if same {
+            self.perf.compute_ptr8_same.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.perf.compute_ptr8_diff.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn count_buffer_landing(
         &self,
         by: &'static str,
@@ -472,6 +784,17 @@ impl VkMaxwell3dLandHandle {
         start: Instant,
     ) {
         if let Some(written) = written {
+            if by == "gpu read(draw)"
+                && (0xfd000..=0xfe000).contains(&written.bytes)
+                && let Some(&(pa, _)) = phys_ranges.first()
+            {
+                let _ = self.perf.first_pa_draw_fd200.compare_exchange(
+                    0,
+                    pa,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
             let landings = &self.perf.buffer_landings;
             landings.record(by, phys_ranges, written, start.elapsed());
         }
@@ -486,6 +809,23 @@ impl VkMaxwell3dLandHandle {
     ) -> Result<LandedSsbos, GpuExecError> {
         let start = Instant::now();
         let taken = self.dirty_ssbos.take_overlapping_exact_phys(phys_ranges);
+        if by == "gpu read(ssbo_ptr)"
+            && let Some(&(pa, len)) = phys_ranges.first()
+        {
+            let read_end = pa.saturating_add(len);
+            for rec in &taken.records {
+                for &(e_start, e_len) in rec.exact_phys_ranges().iter() {
+                    let e_end = e_start.saturating_add(e_len);
+                    if pa < e_end && e_start < read_end {
+                        self.perf.record_ssbo_ptr_overlap(
+                            pa.saturating_sub(e_start),
+                            e_len,
+                            rec.write_bounded,
+                        );
+                    }
+                }
+            }
+        }
         let written = taken.written();
         let landed = self.readback_dirty_ssbo_records(taken, false);
         self.count_buffer_landing(by, phys_ranges, written, start);
@@ -497,10 +837,21 @@ impl VkMaxwell3dLandHandle {
         taken: TakenSsbos,
         from_host: bool,
     ) -> Result<LandedSsbos, GpuExecError> {
+        self.readback_dirty_ssbo_records_at(taken, from_host, None)
+    }
+
+    fn readback_dirty_ssbo_records_at(
+        &self,
+        taken: TakenSsbos,
+        from_host: bool,
+        cutoff_op_seq: Option<u64>,
+    ) -> Result<LandedSsbos, GpuExecError> {
+        let _traced = viberden_frame_trace::span(viberden_frame_trace::Kind::SsboReadback, 0);
         let parts = taken.parts();
         // On every early return the landing ends after its records are back in the index.
         let TakenSsbos {
             records: matched,
+            keep_producer,
             asked,
             in_flight,
         } = taken;
@@ -517,7 +868,8 @@ impl VkMaxwell3dLandHandle {
             self.dirty_ssbos.bus_lands.fetch_add(1, Ordering::Relaxed);
         }
         if let Err(err) = self.pending_async.flush_with_shared_tx(&self.worker_tx) {
-            self.dirty_ssbos.restore_records(matched);
+            self.dirty_ssbos
+                .restore_taken_records(matched, &keep_producer);
             return Err(err);
         }
         let tx = {
@@ -528,7 +880,8 @@ impl VkMaxwell3dLandHandle {
             guard.clone()
         };
         let Some(tx) = tx else {
-            self.dirty_ssbos.restore_records(matched);
+            self.dirty_ssbos
+                .restore_taken_records(matched, &keep_producer);
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -539,7 +892,8 @@ impl VkMaxwell3dLandHandle {
             })
             .is_err()
         {
-            self.dirty_ssbos.restore_records(matched);
+            self.dirty_ssbos
+                .restore_taken_records(matched, &keep_producer);
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
         let super::worker::DirtySsbosReadback {
@@ -548,28 +902,48 @@ impl VkMaxwell3dLandHandle {
         } = match reply_rx.recv() {
             Ok(Ok(reply)) => reply,
             Ok(Err(err)) => {
-                self.dirty_ssbos.restore_records(matched);
+                self.dirty_ssbos
+                    .restore_taken_records(matched, &keep_producer);
                 return Err(vk_err_to_exec_err(&err));
             }
             Err(_) => {
-                self.dirty_ssbos.restore_records(matched);
+                self.dirty_ssbos
+                    .restore_taken_records(matched, &keep_producer);
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
             }
         };
         self.note_reads(&asked);
+        let effective_cutoff = cutoff_op_seq.or_else(super::dirty_ssbo::current_image_op_seq);
+        let undo_journal = effective_cutoff.and_then(|_| {
+            self.undo_journal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        });
         let mut out = Vec::with_capacity(matched.len());
-        for rec in &matched {
+        for (idx, rec) in matched.iter().enumerate() {
             let gpu_spans = diffs
                 .iter()
                 .find(|(cid, _)| *cid == rec.content_id)
                 .map_or_else(Vec::new, |(_, s)| s.clone());
-            let spans = merge_record_overlays(gpu_spans, rec, applied_overlay_patch_seq);
-            out.push((
-                ssbo_producer_id(rec.content_id),
-                rec.entry_base,
-                Arc::clone(rec.phys_segments()),
+            let spans = if effective_cutoff.is_some() {
+                merge_record_overlays_at(
+                    gpu_spans,
+                    rec,
+                    applied_overlay_patch_seq,
+                    effective_cutoff,
+                    undo_journal.as_deref(),
+                )
+            } else {
+                merge_record_overlays(gpu_spans, rec, applied_overlay_patch_seq)
+            };
+            out.push(LandedSsbo {
+                producer_id: ssbo_producer_id(rec.content_id),
+                entry_base: rec.entry_base,
+                phys_segments: Arc::clone(rec.phys_segments()),
                 spans,
-            ));
+                keep_producer: keep_producer.get(idx).copied().unwrap_or(false),
+            });
         }
         Ok(LandedSsbos {
             entries: out,
@@ -659,6 +1033,31 @@ impl VkMaxwell3dLandHandle {
 
     pub fn record_host_land_call(&self) {
         self.perf.land_host_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a `DataStage` wait on an in-flight `ImageStage` write (Rule 2).
+    pub fn record_d2i_img_write_wait(&self, waited_ns: u64) {
+        self.perf
+            .d2i_img_write_waits
+            .fetch_add(1, Ordering::Relaxed);
+        self.perf
+            .d2i_img_write_wait_ns
+            .fetch_add(waited_ns, Ordering::Relaxed);
+    }
+
+    /// Records a GPU-bus read hitting a dirty resident surface (Stage 0 `Dados ∥ Imagens` gate).
+    pub fn record_d2i_data_on_dirty_surf(&self, is_image_stage: bool) {
+        if !self.perf.timing_enabled() {
+            return;
+        }
+        self.perf
+            .d2i_any_bus_on_dirty_surf
+            .fetch_add(1, Ordering::Relaxed);
+        if !is_image_stage {
+            self.perf
+                .d2i_data_on_dirty_surf
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Lands all dirty resident surfaces whose physical backing overlaps `phys_ranges`,
@@ -766,6 +1165,7 @@ impl VkMaxwell3dLandHandle {
         commit: &mut ResidentLandCommitFn<'_>,
         rearm: Option<&mut ResidentRearmFn<'_>>,
     ) -> Result<u64, GpuExecError> {
+        let _traced = viberden_frame_trace::span(viberden_frame_trace::Kind::Landing, 0);
         let t_land = Instant::now();
         self.perf.vk_land_calls.fetch_add(1, Ordering::Relaxed);
         let res = self.land_filtered_with_inner(by, phys_ranges, commit, rearm);
@@ -808,9 +1208,25 @@ impl VkMaxwell3dLandHandle {
             .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
             .map_err(|e| vk_err_to_exec_err(&e))?;
         if let Some(ranges) = guest_access.filter(|_| !readbacks.is_empty()) {
-            self.perf
-                .image_landings
-                .record_access(by, readbacks.iter().map(|rb| &rb.key), &ranges);
+            for rb in &readbacks {
+                if rb.origin == crate::resident_surfaces::SurfaceOrigin::HandOver
+                    && rb.key.width == 4096
+                    && rb.key.height == 113
+                    && let Some(&(pa, _)) = rb.key.phys_ranges.first()
+                {
+                    let _ = self.perf.first_pa_4096x113.compare_exchange(
+                        0,
+                        pa,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            self.perf.image_landings.record_access(
+                by,
+                readbacks.iter().map(|rb| (&rb.key, rb.origin)),
+                &ranges,
+            );
             if by == CPU_READ {
                 for rb in &readbacks {
                     self.cpu_copies.want(&rb.key);
@@ -864,5 +1280,79 @@ impl VkMaxwell3dLandHandle {
             }
         }
         Ok(landed)
+    }
+}
+
+fn classify_gpu_write_overlap(
+    records: &[super::dirty_records::DirtySsboRecord],
+    phys_ranges: &[(u64, u64)],
+) -> &'static str {
+    let mut any_exact = false;
+    let mut any_overlap = false;
+    let mut all_covered = true;
+    for rec in records {
+        for &(e_start, e_len) in rec.exact_phys_ranges().iter() {
+            if e_len == 0 {
+                continue;
+            }
+            any_exact = true;
+            let e_end = e_start.saturating_add(e_len);
+            let mut covered_to = e_start;
+            for &(w_start, w_len) in phys_ranges {
+                if w_len == 0 {
+                    continue;
+                }
+                let w_end = w_start.saturating_add(w_len);
+                if w_start < e_end && e_start < w_end {
+                    any_overlap = true;
+                }
+                if w_start <= covered_to && w_end > covered_to {
+                    covered_to = w_end.min(e_end);
+                }
+            }
+            if covered_to < e_end {
+                all_covered = false;
+            }
+        }
+    }
+    if !any_exact || !any_overlap {
+        "gpu write (same_page)"
+    } else if all_covered {
+        "gpu write (covers)"
+    } else {
+        "gpu write (partial)"
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::super::dirty_ssbo::DirtySsboIndex;
+    use super::classify_gpu_write_overlap;
+
+    #[test]
+    fn classify_gpu_write_overlap_distinguishes_same_page_covers_and_partial() {
+        let index = DirtySsboIndex::default();
+        // 4 KiB page at paddr 0x10000 with exact dirty bytes [0x10030..0x1003C) (12 bytes).
+        index.insert_dirty_spans(
+            0x1_0000,
+            1,
+            1,
+            &[(0, 0x1000)],
+            &[(0x30, 0x3C)],
+            &[(0, 0x1_0000, 0x1000)],
+        );
+        let taken = index.look_at_phys(&[(0x1_0000, 0x1000)]);
+        assert_eq!(
+            classify_gpu_write_overlap(&taken.records, &[(0x1_0100, 0x100)]),
+            "gpu write (same_page)"
+        );
+        assert_eq!(
+            classify_gpu_write_overlap(&taken.records, &[(0x1_0000, 0x100)]),
+            "gpu write (covers)"
+        );
+        assert_eq!(
+            classify_gpu_write_overlap(&taken.records, &[(0x1_0034, 0x10)]),
+            "gpu write (partial)"
+        );
     }
 }

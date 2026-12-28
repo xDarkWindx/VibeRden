@@ -361,7 +361,7 @@ fn bl_full_rect(width_bytes: u32, height: u32) -> BlockLinearSubrect {
     }
 }
 
-fn sample_draw_snapshot(rt: Maxwell3dRenderTarget) -> Maxwell3dDrawSnapshot {
+pub(super) fn sample_draw_snapshot(rt: Maxwell3dRenderTarget) -> Maxwell3dDrawSnapshot {
     Maxwell3dDrawSnapshot {
         mesh: None,
         rt0: Some(rt),

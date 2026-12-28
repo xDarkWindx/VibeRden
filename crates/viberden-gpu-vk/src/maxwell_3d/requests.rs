@@ -13,7 +13,7 @@ use super::copy_images::TexelsBeside;
 use super::descriptors::Maxwell3dStorageImageInput;
 use super::formats::Maxwell3dClearColor;
 use super::pipeline::Maxwell3dTessellationStages;
-use super::ssbos::{EarlyCopy, ResidentComputeSsboDiff};
+use super::ssbos::EarlyCopy;
 use super::vertex::Maxwell3dIndexType;
 use super::viewport::Maxwell3dScissor;
 use super::xfb::XfbBufferTarget;
@@ -341,6 +341,9 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) desc: &'a Maxwell3dDrawDesc<'a>,
     pub(crate) cbuf_ids: &'a [u64],
     pub(crate) vs_digest: Option<ShaderBytecodeDigest>,
+    pub(crate) tcs_digest: Option<ShaderBytecodeDigest>,
+    pub(crate) tes_digest: Option<ShaderBytecodeDigest>,
+    pub(crate) gs_digest: Option<ShaderBytecodeDigest>,
     pub(crate) fs_digest: Option<ShaderBytecodeDigest>,
     pub(crate) vs_pretranslated: Option<(&'a ShaderCacheKey, &'a Arc<TranslateResult>)>,
     pub(crate) fs_pretranslated: Option<(&'a ShaderCacheKey, &'a Arc<TranslateResult>)>,
@@ -396,6 +399,7 @@ pub(crate) struct DirtySurfaceReadback {
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
     pub(crate) color_or_depth_bytes: Vec<u8>,
     pub(crate) stencil_bytes: Option<Vec<u8>>,
+    pub(crate) origin: crate::resident_surfaces::SurfaceOrigin,
 }
 
 /// Read-only guest storage buffers kept on the device by content, so a range the guest did not
@@ -412,7 +416,7 @@ pub(crate) enum ResidentSsboUpdate {
     Patch {
         content_id: u64,
         patches: Vec<(u64, Vec<u8>)>,
-        /// Monotonic global sequence for CPU overlay patches taken from `DirtySsboIndex`,
+        /// Monotonic per-record sequence for CPU overlay patches taken from `DirtySsboIndex`,
         /// acknowledged once `VulkanWorker` has recorded the buffer copy into the batch.
         overlay_patch_seq: Option<u64>,
     },
@@ -469,7 +473,6 @@ pub(crate) struct ResidentComputeReq {
 /// Readback result from [`Maxwell3dVkSession::execute_resident_compute_dispatch`].
 #[derive(Default)]
 pub(crate) struct ResidentComputeOutput {
-    pub(crate) resident_ssbo_diffs: Vec<ResidentComputeSsboDiff>,
     pub(crate) inline_ssbo_readbacks: Vec<(u32, Vec<u8>)>,
     pub(crate) image_readbacks: Vec<(u32, Vec<u8>)>,
     pub(crate) newly_dirty_surfaces: Vec<DirtySurfaceRanges>,

@@ -12,10 +12,11 @@ use crate::abi::{
     CoreA32ClearHaltFn, CoreA32CreateFn, CoreA32DestroyFn, CoreA32GetContextFn,
     CoreA32HaltExecutionFn, CoreA32InvalidateCacheRangeFn, CoreA32RunFn, CoreA32SetContextFn,
     CoreA32SetTpidruroFn, CoreA32StepFn, CoreClearCacheFn, CoreClearExclusiveStateFn,
-    CoreClearHaltFn, CoreCreateFn, CoreDestroyFn, CoreGetContextFn, CoreHaltExecutionFn,
-    CoreInvalidateCacheRangeFn, CoreRunFn, CoreSetContextFn, CoreSetTpidrroEl0Fn, CoreStepFn,
-    MonitorClearFn, MonitorClearProcessorFn, MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn,
-    ViberdenDynarmicA32Vtable, ViberdenDynarmicVtable,
+    CoreClearHaltFn, CoreCreateFn, CoreCreateWithPageTableFn, CoreDestroyFn, CoreGetContextFn,
+    CoreHaltExecutionFn, CoreInvalidateCacheRangeFn, CoreRunFn, CoreSetContextFn,
+    CoreSetTpidrroEl0Fn, CoreStepFn, DumpBlockMapFn, MonitorClearFn, MonitorClearProcessorFn,
+    MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn, ViberdenDynarmicA32Vtable,
+    ViberdenDynarmicVtable,
 };
 use crate::library::DynarmicLoadError;
 
@@ -48,6 +49,7 @@ const SYM_MONITOR_DESTROY: &CStr = c"viberden_dynarmic_monitor_destroy";
 const SYM_MONITOR_CLEAR: &CStr = c"viberden_dynarmic_monitor_clear";
 const SYM_MONITOR_CLEAR_PROCESSOR: &CStr = c"viberden_dynarmic_monitor_clear_processor";
 const SYM_CREATE: &CStr = c"viberden_dynarmic_create";
+const SYM_CREATE_WITH_PAGE_TABLE: &CStr = c"viberden_dynarmic_create_with_page_table";
 const SYM_DESTROY: &CStr = c"viberden_dynarmic_destroy";
 const SYM_RUN: &CStr = c"viberden_dynarmic_run";
 const SYM_STEP: &CStr = c"viberden_dynarmic_step";
@@ -65,6 +67,7 @@ const SYM_MARK_EXCLUSIVE: &CStr = c"viberden_dynarmic_mark_exclusive";
 const SYM_KEEP_EXCLUSIVE: &CStr = c"viberden_dynarmic_keep_exclusive";
 const SYM_STORE_EXCLUSIVE: &CStr = c"viberden_dynarmic_store_exclusive";
 const SYM_CODE_STATS: &CStr = c"viberden_dynarmic_code_stats";
+const SYM_DUMP_BLOCK_MAP: &CStr = c"viberden_dynarmic_dump_block_map";
 
 const SYM_A32_QUERY_ABI: &CStr = c"viberden_dynarmic_a32_query_abi";
 const SYM_A32_CREATE: &CStr = c"viberden_dynarmic_a32_create";
@@ -210,6 +213,12 @@ pub(crate) unsafe fn resolve_vtable<R: SymbolResolver>(
         unsafe { resolve_typed(resolver, SYM_MONITOR_CLEAR_PROCESSOR) }?;
     // SAFETY: Same invariant for `viberden_dynarmic_create`.
     let create: CoreCreateFn = unsafe { resolve_typed(resolver, SYM_CREATE) }?;
+    // SAFETY: Optional additive symbol matching `viberden_dynarmic_create_with_page_table`.
+    let create_with_page_table: Option<CoreCreateWithPageTableFn> =
+        unsafe { resolve_typed(resolver, SYM_CREATE_WITH_PAGE_TABLE) }.ok();
+    // SAFETY: Optional diagnostic symbol matching `viberden_dynarmic_dump_block_map`.
+    let dump_block_map: Option<DumpBlockMapFn> =
+        unsafe { resolve_typed(resolver, SYM_DUMP_BLOCK_MAP) }.ok();
     // SAFETY: Same invariant for `viberden_dynarmic_destroy`.
     let destroy: CoreDestroyFn = unsafe { resolve_typed(resolver, SYM_DESTROY) }?;
     // SAFETY: Same invariant for `viberden_dynarmic_run`.
@@ -247,6 +256,8 @@ pub(crate) unsafe fn resolve_vtable<R: SymbolResolver>(
         monitor_clear,
         monitor_clear_processor,
         create,
+        create_with_page_table,
+        dump_block_map,
         destroy,
         run,
         step,

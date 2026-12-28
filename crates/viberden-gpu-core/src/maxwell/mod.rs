@@ -41,7 +41,7 @@ pub use back_op::{
 pub use dma::{
     BlockLinearRuns, DmaClearOp, DmaCopyKind, DmaCopyOp, DmaInterruptType, DmaOperandLayout,
     DmaQueryReport, DmaRemapPayload, I2mLayout, I2mUploadOp, MaxwellDmaState, MaxwellI2mState,
-    block_linear_footprint_bytes,
+    block_linear_footprint_bytes, block_linear_rows_extent_bytes,
 };
 pub use engine_2d::{
     FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dOperation,
@@ -66,24 +66,26 @@ pub use engine_3d::{
     Undrawn, maxwell3d_reg, validate_indirect_draw_range,
 };
 pub use engine_compute::{
-    AMPERE_COMPUTE_REG_COUNT, ComputeDescriptorPool, FailClosedComputeSink,
+    AMPERE_COMPUTE_REG_COUNT, ComputeDescriptorPool, FailClosedComputeSink, FrontComputeSnapshot,
     KeplerComputeDispatchSnapshot, KeplerComputeEngine, KeplerComputeSink,
     MAXWELL_COMPUTE_DIRTY_WORDS, MAXWELL_COMPUTE_REG_COUNT, MaxwellComputeEngine,
     NATIVE_QMD_DEFAULT_MAX_STATES, NUM_COMPUTE_CONST_BUFFERS, NativeQmdDiagnosticState,
     NativeQmdScheduler, NativeQmdSignalOutcome, QMD_BYTE_SIZE, QMD_WORDS, QMD3_RELEASE_WORDS,
     QmdConstBuffer, QmdDecodeError, QmdDescriptor, QmdProgramLocation, QmdSamplerIndex, QmdVersion,
-    decode_qmd, decode_qmd_bytes, maxwell_compute_reg, should_dispatch_compute,
+    SharedFrontComputeState, decode_qmd, decode_qmd_bytes, maxwell_compute_reg,
+    should_dispatch_compute,
 };
 pub use exec::{
-    BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
+    BlockLinearSubrect, BlockLinearSurfaceDesc, BusEpochSnapshot, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
     DEFAULT_MAX_SURFACE_BYTES, FailClosedFermi2dSink, Fermi2dBlitSink, GpuExecError, GpuExecLimits,
     GpuMemoryBus, GpuMemoryReader, MaxwellBackExecutor, MaxwellChannelExecutor,
     MaxwellFrontExecutor, ParkedAcquire, SignedBlitRect, SignedPitchedCopy, SubmitStats,
     block_linear_byte_offset, block_linear_byte_offset_turing,
-    block_linear_byte_offset_with_gob_swap, execute_blit2d_rect, execute_pitched_copy_signed,
-    swizzle_subrect, swizzle_subrect_turing, swizzle_subrect_with_gob_swap,
-    unimplemented_counter_label, unswizzle_subrect, unswizzle_subrect_turing,
-    unswizzle_subrect_with_gob_swap,
+    block_linear_byte_offset_with_gob_swap, execute_blit2d_on_bus, execute_blit2d_rect,
+    execute_dma_clear_on_bus, execute_dma_copy_on_bus, execute_pitched_copy_signed,
+    release_semaphore_on_bus, swizzle_subrect, swizzle_subrect_turing,
+    swizzle_subrect_with_gob_swap, unimplemented_counter_label, unswizzle_subrect,
+    unswizzle_subrect_turing, unswizzle_subrect_with_gob_swap,
 };
 pub use exec_3d::{
     FailClosed3dSink, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,

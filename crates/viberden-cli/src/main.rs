@@ -7,6 +7,7 @@ mod args;
 mod control_server;
 mod firmware;
 mod frame_stream;
+mod frame_trace;
 mod gamepad;
 mod host_clock;
 mod host_crash;
@@ -155,6 +156,10 @@ fn main() -> ExitCode {
         }
     }
     install_panic_log_hook(&cli_args);
+    if let Err(msg) = frame_trace::arm_from_env() {
+        let _ = writeln!(stderr, "viberden-cli: {msg}");
+        return ExitCode::FAILURE;
+    }
     let persisted = if cli_args.first().is_some_and(|s| s == "run")
         && cli_args.get(1).is_some_and(|s| s == "--config-stdin")
     {
@@ -170,14 +175,24 @@ fn main() -> ExitCode {
         user_config::load_host_persisted_config()
     };
     let has_env_stats = viberden_policy::read_env_stats().is_ok_and(|s| s.is_enabled());
-    run_cli_with_config(
+    let code = run_cli_with_config(
         &cli_args,
         read_env_policy(),
         &persisted,
         has_env_stats,
         &mut stdout,
         &mut stderr,
-    )
+    );
+    // The main thread hands over what it recorded here: nothing promises that its thread-local
+    // values are dropped when the process ends. What is not on disk by now never will be.
+    viberden_frame_trace::finish();
+    if let Some(line) = frame_trace::word_exit(
+        viberden_frame_trace::stats(),
+        viberden_frame_trace::first_write_error(),
+    ) {
+        let _ = writeln!(stderr, "viberden-cli: {line}");
+    }
+    code
 }
 
 /// Extracts the `--log-file <path>` or `--log-file=<path>` argument from raw CLI arguments.

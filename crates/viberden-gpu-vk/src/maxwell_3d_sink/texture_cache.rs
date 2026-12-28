@@ -29,6 +29,16 @@ pub(super) struct TextureDecodeCacheKey {
     raw_header: [u32; 8],
 }
 
+impl TextureDecodeCacheKey {
+    #[cfg(test)]
+    pub(super) const fn from_raw(guest_va: u64, raw_header: [u32; 8]) -> Self {
+        Self {
+            guest_va,
+            raw_header,
+        }
+    }
+}
+
 pub(super) const TEXTURE_VOLATILE_PROMOTION_THRESHOLD: u32 = 4;
 pub(super) const TEXTURE_VOLATILE_COOLDOWN_HITS: u32 = 64;
 
@@ -239,9 +249,16 @@ impl ArmedRegionEpochs {
         match &self.0 {
             RegionEpochs::None => false,
             RegionEpochs::One(reg, ep) => read_armed_region_epoch(bus, *reg) == Some(*ep),
-            RegionEpochs::Many(pairs) => pairs
-                .iter()
-                .all(|&(reg, ep)| read_armed_region_epoch(bus, reg) == Some(ep)),
+            RegionEpochs::Many(pairs) => {
+                if pairs.len() > 2
+                    && let Some(ok) = bus.all_physical_region_armed_epochs_match(pairs)
+                {
+                    return ok;
+                }
+                pairs
+                    .iter()
+                    .all(|&(reg, ep)| read_armed_region_epoch(bus, reg) == Some(ep))
+            }
         }
     }
 
@@ -264,6 +281,54 @@ impl ArmedRegionEpochs {
                     *ep = cur;
                 }
                 true
+            }
+        }
+    }
+
+    pub(super) fn update_regions(&mut self, bus: &dyn GpuMemoryBus, regions: &[usize]) -> bool {
+        match &mut self.0 {
+            RegionEpochs::None => false,
+            RegionEpochs::One(reg, ep) => {
+                if regions.contains(reg) {
+                    if let Some(cur) = read_armed_region_epoch(bus, *reg) {
+                        *ep = cur;
+                    } else {
+                        *ep = u64::MAX;
+                        return false;
+                    }
+                }
+                true
+            }
+            RegionEpochs::Many(pairs) => {
+                for &target in regions {
+                    if let Some((_, ep)) = pairs.iter_mut().find(|(r, _)| *r == target) {
+                        if let Some(cur) = read_armed_region_epoch(bus, target) {
+                            *ep = cur;
+                        } else {
+                            *ep = u64::MAX;
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub(super) fn expire_regions(&mut self, regions: &[usize]) {
+        match &mut self.0 {
+            RegionEpochs::None => {}
+            RegionEpochs::One(reg, ep) => {
+                if regions.contains(reg) {
+                    *ep = u64::MAX;
+                }
+            }
+            RegionEpochs::Many(pairs) => {
+                for (reg, ep) in pairs.iter_mut() {
+                    if regions.contains(reg) {
+                        *ep = u64::MAX;
+                    }
+                }
             }
         }
     }
@@ -770,6 +835,7 @@ pub(super) struct TextureDecodeCache {
     turing_gob_swap: bool,
     pub(super) gpu_astc_decode: bool,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
+    pub(super) perf: Option<Arc<crate::maxwell_3d::Vk3dPerfAtomics>>,
     pub(super) entries: FxHashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
     content_id_to_key: FxHashMap<u64, TextureDecodeCacheKey>,
     pinned_content_ids: FxHashSet<u64>,
@@ -778,6 +844,9 @@ pub(super) struct TextureDecodeCache {
     /// worker is told to drop them only with the message after that draw.
     evict_after_next_draw: Vec<u64>,
     content_stamps: ContentStamps,
+    /// Refcount of cached watched textures covering each 4 KiB physical page (Stage 0 `d2i`
+    /// overlap diagnostics for inline cbuf and I2M writes).
+    cached_tex_pages: FxHashMap<u64, u32>,
     /// Per-`content_id` memo of `(validated_armed_epoch, ArmedRegionEpochs)` so multiple
     /// `StageTexBankMemo` entries sharing a static texture validate its `PageLedger` stamps once.
     validated_content_epochs: FxHashMap<u64, (u64, ArmedRegionEpochs)>,
@@ -802,14 +871,36 @@ impl Default for TextureDecodeCache {
 
 type ContentStamps = FxHashMap<u64, Arc<[(PageIndex, ContentEpoch)]>>;
 
-fn note_pages(stamps: &mut ContentStamps, content_id: u64, watch: Option<&TextureWatch>) {
-    match watch.and_then(TextureWatch::pages) {
-        Some(pages) => {
-            stamps.insert(content_id, Arc::clone(pages));
+fn add_cached_tex_pages(pages: &mut FxHashMap<u64, u32>, stamps: &[(PageIndex, ContentEpoch)]) {
+    for &(pg, _) in stamps {
+        let entry = pages.entry(pg.get()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+}
+
+fn remove_cached_tex_pages(pages: &mut FxHashMap<u64, u32>, stamps: &[(PageIndex, ContentEpoch)]) {
+    for &(pg, _) in stamps {
+        if let Some(count) = pages.get_mut(&pg.get()) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pages.remove(&pg.get());
+            }
         }
-        None => {
-            stamps.remove(&content_id);
-        }
+    }
+}
+
+fn note_pages(
+    stamps: &mut ContentStamps,
+    cached_tex_pages: &mut FxHashMap<u64, u32>,
+    content_id: u64,
+    watch: Option<&TextureWatch>,
+) {
+    if let Some(old) = stamps.remove(&content_id) {
+        remove_cached_tex_pages(cached_tex_pages, &old);
+    }
+    if let Some(pages) = watch.and_then(TextureWatch::pages) {
+        add_cached_tex_pages(cached_tex_pages, pages);
+        stamps.insert(content_id, Arc::clone(pages));
     }
 }
 
@@ -831,12 +922,14 @@ impl TextureDecodeCache {
             turing_gob_swap,
             gpu_astc_decode: false,
             dirty_ssbos: Arc::new(DirtySsboIndex::default()),
+            perf: None,
             entries: FxHashMap::default(),
             content_id_to_key: FxHashMap::default(),
             pinned_content_ids: FxHashSet::default(),
             pending_evictions: Vec::new(),
             evict_after_next_draw: Vec::new(),
             content_stamps: FxHashMap::default(),
+            cached_tex_pages: FxHashMap::default(),
             validated_content_epochs: FxHashMap::default(),
             eviction_gen: 0,
             total_bytes: 0,
@@ -855,6 +948,11 @@ impl TextureDecodeCache {
     /// Sizes the cache for the device the worker opened (`0` keeps the unknown-device budget).
     pub(super) fn set_device_local_bytes(&mut self, device_local_bytes: u64) {
         self.budget = CacheBudget::textures_from_device_local(device_local_bytes);
+    }
+
+    #[cfg(test)]
+    pub(super) const fn budget(&self) -> CacheBudget {
+        self.budget
     }
 
     /// Recompress decoded ASTC textures to BC3 in `Resident` mode (`4x` VRAM reduction, matching
@@ -957,8 +1055,26 @@ impl TextureDecodeCache {
 
     /// Forgets the pages of a texture with all that was found out about them.
     fn forget_pages(&mut self, content_id: u64) {
-        self.content_stamps.remove(&content_id);
+        if let Some(old) = self.content_stamps.remove(&content_id) {
+            remove_cached_tex_pages(&mut self.cached_tex_pages, &old);
+        }
         self.validated_content_epochs.remove(&content_id);
+    }
+
+    /// Returns `true` if any 4 KiB page covered by `[phys_start, phys_start + len)` belongs to a
+    /// currently cached watched texture.
+    pub(super) fn overlaps_cached_phys_span(&self, phys_start: u64, len: u64) -> bool {
+        if len == 0 || self.cached_tex_pages.is_empty() {
+            return false;
+        }
+        let first_pg = phys_start >> 12;
+        let last_pg = phys_start.saturating_add(len).saturating_sub(1) >> 12;
+        for pg in first_pg..=last_pg {
+            if self.cached_tex_pages.contains_key(&pg) {
+                return true;
+            }
+        }
+        false
     }
 
     fn forget_uploaded_entries(&mut self) {
@@ -1099,6 +1215,26 @@ impl TextureDecodeCache {
     }
 
     /// Keeps `decoded`, the texture of the bytes that `read` tells of.
+    #[cfg(test)]
+    pub(super) fn insert_for_test(
+        &mut self,
+        key: TextureDecodeCacheKey,
+        decoded: &mut TicDecodedData,
+    ) {
+        self.seq = self.seq.wrapping_add(1);
+        self.insert_entry(
+            TextureRead {
+                key,
+                seq: self.seq,
+                footprint: decoded.guest_footprint,
+                content_hash: (0, 0),
+                watch: None,
+                written: None,
+            },
+            decoded,
+        );
+    }
+
     fn insert_entry(&mut self, read: TextureRead, decoded: &mut TicDecodedData) {
         let TextureRead {
             key,
@@ -1150,7 +1286,12 @@ impl TextureDecodeCache {
             self.next_content_id = 1;
         }
         decoded.content_id = self.next_content_id;
-        note_pages(&mut self.content_stamps, decoded.content_id, watch.as_ref());
+        note_pages(
+            &mut self.content_stamps,
+            &mut self.cached_tex_pages,
+            decoded.content_id,
+            watch.as_ref(),
+        );
         self.content_id_to_key.insert(decoded.content_id, key);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.insert(
@@ -1179,7 +1320,23 @@ impl TextureDecodeCache {
         bus: &dyn GpuMemoryBus,
     ) -> Option<TicDecodedData> {
         let entry = self.entries.get_mut(key)?;
-        if entry.volatile || self.dirty_ssbos.overlaps_va(key.guest_va, entry.footprint) {
+        if entry.volatile {
+            return None;
+        }
+        if self.dirty_ssbos.overlaps_va(key.guest_va, entry.footprint) {
+            if let Some(ref p) = self.perf
+                && p.timing_enabled()
+            {
+                p.d2i_img_on_dirty_ssbo_tex
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self
+                    .dirty_ssbos
+                    .overlaps_va_with_pending_overlays(key.guest_va, entry.footprint)
+                {
+                    p.d2i_img_on_dirty_ssbo_tex_ovl
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             return None;
         }
         let address = GpuVAddr::new(key.guest_va);
@@ -1216,10 +1373,26 @@ impl TextureDecodeCache {
         can_watch: bool,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Option<TextureWatch>, GpuExecError> {
-        if !can_watch
-            || self.entries.get(key).is_some_and(|entry| entry.volatile)
-            || self.dirty_ssbos.overlaps_va(key.guest_va, footprint)
-        {
+        if !can_watch || self.entries.get(key).is_some_and(|entry| entry.volatile) {
+            return Ok(None);
+        }
+        if self.dirty_ssbos.overlaps_va(key.guest_va, footprint) {
+            // Only count when `find_watched` did not already count this same lookup (i.e. uncached
+            // entry on first decode); avoids double-counting a single texture read.
+            if !self.entries.contains_key(key)
+                && let Some(ref p) = self.perf
+                && p.timing_enabled()
+            {
+                p.d2i_img_on_dirty_ssbo_tex
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self
+                    .dirty_ssbos
+                    .overlaps_va_with_pending_overlays(key.guest_va, footprint)
+                {
+                    p.d2i_img_on_dirty_ssbo_tex_ovl
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             return Ok(None);
         }
         TextureWatch::new(tic.address, footprint, tic.is_sparse, bus)
@@ -1236,7 +1409,12 @@ impl TextureDecodeCache {
             let content_id = entry.decoded.content_id;
             // They may be others than before.
             self.validated_content_epochs.remove(&content_id);
-            note_pages(&mut self.content_stamps, content_id, read.watch.as_ref());
+            note_pages(
+                &mut self.content_stamps,
+                &mut self.cached_tex_pages,
+                content_id,
+                read.watch.as_ref(),
+            );
             entry.watch = read.watch.take();
         }
         self.hits = self.hits.saturating_add(1);
@@ -1257,6 +1435,8 @@ impl TextureDecodeCache {
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
+        // Only what this texture reads counts: the watch answers for its own pages.
+        let undo_reverts = bus.undo_reverts();
         if allow_resident_fast_path && let Some(decoded) = self.find_watched(&key, seq, bus) {
             return Ok(decoded);
         }
@@ -1277,7 +1457,8 @@ impl TextureDecodeCache {
                     watch,
                     written,
                 };
-                if let Some(decoded) = self.find_same_bytes(&mut read) {
+                let replayed = bus.undo_reverts() != undo_reverts;
+                if !replayed && let Some(decoded) = self.find_same_bytes(&mut read) {
                     return Ok(decoded);
                 }
                 let base = tic.address.get();
@@ -1292,7 +1473,9 @@ impl TextureDecodeCache {
                     &mut |va, dst| read_from_snapshot(base, raw_guest, va, dst),
                 )?;
                 self.misses = self.misses.saturating_add(1);
-                self.insert_entry(read, &mut decoded);
+                if !replayed {
+                    self.insert_entry(read, &mut decoded);
+                }
                 return Ok(decoded);
             }
         }
@@ -1345,6 +1528,8 @@ impl TextureDecodeCache {
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
+        // Only what this texture reads counts: the watch answers for its own pages.
+        let undo_reverts = bus.undo_reverts();
         if !force_no_fast_path && let Some(decoded) = self.find_watched(&key, seq, bus) {
             return Ok(BatchTexPrepare::Hit(decoded));
         }
@@ -1364,6 +1549,9 @@ impl TextureDecodeCache {
             bus.read_gpu_zero_unmapped(tic.address, &mut raw_guest)?;
         } else {
             bus.read_gpu(tic.address, &mut raw_guest)?;
+        }
+        if bus.undo_reverts() != undo_reverts {
+            return Ok(BatchTexPrepare::Uncacheable);
         }
         let mut read = TextureRead {
             key,
@@ -1608,5 +1796,35 @@ mod armed_region_epochs_tests {
         assert!(one.is_valid(&bus));
         bus.armed_eps[0] = 11;
         assert!(!one.is_valid(&bus));
+    }
+
+    #[test]
+    fn cached_tex_pages_tracks_refcounts_and_phys_span_overlaps() {
+        let mut cache = TextureDecodeCache::default();
+        assert!(!cache.overlaps_cached_phys_span(0x2000, 64));
+
+        let p2: Arc<[(PageIndex, ContentEpoch)]> =
+            Arc::from([(PageIndex::new(2), ContentEpoch::new(1))]);
+        let p2_p3: Arc<[(PageIndex, ContentEpoch)]> = Arc::from([
+            (PageIndex::new(2), ContentEpoch::new(1)),
+            (PageIndex::new(3), ContentEpoch::new(1)),
+        ]);
+        add_cached_tex_pages(&mut cache.cached_tex_pages, &p2);
+        cache.content_stamps.insert(1, Arc::clone(&p2));
+        add_cached_tex_pages(&mut cache.cached_tex_pages, &p2_p3);
+        cache.content_stamps.insert(2, Arc::clone(&p2_p3));
+
+        assert!(!cache.overlaps_cached_phys_span(0x1000, 0x1000));
+        assert!(cache.overlaps_cached_phys_span(0x2000, 16));
+        assert!(cache.overlaps_cached_phys_span(0x1800, 0x1000));
+        assert!(cache.overlaps_cached_phys_span(0x3F00, 64));
+        assert!(!cache.overlaps_cached_phys_span(0x4000, 64));
+
+        cache.forget_pages(1);
+        assert!(cache.overlaps_cached_phys_span(0x2000, 16));
+        cache.forget_pages(2);
+        assert!(!cache.overlaps_cached_phys_span(0x2000, 16));
+        assert!(!cache.overlaps_cached_phys_span(0x3000, 16));
+        assert!(cache.cached_tex_pages.is_empty());
     }
 }

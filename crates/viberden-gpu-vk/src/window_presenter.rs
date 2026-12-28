@@ -21,8 +21,8 @@ use crate::cmd_ops::{WaitOutcome, classify_wait_result};
 use crate::context::{VkHeadlessConfig, VkHeadlessContext};
 use crate::context_probe::vk_err;
 use crate::present_passes::{
-    PresentPassExecutor, ScratchImage, checked_rgba8_byte_len, resolve_wait_teardown,
-    transition_image,
+    MAX_PRESENT_FRAME_SLOTS, PresentPassExecutor, ScratchImage, checked_rgba8_byte_len,
+    resolve_wait_teardown, transition_image,
 };
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::swapchain::{
@@ -63,6 +63,7 @@ pub struct SwapchainPresentStats {
     pub present_mode_actual: VSyncMode,
     pub present_mode_fell_back: bool,
     pub swapchain_format: &'static str,
+    pub image_count: u32,
     pub last_extent: (u32, u32),
     pub last_error: Option<String>,
 }
@@ -82,6 +83,7 @@ impl SwapchainPresentStats {
             present_mode_actual: vsync,
             present_mode_fell_back: false,
             swapchain_format: "UNINITIALIZED",
+            image_count: 0,
             last_extent: (0, 0),
             last_error: None,
         }
@@ -209,7 +211,7 @@ fn record_offscreen_to_swapchain_transfer(
         swapchain_img,
         vk::ImageLayout::UNDEFINED,
         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        vk::PipelineStageFlags::TOP_OF_PIPE,
+        vk::PipelineStageFlags::TRANSFER,
         vk::AccessFlags::empty(),
         vk::PipelineStageFlags::TRANSFER,
         vk::AccessFlags::TRANSFER_WRITE,
@@ -384,11 +386,23 @@ const fn external_crop_plan(src_format: vk::Format) -> (vk::Format, bool) {
     }
 }
 
+struct PresentFrameSlot {
+    cmd_buf: vk::CommandBuffer,
+    submit_fence: vk::Fence,
+    image_available: vk::Semaphore,
+    submit_in_flight: bool,
+    submitted_raw: u64,
+    external_image: Option<vk::Image>,
+    pending_screenshot: Option<PendingScreenshotResources>,
+    cached_crop: Option<(ScratchImage, u32, u32, vk::Format)>,
+}
+
 /// Borrowable Vulkan 1.3 WSI swapchain core operating on a caller-owned [`VkHeadlessContext`].
 ///
-/// Owns a dedicated `present_cmd_pool` / `present_cmd_buf` and `submit_fence` so it can be hosted
-/// directly inside [`crate::Maxwell3dVkSession`] without conflicting with 3D command recording,
-/// presenting resident VRAM `VkImageView`s with zero CPU readback or swizzle.
+/// Owns a dedicated `present_cmd_pool` and a ring of [`MAX_PRESENT_FRAME_SLOTS`] command buffers,
+/// fences, and acquire semaphores so it can be hosted directly inside
+/// [`crate::Maxwell3dVkSession`] without conflicting with 3D command recording, presenting resident
+/// VRAM `VkImageView`s with zero CPU readback or swizzle.
 pub(crate) struct WindowSwapchainCore {
     hwnd: isize,
     display: DisplayConfig,
@@ -396,14 +410,11 @@ pub(crate) struct WindowSwapchainCore {
     swapchain: Option<HeadlessSwapchain>,
     retired_swapchains: VecDeque<RetiredSwapchain>,
     present_cmd_pool: vk::CommandPool,
-    present_cmd_buf: vk::CommandBuffer,
-    submit_fence: vk::Fence,
-    submit_in_flight: bool,
-    pending_screenshot: Option<PendingScreenshotResources>,
+    frame_slots: [PresentFrameSlot; MAX_PRESENT_FRAME_SLOTS],
+    next_frame_slot: usize,
     next_fence_raw: u64,
     completed_fence_raw: u64,
     cached_src: Option<CachedSourceSurface>,
-    cached_crop: Option<(ScratchImage, u32, u32, vk::Format)>,
     cached_window_params: Option<(
         (u32, u32),
         viberden_session::VSyncMode,
@@ -450,21 +461,26 @@ impl WindowSwapchainCore {
                 return Err(vk_err("vkCreateCommandPool", e));
             }
         };
+        let slot_count_u32 = u32::try_from(MAX_PRESENT_FRAME_SLOTS).unwrap_or(3);
         let alloc_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(present_cmd_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
+            .command_buffer_count(slot_count_u32);
         // SAFETY: `dev` and `present_cmd_pool` are live.
         let alloc_res = unsafe { dev.allocate_command_buffers(&alloc_info) }
             .map_err(|e| vk_err("vkAllocateCommandBuffers", e))
             .and_then(|cbs| {
-                cbs.first().copied().ok_or(E::VulkanApi {
-                    op: "vkAllocateCommandBuffers",
-                    code: vk::Result::ERROR_UNKNOWN.as_raw(),
-                })
+                if cbs.len() == MAX_PRESENT_FRAME_SLOTS {
+                    Ok(cbs)
+                } else {
+                    Err(E::VulkanApi {
+                        op: "vkAllocateCommandBuffers",
+                        code: vk::Result::ERROR_UNKNOWN.as_raw(),
+                    })
+                }
             });
-        let present_cmd_buf = match alloc_res {
-            Ok(cb) => cb,
+        let cmd_bufs = match alloc_res {
+            Ok(cbs) => cbs,
             Err(err) => {
                 // SAFETY: `present_cmd_pool` is unused after allocation failure.
                 unsafe { dev.destroy_command_pool(present_cmd_pool, None) };
@@ -472,16 +488,63 @@ impl WindowSwapchainCore {
                 return Err(err);
             }
         };
-        // SAFETY: `dev` is live; creates unsignaled fence for frame-submit synchronization.
-        let submit_fence = match unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }
-        {
-            Ok(f) => f,
-            Err(e) => {
-                // SAFETY: `present_cmd_pool` is unused after fence creation failure.
-                unsafe { dev.destroy_command_pool(present_cmd_pool, None) };
-                let _ = executor.destroy(ctx);
-                return Err(vk_err("vkCreateFence", e));
-            }
+        let mut slots_vec: Vec<PresentFrameSlot> = Vec::with_capacity(MAX_PRESENT_FRAME_SLOTS);
+        for &cmd_buf in &cmd_bufs {
+            // SAFETY: `dev` is live; creates unsignaled fence for frame-submit synchronization.
+            let submit_fence =
+                match unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        for slot in slots_vec {
+                            // SAFETY: Unsubmitted slot handles created above belong to `dev`.
+                            unsafe {
+                                dev.destroy_semaphore(slot.image_available, None);
+                                dev.destroy_fence(slot.submit_fence, None);
+                            }
+                        }
+                        // SAFETY: `present_cmd_pool` is unused after fence creation failure.
+                        unsafe { dev.destroy_command_pool(present_cmd_pool, None) };
+                        let _ = executor.destroy(ctx);
+                        return Err(vk_err("vkCreateFence", e));
+                    }
+                };
+            // SAFETY: `dev` is live; creates binary semaphore for swapchain image acquisition.
+            let image_available =
+                match unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) } {
+                    Ok(s) => s,
+                    Err(e) => {
+                        // SAFETY: `submit_fence` was just created and is unused.
+                        unsafe { dev.destroy_fence(submit_fence, None) };
+                        for slot in slots_vec {
+                            // SAFETY: Unsubmitted slot handles created above belong to `dev`.
+                            unsafe {
+                                dev.destroy_semaphore(slot.image_available, None);
+                                dev.destroy_fence(slot.submit_fence, None);
+                            }
+                        }
+                        // SAFETY: `present_cmd_pool` is unused after semaphore creation failure.
+                        unsafe { dev.destroy_command_pool(present_cmd_pool, None) };
+                        let _ = executor.destroy(ctx);
+                        return Err(vk_err("vkCreateSemaphore", e));
+                    }
+                };
+            slots_vec.push(PresentFrameSlot {
+                cmd_buf,
+                submit_fence,
+                image_available,
+                submit_in_flight: false,
+                submitted_raw: 0,
+                external_image: None,
+                pending_screenshot: None,
+                cached_crop: None,
+            });
+        }
+        let Ok(frame_slots) = <[PresentFrameSlot; MAX_PRESENT_FRAME_SLOTS]>::try_from(slots_vec)
+        else {
+            // SAFETY: `present_cmd_pool` is unused if slot conversion somehow failed.
+            unsafe { dev.destroy_command_pool(present_cmd_pool, None) };
+            let _ = executor.destroy(ctx);
+            return Err(E::RecorderStateViolation("present_frame_slot_init"));
         };
         let mut core = Self {
             hwnd,
@@ -490,14 +553,11 @@ impl WindowSwapchainCore {
             swapchain: None,
             retired_swapchains: VecDeque::new(),
             present_cmd_pool,
-            present_cmd_buf,
-            submit_fence,
-            submit_in_flight: false,
-            pending_screenshot: None,
+            frame_slots,
+            next_frame_slot: 0,
             next_fence_raw: 0,
             completed_fence_raw: 0,
             cached_src: None,
-            cached_crop: None,
             cached_window_params: None,
             needs_recreate: false,
             display_changed: false,
@@ -542,9 +602,11 @@ impl WindowSwapchainCore {
         if let Some(cached) = self.cached_src.as_ref() {
             cached.upload_buf.write_host(ctx, src_rgba)?;
         }
+        let slot_idx = self.next_frame_slot;
         let _ = self.render_and_present(
             ctx,
             params,
+            slot_idx,
             PresentSourceKind::Cached { upload_src: true },
             None,
             flip_v,
@@ -576,7 +638,6 @@ impl WindowSwapchainCore {
                 height: src_h,
             });
         }
-        self.wait_previous_submit(ctx)?;
         let Some(params) = self.query_live_window_params(ctx)? else {
             self.stats.zero_extent_skips = self.stats.zero_extent_skips.saturating_add(1);
             return Ok(());
@@ -615,15 +676,21 @@ impl WindowSwapchainCore {
         flip_v: bool,
         screenshot_out: Option<&mut Option<PresentedScreenshot>>,
     ) -> Res<bool> {
-        self.wait_previous_submit(ctx)?;
+        let slot_idx = self.next_frame_slot;
+        if screenshot_out.is_some() {
+            self.wait_previous_submit(ctx)?;
+        } else {
+            self.wait_slot(ctx, slot_idx)?;
+        }
         if let Some([_, _, cw, ch]) = crop {
             let (crop_fmt, _) = external_crop_plan(src_format);
-            self.ensure_cached_crop(ctx, cw, ch, crop_fmt)?;
+            self.ensure_cached_crop(ctx, slot_idx, cw, ch, crop_fmt)?;
         }
         let layout_val = *src_layout;
         self.render_and_present(
             ctx,
             params,
+            slot_idx,
             PresentSourceKind::External {
                 image: src_image,
                 view: src_view,
@@ -642,24 +709,29 @@ impl WindowSwapchainCore {
     fn ensure_cached_crop(
         &mut self,
         ctx: &VkHeadlessContext,
+        slot_idx: usize,
         w: u32,
         h: u32,
         format: vk::Format,
     ) -> Res<()> {
-        if self
+        let slot = self
+            .frame_slots
+            .get_mut(slot_idx)
+            .ok_or(E::RecorderStateViolation("present_frame_slot_oob"))?;
+        if slot
             .cached_crop
             .as_ref()
             .is_some_and(|(_, cw, ch, cf)| *cw == w && *ch == h && *cf == format)
         {
             return Ok(());
         }
-        if let Some((old, _, _, _)) = self.cached_crop.take()
+        if let Some((old, _, _, _)) = slot.cached_crop.take()
             && let Ok((_, dev)) = dev_handles(ctx)
         {
             old.destroy(dev);
         }
         let img = ScratchImage::create(ctx, w, h, format, vk::ImageUsageFlags::TRANSFER_DST)?;
-        self.cached_crop = Some((img, w, h, format));
+        slot.cached_crop = Some((img, w, h, format));
         Ok(())
     }
 
@@ -706,9 +778,11 @@ impl WindowSwapchainCore {
             return Ok(false);
         };
         self.wait_previous_submit(ctx)?;
+        let slot_idx = self.next_frame_slot;
         self.render_and_present(
             ctx,
             params,
+            slot_idx,
             PresentSourceKind::Cached { upload_src: false },
             None,
             flip_v,
@@ -736,6 +810,7 @@ impl WindowSwapchainCore {
         self.stats.present_mode_actual = sc.present_mode_selection.actual;
         self.stats.present_mode_fell_back = sc.present_mode_selection.fell_back;
         self.stats.swapchain_format = vk_format_name(sc.vk_format);
+        self.stats.image_count = u32::try_from(sc.images.len()).unwrap_or(u32::MAX);
         self.stats.last_extent = (sc.width, sc.height);
     }
 
@@ -783,14 +858,26 @@ impl WindowSwapchainCore {
         }
     }
 
-    pub(crate) fn wait_previous_submit(&mut self, ctx: &VkHeadlessContext) -> Res<()> {
-        if !self.submit_in_flight {
+    #[must_use]
+    pub(crate) fn references_in_flight_image(&self, image: vk::Image) -> bool {
+        self.frame_slots
+            .iter()
+            .any(|slot| slot.submit_in_flight && slot.external_image == Some(image))
+    }
+
+    fn wait_slot(&mut self, ctx: &VkHeadlessContext, slot_idx: usize) -> Res<()> {
+        let Some((submit_fence, submitted_raw)) = self
+            .frame_slots
+            .get(slot_idx)
+            .filter(|slot| slot.submit_in_flight)
+            .map(|slot| (slot.submit_fence, slot.submitted_raw))
+        else {
             return Ok(());
-        }
+        };
         let (_, dev) = dev_handles(ctx)?;
-        // SAFETY: `self.submit_fence` was submitted to `h.queue` on `dev` and is still owned here.
+        // SAFETY: `submit_fence` was submitted to `h.queue` on `dev` and is still owned here.
         let wait_raw =
-            unsafe { dev.wait_for_fences(&[self.submit_fence], true, SUBMIT_WAIT_TIMEOUT_NS) };
+            unsafe { dev.wait_for_fences(&[submit_fence], true, SUBMIT_WAIT_TIMEOUT_NS) };
         let (wait_res, safe_to_destroy) = resolve_wait_teardown(wait_raw);
         if !safe_to_destroy {
             if let Err(err) = &wait_res {
@@ -798,19 +885,31 @@ impl WindowSwapchainCore {
             }
             return wait_res;
         }
-        self.submit_in_flight = false;
-        self.completed_fence_raw = self.next_fence_raw;
-        if let Some(pending) = self.pending_screenshot.take() {
+        let pending = if let Some(slot) = self.frame_slots.get_mut(slot_idx) {
+            slot.submit_in_flight = false;
+            slot.external_image = None;
+            slot.pending_screenshot.take()
+        } else {
+            None
+        };
+        self.completed_fence_raw = self.completed_fence_raw.max(submitted_raw);
+        if let Some(pending) = pending {
             pending.destroy(ctx);
         }
         if wait_res.is_ok() {
-            // SAFETY: `self.submit_fence` signaled above and is idle on `dev`.
-            unsafe { dev.reset_fences(&[self.submit_fence]) }
-                .map_err(|e| vk_err("vkResetFences", e))?;
+            // SAFETY: `submit_fence` signaled above and is idle on `dev`.
+            unsafe { dev.reset_fences(&[submit_fence]) }.map_err(|e| vk_err("vkResetFences", e))?;
         } else if let Err(err) = &wait_res {
             self.record_error(err);
         }
         wait_res
+    }
+
+    pub(crate) fn wait_previous_submit(&mut self, ctx: &VkHeadlessContext) -> Res<()> {
+        for slot_idx in 0..MAX_PRESENT_FRAME_SLOTS {
+            self.wait_slot(ctx, slot_idx)?;
+        }
+        Ok(())
     }
 
     fn ensure_cached_source(&mut self, ctx: &VkHeadlessContext, src_w: u32, src_h: u32) -> Res<()> {
@@ -916,21 +1015,57 @@ impl WindowSwapchainCore {
         }
     }
 
-    fn acquire_swapchain_image(&mut self, ctx: &VkHeadlessContext) -> Res<Option<(u32, usize)>> {
+    fn recreate_slot_acquire_semaphore(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        slot_idx: usize,
+    ) -> Res<()> {
+        let (_, dev) = dev_handles(ctx)?;
+        // Error path only: ensure any pending WSI signal on `image_available` has retired before
+        // destroying and replacing the binary semaphore.
+        // SAFETY: Single-owner device drain on rare post-acquire error before `vkQueueSubmit`.
+        let _ = unsafe { dev.device_wait_idle() };
+        let fresh = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+            .map_err(|e| vk_err("vkCreateSemaphore", e))?;
+        if let Some(slot) = self.frame_slots.get_mut(slot_idx) {
+            let old = std::mem::replace(&mut slot.image_available, fresh);
+            if old != vk::Semaphore::null() {
+                // SAFETY: Device is idle and `old` belongs to `dev`.
+                unsafe { dev.destroy_semaphore(old, None) };
+            }
+        } else {
+            // SAFETY: `fresh` was never stored and belongs to `dev`.
+            unsafe { dev.destroy_semaphore(fresh, None) };
+        }
+        self.needs_recreate = true;
+        Ok(())
+    }
+
+    fn acquire_swapchain_image(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        slot_idx: usize,
+    ) -> Res<Option<(u32, usize)>> {
         for attempt in 0..2_u8 {
+            let acquire_sem = self
+                .frame_slots
+                .get(slot_idx)
+                .map(|s| s.image_available)
+                .ok_or(E::RecorderStateViolation("present_frame_slot_oob"))?;
             let (_, dev) = dev_handles(ctx)?;
             let acquire_res = {
                 let sc = self
                     .swapchain
                     .as_mut()
                     .ok_or(E::SwapchainStateViolation("window_swapchain_missing"))?;
-                // SAFETY: `sc.swapchain` and `sc.acquire_fence` are live on `dev` with `acquire_fence` idle.
+                // SAFETY: `sc.swapchain` and `acquire_sem` are live on `dev`; `slot_idx`'s prior
+                // submit fence has completed, so `acquire_sem` is unsignaled and idle.
                 unsafe {
                     sc.loader.acquire_next_image(
                         sc.swapchain,
                         ACQUIRE_TIMEOUT_NS,
-                        vk::Semaphore::null(),
-                        sc.acquire_fence,
+                        acquire_sem,
+                        vk::Fence::null(),
                     )
                 }
             };
@@ -942,45 +1077,34 @@ impl WindowSwapchainCore {
                         .swapchain
                         .as_mut()
                         .ok_or(E::SwapchainStateViolation("window_swapchain_missing"))?;
-                    sc.acquire_fence_in_flight = true;
-                    // SAFETY: `sc.acquire_fence` was passed to `vkAcquireNextImageKHR` above.
-                    let wait_raw = unsafe {
-                        dev.wait_for_fences(&[sc.acquire_fence], true, ACQUIRE_TIMEOUT_NS)
-                    };
-                    let (wait_res, safe) = resolve_wait_teardown(wait_raw);
-                    if !safe {
-                        if let Err(err) = &wait_res {
-                            self.record_error(err);
-                        }
-                        return Err(wait_res
-                            .err()
-                            .unwrap_or_else(|| vk_err("vkWaitForFences", vk::Result::TIMEOUT)));
-                    }
-                    sc.acquire_fence_in_flight = false;
-                    wait_res?;
-                    // SAFETY: `sc.acquire_fence` signaled and is idle immediately after wait.
-                    unsafe { dev.reset_fences(&[sc.acquire_fence]) }
-                        .map_err(|e| vk_err("vkResetFences", e))?;
                     if suboptimal {
                         self.stats.suboptimal_events =
                             self.stats.suboptimal_events.saturating_add(1);
                         self.needs_recreate = true;
                     }
                     let successor_reacquired = sc.on_image_acquired(img_idx);
-                    sc.wait_and_reset_present_fence(dev, idx)?;
-                    let completed_seq = GpuFenceSeq::new(self.completed_fence_raw);
-                    let _ = reap_retired_swapchains(
-                        dev,
-                        &mut self.retired_swapchains,
-                        successor_reacquired,
-                        completed_seq,
-                    )?;
+                    let post_acquire_res =
+                        sc.wait_and_reset_present_fence(dev, idx).and_then(|()| {
+                            let completed_seq = GpuFenceSeq::new(self.completed_fence_raw);
+                            reap_retired_swapchains(
+                                dev,
+                                &mut self.retired_swapchains,
+                                successor_reacquired,
+                                completed_seq,
+                            )
+                            .map(|_| ())
+                        });
+                    if let Err(err) = post_acquire_res {
+                        let _ = self.recreate_slot_acquire_semaphore(ctx, slot_idx);
+                        return Err(err);
+                    }
                     return Ok(Some((img_idx, idx)));
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.stats.out_of_date_recreates =
                         self.stats.out_of_date_recreates.saturating_add(1);
                     if attempt == 0 {
+                        self.wait_previous_submit(ctx)?;
                         let Some(fresh) = self.query_live_window_params(ctx)? else {
                             self.stats.zero_extent_skips =
                                 self.stats.zero_extent_skips.saturating_add(1);
@@ -1056,9 +1180,48 @@ impl WindowSwapchainCore {
         clippy::too_many_lines,
         reason = "records the barriers, blit and overlay of a frame in command order"
     )]
+    fn source_view_and_extent(
+        &self,
+        slot_idx: usize,
+        source: PresentSourceKind,
+    ) -> Res<(vk::ImageView, u32, u32)> {
+        match source {
+            PresentSourceKind::Cached { .. } => {
+                let src = self
+                    .cached_src
+                    .as_ref()
+                    .ok_or(E::RecorderStateViolation("missing_cached_source_surface"))?;
+                Ok((src.src_img.view, src.width, src.height))
+            }
+            PresentSourceKind::External {
+                crop: Some([_, _, cw, ch]),
+                ..
+            } => {
+                let slot = self
+                    .frame_slots
+                    .get(slot_idx)
+                    .ok_or(E::RecorderStateViolation("present_frame_slot_oob"))?;
+                let (crop_img, _, _, _) = slot
+                    .cached_crop
+                    .as_ref()
+                    .ok_or(E::RecorderStateViolation("missing_cached_crop_surface"))?;
+                Ok((crop_img.view, cw, ch))
+            }
+            PresentSourceKind::External {
+                view,
+                width,
+                height,
+                crop: None,
+                ..
+            } => Ok((view, width, height)),
+        }
+    }
+
     fn record_frame_commands(
         &mut self,
         ctx: &VkHeadlessContext,
+        slot_idx: usize,
+        chain: &viberden_session::PresentPassChain,
         source: PresentSourceKind,
         swapchain_img: vk::Image,
         swapchain_view: vk::ImageView,
@@ -1068,48 +1231,15 @@ impl WindowSwapchainCore {
         flip_v: bool,
         screenshot: Option<&PendingScreenshotResources>,
     ) -> Res<()> {
-        let (src_view, src_w, src_h) = match source {
-            PresentSourceKind::Cached { .. } => {
-                let src = self
-                    .cached_src
-                    .as_ref()
-                    .ok_or(E::RecorderStateViolation("missing_cached_source_surface"))?;
-                (src.src_img.view, src.width, src.height)
-            }
-            PresentSourceKind::External {
-                crop: Some([_, _, cw, ch]),
-                ..
-            } => {
-                let (crop_img, _, _, _) = self
-                    .cached_crop
-                    .as_ref()
-                    .ok_or(E::RecorderStateViolation("missing_cached_crop_surface"))?;
-                (crop_img.view, cw, ch)
-            }
-            PresentSourceKind::External {
-                view,
-                width,
-                height,
-                crop: None,
-                ..
-            } => (view, width, height),
-        };
-        let chain = plan_present_chain(
-            Extent2D {
-                width: src_w,
-                height: src_h,
-            },
-            Extent2D {
-                width: dst_w,
-                height: dst_h,
-            },
-            &self.display,
-        )
-        .map_err(|_| E::RecorderStateViolation("invalid_display_config"))?;
+        let (src_view, src_w, src_h) = self.source_view_and_extent(slot_idx, source)?;
         self.display_changed = false;
         let (_, dev) = dev_handles(ctx)?;
-        let cmd = self.present_cmd_buf;
-        // SAFETY: Previous submission waited on `submit_fence`, so `cmd` is idle and resettable.
+        let cmd = self
+            .frame_slots
+            .get(slot_idx)
+            .map(|s| s.cmd_buf)
+            .ok_or(E::RecorderStateViolation("present_frame_slot_oob"))?;
+        // SAFETY: Previous submission for `slot_idx` waited on its `submit_fence`, so `cmd` is idle and resettable.
         unsafe { dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()) }
             .map_err(|e| vk_err("vkResetCommandBuffer", e))?;
         let begin = vk::CommandBufferBeginInfo::default()
@@ -1133,8 +1263,9 @@ impl WindowSwapchainCore {
                 ..
             } => {
                 let (crop_img, _, _, _) = self
-                    .cached_crop
-                    .as_ref()
+                    .frame_slots
+                    .get(slot_idx)
+                    .and_then(|s| s.cached_crop.as_ref())
                     .ok_or(E::RecorderStateViolation("missing_cached_crop_surface"))?;
                 if layout != vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
                     let (src_stage, src_access) = stage_access_for_external_src_layout(layout);
@@ -1255,7 +1386,8 @@ impl WindowSwapchainCore {
             ctx,
             dev,
             cmd,
-            &chain,
+            slot_idx,
+            chain,
             src_view,
             src_w,
             src_h,
@@ -1280,6 +1412,7 @@ impl WindowSwapchainCore {
         ctx: &VkHeadlessContext,
         dev: &ash::Device,
         cmd: vk::CommandBuffer,
+        slot_idx: usize,
         chain: &viberden_session::PresentPassChain,
         src_view: vk::ImageView,
         src_w: u32,
@@ -1297,7 +1430,7 @@ impl WindowSwapchainCore {
             .as_mut()
             .ok_or(E::RecorderStateViolation("present_executor_destroyed"))?;
         let Some(shot) = screenshot else {
-            executor.record_chain(
+            executor.record_chain_for_slot(
                 ctx,
                 cmd,
                 chain,
@@ -1311,6 +1444,7 @@ impl WindowSwapchainCore {
                 vk_format,
                 self.display.background_rgba,
                 flip_v,
+                slot_idx,
             )?;
             transition_image(
                 dev,
@@ -1326,7 +1460,7 @@ impl WindowSwapchainCore {
             return Ok(());
         };
         if let Some(offscreen) = shot.offscreen_img.as_ref() {
-            executor.record_chain(
+            executor.record_chain_for_slot(
                 ctx,
                 cmd,
                 chain,
@@ -1340,6 +1474,7 @@ impl WindowSwapchainCore {
                 offscreen.format,
                 self.display.background_rgba,
                 flip_v,
+                slot_idx,
             )?;
             record_image_to_readback_copy(
                 dev,
@@ -1359,7 +1494,7 @@ impl WindowSwapchainCore {
                 vk_format,
             )?;
         } else {
-            executor.record_chain(
+            executor.record_chain_for_slot(
                 ctx,
                 cmd,
                 chain,
@@ -1373,6 +1508,7 @@ impl WindowSwapchainCore {
                 vk_format,
                 self.display.background_rgba,
                 flip_v,
+                slot_idx,
             )?;
             record_image_to_readback_copy(
                 dev,
@@ -1397,10 +1533,15 @@ impl WindowSwapchainCore {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "orchestrates swapchain recreation, pipelined slot acquire, command recording, submit, and present"
+    )]
     fn render_and_present(
         &mut self,
         ctx: &VkHeadlessContext,
         params: WindowSwapchainParams,
+        slot_idx: usize,
         source: PresentSourceKind,
         external_layout_out: Option<&mut vk::ImageLayout>,
         flip_v: bool,
@@ -1415,9 +1556,31 @@ impl WindowSwapchainCore {
                     || sc.present_mode_selection.requested != self.display.vsync
             });
         if must_recreate {
+            self.wait_previous_submit(ctx)?;
             self.recreate_swapchain(ctx, params)?;
         }
-        let Some((img_idx, idx)) = self.acquire_swapchain_image(ctx)? else {
+        let (_, src_w, src_h) = self.source_view_and_extent(slot_idx, source)?;
+        let (planned_w, planned_h) = self
+            .swapchain
+            .as_ref()
+            .map_or(live_extent, |sc| (sc.width, sc.height));
+        let chain = plan_present_chain(
+            Extent2D {
+                width: src_w,
+                height: src_h,
+            },
+            Extent2D {
+                width: planned_w,
+                height: planned_h,
+            },
+            &self.display,
+        )
+        .map_err(|_| E::RecorderStateViolation("invalid_display_config"))?;
+        // Multi-pass chains share `PresentPassExecutor::scratches` across slots.
+        if chain.iter().count() > 1 {
+            self.wait_previous_submit(ctx)?;
+        }
+        let Some((img_idx, idx)) = self.acquire_swapchain_image(ctx, slot_idx)? else {
             return Ok(false);
         };
         let (
@@ -1460,16 +1623,50 @@ impl WindowSwapchainCore {
                 sem,
             )
         };
+        // Re-plan if `acquire_swapchain_image` recreated the swapchain on `ERROR_OUT_OF_DATE_KHR`.
+        let chain = if (dst_w, dst_h) != (planned_w, planned_h) {
+            let replanned = plan_present_chain(
+                Extent2D {
+                    width: src_w,
+                    height: src_h,
+                },
+                Extent2D {
+                    width: dst_w,
+                    height: dst_h,
+                },
+                &self.display,
+            )
+            .map_err(|_| E::RecorderStateViolation("invalid_display_config"));
+            match replanned {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = self.recreate_slot_acquire_semaphore(ctx, slot_idx);
+                    self.record_error(&err);
+                    return Err(err);
+                }
+            }
+        } else {
+            chain
+        };
 
         let shot_res = if screenshot_out.is_some() {
-            Some(Self::allocate_screenshot_resources(
+            match Self::allocate_screenshot_resources(
                 ctx, dst_w, dst_h, vk_format, sup_tsrc, sup_tdst,
-            )?)
+            ) {
+                Ok(res) => Some(res),
+                Err(err) => {
+                    let _ = self.recreate_slot_acquire_semaphore(ctx, slot_idx);
+                    self.record_error(&err);
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
         if let Err(err) = self.record_frame_commands(
             ctx,
+            slot_idx,
+            &chain,
             source,
             swapchain_img,
             swapchain_view,
@@ -1482,25 +1679,47 @@ impl WindowSwapchainCore {
             if let Some(shot) = shot_res {
                 shot.destroy(ctx);
             }
+            let _ = self.recreate_slot_acquire_semaphore(ctx, slot_idx);
             self.record_error(&err);
             return Err(err);
         }
 
-        let submitted_raw = self
-            .next_fence_raw
-            .checked_add(1)
-            .ok_or(E::FenceExhausted)?;
+        let submitted_raw = match self.next_fence_raw.checked_add(1) {
+            Some(v) => v,
+            None => {
+                if let Some(shot) = shot_res {
+                    shot.destroy(ctx);
+                }
+                let _ = self.recreate_slot_acquire_semaphore(ctx, slot_idx);
+                let err = E::FenceExhausted;
+                self.record_error(&err);
+                return Err(err);
+            }
+        };
+        let (slot_cmd_buf, slot_fence, acquire_sem) = self
+            .frame_slots
+            .get(slot_idx)
+            .map(|s| (s.cmd_buf, s.submit_fence, s.image_available))
+            .ok_or(E::RecorderStateViolation("present_frame_slot_oob"))?;
         let (h, dev) = dev_handles(ctx)?;
-        let cmds = [self.present_cmd_buf];
+        let wait_sems = [acquire_sem];
+        let wait_stages =
+            [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                .bitor(vk::PipelineStageFlags::TRANSFER)];
+        let cmds = [slot_cmd_buf];
         let sig_sems = [render_sem];
         let submit = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_sems)
+            .wait_dst_stage_mask(&wait_stages)
             .command_buffers(&cmds)
             .signal_semaphores(&sig_sems);
-        // SAFETY: `h.queue`, `present_cmd_buf`, `render_sem`, and `self.submit_fence` are live and idle on `dev`.
-        if let Err(code) = unsafe { dev.queue_submit(h.queue, &[submit], self.submit_fence) } {
+        // SAFETY: `h.queue`, `slot_cmd_buf`, `acquire_sem`, `render_sem`, and `slot_fence` are
+        // live on `dev`; `slot_fence` is idle and `acquire_sem` was signaled by `acquire_next_image`.
+        if let Err(code) = unsafe { dev.queue_submit(h.queue, &[submit], slot_fence) } {
             if let Some(shot) = shot_res {
                 shot.destroy(ctx);
             }
+            let _ = self.recreate_slot_acquire_semaphore(ctx, slot_idx);
             let err = vk_err("vkQueueSubmit", code);
             self.record_error(&err);
             return Err(err);
@@ -1513,9 +1732,17 @@ impl WindowSwapchainCore {
                 _ => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             };
         }
-        self.submit_in_flight = true;
+        if let Some(slot) = self.frame_slots.get_mut(slot_idx) {
+            slot.submit_in_flight = true;
+            slot.submitted_raw = submitted_raw;
+            slot.external_image = match source {
+                PresentSourceKind::External { image, .. } => Some(image),
+                PresentSourceKind::Cached { .. } => None,
+            };
+            slot.pending_screenshot = shot_res;
+        }
         self.next_fence_raw = submitted_raw;
-        self.pending_screenshot = shot_res;
+        self.next_frame_slot = slot_idx.saturating_add(1) % MAX_PRESENT_FRAME_SLOTS;
 
         let present_res = self.queue_present(
             ctx,
@@ -1526,7 +1753,7 @@ impl WindowSwapchainCore {
             is_external,
         );
         if let Some(slot) = screenshot_out {
-            self.finish_screenshot_readback(ctx, slot)?;
+            self.finish_screenshot_readback(ctx, slot_idx, slot)?;
         }
         present_res?;
         Ok(true)
@@ -1568,6 +1795,7 @@ impl WindowSwapchainCore {
         match unsafe { sc.loader.queue_present(h.queue, &present_info) } {
             Ok(suboptimal) => {
                 sc.on_present_succeeded(img_idx, idx, used_present_fence, submitted_seq);
+                viberden_frame_trace::point(viberden_frame_trace::Kind::Present, 0);
                 self.stats.frames_presented = self.stats.frames_presented.saturating_add(1);
                 if is_external {
                     self.stats.resident_vram_presents =
@@ -1606,15 +1834,21 @@ impl WindowSwapchainCore {
     fn finish_screenshot_readback(
         &mut self,
         ctx: &VkHeadlessContext,
-        slot: &mut Option<PresentedScreenshot>,
+        slot_idx: usize,
+        slot_out: &mut Option<PresentedScreenshot>,
     ) -> Res<()> {
-        if !self.submit_in_flight {
+        let Some((submit_fence, submitted_raw)) = self
+            .frame_slots
+            .get(slot_idx)
+            .filter(|s| s.submit_in_flight)
+            .map(|s| (s.submit_fence, s.submitted_raw))
+        else {
             return Ok(());
-        }
+        };
         let (_, dev) = dev_handles(ctx)?;
-        // SAFETY: `self.submit_fence` was submitted above and belongs to `dev`.
+        // SAFETY: `submit_fence` was submitted above and belongs to `dev`.
         let wait_raw =
-            unsafe { dev.wait_for_fences(&[self.submit_fence], true, SUBMIT_WAIT_TIMEOUT_NS) };
+            unsafe { dev.wait_for_fences(&[submit_fence], true, SUBMIT_WAIT_TIMEOUT_NS) };
         let (wait_res, safe_to_destroy) = resolve_wait_teardown(wait_raw);
         if !safe_to_destroy {
             if let Err(err) = &wait_res {
@@ -1622,9 +1856,15 @@ impl WindowSwapchainCore {
             }
             return wait_res;
         }
-        self.submit_in_flight = false;
-        self.completed_fence_raw = self.next_fence_raw;
-        let read_res = match (&wait_res, self.pending_screenshot.as_ref()) {
+        let pending_shot = if let Some(slot) = self.frame_slots.get_mut(slot_idx) {
+            slot.submit_in_flight = false;
+            slot.external_image = None;
+            slot.pending_screenshot.take()
+        } else {
+            None
+        };
+        self.completed_fence_raw = self.completed_fence_raw.max(submitted_raw);
+        let read_res = match (&wait_res, pending_shot.as_ref()) {
             (Ok(()), Some(pending_shot)) => pending_shot
                 .readback_buf
                 .read_host(ctx, pending_shot.byte_len)
@@ -1641,17 +1881,16 @@ impl WindowSwapchainCore {
             (Err(err), _) => Err(err.clone()),
             (Ok(()), None) => Ok(None),
         };
-        if let Some(pending) = self.pending_screenshot.take() {
+        if let Some(pending) = pending_shot {
             pending.destroy(ctx);
         }
         if wait_res.is_ok() {
-            // SAFETY: `self.submit_fence` signaled and is idle immediately after wait.
-            unsafe { dev.reset_fences(&[self.submit_fence]) }
-                .map_err(|e| vk_err("vkResetFences", e))?;
+            // SAFETY: `submit_fence` signaled and is idle immediately after wait.
+            unsafe { dev.reset_fences(&[submit_fence]) }.map_err(|e| vk_err("vkResetFences", e))?;
         }
         match read_res {
             Ok(Some(captured)) => {
-                *slot = Some(captured);
+                *slot_out = Some(captured);
                 Ok(())
             }
             Ok(None) => Ok(()),
@@ -1662,23 +1901,26 @@ impl WindowSwapchainCore {
         }
     }
 
-    /// Destroys all swapchain, staging, command-pool, fence, and pass-executor handles assuming
-    /// the caller has already drained the device via `vkDeviceWaitIdle`.
+    /// Destroys all swapchain, staging, command-pool, fence, semaphore, and pass-executor handles
+    /// assuming the caller has already drained the device via `vkDeviceWaitIdle`.
     pub(crate) fn teardown_handles_after_device_idle(
         &mut self,
         ctx: &VkHeadlessContext,
     ) -> Res<()> {
-        self.submit_in_flight = false;
-        if let Some(pending) = self.pending_screenshot.take() {
-            pending.destroy(ctx);
+        for slot in &mut self.frame_slots {
+            slot.submit_in_flight = false;
+            slot.external_image = None;
+            if let Some(pending) = slot.pending_screenshot.take() {
+                pending.destroy(ctx);
+            }
+            if let Some((crop_img, _, _, _)) = slot.cached_crop.take()
+                && let Ok((_, dev)) = dev_handles(ctx)
+            {
+                crop_img.destroy(dev);
+            }
         }
         if let Some(cached) = self.cached_src.take() {
             cached.destroy(ctx);
-        }
-        if let Some((crop_img, _, _, _)) = self.cached_crop.take()
-            && let Ok((_, dev)) = dev_handles(ctx)
-        {
-            crop_img.destroy(dev);
         }
         if let Ok((_, dev)) = dev_handles(ctx) {
             if let Some(sc) = self.swapchain.take() {
@@ -1687,16 +1929,23 @@ impl WindowSwapchainCore {
             while let Some(entry) = self.retired_swapchains.pop_front() {
                 entry.swapchain.destroy_after_device_idle(dev);
             }
-            if self.submit_fence != vk::Fence::null() {
-                // SAFETY: Device is idle (or lost) and `submit_fence` belongs to `dev`.
-                unsafe { dev.destroy_fence(self.submit_fence, None) };
-                self.submit_fence = vk::Fence::null();
+            for slot in &mut self.frame_slots {
+                if slot.submit_fence != vk::Fence::null() {
+                    // SAFETY: Device is idle (or lost) and `submit_fence` belongs to `dev`.
+                    unsafe { dev.destroy_fence(slot.submit_fence, None) };
+                    slot.submit_fence = vk::Fence::null();
+                }
+                if slot.image_available != vk::Semaphore::null() {
+                    // SAFETY: Device is idle (or lost) and `image_available` belongs to `dev`.
+                    unsafe { dev.destroy_semaphore(slot.image_available, None) };
+                    slot.image_available = vk::Semaphore::null();
+                }
+                slot.cmd_buf = vk::CommandBuffer::null();
             }
             if self.present_cmd_pool != vk::CommandPool::null() {
                 // SAFETY: Device is idle (or lost) and `present_cmd_pool` belongs to `dev`.
                 unsafe { dev.destroy_command_pool(self.present_cmd_pool, None) };
                 self.present_cmd_pool = vk::CommandPool::null();
-                self.present_cmd_buf = vk::CommandBuffer::null();
             }
         }
         if let Some(executor) = self.executor.take()
@@ -2001,6 +2250,81 @@ mod tests {
             crate::win32_headless::query_hwnd_client_extent(win.hwnd()).unwrap(),
             (256, 144)
         );
+        win.destroy();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pipelined_resident_presents_six_frames_with_zero_vl_errors() {
+        use ash::vk;
+        use viberden_gpu_core::PresentFilterMode;
+        use viberden_session::{DisplayConfig, PresentAaMode, VSyncMode};
+
+        use super::WindowSwapchainCore;
+        use crate::context::{VkHeadlessConfig, VkHeadlessContext};
+        use crate::present_passes::ScratchImage;
+        use crate::win32_headless::{ThreadDpiScope, Win32HiddenWindow};
+
+        let _dpi = ThreadDpiScope::enter_per_monitor_v2();
+        let win = Win32HiddenWindow::create().unwrap();
+        win.resize(160, 120, 8192).unwrap();
+
+        let headless_cfg = VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+            device_name_filter: None,
+        };
+        let mut ctx =
+            VkHeadlessContext::new_for_external_win32_hwnd(&headless_cfg, win.hwnd()).unwrap();
+        let display = DisplayConfig {
+            present_filter: PresentFilterMode::Bilinear,
+            present_aa: PresentAaMode::None,
+            vsync: VSyncMode::Immediate,
+            background_rgba: [0, 0, 0, 255],
+            ..DisplayConfig::default()
+        };
+        let mut core = WindowSwapchainCore::new(&ctx, win.hwnd(), display).unwrap();
+        let src = ScratchImage::create(
+            &ctx,
+            64,
+            64,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_DST,
+        )
+        .unwrap();
+        let mut src_layout = vk::ImageLayout::UNDEFINED;
+
+        for _ in 0..6_u32 {
+            core.present_external_image_view(
+                &ctx,
+                src.image,
+                src.view,
+                &mut src_layout,
+                vk::Format::R8G8B8A8_UNORM,
+                64,
+                64,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        }
+        assert!(core.references_in_flight_image(src.image));
+        core.wait_previous_submit(&ctx).unwrap();
+        assert!(!core.references_in_flight_image(src.image));
+
+        let stats = core.stats();
+        assert_eq!(stats.frames_presented, 6);
+        assert_eq!(stats.resident_vram_presents, 6);
+        assert_eq!(stats.present_errors, 0);
+
+        core.teardown_handles(&mut ctx, false).unwrap();
+        if let Ok((_, dev)) = crate::resources::dev_handles(&ctx) {
+            src.destroy(dev);
+        }
+        assert_eq!(ctx.validation_report().error_count, 0);
+        ctx.finish().unwrap();
         win.destroy();
     }
 

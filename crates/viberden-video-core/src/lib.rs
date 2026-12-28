@@ -1,4 +1,4 @@
-//! Guest video session contract (`docs/tasks/video-pipeline.md`): codec selection, image pool
+//! Guest video session contract (`docs/architecture.md` §8.4.1): codec selection, image pool
 //! layout, bounded input, the image/fence protocol of a native video decoder, EOS/Flush/Stop,
 //! and writing decoded pictures in the pools' storage formats. Decoding itself is behind
 //! [`backend::VideoBackend`], implemented by the app over `viberden-video-dec`.

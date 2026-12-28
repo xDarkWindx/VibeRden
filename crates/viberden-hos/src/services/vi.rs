@@ -1279,6 +1279,84 @@ impl std::fmt::Debug for ViPeriodicHooks {
     }
 }
 
+/// Snapshot of Switch 2 `IVi2Session` slot queueing and retirement telemetry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Vi2SlotDiagSnapshot {
+    pub slots_registered: u32,
+    pub max_queued: u64,
+    pub releases_total: u64,
+    pub releases_with_waiter: u64,
+    pub releases_by_queued: [u64; 4],
+    pub releases_by_lag: [u64; 4],
+    pub polls_zero_avail: u64,
+}
+
+/// Lock-free atomic counters updated by Switch 2 `IVi2Session`.
+#[derive(Debug, Default)]
+pub struct Vi2SlotDiagAtomics {
+    slots_mask: AtomicU64,
+    max_queued: AtomicU64,
+    releases_total: AtomicU64,
+    releases_with_waiter: AtomicU64,
+    releases_by_queued: [AtomicU64; 4],
+    releases_by_lag: [AtomicU64; 4],
+    polls_zero_avail: AtomicU64,
+}
+
+impl Vi2SlotDiagAtomics {
+    pub fn record_slot(&self, slot: usize) {
+        if slot < 64 {
+            self.slots_mask.fetch_or(1u64 << slot, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_queued_count(&self, queued: u64) {
+        self.max_queued.fetch_max(queued, Ordering::Relaxed);
+    }
+
+    pub fn record_release(&self, queued_before: usize, lag: u64, waiter_sleeping: bool) {
+        self.releases_total.fetch_add(1, Ordering::Relaxed);
+        if waiter_sleeping {
+            self.releases_with_waiter.fetch_add(1, Ordering::Relaxed);
+        }
+        let q_idx = queued_before.saturating_sub(1).min(3);
+        if let Some(slot) = self.releases_by_queued.get(q_idx) {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
+        let l_idx = usize::try_from(lag.min(3)).unwrap_or(3);
+        if let Some(slot) = self.releases_by_lag.get(l_idx) {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_poll_zero_avail(&self) {
+        self.polls_zero_avail.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> Vi2SlotDiagSnapshot {
+        Vi2SlotDiagSnapshot {
+            slots_registered: self.slots_mask.load(Ordering::Relaxed).count_ones(),
+            max_queued: self.max_queued.load(Ordering::Relaxed),
+            releases_total: self.releases_total.load(Ordering::Relaxed),
+            releases_with_waiter: self.releases_with_waiter.load(Ordering::Relaxed),
+            releases_by_queued: [
+                self.releases_by_queued[0].load(Ordering::Relaxed),
+                self.releases_by_queued[1].load(Ordering::Relaxed),
+                self.releases_by_queued[2].load(Ordering::Relaxed),
+                self.releases_by_queued[3].load(Ordering::Relaxed),
+            ],
+            releases_by_lag: [
+                self.releases_by_lag[0].load(Ordering::Relaxed),
+                self.releases_by_lag[1].load(Ordering::Relaxed),
+                self.releases_by_lag[2].load(Ordering::Relaxed),
+                self.releases_by_lag[3].load(Ordering::Relaxed),
+            ],
+            polls_zero_avail: self.polls_zero_avail.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Per-session mutable state shared across `vi:u`/`vi:s`/`vi:m`, `IHOSBinderDriver`, and
 /// `am::ISelfController::CreateManagedDisplayLayer`.
 #[derive(Debug)]
@@ -1300,6 +1378,7 @@ pub struct ViState {
     async_present_active: Arc<AtomicBool>,
     present_completed_frame: Arc<AtomicU64>,
     present_sync: Arc<(Mutex<u64>, Condvar)>,
+    vi2_slot_diag: Arc<Vi2SlotDiagAtomics>,
 }
 
 impl Default for ViState {
@@ -1341,6 +1420,7 @@ impl ViState {
             async_present_active: Arc::new(AtomicBool::new(false)),
             present_completed_frame: Arc::new(AtomicU64::new(0)),
             present_sync: Arc::new((Mutex::new(0), Condvar::new())),
+            vi2_slot_diag: Arc::new(Vi2SlotDiagAtomics::default()),
         }
     }
 
@@ -1415,6 +1495,16 @@ impl ViState {
             Arc::clone(&self.async_present_active),
             Arc::clone(&self.present_completed_frame),
         )
+    }
+
+    #[must_use]
+    pub fn vi2_slot_diag_handle(&self) -> Arc<Vi2SlotDiagAtomics> {
+        Arc::clone(&self.vi2_slot_diag)
+    }
+
+    #[must_use]
+    pub fn vi2_slot_diag_snapshot(&self) -> Vi2SlotDiagSnapshot {
+        self.vi2_slot_diag.snapshot()
     }
 
     fn wait_for_present_frame(&self, frame_number: u64) {

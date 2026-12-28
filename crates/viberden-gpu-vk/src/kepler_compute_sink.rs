@@ -2560,7 +2560,7 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
     bus: &mut dyn GpuMemoryBus,
     last_err: Option<&mut Option<String>>,
 ) -> Result<FetchedComputeSsbos, GpuExecError> {
-    coalesce_overlapping_compute_ssbos_resident(acc, bus, None, 16, None, None, last_err)
+    coalesce_overlapping_compute_ssbos_resident(acc, bus, None, 16, None, None, None, last_err)
 }
 
 #[expect(
@@ -2571,11 +2571,16 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
     clippy::similar_names,
     reason = "ds and de are the start and end of a dirty span"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coalesces overlapping compute SSBO clusters using optional resident backing and captured epoch snapshot"
+)]
 pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
     mut acc: StageSsboAcc,
     bus: &mut dyn GpuMemoryBus,
     mut content_cache: Option<&mut SsboContentCache>,
     min_offset_align: u64,
+    epochs: Option<crate::maxwell_3d_sink::SsboEpochSnapshot>,
     dirty_surfaces: Option<&crate::resident_surfaces::DirtySurfaceIndex>,
     perf: Option<&crate::maxwell_3d::Vk3dPerfAtomics>,
     mut last_err: Option<&mut Option<String>>,
@@ -2737,11 +2742,12 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
             let wb_sub_offset = usize::try_from(wb_va.saturating_sub(start))
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
             let resident_sb = if let Some(cache) = content_cache.as_deref_mut() {
-                let (sb, _) = cache.get_or_probe_for_access(
+                let (sb, _) = cache.get_or_probe_for_access_with_epochs(
                     start,
                     BindingReach::exactly(span_len),
                     min_offset_align,
                     true,
+                    epochs,
                     dirty_surfaces,
                     perf,
                     bus,
@@ -4721,6 +4727,257 @@ pub(crate) struct CachedComputeTranslation {
     pub(crate) resources: Arc<viberden_shader::ResourceInfo>,
 }
 
+/// Shared trait allowing `ImageStage::finish_resident_compute_images` to run against either
+/// `VkKeplerComputeSink` (sequential mode) or `ComputeImageContext` (split mode).
+pub(crate) trait ComputeImageHost {
+    fn compute_limits(&self) -> &ComputeDeviceLimits;
+    fn perf_mut(&mut self) -> &mut ComputePerfSnapshot;
+    fn null_tex_counter_mut(&mut self) -> &mut u64;
+    fn last_vk_error_mut(&mut self) -> &mut Option<String>;
+    fn note_resident_alias_reject(&mut self, detail: String);
+    fn retranslate_for_resident(
+        &mut self,
+        qmd: &viberden_gpu_core::QmdDescriptor,
+        code: &Arc<[u8]>,
+        code_hash: u64,
+        isa: ShaderIsa,
+        tex: ComputeTexTraits,
+    ) -> Result<CachedComputeTranslation, GpuExecError>;
+    fn record_resident_dispatch_ok(&mut self, probed_bytes: u64);
+}
+
+/// Snapshot of counters accumulated on a split [`ComputeImageContext`].
+#[derive(Debug, Default, Clone)]
+pub struct ComputeImageContextPerf {
+    pub perf: ComputePerfSnapshot,
+    pub ssbo_alias_rejects: u64,
+    pub null_texture_bindings: u64,
+    pub dispatches_executed: u64,
+    pub last_vk_error: Option<String>,
+}
+
+/// Self-contained compute image-phase context owned by `ImageStage` when running `DataStage || ImageStage`
+/// (`docs/architecture.md` §5.4).
+#[derive(Debug)]
+pub struct ComputeImageContext {
+    translate_config: TranslateConfig,
+    compute_limits: ComputeDeviceLimits,
+    caps_synced: bool,
+    translation_cache:
+        FxHashMap<ComputeTranslateCacheKey, (u64, Arc<[u8]>, CachedComputeTranslation)>,
+    failed_translation_cache: FxHashMap<ComputeTranslateCacheKey, (u64, Arc<[u8]>, String)>,
+    translation_cache_seq: u64,
+    translation_cache_hits: u64,
+    translation_cache_misses: u64,
+    failed_translation_cache_hits: u64,
+    dispatches_executed: u64,
+    ssbo_alias_rejects: u64,
+    ssbo_probed_bytes: u64,
+    null_texture_bindings: u64,
+    last_vk_error: Option<String>,
+    perf: ComputePerfSnapshot,
+}
+
+impl ComputeImageContext {
+    /// Updates cached device capabilities once `VulkanWorker` reports them.
+    pub(crate) fn sync_caps(&mut self, caps: ShaderDeviceCaps, limits: ComputeDeviceLimits) {
+        if !self.caps_synced {
+            self.translate_config.device_caps = caps;
+            self.compute_limits = limits;
+            self.caps_synced = true;
+        }
+    }
+
+    /// Returns a cloneable snapshot of accumulated counters and last error.
+    #[must_use]
+    pub fn perf_snapshot_with_errors(&self) -> ComputeImageContextPerf {
+        ComputeImageContextPerf {
+            perf: self.perf,
+            ssbo_alias_rejects: self.ssbo_alias_rejects,
+            null_texture_bindings: self.null_texture_bindings,
+            dispatches_executed: self.dispatches_executed,
+            last_vk_error: self.last_vk_error.clone(),
+        }
+    }
+}
+
+impl ComputeImageHost for ComputeImageContext {
+    fn compute_limits(&self) -> &ComputeDeviceLimits {
+        &self.compute_limits
+    }
+
+    fn perf_mut(&mut self) -> &mut ComputePerfSnapshot {
+        &mut self.perf
+    }
+
+    fn null_tex_counter_mut(&mut self) -> &mut u64 {
+        &mut self.null_texture_bindings
+    }
+
+    fn last_vk_error_mut(&mut self) -> &mut Option<String> {
+        &mut self.last_vk_error
+    }
+
+    fn note_resident_alias_reject(&mut self, detail: String) {
+        self.last_vk_error = Some(detail);
+        self.ssbo_alias_rejects = self.ssbo_alias_rejects.saturating_add(1);
+    }
+
+    fn retranslate_for_resident(
+        &mut self,
+        qmd: &viberden_gpu_core::QmdDescriptor,
+        code: &Arc<[u8]>,
+        code_hash: u64,
+        isa: ShaderIsa,
+        tex: ComputeTexTraits,
+    ) -> Result<CachedComputeTranslation, GpuExecError> {
+        let local_memory_size = u64::from(qmd.shader_local_memory_low_size)
+            .saturating_add(u64::from(qmd.shader_local_memory_high_size));
+        let key = ComputeTranslateCacheKey {
+            isa,
+            code_hash,
+            code_len: code.len(),
+            caps_bits: pack_compute_caps_bits(&self.translate_config.device_caps),
+            local_size: qmd.cta_thread_dim,
+            shared_mem_bytes: qmd.shared_memory_size,
+            local_memory_size,
+            tex,
+        };
+        self.translation_cache_seq = self.translation_cache_seq.wrapping_add(1).max(1);
+        let seq = self.translation_cache_seq;
+        if let Some((last_used, cached_code, cached)) = self.translation_cache.get_mut(&key)
+            && (Arc::ptr_eq(code, cached_code) || cached_code.as_ref() == code.as_ref())
+        {
+            *last_used = seq;
+            self.translation_cache_hits = self.translation_cache_hits.saturating_add(1);
+            return Ok(cached.clone());
+        }
+        if let Some((last_used, cached_code, err_msg)) = self.failed_translation_cache.get_mut(&key)
+            && (Arc::ptr_eq(code, cached_code) || cached_code.as_ref() == code.as_ref())
+        {
+            *last_used = seq;
+            self.failed_translation_cache_hits =
+                self.failed_translation_cache_hits.saturating_add(1);
+            self.last_vk_error = Some(err_msg.clone());
+            return Err(GpuExecError::InvalidSurface(
+                "kepler_compute_shader_translate_failed",
+            ));
+        }
+        let mut translate_config = build_compute_translate_config(&self.translate_config, qmd);
+        translate_config.isa = isa;
+        translate_config.uint_tex_mask = tex.uint_mask;
+        translate_config.sint_tex_mask = tex.sint_mask;
+        translate_config.unnormalized_tex_mask = tex.unnormalized_mask;
+        translate_config.sampled_buffer_tex_mask = tex.sampled_buffer_mask;
+        translate_config.tex_sample_grid = tex.sample_grid.0;
+        let translated = match isa {
+            ShaderIsa::Maxwell => {
+                let header = synthesize_compute_header(qmd);
+                translate_maxwell_parts(&header, code, &translate_config)
+            }
+            ShaderIsa::Ampere => {
+                translate_ampere_compute_to_spirv(code, local_memory_size, &translate_config)
+            }
+        };
+        let tr = match translated {
+            Ok(tr) => tr,
+            Err(e) => {
+                let err_msg = e.to_string();
+                if self.failed_translation_cache.len() >= MAX_COMPUTE_FAILED_TRANSLATE_CACHE_ENTRIES
+                    && let Some(evict_key) = self
+                        .failed_translation_cache
+                        .iter()
+                        .min_by_key(|(_, (used, _, _))| *used)
+                        .map(|(k, _)| *k)
+                {
+                    self.failed_translation_cache.remove(&evict_key);
+                }
+                self.failed_translation_cache
+                    .insert(key, (seq, Arc::clone(code), err_msg.clone()));
+                self.last_vk_error = Some(err_msg);
+                return Err(GpuExecError::InvalidSurface(
+                    "kepler_compute_shader_translate_failed",
+                ));
+            }
+        };
+        if let Err(e) = validate_spirv_subgroup_caps(
+            &tr.spirv,
+            ShaderStage::Compute,
+            self.compute_limits.min_subgroup_size,
+            self.compute_limits.subgroup_size,
+            self.compute_limits.subgroup_supported_operations,
+            self.compute_limits.subgroup_supported_stages,
+        ) {
+            self.last_vk_error = Some(e.to_string());
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_subgroup_unsupported",
+            });
+        }
+        validate_compute_shader_resources(
+            &tr.resources,
+            &self.translate_config.device_caps,
+            &self.compute_limits,
+        )?;
+        self.translation_cache_misses = self.translation_cache_misses.saturating_add(1);
+        if self.translation_cache.len() >= MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES
+            && let Some(evict_key) = self
+                .translation_cache
+                .iter()
+                .min_by_key(|(_, (used, _, _))| *used)
+                .map(|(k, _)| *k)
+        {
+            self.translation_cache.remove(&evict_key);
+        }
+        let spirv_hash =
+            viberden_shader::hash_spirv_words(&tr.spirv, viberden_shader::TRANSLATOR_REVISION);
+        let cached = CachedComputeTranslation {
+            spirv: Arc::from(tr.spirv),
+            spirv_hash,
+            resources: Arc::new(tr.resources),
+        };
+        self.translation_cache
+            .insert(key, (seq, Arc::clone(code), cached.clone()));
+        Ok(cached)
+    }
+
+    fn record_resident_dispatch_ok(&mut self, probed_bytes: u64) {
+        self.ssbo_probed_bytes = self.ssbo_probed_bytes.saturating_add(probed_bytes);
+        self.perf.dispatches = self.perf.dispatches.saturating_add(1);
+        self.dispatches_executed = self.dispatches_executed.saturating_add(1);
+    }
+}
+
+impl ComputeImageHost for VkKeplerComputeSink {
+    fn compute_limits(&self) -> &ComputeDeviceLimits {
+        self.compute_limits()
+    }
+    fn perf_mut(&mut self) -> &mut ComputePerfSnapshot {
+        self.perf_mut()
+    }
+    fn null_tex_counter_mut(&mut self) -> &mut u64 {
+        self.null_tex_counter_mut()
+    }
+    fn last_vk_error_mut(&mut self) -> &mut Option<String> {
+        self.last_vk_error_mut()
+    }
+    fn note_resident_alias_reject(&mut self, detail: String) {
+        self.note_resident_alias_reject(detail);
+    }
+    fn retranslate_for_resident(
+        &mut self,
+        qmd: &viberden_gpu_core::QmdDescriptor,
+        code: &Arc<[u8]>,
+        code_hash: u64,
+        isa: ShaderIsa,
+        tex: ComputeTexTraits,
+    ) -> Result<CachedComputeTranslation, GpuExecError> {
+        self.retranslate_for_resident(qmd, code, code_hash, isa, tex)
+    }
+    fn record_resident_dispatch_ok(&mut self, probed_bytes: u64) {
+        self.record_resident_dispatch_ok(probed_bytes);
+    }
+}
+
 pub struct VkKeplerComputeSink {
     config: VkKeplerComputeSinkConfig,
     translate_config: TranslateConfig,
@@ -4732,6 +4989,8 @@ pub struct VkKeplerComputeSink {
     dispatches_executed: u64,
     ssbo_alias_rejects: u64,
     ssbo_probed_bytes: u64,
+    /// Does not receive `on_inline_cbuf_writes`; stays sound because `KeplerComputeSink` queries
+    /// it with `epochs = None` and keeps no hot pages.
     ssbo_content_cache: SsboContentCache,
     shader_bytecode_cache: ShaderBytecodeCache,
     null_texture_bindings: u64,
@@ -5124,6 +5383,56 @@ error={err_msg}
     #[must_use]
     pub fn last_vk_error(&self) -> Option<&str> {
         self.last_vk_error.as_deref()
+    }
+
+    /// Creates a self-contained [`ComputeImageContext`] for `ImageStage` when running the
+    /// `DataStage || ImageStage` split pipeline (`docs/architecture.md` §5.4).
+    #[must_use]
+    pub fn create_image_context(&self) -> ComputeImageContext {
+        ComputeImageContext {
+            translate_config: self.translate_config.clone(),
+            compute_limits: self.compute_limits,
+            caps_synced: self.caps_synced,
+            translation_cache: FxHashMap::default(),
+            failed_translation_cache: FxHashMap::default(),
+            translation_cache_seq: 0,
+            translation_cache_hits: 0,
+            translation_cache_misses: 0,
+            failed_translation_cache_hits: 0,
+            dispatches_executed: 0,
+            ssbo_alias_rejects: 0,
+            ssbo_probed_bytes: 0,
+            null_texture_bindings: 0,
+            last_vk_error: None,
+            perf: ComputePerfSnapshot::default(),
+        }
+    }
+
+    /// Merges counters accumulated on a split [`ComputeImageContext`] back into `self`
+    /// (called on teardown or periodic diagnostics sync).
+    pub fn merge_image_context_perf(&mut self, other: &ComputeImageContextPerf) {
+        self.perf.dispatches = other.perf.dispatches;
+        self.perf.simg_ns = other.perf.simg_ns;
+        self.perf.simg_bytes = other.perf.simg_bytes;
+        self.perf.tex_ns = other.perf.tex_ns;
+        self.perf.tex_bytes = other.perf.tex_bytes;
+        self.perf.alias_ns = other.perf.alias_ns;
+        self.perf.wk_ns = other.perf.wk_ns;
+        self.perf.wb_ns = other.perf.wb_ns;
+        self.perf.wb_ssbo_bytes = other.perf.wb_ssbo_bytes;
+        self.perf.wb_img_bytes = other.perf.wb_img_bytes;
+        self.perf.deferred_dispatches = other.perf.deferred_dispatches;
+        self.perf.sync_wr_ssbo_dispatches = other.perf.sync_wr_ssbo_dispatches;
+        self.perf.sync_wr_simg_dispatches = other.perf.sync_wr_simg_dispatches;
+        self.perf.sync_other_dispatches = other.perf.sync_other_dispatches;
+        self.perf.bus_ssbo_lands = other.perf.bus_ssbo_lands;
+        self.perf.host_ssbo_lands = other.perf.host_ssbo_lands;
+        self.ssbo_alias_rejects = self.ssbo_alias_rejects.max(other.ssbo_alias_rejects);
+        self.null_texture_bindings = other.null_texture_bindings;
+        self.dispatches_executed = other.dispatches_executed;
+        if let Some(ref err) = other.last_vk_error {
+            self.last_vk_error = Some(err.clone());
+        }
     }
 
     #[cfg(test)]

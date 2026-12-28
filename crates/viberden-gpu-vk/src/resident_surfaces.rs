@@ -5,7 +5,7 @@
 //! GPU VAs and sRGB/UNORM format views share the same backing `VkImage`.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,7 +84,7 @@ pub(crate) type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 use ash::vk;
 use viberden_gpu_core::maxwell::{
     Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout,
-    Maxwell3dZetaTarget,
+    Maxwell3dZetaTarget, block_linear_footprint_bytes, block_linear_rows_extent_bytes,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_types::{ContentEpoch, ImageDomain, ImageHandle, PageIndex, SlotMap};
@@ -102,6 +102,35 @@ type Res<T> = Result<T, E>;
 pub(crate) const RESIDENT_SURFACE_MAX_BYTES: usize = 1024 * 1024 * 1024;
 /// Maximum number of resident surfaces tracked simultaneously.
 pub(crate) const RESIDENT_SURFACE_MAX_ENTRIES: usize = 2048;
+
+/// Which pipeline path first created a resident surface (diagnostic only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SurfaceOrigin {
+    #[default]
+    Unknown,
+    DrawRt,
+    Clear,
+    Blit2d,
+    ComputeStorage,
+    DrawStorage,
+    HandOver,
+    Zeta,
+}
+
+impl SurfaceOrigin {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::DrawRt => "draw_rt",
+            Self::Clear => "clear",
+            Self::Blit2d => "blit2d",
+            Self::ComputeStorage => "cp_simg",
+            Self::DrawStorage => "dr_simg",
+            Self::HandOver => "hand_over",
+            Self::Zeta => "zeta",
+        }
+    }
+}
 
 /// Guest memory layout metadata for a resident surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -314,6 +343,56 @@ pub(crate) const IDENTITY_SWIZZLE: [vk::ComponentSwizzle; 4] = [
     vk::ComponentSwizzle::IDENTITY,
 ];
 
+impl ResidentSurfaceKey {
+    /// The memory that holds rows of the surface: what it owns once it is drawn, and all that it
+    /// gives back to guest memory.
+    ///
+    /// `phys_ranges` is the place of the surface, to the end of its last block. A block-linear
+    /// surface whose last block is not full of rows has room after them that the console never
+    /// writes, and a game may keep something else there.
+    pub(crate) fn rows(&self) -> Arc<[(u64, u64)]> {
+        let Some(mut left) = self.rows_len() else {
+            return Arc::clone(&self.phys_ranges);
+        };
+        let mut rows = Vec::with_capacity(self.phys_ranges.len());
+        for &(start, len) in self.phys_ranges.iter() {
+            let len = len.min(left);
+            if len == 0 {
+                break;
+            }
+            rows.push((start, len));
+            left = left.saturating_sub(len);
+        }
+        Arc::from(rows)
+    }
+
+    /// Bytes from the start of the surface to the end of its rows, when the place of the surface
+    /// goes on after them.
+    pub(crate) fn rows_len(&self) -> Option<u64> {
+        let ResidentSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2: 0,
+        } = self.layout
+        else {
+            return None;
+        };
+        let one_layer = !self.is_3d && self.depth <= 1 && self.array_layers <= 1;
+        if !one_layer || self.sample_count != Maxwell3dSampleCount::S1 {
+            return None;
+        }
+        let row_bytes = self.width.checked_mul(self.bpp_bytes)?;
+        let footprint =
+            block_linear_footprint_bytes(row_bytes, self.height, 1, block_height_log2, 0).ok()?;
+        let place =
+            (self.phys_ranges.iter()).try_fold(0_u64, |sum, &(_, len)| sum.checked_add(len))?;
+        let rows = block_linear_rows_extent_bytes(row_bytes, self.height, block_height_log2)
+            .ok()?
+            .get();
+        // A surface of another shape has its bytes elsewhere, and keeps all of its place.
+        (place == footprint.get() && rows < place).then_some(rows)
+    }
+}
+
 /// Sorts and coalesces non-empty physical `(start, len)` intervals into canonical order.
 pub(crate) fn normalize_phys_ranges(ranges: &mut Vec<(u64, u64)>) {
     ranges.retain(|&(_, len)| len > 0);
@@ -417,14 +496,15 @@ pub(crate) fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
 /// The worker thread owns the surfaces and is the only publisher; it publishes before it replies, so
 /// whoever waited for a draw sees that draw here. Lets a memory access that touches no dirty surface
 /// go ahead without a round trip to the worker.
-/// Lock-free 2048-bit coarse address-block filter (1 MiB per bit, 2 GiB cycle) used to reject
-/// non-overlapping physical/virtual lookups without acquiring the exact interval `Mutex`.
+/// Wait-free, diff-stored 512 KiB block bitmap (64 x `AtomicU64` = 512 B = 4,096 bits, 2 GiB
+/// cycle). Rejects disjoint virtual/physical lookups without acquiring the exact interval `Mutex`,
+/// without seqlock RMW storms, and without memory fences.
 #[derive(Debug)]
-pub(crate) struct PhysBlockBitmap {
+pub(crate) struct ChunkBloom {
     words: [AtomicU64; Self::WORDS],
 }
 
-impl Default for PhysBlockBitmap {
+impl Default for ChunkBloom {
     fn default() -> Self {
         Self {
             words: [const { AtomicU64::new(0) }; Self::WORDS],
@@ -432,13 +512,36 @@ impl Default for PhysBlockBitmap {
     }
 }
 
-impl PhysBlockBitmap {
-    pub(crate) const WORDS: usize = 32;
+impl ChunkBloom {
+    pub(crate) const WORDS: usize = 64;
     const BITS: u64 = (Self::WORDS as u64) * 64;
     const BIT_MASK: u64 = Self::BITS - 1;
-    const SHIFT: u32 = 20;
+    const SHIFT: u32 = 19;
 
-    pub(crate) fn mark_range_words(words: &mut [u64; Self::WORDS], start: u64, len: u64) {
+    fn mark_bit_span_nowrap(words: &mut [u64; Self::WORDS], fb: u64, lb: u64) {
+        let fw = usize::try_from(fb >> 6).unwrap_or(0);
+        let lw = usize::try_from(lb >> 6).unwrap_or(0);
+        let fbit = fb & 63;
+        let lbit = lb & 63;
+        if fw == lw {
+            let mask = (u64::MAX >> 63_u64.saturating_sub(lb.saturating_sub(fb))) << fbit;
+            if let Some(slot) = words.get_mut(fw) {
+                *slot |= mask;
+            }
+            return;
+        }
+        if let Some(slot) = words.get_mut(fw) {
+            *slot |= u64::MAX << fbit;
+        }
+        if let Some(mid) = words.get_mut(fw.saturating_add(1)..lw) {
+            mid.fill(u64::MAX);
+        }
+        if let Some(slot) = words.get_mut(lw) {
+            *slot |= u64::MAX >> 63_u64.saturating_sub(lbit);
+        }
+    }
+
+    fn mark_range_words(words: &mut [u64; Self::WORDS], start: u64, len: u64) {
         if len == 0 {
             return;
         }
@@ -448,15 +551,19 @@ impl PhysBlockBitmap {
             words.fill(u64::MAX);
             return;
         }
-        for blk in first..=last {
-            let bit = blk & Self::BIT_MASK;
-            let wi = usize::try_from(bit >> 6).unwrap_or(0);
-            if let Some(slot) = words.get_mut(wi) {
-                *slot |= 1u64 << (bit & 63);
-            }
+        let fb = first & Self::BIT_MASK;
+        let lb = last & Self::BIT_MASK;
+        if fb <= lb {
+            Self::mark_bit_span_nowrap(words, fb, lb);
+        } else {
+            Self::mark_bit_span_nowrap(words, fb, Self::BIT_MASK);
+            Self::mark_bit_span_nowrap(words, 0, lb);
         }
     }
 
+    /// Marks `[start, start + len)` under the owning `Mutex` before publishing `count`/`bbox`.
+    /// Skips RMW atomic ops whenever the target bits are already set so shared cache lines stay
+    /// clean across cores.
     pub(crate) fn insert_range(&self, start: u64, len: u64) {
         if len == 0 {
             return;
@@ -466,19 +573,29 @@ impl PhysBlockBitmap {
         if first == last {
             let bit = first & Self::BIT_MASK;
             let wi = usize::try_from(bit >> 6).unwrap_or(0);
-            if let Some(word) = self.words.get(wi) {
-                word.fetch_or(1u64 << (bit & 63), Ordering::Release);
+            let mask = 1_u64 << (bit & 63);
+            if let Some(word) = self.words.get(wi)
+                && (word.load(Ordering::Relaxed) & mask) != mask
+            {
+                word.fetch_or(mask, Ordering::Release);
             }
             return;
         }
-        let mut tmp = [0u64; Self::WORDS];
+        let mut tmp = [0_u64; Self::WORDS];
         Self::mark_range_words(&mut tmp, start, len);
-        self.or_words(&tmp);
+        for (dst, &src) in self.words.iter().zip(tmp.iter()) {
+            if src != 0 && (dst.load(Ordering::Relaxed) & src) != src {
+                dst.fetch_or(src, Ordering::Release);
+            }
+        }
     }
 
-    pub(crate) fn or_words(&self, words: &[u64; Self::WORDS]) {
+    /// Replaces the bitmap contents under the owning `Mutex`, storing only words that changed.
+    /// Wait-free and linearizable: any still-live range keeps its bit set in both old and new
+    /// words.
+    pub(crate) fn insert_words(&self, words: &[u64; Self::WORDS]) {
         for (dst, &src) in self.words.iter().zip(words.iter()) {
-            if src != 0 {
+            if src != 0 && (dst.load(Ordering::Relaxed) & src) != src {
                 dst.fetch_or(src, Ordering::Release);
             }
         }
@@ -486,8 +603,18 @@ impl PhysBlockBitmap {
 
     pub(crate) fn store_words(&self, words: &[u64; Self::WORDS]) {
         for (dst, &src) in self.words.iter().zip(words.iter()) {
-            dst.store(src, Ordering::Release);
+            if dst.load(Ordering::Relaxed) != src {
+                dst.store(src, Ordering::Release);
+            }
         }
+    }
+
+    pub(crate) fn rebuild_from_ranges(&self, ranges: impl Iterator<Item = (u64, u64)>) {
+        let mut new_words = [0_u64; Self::WORDS];
+        for (start, len) in ranges {
+            Self::mark_range_words(&mut new_words, start, len);
+        }
+        self.store_words(&new_words);
     }
 
     #[inline]
@@ -500,28 +627,45 @@ impl PhysBlockBitmap {
         if first == last {
             let bit = first & Self::BIT_MASK;
             let wi = usize::try_from(bit >> 6).unwrap_or(0);
-            let mask = 1u64 << (bit & 63);
             return self
                 .words
                 .get(wi)
-                .is_none_or(|w| (w.load(Ordering::Acquire) & mask) != 0);
+                .is_none_or(|w| (w.load(Ordering::Acquire) & (1_u64 << (bit & 63))) != 0);
         }
-        if last.saturating_sub(first) >= Self::BITS {
+        let span = last.saturating_sub(first);
+        if span >= Self::BITS {
             return true;
+        }
+        let fb = first & Self::BIT_MASK;
+        let lb = last & Self::BIT_MASK;
+        let fw = usize::try_from(fb >> 6).unwrap_or(0);
+        let lw = usize::try_from(lb >> 6).unwrap_or(0);
+        if fw == lw && fb <= lb {
+            let mask = (u64::MAX >> 63_u64.saturating_sub(span)) << (fb & 63);
+            return self
+                .words
+                .get(fw)
+                .is_none_or(|w| (w.load(Ordering::Acquire) & mask) != 0);
         }
         for blk in first..=last {
             let bit = blk & Self::BIT_MASK;
             let wi = usize::try_from(bit >> 6).unwrap_or(0);
-            let mask = 1u64 << (bit & 63);
             if self
                 .words
                 .get(wi)
-                .is_none_or(|w| (w.load(Ordering::Acquire) & mask) != 0)
+                .is_none_or(|w| (w.load(Ordering::Acquire) & (1_u64 << (bit & 63))) != 0)
             {
                 return true;
             }
         }
         false
+    }
+
+    #[inline]
+    pub(crate) fn may_overlap_ranges(&self, ranges: &[(u64, u64)]) -> bool {
+        ranges
+            .iter()
+            .any(|&(start, len)| self.may_overlap_range(start, len))
     }
 }
 
@@ -531,6 +675,8 @@ type PreMarkEntry = (u64, Arc<[(u64, u64)]>);
 struct DirtySurfaceState {
     /// Merged sorted disjoint intervals (`worker_ranges ∪ pending_pre_marks`).
     merged: Vec<(u64, u64)>,
+    /// Reusable scratch buffer for diffing rebuilt intervals against `merged`.
+    scratch_merged: Vec<(u64, u64)>,
     /// Latest sorted disjoint intervals published by `VulkanWorker`.
     worker_ranges: Vec<(u64, u64)>,
     /// Dirty surface count from the latest `VulkanWorker` publication.
@@ -547,37 +693,42 @@ pub(crate) struct DirtySurfaceIndex {
     count: AtomicU64,
     min_start: AtomicU64,
     max_end: AtomicU64,
-    bitmap: PhysBlockBitmap,
+    pa_bloom: ChunkBloom,
     state: Mutex<DirtySurfaceState>,
 }
 
 impl DirtySurfaceIndex {
     fn rebuild_and_publish_locked(&self, st: &mut DirtySurfaceState) {
-        st.merged.clear();
-        st.merged.extend_from_slice(&st.worker_ranges);
+        st.scratch_merged.clear();
+        st.scratch_merged.extend_from_slice(&st.worker_ranges);
         for (_, ranges) in &st.pending_pre_marks {
-            st.merged.extend_from_slice(ranges);
+            st.scratch_merged.extend_from_slice(ranges);
         }
-        normalize_phys_ranges(&mut st.merged);
-        let mut new_words = [0u64; PhysBlockBitmap::WORDS];
+        normalize_phys_ranges(&mut st.scratch_merged);
+        let total_count = st
+            .worker_count
+            .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
+        if st.scratch_merged == st.merged {
+            self.count.store(total_count, Ordering::Release);
+            return;
+        }
+        std::mem::swap(&mut st.merged, &mut st.scratch_merged);
+        let mut new_words = [0_u64; ChunkBloom::WORDS];
         for &(s, l) in &st.merged {
-            PhysBlockBitmap::mark_range_words(&mut new_words, s, l);
+            ChunkBloom::mark_range_words(&mut new_words, s, l);
         }
-        // Two-phase bitmap update: OR newly dirty blocks before publishing `count`/`generation`,
-        // then clear removed blocks afterwards so readers never observe a false negative.
-        self.bitmap.or_words(&new_words);
+        // Insert newly covered chunks before publishing `min_start`/`max_end`/`count`/`generation`,
+        // then clear stale bits so readers never observe a false negative during removals.
+        self.pa_bloom.insert_words(&new_words);
         let (min_s, max_e) = match (st.merged.first(), st.merged.last()) {
             (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
             _ => (u64::MAX, 0),
         };
-        let total_count = st
-            .worker_count
-            .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
         self.min_start.store(min_s, Ordering::Release);
         self.max_end.store(max_e, Ordering::Release);
         self.count.store(total_count, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);
-        self.bitmap.store_words(&new_words);
+        self.pa_bloom.store_words(&new_words);
     }
 
     /// Pre-marks `ranges` as dirty for an in-flight async worker op tagged with `seq`.
@@ -592,8 +743,30 @@ impl DirtySurfaceIndex {
         if seq <= st.retired_seq {
             return;
         }
-        st.pending_pre_marks.push((seq, ranges));
-        self.rebuild_and_publish_locked(&mut st);
+        // ALWAYS record the entry in `pending_pre_marks` even when `merged` already covers it so
+        // an earlier op retiring from `merged` cannot unmark these bytes.
+        let already_covered = ranges_cover(&st.merged, &ranges);
+        st.pending_pre_marks.push((seq, Arc::clone(&ranges)));
+        let total_count = st
+            .worker_count
+            .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
+        if already_covered {
+            self.count.store(total_count, Ordering::Release);
+            return;
+        }
+        st.merged.extend_from_slice(&ranges);
+        normalize_phys_ranges(&mut st.merged);
+        for &(s, l) in ranges.iter() {
+            self.pa_bloom.insert_range(s, l);
+        }
+        let (min_s, max_e) = match (st.merged.first(), st.merged.last()) {
+            (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
+            _ => (u64::MAX, 0),
+        };
+        self.min_start.store(min_s, Ordering::Release);
+        self.max_end.store(max_e, Ordering::Release);
+        self.count.store(total_count, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn publish(&self, surfaces: Option<&ResidentSurfaceTable>) {
@@ -668,10 +841,7 @@ impl DirtySurfaceIndex {
         if !any_in_bbox {
             return false;
         }
-        if !ranges
-            .iter()
-            .any(|&(start, len)| self.bitmap.may_overlap_range(start, len))
-        {
+        if !self.pa_bloom.may_overlap_ranges(ranges) {
             return false;
         }
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -767,6 +937,7 @@ pub(crate) struct ResidentSurfaceEntry {
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
     pub(crate) footprint_bytes: usize,
     pub(crate) last_used_seq: u64,
+    pub(crate) origin: SurfaceOrigin,
 }
 
 impl ResidentSurfaceEntry {
@@ -861,6 +1032,9 @@ pub(crate) struct ResidentSurfaceTable {
     /// Those that hold bytes guest memory lacks.
     drawn: ByAddress<ImageHandle>,
     drawn_count: u64,
+    /// Clean (`!dirty_on_gpu`) surfaces ordered by ascending `(last_used_seq, handle)` for O(1)
+    /// amortized LRU eviction without scanning `key_to_handle`.
+    clean_lru: BTreeSet<(u64, ImageHandle)>,
     written: RecentChanges,
     total_bytes: usize,
     seq: u64,
@@ -900,6 +1074,7 @@ impl ResidentSurfaceTable {
             on_memory: ByAddress::default(),
             drawn: ByAddress::default(),
             drawn_count: 0,
+            clean_lru: BTreeSet::new(),
             written: RecentChanges::default(),
             total_bytes: 0,
             seq: 0,
@@ -964,14 +1139,15 @@ impl ResidentSurfaceTable {
     /// memory had its bytes until now.
     pub(crate) fn note_drawn(&mut self, handle: ImageHandle) -> Option<(u64, u64, bool)> {
         let entry = self.slots.get_mut(handle).ok()?;
-        let ranges = &entry.key.phys_ranges;
-        self.written.note(ranges);
+        self.written.note(&entry.key.phys_ranges);
         entry.content.producer_gen = entry.content.producer_gen.saturating_add(1);
         let newly = !entry.content.dirty_on_gpu;
+        let old_seq = entry.last_used_seq;
         entry.content.dirty_on_gpu = true;
         let drawn = (entry.image_id, entry.content.producer_gen, newly);
         if newly {
-            self.drawn.add(handle, ranges);
+            self.clean_lru.remove(&(old_seq, handle));
+            self.drawn.add(handle, &entry.key.rows());
             self.drawn_count = self.drawn_count.saturating_add(1);
             self.mark_snapshot_changed();
         }
@@ -1027,8 +1203,9 @@ impl ResidentSurfaceTable {
         }
         let mut changed = false;
         if std::mem::take(&mut entry.content.dirty_on_gpu) {
-            self.drawn.remove(handle, &entry.key.phys_ranges);
+            self.drawn.remove(handle, &entry.key.rows());
             self.drawn_count = self.drawn_count.saturating_sub(1);
+            self.clean_lru.insert((entry.last_used_seq, handle));
             changed = true;
         }
         if !page_stamps.is_empty() {
@@ -1093,7 +1270,12 @@ impl ResidentSurfaceTable {
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
         if let Ok(entry) = self.slots.get_mut(handle) {
+            let old_seq = entry.last_used_seq;
             entry.last_used_seq = seq;
+            if !entry.content.dirty_on_gpu {
+                self.clean_lru.remove(&(old_seq, handle));
+                self.clean_lru.insert((seq, handle));
+            }
         }
     }
 
@@ -1130,15 +1312,17 @@ impl ResidentSurfaceTable {
 
     fn remove(&mut self, handle: ImageHandle) -> Option<ResidentSurfaceEntry> {
         let entry = self.slots.remove(handle).ok()?;
-        let ranges = &entry.key.phys_ranges;
+        let rows = entry.key.rows();
         self.key_to_handle.remove(&entry.key);
         self.by_image.remove(&entry.image_id);
-        self.on_memory.remove(handle, ranges);
+        self.on_memory.remove(handle, &rows);
         if entry.content.dirty_on_gpu {
-            self.drawn.remove(handle, ranges);
+            self.drawn.remove(handle, &rows);
             self.drawn_count = self.drawn_count.saturating_sub(1);
+        } else {
+            self.clean_lru.remove(&(entry.last_used_seq, handle));
         }
-        self.written.note(ranges);
+        self.written.note(&entry.key.phys_ranges);
         self.total_bytes = self.total_bytes.saturating_sub(entry.footprint_bytes);
         self.mark_topology_changed();
         self.mark_snapshot_changed();
@@ -1270,20 +1454,16 @@ impl ResidentSurfaceTable {
         incoming_bytes: usize,
         protected_handles: &[ImageHandle],
     ) -> Vec<ResidentSurfaceEntry> {
+        if self.clean_lru.is_empty() {
+            return Vec::new();
+        }
         let mut evicted = Vec::new();
         while (self.key_to_handle.len() >= self.max_entries
             || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
-            && let Some(evict_handle) = self
-                .key_to_handle
-                .values()
-                .copied()
-                .filter(|h| !protected_handles.contains(h) && !self.held.is_held(*h))
-                .filter_map(|h| {
-                    let e = self.slots.get(h).ok()?;
-                    (!e.content.dirty_on_gpu).then_some((h, e.last_used_seq))
-                })
-                .min_by_key(|&(_, seq)| seq)
-                .map(|(h, _)| h)
+            && let Some(&(_, evict_handle)) = self
+                .clean_lru
+                .iter()
+                .find(|&&(_, h)| !protected_handles.contains(&h) && !self.held.is_held(h))
         {
             evicted.extend(self.remove(evict_handle));
         }
@@ -1309,7 +1489,7 @@ impl ResidentSurfaceTable {
         &mut self,
         key: &ResidentSurfaceKey,
     ) -> Vec<ResidentSurfaceEntry> {
-        let there = self.on_memory.on(&key.phys_ranges);
+        let there = self.on_memory.on(&key.rows());
         self.remove_others(key, there, |entry| !entry.content.dirty_on_gpu)
     }
 
@@ -1320,10 +1500,9 @@ impl ResidentSurfaceTable {
         &mut self,
         key: &ResidentSurfaceKey,
     ) -> Vec<ResidentSurfaceEntry> {
-        let there = self.drawn.on(&key.phys_ranges);
-        self.remove_others(key, there, |entry| {
-            ranges_cover(&key.phys_ranges, &entry.key.phys_ranges)
-        })
+        let rows = key.rows();
+        let there = self.drawn.on(&rows);
+        self.remove_others(key, there, |entry| ranges_cover(&rows, &entry.key.rows()))
     }
 
     /// Takes a surface out whether guest memory has its bytes or not: another one gets them.
@@ -1361,7 +1540,8 @@ impl ResidentSurfaceTable {
             retired.extend(self.remove(prev));
         }
         retired.extend(self.evict_for_handles(entry.footprint_bytes, protected_handles));
-        entry.last_used_seq = self.next_seq();
+        let entry_seq = self.next_seq();
+        entry.last_used_seq = entry_seq;
         let key = entry.key.clone();
         let (image_id, footprint) = (entry.image_id, entry.footprint_bytes);
         let is_drawn = entry.content.dirty_on_gpu;
@@ -1373,10 +1553,13 @@ impl ResidentSurfaceTable {
         }
         self.total_bytes = self.total_bytes.saturating_add(footprint);
         self.by_image.insert(image_id, handle);
-        self.on_memory.add(handle, &key.phys_ranges);
+        let rows = key.rows();
+        self.on_memory.add(handle, &rows);
         if is_drawn {
-            self.drawn.add(handle, &key.phys_ranges);
+            self.drawn.add(handle, &rows);
             self.drawn_count = self.drawn_count.saturating_add(1);
+        } else {
+            self.clean_lru.insert((entry_seq, handle));
         }
         self.written.note(&key.phys_ranges);
         self.key_to_handle.insert(key, handle);
@@ -1413,6 +1596,7 @@ impl ResidentSurfaceTable {
         self.on_memory.clear();
         self.drawn.clear();
         self.drawn_count = 0;
+        self.clean_lru.clear();
         self.written.note_all();
         self.total_bytes = 0;
         if had_entries {
@@ -1500,6 +1684,7 @@ pub(crate) mod tests {
             },
             footprint_bytes,
             last_used_seq: 0,
+            origin: SurfaceOrigin::Unknown,
         }
     }
 
@@ -2115,5 +2300,122 @@ pub(crate) mod tests {
         let mut h = FxHasher::default();
         diff_zeta.hash(&mut h);
         assert_ne!(h.finish(), bh.hash_one(&k2));
+    }
+
+    #[test]
+    fn chunk_bloom_rejects_disjoint_tracks_cross_chunk_rebuilds_and_saturates() {
+        let bloom = ChunkBloom::default();
+        assert!(!bloom.may_overlap_range(0x10_0000, 0x1000));
+        assert!(!bloom.may_overlap_range(0x10_0000, 0));
+
+        // Single-block and multi-block (same word, 4 MiB RT) ranges.
+        bloom.insert_range(0x01_0000_0000, 0x2000);
+        bloom.insert_range(0x01_0020_0000, 0x0040_0000); // 4 MiB across 8x 512 KiB blocks
+        assert!(bloom.may_overlap_range(0x01_0000_0000, 0x1000));
+        assert!(bloom.may_overlap_range(0x01_0058_0000, 0x1000));
+        assert!(!bloom.may_overlap_range(0x01_0080_0000, 0x1000));
+        // Same-word multi-block query disjoint from set bits returns false.
+        assert!(!bloom.may_overlap_range(0x01_0080_0000, 0x0020_0000));
+        // Cross-word multi-block query overlapping a set bit returns true.
+        assert!(bloom.may_overlap_range(0x01_0050_0000, 0x0100_0000));
+
+        // Disjoint 16 MiB query stays exact.
+        assert!(!bloom.may_overlap_range(0x01_0400_0000, 16 * 0x10_0000));
+
+        // Rebuild clears stale blocks.
+        bloom.rebuild_from_ranges([(0x01_0080_0000_u64, 0x0008_0000_u64)].into_iter());
+        assert!(!bloom.may_overlap_range(0x01_0000_0000, 0x1000));
+        assert!(bloom.may_overlap_range(0x01_0080_0000, 0x1000));
+
+        // Range >= 2 GiB (4,096 x 512 KiB blocks) fills bitmap conservatively.
+        bloom.insert_range(0x20_0000_0000, 4096 * 0x0008_0000);
+        assert!(bloom.may_overlap_range(0x03_0000_0000, 0x1000));
+        bloom.rebuild_from_ranges(std::iter::empty());
+        assert!(!bloom.may_overlap_range(0x03_0000_0000, 0x1000));
+
+        // Range wrapping around the 4,096-bit boundary (blocks 4090..=4102 -> 4090..=4095 and 0..=6).
+        let mut words = [0_u64; ChunkBloom::WORDS];
+        ChunkBloom::mark_range_words(&mut words, 4090_u64 << 19, 13_u64 << 19);
+        assert_eq!(words[63], 0xFC00_0000_0000_0000);
+        assert_eq!(words[0], 0x0000_0000_0000_007F);
+        assert!(words[1..63].iter().all(|&w| w == 0));
+    }
+
+    #[test]
+    fn dirty_surface_index_pre_mark_retains_covered_entry_and_skips_noop_generation() {
+        let idx = DirtySurfaceIndex::default();
+        idx.pre_mark(1, Arc::from([(0x10_0000_u64, 0x2000_u64)]));
+        let gen1 = idx.generation();
+        assert_eq!(idx.count(), 1);
+        assert!(idx.overlaps(&[(0x10_0000, 0x1000)]));
+
+        // Already-covered pre_mark keeps generation unchanged, yet MUST stay in pending_pre_marks.
+        idx.pre_mark(2, Arc::from([(0x10_0000_u64, 0x1000_u64)]));
+        assert_eq!(idx.generation(), gen1);
+        assert_eq!(idx.count(), 2);
+
+        // Retiring seq 1 leaves seq 2 active and covering [0x10_0000, 0x10_1000).
+        idx.retire_pre_marks(1);
+        assert!(idx.generation() > gen1);
+        assert!(idx.overlaps(&[(0x10_0000, 0x1000)]));
+        assert!(!idx.overlaps(&[(0x10_1000, 0x1000)]));
+
+        // No-op publish with identical worker_ranges leaves generation unchanged.
+        let gen2 = idx.generation();
+        idx.publish_with_retire(None, None);
+        assert_eq!(idx.generation(), gen2);
+    }
+
+    #[test]
+    fn clean_lru_tracks_touch_dirty_clean_and_evicts_oldest_unprotected() {
+        let mut table = ResidentSurfaceTable::with_limits(4096 * 3, 3);
+        let k1 = dummy_key(0x10_0000, 4096, false);
+        let k3 = dummy_key(0x30_0000, 4096, false);
+
+        let (h1, _) = table.insert_or_replace_with_handles(
+            dummy_entry(0x10_0000, 4096, 4096, false, 1, false),
+            &[],
+        );
+        let (h2, _) = table.insert_or_replace_with_handles(
+            dummy_entry(0x20_0000, 4096, 4096, false, 2, false),
+            &[],
+        );
+        let (h3, _) = table.insert_or_replace_with_handles(
+            dummy_entry(0x30_0000, 4096, 4096, true, 3, false),
+            &[],
+        );
+        let (h1, h2, h3) = (h1.unwrap(), h2.unwrap(), h3.unwrap());
+        assert_eq!(table.clean_lru.len(), 2);
+
+        // Touch h1 so h2 becomes the oldest clean entry.
+        table.touch_handle(h1);
+        assert_eq!(table.clean_lru.len(), 2);
+
+        // Protecting h2 skips it and evicts h1 instead.
+        let evicted = table.evict_for_handles(4096, &[h2]);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, k1);
+        assert_eq!(table.clean_lru.len(), 1);
+
+        // Marking h2 dirty removes it from clean_lru; eviction finds nothing to evict.
+        let _ = table.note_drawn(h2);
+        assert!(table.clean_lru.is_empty());
+        assert!(table.evict_for_handles(4096, &[]).is_empty());
+
+        // Marking h3 clean inserts it into clean_lru so k4 evicts h3.
+        let id3 = table.get_by_handle(h3).unwrap().image_id;
+        let gen3 = table.get_by_handle(h3).unwrap().content.producer_gen;
+        assert_eq!(
+            table.mark_clean(id3, gen3, Arc::from([]), None),
+            MarkCleanOutcome::Cleaned
+        );
+        assert_eq!(table.clean_lru.len(), 1);
+        let (_, retired) = table.insert_or_replace_with_handles(
+            dummy_entry(0x40_0000, 4096 * 2, 4096 * 2, false, 4, false),
+            &[],
+        );
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].key, k3);
+        assert_eq!(table.clean_lru.len(), 1);
     }
 }

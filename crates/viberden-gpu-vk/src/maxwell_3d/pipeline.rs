@@ -806,8 +806,11 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
         vs_bytecode,
         None,
         ctrl_bytecode,
+        None,
         eval_bytecode,
+        None,
         gs_bytecode,
+        None,
         fs_bytecode,
         None,
         target_formats,
@@ -834,8 +837,11 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     vs_bytecode: &[u8],
     vs_digest: Option<ShaderBytecodeDigest>,
     ctrl_bytecode: Option<&[u8]>,
+    ctrl_digest: Option<ShaderBytecodeDigest>,
     eval_bytecode: Option<&[u8]>,
+    eval_digest: Option<ShaderBytecodeDigest>,
     gs_bytecode: Option<&[u8]>,
+    gs_digest: Option<ShaderBytecodeDigest>,
     fs_bytecode: &[u8],
     fs_digest: Option<ShaderBytecodeDigest>,
     target_formats: &[Option<MaxwellRtFormat>],
@@ -900,11 +906,12 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
                 topology,
                 xfb,
             );
-            Some(compute_shader_cache_key(
-                ctrl_bytes,
-                ShaderStage::TessControl,
-                &ctrl_cfg,
-            )?)
+            Some(match ctrl_digest {
+                Some(d) if d.stage == ShaderStage::TessControl => {
+                    ShaderCacheKey::compute_from_digest(d, &ctrl_cfg)
+                }
+                _ => compute_shader_cache_key(ctrl_bytes, ShaderStage::TessControl, &ctrl_cfg)?,
+            })
         }
         None => None,
     };
@@ -918,11 +925,12 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
                 topology,
                 xfb,
             );
-            Some(compute_shader_cache_key(
-                eval_bytes,
-                ShaderStage::TessEval,
-                &eval_cfg,
-            )?)
+            Some(match eval_digest {
+                Some(d) if d.stage == ShaderStage::TessEval => {
+                    ShaderCacheKey::compute_from_digest(d, &eval_cfg)
+                }
+                _ => compute_shader_cache_key(eval_bytes, ShaderStage::TessEval, &eval_cfg)?,
+            })
         }
         None => None,
     };
@@ -936,11 +944,12 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
                 topology,
                 xfb,
             );
-            Some(compute_shader_cache_key(
-                gs_bytes,
-                last_slot_stage,
-                &gs_cfg,
-            )?)
+            Some(match gs_digest {
+                Some(d) if d.stage == last_slot_stage => {
+                    ShaderCacheKey::compute_from_digest(d, &gs_cfg)
+                }
+                _ => compute_shader_cache_key(gs_bytes, last_slot_stage, &gs_cfg)?,
+            })
         }
         None => None,
     };
@@ -2002,7 +2011,10 @@ impl Maxwell3dVkSession {
         vs_digest: Option<ShaderBytecodeDigest>,
         vs_pretranslated: Option<(&ShaderCacheKey, &Arc<TranslateResult>)>,
         tessellation: Option<Maxwell3dTessellationStages<'_>>,
+        tcs_digest: Option<ShaderBytecodeDigest>,
+        tes_digest: Option<ShaderBytecodeDigest>,
         gs_bytecode: Option<&[u8]>,
+        gs_digest: Option<ShaderBytecodeDigest>,
         fs_bytecode: &[u8],
         fs_digest: Option<ShaderBytecodeDigest>,
         fs_pretranslated: Option<(&ShaderCacheKey, &Arc<TranslateResult>)>,
@@ -2048,12 +2060,27 @@ impl Maxwell3dVkSession {
         let formats_only = formats_arr.get(..fmt_len).unwrap_or(&formats_arr);
         let norm_blends = norm_blends_arr.get(..fmt_len).unwrap_or(&norm_blends_arr);
 
-        // Zero-alloc session-local pipeline lookup fast path for standard VS+FS draws with
-        // precomputed digests: avoids 7 per-draw Vec allocations, TranslateConfig builds,
-        // ShaderCacheKey hashing, and the shared pool mutex on hits.
-        let fast_lookup_meta = if tessellation.is_none()
-            && gs_bytecode.is_none()
-            && xfb.is_none()
+        // Zero-alloc session-local pipeline lookup fast path for draws whose present shader stages
+        // carry precomputed bytecode digests: avoids per-draw Vec allocations, TranslateConfig
+        // builds, ShaderCacheKey hashing, and the shared pool mutex on hits.
+        let tcs_d_eff = tessellation.and(tcs_digest);
+        let tes_d_eff = tessellation.and(tes_digest);
+        let gs_d_eff = gs_bytecode.and(gs_digest);
+        let tess_ok = tessellation.is_none()
+            || (tcs_d_eff.is_some_and(|d| d.stage == ShaderStage::TessControl)
+                && tes_d_eff.is_some_and(|d| d.stage == ShaderStage::TessEval));
+        let gs_ok = gs_bytecode.is_none()
+            || gs_d_eff.is_some_and(|d| d.stage == topology.last_slot_stage());
+        let xfb_matches = |cached: &Option<Arc<XfbConfig>>, cur: Option<&Arc<XfbConfig>>| match (
+            cached.as_ref(),
+            cur,
+        ) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        };
+        let fast_lookup_meta = if tess_ok
+            && gs_ok
             && let (Some(vs_d), Some(fs_d)) = (vs_digest, fs_digest)
             && vs_d.stage == topology.first_stage()
             && fs_d.stage == ShaderStage::Fragment
@@ -2080,6 +2107,9 @@ impl Maxwell3dVkSession {
                 }
                 if let Some(e) = self.local_pipeline_slab.get(last_idx)
                     && e.vs_digest == vs_d
+                    && e.tcs_digest == tcs_d_eff
+                    && e.tes_digest == tes_d_eff
+                    && e.gs_digest == gs_d_eff
                     && e.fs_digest == fs_d
                     && usize::from(e.target_format_len) == fmt_len
                     && e.target_formats.get(..fmt_len) == Some(formats_only)
@@ -2092,6 +2122,7 @@ impl Maxwell3dVkSession {
                     && e.blend_states.get(..fmt_len) == Some(norm_blends)
                     && e.rasterizer_state == norm_rast
                     && e.vertex_layout == *vertex_layout
+                    && xfb_matches(&e.xfb, xfb)
                 {
                     mru_hit = Some((pos, Arc::clone(&e.pipe)));
                     break;
@@ -2117,6 +2148,9 @@ impl Maxwell3dVkSession {
                 use std::hash::{Hash, Hasher};
                 let mut h = crate::resident_surfaces::FxHasher::default();
                 vs_d.hash(&mut h);
+                tcs_d_eff.hash(&mut h);
+                tes_d_eff.hash(&mut h);
+                gs_d_eff.hash(&mut h);
                 fs_d.hash(&mut h);
                 formats_only.hash(&mut h);
                 depth_format.hash(&mut h);
@@ -2127,12 +2161,16 @@ impl Maxwell3dVkSession {
                 norm_stencil.hash(&mut h);
                 norm_blends.hash(&mut h);
                 norm_rast.hash(&mut h);
+                xfb.is_some().hash(&mut h);
                 h.finish()
             };
             if let Some(bucket) = self.local_pipeline_cache.get(&hash)
                 && let Some((hit_idx, pipe_out)) = bucket.iter().find_map(|&idx| {
                     let e = self.local_pipeline_slab.get(idx)?;
                     (e.vs_digest == vs_d
+                        && e.tcs_digest == tcs_d_eff
+                        && e.tes_digest == tes_d_eff
+                        && e.gs_digest == gs_d_eff
                         && e.fs_digest == fs_d
                         && usize::from(e.target_format_len) == fmt_len
                         && e.target_formats.get(..fmt_len) == Some(formats_only)
@@ -2144,8 +2182,9 @@ impl Maxwell3dVkSession {
                         && usize::from(e.blend_state_len) == fmt_len
                         && e.blend_states.get(..fmt_len) == Some(norm_blends)
                         && e.rasterizer_state == norm_rast
-                        && e.vertex_layout == *vertex_layout)
-                        .then(|| (idx, Arc::clone(&e.pipe)))
+                        && e.vertex_layout == *vertex_layout
+                        && xfb_matches(&e.xfb, xfb))
+                    .then(|| (idx, Arc::clone(&e.pipe)))
                 })
             {
                 self.last_local_pipelines.rotate_right(1);
@@ -2160,7 +2199,17 @@ impl Maxwell3dVkSession {
                 );
                 return Ok(pipe_out);
             }
-            Some((hash, vs_d, fs_d, norm_depth, norm_stencil, norm_rast))
+            Some((
+                hash,
+                vs_d,
+                tcs_d_eff,
+                tes_d_eff,
+                gs_d_eff,
+                fs_d,
+                norm_depth,
+                norm_stencil,
+                norm_rast,
+            ))
         } else {
             None
         };
@@ -2170,8 +2219,11 @@ impl Maxwell3dVkSession {
                 vs_bytecode,
                 vs_digest,
                 tessellation.map(|t| t.tcs_bytecode),
+                tcs_d_eff,
                 tessellation.map(|t| t.tes_bytecode),
+                tes_d_eff,
                 gs_bytecode,
+                gs_d_eff,
                 fs_bytecode,
                 fs_digest,
                 formats_only,
@@ -2194,7 +2246,9 @@ impl Maxwell3dVkSession {
         } else {
             compile()?
         };
-        if let Some((hash, vs_d, fs_d, norm_depth, norm_stencil, norm_rast)) = fast_lookup_meta {
+        if let Some((hash, vs_d, tcs_d, tes_d, gs_d, fs_d, norm_depth, norm_stencil, norm_rast)) =
+            fast_lookup_meta
+        {
             const MAX_LOCAL_PIPE_CACHE_ENTRIES: usize = 4096;
             if self.local_pipe_count >= MAX_LOCAL_PIPE_CACHE_ENTRIES {
                 self.local_pipeline_cache.clear();
@@ -2206,6 +2260,9 @@ impl Maxwell3dVkSession {
                 let slab_idx = self.local_pipeline_slab.len();
                 self.local_pipeline_slab.push(LocalPipelineCacheEntry {
                     vs_digest: vs_d,
+                    tcs_digest: tcs_d,
+                    tes_digest: tes_d,
+                    gs_digest: gs_d,
                     fs_digest: fs_d,
                     target_formats: formats_arr,
                     target_format_len: len_u8,
@@ -2218,6 +2275,7 @@ impl Maxwell3dVkSession {
                     blend_states: norm_blends_arr,
                     blend_state_len: len_u8,
                     rasterizer_state: norm_rast,
+                    xfb: xfb.cloned(),
                     pipe: Arc::clone(&pipe),
                 });
                 self.last_local_pipelines.rotate_right(1);
@@ -2309,7 +2367,10 @@ impl Maxwell3dVkSession {
             None,
             None,
             tessellation,
+            None,
+            None,
             gs_bytecode,
+            None,
             fs_bytecode,
             None,
             None,

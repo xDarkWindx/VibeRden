@@ -160,6 +160,7 @@ impl Maxwell3dVkSession {
                 dst_full_overwrite,
                 &protected_handles,
                 req.pre_assigned_dst_image_id,
+                crate::resident_surfaces::SurfaceOrigin::Blit2d,
             )?;
         } else {
             let mut protected_handles = Vec::new();
@@ -178,6 +179,7 @@ impl Maxwell3dVkSession {
                 false,
                 &protected_handles,
                 req.pre_assigned_src_image_id,
+                crate::resident_surfaces::SurfaceOrigin::Blit2d,
             )?;
             self.ensure_resident_color_entry_with_id(
                 None,
@@ -188,6 +190,7 @@ impl Maxwell3dVkSession {
                 dst_full_overwrite,
                 &protected_handles,
                 req.pre_assigned_dst_image_id,
+                crate::resident_surfaces::SurfaceOrigin::Blit2d,
             )?;
         }
 

@@ -36,3 +36,7 @@
   so a load in one engine and a store in the other stay one pair. `GetCodeStats` counts both.
 - `RemovedTogether`: a fastmem fault in one half of a copy loop also removes the block that picks a half
   and the other half. The picking block alone went round through the dispatcher forever.
+- `Jit::GetBlockMap()`: read-only snapshot of compiled `block_descriptors` with host code address, size,
+  guest starting PC, and fastmem vs page-table site counts from `fastmem_patch_info` (indexed relative
+  to `block_of_code.getCode()` matching `AddFastmemPatch`) for offline ETL/WPR hotspot attribution
+  (`--jit-map`).

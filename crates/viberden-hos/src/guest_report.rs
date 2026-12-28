@@ -554,10 +554,23 @@ fn sample_register_strings(
 }
 
 /// Hand-off between the host, which asks for snapshots, and the runner, which owns the guest.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct GuestDiagnostics {
     requested: AtomicBool,
     latest: Mutex<Option<GuestSnapshot>>,
+    svc_counts_live: Mutex<[u64; 256]>,
+    guest_thread_cpu_live: Mutex<Vec<crate::runner::GuestThreadCpuStat>>,
+}
+
+impl Default for GuestDiagnostics {
+    fn default() -> Self {
+        Self {
+            requested: AtomicBool::new(false),
+            latest: Mutex::new(None),
+            svc_counts_live: Mutex::new([0; 256]),
+            guest_thread_cpu_live: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl GuestDiagnostics {
@@ -573,6 +586,42 @@ impl GuestDiagnostics {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// Publishes a periodic copy of `KernelState::svc_counts()` for live per-window histograms.
+    pub fn publish_svc_counts(&self, counts: &[u64; 256]) {
+        *self
+            .svc_counts_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = *counts;
+    }
+
+    /// Returns the most recently published cumulative 256-entry SVC call histogram.
+    #[must_use]
+    pub fn snapshot_svc_counts(&self) -> [u64; 256] {
+        *self
+            .svc_counts_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Publishes a periodic cumulative snapshot of per-guest-thread `in_guest` CPU time.
+    pub fn publish_guest_thread_cpu(&self, stats: &[crate::runner::GuestThreadCpuStat]) {
+        let mut live = self
+            .guest_thread_cpu_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.clear();
+        live.extend_from_slice(stats);
+    }
+
+    /// Returns the most recently published cumulative per-guest-thread `in_guest` CPU time snapshot.
+    #[must_use]
+    pub fn snapshot_guest_thread_cpu(&self) -> Vec<crate::runner::GuestThreadCpuStat> {
+        self.guest_thread_cpu_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn take_request(&self) -> bool {

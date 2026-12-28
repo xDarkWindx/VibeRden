@@ -178,7 +178,11 @@ struct SsboHotPage {
     phys_addr: u64,
     va_off: usize,
     len: usize,
+    /// What memory had when it was compared last, and the buffer too unless `is_behind`.
     shadow: Box<[u8]>,
+    /// The GPU wrote to the page and that came to memory: the buffer has bytes that `shadow` lacks.
+    /// Memory may have those of `shadow` again, as a counter does that the guest resets.
+    is_behind: bool,
     clean_submits: u16,
     last_clean_submit_seq: u64,
     /// `SsboContentCache::submit_seq` at which this hot page was last verified against
@@ -193,6 +197,32 @@ impl SsboHotPage {
             self.va_off as u64,
             self.va_off.saturating_add(self.len) as u64,
         )
+    }
+
+    /// Reads the page from memory into `live` and gives whether the buffer lacks some of it. `live`
+    /// stays as it is where nothing changed. `None` if memory cannot be read.
+    fn read_if_changed(
+        &self,
+        va: GpuVAddr,
+        live: &mut [u8],
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<bool> {
+        if !self.is_behind
+            && let Some(changed) = bus.read_physical_if_changed(self.phys_addr, &self.shadow, live)
+        {
+            return Some(changed);
+        }
+        bus.read_gpu(va, live).ok()?;
+        Some(self.is_behind || *live != *self.shadow)
+    }
+
+    /// The offset and the bytes to send to the buffer, which has all of `live` after that.
+    fn take_change(&mut self, live: &[u8]) -> Option<(usize, Vec<u8>)> {
+        if std::mem::take(&mut self.is_behind) {
+            self.shadow = live.into();
+            return Some((0, live.to_vec()));
+        }
+        diff_hot_page_and_update_shadow(&mut self.shadow, live)
     }
 
     /// Compares `parts` of the page, bytes of the window, with memory. Adds what changed to `patches`.
@@ -218,6 +248,10 @@ impl SsboHotPage {
             let va = GpuVAddr::new(entry_base.saturating_add(start));
             if bus.read_gpu(va, &mut live).is_err() {
                 is_known = false;
+            } else if self.is_behind {
+                // The rest of the page is not compared here, so it stays behind.
+                shadow.copy_from_slice(&live);
+                patches.push((start, live));
             } else if let Some((offset, bytes)) = diff_hot_page_and_update_shadow(shadow, &live) {
                 patches.push((start.saturating_add(offset as u64), bytes));
             }
@@ -1375,27 +1409,17 @@ impl SsboContentCache {
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
                         continue;
                     };
-                    match bus.read_physical_if_changed(hot.phys_addr, &hot.shadow, tmp_slice) {
-                        Some(false) => {
-                            hot.checked_submit_seq = cur_submit_seq;
-                            continue;
-                        }
-                        Some(true) => {}
-                        None => {
-                            if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
-                                unchecked.push(idx);
-                                continue;
-                            }
-                            if tmp_slice == &*hot.shadow {
-                                hot.checked_submit_seq = cur_submit_seq;
-                                continue;
-                            }
-                        }
+                    let Some(changed) = hot.read_if_changed(GpuVAddr::new(va), tmp_slice, bus)
+                    else {
+                        unchecked.push(idx);
+                        continue;
+                    };
+                    if !changed {
+                        hot.checked_submit_seq = cur_submit_seq;
+                        continue;
                     }
                     hot.clean_submits = 0;
-                    if let Some((rel, bytes)) =
-                        diff_hot_page_and_update_shadow(&mut hot.shadow, tmp_slice)
-                    {
+                    if let Some((rel, bytes)) = hot.take_change(tmp_slice) {
                         let abs_off = hot.va_off.saturating_add(rel);
                         patches.push((abs_off as u64, bytes));
                     }
@@ -1430,23 +1454,14 @@ impl SsboContentCache {
                     let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
                         continue;
                     };
-                    let changed =
-                        match bus.read_physical_if_changed(hot.phys_addr, &hot.shadow, tmp_slice) {
-                            Some(false) => false,
-                            Some(true) => true,
-                            None => {
-                                if bus.read_gpu(GpuVAddr::new(va), tmp_slice).is_err() {
-                                    unchecked.push(idx);
-                                    continue;
-                                }
-                                tmp_slice != &*hot.shadow
-                            }
-                        };
+                    let Some(changed) = hot.read_if_changed(GpuVAddr::new(va), tmp_slice, bus)
+                    else {
+                        unchecked.push(idx);
+                        continue;
+                    };
                     if changed {
                         hot.clean_submits = 0;
-                        if let Some((rel, bytes)) =
-                            diff_hot_page_and_update_shadow(&mut hot.shadow, tmp_slice)
-                        {
+                        if let Some((rel, bytes)) = hot.take_change(tmp_slice) {
                             let abs_off = hot.va_off.saturating_add(rel);
                             patches.push((abs_off as u64, bytes));
                         }
@@ -2258,6 +2273,7 @@ impl SsboContentCache {
                             va_off: s,
                             len: len_u,
                             shadow: buf.into_boxed_slice(),
+                            is_behind: false,
                             clean_submits: 0,
                             last_clean_submit_seq: 0,
                             checked_submit_seq: 0,
@@ -2425,6 +2441,7 @@ impl SsboContentCache {
                     entry.hot_surfaces_checked_submit_seq = 0;
                     for h in &mut entry.hot_pages {
                         h.checked_submit_seq = 0;
+                        h.is_behind |= landed_pages.is_empty() || landed_pages.contains(&h.page);
                     }
                 }
             }
@@ -2459,6 +2476,7 @@ impl SsboContentCache {
         entry.hot_surfaces_checked_submit_seq = 0;
         for h in &mut entry.hot_pages {
             h.checked_submit_seq = 0;
+            h.is_behind = true;
         }
         entry.last_validated_fast = (0, None, None, None, None, 0, 0);
         if spans.is_empty() {
@@ -3326,6 +3344,7 @@ impl SsboContentCache {
                                                     va_off: s,
                                                     len: len_u,
                                                     shadow: buf.into_boxed_slice(),
+                                                    is_behind: false,
                                                     clean_submits: 0,
                                                     last_clean_submit_seq: 0,
                                                     checked_submit_seq: 0,
@@ -3935,6 +3954,7 @@ mod ssbo_fastpath_tests {
                 va_off: 0,
                 len: 4096,
                 shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                is_behind: false,
                 clean_submits: 0,
                 last_clean_submit_seq: 0,
                 checked_submit_seq: cache.submit_seq,
@@ -4048,6 +4068,7 @@ mod ssbo_fastpath_tests {
                 va_off: 0,
                 len: 4096,
                 shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                is_behind: false,
                 clean_submits: 0,
                 last_clean_submit_seq: 0,
                 checked_submit_seq: 0,
@@ -4095,6 +4116,7 @@ mod ssbo_fastpath_tests {
                     va_off: 4096,
                     len: 4096,
                     shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                    is_behind: false,
                     clean_submits: 0,
                     last_clean_submit_seq: 0,
                     checked_submit_seq: 0,
@@ -4176,6 +4198,7 @@ mod ssbo_fastpath_tests {
                     va_off: 0,
                     len: 4096,
                     shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                    is_behind: false,
                     clean_submits: 0,
                     last_clean_submit_seq: 0,
                     checked_submit_seq: 0,
@@ -4186,6 +4209,7 @@ mod ssbo_fastpath_tests {
                     va_off: 4096,
                     len: 4096,
                     shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                    is_behind: false,
                     clean_submits: 0,
                     last_clean_submit_seq: 0,
                     checked_submit_seq: 0,
@@ -4240,8 +4264,13 @@ mod ssbo_fastpath_tests {
         cache.sync_landed_ssbos(&mut bus);
 
         // Step 4: lookup for Q recaptures region epochs WITH P's write already inside.
+        // The buffer has other bytes than the cache knows for Q, so all of Q goes, and nothing of P.
         cache.refresh_hot_pages_if_needed(base, &(4096..8192), None, &mut bus);
-        assert!(cache.take_pending_updates().is_empty());
+        let updates = cache.take_pending_updates();
+        let [ResidentSsboUpdate::Patch { patches, .. }] = updates.as_slice() else {
+            panic!("one patch of Q, not {} updates", updates.len());
+        };
+        assert_eq!(patches.as_slice(), &[(4096, vec![0x33u8; 4096])]);
 
         // Step 5: lookup for P in the same submit S MUST observe P's modified bytes and emit a patch.
         cache.refresh_hot_pages_if_needed(base, &(0..4096), None, &mut bus);
@@ -4293,6 +4322,7 @@ mod ssbo_fastpath_tests {
                 va_off: 0,
                 len: 4096,
                 shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                is_behind: false,
                 clean_submits: 0,
                 last_clean_submit_seq: 0,
                 checked_submit_seq: cache.submit_seq,
@@ -4391,6 +4421,7 @@ mod ssbo_fastpath_tests {
                 va_off: 0,
                 len: 4096,
                 shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                is_behind: false,
                 clean_submits: 0,
                 last_clean_submit_seq: 0,
                 checked_submit_seq: cache.submit_seq,
@@ -4517,6 +4548,7 @@ mod ssbo_fastpath_tests {
                 va_off: 0,
                 len: 4096,
                 shadow: vec![0x33u8; 4096].into_boxed_slice(),
+                is_behind: false,
                 clean_submits: 0,
                 last_clean_submit_seq: 0,
                 checked_submit_seq: cache.submit_seq,
@@ -6653,6 +6685,63 @@ mod hot_page_tests {
         assert_eq!(window.on_gpu[3 * PAGE], 0xC1);
     }
 
+    /// A counter that the guest sets to zero before each frame and the GPU counts up. Memory has the
+    /// zero of the last look again, but the buffer has the count.
+    #[test]
+    fn a_hot_counter_that_the_guest_resets_after_a_landing_is_reset_in_the_buffer() {
+        const COUNTER: usize = 3 * PAGE;
+        for landing in ["whole", "page", "page, then written in part", "writeback"] {
+            let mut window = Window::new(false);
+            for step in 1..=SSBO_HOT_PAGE_STRIKE_THRESHOLD {
+                window.submit(&[(3, step)]);
+            }
+            window.submit(&[(3, 0)]);
+            assert_eq!((window.hot_pages(), window.on_gpu[COUNTER]), (1, 0));
+
+            let content_id = window.cache.entries[&VA].content_id;
+            window.mark_written_by(content_id, 3);
+            window.on_gpu[COUNTER] = 0xCA;
+            let _ = window.cache.dirty_ssbos.take_all();
+            window.bus.ram[COUNTER] = 0xCA;
+            let index = &window.cache.dirty_ssbos;
+            match landing {
+                "whole" => index.push_host_sync(VA, content_id),
+                "writeback" => {
+                    let spans = [(COUNTER, vec![0xCA])];
+                    (window.cache)
+                        .apply_gpu_writeback_spans((VA, content_id), &spans, &mut window.bus)
+                        .unwrap();
+                }
+                _ => {
+                    let page = PageIndex::new((VA >> 12) + 3);
+                    index.push_host_sync_regions(VA, content_id, vec![0], vec![page]);
+                }
+            }
+            if landing.ends_with("in part") {
+                window.cache.sync_landed_ssbos(&mut window.bus);
+                let (at, len) = (COUNTER as u64 + 0x800, 0x800);
+                window.cache.dirty_ssbos.insert_dirty_spans(
+                    VA,
+                    content_id,
+                    2,
+                    &[(at, at + len)],
+                    &[(at, at + len)],
+                    &[(at, VA + at, len)],
+                );
+                window.gpu_dirty = true;
+            }
+
+            window.submit(&[(3, 0)]);
+            assert_eq!(window.on_gpu[COUNTER], 0, "{landing}");
+            // Once is enough: an unchanged page is not sent again.
+            window.cache.on_submit_boundary();
+            window
+                .cache
+                .refresh_hot_pages_if_needed(VA, &(0..PAGES * PAGE), None, &mut window.bus);
+            assert!(window.cache.take_pending_updates().is_empty(), "{landing}");
+        }
+    }
+
     /// The buffer of this window has none of the bytes that another window or a report left pending
     /// on one of its pages, so they have to land before the draw.
     #[test]
@@ -7749,6 +7838,7 @@ mod hot_page_tests {
                 va_off: 0,
                 len: 0x1000,
                 shadow: vec![0x11u8; 0x1000].into_boxed_slice(),
+                is_behind: false,
                 clean_submits: 0,
                 last_clean_submit_seq: 0,
                 checked_submit_seq: cache.submit_seq,

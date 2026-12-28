@@ -24190,7 +24190,7 @@ fn format_host_memory_diag_line(
     small_block_bytes: usize,
 ) -> String {
     let mut line = format!(
-        "mem_diag: lands={} land_waits={ssbo_waits} command_waits={command_waits} command_waited_ms={} remap_retries={} kept_away={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} small_blocks_mib={} inline_ungated={} inline_gated={} cpu_reads_open={} cpu_reads_gated={} land_failures={}",
+        "mem_diag: lands={} land_waits={ssbo_waits} command_waits={command_waits} command_waited_ms={} remap_retries={} kept_away={} retries_exceeded={} write_log_full={} gate_poisoned={} vm_failures={} small_blocks_mib={} inline_ungated={} inline_gated={} cpu_reads_open={} cpu_reads_gated={} protections={} land_failures={}",
         counters.land_first_retries,
         waited.as_millis(),
         counters.remap_revalidations,
@@ -24204,6 +24204,7 @@ fn format_host_memory_diag_line(
         counters.gated_inline_write_batches,
         counters.open_cpu_reads,
         counters.gated_cpu_reads,
+        counters.fastmem_protection_updates,
         failures.count,
     );
     if let Some(first) = &failures.first {
@@ -42884,11 +42885,12 @@ mod tests {
             gated_inline_write_batches: 8,
             open_cpu_reads: 4096,
             gated_cpu_reads: 9,
+            fastmem_protection_updates: 12,
             ..Default::default()
         };
         assert_eq!(
             super::format_host_memory_diag_line(&counters, &lander.failures(), 3, waits, 9 << 20),
-            "mem_diag: lands=7 land_waits=3 command_waits=5 command_waited_ms=4 remap_retries=0 kept_away=4 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 small_blocks_mib=9 inline_ungated=6 inline_gated=8 cpu_reads_open=4096 cpu_reads_gated=9 land_failures=0"
+            "mem_diag: lands=7 land_waits=3 command_waits=5 command_waited_ms=4 remap_retries=0 kept_away=4 retries_exceeded=2 write_log_full=0 gate_poisoned=0 vm_failures=0 small_blocks_mib=9 inline_ungated=6 inline_gated=8 cpu_reads_open=4096 cpu_reads_gated=9 protections=12 land_failures=0"
         );
         for cause in ["device lost", "later"] {
             assert_eq!(

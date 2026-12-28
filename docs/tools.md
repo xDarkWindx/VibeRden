@@ -297,7 +297,9 @@ pasta de SD, o cache de pipelines do driver (`maxwell3d.vkcache`), os shaders tr
 (`shaders-<title id>.cache`) e a lista do código que ele já rodou (`code-<title id>.list`). Apagar qualquer um é seguro: a
 partida seguinte traduz ou compila de novo. Para medir como a primeira partida, apague a lista. `[Stop] code_ahead:` diz
 quantos blocos vieram dela (`known`) e quantos são novos (`added`). `[Stop] shader_cache:` diz quantos shaders vieram do disco (`loaded`), quantos foram traduzidos (`added`), quantos pipelines o driver
-compilou (`pipelines_built`) e quantos já tinha (`pipelines_reused`), e a VRAM em uso.
+compilou (`pipelines_built`) e quantos já tinha (`pipelines_reused`), e a VRAM em uso. `[Stop]
+vram_mib_by_holder:` diz quem a ocupa (texturas, imagens em que o jogo desenha, buffers, cópias, sobras guardadas); o que falta
+para o total é do driver, da janela e da leitura de volta.
 
 **Mods e cheats:** `--mod-dir` aponta para a raiz que contém `<TITLE_ID>/<mod>/{exefs,romfs,cheats}`
 (a pasta `user/load` do Vibeden serve), nunca para a pasta do mod: ali nada casa e o log mostra

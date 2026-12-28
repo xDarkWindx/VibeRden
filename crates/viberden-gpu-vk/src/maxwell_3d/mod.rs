@@ -43,8 +43,8 @@ mod zpass_counter;
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, PoisonError};
 
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
@@ -1131,6 +1131,35 @@ impl Maxwell3dVkSession {
         self.context
             .as_ref()
             .and_then(VkHeadlessContext::query_vram_usage)
+    }
+
+    pub(crate) fn vram_holders(&self) -> crate::VramHolders {
+        let bytes = |parts: &[usize]| parts.iter().map(|&part| part as u64).sum::<u64>();
+        crate::VramHolders {
+            textures: bytes(&[self.resident_texture_bytes]),
+            surfaces: bytes(&[self.resident_surfaces.total_bytes()]),
+            buffers: self
+                .resident_ssbos
+                .bytes()
+                .saturating_add(self.texel_buffers.bytes()),
+            copies: bytes(&[
+                self.feedback_copy_cache.bytes(),
+                self.mip_chain_cache.bytes(),
+            ]),
+            spare_images: bytes(&[
+                self.feedback_image_pool.bytes(),
+                self.surface_image_pool.bytes(),
+            ]),
+            unused_parts: self
+                .context
+                .as_ref()
+                .and_then(|ctx| ctx.handles().ok())
+                .map_or(0, |handles| {
+                    let pool = handles.memory_pool.lock();
+                    pool.unwrap_or_else(PoisonError::into_inner)
+                        .unused_on_card()
+                }),
+        }
     }
 }
 

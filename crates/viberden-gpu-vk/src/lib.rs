@@ -73,7 +73,7 @@ pub use maxwell_3d::{
 };
 pub use maxwell_3d_pool::{
     DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, ShaderBuildCounters,
-    ShaderBuildSnapshot, VramUsageCounters, VramUsageSnapshot,
+    ShaderBuildSnapshot, VramHolders, VramUsageCounters, VramUsageSnapshot,
 };
 pub use maxwell_3d_sink::{
     CPU_READ, CbufCacheDiag, DataOpSeqGuard, EarlySsboBatchLandCallback, EarlySsboLandCallback,

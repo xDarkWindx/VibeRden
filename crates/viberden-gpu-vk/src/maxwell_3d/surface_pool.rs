@@ -66,6 +66,10 @@ impl SurfaceImagePool {
         Self(RecentPool::new(MAX_IMAGES, most_bytes))
     }
 
+    pub(super) const fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+
     /// Takes out an image of `shape`.
     pub(super) fn take(&mut self, shape: &SurfaceImageShape) -> Option<PooledSurfaceImage> {
         self.0.take(shape)

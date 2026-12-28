@@ -2550,6 +2550,7 @@ impl WorkerState {
         self.save_pipeline_cache_if_configured();
         self.sync_swapchain_stats();
         self.cpu_copies.drop_copies();
+        self.sample_vram();
         let res = match self.session.take() {
             Some(session) => session.finish(),
             None => Ok(ValidationReport::default()),
@@ -2736,15 +2737,19 @@ impl WorkerState {
         {
             return;
         }
-        let Some(snap) = self
-            .session
-            .as_ref()
-            .and_then(Maxwell3dVkSession::query_vram_usage)
-        else {
+        self.last_vram_sample = Some(now);
+        self.sample_vram();
+    }
+
+    fn sample_vram(&self) {
+        let Some(session) = self.session.as_ref() else {
             return;
         };
-        self.last_vram_sample = Some(now);
+        let Some(snap) = session.query_vram_usage() else {
+            return;
+        };
         self.config.vram_usage.store(snap);
+        self.config.vram_usage.store_holders(session.vram_holders());
     }
 
     /// Nothing came for a while, so that no later work carries the recorded one to the GPU.
@@ -3909,6 +3914,7 @@ impl WorkerState {
         self.save_pipeline_cache_if_configured();
         self.sync_swapchain_stats();
         self.cpu_copies.drop_copies();
+        self.sample_vram();
         if let Some(session) = self.session.take() {
             let _ = session.finish();
         }

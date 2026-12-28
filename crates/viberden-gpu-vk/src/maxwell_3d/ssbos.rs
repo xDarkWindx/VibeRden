@@ -462,6 +462,10 @@ impl ResidentSsboBuffer {
 }
 
 impl ResidentSsboBuffers {
+    pub(super) const fn bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
     pub(crate) fn note_resident_bindings(
         &mut self,
         bindings: impl IntoIterator<Item = (ShaderStage, u32, u64, u64, usize)>,

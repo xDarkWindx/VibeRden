@@ -6581,6 +6581,13 @@ impl KeptShaders {
                 vram.refusals
             );
         }
+        if let Some(builds) = &self.builds {
+            let _ = write!(
+                line,
+                "\n[Stop] vram_mib_by_holder: {}",
+                builds.vram_holders()
+            );
+        }
         line
     }
 }

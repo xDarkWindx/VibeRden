@@ -195,6 +195,12 @@ impl VkMaxwell3dPresentHandle {
         self.vram_usage.snapshot()
     }
 
+    /// Who held the memory of the card at that reading.
+    #[must_use]
+    pub fn vram_holders(&self) -> crate::VramHolders {
+        self.vram_usage.holders()
+    }
+
     /// Captures a canonical `RGBA8` screenshot of the frame on screen, or of the next one shown when
     /// the guest already queued it.
     pub fn capture_screenshot(&self) -> Result<PresentedScreenshot, VkBackendError> {

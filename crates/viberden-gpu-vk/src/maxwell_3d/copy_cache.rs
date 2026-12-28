@@ -37,6 +37,10 @@ impl<K: Clone + Eq + Hash, V: OnCard> CopyCache<K, V> {
         }
     }
 
+    pub(super) const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// The copy of `key`, which somebody uses now.
     pub(super) fn use_of(&mut self, key: &K) -> Option<&mut V> {
         let entry = self.kept.get_mut(key)?;

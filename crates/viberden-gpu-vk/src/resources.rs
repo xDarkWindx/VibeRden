@@ -303,6 +303,16 @@ impl VkMemoryPool {
         }
     }
 
+    /// Bytes of the shared allocations on the card that nobody has.
+    pub(crate) fn unused_on_card(&self) -> u64 {
+        let blocks = self.buckets.values().flatten();
+        blocks
+            .filter(|block| block.flags.contains(Mpf::DEVICE_LOCAL))
+            .flat_map(|block| &block.free_spans)
+            .map(|&(_, len)| len)
+            .sum()
+    }
+
     fn try_suballoc_existing(
         &mut self,
         mem_type: u32,

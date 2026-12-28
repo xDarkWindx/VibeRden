@@ -16,6 +16,7 @@ use crate::coherence::{GuestAddressTranslator, ProducerLander};
 use crate::error::HostMemoryError;
 use crate::exclusive::EXCLUSIVE_GRANULE_BYTES;
 use crate::host_memory::{HostMemory, HostMemoryAccessGuard};
+use crate::page_windows::PageWindows;
 
 const DC_ZVA_MASK: u64 = !63_u64;
 
@@ -90,6 +91,7 @@ pub struct HostCpuMemoryAdapter<'a, T, L> {
     icache_invalidations: u64,
     pending_icache_ops: Vec<PendingIcacheOp>,
     needs_full_icache_clear: bool,
+    windows: PageWindows,
 }
 
 impl<'a, T, L> HostCpuMemoryAdapter<'a, T, L> {
@@ -112,6 +114,7 @@ impl<'a, T, L> HostCpuMemoryAdapter<'a, T, L> {
             icache_invalidations: 0,
             pending_icache_ops: Vec::new(),
             needs_full_icache_clear: false,
+            windows: PageWindows::new(),
         })
     }
 
@@ -119,6 +122,12 @@ impl<'a, T, L> HostCpuMemoryAdapter<'a, T, L> {
     #[must_use]
     pub const fn core_id(&self) -> u32 {
         self.core_id
+    }
+
+    /// How many reads of this core went without the coherence gate.
+    #[must_use]
+    pub const fn open_reads(&self) -> u64 {
+        self.windows.open_reads()
     }
 
     /// Updates the remaining deterministic tick budget and resets the un-saturated executed-tick
@@ -182,6 +191,10 @@ impl<'a, T, L> HostCpuMemoryAdapter<'a, T, L> {
 
 impl<T: GuestAddressTranslator, L: ProducerLander> HostCpuMemoryAdapter<'_, T, L> {
     fn read_fixed<const N: usize>(&mut self, addr: GuestVAddr) -> Result<[u8; N], CpuMemoryFault> {
+        let host = self.guard.host();
+        if let Some(bytes) = host.read_open_page(addr, MemoryAccessKind::Read, &mut self.windows) {
+            return Ok(bytes);
+        }
         let mut buf = [0_u8; N];
         let size = ByteLen::new(u64::try_from(N).unwrap_or(u64::MAX));
         let cause = self
@@ -250,6 +263,13 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostCpuMemoryAdapter<'_, T, L
 
 impl<T: GuestAddressTranslator, L: ProducerLander> CpuEnv for HostCpuMemoryAdapter<'_, T, L> {
     fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        let host = self.guard.host();
+        let access = MemoryAccessKind::Execute;
+        if addr.get().is_multiple_of(4)
+            && let Some(bytes) = host.read_open_page(addr, access, &mut self.windows)
+        {
+            return Ok(u32::from_le_bytes(bytes));
+        }
         let mut buf = [0_u8; 4];
         self.guard
             .with_segment_scratch(|host, _writer, segs| {

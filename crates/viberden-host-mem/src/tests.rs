@@ -6337,9 +6337,10 @@ fn w30_fastmem_callback_cause_counters_and_split_count() {
     }
 
     let c = host.counters();
-    assert_eq!(c.fastmem_cb_unmapped, 3);
+    // The reads of pages that nobody watches or holds need no gate, and are not counted here.
+    assert_eq!(c.fastmem_cb_unmapped, 2);
     assert_eq!(c.fastmem_cb_protected, 1);
-    assert_eq!(c.fastmem_cb_marked, 2);
+    assert_eq!(c.fastmem_cb_marked, 1);
 
     let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
     host.unregister_writer(cpu).unwrap();

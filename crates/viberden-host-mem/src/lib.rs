@@ -13,6 +13,7 @@ pub mod fastmem;
 pub mod host_info;
 pub mod host_memory;
 pub mod os_vm;
+mod page_windows;
 mod prepare;
 pub(crate) mod run_map;
 pub mod scratch;

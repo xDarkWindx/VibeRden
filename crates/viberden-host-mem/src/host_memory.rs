@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use viberden_memory_model::{
@@ -17,7 +17,7 @@ use viberden_memory_model::{
     ReadbackTicket, WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with,
     decide_cpu_read, decide_cpu_write,
 };
-use viberden_types::cpu::is_single_copy_atomic;
+use viberden_types::cpu::{MemoryAccessKind, is_single_copy_atomic};
 use viberden_types::{
     ByteLen, ContentEpoch, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
     GuestVAddr, HostPageIndex, ImageHandle, MappingEpoch, PageIndex, REGION_WRITE_EPOCH_BYTES,
@@ -37,6 +37,7 @@ use crate::fastmem::{
     FastmemAccessCause, FastmemArena, HostPageProtectionTable, HostPageRangeTransition,
 };
 use crate::os_vm::VmProtect;
+use crate::page_windows::{PageWindow, PageWindows};
 use crate::prepare::MemoryPreparer;
 use crate::run_map::{RunMap, RunValue};
 use crate::scratch::{ProducerScratchPool, ProducerScratchSlot};
@@ -1280,6 +1281,10 @@ pub struct HostMemory<T, L> {
     ungated_inline_writes: AtomicBool,
     ungated_inline_write_batches: AtomicU64,
     gated_inline_write_batches: AtomicU64,
+    open_cpu_reads: AtomicU64,
+    gated_cpu_reads: AtomicU64,
+    /// `ReadTrapMode::Verify` compares what is read, which only the holder of the gate can do.
+    has_verified_reads: bool,
     /// [`Self::begun_write_epoch`] and [`Self::settled_write_epoch`] have the writes under the
     /// gate, of which one ends before the next begins, and these the others.
     begun_ungated_write_epoch: AtomicU64,
@@ -1523,6 +1528,9 @@ impl<T, L> HostMemory<T, L> {
             ungated_inline_writes: AtomicBool::new(false),
             ungated_inline_write_batches: AtomicU64::new(0),
             gated_inline_write_batches: AtomicU64::new(0),
+            open_cpu_reads: AtomicU64::new(0),
+            gated_cpu_reads: AtomicU64::new(0),
+            has_verified_reads: config.read_trap_mode == ReadTrapMode::Verify,
             begun_ungated_write_epoch: AtomicU64::new(0),
             settled_ungated_write_epoch: AtomicU64::new(0),
         })
@@ -2133,6 +2141,8 @@ impl<T, L> HostMemory<T, L> {
             producers_kept_away: self.producers_kept_away.load(Ordering::Relaxed),
             ungated_inline_write_batches: self.ungated_inline_write_batches.load(Ordering::Relaxed),
             gated_inline_write_batches: self.gated_inline_write_batches.load(Ordering::Relaxed),
+            open_cpu_reads: self.open_cpu_reads.load(Ordering::Relaxed),
+            gated_cpu_reads: self.gated_cpu_reads.load(Ordering::Relaxed),
             remap_revalidations: self.remap_revalidations.load(Ordering::Relaxed),
             write_log_full_rejections: self.write_log_full_rejections.load(Ordering::Relaxed),
             max_revalidation_retries_exceeded: self
@@ -4826,6 +4836,87 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<(), GuestAccessError> {
         self.read_bytes_internal(addr, dst, true, false, None, true, segments)
+    }
+
+    /// Reads the `N` bytes at `addr` from guest RAM as native guest code does, without the gate.
+    /// `None` where the gate has something to decide or a fault to tell: the caller takes it then.
+    #[inline]
+    pub(crate) fn read_open_page<const N: usize>(
+        &self,
+        addr: GuestVAddr,
+        access: MemoryAccessKind,
+        windows: &mut PageWindows,
+    ) -> Option<[u8; N]> {
+        let bytes = self.try_read_open_page(addr, access, windows);
+        if bytes.is_none() {
+            self.gated_cpu_reads.fetch_add(1, Ordering::Relaxed);
+        } else if let Some(reads) = windows.count_read() {
+            self.open_cpu_reads.fetch_add(reads, Ordering::Relaxed);
+        }
+        bytes
+    }
+
+    #[inline]
+    fn try_read_open_page<const N: usize>(
+        &self,
+        addr: GuestVAddr,
+        access: MemoryAccessKind,
+        windows: &mut PageWindows,
+    ) -> Option<[u8; N]> {
+        let offset = addr.get() & GUEST_PAGE_MASK;
+        let end = offset.checked_add(u64::try_from(N).ok()?)?;
+        // The RAM is there for as long as `self`, so a shutdown need not wait for this read.
+        if end > GUEST_PAGE_SIZE || self.has_verified_reads || !self.admission.is_accepting() {
+            return None;
+        }
+        let page = addr.get() / GUEST_PAGE_SIZE;
+        let window = match windows.get(page, self.translator.current_mapping_epoch()) {
+            Some(window) => window,
+            None => self.look_up_page(addr, page, windows)?,
+        };
+        let is_allowed = match access {
+            MemoryAccessKind::Execute => window.perms.execute,
+            MemoryAccessKind::Read => window.perms.read,
+            MemoryAccessKind::Write => false,
+        };
+        // One that is closed after this look is closed for what comes after this read.
+        if !is_allowed
+            || !self
+                .page_stamp_mirror
+                .is_open(window.paddr.page_index().get())
+        {
+            return None;
+        }
+        let mut bytes = [0_u8; N];
+        let paddr = window.paddr.checked_add(ByteLen::new(offset))?;
+        self.device_memory.read_physical(paddr, &mut bytes).ok()?;
+        // A page is given to others only after its mapping changed, so the bytes are the guest's
+        // own if the mapping is still the one that was looked up.
+        fence(Ordering::Acquire);
+        (self.translator.current_mapping_epoch() == window.epoch).then_some(bytes)
+    }
+
+    #[cold]
+    fn look_up_page(
+        &self,
+        addr: GuestVAddr,
+        page: u64,
+        windows: &mut PageWindows,
+    ) -> Option<PageWindow> {
+        let start = GuestVAddr::new(addr.get() & !GUEST_PAGE_MASK);
+        let len = ByteLen::new(GUEST_PAGE_SIZE);
+        let epoch = self
+            .translator
+            .translate_range(start, len, &mut windows.segments)
+            .ok()?;
+        let segment = windows.whole_page()?;
+        let window = PageWindow {
+            paddr: segment.paddr,
+            perms: segment.perms,
+            epoch,
+        };
+        windows.keep(page, window);
+        Some(window)
     }
 
     pub(crate) fn read_code_with_scratch(

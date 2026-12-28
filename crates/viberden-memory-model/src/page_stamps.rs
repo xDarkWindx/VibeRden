@@ -50,6 +50,17 @@ impl PageStampMirror {
         Some(slot.load(Ordering::Acquire) & !PAGE_STAMP_CLOSED_BIT)
     }
 
+    /// Whether RAM has all there is to know of `page` now: no producer holds a byte of it, and no
+    /// cache asks to be told of what is done there.
+    #[inline]
+    #[must_use]
+    pub fn is_open(&self, page: u64) -> bool {
+        let closed = PAGE_STAMP_CLOSED_BIT | PAGE_STAMP_GPU_DIRTY_BIT;
+        let slot = usize::try_from(page).ok();
+        slot.and_then(|at| self.stamps.get(at))
+            .is_some_and(|slot| slot.load(Ordering::Acquire) & closed == 0)
+    }
+
     /// Begins a write without the gate. The gate must not be taken before the guard is dropped:
     /// its holder may be waiting for this very write.
     #[inline]
@@ -116,14 +127,7 @@ impl UngatedWrite<'_> {
     #[inline]
     #[must_use]
     pub fn are_open(&self, start_page: u64, end_page: u64) -> bool {
-        (start_page..end_page).all(|page| {
-            let slot = usize::try_from(page).ok();
-            slot.and_then(|at| self.mirror.stamps.get(at))
-                .is_some_and(|slot| {
-                    let closed = PAGE_STAMP_CLOSED_BIT | PAGE_STAMP_GPU_DIRTY_BIT;
-                    slot.load(Ordering::Acquire) & closed == 0
-                })
-        })
+        (start_page..end_page).all(|page| self.mirror.is_open(page))
     }
 
     /// Tells of the bytes that were written to `[start_page, end_page)`.

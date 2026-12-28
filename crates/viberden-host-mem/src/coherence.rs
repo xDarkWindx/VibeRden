@@ -87,6 +87,10 @@ pub struct HostMemoryCounters {
     /// Batches of inline GPU writes that went without the gate, and those that took it.
     pub ungated_inline_write_batches: u64,
     pub gated_inline_write_batches: u64,
+    /// Reads of the translator, the interpreter and the fallbacks of native code that went without
+    /// the gate (told in steps of some thousands per core), and those that took it.
+    pub open_cpu_reads: u64,
+    pub gated_cpu_reads: u64,
     /// Number of access retries triggered by a mid-operation `MappingEpoch` change.
     pub remap_revalidations: u64,
     /// Number of writes rejected in Phase 1 because `CpuWriteLogBank` lacked `K` free slots.
@@ -105,7 +109,8 @@ pub struct HostMemoryCounters {
     pub fastmem_drain_failures: u64,
     /// Number of shared-physical fastmem placeholder splits performed during view unmap.
     pub fastmem_splits: u64,
-    /// Number of CPU fallback accesses to fastmem-unmapped guest virtual granules.
+    /// Number of CPU fallback accesses to fastmem-unmapped guest virtual granules. As the two
+    /// below, without the reads that needed no gate (`open_cpu_reads`).
     pub fastmem_cb_unmapped: u64,
     /// Number of CPU fallback accesses to fastmem-mapped pages restricted by OS protection.
     pub fastmem_cb_protected: u64,

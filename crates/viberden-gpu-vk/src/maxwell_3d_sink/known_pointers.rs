@@ -67,6 +67,10 @@ impl KnownPointers {
     }
 
     fn note(&mut self, entry_va: u64, address: u64) {
+        if address == 0 {
+            // An empty entry is one that is still to be filled: a draw would go without its buffer.
+            return;
+        }
         if self.entries.len() >= MAX_KNOWN && !self.entries.contains_key(&entry_va) {
             self.entries.clear();
         }
@@ -220,6 +224,47 @@ mod tests {
             (bus.waits, perf.known_pointers.load(Ordering::Relaxed)),
             (2, 0)
         );
+    }
+
+    #[test]
+    fn nothing_stands_for_an_entry_that_was_empty() {
+        let (mut bus, mut known, perf) = scene();
+        for (memory, on_gpu) in [(0, 0x6000), (0x5000, 0), (0, 0x7000)] {
+            bus.memory = memory;
+            let _ = read_pointer(TABLE + 8, Some(&mut known), &mut bus);
+            if memory == 0 {
+                bus.gpu_writes(on_gpu);
+                assert_eq!(
+                    read_pointer(TABLE + 8, Some(&mut known), &mut bus),
+                    Ok(on_gpu)
+                );
+            }
+        }
+        assert_eq!(perf.known_pointers.load(Ordering::Relaxed), 0);
+        assert_eq!(bus.waits, 2);
+    }
+
+    #[test]
+    fn only_a_used_address_that_changed_counts_and_too_many_are_forgotten() {
+        let (mut bus, mut known, perf) = scene();
+        let outdated = || perf.known_pointers_outdated.load(Ordering::Relaxed);
+        known.note(TABLE + 8, 0x4000);
+        known.note(TABLE + 8, 0x5000);
+        assert_eq!(outdated(), 0, "nobody used the first one");
+        bus.gpu_writes(0x5000);
+        let _ = read_pointer(TABLE + 8, Some(&mut known), &mut bus);
+        assert_eq!(perf.known_pointers.load(Ordering::Relaxed), 1);
+        known.note(TABLE + 8, 0x5000);
+        assert_eq!(outdated(), 0, "it was right");
+
+        let entries = u64::try_from(MAX_KNOWN).unwrap();
+        for entry in 1..entries {
+            known.note(entry * 8, 0x5000);
+        }
+        known.note(8, 0x6000);
+        assert_eq!(known.entries.len(), MAX_KNOWN, "a known one takes no room");
+        known.note(entries * 8, 0x5000);
+        assert_eq!(known.entries.len(), 1);
     }
 
     #[test]

@@ -25,8 +25,8 @@ dívida estrutural:
   - imagem errada, crash, UAF, UB, deadlock, corrupção de estado ou regressão acima do orçamento;
   - violação de guarda firme (`PRINCIPLES.md`): `if` por jogo, falha silenciosa, `panic!`/`unwrap()`
     em dado do guest, `unsafe` na Camada 1 ou sem `// SAFETY:`, teste que passa sem a correção,
-    teste lendo texto-fonte, `verify` sem cobertura do domínio rápido, padrão relaxado sem A/B +
-    porta NVIDIA/AMD;
+    teste lendo texto-fonte, `verify` sem cobertura do domínio rápido, padrão relaxado sem A/B
+    registrado (`AGENTS.md` §4);
   - em fundação: faltar contrato exigido pela fase seguinte.
 - **O que é `[D]` (nunca `[B]`):** cenário puramente teórico sem caminho prático, pedir trava/custo
   no caminho quente para corrida inalcançável, preferência de forma/estilo quando ambos cumprem o

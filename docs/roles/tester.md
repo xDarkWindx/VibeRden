@@ -35,8 +35,9 @@ métricas limpas. Leia junto com [`AGENTS.md`](../../AGENTS.md), [`docs/status.m
   - Prefira **checkpoints (saves locais pós-EULA/menu)** para evitar atravessar menus repetidos;
     em menus/intros que exigem rolagem ou segurar botão, use `input_sequence` com `right_stick`,
     `hold` e duração em `ms` explícitos.
-- **Porta de dois fabricantes:** promoção de padrão novo ou caminho rápido exige replay dos traces
-  de referência com Validation Layers em **NVIDIA e AMD**.
+- **Porta de dois fabricantes:** promoção de caminho rápido exige replay dos traces de referência com
+  Validation Layers em **NVIDIA e AMD**. O padrão pode mudar com um só (`AGENTS.md` §4); a rodada no
+  outro fica anotada em `docs/status.md`.
 - **Perfil de CPU / WPR sem terminal elevado:** use `.\tools\windows\viberden.ps1 perf` (que dispara
   as tarefas agendadas `WPR-Start`, `WPR-Stop` e `WPR-Cancel` já registradas na máquina — detalhes e
   análise via `diagsession_json.py` / `etl_ledger.py --frames N` / `xperf` em

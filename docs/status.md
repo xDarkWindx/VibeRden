@@ -24,7 +24,9 @@ A campanha de desempenho do Switch 2 e os experimentos dela estão todos na `dev
   falham (`1569`/`118` antes do lote), e a suíte termina em `svcBreak` na cópia temporizada; arquivos, áudio, vídeo, rede e
   *framework* `923` passam, `48` falham, as mesmas de antes. A suíte `queue`, que tinha regredido, passa `5/5`.
 - **Imagens que usam a mesma memória** (architecture §7.4.3 e §7.4.4) eram a causa dos jogos abaixo de 10 FPS. A troca dentro
-  da placa vive na política `image_alias=gpu`; o padrão segue `land` até o A/B nos dois fabricantes. O A/B está pendente.
+  da placa vive na política `image_alias=gpu`.
+- **O padrão do jogador é o conjunto rápido** (`FAST_PRESET`, architecture §10.1), por decisão do usuário em 2026-12-28. Medido
+  só na RX 9070 XT. Devem: a rodada na NVIDIA e a biblioteca inteira com as fotos olhadas.
 - **Caches conferidos contra escritas no meio da conferência** (architecture §7.2): `racing_bus.rs` publica cada escrita um
   passo por vez dentro das chamadas de constantes, vértices, janelas, heap, descritores, texturas e programas.
 - **Travas e threads:** `cargo xtask stress` (tools.md §1.2) passa no check (26 casos em release). Antes deste lote passou também com 40% do processador ocupado, nos três motores e como

@@ -270,6 +270,9 @@ buffer, descritor ou shader.
   de fundo, iluminação ou cena 3D só aparece comparando contra referência real).
 - **Políticas formais:** uma única entrada `VIBERDEN_POLICY=nome=modo,...` (além de perfis por
   título como dados editáveis), com log obrigatório `[Policy] effective:` na abertura da sessão.
+  A partida parte do conjunto rápido (`FAST_PRESET`, architecture §10.1), marcado `(preset)` no log;
+  `VIBERDEN_POLICY=nome=modo` muda uma política por cima dele, e `--perf-preset exact` volta todas ao
+  exato, para achar qual delas causa um defeito.
 - **Bissecção de JIT:** `VIBERDEN_POLICY=cpu_backend=dynarmic-base` (volta à árvore pré-`5531e8c5`)
   ou `VIBERDEN_POLICY=cpu_jit_off=nome,...` (desliga otimizações individuais sem recompilar).
 - **Chaves experimentais:** toda chave temporária vive na tabela versionada de experimentos com
@@ -343,8 +346,8 @@ MPEG-4 Part 2 (`CodecUnavailable`).
 na ordem `VIBERDEN_USER_DIR` → `<exe_dir>/user` (modo portátil, se existir) → `%APPDATA%\VibeRden`
 (Windows) / `$XDG_DATA_HOME/viberden` ou `$HOME/.local/share/viberden` (Unix). `viberden-cli run` lê
 `viberden-gui.cfg` e `viberden-runtime.cfg` (além de `<user_root>/sdmc`, se existir) com precedência
-estrita `CLI / VIBERDEN_POLICY / VIBERDEN_STATS` → arquivos persistidos → defaults; `--no-config`
-ignora a configuração persistida para testes herméticos. A GUI envia o estado da partida por `--config-stdin`. Sem config nem `--sd-dir`,
+estrita `CLI / VIBERDEN_POLICY / VIBERDEN_STATS` → arquivos persistidos → perfil do título → `FAST_PRESET` → tabela exata;
+`--no-config` ignora a configuração persistida e o conjunto rápido, para testes herméticos. A GUI envia o estado da partida por `--config-stdin`. Sem config nem `--sd-dir`,
 a CLI headless usa `MemorySdFs` em memória.
 
 ### Como validar imagem e FPS do jogador no Windows

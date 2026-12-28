@@ -1203,7 +1203,7 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   que o buffer tem. Quando a placa escreve numa página quente e isso pousa, os dois deixam de ser iguais: a próxima leitura
   em que alguém confere a página manda ela inteira, uma vez, mesmo igual à sombra. Sem isso um contador que o guest zera
   depois do pouso (`0`, a placa conta até `N`, `N` pousa, o guest grava `0`) continuaria em `N` na placa.
-- **Escrita inline da GPU sem a trava (`exp:ungated_inline_writes`, `page_stamps.rs`).** A trava existe para decidir
+- **Escrita inline da GPU sem a trava (`ungated_inline_writes`, `page_stamps.rs`).** A trava existe para decidir
   quem fica com os bytes, e numa página que nenhum cache vigia e nenhum produtor segura não há o que decidir. O espelho
   sem trava dos carimbos diz isso de cada página com o bit 62 (*fechada*): `Armed`, `Volatile` ou com qualquer byte de
   um produtor, inclusive as carimbadas ao lado dele, que por isso não têm o bit 63. Página sem o bit está *aberta*.
@@ -2408,6 +2408,12 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   86201417`, `45ed15dc`, `6c86fe84` (padrões promovidos com A/B devido antes do `main`), e ida e
   volta de padrão no mesmo dia (`dc3135f3` → `cb581d59`, +8,7 ms/quadro no FE; `48288a5e` →
   `80014977`).
+- **O que o jogador recebe é o `FAST_PRESET`** (`viberden-policy/src/presets.rs`), o conjunto mais rápido medido. A tabela de
+  políticas segue exata, porque é o oráculo e a base de testes e replays; o conjunto é uma camada por cima dela, com origem
+  própria no log (`preset`). Ordem: tabela → conjunto → perfil do jogo → escolha do jogador, ambiente ou linha de comando.
+  O perfil do jogo vem depois do conjunto, então desliga uma política só no jogo em que ela dá defeito. A GUI parte dele, passa
+  só o que o jogador mudou, e não o grava no arquivo: cada versão usa o seu. Volta ao exato: o botão do Lab ou
+  `--perf-preset exact`. Sem configuração salva (`--no-config`, replay, testes), a CLI fica no exato.
 - **Contrato de cobertura do `verify`** (um `bool` não basta):
   1. o modo rápido só age no domínio que o `verify` compara; o que ficar fora é contado em
      `uncovered` e impede a promoção (evidência: `Vibeden ed7602cc` — `on` pulava faixas maiores

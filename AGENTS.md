@@ -147,8 +147,11 @@ atraso desnecessários.
     ou vira política formal na promoção, ou é apagada.
   - **Padrão relaxado só muda com A/B registrado** (duas duplas alternadas após o aquecimento, ruído
     declarado, mesma máquina/config; terceira dupla só sob suspeita: as duas discordam, o ganho fica
-    perto do ruído ou uma rodada sai inválida ou fora da curva) e porta de dois fabricantes
-    (NVIDIA + AMD). Nunca promover padrão com "A/B devido".
+    perto do ruído ou uma rodada sai inválida ou fora da curva). Nunca promover padrão com "A/B
+    devido". Um fabricante basta para mudar o padrão (decisão do usuário, 2026-12-28); a rodada no
+    outro fica anotada em `docs/status.md` até ser feita.
+  - **Medir e testar com o conjunto que o jogador recebe** (`FAST_PRESET`, `viberden-policy`). O modo
+    exato serve de oráculo ao procurar um defeito, não de base de FPS.
 - **Primeira ação em regressão ou defeito visual:**
   - Em regressão: comece pelo diff do bloco fixo de configuração/build entre o log bom e o ruim.
   - Em defeito visual: encontre a **primeira divergência** contra o oráculo/referência antes de

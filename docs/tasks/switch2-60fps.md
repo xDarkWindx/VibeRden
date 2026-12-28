@@ -314,17 +314,18 @@ takes away the wait of it, not the work.
 
 ## In `dev`, with something still owed
 
-The user asked for one branch with everything on 2026-12-27, before these were finished.
+The user asked for one branch with everything on 2026-12-27, before these were finished. Since 2026-12-28 the relaxed ones are
+what a game runs with (`FAST_PRESET`), also the player's word.
 
 | Change | What it makes possible | Owes |
 | --- | --- | --- |
 | rows (`c34a5697`, no key) | padding after the last row is not owned nor zeroed: one landing less per frame with Max Resolution off | the tests of finding 2, mutation, review, a clean A/B |
 | queued inline writes by address (`0108870e`, no key) | no 256-run limit in the Front: failed QMD reads 686 -> 367 in the same span of the log, FPS unchanged | a test that fails without it, mutation, review |
-| `image_to_buffer=forget` | what is left of an old image does not come back for a buffer, +0.9 FPS in both pairs | the NVIDIA A/B before it is a default; the whole library |
+| `image_to_buffer=forget` | what is left of an old image does not come back for a buffer, +0.9 FPS in both pairs | a run on NVIDIA; the whole library |
 | `gpu_pointer_read=known` | no draw waits for a buffer address, +1.3 FPS with the lists | the same |
-| `heap_texture_read=known` | no heap slot waits for a buffer, +0.9 / +1.3 FPS | the same, with the library looked at first |
-| `list_indirect` | no thread waits for the commands that the card writes | a long run with eyes on the leaves; the NVIDIA A/B |
-| `ungated_inline_writes` | the Data stage does not wait to write constants, +1.2 FPS in both pairs | the NVIDIA A/B before it is a default |
+| `heap_texture_read=known` | no heap slot waits for a buffer, +0.9 / +1.3 FPS | the same |
+| `list_indirect` | no thread waits for the commands that the card writes | a long run with eyes on the leaves; a run on NVIDIA |
+| `ungated_inline_writes` | the Data stage does not wait to write constants, +1.2 FPS in both pairs | a run on NVIDIA |
 
 Not in `dev`: unmapping GPU memory without waiting for the GPU (`crate::services::nvdrv::drain_gpu_backend` in `graphics_supervisor.rs`). It
 keeps no core of the guest waiting in a call, and measured nothing to +0.2 FPS. It needs a test with an asynchronous backend first.

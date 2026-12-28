@@ -82,8 +82,7 @@ por `35 mil` operações: `40–42 ms` ocupado, `~6 ms` preso no pouso de imagem
    endereço de buffer lido por último vale enquanto a placa deve a tabela) rende `+1,3 FPS`. Falta uma rodada longa olhando
    as folhas que sumiam e voltavam.
 
-**Próximas ideias para o Switch 1 (hipóteses):** lista de blocos traduzidos guardada entre partidas (`PrecompileShared` já
-existe na biblioteca rápida); ler o código do guest em pedaços na tradução; submissões de Host1x fora da trava do kernel;
+**Próximas ideias para o Switch 1 (hipóteses):** submissões de Host1x fora da trava do kernel;
 conversor de vídeo dividido entre threads (`4,6 ms` por quadro Full HD).
 
 **Switch 2 adiantado (RX 9070 XT):**
@@ -176,7 +175,7 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | `exp:hos_fast_yield` (pulo sem trava de `SleepThread(0/-1)` e `GetCurrentProcessorNumber`) | Perdeu nos dois pares do A/B (`20,75/21,64` vs `19,47/21,12 FPS`, `-0,90 FPS`); pular `1,8M` travas baixou `ent` em `~7,2s`, mas elevou `svc` (`+5,2–6,5s`) e `irq` (`+1,3–1,5s`), mantendo a espera total empatada em `~115s` |
 | Ocarina: tirar do `Front` os limites de capacidade (runs inline `256`, overlays de QMD `32`, releases `256`) | Medido sem o yield do host: `24,66/24,36/24,50` contra `25,39/25,32 FPS`; o `Front` não é a parede enquanto o `Data` ocupa o quadro |
 | Ocarina: largar o que sobra das imagens antigas numa passagem (como o Vibeden faz, sem cópia nem pouso) | `13,5` contra `20,5 FPS` (1 rodada): as texturas passam a achar os bytes parte na RAM e parte na placa (`texture (mostly_in_memory)` 461 pousos, `target (memory_is_owed)` 259); aqui tudo depende de ficar na placa |
-| Ocarina: leitura do guest pelo caminho lento sem tomar o gate de coerência | `20,76/19,67/20,97` contra `20,44/20,57/19,89 FPS` (alternado, `N=3`) com `112 M` de leituras fora do gate: o guest espera o pipeline de qualquer jeito (`10 ms/quadro` de atraso nos submits não mudam o quadro) |
+| Ocarina: leitura do guest pelo caminho lento sem tomar o gate de coerência | `20,76/19,67/20,97` contra `20,44/20,57/19,89 FPS` (alternado, `N=3`) com `112 M` de leituras fora do gate: na cena parada o guest espera o pipeline de qualquer jeito. Voltou em `e3e04617` pelo carregamento, não pelo FPS |
 | Ocarina: excluir o padding block-linear só das marcas de "desenhado" | `5%` mais lento e os pousos não mudam: quem prende a página é a sobra de `HandOver::plan`, que herda o padding |
 | Ocarina: mexer nas threads (guest em `8` ou `12` núcleos lógicos, threads da GPU soltas ou juntando `Front` e `Image`, girar em vez de dormir na trava do kernel) | `22,8` e `18,6` contra `23,2 FPS`; `-0,95` e `-0,73 FPS`; neutro, e `16,9 FPS` girando sempre. O guest prepara e desenha em série e não rende com mais núcleos |
 | Ocarina: juntar numa operação só os métodos de compute seguidos | `13,9/12,7` contra `22,8 FPS` |

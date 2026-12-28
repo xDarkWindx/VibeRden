@@ -1045,6 +1045,51 @@ fn an_early_copy_does_not_serve_what_was_written_after_it() {
 }
 
 #[test]
+fn an_early_copy_does_not_serve_what_was_patched_after_it() {
+    let mut session = session_with_written_buffer();
+    ask_early(&mut session, (0, PART), 5);
+    submit(&mut session);
+    assert!(session.resident_ssbos.eager_readbacks.contains_key(&1));
+    session.wait_all_in_flight_batches().unwrap();
+    // The `Patch` arm advances `write_gen`, invalidating the pre-patch early copy so neither
+    // early landing (`collect_completed_eager_ssbo_readbacks`) nor demand readback
+    // (`early_copies_of`) can serve stale bytes.
+    session
+        .upload_resident_ssbos(&[ResidentSsboUpdate::Patch {
+            content_id: 1,
+            patches: vec![(16, vec![0; 4])],
+            overlay_patch_seq: Some(1),
+        }])
+        .unwrap();
+    assert!(
+        session
+            .collect_completed_eager_ssbo_readbacks()
+            .unwrap()
+            .is_empty(),
+        "early copy made before Patch must not be collected after Patch advances write_gen"
+    );
+    let submissions = session.resident_batch_flushes();
+    let part = (0, PART);
+    let readback = back(&mut session, 1, &[part]);
+    assert_eq!(
+        session.resident_batch_flushes(),
+        submissions + 1,
+        "demand readback must not reuse the pre-Patch early copy"
+    );
+    assert_eq!(readback.len(), 1);
+    let stale_bytes_came_back = readback.iter().any(|(_, spans)| {
+        spans
+            .iter()
+            .any(|(start, bytes)| *start < 20 && start.saturating_add(bytes.len()) > 16)
+    });
+    assert!(
+        !stale_bytes_came_back,
+        "readback must reflect the patched zeros at 16..20, not pre-patch GPU bytes"
+    );
+    session.finish().unwrap();
+}
+
+#[test]
 fn an_early_copy_of_one_part_does_not_stand_for_another() {
     let mut session = session_with_written_buffer();
     ask_early(&mut session, (0, PART), 5);

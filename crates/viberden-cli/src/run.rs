@@ -2368,13 +2368,41 @@ struct CliBusScratch {
     span: CliBusSpanTlbState,
     exec_op_tag: &'static str,
     undo_scratch: UndoWriteScratch,
-    /// Monotonic counter bumped on every `DataGpuMemoryBus` write (`write_gpu`, `write_gpu_batch`,
-    /// `write_inline_cbuf_batch`) so `verify_constants_ahead_batch` can memoize `EqualBytes`
-    /// results safely across repeated draws without re-reading guest physical memory.
-    inline_write_gen: u64,
-    /// 64-slot direct-mapped cache of `(f.id, f.phys, region_non_inline_epoch, inline_write_gen)`
-    /// entries already verified `EqualBytes` by `verify_constants_ahead_batch`.
-    verified_equal_cbufs: [(u64, u64, u64, u64); 64],
+    /// Per-page-bucket counters bumped on inline `DataGpuMemoryBus` writes so
+    /// `verify_constants_ahead_batch` can memoize `EqualBytes` windows across unrelated inline
+    /// cbuf writes without invalidating the entire cache.
+    inline_page_gen: [u64; 256],
+    /// Monotonic counter bumped when a write cannot be bounded to <= 64 pages or falls back to
+    /// the slow path.
+    inline_bulk_gen: u64,
+    /// 256-slot direct-mapped cache of
+    /// `(f.id, f.phys, region_non_inline_epoch, g0, g1, inline_bulk_gen)` entries already
+    /// verified `EqualBytes` by `verify_constants_ahead_batch`.
+    verified_equal_cbufs: Box<[(u64, u64, u64, u64, u64, u64); 256]>,
+}
+
+impl CliBusScratch {
+    #[inline]
+    fn note_inline_write_phys_range(&mut self, pa: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let p0 = pa >> 12;
+        let p1 = pa.saturating_add(len.saturating_sub(1)) >> 12;
+        if p1.saturating_sub(p0) >= 64 {
+            self.inline_bulk_gen = self.inline_bulk_gen.wrapping_add(1).max(1);
+            return;
+        }
+        for pg in p0..=p1 {
+            let slot = &mut self.inline_page_gen[(pg as usize) & 255];
+            *slot = slot.wrapping_add(1).max(1);
+        }
+    }
+
+    #[inline]
+    fn note_inline_write_bulk(&mut self) {
+        self.inline_bulk_gen = self.inline_bulk_gen.wrapping_add(1).max(1);
+    }
 }
 
 impl Default for CliBusScratch {
@@ -2387,8 +2415,9 @@ impl Default for CliBusScratch {
             span: CliBusSpanTlbState::default(),
             exec_op_tag: "",
             undo_scratch: UndoWriteScratch::default(),
-            inline_write_gen: 1,
-            verified_equal_cbufs: [(0, 0, 0, 0); 64],
+            inline_page_gen: [1; 256],
+            inline_bulk_gen: 1,
+            verified_equal_cbufs: Box::new([(0, 0, 0, 0, 0, 0); 256]),
         }
     }
 }
@@ -10390,17 +10419,26 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len_bl) {
                 let single = [(pa, len_bl.get())];
                 self.prepare_write_phys(&single, src.len())?;
+                if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
+                    s.note_inline_write_phys_range(pa, len_bl.get());
+                }
             } else {
                 let mut ranges = Vec::new();
-                let _ = self
+                let res = self
                     .inner
                     .resolve_gpu_physical_ranges(gpu_va, len_bl, &mut ranges);
                 if !ranges.is_empty() {
                     self.prepare_write_phys(&ranges, src.len())?;
                 }
-            }
-            if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
-                s.inline_write_gen = s.inline_write_gen.wrapping_add(1).max(1);
+                if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
+                    if res.is_ok() && !ranges.is_empty() && ranges.len() <= 32 {
+                        for &(pa, l) in &ranges {
+                            s.note_inline_write_phys_range(pa, l);
+                        }
+                    } else {
+                        s.note_inline_write_bulk();
+                    }
+                }
             }
         }
         let _data_op = viberden_gpu_vk::enter_data_op_seq(self.current_write_op);
@@ -10421,6 +10459,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let mut stack_n = 0_usize;
         let mut heap_ranges: Option<Vec<(u64, u64)>> = None;
         let mut total_bytes = 0_usize;
+        let mut all_resolved = true;
         for &(va, src) in writes {
             if src.is_empty() {
                 continue;
@@ -10428,7 +10467,13 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             total_bytes = total_bytes.saturating_add(src.len());
             let len_bl = ByteLen::new(src.len() as u64);
             if let Some(ref mut vec) = heap_ranges {
-                let _ = self.inner.resolve_gpu_physical_ranges(va, len_bl, vec);
+                if self
+                    .inner
+                    .resolve_gpu_physical_ranges(va, len_bl, vec)
+                    .is_err()
+                {
+                    all_resolved = false;
+                }
             } else if stack_n < stack_ranges.len()
                 && let Some(pa) = self.inner.resolve_single_span_phys(va, len_bl)
                 && let Some(slot) = stack_ranges.get_mut(stack_n)
@@ -10438,7 +10483,13 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             } else {
                 let mut vec = Vec::with_capacity(writes.len());
                 vec.extend_from_slice(stack_ranges.get(..stack_n).unwrap_or(&[]));
-                let _ = self.inner.resolve_gpu_physical_ranges(va, len_bl, &mut vec);
+                if self
+                    .inner
+                    .resolve_gpu_physical_ranges(va, len_bl, &mut vec)
+                    .is_err()
+                {
+                    all_resolved = false;
+                }
                 heap_ranges = Some(vec);
             }
         }
@@ -10448,7 +10499,13 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 .unwrap_or_else(|| stack_ranges.get(..stack_n).unwrap_or(&[]));
             self.prepare_write_phys(slice, total_bytes)?;
             if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
-                s.inline_write_gen = s.inline_write_gen.wrapping_add(1).max(1);
+                if all_resolved && !slice.is_empty() && slice.len() <= 64 {
+                    for &(pa, l) in slice {
+                        s.note_inline_write_phys_range(pa, l);
+                    }
+                } else {
+                    s.note_inline_write_bulk();
+                }
             }
         }
         let _data_op = viberden_gpu_vk::enter_data_op_seq(self.current_write_op);
@@ -10463,9 +10520,6 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         if writes.is_empty() {
             return Ok(Some(0));
         }
-        if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
-            s.inline_write_gen = s.inline_write_gen.wrapping_add(1).max(1);
-        }
         if self.inner.guards.len() == 1 && writes.len() <= out_written_phys.len() {
             let fast = match writes.len() {
                 1..=4 => self.write_inline_cbuf_batch_fast::<4>(writes, out_written_phys)?,
@@ -10474,8 +10528,18 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 _ => None,
             };
             if let Some(written) = fast {
+                if written > 0
+                    && let Ok(mut s) = self.inner.scratch.try_borrow_mut()
+                {
+                    for &(pa, slice) in out_written_phys.get(..written).unwrap_or(&[]) {
+                        s.note_inline_write_phys_range(pa, slice.len() as u64);
+                    }
+                }
                 return Ok(Some(written));
             }
+        }
+        if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
+            s.note_inline_write_bulk();
         }
         if writes
             .iter()
@@ -10750,7 +10814,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             && land_handle.is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice));
 
         let mut scratch = self.inner.scratch.try_borrow_mut().ok();
-        let cur_inl = scratch.as_ref().map_or(0, |s| s.inline_write_gen);
+        let bulk_gen = scratch.as_ref().map_or(0, |s| s.inline_bulk_gen);
         for (opt_f, dst) in found.iter().zip(out.iter_mut()) {
             let Some(f) = opt_f else {
                 *dst = ConstantsAheadCheck::Unchecked;
@@ -10785,14 +10849,24 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 *dst = ConstantsAheadCheck::Clean;
                 continue;
             }
-            let slot_idx = (f.id as usize) & 63;
-            if let Some(ep) = cur_ep
-                && cur_inl != 0
+            let p0 = f.phys >> 12;
+            let end_byte = f.phys.saturating_add(len.saturating_sub(1));
+            let p1 = end_byte >> 12;
+            let can_cache = len > 0
+                && bulk_gen != 0
+                && p1 <= p0.saturating_add(1)
+                && (f.phys >> 21) == (end_byte >> 21);
+            let slot_idx = ((f.id as usize) ^ ((f.phys as usize) >> 8)) & 255;
+            if can_cache
+                && let Some(ep) = cur_ep
                 && let Some(ref s) = scratch
-                && s.verified_equal_cbufs[slot_idx] == (f.id, f.phys, ep, cur_inl)
             {
-                *dst = ConstantsAheadCheck::EqualBytes;
-                continue;
+                let g0 = s.inline_page_gen[(p0 as usize) & 255];
+                let g1 = s.inline_page_gen[(p1 as usize) & 255];
+                if s.verified_equal_cbufs[slot_idx] == (f.id, f.phys, ep, g0, g1, bulk_gen) {
+                    *dst = ConstantsAheadCheck::EqualBytes;
+                    continue;
+                }
             }
             let bytes = usize::try_from(len)
                 .ok()
@@ -10800,13 +10874,15 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             if let (Some(p), Some(b)) = (primary, bytes) {
                 let begun = p.host().begun_write_epoch();
                 if p.bytes_equal_physical(GuestPAddr::new(f.phys), b).ok() == Some(true) {
-                    if let Some(ep) = cur_ep
-                        && cur_inl != 0
+                    if can_cache
+                        && let Some(ep) = cur_ep
                         && p.host().settled_write_epoch() == begun
                         && p.host().physical_region_non_inline_write_epoch(region) == Some(ep)
                         && let Some(ref mut s) = scratch
                     {
-                        s.verified_equal_cbufs[slot_idx] = (f.id, f.phys, ep, cur_inl);
+                        let g0 = s.inline_page_gen[(p0 as usize) & 255];
+                        let g1 = s.inline_page_gen[(p1 as usize) & 255];
+                        s.verified_equal_cbufs[slot_idx] = (f.id, f.phys, ep, g0, g1, bulk_gen);
                     }
                     *dst = ConstantsAheadCheck::EqualBytes;
                 } else {

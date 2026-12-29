@@ -840,9 +840,11 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         image_id: u64,
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
-        out_restamped: &mut Vec<(PageIndex, ContentEpoch)>,
+        out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
+        out_reg_transitions: &mut Vec<(usize, u64, u64)>,
     ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
         out_restamped.clear();
+        out_reg_transitions.clear();
         let all_aligned = phys_ranges
             .iter()
             .all(|&(pa, len)| len > 0 && pa.is_multiple_of(0x1000) && len.is_multiple_of(0x1000));

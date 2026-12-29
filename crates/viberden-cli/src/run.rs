@@ -4610,9 +4610,11 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         image_id: u64,
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
-        out_restamped: &mut Vec<(PageIndex, ContentEpoch)>,
+        out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
+        out_reg_transitions: &mut Vec<(usize, u64, u64)>,
     ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
         out_restamped.clear();
+        out_reg_transitions.clear();
         if phys_ranges.is_empty() {
             return Ok(None);
         }
@@ -4650,6 +4652,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                             fence_seq,
                             work_seq,
                             out_restamped,
+                            out_reg_transitions,
                         )
                         .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
                     armed_triple = Some(triple);
@@ -4681,6 +4684,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                         fence_seq,
                         work_seq,
                         out_restamped,
+                        out_reg_transitions,
                     )
                     .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
                 armed_triple = Some(triple);
@@ -5482,7 +5486,8 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         image_id: u64,
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
-        out_restamped: &mut Vec<(PageIndex, ContentEpoch)>,
+        out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
+        out_reg_transitions: &mut Vec<(usize, u64, u64)>,
     ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
         self.inner
             .mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
@@ -5490,6 +5495,7 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
                 phys_ranges,
                 work_seq,
                 out_restamped,
+                out_reg_transitions,
             )
     }
 
@@ -10054,7 +10060,8 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
         image_id: u64,
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
-        out_restamped: &mut Vec<(PageIndex, ContentEpoch)>,
+        out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
+        out_reg_transitions: &mut Vec<(usize, u64, u64)>,
     ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
         self.inner
             .mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
@@ -10062,6 +10069,7 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
                 phys_ranges,
                 work_seq,
                 out_restamped,
+                out_reg_transitions,
             )
     }
 
@@ -11617,7 +11625,8 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         image_id: u64,
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
-        out_restamped: &mut Vec<(PageIndex, ContentEpoch)>,
+        out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
+        out_reg_transitions: &mut Vec<(usize, u64, u64)>,
     ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
         self.inner
             .mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
@@ -11625,6 +11634,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 phys_ranges,
                 work_seq,
                 out_restamped,
+                out_reg_transitions,
             )
     }
 

@@ -375,13 +375,18 @@ impl DataStage {
         // the GPU had not written there.
         self.ssbo_content_cache
             .sync_armed_epoch_from_regions_before_self_mark(entry_base, content_id, bus);
-        let mut restamped_beside: Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)> =
-            Vec::new();
+        let mut restamped_beside: Vec<(
+            viberden_types::PageIndex,
+            viberden_types::ContentEpoch,
+            viberden_types::ContentEpoch,
+        )> = Vec::new();
+        let mut reg_transitions: Vec<(usize, u64, u64)> = Vec::new();
         let armed_triple = bus.mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
             ssbo_producer_id(content_id),
             &added.new_phys,
             write_seq,
             &mut restamped_beside,
+            &mut reg_transitions,
         )?;
         let mut final_meta_rev = published_meta_rev;
         if let Some((pre_armed, post_armed, partial_preserved)) = armed_triple
@@ -393,6 +398,7 @@ impl DataStage {
                 post_armed,
                 partial_preserved,
                 &restamped_beside,
+                &reg_transitions,
                 bus,
             )
             && let Some(updated_meta) = self
@@ -507,12 +513,15 @@ impl DataStage {
             let mut restamped_beside: Vec<(
                 viberden_types::PageIndex,
                 viberden_types::ContentEpoch,
+                viberden_types::ContentEpoch,
             )> = Vec::new();
+            let mut reg_transitions: Vec<(usize, u64, u64)> = Vec::new();
             let armed_triple = bus.mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
                 producer,
                 new,
                 write_seq,
                 &mut restamped_beside,
+                &mut reg_transitions,
             )?;
             if let Some((pre_armed, post_armed, partial_preserved)) = armed_triple
                 && self.ssbo_content_cache.note_self_producer_marked_with_beside(
@@ -523,6 +532,7 @@ impl DataStage {
                     post_armed,
                     partial_preserved,
                     &restamped_beside,
+                    &reg_transitions,
                     bus,
                 )
                 && let Some(updated_meta) = self

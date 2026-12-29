@@ -315,6 +315,46 @@ impl ArmedRegionEpochs {
         }
     }
 
+    /// Advances each tracked region in `transitions` `(reg, pre_ep, post_ep)` whose saved epoch
+    /// equals `pre_ep` directly to `post_ep`. Returns `(any_changed, all_matched)`: `all_matched`
+    /// is `true` iff `self` is non-empty and every tracked region appearing in `transitions`
+    /// matched `pre_ep`.
+    pub(super) fn advance_exact_transitions(&mut self, transitions: &[(usize, u64, u64)]) -> (bool, bool) {
+        match &mut self.0 {
+            RegionEpochs::None => (false, false),
+            RegionEpochs::One(reg, ep) => {
+                for &(t_reg, pre_ep, post_ep) in transitions {
+                    if t_reg == *reg {
+                        if *ep == pre_ep {
+                            let changed = *ep != post_ep;
+                            *ep = post_ep;
+                            return (changed, true);
+                        }
+                        return (false, false);
+                    }
+                }
+                (false, true)
+            }
+            RegionEpochs::Many(pairs) => {
+                let mut any_changed = false;
+                let mut all_matched = true;
+                for &(t_reg, pre_ep, post_ep) in transitions {
+                    if let Some((_, ep)) = pairs.iter_mut().find(|(r, _)| *r == t_reg) {
+                        if *ep == pre_ep {
+                            if *ep != post_ep {
+                                *ep = post_ep;
+                                any_changed = true;
+                            }
+                        } else {
+                            all_matched = false;
+                        }
+                    }
+                }
+                (any_changed, all_matched)
+            }
+        }
+    }
+
     pub(super) fn expire_regions(&mut self, regions: &[usize]) {
         match &mut self.0 {
             RegionEpochs::None => {}

@@ -2765,22 +2765,26 @@ impl<T, L> HostMemory<T, L> {
             work_seq,
             true,
             None,
+            None,
         )?;
         Ok((pre, post))
     }
 
     /// Like [`Self::mark_image_producer_physical_ranges_with_armed_epochs`], also preserving
-    /// `stamped_beside_producer` on eligible partial boundary pages so the caller's own resident
-    /// SSBO window can advance `armed_invalidation_epoch` on non-4 KiB-aligned writes.
+    /// `stamped_beside_producer` on eligible partial boundary pages and returning per-page
+    /// `(page, prev_epoch, new_epoch)` and per-region `(region, pre_reg_ep, post_reg_ep)`
+    /// transitions captured atomically under `SessionCoherenceGate`.
     pub fn mark_image_producer_physical_ranges_preserving_beside(
         &self,
         image_handle: ImageHandle,
         ranges: &[(GuestPAddr, ByteLen)],
         fence_seq: GpuFenceSeq,
         work_seq: WorkSeq,
-        out_restamped: &mut Vec<(PageIndex, ContentEpoch)>,
+        out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
+        out_reg_transitions: &mut Vec<(usize, u64, u64)>,
     ) -> Result<(u64, u64, bool), HostMemoryError> {
         out_restamped.clear();
+        out_reg_transitions.clear();
         self.mark_image_producer_physical_ranges_inner_ex(
             image_handle,
             ranges,
@@ -2788,6 +2792,7 @@ impl<T, L> HostMemory<T, L> {
             work_seq,
             true,
             Some(out_restamped),
+            Some(out_reg_transitions),
         )
     }
 
@@ -2826,6 +2831,7 @@ impl<T, L> HostMemory<T, L> {
             work_seq,
             bump_epochs_if_unchanged,
             None,
+            None,
         )?;
         Ok((pre, post))
     }
@@ -2834,6 +2840,10 @@ impl<T, L> HostMemory<T, L> {
         clippy::too_many_lines,
         reason = "single ordered gate-locked producer mark with optional partial-page beside restamping"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carrying optional restamped-page and per-region epoch outputs"
+    )]
     fn mark_image_producer_physical_ranges_inner_ex(
         &self,
         image_handle: ImageHandle,
@@ -2841,7 +2851,8 @@ impl<T, L> HostMemory<T, L> {
         fence_seq: GpuFenceSeq,
         work_seq: WorkSeq,
         bump_epochs_if_unchanged: bool,
-        preserve_beside_out: Option<&mut Vec<(PageIndex, ContentEpoch)>>,
+        preserve_beside_out: Option<&mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>>,
+        mut reg_transitions_out: Option<&mut Vec<(usize, u64, u64)>>,
     ) -> Result<(u64, u64, bool), HostMemoryError> {
         let Some(_admission) = self.admission.try_enter() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
@@ -2912,13 +2923,39 @@ impl<T, L> HostMemory<T, L> {
 
         let mut state = self.lock_gate()?;
         let pre_armed = self.armed_invalidation_epoch.load(Ordering::Acquire);
+        if let Some(regs_out) = reg_transitions_out.as_deref_mut() {
+            regs_out.clear();
+            let reg_count = self.region_armed_invalidation_epochs.len();
+            if reg_count > 0 {
+                let max_reg = reg_count.saturating_sub(1);
+                for &(start, end) in merged {
+                    if end <= start {
+                        continue;
+                    }
+                    let r0 = usize::try_from(start >> REGION_WRITE_EPOCH_SHIFT).unwrap_or(max_reg);
+                    let r1 = usize::try_from(end.saturating_sub(1) >> REGION_WRITE_EPOCH_SHIFT)
+                        .unwrap_or(max_reg)
+                        .min(max_reg);
+                    for r in r0..=r1 {
+                        if !regs_out.iter().any(|&(existing, _, _)| existing == r)
+                            && let Some(slot) = self.region_armed_invalidation_epochs.get(r)
+                        {
+                            let pre_r = slot.load(Ordering::Acquire);
+                            regs_out.push((r, pre_r, pre_r));
+                        }
+                    }
+                }
+            }
+        }
         let owner = ProducerOwner::Image(image_handle);
-        let mut eligible_partials: Vec<PageIndex> = Vec::new();
+        let mut eligible_partials: Vec<(PageIndex, ContentEpoch)> = Vec::new();
         if preserve_beside_out.is_some() && !partial_pages.is_empty() {
             eligible_partials.reserve(partial_pages.len());
             for &p in &partial_pages {
                 if state.ledger.is_page_eligible_for_self_beside(owner, p) {
-                    eligible_partials.push(p);
+                    let pre_ep =
+                        ContentEpoch::new(state.ledger.packed_page_stamp(p) & PAGE_STAMP_EPOCH_MASK);
+                    eligible_partials.push((p, pre_ep));
                 }
             }
         }
@@ -2960,9 +2997,12 @@ impl<T, L> HostMemory<T, L> {
             && let Some(out) = preserve_beside_out
         {
             out.reserve(eligible_partials.len());
-            for &p in &eligible_partials {
-                if let Some(ep) = state.ledger.restamp_sole_producer_beside_page(owner, p)? {
-                    out.push((p, ep));
+            for &(p, pre_ep) in &eligible_partials {
+                if let Some((_, ep)) = state
+                    .ledger
+                    .restamp_sole_producer_beside_page_with_prev(owner, p)?
+                {
+                    out.push((p, pre_ep, ep));
                     any_restamped = true;
                 } else {
                     all_partial_ok = false;
@@ -3000,6 +3040,13 @@ impl<T, L> HostMemory<T, L> {
             }
             self.sync_armed_invalidation_epoch(&mut state.ledger);
             self.bump_all_write_epochs();
+        }
+        if let Some(regs_out) = reg_transitions_out.as_deref_mut() {
+            for (r, _, post_r) in regs_out.iter_mut() {
+                if let Some(slot) = self.region_armed_invalidation_epochs.get(*r) {
+                    *post_r = slot.load(Ordering::Acquire);
+                }
+            }
         }
         let post_armed = self.armed_invalidation_epoch.load(Ordering::Acquire);
         Ok((pre_armed, post_armed, all_partial_ok))

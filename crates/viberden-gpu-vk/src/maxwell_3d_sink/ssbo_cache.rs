@@ -2362,6 +2362,7 @@ impl SsboContentCache {
             post_armed,
             true,
             &[],
+            &[],
             bus,
         )
     }
@@ -2408,7 +2409,8 @@ impl SsboContentCache {
         pre_armed: u64,
         post_armed: u64,
         partial_preserved: bool,
-        restamped_beside: &[(PageIndex, ContentEpoch)],
+        restamped_beside: &[(PageIndex, ContentEpoch, ContentEpoch)],
+        reg_transitions: &[(usize, u64, u64)],
         bus: &dyn GpuMemoryBus,
     ) -> bool {
         const MAX_SELF_MARK_PAGES: usize = 4096;
@@ -2508,10 +2510,27 @@ impl SsboContentCache {
                 entry.forget_hot_page_regions();
                 entry.bump_meta_rev();
             }
-            let mut non_hot_partials_ok = partial_preserved;
+            // Apply per-page beside restamps unconditionally whenever `entry.page_stamps` matches
+            // `prev_ep` captured inside `lock_gate()`, proving zero intervening writes to that
+            // page even if an unrelated region bumped global `armed_invalidation_epoch`.
+            let mut stamps_updated = false;
+            let mut matched_restamped: Vec<PageIndex> = Vec::new();
+            for &(pg, prev_ep, new_ep) in restamped_beside {
+                if let Ok(idx) = entry.page_stamps.binary_search_by_key(&pg, |&(p, _)| p)
+                    && let Some(slot) = entry.page_stamps.get_mut(idx)
+                    && slot.1 == prev_ep
+                {
+                    if new_ep != prev_ep {
+                        slot.1 = new_ep;
+                        stamps_updated = true;
+                    }
+                    matched_restamped.push(pg);
+                }
+            }
+            let mut bad_regs: Vec<usize> = Vec::new();
+            let mut non_hot_partials_ok = true;
             let mut any_hot_partial = false;
             if !partial_boundary_pages.is_empty() {
-                let mut all_accounted = true;
                 for &pg in &partial_boundary_pages {
                     if let Ok(hidx) = entry.hot_pages.binary_search_by_key(&pg, |h| h.page) {
                         if let Some(hp) = entry.hot_pages.get_mut(hidx) {
@@ -2521,32 +2540,94 @@ impl SsboContentCache {
                             st.1 = ContentEpoch::ZERO;
                         }
                         any_hot_partial = true;
-                    } else if !partial_preserved && !restamped_beside.iter().any(|&(rp, _)| rp == pg)
+                    } else if matched_restamped.contains(&pg) {
+                        // Exact per-page stamp matched `prev_ep` and updated to `new_ep`.
+                    } else if partial_preserved
+                        && reg_transitions.is_empty()
+                        && entry.armed_invalidation_epoch == Some(pre_armed)
                     {
-                        all_accounted = false;
+                        // Legacy/fallback path without per-region transitions.
+                    } else {
+                        non_hot_partials_ok = false;
+                        if let Ok(reg) = usize::try_from(
+                            (pg.get() << 12) >> viberden_types::REGION_WRITE_EPOCH_SHIFT,
+                        ) && !bad_regs.contains(&reg)
+                        {
+                            bad_regs.push(reg);
+                        }
                     }
-                }
-                if !partial_preserved {
-                    non_hot_partials_ok = all_accounted;
                 }
             }
             if any_hot_partial {
                 entry.hot_checked_submit_seq = 0;
                 entry.last_validated_fast = (0, None, None, None, None, 0, 0);
             }
-            if capped || !non_hot_partials_ok {
+            if capped {
                 if !non_hot_partials_ok {
                     SSBO_SELF_MARK_FAIL_PART.fetch_add(1, Ordering::Relaxed);
                 }
-                (removed_any_hot, removed_any_hot)
-            } else if entry.armed_invalidation_epoch == Some(pre_armed) {
-                for &(pg, new_ep) in restamped_beside {
-                    if let Ok(idx) = entry.page_stamps.binary_search_by_key(&pg, |&(p, _)| p)
-                        && let Some(slot) = entry.page_stamps.get_mut(idx)
-                    {
-                        *slot = (pg, new_ep);
+                if stamps_updated {
+                    if !removed_any_hot {
+                        entry.bump_meta_header_rev();
                     }
+                    self.bump_refresh_gen();
                 }
+                (removed_any_hot || stamps_updated, removed_any_hot)
+            } else if !reg_transitions.is_empty() {
+                let (regs_updated, all_regs_matched) = if bad_regs.is_empty() {
+                    entry.region_epochs.advance_exact_transitions(reg_transitions)
+                } else {
+                    let clean: Vec<(usize, u64, u64)> = reg_transitions
+                        .iter()
+                        .copied()
+                        .filter(|&(r, _, _)| !bad_regs.contains(&r))
+                        .collect();
+                    let (upd, _) = entry.region_epochs.advance_exact_transitions(&clean);
+                    (upd, false)
+                };
+                let prev_armed_ep = entry.armed_invalidation_epoch;
+                if bad_regs.is_empty()
+                    && all_regs_matched
+                    && entry.armed_invalidation_epoch == Some(pre_armed)
+                {
+                    let cur_armed = bus.armed_invalidation_epoch();
+                    let cur_begun = bus.begun_armed_invalidation_epoch();
+                    if cur_armed == Some(post_armed) && cur_begun == Some(post_armed) {
+                        entry.armed_invalidation_epoch = Some(post_armed);
+                    } else {
+                        // Keep cleanly-advanced `entry.region_epochs`; only clear global fast epoch.
+                        entry.armed_invalidation_epoch = None;
+                    }
+                } else if entry.armed_invalidation_epoch.is_some() {
+                    entry.armed_invalidation_epoch = None;
+                }
+                if !non_hot_partials_ok {
+                    SSBO_SELF_MARK_FAIL_PART.fetch_add(1, Ordering::Relaxed);
+                } else if all_regs_matched {
+                    SSBO_SELF_MARK_OK.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    SSBO_SELF_MARK_FAIL_PRE.fetch_add(1, Ordering::Relaxed);
+                }
+                let changed = stamps_updated
+                    || regs_updated
+                    || entry.armed_invalidation_epoch != prev_armed_ep;
+                if changed {
+                    if !removed_any_hot {
+                        entry.bump_meta_header_rev();
+                    }
+                    self.bump_refresh_gen();
+                }
+                (changed || removed_any_hot, removed_any_hot)
+            } else if !non_hot_partials_ok {
+                SSBO_SELF_MARK_FAIL_PART.fetch_add(1, Ordering::Relaxed);
+                if stamps_updated {
+                    if !removed_any_hot {
+                        entry.bump_meta_header_rev();
+                    }
+                    self.bump_refresh_gen();
+                }
+                (removed_any_hot || stamps_updated, removed_any_hot)
+            } else if entry.armed_invalidation_epoch == Some(pre_armed) {
                 let prev = entry.armed_invalidation_epoch;
                 let updated = entry.region_epochs.update_regions(bus, &affected_regs);
                 let cur_armed = bus.armed_invalidation_epoch();
@@ -2566,10 +2647,16 @@ impl SsboContentCache {
                     SSBO_SELF_MARK_OK.fetch_add(1, Ordering::Relaxed);
                 }
                 self.bump_refresh_gen();
-                (epoch_changed || removed_any_hot, removed_any_hot)
+                (epoch_changed || stamps_updated || removed_any_hot, removed_any_hot)
             } else {
                 SSBO_SELF_MARK_FAIL_PRE.fetch_add(1, Ordering::Relaxed);
-                (removed_any_hot, removed_any_hot)
+                if stamps_updated {
+                    if !removed_any_hot {
+                        entry.bump_meta_header_rev();
+                    }
+                    self.bump_refresh_gen();
+                }
+                (removed_any_hot || stamps_updated, removed_any_hot)
             }
         };
         if removed_any_hot {

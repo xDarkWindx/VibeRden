@@ -2652,17 +2652,14 @@ impl PageLedger {
         rec.protection_state == PageProtectionState::Armed || self.is_stamped_beside(page)
     }
 
-    /// Re-stamps `page` in `stamped_beside_producer` when `owner` is its sole active producer.
-    ///
-    /// If `page` is already stamped beside `owner`, returns its existing `ContentEpoch` without
-    /// advancing the clock. Otherwise advances `ContentEpoch` (invalidating any other reader's
-    /// older stamp on `page`), ensures a watch refcount is active so `page` settles back to
-    /// `Armed` on landing, and inserts `page` into `stamped_beside_producer`.
-    pub fn restamp_sole_producer_beside_page(
+    /// Like [`Self::restamp_sole_producer_beside_page`], returning `(prev_epoch, new_epoch)` so
+    /// callers can prove no intervening write touched `page` even if an unrelated region bumped
+    /// the global `armed_invalidation_epoch`.
+    pub fn restamp_sole_producer_beside_page_with_prev(
         &mut self,
         owner: ProducerOwner,
         page: PageIndex,
-    ) -> Result<Option<ContentEpoch>, PageLedgerError> {
+    ) -> Result<Option<(ContentEpoch, ContentEpoch)>, PageLedgerError> {
         let owners = self.page_producers.of(page);
         if owners.len() != 1 || owners.first().copied() != Some(owner) {
             return Ok(None);
@@ -2671,8 +2668,9 @@ impl PageLedger {
         if !rec_snap.protection_state.is_producer_or_landing() {
             return Ok(None);
         }
+        let prev_epoch = rec_snap.content_epoch;
         if self.is_stamped_beside(page) {
-            return Ok(Some(rec_snap.content_epoch));
+            return Ok(Some((prev_epoch, prev_epoch)));
         }
         let need_watch = !rec_snap.has_any_watch();
         let watch_owner = if need_watch {
@@ -2700,7 +2698,23 @@ impl PageLedger {
         }
         self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
         self.insert_stamped_beside(page);
-        Ok(Some(epoch))
+        Ok(Some((prev_epoch, epoch)))
+    }
+
+    /// Re-stamps `page` in `stamped_beside_producer` when `owner` is its sole active producer.
+    ///
+    /// If `page` is already stamped beside `owner`, returns its existing `ContentEpoch` without
+    /// advancing the clock. Otherwise advances `ContentEpoch` (invalidating any other reader's
+    /// older stamp on `page`), ensures a watch refcount is active so `page` settles back to
+    /// `Armed` on landing, and inserts `page` into `stamped_beside_producer`.
+    pub fn restamp_sole_producer_beside_page(
+        &mut self,
+        owner: ProducerOwner,
+        page: PageIndex,
+    ) -> Result<Option<ContentEpoch>, PageLedgerError> {
+        Ok(self
+            .restamp_sole_producer_beside_page_with_prev(owner, page)?
+            .map(|(_, ep)| ep))
     }
 
     /// Marks `[paddr, paddr + len)` as a GPU producer for `owner` without allocating per-page

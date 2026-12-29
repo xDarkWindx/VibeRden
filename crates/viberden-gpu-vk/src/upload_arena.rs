@@ -106,6 +106,7 @@ impl UboRingBuffer {
         }
         if self.buffer.is_none() {
             let usage = vk::BufferUsageFlags::UNIFORM_BUFFER
+                .bitor(vk::BufferUsageFlags::STORAGE_BUFFER)
                 .bitor(vk::BufferUsageFlags::TRANSFER_SRC);
             let memory = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
             self.buffer = VkBufferEntry::create(ctx, self.size_bytes, usage, memory, false).ok();

@@ -43,6 +43,7 @@ use crate::backend::spirv::ops::{
     DEC_NON_WRITABLE, DEC_PER_PRIMITIVE_EXT, EXEC_MODE_OUTPUT_LINES_EXT,
     EXEC_MODE_OUTPUT_PRIMITIVES_EXT, EXEC_MODE_OUTPUT_TRIANGLES_EXT, OP_ARRAY_LENGTH,
     OP_BITWISE_AND, OP_ISUB, OP_SAMPLED_IMAGE, OP_SHIFT_RIGHT_LOGICAL, STORAGE_PUSH_CONSTANT,
+    STORAGE_STORAGE_BUFFER,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3, SPIRV_VERSION_1_4};
@@ -155,7 +156,7 @@ pub(super) struct SpirvBuilder<'a> {
     push_constant_block: Option<(u32, u32)>,
     pub(super) split_output_generics: BTreeMap<u8, [SplitOutputSlot; 4]>,
     pub(super) interface_order: Vec<u32>,
-    pub(super) cbuf_vars: BTreeMap<u32, (u32, u32)>,
+    pub(super) cbuf_vars: BTreeMap<u32, (u32, u32, u32)>,
     pub(super) tex2d_vars: BTreeMap<(Option<u32>, u32), (u32, TexTarget, u32)>,
     /// Bindless heap image arrays by heap binding, and the heap sampler array.
     pub(super) heap_image_vars: BTreeMap<u32, u32>,
@@ -1826,6 +1827,19 @@ impl<'a> SpirvBuilder<'a> {
             &[var_id, DEC_BINDING, descriptor_binding],
         );
 
+        let as_ssbo = guest_slot < 32 && (self.config.cbuf_as_ssbo_mask & (1u32 << guest_slot)) != 0;
+        let storage_class = if as_ssbo {
+            STORAGE_STORAGE_BUFFER
+        } else {
+            STORAGE_UNIFORM
+        };
+        if as_ssbo {
+            push_op(
+                &mut self.annotations,
+                OP_DECORATE,
+                &[var_id, DEC_NON_WRITABLE],
+            );
+        }
         push_op(
             &mut self.types_consts_vars,
             OP_TYPE_ARRAY,
@@ -1839,14 +1853,23 @@ impl<'a> SpirvBuilder<'a> {
         push_op(
             &mut self.types_consts_vars,
             OP_TYPE_POINTER,
-            &[ptr_ty, STORAGE_UNIFORM, struct_ty],
+            &[ptr_ty, storage_class, struct_ty],
         );
         push_op(
             &mut self.types_consts_vars,
             OP_VARIABLE,
-            &[ptr_ty, var_id, STORAGE_UNIFORM],
+            &[ptr_ty, var_id, storage_class],
         );
-        self.cbuf_vars.insert(guest_slot, (var_id, vec4_count));
+        let ptr_u32_ty = if as_ssbo {
+            self.intern_type(SpvTypeKey::Pointer {
+                storage: STORAGE_STORAGE_BUFFER,
+                pointee: self.ty_u32,
+            })
+        } else {
+            self.ty_ptr_uniform_u32
+        };
+        self.cbuf_vars
+            .insert(guest_slot, (var_id, vec4_count, ptr_u32_ty));
     }
 
     /// Emits a pointer to the [`DRAW_INSTANCE_OFFSET_PUSH_CONSTANT`] member. The block is declared on
@@ -2344,7 +2367,7 @@ fn emit_block_inst(
             binding,
             byte_offset,
         } => {
-            let (var_id, _) =
+            let (var_id, _, ptr_u32_ty) =
                 b.cbuf_vars
                     .get(&binding)
                     .copied()
@@ -2361,7 +2384,7 @@ fn emit_block_inst(
                 &mut b.body,
                 OP_ACCESS_CHAIN,
                 &[
-                    b.ty_ptr_uniform_u32,
+                    ptr_u32_ty,
                     ptr_id,
                     var_id,
                     zero_id,

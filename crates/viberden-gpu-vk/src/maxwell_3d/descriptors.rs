@@ -154,6 +154,9 @@ pub(crate) struct CbufBindingSpec {
     /// not all that is declared: past its range the host reads zero, as the hardware does past the
     /// size the guest bound.
     pub(crate) whole_buffer: bool,
+    /// Emitted in SPIR-V as `StorageClass::StorageBuffer` (`NonWritable`) so pipelines exceeding
+    /// `maxDescriptorSetUniformBuffersDynamic` stay dynamic via `STORAGE_BUFFER_DYNAMIC`.
+    pub(crate) as_storage_buffer: bool,
 }
 
 impl CbufBindingSpec {
@@ -239,6 +242,7 @@ pub(super) fn merge_cbuf_bindings_stages(
                 stage_flags,
                 min_bytes: cbuf_min_bytes(c.max_byte_offset),
                 whole_buffer: c.reads_whole_buffer(),
+                as_storage_buffer: false,
             };
             if merged.insert(c.descriptor_binding, spec).is_some() {
                 return Err(E::RecorderStateViolation(
@@ -389,6 +393,16 @@ impl PipelineLayoutCache {
     }
 }
 
+#[inline]
+const fn cbuf_desc_type(use_dynamic_ubos: bool, as_storage_buffer: bool) -> vk::DescriptorType {
+    match (use_dynamic_ubos, as_storage_buffer) {
+        (true, false) => vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+        (true, true) => vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+        (false, false) => vk::DescriptorType::UNIFORM_BUFFER,
+        (false, true) => vk::DescriptorType::STORAGE_BUFFER,
+    }
+}
+
 fn build_set0_layout_bindings(
     cbuf_bindings: &[CbufBindingSpec],
     use_dynamic_ubos: bool,
@@ -473,8 +487,11 @@ fn build_set0_layout_bindings(
         .entries
         .iter()
         .map(|entry| {
-            let desc_ty = if use_dynamic_ubos && entry.class == BindingClass::Ubo {
-                vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+            let desc_ty = if entry.class == BindingClass::Ubo {
+                let as_ssbo = cbuf_bindings
+                    .iter()
+                    .any(|s| s.descriptor_binding == entry.binding && s.as_storage_buffer);
+                cbuf_desc_type(use_dynamic_ubos, as_ssbo)
             } else if entry.class == BindingClass::CombinedImageSampler
                 && tex2d_bindings
                     .iter()
@@ -1220,6 +1237,9 @@ pub(super) fn create_persistent_descriptor_pool(dev: &ash::Device) -> Res<vk::De
             .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
             .descriptor_count(131_072),
         vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
+            .descriptor_count(65_536),
+        vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(65_536),
         vk::DescriptorPoolSize::default()
@@ -1246,6 +1266,9 @@ pub(super) fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::Desc
             .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
             .descriptor_count(32_768),
         vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
+            .descriptor_count(16_384),
+        vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(16_384),
         vk::DescriptorPoolSize::default()
@@ -1269,7 +1292,7 @@ pub(super) fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::Desc
         .map_err(|e| vk_err("vkCreateDescriptorPool", e))
 }
 
-pub(super) const MAX_DYNAMIC_UBOS: usize = 16;
+pub(super) const MAX_DYNAMIC_UBOS: usize = 32;
 /// Marks content ids handed out to textures without a guest key.
 pub(super) const UNKEYED_ID_BIT: u64 = 1_u64 << 63;
 pub(super) const MAX_POOLED_BUFFERS: usize = 8;
@@ -1548,6 +1571,82 @@ static DESC_NP_SHAPE_TEXEL: AtomicU64 = AtomicU64::new(0);
 static DESC_NP_SHAPE_BUFS: AtomicU64 = AtomicU64::new(0);
 static DESC_NP_SHAPE_IMGS: AtomicU64 = AtomicU64::new(0);
 
+static DESC_PM_ROT: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_INV_SURF: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_INV_FB: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_INV_MC: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_INV_TEX: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_INV_GONE: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_COLD: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_TOMB: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_UBO: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_UBO_RG: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_SSBO: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_SSBO_OFF: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_IMG: AtomicU64 = AtomicU64::new(0);
+static DESC_PM_MULTI: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn record_pers_rotate() {
+    DESC_PM_ROT.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn record_pers_inv_surf(n: usize) {
+    if n > 0 {
+        DESC_PM_INV_SURF.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(super) fn record_pers_inv_fb(n: usize) {
+    if n > 0 {
+        DESC_PM_INV_FB.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(super) fn record_pers_inv_mc(n: usize) {
+    if n > 0 {
+        DESC_PM_INV_MC.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(super) fn record_pers_inv_tex(n: usize) {
+    if n > 0 {
+        DESC_PM_INV_TEX.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(super) fn record_pers_inv_gone(n: usize) {
+    if n > 0 {
+        DESC_PM_INV_GONE.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// Returns persistent descriptor-cache rotation, invalidation, and miss-cause counters.
+#[must_use]
+pub fn global_desc_pm_diag() -> [u64; 14] {
+    [
+        DESC_PM_ROT.load(Ordering::Relaxed),
+        DESC_PM_INV_SURF.load(Ordering::Relaxed),
+        DESC_PM_INV_FB.load(Ordering::Relaxed),
+        DESC_PM_INV_MC.load(Ordering::Relaxed),
+        DESC_PM_INV_TEX.load(Ordering::Relaxed),
+        DESC_PM_INV_GONE.load(Ordering::Relaxed),
+        DESC_PM_COLD.load(Ordering::Relaxed),
+        DESC_PM_TOMB.load(Ordering::Relaxed),
+        DESC_PM_UBO.load(Ordering::Relaxed),
+        DESC_PM_UBO_RG.load(Ordering::Relaxed),
+        DESC_PM_SSBO.load(Ordering::Relaxed),
+        DESC_PM_SSBO_OFF.load(Ordering::Relaxed),
+        DESC_PM_IMG.load(Ordering::Relaxed),
+        DESC_PM_MULTI.load(Ordering::Relaxed),
+    ]
+}
+
 /// Returns global set 0 descriptor-set cache hit/miss and non-persistent reason counters.
 #[must_use]
 pub fn global_desc_diag() -> [u64; 13] {
@@ -1605,6 +1704,9 @@ pub(super) struct DescSetCache {
     /// Reverse index from raw Vulkan handle to slab indices referencing it for O(1) selective
     /// tombstoning without wiping unrelated live descriptor sets.
     handle_to_entries: FxHashMap<u64, Vec<u32>>,
+    /// Most recently inserted slab index per `set_layout_raw` (updated on insert only; used for
+    /// zero-hit-cost persistent miss diagnostics).
+    last_by_layout: FxHashMap<u64, u32>,
 }
 
 impl DescSetCache {
@@ -1616,6 +1718,7 @@ impl DescSetCache {
         self.last_idx = None;
         self.referenced_handles.clear();
         self.handle_to_entries.clear();
+        self.last_by_layout.clear();
     }
 
     #[inline]
@@ -1850,7 +1953,122 @@ impl DescSetCache {
             img_len,
             next: prev_head,
         });
+        self.last_by_layout
+            .insert(vk::Handle::as_raw(set_layout), idx_u32);
         self.last_idx = Some(idx);
+    }
+
+    /// Attributes a persistent cache miss against the last inserted entry with the same layout.
+    fn record_pers_miss_reason(
+        &self,
+        set_layout: vk::DescriptorSetLayout,
+        buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+        ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+        image_infos: &[(u32, vk::DescriptorImageInfo)],
+        storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+    ) {
+        let layout_raw = vk::Handle::as_raw(set_layout);
+        let Some(&prev_idx_u32) = self.last_by_layout.get(&layout_raw) else {
+            DESC_PM_COLD.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Some(entry) = self.slab.get(prev_idx_u32 as usize) else {
+            DESC_PM_COLD.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let ubo_len = buffer_infos.len();
+        let ssbo_len = ssbo_infos.len();
+        let total_bufs = ubo_len.saturating_add(ssbo_len);
+        let tex_len = image_infos.len();
+        let total_imgs = tex_len.saturating_add(storage_img_infos.len());
+        if usize::from(entry.buf_len) != total_bufs || usize::from(entry.img_len) != total_imgs {
+            DESC_PM_MULTI.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let b0 = entry.buf_start as usize;
+        let i0 = entry.img_start as usize;
+        let mut ubo_diff = false;
+        let mut ubo_buf_same = true;
+        if let Some(ubo_slots) = self.buf_pool.get(b0..b0.saturating_add(ubo_len)) {
+            for (slot, info) in ubo_slots.iter().zip(buffer_infos.iter()) {
+                let key = buffer_key(info);
+                if *slot != key {
+                    ubo_diff = true;
+                    if slot.0 != key.0 || slot.1 != key.1 {
+                        ubo_buf_same = false;
+                    }
+                }
+            }
+        } else {
+            ubo_diff = true;
+            ubo_buf_same = false;
+        }
+        let mut ssbo_diff = false;
+        let mut ssbo_buf_same = true;
+        if let Some(ssbo_slots) = self
+            .buf_pool
+            .get(b0.saturating_add(ubo_len)..b0.saturating_add(total_bufs))
+        {
+            for (slot, info) in ssbo_slots.iter().zip(ssbo_infos.iter()) {
+                let key = buffer_key(info);
+                if *slot != key {
+                    ssbo_diff = true;
+                    if slot.0 != key.0 || slot.1 != key.1 {
+                        ssbo_buf_same = false;
+                    }
+                }
+            }
+        } else {
+            ssbo_diff = true;
+            ssbo_buf_same = false;
+        }
+        let mut img_diff = false;
+        if let Some(tex_slots) = self.img_pool.get(i0..i0.saturating_add(tex_len)) {
+            for (slot, info) in tex_slots.iter().zip(image_infos.iter()) {
+                if *slot != image_key(info) {
+                    img_diff = true;
+                }
+            }
+        } else {
+            img_diff = true;
+        }
+        if !img_diff && !storage_img_infos.is_empty() {
+            if let Some(simg_slots) = self
+                .img_pool
+                .get(i0.saturating_add(tex_len)..i0.saturating_add(total_imgs))
+            {
+                for (slot, info) in simg_slots.iter().zip(storage_img_infos.iter()) {
+                    if *slot != image_key(info) {
+                        img_diff = true;
+                    }
+                }
+            } else {
+                img_diff = true;
+            }
+        }
+        match (ubo_diff, ssbo_diff, img_diff) {
+            (false, false, false) => {
+                DESC_PM_TOMB.fetch_add(1, Ordering::Relaxed);
+            }
+            (true, false, false) => {
+                DESC_PM_UBO.fetch_add(1, Ordering::Relaxed);
+                if ubo_buf_same {
+                    DESC_PM_UBO_RG.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            (false, true, false) => {
+                DESC_PM_SSBO.fetch_add(1, Ordering::Relaxed);
+                if ssbo_buf_same {
+                    DESC_PM_SSBO_OFF.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            (false, false, true) => {
+                DESC_PM_IMG.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                DESC_PM_MULTI.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Like [`Self::insert_from_infos`], also recording all non-ring buffer, image-view, and
@@ -1969,6 +2187,7 @@ pub(super) fn prepare_descriptors(
     }
     let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
     let use_dynamic_ubos = pipe.use_dynamic_ubos;
+    let cbuf_align = ubo_offset_align.max(min_ssbo_offset_align);
     let mut dyn_offsets = [0u32; MAX_DYNAMIC_UBOS];
     let mut dyn_offset_count = 0u8;
     let mut all_ubos_persistent = use_dynamic_ubos || pipe.cbuf_bindings.is_empty();
@@ -1992,7 +2211,7 @@ pub(super) fn prepare_descriptors(
                 .get(..upload_usize)
                 .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
             if let Some((buf, off, pos_abs)) =
-                ring.stage_ubo(ctx, upload_slice, ubo_offset_align, *safe_end_abs)
+                ring.stage_ubo(ctx, upload_slice, cbuf_align, *safe_end_abs)
             {
                 if cbuf_id != 0
                     && let Some(cache) = uniform_keep_cache.as_deref_mut()
@@ -2010,8 +2229,8 @@ pub(super) fn prepare_descriptors(
             ctx,
             arena,
             upload_slice,
-            ubo_offset_align,
-            BufUse::UNIFORM_BUFFER,
+            cbuf_align,
+            BufUse::UNIFORM_BUFFER.bitor(BufUse::STORAGE_BUFFER),
             host_flags,
             transient,
         )
@@ -2038,7 +2257,7 @@ pub(super) fn prepare_descriptors(
             let src_buf = resident_ssbos
                 .buffer_by_content_id(ctx, cid, req_end, host_flags)?
                 .ok_or(E::RecorderStateViolation("missing_resident_3d_ubo"))?;
-            let direct_ok = buf_offset.is_multiple_of(ubo_offset_align)
+            let direct_ok = buf_offset.is_multiple_of(cbuf_align)
                 && (!use_dynamic_ubos || u32::try_from(buf_offset).is_ok());
             if direct_ok {
                 return Ok((src_buf, buf_offset, upload_u64));
@@ -2048,7 +2267,9 @@ pub(super) fn prepare_descriptors(
                 let dst = VkBufferEntry::create(
                     ctx,
                     upload_u64.max(16),
-                    BufUse::UNIFORM_BUFFER.bitor(BufUse::TRANSFER_DST),
+                    BufUse::UNIFORM_BUFFER
+                        .bitor(BufUse::STORAGE_BUFFER)
+                        .bitor(BufUse::TRANSFER_DST),
                     Mpf::DEVICE_LOCAL,
                     true,
                 )?;
@@ -2082,10 +2303,10 @@ pub(super) fn prepare_descriptors(
         )?;
         Ok((buf, offset, upload_u64))
     };
-    let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 8];
+    let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 24];
     let mut buf_heap: Vec<(u32, vk::DescriptorBufferInfo)>;
     let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] =
-        if in_binding_order && !has_resident_ubos && pipe.cbuf_bindings.len() <= 8 {
+        if in_binding_order && !has_resident_ubos && pipe.cbuf_bindings.len() <= 24 {
             // Inline fast path for the common case (no resident UBOs, already in binding order),
             // avoiding the multi-argument closure call per cbuf binding.
             for (binding_idx, (slot, spec)) in
@@ -2125,7 +2346,7 @@ pub(super) fn prepare_descriptors(
             buf_stack
                 .get(..pipe.cbuf_bindings.len())
                 .unwrap_or(&buf_stack)
-        } else if pipe.cbuf_bindings.len() <= 8 {
+        } else if pipe.cbuf_bindings.len() <= 24 {
             for (binding_idx, (slot, spec)) in
                 buf_stack.iter_mut().zip(&pipe.cbuf_bindings).enumerate()
             {
@@ -2317,6 +2538,13 @@ pub(super) fn prepare_descriptors(
             }
             Err(hash) => {
                 DESC_PERS_MISS.fetch_add(1, Ordering::Relaxed);
+                cache.record_pers_miss_reason(
+                    pipe.descriptor_set_layout,
+                    buffer_infos,
+                    ssbo_infos,
+                    image_infos,
+                    &storage_img_infos,
+                );
                 hash
             }
         };
@@ -2505,29 +2733,42 @@ fn allocate_and_write_set0_descriptor_set(
         (alloc_res == vk::Result::SUCCESS).then_some(set)
     };
 
-    let ubo_desc_type = if pipe.use_dynamic_ubos {
-        vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
-    } else {
-        vk::DescriptorType::UNIFORM_BUFFER
-    };
+    let ubo_desc_type = cbuf_desc_type(pipe.use_dynamic_ubos, false);
     let desc_set = if let Some(set) = reusable_set {
         set
     } else {
-        let mut pool_sizes = Vec::with_capacity(5);
+        let mut pool_sizes = Vec::with_capacity(6);
         let texel_buf_count = pipe
             .tex2d_bindings
             .iter()
             .filter(|s| s.is_texel_buffer)
             .count();
         let sampled_img_count = pipe.tex2d_bindings.len().saturating_sub(texel_buf_count);
+        let cbuf_ssbo_count = pipe
+            .cbuf_bindings
+            .iter()
+            .filter(|s| s.as_storage_buffer)
+            .count();
+        let cbuf_ubo_count = pipe.cbuf_bindings.len().saturating_sub(cbuf_ssbo_count);
+        let dyn_cbuf_ssbo_count = if pipe.use_dynamic_ubos {
+            cbuf_ssbo_count
+        } else {
+            0
+        };
+        let static_ssbo_count = pipe.ssbo_bindings.len().saturating_add(if pipe.use_dynamic_ubos {
+            0
+        } else {
+            cbuf_ssbo_count
+        });
         for (count, ty, err_tag) in [
+            (cbuf_ubo_count, ubo_desc_type, "cbuf_count_overflow"),
             (
-                pipe.cbuf_bindings.len(),
-                ubo_desc_type,
+                dyn_cbuf_ssbo_count,
+                vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
                 "cbuf_count_overflow",
             ),
             (
-                pipe.ssbo_bindings.len(),
+                static_ssbo_count,
                 vk::DescriptorType::STORAGE_BUFFER,
                 "ssbo_count_overflow",
             ),
@@ -2582,12 +2823,15 @@ fn allocate_and_write_set0_descriptor_set(
         .saturating_add(storage_img_infos.len());
     macro_rules! fill_writes {
         ($push:expr) => {
-            for (binding, buf_info) in buffer_infos {
+            for (spec, (binding, buf_info)) in pipe.cbuf_bindings.iter().zip(buffer_infos.iter()) {
                 $push(
                     vk::WriteDescriptorSet::default()
                         .dst_set(desc_set)
                         .dst_binding(*binding)
-                        .descriptor_type(ubo_desc_type)
+                        .descriptor_type(cbuf_desc_type(
+                            pipe.use_dynamic_ubos,
+                            spec.as_storage_buffer,
+                        ))
                         .buffer_info(std::slice::from_ref(buf_info)),
                 );
             }

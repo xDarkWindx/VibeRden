@@ -618,9 +618,10 @@ impl Maxwell3dVkSession {
                         && let Some(old) = self.feedback_copy_cache.remove(&cache_key)
                     {
                         if !self.persistent_desc_cache.is_empty() {
-                            let _ = self.persistent_desc_cache.invalidate_handles(
+                            let n = self.persistent_desc_cache.invalidate_handles(
                                 old.fb.views.values().map(|&v| vk::Handle::as_raw(v)),
                             );
+                            super::descriptors::record_pers_inv_fb(n);
                         }
                         if !self.desc_set_cache.is_empty() {
                             let _ = self.desc_set_cache.invalidate_handles(
@@ -641,11 +642,12 @@ impl Maxwell3dVkSession {
                         let evicted = self.feedback_copy_cache.insert(cache_key, copy, in_heap);
                         if !evicted.is_empty() {
                             if !self.persistent_desc_cache.is_empty() {
-                                let _ = self.persistent_desc_cache.invalidate_handles(
+                                let n = self.persistent_desc_cache.invalidate_handles(
                                     evicted.iter().flat_map(|old| {
                                         old.fb.views.values().map(|&v| vk::Handle::as_raw(v))
                                     }),
                                 );
+                                super::descriptors::record_pers_inv_fb(n);
                             }
                             if !self.desc_set_cache.is_empty() {
                                 let _ = self.desc_set_cache.invalidate_handles(

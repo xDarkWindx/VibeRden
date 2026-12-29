@@ -284,6 +284,8 @@ fn test_device_limits() -> Maxwell3dDeviceLimits {
         max_vertex_input_binding_stride: 2048,
         max_uniform_buffer_range: 65_536,
         max_descriptor_set_uniform_buffers_dynamic: 8,
+        max_descriptor_set_storage_buffers_dynamic: 4,
+        max_per_stage_descriptor_storage_buffers: 16,
         min_uniform_buffer_offset_alignment: 256,
         max_framebuffer_width: 4096,
         max_framebuffer_height: 4096,

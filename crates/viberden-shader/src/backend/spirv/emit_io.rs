@@ -578,7 +578,7 @@ pub(super) fn emit_load_cbuf_dynamic(
     byte_offset: ValueId,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<u32, ShaderError> {
-    let (var_id, vec4_count) =
+    let (var_id, vec4_count, ptr_u32_ty) =
         b.cbuf_vars
             .get(&binding)
             .copied()
@@ -637,7 +637,7 @@ pub(super) fn emit_load_cbuf_dynamic(
         &mut b.body,
         OP_ACCESS_CHAIN,
         &[
-            b.ty_ptr_uniform_u32,
+            ptr_u32_ty,
             ptr_id,
             var_id,
             zero_id,

@@ -1061,6 +1061,10 @@ pub struct TranslateConfig {
     /// Generics (bit per location) a Fragment shader receives once per primitive from a mesh
     /// program. Default `0`.
     pub per_primitive_generics: u32,
+    /// Bitmask of guest cbuf slots (`0..32`) emitted in `StorageClass::StorageBuffer` with
+    /// `NonWritable` decoration so pipelines exceeding `maxDescriptorSetUniformBuffersDynamic`
+    /// remain dynamic via `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC`.
+    pub cbuf_as_ssbo_mask: u32,
 }
 
 impl Default for TranslateConfig {
@@ -1101,6 +1105,7 @@ impl Default for TranslateConfig {
             linked_tsc: false,
             xfb: None,
             per_primitive_generics: 0,
+            cbuf_as_ssbo_mask: 0,
         }
     }
 }
@@ -1479,6 +1484,11 @@ impl ShaderCacheKey {
                     | (u64::from(v.stride) << 48);
                 hasher.write_u64(packed);
             }
+        }
+        if config.cbuf_as_ssbo_mask != 0 {
+            const CBUF_SSBO_TAG: u64 = 0x5644_4342_5342_0001;
+            hasher.write_u64(CBUF_SSBO_TAG);
+            hasher.write_u64(u64::from(config.cbuf_as_ssbo_mask));
         }
         Self(hasher.finish())
     }

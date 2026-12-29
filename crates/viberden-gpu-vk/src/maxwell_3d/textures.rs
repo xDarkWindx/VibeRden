@@ -527,8 +527,10 @@ impl Maxwell3dVkSession {
                 .flat_map(|t| t.all_view_raws())
                 .collect();
             if !self.persistent_desc_cache.is_empty() {
-                self.persistent_desc_cache
+                let n = self
+                    .persistent_desc_cache
                     .invalidate_handles(retired_view_raws.iter().copied());
+                super::descriptors::record_pers_inv_tex(n);
             }
             let prev_bound_len = self.bound_textures.len();
             self.bound_textures

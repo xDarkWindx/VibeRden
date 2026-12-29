@@ -421,6 +421,7 @@ impl Maxwell3dVkSession {
     /// Retires the current `persistent_desc_pool` (reset after GPU fence completion) and clears
     /// `persistent_desc_cache` so newly-allocated sets never reference destroyed/reused handles.
     pub(super) fn retire_persistent_desc_pool(&mut self) {
+        super::descriptors::record_pers_rotate();
         self.persistent_desc_cache.clear();
         self.persistent_desc_pool_allocs = 0;
         let old = std::mem::replace(&mut self.persistent_desc_pool, vk::DescriptorPool::null());
@@ -527,7 +528,7 @@ impl Maxwell3dVkSession {
         // Selectively tombstone only descriptor sets referencing the retired surface/feedback
         // views so unrelated live sets stay hot across frames.
         if !self.persistent_desc_cache.is_empty() {
-            let _ = self.persistent_desc_cache.invalidate_handles(
+            let n = self.persistent_desc_cache.invalidate_handles(
                 retired
                     .iter()
                     .flat_map(|r| r.views.values().map(|&v| vk::Handle::as_raw(v)))
@@ -537,6 +538,7 @@ impl Maxwell3dVkSession {
                             .flat_map(|fb| fb.views.values().map(|&v| vk::Handle::as_raw(v))),
                     ),
             );
+            super::descriptors::record_pers_inv_surf(n);
         }
         if !self.desc_set_cache.is_empty() {
             let _ = self.desc_set_cache.invalidate_handles(

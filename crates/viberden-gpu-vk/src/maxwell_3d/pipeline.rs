@@ -1382,9 +1382,13 @@ fn merge_all_graphics_stage_bindings(
 
 struct TranslatedPreFragStages {
     vs: viberden_shader::TranslateResult,
+    vs_cfg: TranslateConfig,
     ctrl: Option<viberden_shader::TranslateResult>,
+    ctrl_cfg: TranslateConfig,
     eval: Option<viberden_shader::TranslateResult>,
+    eval_cfg: TranslateConfig,
     gs: Option<viberden_shader::TranslateResult>,
+    gs_cfg: TranslateConfig,
 }
 
 /// Selects the `output_attrs` slice of the last active pre-rasterization geometry stage
@@ -1517,7 +1521,16 @@ fn translate_pre_frag_stages(
         last_geo_outputs,
         inputs.device_limits,
     )?;
-    Ok(TranslatedPreFragStages { vs, ctrl, eval, gs })
+    Ok(TranslatedPreFragStages {
+        vs,
+        vs_cfg,
+        ctrl,
+        ctrl_cfg,
+        eval,
+        eval_cfg,
+        gs,
+        gs_cfg,
+    })
 }
 
 /// Compiles Maxwell VS (+ optional TCS/TES/GS) + FS bytecode to SPIR-V 1.3 and builds a Vulkan
@@ -1596,7 +1609,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         inputs.tes_bytecode.is_some(),
         inputs.gs_bytecode.is_some(),
     );
-    let pre = translate_pre_frag_stages(inputs, last_geo)?;
+    let mut pre = translate_pre_frag_stages(inputs, last_geo)?;
 
     let mut fs_cfg = translate_config_for_rts(
         inputs.translate_config,
@@ -1626,7 +1639,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
             .any(blend_state_uses_dual_source);
     fs_cfg.demote_to_helper_invocation = inputs.device_limits.shader_demote_to_helper_invocation;
     fs_cfg.per_primitive_generics = mesh_per_primitive_generics(inputs.topology, mesh_bytecode)?;
-    let fs_res =
+    let mut fs_res =
         match lookup_pretranslated_stage(inputs.fs_bytecode, ShaderStage::Fragment, &fs_cfg) {
             Some(tr) => tr,
             None => translate_and_validate(inputs.fs_bytecode, &fs_cfg)?,
@@ -1638,21 +1651,12 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         &fs_res.resources.input_attrs,
         inputs.rasterizer_state.user_clip_enable,
     )?;
-    let spirv_set = StageSpirvSet {
-        vs: &pre.vs.spirv,
-        tcs: pre.ctrl.as_ref().map(|r| r.spirv.as_slice()),
-        tes: pre.eval.as_ref().map(|r| r.spirv.as_slice()),
-        gs: pre.gs.as_ref().map(|r| r.spirv.as_slice()),
-        fs: (!nothing_is_emitted(inputs.topology, pre.gs.as_ref().map(|r| &r.resources)))
-            .then_some(fs_res.spirv.as_slice()),
-    };
-    validate_graphics_subgroup_caps(&spirv_set, inputs.topology, inputs.device_limits)?;
     let is_mesh = matches!(inputs.topology, Maxwell3dTopology::MeshGroups { .. });
     if !is_mesh {
         validate_vs_inputs_against_layout(&pre.vs.resources.input_attrs, inputs.vertex_layout)?;
     }
 
-    let merged = merge_all_graphics_stage_bindings(
+    let mut merged = merge_all_graphics_stage_bindings(
         &pre.vs.resources,
         pre.ctrl.as_ref().map(|r| &r.resources),
         pre.eval.as_ref().map(|r| &r.resources),
@@ -1662,6 +1666,133 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         &inputs.rasterizer_state,
         inputs.device_limits,
     )?;
+    let max_dyn_ubo = usize::try_from(
+        inputs
+            .device_limits
+            .max_descriptor_set_uniform_buffers_dynamic,
+    )
+    .unwrap_or(usize::MAX);
+    let max_dyn_ssbo = usize::try_from(
+        inputs
+            .device_limits
+            .max_descriptor_set_storage_buffers_dynamic,
+    )
+    .unwrap_or(usize::MAX);
+    let max_stage_ssbo = usize::try_from(
+        inputs
+            .device_limits
+            .max_per_stage_descriptor_storage_buffers,
+    )
+    .unwrap_or(usize::MAX);
+    let fs_emitted = !nothing_is_emitted(inputs.topology, pre.gs.as_ref().map(|r| &r.resources));
+    let first_stage = inputs.topology.first_stage();
+    let last_slot_stage = inputs.topology.last_slot_stage();
+    let use_dynamic_ubos = if merged.cbuf.len() <= max_dyn_ubo
+        && merged.cbuf.len() <= MAX_DYNAMIC_UBOS
+    {
+        !merged.cbuf.is_empty()
+    } else if merged.cbuf.len() <= max_dyn_ubo.saturating_add(max_dyn_ssbo)
+        && merged.cbuf.len() <= MAX_DYNAMIC_UBOS
+    {
+        let mut remaining = merged.cbuf.len().saturating_sub(max_dyn_ubo);
+        let mut stage_masks: [(ShaderStage, u32); 5] = [
+            (ShaderStage::Fragment, 0),
+            (first_stage, 0),
+            (last_slot_stage, 0),
+            (ShaderStage::TessEval, 0),
+            (ShaderStage::TessControl, 0),
+        ];
+        for (i, (stage, mask)) in stage_masks.iter_mut().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            if *stage == ShaderStage::Fragment && !fs_emitted {
+                continue;
+            }
+            if i == 2 && last_slot_stage == first_stage {
+                continue;
+            }
+            let res_opt = if *stage == ShaderStage::Fragment {
+                Some(&fs_res.resources)
+            } else if *stage == first_stage {
+                Some(&pre.vs.resources)
+            } else if *stage == last_slot_stage {
+                pre.gs.as_ref().map(|r| &r.resources)
+            } else if *stage == ShaderStage::TessEval {
+                pre.eval.as_ref().map(|r| &r.resources)
+            } else if *stage == ShaderStage::TessControl {
+                pre.ctrl.as_ref().map(|r| &r.resources)
+            } else {
+                None
+            };
+            let Some(res) = res_opt else {
+                continue;
+            };
+            let mut avail = max_stage_ssbo.saturating_sub(res.ssbos.len());
+            for c in res.cbufs.iter().rev() {
+                if remaining == 0 || avail == 0 {
+                    break;
+                }
+                if c.binding < 32 && (*mask & (1u32 << c.binding)) == 0 {
+                    *mask |= 1u32 << c.binding;
+                    remaining = remaining.saturating_sub(1);
+                    avail = avail.saturating_sub(1);
+                }
+            }
+        }
+        if remaining == 0 {
+            for (stage, mask) in stage_masks {
+                if mask == 0 {
+                    continue;
+                }
+                if stage == ShaderStage::Fragment {
+                    let mut cfg = fs_cfg.clone();
+                    cfg.cbuf_as_ssbo_mask = mask;
+                    fs_res = translate_and_validate(inputs.fs_bytecode, &cfg)?;
+                } else if stage == first_stage {
+                    let mut cfg = pre.vs_cfg.clone();
+                    cfg.cbuf_as_ssbo_mask = mask;
+                    pre.vs = translate_and_validate(inputs.vs_bytecode, &cfg)?;
+                } else if stage == last_slot_stage {
+                    if let Some(bc) = inputs.gs_bytecode {
+                        let mut cfg = pre.gs_cfg.clone();
+                        cfg.cbuf_as_ssbo_mask = mask;
+                        pre.gs = Some(translate_and_validate(bc, &cfg)?);
+                    }
+                } else if stage == ShaderStage::TessEval {
+                    if let Some(bc) = inputs.tes_bytecode {
+                        let mut cfg = pre.eval_cfg.clone();
+                        cfg.cbuf_as_ssbo_mask = mask;
+                        pre.eval = Some(translate_and_validate(bc, &cfg)?);
+                    }
+                } else if stage == ShaderStage::TessControl {
+                    if let Some(bc) = inputs.tcs_bytecode {
+                        let mut cfg = pre.ctrl_cfg.clone();
+                        cfg.cbuf_as_ssbo_mask = mask;
+                        pre.ctrl = Some(translate_and_validate(bc, &cfg)?);
+                    }
+                }
+                for spec in &mut merged.cbuf {
+                    if spec.stage == stage && spec.slot < 32 && (mask & (1u32 << spec.slot)) != 0 {
+                        spec.as_storage_buffer = true;
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let spirv_set = StageSpirvSet {
+        vs: &pre.vs.spirv,
+        tcs: pre.ctrl.as_ref().map(|r| r.spirv.as_slice()),
+        tes: pre.eval.as_ref().map(|r| r.spirv.as_slice()),
+        gs: pre.gs.as_ref().map(|r| r.spirv.as_slice()),
+        fs: fs_emitted.then_some(fs_res.spirv.as_slice()),
+    };
+    validate_graphics_subgroup_caps(&spirv_set, inputs.topology, inputs.device_limits)?;
     let uses_heap = [
         Some(&pre.vs.resources),
         pre.ctrl.as_ref().map(|r| &r.resources),
@@ -1672,12 +1803,6 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     .into_iter()
     .flatten()
     .any(|r| r.bindless_heap_bindings != 0);
-    let use_dynamic_ubos = !merged.cbuf.is_empty()
-        && merged.cbuf.len() <= MAX_DYNAMIC_UBOS
-        && u32::try_from(merged.cbuf.len()).unwrap_or(u32::MAX)
-            <= inputs
-                .device_limits
-                .max_descriptor_set_uniform_buffers_dynamic;
     let reads_instance_id = !is_mesh
         && pre
             .vs

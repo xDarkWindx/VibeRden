@@ -390,7 +390,7 @@ fn emit_ssbo_sub_offset(
     {
         return Ok(zero_id);
     }
-    let (cbuf_var_id, _) =
+    let (cbuf_var_id, _, ptr_u32_ty) =
         b.cbuf_vars
             .get(&cbuf_binding)
             .copied()
@@ -406,7 +406,7 @@ fn emit_ssbo_sub_offset(
         &mut b.body,
         OP_ACCESS_CHAIN,
         &[
-            b.ty_ptr_uniform_u32,
+            ptr_u32_ty,
             cbuf_ptr,
             cbuf_var_id,
             zero_id,

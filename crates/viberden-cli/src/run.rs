@@ -26677,6 +26677,11 @@ fn finish_run_session_artifacts(
                 "[Stop] desc_diag: pers=(hit:{} miss:{}) reus=(hit:{} miss:{}) not_pers=(allow:{} shape:{}(texel:{} bufs:{} imgs:{}) ubo:{}(nd:{} rg:{} max_cb:{}) ssbo:{} simg:{} ubocopy:{})",
                 dd[0], dd[1], dd[2], dd[3], dd[4], dd[5], dd[10], dd[11], dd[12], dd[6], ubo_nd, ubo_rg, ubo_max_cb, dd[7], dd[8], dd[9],
             ))?;
+            let pm = viberden_gpu_vk::global_desc_pm_diag();
+            writer.write_config_line(&format!(
+                "[Stop] desc_pm_diag: rot={} inv=(surf:{} fb:{} mc:{} tex:{} gone:{}) miss=(cold:{} tomb:{} ubo:{}(rg:{}) ssbo:{}(off:{}) img:{} multi:{})",
+                pm[0], pm[1], pm[2], pm[3], pm[4], pm[5], pm[6], pm[7], pm[8], pm[9], pm[10], pm[11], pm[12], pm[13],
+            ))?;
         }
         let fpb = viberden_gpu_core::maxwell::global_front_pb_diag();
         if fpb.iter().any(|&v| v > 0) {

@@ -26,6 +26,10 @@ pub struct Maxwell3dDeviceLimits {
     pub max_uniform_buffer_range: u32,
     /// Host `VkPhysicalDeviceLimits::maxDescriptorSetUniformBuffersDynamic`.
     pub max_descriptor_set_uniform_buffers_dynamic: u32,
+    /// Host `VkPhysicalDeviceLimits::maxDescriptorSetStorageBuffersDynamic`.
+    pub max_descriptor_set_storage_buffers_dynamic: u32,
+    /// Host `VkPhysicalDeviceLimits::maxPerStageDescriptorStorageBuffers`.
+    pub max_per_stage_descriptor_storage_buffers: u32,
     /// Host `VkPhysicalDeviceLimits::minUniformBufferOffsetAlignment` (normalized to `<= 256` B).
     pub min_uniform_buffer_offset_alignment: u32,
     pub max_framebuffer_width: u32,
@@ -262,6 +266,10 @@ impl Maxwell3dDeviceLimits {
             max_uniform_buffer_range: limits.max_uniform_buffer_range,
             max_descriptor_set_uniform_buffers_dynamic: limits
                 .max_descriptor_set_uniform_buffers_dynamic,
+            max_descriptor_set_storage_buffers_dynamic: limits
+                .max_descriptor_set_storage_buffers_dynamic,
+            max_per_stage_descriptor_storage_buffers: limits
+                .max_per_stage_descriptor_storage_buffers,
             min_uniform_buffer_offset_alignment: ubo_align,
             max_framebuffer_width: limits.max_framebuffer_width,
             max_framebuffer_height: limits.max_framebuffer_height,

@@ -129,7 +129,7 @@ impl Maxwell3dVkSession {
             || !gone.retired_samplers.is_empty();
         if may_reuse_desc_handles {
             if !self.persistent_desc_cache.is_empty() {
-                let _ = self.persistent_desc_cache.invalidate_handles(
+                let n = self.persistent_desc_cache.invalidate_handles(
                     gone.owned_buffers
                         .iter()
                         .map(|b| vk::Handle::as_raw(b.buffer))
@@ -166,6 +166,7 @@ impl Maxwell3dVkSession {
                         )
                         .chain(gone.retired_samplers.iter().map(|&s| vk::Handle::as_raw(s))),
                 );
+                super::descriptors::record_pers_inv_gone(n);
             }
             if !self.desc_set_cache.is_empty() {
                 let _ = self.desc_set_cache.invalidate_handles(

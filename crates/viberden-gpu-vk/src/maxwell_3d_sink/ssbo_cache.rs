@@ -625,6 +625,11 @@ pub(super) struct SsboContentEntry {
     /// Sorted, coalesced window-relative `[va_start, va_end)` spans of `hot_pages` for O(log H)
     /// exact overlap checks so disjoint bindings inside a large window never miss `fast_ro`.
     hot_va_spans: Vec<(usize, usize)>,
+    /// `(va_off, va_end, hot_idx)` sorted by `va_off` so overlap checks and per-submit refreshes
+    /// only visit hot pages touching `asked` instead of scanning all `hot_pages`.
+    hot_by_va: Vec<(usize, usize, usize)>,
+    /// `true` iff any entry in `hot_pages` covers fewer than `0x1000` bytes.
+    has_subpage_hot: bool,
     /// Inclusive physical address lower bound covering all `hot_pages` (`u64::MAX` when empty).
     hot_phys_min: u64,
     /// Exclusive physical address upper bound covering all `hot_pages` (`0` when empty).
@@ -819,8 +824,46 @@ impl SsboContentEntry {
     }
 
     #[inline]
+    fn hot_va_overlap_slice(&self, asked: &Range<usize>) -> &[(usize, usize, usize)] {
+        if self.hot_by_va.is_empty() {
+            return &[];
+        }
+        let lo = self
+            .hot_by_va
+            .partition_point(|&(_, end, _)| end <= asked.start);
+        let mut hi = lo;
+        while let Some(&(start, _, _)) = self.hot_by_va.get(hi) {
+            if start >= asked.end {
+                break;
+            }
+            hi = hi.saturating_add(1);
+        }
+        self.hot_by_va.get(lo..hi).unwrap_or(&[])
+    }
+
+    #[inline]
+    fn asked_hot_all_checked(&self, asked: &Range<usize>, submit_seq: u64) -> bool {
+        if self.hot_by_va.is_empty() {
+            return self.hot_pages.iter().all(|hp| {
+                asked.end <= hp.va_off
+                    || asked.start >= hp.va_off.saturating_add(hp.len)
+                    || hp.checked_submit_seq == submit_seq
+            });
+        }
+        self.hot_va_overlap_slice(asked)
+            .iter()
+            .all(|&(_, _, hidx)| {
+                self.hot_pages
+                    .get(hidx)
+                    .is_none_or(|hp| hp.checked_submit_seq == submit_seq)
+            })
+    }
+
+    #[inline]
     fn recompute_hot_va_bounds(&mut self) {
         self.hot_va_spans.clear();
+        self.hot_by_va.clear();
+        self.has_subpage_hot = false;
         if self.hot_pages.is_empty() {
             self.hot_va_min = usize::MAX;
             self.hot_va_max = 0;
@@ -832,7 +875,8 @@ impl SsboContentEntry {
         let mut hi = 0_usize;
         let mut p_lo = u64::MAX;
         let mut p_hi = 0_u64;
-        for h in &self.hot_pages {
+        self.hot_by_va.reserve(self.hot_pages.len());
+        for (idx, h) in self.hot_pages.iter().enumerate() {
             let end = h.va_off.saturating_add(h.len);
             lo = lo.min(h.va_off);
             hi = hi.max(end);
@@ -840,7 +884,14 @@ impl SsboContentEntry {
             p_hi = p_hi.max(h.phys_addr.saturating_add(h.len as u64));
             if h.len > 0 {
                 self.hot_va_spans.push((h.va_off, end));
+                self.hot_by_va.push((h.va_off, end, idx));
+                if h.len < 0x1000 {
+                    self.has_subpage_hot = true;
+                }
             }
+        }
+        if self.hot_by_va.len() > 1 {
+            self.hot_by_va.sort_unstable_by_key(|&(s, _, _)| s);
         }
         if self.hot_va_spans.len() > 1 {
             self.hot_va_spans.sort_unstable();
@@ -988,6 +1039,8 @@ impl SsboContentEntry {
         self.hot_va_min = usize::MAX;
         self.hot_va_max = 0;
         self.hot_va_spans.clear();
+        self.hot_by_va.clear();
+        self.has_subpage_hot = false;
         self.hot_phys_min = u64::MAX;
         self.hot_phys_max = 0;
         self.last_validated_fast = (0, None, None, None, None, 0, 0);
@@ -1524,11 +1577,7 @@ impl SsboContentCache {
             !entry.hot_overlaps(asked)
                 || ((entry.hot_checked_submit_seq == cur_submit_seq
                     || (entry.hot_regions_submit_seq == cur_submit_seq
-                        && entry.hot_pages.iter().all(|hp| {
-                            asked.end <= hp.va_off
-                                || asked.start >= hp.va_off.saturating_add(hp.len)
-                                || hp.checked_submit_seq == cur_submit_seq
-                        })))
+                        && entry.asked_hot_all_checked(asked, cur_submit_seq)))
                     && cur_global == Some(entry.hot_global_write_epoch))
                 || entry.hot_pages_are_as_checked(
                     cur_submit_seq,
@@ -1639,11 +1688,9 @@ impl SsboContentCache {
                 }
                 if refreshed_ok {
                     // Also include any hot page overlapping `asked` not yet checked in this submit.
-                    for (idx, hp) in entry.hot_pages.iter().enumerate() {
-                        let end = hp.va_off.saturating_add(hp.len);
-                        if hp.checked_submit_seq != cur_submit_seq
-                            && asked.end > hp.va_off
-                            && asked.start < end
+                    for &(_, _, idx) in entry.hot_va_overlap_slice(asked) {
+                        if let Some(hp) = entry.hot_pages.get(idx)
+                            && hp.checked_submit_seq != cur_submit_seq
                             && !dirty_indices.contains(&idx)
                         {
                             dirty_indices.push(idx);
@@ -1680,12 +1727,36 @@ impl SsboContentCache {
                     hp.checked_submit_seq = 0;
                 }
                 entry.hot_checked_submit_seq = 0;
-                let _ = capture_hot_page_region_epochs(
-                    &entry.hot_pages,
-                    bus,
-                    &mut entry.hot_region_epochs,
-                    &mut entry.hot_non_inline_region_epochs,
-                );
+                let mut refreshed_in_place = !entry.hot_region_epochs.is_empty()
+                    && !entry.hot_non_inline_region_epochs.is_empty();
+                if refreshed_in_place {
+                    for (reg, ep) in &mut entry.hot_region_epochs {
+                        if let Some(cur_ep) = bus.physical_region_write_epoch(*reg) {
+                            *ep = cur_ep;
+                        } else {
+                            refreshed_in_place = false;
+                            break;
+                        }
+                    }
+                }
+                if refreshed_in_place {
+                    for (reg, ni_ep) in &mut entry.hot_non_inline_region_epochs {
+                        if let Some(cur_ni_ep) = bus.physical_region_non_inline_write_epoch(*reg) {
+                            *ni_ep = cur_ni_ep;
+                        } else {
+                            refreshed_in_place = false;
+                            break;
+                        }
+                    }
+                }
+                if !refreshed_in_place {
+                    let _ = capture_hot_page_region_epochs(
+                        &entry.hot_pages,
+                        bus,
+                        &mut entry.hot_region_epochs,
+                        &mut entry.hot_non_inline_region_epochs,
+                    );
+                }
                 entry.hot_regions_submit_seq = cur_submit_seq;
                 if let Some(g) = cur_global {
                     entry.hot_global_write_epoch = g;
@@ -1781,7 +1852,23 @@ impl SsboContentCache {
                 }
                 self.scratch_hot_dirty = only_indices;
             } else {
-                for (idx, hot) in entry.hot_pages.iter_mut().enumerate() {
+                let va_lo = entry
+                    .hot_by_va
+                    .partition_point(|&(_, end, _)| end <= asked.start);
+                let mut va_hi = va_lo;
+                while let Some(&(start, _, _)) = entry.hot_by_va.get(va_hi) {
+                    if start >= asked.end {
+                        break;
+                    }
+                    va_hi = va_hi.saturating_add(1);
+                }
+                for va_i in va_lo..va_hi {
+                    let Some(&(_, _, idx)) = entry.hot_by_va.get(va_i) else {
+                        continue;
+                    };
+                    let Some(hot) = entry.hot_pages.get_mut(idx) else {
+                        continue;
+                    };
                     if hot.len == 0 || hot.len > tmp.len() {
                         continue;
                     }
@@ -1834,10 +1921,12 @@ impl SsboContentCache {
             }
             // The window ends inside this page and the GPU still owes bytes to the rest of it. More of
             // them, now in the window too, would not move the epochs of a page that waits already.
-            for (idx, hot) in entry.hot_pages.iter().enumerate() {
-                let page = [(hot.page.get().wrapping_shl(12), 0x1000)];
-                if hot.len < 0x1000 && self.dirty_ssbos.overlaps_record_pages(&page) {
-                    unchecked.push(idx);
+            if entry.has_subpage_hot {
+                for (idx, hot) in entry.hot_pages.iter().enumerate() {
+                    let page = [(hot.page.get().wrapping_shl(12), 0x1000)];
+                    if hot.len < 0x1000 && self.dirty_ssbos.overlaps_record_pages(&page) {
+                        unchecked.push(idx);
+                    }
                 }
             }
             // The buffer of this window has newer bytes than memory in the other pages. The stamps
@@ -1854,6 +1943,9 @@ impl SsboContentCache {
             // A page that nothing wrote for a while is worth watching again. One that this window wrote
             // in part is held by the card, so every write to it is reported and no draw has to
             // compare it.
+            if cooled.len() > 1 {
+                cooled.sort_unstable_by_key(|&(idx, _)| idx);
+            }
             for (idx, parts) in cooled.into_iter().rev() {
                 let Some(hot) = entry.hot_pages.get_mut(idx) else {
                     continue;
@@ -3360,11 +3452,7 @@ impl SsboContentCache {
             let asked_hot_checked = !hot_overlaps_asked
                 || entry.hot_checked_submit_seq == self.submit_seq
                 || (entry.hot_regions_submit_seq == self.submit_seq
-                    && entry.hot_pages.iter().all(|hp| {
-                        asked.end <= hp.va_off
-                            || asked.start >= hp.va_off.saturating_add(hp.len)
-                            || hp.checked_submit_seq == self.submit_seq
-                    }));
+                    && entry.asked_hot_all_checked(&asked, self.submit_seq));
             let inline_clean = !hot_overlaps_asked
                 || entry.hot_inline_hit_gen == self.hot_inline_hit_gen
                 || (!entry.hot_region_epochs.is_empty()
@@ -4613,6 +4701,8 @@ impl SsboContentCache {
                 hot_va_min: usize::MAX,
                 hot_va_max: 0,
                 hot_va_spans: Vec::new(),
+                hot_by_va: Vec::new(),
+                has_subpage_hot: false,
                 hot_phys_min: u64::MAX,
                 hot_phys_max: 0,
                 recently_landed_pages: Vec::new(),

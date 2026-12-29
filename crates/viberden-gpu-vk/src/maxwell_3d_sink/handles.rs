@@ -1300,10 +1300,10 @@ impl VkMaxwell3dLandHandle {
         rearm: Option<&mut ResidentRearmFn<'_>>,
     ) -> Result<u64, GpuExecError> {
         let _traced = viberden_frame_trace::span(viberden_frame_trace::Kind::Landing, 0);
-        let t_land = Instant::now();
+        let t_land = self.perf.start_timer();
         self.perf.vk_land_calls.fetch_add(1, Ordering::Relaxed);
         let res = self.land_filtered_with_inner(by, phys_ranges, commit, rearm);
-        Vk3dPerfAtomics::add_ns(&self.perf.vk_land_ns, t_land);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_land_ns, t_land);
         res
     }
 

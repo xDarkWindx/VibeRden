@@ -2678,7 +2678,7 @@ impl SplitImageStage {
         work_seqs: ImageWorkSeqBudget,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let t_rblit = std::time::Instant::now();
+        let t_rblit = self.image.perf.start_timer();
         self.image.step_rdc_capture();
         let eligible = op.src.depth == 1
             && op.dst.depth == 1

@@ -132,7 +132,7 @@ impl VkMaxwell3dSink {
         op: &Maxwell2dBlitOp,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
-        let t_rblit = Instant::now();
+        let t_rblit = self.image.perf.start_timer();
         self.image.step_rdc_capture();
         if !self.can_execute_resident_2d_blit(op) {
             return Ok(false);
@@ -250,7 +250,7 @@ impl VkMaxwell3dSink {
         copy_bytes: u64,
         snapshots: &crate::maxwell_3d::SurfaceList,
         target: &ActiveSessionKey,
-        t_rblit: Instant,
+        t_rblit: Option<Instant>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
         let src_phys =
@@ -473,7 +473,7 @@ impl VkMaxwell3dSink {
         if let Some(ref mut heap) = self.image.cached_bindless_heap {
             heap.mark_crop_dirty_for_ranges(&dst_phys);
         }
-        Vk3dPerfAtomics::add_ns(&self.image.perf.rblit_ns, t_rblit);
+        Vk3dPerfAtomics::add_ns_opt(&self.image.perf.rblit_ns, t_rblit);
         Ok(true)
     }
 }
@@ -500,7 +500,7 @@ impl ImageStage {
         target: ActiveSessionKey,
         mut snapshots: crate::maxwell_3d::SurfaceList,
         mut work_seqs: super::data_stage::ImageWorkSeqBudget,
-        t_rblit: Instant,
+        t_rblit: Option<Instant>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
         let same_guest_format = src_vk_format == dst_vk_format;
@@ -831,7 +831,7 @@ impl ImageStage {
             if let Some(ref mut heap) = self.cached_bindless_heap {
                 heap.mark_crop_dirty_for_ranges(&dst_phys);
             }
-            Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.rblit_ns, t_rblit);
             return Ok(true);
         }
         let self_overlap = ranges_overlap(&src_phys, &dst_phys);
@@ -995,7 +995,7 @@ impl ImageStage {
             if let Some(ref mut heap) = self.cached_bindless_heap {
                 heap.mark_crop_dirty_for_ranges(&dst_phys);
             }
-            Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.rblit_ns, t_rblit);
             return Ok(true);
         }
         if !superseded_image_ids.is_empty() {
@@ -1012,11 +1012,11 @@ impl ImageStage {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let t_rblit_w = Instant::now();
+        let t_rblit_w = self.perf.start_timer();
         let Some((dst_img_id, _dst_gen, newly_dirty, _dirty_count)) =
             self.finish_worker_reply(reply_rx.recv())?
         else {
-            Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rblit_w);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.worker_wait_ns, t_rblit_w);
             let mut overlap_phys =
                 Vec::with_capacity(src_phys.len().saturating_add(dst_phys.len()));
             overlap_phys.extend_from_slice(&src_phys);
@@ -1035,8 +1035,8 @@ impl ImageStage {
         if let Some(ref mut heap) = self.cached_bindless_heap {
             heap.mark_crop_dirty_for_ranges(&dst_phys);
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rblit_w);
-        Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.worker_wait_ns, t_rblit_w);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.rblit_ns, t_rblit);
         if newly_dirty {
             let work_seq = work_seqs.next()?;
             self.mark_written(dst_img_id, &dst_rows, work_seq, bus)?;

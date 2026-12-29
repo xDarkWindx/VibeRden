@@ -7553,7 +7553,7 @@ impl CliMaxwellGpuBackend {
             live: self.live_control.as_deref(),
         };
         let timing_enabled = self.perf_timing_enabled;
-        let t_gpfifo = Instant::now();
+        let t_gpfifo = timing_enabled.then(Instant::now);
         let (outcome, sink3d_ns, compute_ns, blit2d_ns) = {
             let sink_3d_cell = RefCell::new(&mut self.sink_3d);
             let mut sink_3d = SharedMaxwell3dSink {
@@ -7607,7 +7607,9 @@ impl CliMaxwellGpuBackend {
         if let Ok(mut d) = self.diag.lock() {
             d.record_parked(channel_fd, executor.parked_acquire(), Instant::now());
         }
-        let gpfifo_ns = u64::try_from(t_gpfifo.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let gpfifo_ns = t_gpfifo.map_or(0, |t0| {
+            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
         let t_af = timing_enabled.then(Instant::now);
         let flush_res = self.sink_3d.flush_pending_async_msgs();
         let async_flush_ns = t_af.map_or(0, |t0| {
@@ -14856,7 +14858,7 @@ impl AsyncGpuPipelineBackend {
                                 PublishedTranslator,
                                 DynamicGpuProducerLander,
                             >]| {
-                                let t_front = Instant::now();
+                                let t_front = perf_timing_enabled.then(Instant::now);
                                 let mut bridge = CliFrontReadBridge {
                                     channel_fd: *fd,
                                     as_view: &view_arc,
@@ -14901,8 +14903,9 @@ impl AsyncGpuPipelineBackend {
                                         ),
                                     }
                                 };
-                                let front_ns =
-                                    u64::try_from(t_front.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                                let front_ns = t_front.map_or(0, |t0| {
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                                });
                                 let _ = back_tx_guard.back_tx.send(BackStageMsg::ResumeChannelEnd(
                                     Box::new(BackResumeChannelEnd {
                                         channel_fd: *fd,
@@ -15147,7 +15150,7 @@ impl AsyncGpuPipelineBackend {
                                     } else {
                                         temp_guards.as_mut_slice()
                                     };
-                                    let t_front = Instant::now();
+                                    let t_front = perf_timing_enabled.then(Instant::now);
                                     let mut bridge = CliFrontReadBridge {
                                         channel_fd: job.channel_fd,
                                         as_view: &view_arc,
@@ -15211,8 +15214,9 @@ impl AsyncGpuPipelineBackend {
                                         let last = (Arc::clone(&view_arc), job.gpu_ticks);
                                         let _ = parked_views.insert(job.channel_fd, last);
                                     }
-                                    let front_ns = u64::try_from(t_front.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX);
+                                    let front_ns = t_front.map_or(0, |t0| {
+                                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                                    });
                                     BackSubmitEnd {
                                         channel_fd: job.channel_fd,
                                         channel_syncpoint: job.channel_syncpoint,

@@ -3,7 +3,6 @@
 use std::ops::BitOr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 use ash::vk;
 use ash::vk::{
@@ -325,10 +324,10 @@ impl Maxwell3dVkSession {
             && let Some(front) = self.in_flight_batches.front()
             && completed < front.fence.get()
         {
-            let t0 = Instant::now();
+            let t0 = self.perf.start_timer();
             wait_timeline_semaphore_raw(dev, h.timeline_semaphore, front.fence)
                 .map_err(|e| vk_err("vkWaitSemaphores", e))?;
-            Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
             completed = front.fence.get();
         }
         if let Some(heap) = self.bindless_heap.as_mut() {
@@ -450,7 +449,7 @@ impl Maxwell3dVkSession {
 
     /// Makes what `batch`, whose fence completed, holds of use to others.
     fn free_batch(&mut self, mut batch: InFlightBatch) {
-        let t_ret = Instant::now();
+        let t_ret = self.perf.start_timer();
         self.recycle_transient(&mut batch.transient);
         if let Some(ctx) = self.context.as_ref()
             && let Ok((_, dev)) = dev_handles(ctx)
@@ -476,7 +475,7 @@ impl Maxwell3dVkSession {
                 }
             }
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_retire_ns, t_ret);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_retire_ns, t_ret);
         self.free_cbs.push(batch.cb);
         self.free_transients.push(batch.transient);
     }
@@ -544,10 +543,10 @@ impl Maxwell3dVkSession {
             .map_or(self.fence_seq, |b| b.fence);
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
-        let t0 = Instant::now();
+        let t0 = self.perf.start_timer();
         wait_timeline_semaphore_raw(dev, h.timeline_semaphore, target_fence)
             .map_err(|e| vk_err("vkWaitSemaphores", e))?;
-        Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(u64::MAX);
         }
@@ -1075,7 +1074,7 @@ impl Maxwell3dVkSession {
         cause: SubmitCause,
     ) -> Res<()> {
         debug_assert!(self.pending_cb.is_none(), "a batch is open");
-        let t0 = Instant::now();
+        let t0 = self.perf.start_timer();
         let sent = self.submit_async(cb, cause);
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_batch_submitted(sent.as_ref().map_or(0, |fence| fence.get()));
@@ -1086,7 +1085,7 @@ impl Maxwell3dVkSession {
         let dev = dev.clone();
         let done = wait_timeline_semaphore_raw(&dev, h.timeline_semaphore, fence)
             .map_err(|e| vk_err("vkWaitSemaphores", e));
-        Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
         done?;
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(fence.get());

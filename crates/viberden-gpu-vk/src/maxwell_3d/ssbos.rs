@@ -1,7 +1,6 @@
 //! Resident storage buffers and their readback.
 
 use std::ops::BitOr;
-use std::time::Instant;
 
 use ash::vk;
 use ash::vk::{
@@ -1469,11 +1468,11 @@ impl Maxwell3dVkSession {
         let completed =
             unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0);
         if completed < fence {
-            let t0 = Instant::now();
+            let t0 = self.perf.start_timer();
             let fence = GpuFenceSeq::new(fence);
             wait_timeline_semaphore_raw(dev, h.timeline_semaphore, fence)
                 .map_err(|e| vk_err("vkWaitSemaphores", e))?;
-            Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
         }
         Ok(())
     }
@@ -1622,10 +1621,10 @@ impl Maxwell3dVkSession {
             {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let (h, dev) = dev_handles(ctx)?;
-                let t0 = Instant::now();
+                let t0 = self.perf.start_timer();
                 wait_timeline_semaphore_raw(dev, h.timeline_semaphore, fence)
                     .map_err(|e| vk_err("vkWaitSemaphores", e))?;
-                Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
             }
             self.recycle_completed_in_flight_batches(false)?;
         }

@@ -5,7 +5,6 @@
 //! order of the stream and adds them up once the GPU finished them.
 
 use std::collections::VecDeque;
-use std::time::Instant;
 
 use ash::vk;
 use viberden_gpu_core::maxwell::{Maxwell3dReportValue, counter_report_bytes};
@@ -719,10 +718,10 @@ impl Maxwell3dVkSession {
         let completed = unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
             .map_err(|e| vk_err("vkGetSemaphoreCounterValue", e))?;
         if completed < fence {
-            let t0 = Instant::now();
+            let t0 = self.perf.start_timer();
             wait_timeline_semaphore_raw(dev, h.timeline_semaphore, GpuFenceSeq::new(fence))
                 .map_err(|e| vk_err("vkWaitSemaphores", e))?;
-            Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
         }
         self.zpass.settle(dev, completed.max(fence))
     }

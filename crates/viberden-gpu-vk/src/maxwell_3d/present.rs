@@ -1,6 +1,5 @@
 //! Window swapchain and presentation.
 
-use std::time::Instant;
 
 use ash::vk;
 use ash::vk::ImageLayout as Lay;
@@ -360,7 +359,7 @@ impl Maxwell3dVkSession {
         flip_v: bool,
         screenshot_out: Option<&mut Option<PresentedScreenshot>>,
     ) -> Res<bool> {
-        let t_pres = Instant::now();
+        let t_pres = self.perf.start_timer();
         if self.swapchain.is_none() {
             return Err(E::SwapchainStateViolation("window_swapchain_not_attached"));
         }
@@ -370,7 +369,7 @@ impl Maxwell3dVkSession {
                 .find_presentable_color_key(phys_ranges, width, height)
         else {
             self.flush_pending_batch()?;
-            Vk3dPerfAtomics::add_ns(&self.perf.wk_pres_ns, t_pres);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_pres_ns, t_pres);
             return Ok(false);
         };
         // The surface may have more rows than the frame.
@@ -379,7 +378,7 @@ impl Maxwell3dVkSession {
         if presented {
             self.last_presented = LastPresentedSource::Resident { key, crop, flip_v };
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_pres_ns, t_pres);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_pres_ns, t_pres);
         Ok(presented)
     }
 

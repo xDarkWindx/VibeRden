@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::ops::BitOr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 use ash::vk;
 use ash::vk::{BufferUsageFlags as BufUse, ImageLayout as Lay, MemoryPropertyFlags as Mpf};
@@ -557,7 +556,7 @@ impl Maxwell3dVkSession {
     ) -> Res<()> {
         const PRELOAD_UPLOAD_ALIGN: u64 = 256;
         const PRELOAD_CHUNK_MAX_BYTES: u64 = 48 * 1024 * 1024;
-        let t_tex = Instant::now();
+        let t_tex = self.perf.start_timer();
         let mut transient = DrawTransient::empty();
         if clear_heap_bindings {
             self.bound_textures
@@ -743,7 +742,7 @@ impl Maxwell3dVkSession {
             self.retire_persistent_desc_pool();
             self.destroy_transient(&mut transient);
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_tex_ns, t_tex);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_tex_ns, t_tex);
         res
     }
 
@@ -1067,7 +1066,7 @@ impl Maxwell3dVkSession {
         &mut self,
         input: Option<&HeapDrawInput<'_>>,
     ) -> Res<vk::DescriptorSet> {
-        let t0 = Instant::now();
+        let t0 = self.perf.start_timer();
         self.ensure_bindless_heap()?;
         if let Some(input) = input {
             let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
@@ -1246,7 +1245,7 @@ impl Maxwell3dVkSession {
         }
         let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
         heap.mark_pending_used();
-        Vk3dPerfAtomics::add_ns(&self.perf.vk_bindless_ns, t0);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_bindless_ns, t0);
         Ok(heap.set)
     }
 

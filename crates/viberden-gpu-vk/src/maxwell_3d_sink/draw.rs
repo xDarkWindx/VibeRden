@@ -2531,6 +2531,7 @@ impl ImageStage {
                         },
                         bus,
                     );
+                    let heap_timing = self.perf.timing_enabled();
                     cached.check_cache_with_inline(
                         cmd.tic_pool,
                         cmd.tsc_pool,
@@ -2543,6 +2544,7 @@ impl ImageStage {
                         general_feedback,
                         self.submit_seq,
                         Some(&self.image_inline_page_epochs),
+                        heap_timing,
                         bus,
                     )
                 }

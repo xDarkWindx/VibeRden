@@ -167,7 +167,7 @@ impl SplitImageStage {
         if !self.image.image_alias_on_gpu || turing_gob_swap != self.image.config.turing_gob_swap {
             return Ok(false);
         }
-        let started = std::time::Instant::now();
+        let started = self.image.perf.start_timer();
         let ((src, src_corner), (dst, dst_corner)) = (blit.src, blit.dst);
         let (Some(src_offsets), Some(dst_offsets)) = (
             offsets(src_corner, blit.texels),

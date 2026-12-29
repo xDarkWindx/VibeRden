@@ -3,7 +3,6 @@
 use std::ops::BitOr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 use ash::vk;
 use ash::vk::{
@@ -265,7 +264,7 @@ impl Maxwell3dVkSession {
                 .use_again(h, packing_meta, clear_coherence);
             return Ok(Some(h));
         }
-        let t_surf = Instant::now();
+        let t_surf = self.perf.start_timer();
         let mut overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
         if discard_covered_dirty {
             overlap_retired.extend(self.resident_surfaces.remove_covered_dirty_overlapping(key));
@@ -308,7 +307,7 @@ impl Maxwell3dVkSession {
         if !retired.is_empty() {
             self.retire_resident_surfaces(retired)?;
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_surf_ns, t_surf);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_surf_ns, t_surf);
         Ok(new_handle)
     }
 
@@ -347,7 +346,7 @@ impl Maxwell3dVkSession {
         if !self.surface_supports_storage(vk_format)? {
             return Err(E::UnsupportedDeviceFeature("storage_image_format"));
         }
-        let t_surf = Instant::now();
+        let t_surf = self.perf.start_timer();
         let overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
         if !overlap_retired.is_empty() {
             self.perf
@@ -384,7 +383,7 @@ impl Maxwell3dVkSession {
         if !retired.is_empty() {
             self.retire_resident_surfaces(retired)?;
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_surf_ns, t_surf);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_surf_ns, t_surf);
         Ok(new_handle)
     }
 

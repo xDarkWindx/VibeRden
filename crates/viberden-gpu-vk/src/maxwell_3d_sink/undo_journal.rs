@@ -416,8 +416,9 @@ impl UndoJournal {
             |read_prev: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), GpuExecError>,
              scratch: &mut UndoWriteScratch|
              -> Result<(), GpuExecError> {
-                scratch.bytes.clear();
-                scratch.bytes.resize(needed_bytes, 0);
+                if scratch.bytes.len() < needed_bytes {
+                    scratch.bytes.resize(needed_bytes, 0);
+                }
                 scratch.meta.clear();
                 if scratch.meta.capacity() < needed_entries {
                     scratch.meta.reserve(needed_entries);
@@ -484,7 +485,9 @@ impl UndoJournal {
         let _ = waited_once;
         Self::maybe_compact(&mut guard);
         let base_off = guard.arena.len();
-        guard.arena.extend_from_slice(scratch.bytes.as_slice());
+        guard
+            .arena
+            .extend_from_slice(scratch.bytes.get(..needed_bytes).unwrap_or(&[]));
         for &(pa, len, rel) in &scratch.meta {
             let entry = UndoEntry {
                 op_seq,

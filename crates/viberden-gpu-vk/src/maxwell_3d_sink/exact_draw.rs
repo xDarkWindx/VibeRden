@@ -989,6 +989,7 @@ impl super::data_stage::DataStage {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<PreparedDrawOutcome, GpuExecError> {
         let t_draw_entry = self.perf.start_timer();
+        self.prime_draw_scratch();
         self.caches_used_since_sync = true;
         if env.device_local_bytes != self.last_device_local_bytes {
             self.last_device_local_bytes = env.device_local_bytes;

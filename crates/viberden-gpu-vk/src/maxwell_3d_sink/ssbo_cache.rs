@@ -2274,7 +2274,9 @@ impl SsboContentCache {
         let mut ranges = Vec::new();
         bus.resolve_gpu_physical_ranges(GpuVAddr::new(start), ByteLen::new(len), &mut ranges)
             .ok()?;
-        if dirty_surfaces.is_some_and(|d| d.overlaps(&ranges)) {
+        if dirty_surfaces.is_some_and(|d| d.overlaps(&ranges))
+            || bus.overlaps_in_flight_image_write(&ranges)
+        {
             return None;
         }
         Some(JoinedWindow {

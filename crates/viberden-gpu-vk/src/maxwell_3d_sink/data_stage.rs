@@ -145,6 +145,8 @@ pub(super) struct DataStage {
     pub(super) caches_used_since_sync: bool,
     pub(super) scratch_tex_handles_vs: Vec<(u32, u32)>,
     pub(super) scratch_tex_handles_fs: Vec<(u32, u32)>,
+    pub(super) draw_scratch_pool: Vec<RecycledDrawScratch>,
+    pub(super) compute_scratch_pool: Vec<RecycledComputeScratch>,
     pub(super) list_slots: Arc<ListSlotTable>,
 }
 
@@ -382,37 +384,77 @@ impl DataStage {
         reason = "on the path of every draw or dispatch"
     )]
     pub(super) fn recycle_draw_scratch(&mut self, recycled: &mut RecycledDrawScratch) {
-        if let Some(v) = recycled.cbufs.take() {
+        const MAX_DRAW_SCRATCH_POOL: usize = 64;
+        if self.draw_scratch_pool.len() < MAX_DRAW_SCRATCH_POOL {
+            self.draw_scratch_pool.push(std::mem::take(recycled));
+        } else {
+            *recycled = RecycledDrawScratch::default();
+        }
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "on the path of every draw or dispatch"
+    )]
+    pub(super) fn prime_draw_scratch(&mut self) {
+        let Some(mut recycled) = self.draw_scratch_pool.pop() else {
+            return;
+        };
+        if self.scratch_cbufs.capacity() == 0
+            && let Some(v) = recycled.cbufs.take()
+        {
             self.scratch_cbufs = v;
         }
-        if let Some(v) = recycled.cbuf_ids.take() {
+        if self.scratch_cbuf_ids.capacity() == 0
+            && let Some(v) = recycled.cbuf_ids.take()
+        {
             self.scratch_cbuf_ids = v;
         }
-        if let Some(v) = recycled.resident_ubos.take() {
+        if self.scratch_resident_ubos.capacity() == 0
+            && let Some(v) = recycled.resident_ubos.take()
+        {
             self.scratch_resident_ubos = v;
         }
-        if let Some(v) = recycled.vertex_buffers.take() {
+        if self.scratch_vertex_buffers.capacity() == 0
+            && let Some(v) = recycled.vertex_buffers.take()
+        {
             self.scratch_vertex_buffers = v;
         }
-        if let Some(v) = recycled.resident_vbs.take() {
+        if self.scratch_resident_vbs.capacity() == 0
+            && let Some(v) = recycled.resident_vbs.take()
+        {
             self.scratch_resident_vbs = v;
         }
-        if let Some(v) = recycled.tex_handles_vs.take() {
+        if self.scratch_tex_handles_vs.capacity() == 0
+            && let Some(v) = recycled.tex_handles_vs.take()
+        {
             self.scratch_tex_handles_vs = v;
         }
-        if let Some(v) = recycled.tex_handles_fs.take() {
+        if self.scratch_tex_handles_fs.capacity() == 0
+            && let Some(v) = recycled.tex_handles_fs.take()
+        {
             self.scratch_tex_handles_fs = v;
         }
-        if let Some(v) = recycled.blend_states.take() {
+        if self.scratch_blend_states.capacity() == 0
+            && let Some(v) = recycled.blend_states.take()
+        {
             self.scratch_blend_states = v;
         }
-        if let Some(v) = recycled.vertex_layout.take() {
+        if self.scratch_vertex_layout.streams.capacity() == 0
+            && self.scratch_vertex_layout.attributes.capacity() == 0
+            && let Some(v) = recycled.vertex_layout.take()
+        {
             self.scratch_vertex_layout = v;
         }
-        if let Some(v) = recycled.fetched_ssbos.take() {
+        if self.scratch_ssbo_acc.slices.capacity() == 0
+            && let Some(v) = recycled.fetched_ssbos.take()
+        {
             self.recycle_fetched_ssbos(v);
         }
-        if let Some(v) = recycled.early_copies.take() {
+        if self.scratch_early_copies.capacity() == 0
+            && let Some(v) = recycled.early_copies.take()
+        {
             self.scratch_early_copies = v;
         }
     }
@@ -423,33 +465,90 @@ impl DataStage {
         reason = "on the path of every draw or dispatch"
     )]
     pub(super) fn recycle_compute_scratch(&mut self, recycled: &mut RecycledComputeScratch) {
-        if let Some(mut v) = recycled.cbufs.take() {
+        const MAX_COMPUTE_SCRATCH_POOL: usize = 64;
+        if self.compute_scratch_pool.len() < MAX_COMPUTE_SCRATCH_POOL {
+            if let Some(v) = recycled.cbufs.as_mut() {
+                v.clear();
+            }
+            if let Some(v) = recycled.cbuf_ids.as_mut() {
+                v.clear();
+            }
+            if let Some(v) = recycled.resident_ubos.as_mut() {
+                v.clear();
+            }
+            if let Some(v) = recycled.ssbo_ranges.as_mut() {
+                v.clear();
+            }
+            if let Some(v) = recycled.ssbo_min_ends.as_mut() {
+                v.clear();
+            }
+            if let Some(v) = recycled.ssbo_writebacks.as_mut() {
+                v.clear();
+            }
+            if let Some(v) = recycled.rw_meta.as_mut() {
+                v.clear();
+            }
+            if let Some(v) = recycled.early_copies.as_mut() {
+                v.clear();
+            }
+            self.compute_scratch_pool.push(std::mem::take(recycled));
+        } else {
+            *recycled = RecycledComputeScratch::default();
+        }
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "on the path of every draw or dispatch"
+    )]
+    pub(super) fn prime_compute_scratch(&mut self) {
+        let Some(mut recycled) = self.compute_scratch_pool.pop() else {
+            return;
+        };
+        if self.scratch_compute_cbufs.capacity() == 0
+            && let Some(mut v) = recycled.cbufs.take()
+        {
             v.clear();
             self.scratch_compute_cbufs = v;
         }
-        if let Some(mut v) = recycled.cbuf_ids.take() {
+        if self.scratch_compute_cbuf_ids.capacity() == 0
+            && let Some(mut v) = recycled.cbuf_ids.take()
+        {
             v.clear();
             self.scratch_compute_cbuf_ids = v;
         }
-        if let Some(mut v) = recycled.resident_ubos.take() {
+        if self.scratch_compute_resident_ubos.capacity() == 0
+            && let Some(mut v) = recycled.resident_ubos.take()
+        {
             v.clear();
             self.scratch_compute_resident_ubos = v;
         }
-        if let Some(v) = recycled.ssbo_ranges.take() {
+        if self.scratch_compute_ssbo_acc.ranges.capacity() == 0
+            && let Some(v) = recycled.ssbo_ranges.take()
+        {
             self.scratch_compute_ssbo_acc.ranges = v;
         }
-        if let Some(v) = recycled.ssbo_min_ends.take() {
+        if self.scratch_compute_ssbo_acc.min_ends.capacity() == 0
+            && let Some(v) = recycled.ssbo_min_ends.take()
+        {
             self.scratch_compute_ssbo_acc.min_ends = v;
         }
-        if let Some(v) = recycled.ssbo_writebacks.take() {
+        if self.scratch_compute_ssbo_acc.writebacks.capacity() == 0
+            && let Some(v) = recycled.ssbo_writebacks.take()
+        {
             self.scratch_compute_ssbo_acc.writebacks = v;
         }
         self.scratch_compute_ssbo_acc.clear();
-        if let Some(mut v) = recycled.rw_meta.take() {
+        if self.scratch_compute_rw_meta.capacity() == 0
+            && let Some(mut v) = recycled.rw_meta.take()
+        {
             v.clear();
             self.scratch_compute_rw_meta = v;
         }
-        if let Some(mut v) = recycled.early_copies.take() {
+        if self.scratch_early_copies.capacity() == 0
+            && let Some(mut v) = recycled.early_copies.take()
+        {
             v.clear();
             self.scratch_early_copies = v;
         }
@@ -718,6 +817,7 @@ impl DataStage {
         compute_sink: &mut VkKeplerComputeSink,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<PreparedComputeData, GpuExecError> {
+        self.prime_compute_scratch();
         let target = self.compute_dummy_target;
         let timers_enabled = self.perf.timing_enabled();
         let shader = compute_sink.prepare_shader_for_resident(snapshot, bus, timers_enabled)?;

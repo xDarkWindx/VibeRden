@@ -2830,10 +2830,17 @@ impl<T, L> HostMemory<T, L> {
         let mut state = self.lock_gate()?;
         let pre_armed = self.armed_invalidation_epoch.load(Ordering::Acquire);
         let owner = ProducerOwner::Image(image_handle);
-        let mut all_partial_ok = preserve_beside_out.is_some()
-            && partial_pages
-                .iter()
-                .all(|&p| state.ledger.is_page_eligible_for_self_beside(owner, p));
+        let mut eligible_partials: Vec<PageIndex> = Vec::new();
+        if preserve_beside_out.is_some() && !partial_pages.is_empty() {
+            eligible_partials.reserve(partial_pages.len());
+            for &p in &partial_pages {
+                if state.ledger.is_page_eligible_for_self_beside(owner, p) {
+                    eligible_partials.push(p);
+                }
+            }
+        }
+        let mut all_partial_ok =
+            preserve_beside_out.is_some() && eligible_partials.len() == partial_pages.len();
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
         let stamps_before = state.ledger.armed_invalidation_epoch();
         let mut changed_pages: Vec<PageIndex> = Vec::new();
@@ -2866,20 +2873,16 @@ impl<T, L> HostMemory<T, L> {
             }
         }
         let mut any_restamped = false;
-        if all_partial_ok
-            && !partial_pages.is_empty()
+        if !eligible_partials.is_empty()
             && let Some(out) = preserve_beside_out
         {
-            out.reserve(partial_pages.len());
-            for &p in &partial_pages {
+            out.reserve(eligible_partials.len());
+            for &p in &eligible_partials {
                 if let Some(ep) = state.ledger.restamp_sole_producer_beside_page(owner, p)? {
                     out.push((p, ep));
                     any_restamped = true;
                 } else {
                     all_partial_ok = false;
-                    out.clear();
-                    any_restamped = false;
-                    break;
                 }
             }
         }

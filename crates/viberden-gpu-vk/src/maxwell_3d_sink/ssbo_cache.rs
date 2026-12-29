@@ -2339,6 +2339,7 @@ impl SsboContentCache {
                 return false;
             };
             let mut total_pages = 0_usize;
+            let mut partial_boundary_pages: Vec<PageIndex> = Vec::new();
             for &(pa, len) in new_phys {
                 if len == 0 {
                     continue;
@@ -2353,17 +2354,19 @@ impl SsboContentCache {
                 if total_pages > MAX_SELF_MARK_PAGES {
                     return false;
                 }
-                if !entry.hot_pages.is_empty() {
-                    let whole_end = pa.saturating_add(len) & !0xFFF;
-                    let p0_partial = (pa & 0xFFF) != 0 || whole_end <= (p0 << 12);
-                    if p0_partial && entry.is_hot_page(PageIndex::new(p0)) {
-                        SSBO_SELF_MARK_FAIL_HOT.fetch_add(1, Ordering::Relaxed);
-                        return false;
+                let whole_end = pa.saturating_add(len) & !0xFFF;
+                let p0_partial = (pa & 0xFFF) != 0 || whole_end <= (p0 << 12);
+                if p0_partial {
+                    let pg = PageIndex::new(p0);
+                    if !partial_boundary_pages.contains(&pg) {
+                        partial_boundary_pages.push(pg);
                     }
-                    let p1_partial = p1 != p0 && (pa.saturating_add(len) & 0xFFF) != 0;
-                    if p1_partial && entry.is_hot_page(PageIndex::new(p1)) {
-                        SSBO_SELF_MARK_FAIL_HOT.fetch_add(1, Ordering::Relaxed);
-                        return false;
+                }
+                let p1_partial = p1 != p0 && (pa.saturating_add(len) & 0xFFF) != 0;
+                if p1_partial {
+                    let pg = PageIndex::new(p1);
+                    if !partial_boundary_pages.contains(&pg) {
+                        partial_boundary_pages.push(pg);
                     }
                 }
             }
@@ -2424,8 +2427,34 @@ impl SsboContentCache {
                 entry.forget_hot_page_regions();
                 entry.bump_meta_rev();
             }
-            if capped || !partial_preserved {
+            let mut non_hot_partials_ok = partial_preserved;
+            let mut any_hot_partial = false;
+            if !partial_boundary_pages.is_empty() {
+                let mut all_accounted = true;
+                for &pg in &partial_boundary_pages {
+                    if let Ok(hidx) = entry.hot_pages.binary_search_by_key(&pg, |h| h.page) {
+                        if let Some(hp) = entry.hot_pages.get_mut(hidx) {
+                            hp.checked_submit_seq = 0;
+                        }
+                        if let Some(st) = entry.hot_page_stamps.get_mut(hidx) {
+                            st.1 = ContentEpoch::ZERO;
+                        }
+                        any_hot_partial = true;
+                    } else if !partial_preserved && !restamped_beside.iter().any(|&(rp, _)| rp == pg)
+                    {
+                        all_accounted = false;
+                    }
+                }
                 if !partial_preserved {
+                    non_hot_partials_ok = all_accounted;
+                }
+            }
+            if any_hot_partial {
+                entry.hot_checked_submit_seq = 0;
+                entry.last_validated_fast = (0, None, None, None, None, 0, 0);
+            }
+            if capped || !non_hot_partials_ok {
+                if !non_hot_partials_ok {
                     SSBO_SELF_MARK_FAIL_PART.fetch_add(1, Ordering::Relaxed);
                 }
                 (removed_any_hot, removed_any_hot)

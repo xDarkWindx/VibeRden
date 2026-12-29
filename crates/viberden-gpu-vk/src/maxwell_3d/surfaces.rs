@@ -473,7 +473,9 @@ impl Maxwell3dVkSession {
             supports_storage: false,
             is_depth_stencil: true,
         };
-        let (image, memory, views) = if let Some(pooled) = self.surface_image_pool.take(&shape) {
+        let first_phys = key.phys_ranges.first().map_or(0, |&(p, _)| p);
+        let (image, memory, views) =
+            if let Some(pooled) = self.surface_image_pool.take_for_phys(&shape, first_phys) {
             (pooled.image, pooled.memory, pooled.views)
         } else {
             self.count_surface_image();

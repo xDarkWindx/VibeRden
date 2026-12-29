@@ -57,9 +57,10 @@ impl Maxwell3dVkSession {
             supports_storage,
             is_depth_stencil: false,
         };
+        let first_phys = key.phys_ranges.first().map_or(0, |&(p, _)| p);
         if !key.is_3d
             && key.depth <= 1
-            && let Some(pooled) = self.surface_image_pool.take(&shape)
+            && let Some(pooled) = self.surface_image_pool.take_for_phys(&shape, first_phys)
         {
             return Ok((pooled.image, pooled.memory, pooled.views));
         }

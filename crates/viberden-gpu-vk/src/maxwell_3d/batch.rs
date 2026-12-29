@@ -525,33 +525,9 @@ impl Maxwell3dVkSession {
                 self.last_presented = LastPresentedSource::None;
             }
         }
-        // Selectively tombstone only descriptor sets referencing the retired surface/feedback
-        // views so unrelated live sets stay hot across frames.
-        if !self.persistent_desc_cache.is_empty() {
-            let n = self.persistent_desc_cache.invalidate_handles(
-                retired
-                    .iter()
-                    .flat_map(|r| r.views.values().map(|&v| vk::Handle::as_raw(v)))
-                    .chain(
-                        evicted_fb
-                            .iter()
-                            .flat_map(|fb| fb.views.values().map(|&v| vk::Handle::as_raw(v))),
-                    ),
-            );
-            super::descriptors::record_pers_inv_surf(n);
-        }
-        if !self.desc_set_cache.is_empty() {
-            let _ = self.desc_set_cache.invalidate_handles(
-                retired
-                    .iter()
-                    .flat_map(|r| r.views.values().map(|&v| vk::Handle::as_raw(v)))
-                    .chain(
-                        evicted_fb
-                            .iter()
-                            .flat_map(|fb| fb.views.values().map(|&v| vk::Handle::as_raw(v))),
-                    ),
-            );
-        }
+        // Retired surfaces and evicted feedback copies keep their `VkImageView`s alive in
+        // `SurfaceImagePool` / `feedback_image_pool`; descriptor caches are invalidated in
+        // `recycle_transient` / `destroy_transient` right before actual Vulkan destruction.
         self.retire(DrawTransient {
             retired_surfaces: retired,
             pooled_feedback_images: evicted_fb,
@@ -836,7 +812,7 @@ impl Maxwell3dVkSession {
                 let gone = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
                 self.retire(gone);
                 self.batch_retained_pipelines.clear();
-                self.reset_transient_draw_pools();
+                self.reset_all_draw_pools_on_error();
                 self.pending_ops = 0;
                 return Err(err);
             }

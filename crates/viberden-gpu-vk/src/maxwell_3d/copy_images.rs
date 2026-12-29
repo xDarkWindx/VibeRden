@@ -345,23 +345,6 @@ impl Maxwell3dVkSession {
             let in_heap = |kept: &CachedMipChainImage| is_in_heap(heap, &kept.fb);
             let evicted = (self.mip_chain_cache).insert(cache_key.clone(), chain, in_heap);
             (self.perf.wk_mc_evicts).fetch_add(evicted.len() as u64, Ordering::Relaxed);
-            if !evicted.is_empty() {
-                if !self.persistent_desc_cache.is_empty() {
-                    let n = self.persistent_desc_cache.invalidate_handles(
-                        evicted
-                            .iter()
-                            .flat_map(|old| old.fb.views.values().map(|&v| vk::Handle::as_raw(v))),
-                    );
-                    super::descriptors::record_pers_inv_mc(n);
-                }
-                if !self.desc_set_cache.is_empty() {
-                    let _ = self.desc_set_cache.invalidate_handles(
-                        evicted
-                            .iter()
-                            .flat_map(|old| old.fb.views.values().map(|&v| vk::Handle::as_raw(v))),
-                    );
-                }
-            }
             (transient.pooled_feedback_images).extend(evicted.into_iter().map(|old| old.fb));
             self.note_kept_copies();
         }

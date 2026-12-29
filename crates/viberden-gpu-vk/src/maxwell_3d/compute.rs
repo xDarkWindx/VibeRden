@@ -2202,7 +2202,7 @@ impl Maxwell3dVkSession {
         self.pending_ops = 0;
         if let Err(err) = done {
             self.retire(prev);
-            self.reset_transient_draw_pools();
+            self.reset_all_draw_pools_on_error();
             return Err(err);
         }
         self.recycle_transient(&mut prev);

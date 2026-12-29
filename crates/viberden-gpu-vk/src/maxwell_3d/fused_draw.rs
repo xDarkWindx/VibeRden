@@ -1671,9 +1671,7 @@ impl Maxwell3dVkSession {
         if !self.in_flight_batches.is_empty() {
             let _ = self.wait_all_in_flight_batches();
         }
-        self.uniform_keep_cache.clear();
         self.desc_set_cache.clear();
-        self.retire_persistent_desc_pool();
         self.reusable_desc_pool_allocs = 0;
         if let Some(ctx) = self.context.as_ref() {
             self.upload_arena.reset(ctx);
@@ -1690,6 +1688,13 @@ impl Maxwell3dVkSession {
                 )
             };
         }
+    }
+
+    /// Resets transient pools AND retires cross-frame UBO/descriptor caches after a submission error.
+    pub(super) fn reset_all_draw_pools_on_error(&mut self) {
+        self.reset_transient_draw_pools();
+        self.uniform_keep_cache.clear();
+        self.retire_persistent_desc_pool();
     }
 
     pub(super) fn prepare_fused_rt_uploads(

@@ -617,17 +617,6 @@ impl Maxwell3dVkSession {
                     if there == Some(false)
                         && let Some(old) = self.feedback_copy_cache.remove(&cache_key)
                     {
-                        if !self.persistent_desc_cache.is_empty() {
-                            let n = self.persistent_desc_cache.invalidate_handles(
-                                old.fb.views.values().map(|&v| vk::Handle::as_raw(v)),
-                            );
-                            super::descriptors::record_pers_inv_fb(n);
-                        }
-                        if !self.desc_set_cache.is_empty() {
-                            let _ = self.desc_set_cache.invalidate_handles(
-                                old.fb.views.values().map(|&v| vk::Handle::as_raw(v)),
-                            );
-                        }
                         transient.pooled_feedback_images.push(old.fb);
                     }
                     if there != Some(true) {
@@ -640,23 +629,6 @@ impl Maxwell3dVkSession {
                         let heap = self.bindless_heap.as_ref();
                         let in_heap = |kept: &CachedFeedbackImage| is_in_heap(heap, &kept.fb);
                         let evicted = self.feedback_copy_cache.insert(cache_key, copy, in_heap);
-                        if !evicted.is_empty() {
-                            if !self.persistent_desc_cache.is_empty() {
-                                let n = self.persistent_desc_cache.invalidate_handles(
-                                    evicted.iter().flat_map(|old| {
-                                        old.fb.views.values().map(|&v| vk::Handle::as_raw(v))
-                                    }),
-                                );
-                                super::descriptors::record_pers_inv_fb(n);
-                            }
-                            if !self.desc_set_cache.is_empty() {
-                                let _ = self.desc_set_cache.invalidate_handles(
-                                    evicted.iter().flat_map(|old| {
-                                        old.fb.views.values().map(|&v| vk::Handle::as_raw(v))
-                                    }),
-                                );
-                            }
-                        }
                         (transient.pooled_feedback_images)
                             .extend(evicted.into_iter().map(|old| old.fb));
                         self.note_kept_copies();
@@ -2030,7 +2002,11 @@ impl Maxwell3dVkSession {
                 self.retire(std::mem::replace(transient, DrawTransient::empty()));
             }
             self.batch_retained_pipelines.clear();
-            self.reset_transient_draw_pools();
+            if is_done {
+                self.reset_transient_draw_pools();
+            } else {
+                self.reset_all_draw_pools_on_error();
+            }
             self.pending_ops = 0;
             readbacks?
         };

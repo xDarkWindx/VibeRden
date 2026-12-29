@@ -28,6 +28,7 @@ pub(super) type SurfaceViews = FxHashMap<ResidentSurfaceViewKey, vk::ImageView>;
 pub(super) struct PooledSurfaceImage {
     shape: SurfaceImageShape,
     bytes: usize,
+    last_phys: u64,
     pub(super) image: vk::Image,
     pub(super) memory: vk::DeviceMemory,
     pub(super) views: SurfaceViews,
@@ -70,7 +71,18 @@ impl SurfaceImagePool {
         self.0.bytes()
     }
 
+    /// Takes out an image of `shape`, preferring one last owned by `first_phys`.
+    pub(super) fn take_for_phys(
+        &mut self,
+        shape: &SurfaceImageShape,
+        first_phys: u64,
+    ) -> Option<PooledSurfaceImage> {
+        self.0
+            .take_preferring(shape, |img| img.last_phys == first_phys)
+    }
+
     /// Takes out an image of `shape`.
+    #[cfg(test)]
     pub(super) fn take(&mut self, shape: &SurfaceImageShape) -> Option<PooledSurfaceImage> {
         self.0.take(shape)
     }
@@ -99,6 +111,7 @@ impl SurfaceImagePool {
                 is_depth_stencil: surface.key.is_depth_stencil,
             },
             bytes: surface.footprint_bytes,
+            last_phys: surface.key.phys_ranges.first().map_or(0, |&(p, _)| p),
             image: surface.image,
             memory: surface.memory,
             views: surface.views,

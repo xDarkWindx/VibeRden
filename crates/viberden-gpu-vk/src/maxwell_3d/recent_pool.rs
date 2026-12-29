@@ -48,6 +48,23 @@ impl<T: Kept> RecentPool<T> {
         self.most_bytes
     }
 
+    /// Takes out one of `shape`, preferring the newest matching `prefer` so pooled views stay
+    /// paired with the guest surface that previously referenced them.
+    pub(super) fn take_preferring(
+        &mut self,
+        shape: &T::Shape,
+        prefer: impl Fn(&T) -> bool,
+    ) -> Option<T> {
+        let idx = self
+            .kept
+            .iter()
+            .rposition(|kept| kept.shape() == shape && prefer(kept))
+            .or_else(|| self.kept.iter().rposition(|kept| kept.shape() == shape))?;
+        let kept = self.kept.remove(idx)?;
+        self.bytes = self.bytes.saturating_sub(kept.bytes());
+        Some(kept)
+    }
+
     /// Takes out one of `shape`, the last that came.
     pub(super) fn take(&mut self, shape: &T::Shape) -> Option<T> {
         let newest = self.kept.iter().rposition(|kept| kept.shape() == shape)?;

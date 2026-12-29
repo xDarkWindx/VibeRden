@@ -1,0 +1,1396 @@
+//! Constants of draws, looked up by the front while the data stage is still busy with earlier
+//! commands.
+//!
+//! The front sees the commands in their order, so it knows the inline constants that the data stage
+//! has yet to write. It keeps a copy of each window of constants that draws read, writes the inline
+//! constants into the copies as they pass, and hands every draw the bytes that belong to it. The
+//! data stage takes them only while nothing else wrote to that memory since ([`FoundConstants`]),
+//! and otherwise reads them as it does without all this.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use viberden_policy::ConstantsAheadMode;
+use viberden_types::GpuVAddr;
+
+use super::pipeline_queue::PieceHasher;
+use super::{
+    BackDrawBase, BackDrawDelta, InlineCbufBatch, MAX_CONST_BUFFER_SLOTS,
+    Maxwell3dConstBufferBinding, Maxwell3dDrawState, NUM_BIND_GROUP_STAGES,
+};
+
+type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PieceHasher>>;
+type Bound = [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES];
+
+/// Bytes of one window of constants, up to [`Self::INLINE`] of them without an allocation that one
+/// thread would make and another one free.
+#[derive(Debug, Clone)]
+pub enum ConstBytes {
+    /// Few bytes.
+    Inline {
+        /// How many of `data` there are.
+        len: u16,
+        /// The bytes, and then whatever.
+        data: [u8; Self::INLINE],
+    },
+    /// Many bytes.
+    Shared(Arc<[u8]>),
+}
+
+impl ConstBytes {
+    /// The most bytes that need no allocation.
+    pub const INLINE: usize = 128;
+
+    /// A copy of `slice`.
+    #[must_use]
+    pub fn from_slice(slice: &[u8]) -> Self {
+        if slice.len() <= Self::INLINE
+            && let Ok(len) = u16::try_from(slice.len())
+        {
+            let mut data = [0u8; Self::INLINE];
+            if let Some(dst) = data.get_mut(..slice.len()) {
+                dst.copy_from_slice(slice);
+            }
+            return Self::Inline { len, data };
+        }
+        Self::Shared(Arc::from(slice))
+    }
+
+    /// The bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
+            Self::Shared(arc) => arc.as_ref(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for ConstBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::Deref for ConstBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// What a shader reads of one of the constant buffers that are bound for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstantWindow {
+    /// Stage, as the groups of bindings count them.
+    pub group: u8,
+    /// Slot in the group.
+    pub slot: u8,
+    /// Whether the shader also picks bytes by a number that only it knows.
+    pub whole: bool,
+    /// Bytes up to the last one that the shader names.
+    pub declared: u32,
+}
+
+impl ConstantWindow {
+    /// The most bytes that a constant buffer has.
+    pub const MAX_BYTES: u32 = 65536;
+    /// Step that a host may round the range of a descriptor up to.
+    pub const RANGE_ROUNDING: u64 = 256;
+
+    /// Bytes to read from a buffer that the guest bound with `size`, and bytes that the shader is
+    /// given, which are zero past those. `is_zero_past_range` tells that the host gives zeros past
+    /// the range of a descriptor by itself.
+    #[must_use]
+    pub fn lens(self, size: u32, is_zero_past_range: bool) -> (u32, u32) {
+        if self.whole {
+            let read = size.min(Self::MAX_BYTES);
+            let len = Self::whole_len(
+                u64::from(read),
+                u64::from(self.declared),
+                is_zero_past_range,
+            );
+            let len = u32::try_from(len).unwrap_or(self.declared);
+            (read.min(len), len)
+        } else {
+            (self.declared.min(size), self.declared)
+        }
+    }
+
+    /// Bytes to give a shader that picks its constants itself, of a buffer of `size`.
+    ///
+    /// Past `size` the hardware reads zero. The host does too past the range of the descriptor, but
+    /// it may round that range up by [`Self::RANGE_ROUNDING`], so the rest of the last step is
+    /// filled with zeros. A host that promises nothing gets zeros up to `declared`.
+    #[must_use]
+    pub fn whole_len(size: u64, declared: u64, is_zero_past_range: bool) -> u64 {
+        if is_zero_past_range {
+            size.max(1)
+                .next_multiple_of(Self::RANGE_ROUNDING)
+                .min(declared)
+        } else {
+            declared
+        }
+    }
+}
+
+/// All that the shaders of a draw read of constant buffers, in the order that the data stage wants
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DrawConstantNeeds {
+    /// The windows.
+    pub windows: Vec<ConstantWindow>,
+    /// [`ConstantWindow::lens`].
+    pub is_zero_past_range: bool,
+}
+
+/// One window with its bytes, which are right for the draw as long as
+/// - nobody but inline constants wrote to the 2 MiB of memory around `phys` since: the count of
+///   those writes is still `writes`;
+/// - no program or image of the GPU has newer bytes for it.
+#[derive(Debug, Clone)]
+pub struct FoundConstants {
+    /// The bytes, as long as the shader wants them.
+    pub bytes: ConstBytes,
+    /// Two windows with the same number have the same bytes.
+    pub id: u64,
+    /// Where the guest bound them.
+    pub va: u64,
+    /// How many of the bytes are from memory.
+    pub read: u32,
+    /// Where they are in the memory of the guest, in one piece.
+    pub phys: u64,
+    /// Writes to that part of the memory before the bytes were read.
+    pub writes: u64,
+}
+
+/// What the front has for one draw.
+#[derive(Debug, Clone, Default)]
+pub struct ConstantsAhead {
+    /// Number of the set of shaders, to tell their needs with ([`ConstantsShared::tell_needs`]).
+    pub programs: u32,
+    /// What the front took the shaders to need. `None` before anybody told.
+    pub needs: Option<Arc<DrawConstantNeeds>>,
+    /// Which mapping the addresses went through: that of the GPU, and that of the guest.
+    pub mapping: (u64, u64),
+    /// One for each window of `needs`. `None` where the data stage has to look.
+    pub found: Vec<Option<FoundConstants>>,
+}
+
+/// Declares counters and how the log names them.
+macro_rules! counters {
+    ($($(#[$doc:meta])* $name:ident),+ $(,)?) => {
+        /// How often the constants of a window came from the front, and why not.
+        #[derive(Debug, Default)]
+        pub struct ConstantsCounters {
+            $($(#[$doc])* pub $name: AtomicU64,)+
+        }
+
+        impl std::fmt::Display for ConstantsCounters {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let mut space = "";
+                $(
+                    write!(f, "{space}{}={}", stringify!($name), self.$name.load(Ordering::Relaxed))?;
+                    space = " ";
+                )+
+                let _ = space;
+                Ok(())
+            }
+        }
+    };
+}
+
+counters! {
+    /// Windows that the front looked for.
+    looked,
+    /// Those that it had as they were.
+    kept,
+    /// Those that it read from memory.
+    read,
+    /// Draws whose shaders nobody had told the needs of.
+    needs_unknown,
+    /// Windows without a buffer, or with one that is not in one piece.
+    not_in_one_piece,
+    /// Windows with bytes that the GPU has newer ones for.
+    gpu_has_newer,
+    /// Windows that somebody wrote to right then.
+    being_written,
+    /// Windows with inline constants on the way that a write of another kind may come after.
+    order_unknown,
+    /// Windows that the data stage took.
+    taken,
+    /// Those of them that it had to compare with memory.
+    compared,
+    /// Those that it did not, because the shaders need something else.
+    refused_needs,
+    /// Because the memory is mapped otherwise by now.
+    refused_mapping,
+    /// Because somebody wrote to that memory.
+    refused_written,
+    /// Because a program or an image of the GPU has it.
+    refused_gpu,
+    /// Windows that came out different in [`ConstantsAheadMode::Verify`].
+    wrong,
+}
+
+fn count(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What the front and the data stage tell each other.
+#[derive(Debug, Default)]
+pub struct ConstantsShared {
+    mode: ConstantsAheadMode,
+    needs: Mutex<Vec<Option<Arc<DrawConstantNeeds>>>>,
+    /// Counts the changes of `needs`.
+    needs_told: AtomicU64,
+    /// The first windows that came out different.
+    first_wrong: Mutex<Vec<String>>,
+    /// Place in the stream up to which the data stage ran all commands.
+    done: AtomicU64,
+    /// For the log.
+    pub counters: ConstantsCounters,
+}
+
+impl ConstantsShared {
+    /// For one session.
+    #[must_use]
+    pub fn new(mode: ConstantsAheadMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the front looks up constants.
+    #[must_use]
+    pub const fn mode(&self) -> ConstantsAheadMode {
+        self.mode
+    }
+
+    /// The data stage ran all commands up to `seq`. It says so before a later command may tell the
+    /// guest: what the guest writes to memory after that must not be taken for older than inline
+    /// constants from before.
+    pub fn note_done(&self, seq: u64) {
+        self.done.store(seq, Ordering::Release);
+    }
+
+    /// The set of shaders `programs` ([`ConstantsAhead::programs`]) needs `needs`.
+    pub fn tell_needs(&self, programs: u32, needs: DrawConstantNeeds) {
+        let mut all = self.needs.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = usize::try_from(programs).unwrap_or(usize::MAX);
+        if at >= ConstantsTracker::MAX_PROGRAMS {
+            return;
+        }
+        if all.len() <= at {
+            all.resize(at.saturating_add(1), None);
+        }
+        if let Some(slot) = all.get_mut(at) {
+            *slot = Some(Arc::new(needs));
+        }
+        drop(all);
+        self.needs_told.fetch_add(1, Ordering::Release);
+    }
+
+    /// The data stage had `right` where the front had `given`. `now` is what is in memory.
+    pub fn note_wrong(&self, given: &FoundConstants, right: &[u8], now: &[u8]) {
+        count(&self.counters.wrong);
+        let mut first = self
+            .first_wrong
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if first.len() < 16 {
+            let words = |bytes: &[u8]| -> Vec<u32> {
+                (bytes.as_chunks::<4>().0.iter())
+                    .map(|word| u32::from_le_bytes(*word))
+                    .collect()
+            };
+            let (given_words, right, now) = (words(&given.bytes), words(right), words(now));
+            let other = |at: &usize| given_words.get(*at) != right.get(*at);
+            let differing: Vec<usize> = (0..given_words.len()).filter(other).collect();
+            let shown = differing.iter().take(4).map(|&at| {
+                let word = |of: &[u32]| of.get(at).copied().unwrap_or(0);
+                let (given, right, now) = (word(&given_words), word(&right), word(&now));
+                format!(" [{at}] front={given:#x} data={right:#x} memory={now:#x}")
+            });
+            first.push(format!(
+                "\n  va={:#x} phys={:#x} read={} words_differing={}{}",
+                given.va,
+                given.phys,
+                given.read,
+                differing.len(),
+                shown.collect::<String>(),
+            ));
+        }
+    }
+
+    /// For the log: the counters, and the first window that came out different.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let first = self
+            .first_wrong
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        format!("{}{}", self.counters, first.concat())
+    }
+
+    fn needs_of(&self, programs: u32) -> Option<Arc<DrawConstantNeeds>> {
+        let all = self.needs.lock().unwrap_or_else(PoisonError::into_inner);
+        all.get(usize::try_from(programs).ok()?)?.clone()
+    }
+}
+
+/// Memory of the guest, as the front may look at it: it never waits, and never fetches anything
+/// from the GPU. Without an answer the data stage looks itself.
+pub trait ConstantsMemory {
+    /// Where `len` bytes at `va` are in the memory of the guest, if they are there in one piece.
+    fn constants_at(&mut self, _va: u64, _len: u64) -> Option<u64> {
+        None
+    }
+
+    /// Generations of the two mappings that [`Self::constants_at`] goes through.
+    fn constants_mapping(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    /// Writes to the 2 MiB around `phys` so far, without those of inline constants.
+    fn writes_around(&self, _phys: u64) -> Option<u64> {
+        None
+    }
+
+    /// Writes to memory that all counts tell of.
+    fn writes_told(&self) -> u64 {
+        0
+    }
+
+    /// Writes to memory that began. While there are more of them than [`Self::writes_told`], a
+    /// count may tell of bytes that are not there yet.
+    fn writes_begun(&self) -> u64 {
+        0
+    }
+
+    /// Whether the GPU has newer bytes for `len` bytes at `phys`.
+    fn gpu_has_newer(&self, _phys: u64, _len: u64) -> bool {
+        true
+    }
+
+    /// Copies the bytes at `phys`. Returns whether they are there.
+    fn read_constants(&mut self, _phys: u64, _dst: &mut [u8]) -> bool {
+        false
+    }
+}
+
+/// Shift of the parts of memory that [`ConstantsMemory::writes_around`] counts.
+const PART_SHIFT: u32 = 21;
+const PAGE_SHIFT: u32 = 12;
+
+/// Copy of one window of constants.
+#[derive(Debug)]
+struct KeptWindow {
+    key: WindowKey,
+    phys: u64,
+    /// When it was read: the submit, the mapping and the count of writes.
+    submit: u64,
+    mapping: (u64, u64),
+    writes: u64,
+    /// The bytes at this place of the stream, and zeros past those that are from memory.
+    now: Vec<u8>,
+    /// What the last draw got, with its number.
+    handed: Option<(ConstBytes, u64)>,
+    /// Whether `now` may differ from that.
+    changed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowKey {
+    va: u64,
+    read: u32,
+    len: u32,
+}
+
+impl std::hash::Hash for WindowKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let lens = (u64::from(self.read) << 40) ^ (u64::from(self.len) << 20);
+        state.write_u64(self.va.rotate_left(17) ^ lens);
+    }
+}
+
+/// Inline constants within one page that the data stage may not have written yet.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    seq: u64,
+    phys: u64,
+    /// Where the bytes are, counted from the first one ever.
+    at: u64,
+    len: u32,
+    /// [`ConstantsMemory::writes_around`] when the front saw them.
+    writes: Option<u64>,
+    /// Number of the one before in the same page.
+    before: Option<u64>,
+}
+
+/// Inline constants on their way to memory, in their order.
+#[derive(Debug, Default)]
+struct PendingWrites {
+    /// Number of the first one of `all`.
+    first: u64,
+    all: std::collections::VecDeque<Pending>,
+    /// Place of the first byte of `bytes`, counted from the first one ever.
+    bytes_from: u64,
+    bytes: Vec<u8>,
+    last_of_page: FastMap<u64, u64>,
+    /// Until the data stage is there, nobody knows what is on the way.
+    unknown_until: u64,
+}
+
+impl PendingWrites {
+    /// Bytes that are done with before the rest moves up.
+    const COMPACT_AT: usize = 1 << 20;
+    const MAX_BYTES: usize = 32 << 20;
+
+    fn get(&self, number: u64) -> Option<&Pending> {
+        let at = number.checked_sub(self.first)?;
+        self.all.get(usize::try_from(at).ok()?)
+    }
+
+    fn bytes_of(&self, write: &Pending) -> Option<&[u8]> {
+        let start = usize::try_from(write.at.checked_sub(self.bytes_from)?).ok()?;
+        let len = usize::try_from(write.len).ok()?;
+        self.bytes.get(start..start.checked_add(len)?)
+    }
+
+    fn drop_done(&mut self, done: u64) {
+        while self.all.front().is_some_and(|write| write.seq <= done) {
+            let _ = self.all.pop_front();
+            self.first = self.first.wrapping_add(1);
+        }
+        let end = self.bytes_from.wrapping_add(self.bytes.len() as u64);
+        let keep_from = self.all.front().map_or(end, |write| write.at);
+        let gone = usize::try_from(keep_from.wrapping_sub(self.bytes_from)).unwrap_or(0);
+        if self.all.is_empty() {
+            self.bytes.clear();
+            self.last_of_page.clear();
+            self.bytes_from = end;
+        } else if gone >= Self::COMPACT_AT && gone >= self.bytes.len() / 2 {
+            drop(self.bytes.drain(..gone));
+            self.bytes_from = keep_from;
+            let first = self.first;
+            self.last_of_page.retain(|_, number| *number >= first);
+        }
+    }
+
+    fn push(&mut self, seq: u64, phys: u64, bytes: &[u8], writes: Option<u64>) {
+        if self.bytes.len().saturating_add(bytes.len()) > Self::MAX_BYTES {
+            self.unknown_until = seq;
+            return;
+        }
+        let number = self.first.wrapping_add(self.all.len() as u64);
+        let at = self.bytes_from.wrapping_add(self.bytes.len() as u64);
+        self.bytes.extend_from_slice(bytes);
+        let before = self.last_of_page.insert(phys >> PAGE_SHIFT, number);
+        self.all.push_back(Pending {
+            seq,
+            phys,
+            at,
+            len: u32::try_from(bytes.len()).unwrap_or(0),
+            writes,
+            before,
+        });
+    }
+
+    /// Numbers of those later than `done` in the memory `[phys, phys + len)`, in their order.
+    fn over(&self, phys: u64, len: u64, done: u64, out: &mut Vec<u64>) {
+        out.clear();
+        if self.all.is_empty() || len == 0 {
+            return;
+        }
+        let end = phys.saturating_add(len);
+        for page in (phys >> PAGE_SHIFT)..=(end.saturating_sub(1) >> PAGE_SHIFT) {
+            let mut next = self.last_of_page.get(&page).copied();
+            while let Some(number) = next
+                && let Some(write) = self.get(number)
+                && write.seq > done
+            {
+                if write.phys < end && phys < write.phys.saturating_add(u64::from(write.len)) {
+                    out.push(number);
+                }
+                next = write.before;
+            }
+        }
+        out.sort_unstable();
+    }
+}
+
+/// Copies the part of `bytes` at `phys` that falls into the first `read` bytes of `into`, which is
+/// at `into_phys`. Returns whether that changed any.
+fn overlay(into: &mut [u8], into_phys: u64, read: u32, phys: u64, bytes: &[u8]) -> bool {
+    let into_end = into_phys.saturating_add(u64::from(read));
+    let start = phys.max(into_phys);
+    let end = phys.saturating_add(bytes.len() as u64).min(into_end);
+    if start >= end {
+        return false;
+    }
+    let span = |from: u64| {
+        let first = usize::try_from(start.wrapping_sub(from)).ok()?;
+        let last = usize::try_from(end.wrapping_sub(from)).ok()?;
+        Some(first..last)
+    };
+    let (Some(to), Some(of)) = (span(into_phys), span(phys)) else {
+        return false;
+    };
+    let (Some(dst), Some(src)) = (into.get_mut(to), bytes.get(of)) else {
+        return false;
+    };
+    let is_other = dst != src;
+    if is_other {
+        dst.copy_from_slice(src);
+    }
+    is_other
+}
+
+/// Shaders of a draw, by where they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Programs {
+    region: u64,
+    at: [Option<u64>; 6],
+    has_mesh: bool,
+    is_ampere: bool,
+}
+
+impl Programs {
+    fn of(state: &Maxwell3dDrawState) -> Self {
+        let (region, at) = if state.is_ampere_shader {
+            (
+                0,
+                state
+                    .ampere_shader_addresses
+                    .map(|at| at.map(GpuVAddr::get)),
+            )
+        } else {
+            let at = state.shader_offsets.map(|at| at.map(u64::from));
+            (state.program_region.get(), at)
+        };
+        Self {
+            region,
+            at,
+            has_mesh: state.mesh.is_some(),
+            is_ampere: state.is_ampere_shader,
+        }
+    }
+}
+
+/// The last draw of a channel, which the next one only tells the difference to.
+#[derive(Debug)]
+struct LastDraw {
+    /// Of the executor of the channel.
+    executor: u64,
+    bound: Box<Bound>,
+    programs: Option<u32>,
+    needs: Option<Arc<DrawConstantNeeds>>,
+    /// [`ConstantsShared::needs_told`] at the last look for `needs`.
+    needs_told: u64,
+    /// Which copy each window had.
+    copies: Vec<u32>,
+}
+
+/// Keeps the constants of draws at the place of the stream where the front is.
+#[derive(Debug, Default)]
+pub struct ConstantsTracker {
+    shared: Option<Arc<ConstantsShared>>,
+    /// Address space that `copies` are of.
+    space: Option<u64>,
+    submit: u64,
+    next_id: u64,
+    programs: HashMap<Programs, u32>,
+    draws: Vec<LastDraw>,
+    copies: Vec<KeptWindow>,
+    copied_bytes: usize,
+    by_key: FastMap<WindowKey, u32>,
+    by_page: FastMap<u64, Vec<u32>>,
+    pending: PendingWrites,
+    scratch: Vec<u8>,
+    scratch_writes: Vec<u64>,
+}
+
+impl ConstantsTracker {
+    /// Shaders that needs are kept for.
+    const MAX_PROGRAMS: usize = 65536;
+    const MAX_COPIES: usize = 16384;
+    const MAX_COPIED_BYTES: usize = 64 << 20;
+    const MAX_CHANNELS: usize = 16;
+    /// Numbers of the front, apart from those that the data stage gives.
+    const FIRST_ID: u64 = 1 << 62;
+
+    /// Keeps constants if `shared` says so.
+    #[must_use]
+    pub fn new(shared: Arc<ConstantsShared>) -> Self {
+        Self {
+            shared: (shared.mode() != ConstantsAheadMode::Off).then_some(shared),
+            next_id: Self::FIRST_ID,
+            ..Self::default()
+        }
+    }
+
+    /// Whether it keeps any.
+    #[must_use]
+    pub const fn is_on(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    /// The guest may have written to memory since: a submit began, or it was waited for.
+    pub fn begin_submit(&mut self, space: u64) {
+        self.submit = self.submit.wrapping_add(1);
+        if self.shared.is_some() && self.space != Some(space) {
+            self.forget_copies();
+            self.space = Some(space);
+        }
+    }
+
+    /// The same without a new submit.
+    pub fn note_guest_may_have_written(&mut self) {
+        self.submit = self.submit.wrapping_add(1);
+    }
+
+    fn forget_copies(&mut self) {
+        self.copies.clear();
+        self.copied_bytes = 0;
+        self.by_key.clear();
+        self.by_page.clear();
+    }
+
+    /// Inline constants pass at `seq`.
+    pub fn note_inline(
+        &mut self,
+        batch: &InlineCbufBatch,
+        seq: u64,
+        memory: &mut impl ConstantsMemory,
+    ) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        self.pending.drop_done(shared.done.load(Ordering::Acquire));
+        for &(va, at, len) in &batch.runs {
+            let Some(bytes) = at
+                .checked_add(len)
+                .and_then(|end| batch.bytes.get(at..end))
+                .filter(|bytes| !bytes.is_empty())
+            else {
+                continue;
+            };
+            let Some(phys) = memory.constants_at(va, bytes.len() as u64) else {
+                // It lands in several places, or nowhere.
+                self.pending.unknown_until = seq;
+                self.submit = self.submit.wrapping_add(1);
+                continue;
+            };
+            let mut phys = phys;
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                let page_end = ((phys >> PAGE_SHIFT).wrapping_add(1)) << PAGE_SHIFT;
+                let room = usize::try_from(page_end.wrapping_sub(phys)).unwrap_or(usize::MAX);
+                let (part, more) = rest.split_at(room.min(rest.len()));
+                for &copy in self
+                    .by_page
+                    .get(&(phys >> PAGE_SHIFT))
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(copy) = self.copies.get_mut(copy as usize) {
+                        copy.changed |=
+                            overlay(&mut copy.now, copy.phys, copy.key.read, phys, part);
+                    }
+                }
+                self.pending
+                    .push(seq, phys, part, memory.writes_around(phys));
+                phys = page_end;
+                rest = more;
+            }
+        }
+    }
+
+    /// The constants of a draw with a state of its own.
+    pub fn for_base(&mut self, base: &mut BackDrawBase, memory: &mut impl ConstantsMemory) {
+        if self.shared.is_none() {
+            return;
+        }
+        let programs = Programs::of(&base.state);
+        let at = self.bind(base.state_epoch >> 40, programs, &base.state.const_buffers);
+        self.look_up(at, base.state_epoch, &mut base.ahead, memory);
+    }
+
+    /// Notes what a channel draws with from now on. Returns its place in `draws`.
+    fn bind(&mut self, executor: u64, known: Programs, bound: &Bound) -> usize {
+        let next = u32::try_from(self.programs.len()).unwrap_or(u32::MAX);
+        let programs = match self.programs.get(&known) {
+            Some(&number) => Some(number),
+            None if self.programs.len() < Self::MAX_PROGRAMS => {
+                self.programs.insert(known, next);
+                Some(next)
+            }
+            None => None,
+        };
+        let at = self.draws.iter().position(|draw| draw.executor == executor);
+        let at = at.unwrap_or_else(|| {
+            if self.draws.len() >= Self::MAX_CHANNELS {
+                self.draws.clear();
+            }
+            self.draws.push(LastDraw {
+                executor,
+                bound: Box::new([[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]),
+                programs: None,
+                needs: None,
+                needs_told: 0,
+                copies: Vec::new(),
+            });
+            self.draws.len().saturating_sub(1)
+        });
+        if let Some(draw) = self.draws.get_mut(at) {
+            *draw.bound = *bound;
+            if draw.programs != programs {
+                draw.programs = programs;
+                draw.needs = None;
+                draw.needs_told = 0;
+            }
+        }
+        at
+    }
+
+    /// The constants of a draw that tells the difference to the last one.
+    pub fn for_delta(&mut self, delta: &mut BackDrawDelta, memory: &mut impl ConstantsMemory) {
+        if self.shared.is_none() {
+            return;
+        }
+        let executor = delta.state_epoch >> 40;
+        let Some(at) = self.draws.iter().position(|draw| draw.executor == executor) else {
+            delta.ahead = None;
+            return;
+        };
+        if let Some(draw) = self.draws.get_mut(at) {
+            for &(stage, slot, binding) in &delta.const_buffer_updates {
+                if let Some(slot) = (draw.bound.get_mut(usize::from(stage)))
+                    .and_then(|slots| slots.get_mut(usize::from(slot)))
+                {
+                    *slot = binding;
+                }
+            }
+        }
+        self.look_up(at, delta.state_epoch, &mut delta.ahead, memory);
+    }
+
+    fn look_up(
+        &mut self,
+        draw_at: usize,
+        state_epoch: u64,
+        out: &mut Option<Box<ConstantsAhead>>,
+        memory: &mut impl ConstantsMemory,
+    ) {
+        let Some(shared) = self.shared.clone() else {
+            return;
+        };
+        let Some(draw) = self.draws.get_mut(draw_at) else {
+            return;
+        };
+        // Without a number the next draw cannot say which one it differs from.
+        let Some(programs) = draw.programs.filter(|_| state_epoch != 0) else {
+            *out = None;
+            return;
+        };
+        let told = shared.needs_told.load(Ordering::Acquire);
+        if draw.needs_told != told {
+            draw.needs = shared.needs_of(programs);
+            draw.needs_told = told;
+        }
+        let ahead = out.get_or_insert_default();
+        ahead.programs = programs;
+        ahead.mapping = memory.constants_mapping();
+        ahead.found.clear();
+        ahead.needs.clone_from(&draw.needs);
+        let Some(needs) = draw.needs.clone() else {
+            count(&shared.counters.needs_unknown);
+            return;
+        };
+        let mut copies = std::mem::take(&mut draw.copies);
+        copies.resize(needs.windows.len(), u32::MAX);
+        for (window, copy) in needs.windows.iter().zip(&mut copies) {
+            let bound = self
+                .draws
+                .get(draw_at)
+                .and_then(|draw| draw.bound.get(usize::from(window.group)))
+                .and_then(|slots| slots.get(usize::from(window.slot)).copied().flatten())
+                .filter(|bound| bound.address.get() != 0 && bound.size > 0);
+            count(&shared.counters.looked);
+            let found = bound.and_then(|bound| {
+                let (read, len) = window.lens(bound.size, needs.is_zero_past_range);
+                let key = WindowKey {
+                    va: bound.address.get(),
+                    read,
+                    len,
+                };
+                self.find(key, copy, ahead.mapping, &shared, memory)
+            });
+            if bound.is_none() {
+                count(&shared.counters.not_in_one_piece);
+            }
+            ahead.found.push(found);
+        }
+        if let Some(draw) = self.draws.get_mut(draw_at) {
+            draw.copies = copies;
+        }
+    }
+
+    fn find(
+        &mut self,
+        key: WindowKey,
+        at: &mut u32,
+        mapping: (u64, u64),
+        shared: &ConstantsShared,
+        memory: &mut impl ConstantsMemory,
+    ) -> Option<FoundConstants> {
+        let is_last = |copy: &KeptWindow| copy.key == key;
+        if !self.copies.get(*at as usize).is_some_and(is_last) {
+            *at = match self.by_key.get(&key) {
+                Some(&known) => known,
+                None => self.add(key, mapping, shared, memory)?,
+            };
+        }
+        let copy = self.copies.get(*at as usize)?;
+        let is_as_it_was = copy.submit == self.submit
+            && copy.mapping == mapping
+            && memory.writes_around(copy.phys) == Some(copy.writes);
+        if is_as_it_was {
+            count(&shared.counters.kept);
+        } else if copy.mapping == mapping {
+            self.read(*at, shared, memory)?;
+        } else {
+            // It may be elsewhere by now, and so may all others.
+            self.forget_copies();
+            *at = self.add(key, mapping, shared, memory)?;
+            self.read(*at, shared, memory)?;
+        }
+        let copy = self.copies.get_mut(*at as usize)?;
+        if copy.changed || copy.handed.is_none() {
+            copy.changed = false;
+            let is_same = |(bytes, _): &(ConstBytes, u64)| bytes.as_slice() == copy.now;
+            if !copy.handed.as_ref().is_some_and(is_same) {
+                self.next_id = self.next_id.wrapping_add(1);
+                copy.handed = Some((ConstBytes::from_slice(&copy.now), self.next_id));
+            }
+        }
+        let (bytes, id) = copy.handed.as_ref()?;
+        Some(FoundConstants {
+            bytes: bytes.clone(),
+            id: *id,
+            va: key.va,
+            read: key.read,
+            phys: copy.phys,
+            writes: copy.writes,
+        })
+    }
+
+    /// A copy that is yet to be read.
+    fn add(
+        &mut self,
+        key: WindowKey,
+        mapping: (u64, u64),
+        shared: &ConstantsShared,
+        memory: &mut impl ConstantsMemory,
+    ) -> Option<u32> {
+        let len = u64::from(key.read);
+        let phys = memory.constants_at(key.va, len).filter(|&phys| {
+            // The writes around it have one count only.
+            phys >> PART_SHIFT == phys.saturating_add(len.saturating_sub(1)) >> PART_SHIFT
+        });
+        let Some(phys) = phys else {
+            count(&shared.counters.not_in_one_piece);
+            return None;
+        };
+        let size = usize::try_from(key.len.max(key.read)).ok()?;
+        if self.copies.len() >= Self::MAX_COPIES
+            || self.copied_bytes.saturating_add(size) > Self::MAX_COPIED_BYTES
+        {
+            self.forget_copies();
+        }
+        let number = u32::try_from(self.copies.len()).ok()?;
+        self.copied_bytes = self.copied_bytes.saturating_add(size);
+        self.copies.push(KeptWindow {
+            key,
+            phys,
+            submit: self.submit.wrapping_sub(1),
+            mapping,
+            writes: 0,
+            now: vec![0; usize::try_from(key.len).ok()?],
+            handed: None,
+            changed: true,
+        });
+        self.by_key.insert(key, number);
+        let last = phys.saturating_add(len.saturating_sub(1));
+        for page in (phys >> PAGE_SHIFT)..=(last >> PAGE_SHIFT) {
+            self.by_page.entry(page).or_default().push(number);
+        }
+        Some(number)
+    }
+
+    /// Reads the bytes of a copy as they will be when the data stage is where the front is now.
+    fn read(
+        &mut self,
+        at: u32,
+        shared: &ConstantsShared,
+        memory: &mut impl ConstantsMemory,
+    ) -> Option<()> {
+        let counters = &shared.counters;
+        let copy = self.copies.get_mut(at as usize)?;
+        let (phys, len) = (copy.phys, u64::from(copy.key.read));
+        // Whoever counts a write later than this look has the data stage refuse the bytes.
+        let told = memory.writes_told();
+        let writes = memory.writes_around(phys)?;
+        if memory.writes_begun() != told {
+            count(&counters.being_written);
+            return None;
+        }
+        if memory.gpu_has_newer(phys, len) {
+            count(&counters.gpu_has_newer);
+            return None;
+        }
+        let done = shared.done.load(Ordering::Acquire);
+        self.pending.over(phys, len, done, &mut self.scratch_writes);
+        // Another write since the front saw them came before or after them, and only the data stage
+        // knows which.
+        let is_in_order = self.pending.unknown_until <= done
+            && self.scratch_writes.iter().all(|&n| {
+                self.pending
+                    .get(n)
+                    .is_some_and(|w| w.writes == Some(writes))
+            });
+        if !is_in_order {
+            count(&counters.order_unknown);
+            return None;
+        }
+        let read = usize::try_from(copy.key.read).ok()?.min(copy.now.len());
+        self.scratch.resize(read, 0);
+        if !memory.read_constants(phys, &mut self.scratch) {
+            count(&counters.not_in_one_piece);
+            return None;
+        }
+        for &number in &self.scratch_writes {
+            if let Some(write) = self.pending.get(number)
+                && let Some(bytes) = self.pending.bytes_of(write)
+            {
+                overlay(&mut self.scratch, phys, copy.key.read, write.phys, bytes);
+            }
+        }
+        count(&counters.read);
+        let now = copy.now.get_mut(..read)?;
+        if *now != *self.scratch {
+            now.copy_from_slice(&self.scratch);
+            copy.changed = true;
+        }
+        copy.submit = self.submit;
+        copy.writes = writes;
+        Some(())
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "a test may stop where a place lies outside of its memory"
+)]
+mod tests {
+    use super::*;
+
+    /// Memory of the guest at the addresses that the GPU uses plus `offset`.
+    struct Memory {
+        bytes: Vec<u8>,
+        offset: u64,
+        mapping: u64,
+        writes: u64,
+        begun: u64,
+        gpu_has: bool,
+        reads: usize,
+    }
+
+    impl Memory {
+        fn new() -> Self {
+            Self {
+                bytes: vec![0; 0x40_0000],
+                offset: 0,
+                mapping: 1,
+                writes: 0,
+                begun: 0,
+                gpu_has: false,
+                reads: 0,
+            }
+        }
+
+        fn write(&mut self, phys: u64, bytes: &[u8]) {
+            let at = usize::try_from(phys).unwrap();
+            self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+
+        /// A write that is told of.
+        fn cpu_write(&mut self, phys: u64, bytes: &[u8]) {
+            self.write(phys, bytes);
+            self.writes += 1;
+        }
+    }
+
+    impl ConstantsMemory for Memory {
+        fn constants_at(&mut self, va: u64, _len: u64) -> Option<u64> {
+            (va != UNMAPPED).then_some(va + self.offset)
+        }
+
+        fn constants_mapping(&self) -> (u64, u64) {
+            (self.mapping, 0)
+        }
+
+        fn writes_around(&self, _phys: u64) -> Option<u64> {
+            Some(self.writes)
+        }
+
+        fn writes_told(&self) -> u64 {
+            0
+        }
+
+        fn writes_begun(&self) -> u64 {
+            self.begun
+        }
+
+        fn gpu_has_newer(&self, _phys: u64, _len: u64) -> bool {
+            self.gpu_has
+        }
+
+        fn read_constants(&mut self, phys: u64, dst: &mut [u8]) -> bool {
+            self.reads += 1;
+            let at = usize::try_from(phys).unwrap();
+            dst.copy_from_slice(&self.bytes[at..at + dst.len()]);
+            true
+        }
+    }
+
+    const UNMAPPED: u64 = 0x30_0000;
+    const VA: u64 = 0x1_0000;
+    const EPOCH: u64 = (7 << 40) | 1;
+
+    struct Front {
+        tracker: ConstantsTracker,
+        shared: Arc<ConstantsShared>,
+        memory: Memory,
+        seq: u64,
+        draw: usize,
+    }
+
+    impl Front {
+        /// A draw reads `declared` bytes of a buffer of 0x100 at [`VA`].
+        fn new(declared: u32) -> Self {
+            let shared = Arc::new(ConstantsShared::new(ConstantsAheadMode::On));
+            let mut tracker = ConstantsTracker::new(Arc::clone(&shared));
+            tracker.begin_submit(1);
+            let draw = tracker.bind(7, programs(1), &bound(VA, 0x100));
+            let mut front = Self {
+                tracker,
+                shared,
+                memory: Memory::new(),
+                seq: 0,
+                draw,
+            };
+            assert!(front.look().unwrap().needs.is_none(), "nobody told");
+            front.need(declared);
+            front
+        }
+
+        fn need(&self, declared: u32) {
+            let window = ConstantWindow {
+                group: 0,
+                slot: 3,
+                whole: false,
+                declared,
+            };
+            let needs = DrawConstantNeeds {
+                windows: vec![window],
+                is_zero_past_range: false,
+            };
+            self.shared.tell_needs(0, needs);
+        }
+
+        fn look(&mut self) -> Option<Box<ConstantsAhead>> {
+            let mut out = None;
+            self.tracker
+                .look_up(self.draw, EPOCH, &mut out, &mut self.memory);
+            out
+        }
+
+        fn window(&mut self) -> Option<FoundConstants> {
+            let ahead = self.look().unwrap();
+            assert_eq!(ahead.found.len(), 1);
+            ahead.found[0].clone()
+        }
+
+        fn inline(&mut self, va: u64, bytes: &[u8]) -> u64 {
+            self.seq += 1;
+            let batch = InlineCbufBatch {
+                runs: vec![(va, 0, bytes.len())],
+                bytes: bytes.to_vec(),
+            };
+            self.tracker.note_inline(&batch, self.seq, &mut self.memory);
+            self.seq
+        }
+
+        fn count(&self, of: impl Fn(&ConstantsCounters) -> &AtomicU64) -> u64 {
+            of(&self.shared.counters).load(Ordering::Relaxed)
+        }
+    }
+
+    fn programs(region: u64) -> Programs {
+        Programs {
+            region,
+            at: [None; 6],
+            has_mesh: false,
+            is_ampere: false,
+        }
+    }
+
+    fn bound(va: u64, size: u32) -> Bound {
+        let mut bound = [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES];
+        bound[0][3] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(va),
+            size,
+        });
+        bound
+    }
+
+    #[test]
+    fn a_draw_gets_the_inline_constants_that_are_still_on_the_way() {
+        let mut front = Front::new(16);
+        front.memory.write(VA, &[1; 16]);
+        front.inline(VA + 4, &[2; 4]);
+        let first = front.window().unwrap();
+        assert_eq!(
+            first.bytes[..],
+            [1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1]
+        );
+        assert_eq!((first.va, first.read, first.phys), (VA, 16, VA));
+
+        // The next constants do not reach a draw from before them.
+        front.inline(VA, &[3; 8]);
+        let second = front.window().unwrap();
+        assert_eq!(
+            second.bytes[..],
+            [3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1]
+        );
+        assert_eq!(first.bytes[4], 2);
+        assert_ne!(first.id, second.id);
+        assert_eq!(front.memory.reads, 1, "the copy is kept up to date");
+    }
+
+    #[test]
+    fn the_same_bytes_keep_their_number() {
+        let mut front = Front::new(16);
+        let first = front.window().unwrap();
+        assert_eq!(front.window().unwrap().id, first.id);
+        front.inline(VA, &[0; 8]);
+        assert_eq!(front.window().unwrap().id, first.id, "nothing changed");
+        front.tracker.begin_submit(1);
+        assert_eq!(front.window().unwrap().id, first.id, "read again");
+        assert_eq!(front.memory.reads, 2);
+        front.inline(VA + 15, &[1]);
+        assert_ne!(front.window().unwrap().id, first.id);
+        // One byte past what the shader reads.
+        let last = front.window().unwrap().id;
+        front.inline(VA + 16, &[1]);
+        assert_eq!(front.window().unwrap().id, last);
+    }
+
+    #[test]
+    fn what_is_done_is_in_memory_and_does_not_come_back() {
+        let mut front = Front::new(16);
+        let done = front.inline(VA, &[2; 16]);
+        front.memory.write(VA, &[2; 16]);
+        front.shared.note_done(done);
+        // The guest waited for that and wrote its own.
+        front.memory.cpu_write(VA, &[9; 16]);
+        front.tracker.begin_submit(1);
+        assert_eq!(front.window().unwrap().bytes[..], [9; 16]);
+
+        // One that is not done goes over what is in memory, also when it is half done.
+        front.inline(VA, &[4; 8]);
+        front.memory.write(VA, &[4; 4]);
+        front.tracker.begin_submit(1);
+        let found = front.window().unwrap();
+        assert_eq!(found.bytes[..8], [4; 8]);
+        assert_eq!(found.bytes[8..], [9; 8]);
+    }
+
+    #[test]
+    fn nobody_guesses_the_order_of_two_writes() {
+        let mut front = Front::new(16);
+        let on_the_way = front.inline(VA, &[2; 4]);
+        front.memory.cpu_write(VA, &[9; 16]);
+        assert!(front.window().is_none());
+        assert_eq!(front.count(|c| &c.order_unknown), 1);
+        front.shared.note_done(on_the_way);
+        assert_eq!(front.window().unwrap().bytes[..], [9; 16]);
+
+        // A write that lands nowhere in one piece may be to anything.
+        let anywhere = front.inline(UNMAPPED, &[1; 4]);
+        assert!(front.window().is_none());
+        front.shared.note_done(anywhere);
+        assert!(front.window().is_some());
+    }
+
+    #[test]
+    fn a_write_that_is_told_of_is_read_and_one_that_is_not_waits_for_the_submit() {
+        let mut front = Front::new(16);
+        let before = front.window().unwrap();
+        assert_eq!(before.writes, 0);
+        front.memory.cpu_write(VA, &[5; 16]);
+        let after = front.window().unwrap();
+        assert_eq!(after.bytes[..], [5; 16]);
+        assert_eq!(after.writes, 1, "the data stage compares it");
+
+        front.memory.write(VA, &[6; 16]);
+        assert_eq!(front.window().unwrap().bytes[..], [5; 16]);
+        front.tracker.note_guest_may_have_written();
+        assert_eq!(front.window().unwrap().bytes[..], [6; 16]);
+    }
+
+    #[test]
+    fn bytes_that_the_gpu_or_a_writer_has_are_left_to_the_data_stage() {
+        let mut front = Front::new(16);
+        front.memory.gpu_has = true;
+        assert!(front.window().is_none());
+        assert_eq!(front.count(|c| &c.gpu_has_newer), 1);
+        front.memory.gpu_has = false;
+        front.memory.begun = 1;
+        assert!(front.window().is_none());
+        assert_eq!(front.count(|c| &c.being_written), 1);
+        front.memory.begun = 0;
+        assert!(front.window().is_some());
+        assert_eq!(front.memory.reads, 1);
+    }
+
+    #[test]
+    fn a_window_goes_where_the_buffer_is_bound_and_mapped() {
+        let mut front = Front::new(16);
+        front.memory.write(VA + 0x1000, &[7; 16]);
+        front.memory.write(VA + 0x2000, &[8; 16]);
+        assert_eq!(front.window().unwrap().bytes[..], [0; 16]);
+        front.memory.mapping = 2;
+        front.memory.offset = 0x1000;
+        let moved = front.window().unwrap();
+        assert_eq!((moved.phys, moved.va), (VA + 0x1000, VA));
+        assert_eq!(moved.bytes[..], [7; 16]);
+        assert_eq!(front.look().unwrap().mapping, (2, 0));
+
+        // The next draw tells only what it binds otherwise.
+        let mut delta = BackDrawDelta::empty();
+        delta.state_epoch = EPOCH;
+        let binding = |va| bound(va, 0x100)[0][3];
+        delta.const_buffer_updates = vec![(0, 3, binding(VA + 0x1000))];
+        front.tracker.for_delta(&mut delta, &mut front.memory);
+        let found = delta.ahead.as_ref().unwrap().found[0].clone().unwrap();
+        assert_eq!(found.bytes[..], [8; 16]);
+        delta.const_buffer_updates = vec![(0, 3, None)];
+        front.tracker.for_delta(&mut delta, &mut front.memory);
+        assert!(delta.ahead.as_ref().unwrap().found[0].is_none());
+        // Nobody knows what a channel had bound that drew nothing yet.
+        delta.state_epoch = 8 << 40;
+        front.tracker.for_delta(&mut delta, &mut front.memory);
+        assert!(delta.ahead.is_none());
+    }
+
+    #[test]
+    fn a_window_over_two_parts_of_memory_has_no_count_of_its_own() {
+        let mut front = Front::new(16);
+        let part = 1 << PART_SHIFT;
+        front.draw = front.tracker.bind(7, programs(1), &bound(part - 8, 0x100));
+        assert!(front.window().is_none());
+        front.draw = front.tracker.bind(7, programs(1), &bound(part - 16, 0x100));
+        assert!(front.window().is_some());
+        // Over two pages it gets the writes to both.
+        front.draw = (front.tracker).bind(7, programs(1), &bound(VA + 0xff8, 0x100));
+        front.inline(VA + 0xff0, &[3; 0x20]);
+        assert_eq!(front.window().unwrap().bytes[..], [3; 16]);
+        front.inline(VA + 0xff0, &[4; 0x20]);
+        assert_eq!(front.window().unwrap().bytes[..], [4; 16]);
+    }
+
+    #[test]
+    fn bytes_past_the_buffer_are_zero() {
+        let mut front = Front::new(32);
+        front.memory.write(VA, &[1; 32]);
+        front.draw = front.tracker.bind(7, programs(1), &bound(VA, 20));
+        front.inline(VA + 16, &[2; 16]);
+        let found = front.window().unwrap();
+        assert_eq!(found.read, 20);
+        assert_eq!(found.bytes[..16], [1; 16]);
+        assert_eq!(found.bytes[16..20], [2; 4]);
+        assert_eq!(found.bytes[20..], [0; 12]);
+    }
+
+    #[test]
+    fn other_shaders_have_other_needs() {
+        let mut front = Front::new(16);
+        assert_eq!(front.window().unwrap().bytes.len(), 16);
+        front.need(32);
+        assert_eq!(front.window().unwrap().bytes.len(), 32);
+        front.draw = front.tracker.bind(7, programs(2), &bound(VA, 0x100));
+        let ahead = front.look().unwrap();
+        assert_eq!(ahead.programs, 1);
+        assert!(ahead.needs.is_none() && ahead.found.is_empty());
+        front.draw = front.tracker.bind(7, programs(1), &bound(VA, 0x100));
+        assert_eq!(front.window().unwrap().bytes.len(), 32);
+        // A draw without a number cannot be told what the next one differs in.
+        let mut out = front.look();
+        (front.tracker).look_up(front.draw, 0, &mut out, &mut front.memory);
+        assert!(out.is_none());
+    }
+
+    #[test]
+    fn nothing_is_looked_up_when_it_is_off() {
+        let shared = Arc::new(ConstantsShared::new(ConstantsAheadMode::Off));
+        let mut tracker = ConstantsTracker::new(shared);
+        assert!(!tracker.is_on());
+        let mut memory = Memory::new();
+        let batch = InlineCbufBatch {
+            runs: vec![(VA, 0, 4)],
+            bytes: vec![1; 4],
+        };
+        tracker.note_inline(&batch, 1, &mut memory);
+        assert!(tracker.pending.all.is_empty());
+        let mut delta = BackDrawDelta::empty();
+        delta.state_epoch = EPOCH;
+        tracker.for_delta(&mut delta, &mut memory);
+        assert!(delta.ahead.is_none());
+    }
+
+    #[test]
+    fn writes_that_are_done_make_room_for_others() {
+        let mut writes = PendingWrites::default();
+        let bytes = vec![1; 0x1000];
+        let last = 2 * (PendingWrites::COMPACT_AT / bytes.len()) as u64;
+        for seq in 1..=last {
+            writes.push(seq, seq << PAGE_SHIFT, &bytes, None);
+        }
+        let mut found = Vec::new();
+        writes.drop_done(last - 1);
+        assert_eq!(writes.bytes.len(), bytes.len());
+        writes.over((last - 1) << PAGE_SHIFT, 0x2000, 0, &mut found);
+        let write = *writes.get(found[0]).unwrap();
+        assert_eq!((found.len(), write.seq), (1, last));
+        assert_eq!(writes.bytes_of(&write).unwrap(), bytes);
+        writes.push(last + 1, last << PAGE_SHIFT, &[2; 4], None);
+        writes.over(last << PAGE_SHIFT, 4, 0, &mut found);
+        assert_eq!(found.len(), 2, "in their order");
+        assert!(found[0] < found[1]);
+        writes.drop_done(last + 1);
+        assert!(writes.bytes.is_empty() && writes.last_of_page.is_empty());
+
+        // More than it keeps: nobody knows until the data stage is there.
+        let many = vec![0; PendingWrites::MAX_BYTES];
+        writes.push(last + 2, 0, &many, None);
+        writes.push(last + 3, 0, &[1], None);
+        assert_eq!(writes.unknown_until, last + 3);
+    }
+}

@@ -83,8 +83,9 @@ pub struct Maxwell3dPipelineKey {
     pub fs_cache_key: ShaderCacheKey,
     /// `None` for a target that the draw leaves out.
     pub target_formats: Vec<Option<MaxwellRtFormat>>,
-    pub depth_format: MaxwellDepthFormat,
-    /// `true` when `depth_format == D24UnormS8Uint` is emulated on `VK_FORMAT_D32_SFLOAT_S8_UINT`.
+    /// `None` for a pass without a depth.
+    pub depth_format: Option<MaxwellDepthFormat>,
+    /// `true` when `depth_format` is `D24UnormS8Uint` and `VK_FORMAT_D32_SFLOAT_S8_UINT` emulates it.
     pub depth_emulated_via_d32: bool,
     pub topology: Maxwell3dTopology,
     pub vertex_layout: Maxwell3dVertexLayout,
@@ -325,6 +326,20 @@ pub(super) fn validate_programmable_point_size(
     Ok(())
 }
 
+/// What the tests of a pass do. Without a depth image all of them pass and write nothing, so the
+/// state that a guest left behind makes no pipeline of its own.
+pub(super) fn depth_tests_of(
+    depth_format: Option<MaxwellDepthFormat>,
+    depth_state: DepthState,
+    stencil_state: StencilState,
+) -> (DepthState, StencilState) {
+    if depth_format.is_some() {
+        (depth_state, stencil_state)
+    } else {
+        (DepthState::default(), StencilState::default())
+    }
+}
+
 pub(super) fn validate_depth_bounds(
     depth_state: DepthState,
     limits: &Maxwell3dDeviceLimits,
@@ -357,12 +372,15 @@ pub(super) fn validate_depth_bounds(
 ///   `UnsupportedDeviceFeature("maxwell3d_mandated_early_z_conflict_on_emulated_d24")` whenever
 ///   emulated D24-via-D32 collides with `mandated_early_z` on an active depth attachment.
 pub(crate) fn resolve_pipeline_depth_contract(
-    depth_format: MaxwellDepthFormat,
+    depth_format: Option<MaxwellDepthFormat>,
     limits: &Maxwell3dDeviceLimits,
     depth_state: DepthState,
     rasterizer_state: &RasterizerState,
     depth_d24_early_z: DepthD24EarlyZMode,
 ) -> Res<(vk::Format, bool, bool)> {
+    let Some(depth_format) = depth_format else {
+        return Ok((vk::Format::UNDEFINED, false, false));
+    };
     let (depth_vk_format, depth_emulated_via_d32) = resolve_host_depth_vk_format(
         depth_format,
         limits.d24_unorm_s8_supported,
@@ -810,7 +828,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
         fs_bytecode,
         None,
         target_formats,
-        depth_format,
+        Some(depth_format),
         topology,
         vertex_layout,
         depth_state,
@@ -845,7 +863,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     fs_bytecode: &[u8],
     fs_digest: Option<ShaderBytecodeDigest>,
     target_formats: &[Option<MaxwellRtFormat>],
-    depth_format: MaxwellDepthFormat,
+    depth_format: Option<MaxwellDepthFormat>,
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
     depth_state: DepthState,
@@ -858,6 +876,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     sample_count: Maxwell3dSampleCount,
     xfb: Option<&Arc<XfbConfig>>,
 ) -> Res<Maxwell3dPipelineKey> {
+    let (depth_state, stencil_state) = depth_tests_of(depth_format, depth_state, stencil_state);
     validate_mrt_blend_attachments(target_formats, blend_states, device_limits)?;
     validate_fixed_point_size(rasterizer_state.fixed_point_size_bits, device_limits)?;
     validate_depth_bounds(depth_state, device_limits)?;
@@ -1026,7 +1045,7 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) gs_bytecode: Option<&'a [u8]>,
     pub(crate) fs_bytecode: &'a [u8],
     pub(crate) target_formats: &'a [Option<MaxwellRtFormat>],
-    pub(crate) depth_format: MaxwellDepthFormat,
+    pub(crate) depth_format: Option<MaxwellDepthFormat>,
     pub(crate) topology: Maxwell3dTopology,
     pub(crate) vertex_layout: &'a Maxwell3dVertexLayout,
     pub(crate) depth_state: DepthState,
@@ -1983,7 +2002,7 @@ impl Maxwell3dVkSession {
     pub(super) fn get_or_compile_pipeline_for_formats(
         &mut self,
         target_formats: &[Option<(MaxwellRtFormat, bool)>],
-        depth_format: MaxwellDepthFormat,
+        depth_format: Option<MaxwellDepthFormat>,
         emulated_d24: bool,
         vs_bytecode: &[u8],
         vs_digest: Option<ShaderBytecodeDigest>,
@@ -2019,6 +2038,7 @@ impl Maxwell3dVkSession {
         if blend_states.len() != target_formats.len() {
             return Err(E::RecorderStateViolation("mrt_blend_state_count_mismatch"));
         }
+        let (depth_state, stencil_state) = depth_tests_of(depth_format, depth_state, stencil_state);
         // The limits are not in the key, so a pipeline already built says nothing about them.
         validate_depth_bounds(depth_state, &self.device_limits)?;
         let mut formats_arr = [None; MAX_COLOR_ATTACHMENTS];
@@ -2339,7 +2359,7 @@ impl Maxwell3dVkSession {
         };
         self.get_or_compile_pipeline_for_formats(
             &target_formats,
-            depth_format,
+            Some(depth_format),
             emulated_d24,
             vs_bytecode,
             None,

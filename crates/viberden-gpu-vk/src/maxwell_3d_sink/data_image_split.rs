@@ -47,7 +47,7 @@ use super::image_writes::{SharedImageWrites, coalesce_pa_len_ranges, phys_mask_f
 use super::residency::{
     build_fermi2d_resident_key, build_rt_resident_key, is_scattered_rt, is_scattered_zeta,
 };
-use super::ssbos::FetchedDrawSsbos;
+use super::ssbos::{FetchedDrawSsbos, SsboWritebackEntry};
 use super::state::{validate_zeta_capabilities, validate_zeta_matches};
 use super::surface_io::{
     decode_supported_zeta_format, is_full_target_rect, map_zeta_host_depth, resolve_clear_rect,
@@ -336,7 +336,8 @@ pub struct SplitDataStage {
     last_report_inval: (u64, (u64, u64, u64, u64)),
     pending_inline_pages: Vec<u64>,
     last_sent_op_seq: Arc<AtomicU64>,
-    last_sent_zpass_counter: Option<Option<ChannelHandle>>,
+    /// The counter that the image stage was last told to count samples in. It starts without one.
+    selected_zpass: Option<ChannelHandle>,
     cached_compute_limits: Option<ComputeDeviceLimits>,
     turing_gob_swap: bool,
     residency_mode: GpuResidencyMode,
@@ -346,6 +347,8 @@ pub struct SplitDataStage {
 pub struct SplitImageStage {
     pub(super) image: ImageStage,
     compute_ctx: ComputeImageContext,
+    /// Where the draws that follow count their samples.
+    selected_zpass: Option<ChannelHandle>,
     undo_journal: Arc<UndoJournal>,
     images_op_progress: Arc<BackStageProgress>,
     ret_tx: Option<SyncSender<Vec<ImageReturnItem>>>,
@@ -434,7 +437,7 @@ impl VkMaxwell3dSink {
             last_report_inval: (u64::MAX, (0, 0, 0, 0)),
             pending_inline_pages: Vec::new(),
             last_sent_op_seq,
-            last_sent_zpass_counter: None,
+            selected_zpass: None,
             cached_compute_limits: None,
             turing_gob_swap,
             residency_mode,
@@ -442,6 +445,7 @@ impl VkMaxwell3dSink {
         let image_half = SplitImageStage {
             image,
             compute_ctx,
+            selected_zpass: None,
             undo_journal,
             images_op_progress,
             ret_tx: Some(ret_tx),
@@ -551,6 +555,35 @@ impl SplitDataStage {
         bus: &dyn GpuMemoryBus,
     ) {
         self.note_image_writes_with_sig(op_seq, 0, phys_ranges, Some(bus));
+    }
+
+    /// Rule 2 for what the Image stage brings back to guest memory by itself, because no window keeps
+    /// it: these writes have no record among the dirty buffers and no target that tells of them.
+    fn note_brought_back(
+        &mut self,
+        op_seq: u64,
+        buffers: &[SsboWritebackEntry],
+        captures: &[CaptureTarget],
+        bus: &dyn GpuMemoryBus,
+    ) {
+        let buffers = (buffers.iter())
+            .map(|buffer| (buffer.guest_va, buffer.upload_logical.len() as u64))
+            .filter(|&(_, len)| len > 0);
+        let captures = (captures.iter())
+            .filter(|target| !target.is_kept())
+            .map(|target| (target.address, u64::from(target.size)));
+        let mut phys_ranges = Vec::new();
+        for (at, len) in buffers.chain(captures) {
+            let len = ByteLen::new(len);
+            if let Ok(phys) = self.data.phys_range_cache.resolve_slice(at, len, bus) {
+                phys_ranges.extend_from_slice(phys);
+            } else {
+                self.image_writes.insert_unknown(op_seq);
+            }
+        }
+        if !phys_ranges.is_empty() {
+            self.note_image_writes_with_bus(op_seq, &phys_ranges, bus);
+        }
     }
 
     #[inline]
@@ -802,12 +835,13 @@ impl SplitDataStage {
         }))
     }
 
-    /// Prepares a `SelectZPass` op in stream order when the active counter actually changed.
+    /// Prepares a `SelectZPass` op in stream order, or nothing while the counter stays the same:
+    /// every draw names its counter, and one more op for each would double what crosses to the
+    /// image stage.
     pub fn prepare_select_zpass(&mut self, counter: Option<ChannelHandle>) -> Option<ImageOp> {
-        if self.last_sent_zpass_counter == Some(counter) {
+        if std::mem::replace(&mut self.selected_zpass, counter) == counter {
             return None;
         }
-        self.last_sent_zpass_counter = Some(counter);
         let op_seq = self.allocate_op_seq();
         Some(ImageOp(ImageOpInner::SelectZPass { op_seq, counter }))
     }
@@ -1047,6 +1081,8 @@ impl SplitDataStage {
                     self.note_image_writes_with_sig(op_seq, sig, &phys, Some(bus));
                     self.last_draw_target_phys = phys;
                 }
+                let buffers = &op.fetched_ssbos.writebacks;
+                self.note_brought_back(op_seq, buffers, &op.xfb_targets, bus);
                 let mut slot = self
                     .draw_slot_pool
                     .pop()
@@ -1348,6 +1384,7 @@ impl SplitDataStage {
         {
             self.note_written_images(&prepared, snapshot, bus);
         }
+        self.note_brought_back(op_seq, &prepared.fetched_ssbos.writebacks, &[], bus);
         let mut slot = self
             .compute_slot_pool
             .pop()
@@ -1403,6 +1440,14 @@ impl SplitDataStage {
             self.note_image_writes_with_bus(op_seq, &ranges, bus);
         }
         self.scratch_img_write_ranges = ranges;
+    }
+
+    /// See [`viberden_gpu_core::maxwell::Maxwell3dDrawSink::offer_constants`].
+    pub fn offer_constants(
+        &mut self,
+        ahead: &mut Option<Box<viberden_gpu_core::maxwell::ConstantsAhead>>,
+    ) {
+        std::mem::swap(&mut self.data.constants, ahead);
     }
 
     /// Prepares a Fermi 2D blit op and records destination physical ranges in
@@ -1821,7 +1866,10 @@ impl SplitImageStage {
                 ssbo_updates,
                 early_copies,
             ),
-            ImageOpInner::SelectZPass { counter, .. } => self.image.send_zpass_selection(counter),
+            ImageOpInner::SelectZPass { counter, .. } => {
+                self.selected_zpass = counter;
+                self.image.send_zpass_selection(counter)
+            }
             ImageOpInner::ClearZPass { counter, .. } => self
                 .image
                 .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
@@ -1875,7 +1923,6 @@ impl SplitImageStage {
                         .synced_compute_limits
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    self.compute_ctx.sync_caps(caps, cl.unwrap_or_default());
                     Ok((caps, cl))
                 });
                 let _ = reply.send(res);
@@ -1963,6 +2010,20 @@ impl SplitImageStage {
         Ok(())
     }
 
+    /// Tells the compute context what the device can do. The data stage finds that out by itself
+    /// when draws came before the first dispatch, and then sends nothing that would say so here.
+    fn learn_compute_caps(&mut self) {
+        if self.compute_ctx.knows_caps() {
+            return;
+        }
+        let caps = *(self.image.synced_device_caps.lock()).unwrap_or_else(PoisonError::into_inner);
+        let limits =
+            *(self.image.synced_compute_limits.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let (Some(caps), Some(limits)) = (caps, limits) {
+            self.compute_ctx.sync_caps(caps, limits);
+        }
+    }
+
     /// Executes a single [`ImageOp`] on `viberden-gpu-image`, returning recycled scratch buffers
     /// non-blockingly and advancing `images_op_progress` + pruning `undo_journal`.
     pub fn execute_op(
@@ -2000,6 +2061,8 @@ impl SplitImageStage {
                     return Ok(());
                 };
                 self.image.step_rdc_capture();
+                // It may have been taken back meanwhile, or the worker may be a new one.
+                self.image.send_zpass_selection(self.selected_zpass)?;
                 let mut recycled = RecycledDrawScratch::default();
                 let res = self.image.resident_draw(
                     &draw.cmd,
@@ -2030,6 +2093,8 @@ impl SplitImageStage {
             }
             ImageOpInner::ExactDraw { op, .. } => {
                 self.image.step_rdc_capture();
+                // It may have been taken back meanwhile, or the worker may be a new one.
+                self.image.send_zpass_selection(self.selected_zpass)?;
                 if self.image.config.residency_mode != GpuResidencyMode::Exact {
                     self.image.cached_land_handle.land_all_dirty_surfaces(bus)?;
                 }
@@ -2039,6 +2104,7 @@ impl SplitImageStage {
                 self.exec_resident_clear(&cmd, work_seqs, bus)
             }
             ImageOpInner::ResidentCompute(mut slot) => {
+                self.learn_compute_caps();
                 let Some(comp) = slot.op.take() else {
                     return Ok(());
                 };
@@ -2088,7 +2154,10 @@ impl SplitImageStage {
                 ssbo_updates,
                 early_copies,
             ),
-            ImageOpInner::SelectZPass { counter, .. } => self.image.send_zpass_selection(counter),
+            ImageOpInner::SelectZPass { counter, .. } => {
+                self.selected_zpass = counter;
+                self.image.send_zpass_selection(counter)
+            }
             ImageOpInner::ClearZPass { counter, .. } => self
                 .image
                 .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
@@ -2142,7 +2211,6 @@ impl SplitImageStage {
                         .synced_compute_limits
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    self.compute_ctx.sync_caps(caps, cl.unwrap_or_default());
                     Ok((caps, cl))
                 });
                 let _ = reply.send(res);
@@ -2619,6 +2687,7 @@ impl SplitImageStage {
             worker_tx: Arc::clone(&self.image.worker_tx_shared),
             shader_builds: Arc::clone(&self.image.config.shader_builds),
             vram_usage: Arc::clone(&self.image.config.vram_usage),
+            constants: Arc::clone(&self.image.config.constants),
             swapchain_stats: Arc::clone(&self.image.swapchain_stats),
             queued_frames: Arc::clone(&self.image.queued_frames),
         })
@@ -2897,6 +2966,25 @@ mod tests {
             assert_eq!(taken.records.len(), 1);
             assert_eq!(taken.keep_producer, vec![false]);
         }
+    }
+
+    #[test]
+    fn draws_that_count_in_one_place_say_so_once() {
+        let sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        let compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default());
+        let undo = Arc::new(UndoJournal::new());
+        let prog = Arc::new(BackStageProgress::new());
+        let (mut data, mut image) = sink.split_into_data_image(compute, undo, prog);
+        let [first, second] = [1, 2].map(|index| ChannelHandle::from_raw_parts(index, 1).unwrap());
+        assert_eq!(image.selected_zpass, None);
+        assert!(data.prepare_select_zpass(None).is_none());
+        for counter in [Some(first), Some(second), None, Some(first)] {
+            let op = data.prepare_select_zpass(counter).unwrap();
+            image.execute_op_no_bus(op).unwrap();
+            assert_eq!(image.selected_zpass, counter);
+            assert!(data.prepare_select_zpass(counter).is_none());
+        }
+        image.shutdown_worker();
     }
 
     #[test]

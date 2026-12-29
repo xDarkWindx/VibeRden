@@ -1,12 +1,14 @@
 //! Vertices that draws capture (transform feedback) and later draws read.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use viberden_gpu_core::GpuVAddrRange;
 use viberden_gpu_core::maxwell::{
-    Maxwell3dConstBufferBinding, Maxwell3dDrawSink as _, Maxwell3dDrawSnapshot,
+    GpuMemoryBus as _, Maxwell3dConstBufferBinding, Maxwell3dDrawSink as _, Maxwell3dDrawSnapshot,
     Maxwell3dTransformFeedback, Maxwell3dTransformFeedbackBuffer,
     Maxwell3dTransformFeedbackControl, Maxwell3dVertexAttrib, Maxwell3dVertexStream,
+    pipeline_queue::BackStageProgress,
 };
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::MaxwellHeader;
@@ -14,11 +16,13 @@ use viberden_types::{ByteLen, GpuVAddr};
 
 use super::super::VkMaxwell3dSink;
 use super::super::captures::CaptureTarget;
+use super::super::undo_journal::UndoJournal;
 use super::written_ssbos::{assert_clean, draw_without_targets, sink};
 use super::{
     PRED_PT, ResidentTestBus, build_shader_stream, enc_ald, enc_ast, enc_exit, enc_ldc_b32,
     enc_mov32i,
 };
+use crate::kepler_compute_sink::{VkKeplerComputeSink, VkKeplerComputeSinkConfig};
 
 const CAPTURES: u64 = 0x10_0000;
 const COPIES: u64 = 0x10_1000;
@@ -208,6 +212,46 @@ fn a_draw_brings_its_vertices_back_when_its_buffer_cannot_be_kept() {
     sink.flush_dirty_ssbos(&mut bus).unwrap();
     assert_eq!(bus.inner.read_bytes(CAPTURED, len), vertices(5.0));
     assert_clean(sink);
+}
+
+#[test]
+fn the_vertices_that_a_draw_brings_back_are_a_write_in_flight() {
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.inner.map_zero(CONSTANTS, 0x1000);
+    bus.inner.map_zero(CAPTURED & !0xFFF, 0x1000);
+    bus.cpu_write(CONSTANTS, &3.0_f32.to_bits().to_le_bytes());
+    let (mut data, mut image) = sink(GpuResidencyMode::Resident).split_into_data_image(
+        VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default()),
+        Arc::new(UndoJournal::new()),
+        Arc::new(BackStageProgress::new()),
+    );
+    let len = VERTICES as usize * 8;
+    // A buffer that is kept has its record among the dirty ones. A view cannot start inside a word.
+    for (epoch, address, comes_back) in [(1, CAPTURED, false), (2, CAPTURED + 0x102, true)] {
+        let draw = capture_at(&mut bus, CAPTURES, &[], address);
+        let mut captured = Vec::new();
+        bus.resolve_gpu_physical_ranges(
+            GpuVAddr::new(address),
+            ByteLen::new(len as u64),
+            &mut captured,
+        )
+        .unwrap();
+        let op = data
+            .prepare_draw(
+                &draw,
+                epoch,
+                &mut |op| image.execute_op_no_bus(op),
+                &mut |wait| wait(),
+                &mut bus,
+            )
+            .unwrap();
+        let writes = data.image_writes();
+        let told = writes.overlap_op_seq(&captured, op.op_seq().saturating_sub(1));
+        assert_eq!(told, comes_back.then_some(op.op_seq()));
+        assert_eq!(image.execute_op(op, &mut bus), Ok(()));
+        let in_memory = bus.inner.read_bytes(address, len);
+        assert_eq!(in_memory == vertices(3.0), comes_back);
+    }
 }
 
 #[test]

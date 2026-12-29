@@ -125,6 +125,28 @@ impl CacheBudget {
         }
     }
 
+    /// The same budget for a cache of which `in_use` bytes cannot go. The others keep a quarter of
+    /// it at least: with less, each new one would throw out all of them and come back for its own
+    /// place, and nothing that a scene uses would stay on the card from one draw to the next.
+    #[must_use]
+    pub(crate) const fn beside(self, in_use: u64) -> Self {
+        let least = self.expected / 4;
+        let expected = in_use.saturating_add(least);
+        let minimum = in_use.saturating_add(least / 2);
+        Self {
+            expected: if expected > self.expected {
+                expected
+            } else {
+                self.expected
+            },
+            minimum: if minimum > self.minimum {
+                minimum
+            } else {
+                self.minimum
+            },
+        }
+    }
+
     /// Whether adding `incoming` bytes to a cache holding `total` bytes needs a collection.
     #[must_use]
     pub(crate) const fn needs_collection(self, total: u64, incoming: u64) -> bool {
@@ -163,6 +185,28 @@ pub(crate) fn collect_lru<K>(
 #[cfg(test)]
 mod tests {
     use super::{CacheBudget, DEFAULT_EXPECTED, DEFAULT_EXPECTED_BUFFERS, GIB, MIB, collect_lru};
+
+    #[test]
+    fn what_cannot_go_leaves_room_for_the_others() {
+        let budget = CacheBudget {
+            expected: 100,
+            minimum: 75,
+        };
+        for (in_use, expected, minimum) in [
+            (0, 100, 75),
+            (62, 100, 75),
+            (70, 100, 82),
+            (75, 100, 87),
+            (90, 115, 102),
+            (300, 325, 312),
+        ] {
+            assert_eq!(budget.beside(in_use), CacheBudget { expected, minimum });
+        }
+        // Collecting always gets somewhere, and never has to take all of the others.
+        let entries = (0..30).map(|at| (at, at, 1));
+        let victims = collect_lru(budget.beside(300), 325, 1, entries);
+        assert_eq!(victims, (0..14).collect::<Vec<u64>>());
+    }
 
     #[test]
     fn budget_follows_device_local_memory() {

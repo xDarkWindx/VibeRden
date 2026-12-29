@@ -42,10 +42,9 @@ use super::xfb::{XfbCapture, cmd_begin_xfb, cmd_end_xfb, cmd_xfb_host_barrier, p
 use super::{COLOR_LAYERS, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::bindless_heap::HEAP_BIND_STAGE;
-use crate::cmd_ops::cmd_image_barrier;
 use crate::maxwell_3d_state::{
     BlendState, BoundTextureSlot, DEPTH_LAYERS, DepthBiasMode, MaxwellDepthFormat, STENCIL_LAYERS,
-    cmd_depth_barrier_to_attachment, resolve_host_depth_vk_format,
+    resolve_host_depth_vk_format,
 };
 use crate::resident_surfaces::{FxHashSet, IDENTITY_SWIZZLE, ResidentSurfaceKey};
 use crate::resources::{VkBufferEntry, copy_format_for_view, dev_handles};
@@ -62,6 +61,7 @@ type ZetaUpload = (
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ActiveRenderPassKey {
     render_area: vk::Rect2D,
+    layers: u32,
     rasterizer_discard: bool,
     /// `(image_view, image_layout, store)` per color attachment (`[..color_view_count]`).
     color_views: [(vk::ImageView, vk::ImageLayout, bool); MAX_COLOR_ATTACHMENTS],
@@ -120,6 +120,7 @@ impl ResidentDrawScratch {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ActivePassFastKey {
+    layers: u32,
     rt_count: u8,
     rts: [Option<(ImageHandle, vk::Format)>; MAX_COLOR_ATTACHMENTS],
     zeta: Option<(ImageHandle, bool)>,
@@ -745,35 +746,13 @@ impl Maxwell3dVkSession {
         let (pipe, eff_vp, force_unorm_depth_bias) = if zero_draw {
             (None, vk_vp, false)
         } else {
-            let mut render_w = u32::MAX;
-            let mut render_h = u32::MAX;
-            for rt in req.rts.iter().flatten() {
-                render_w = render_w.min(rt.key.width);
-                render_h = render_h.min(rt.key.height);
-            }
-            if let Some(z) = req.zeta {
-                render_w = render_w.min(z.key.width);
-                render_h = render_h.min(z.key.height);
-            }
-            if render_w == u32::MAX || render_h == u32::MAX {
-                let (fw, fh) = req.fallback_render_extent;
-                render_w = fw.max(1);
-                render_h = fh.max(1);
-            }
-            if req.rts.is_empty() {
-                self.ensure_stand_in_color(render_w, render_h, pass_layers)?;
-            }
-            if req.zeta.is_none() {
-                self.ensure_stand_in_depth(render_w, render_h, pass_layers)?;
-            }
+            // A pass without a color has one that is left out, for the blend state of the draw. No
+            // image fills its place, nor that of a depth: it would be as large as the pass, and
+            // passes that only write to buffers go up to 16384 by 16384.
             let mut target_formats = [None; MAX_COLOR_ATTACHMENTS];
             let targets = target_formats.get_mut(..req.rts.len().max(1)).ok_or(
                 E::UnsupportedDeviceFeature("maxwell3d_max_color_attachments_exceeded"),
             )?;
-            if req.rts.is_empty() {
-                let t0 = self.targets.first().ok_or_else(finished_err)?;
-                targets.fill(Some((t0.rt_format, t0.supports_blend)));
-            }
             for (slot, rt) in targets.iter_mut().zip(req.rts) {
                 if let Some(rt) = rt {
                     let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
@@ -787,10 +766,9 @@ impl Maxwell3dVkSession {
                     self.device_limits.d24_unorm_s8_supported,
                     self.device_limits.d32_sfloat_s8_supported,
                 )?;
-                (z.depth_format, emu)
+                (Some(z.depth_format), emu)
             } else {
-                let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
-                (d.format, d.emulated_d24_via_d32)
+                (None, false)
             };
             let blend_len = req.extra_blend_states.len().saturating_add(1);
             let mut blend_stack = [req.desc.blend_state; MAX_COLOR_ATTACHMENTS];
@@ -1434,6 +1412,7 @@ impl Maxwell3dVkSession {
                         }
                     }
                     ok.then(|| ActivePassFastKey {
+                        layers: pass_layers,
                         rt_count: u8::try_from(req.rts.len()).unwrap_or(0),
                         rts: rts_arr,
                         zeta: zeta_handle.map(|h| (h, zeta_writes_pass)),
@@ -1475,9 +1454,7 @@ impl Maxwell3dVkSession {
                                 .get_by_handle(zh)
                                 .is_some_and(|e| e.current_layout == z_layout)
                         }
-                        None => self
-                            .stand_in_depth(pass_layers)
-                            .is_ok_and(|d| d.layout == Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                        None => true,
                     };
                     rts_ready && zeta_ready
                 } else {
@@ -1555,18 +1532,7 @@ impl Maxwell3dVkSession {
                     }
 
                     if req.rts.is_empty() {
-                        // A depth-only draw: the pipeline still declares one color target, so bind the
-                        // session's own, which the draw masks out.
-                        let t = self.stand_in_color(pass_layers)?;
-                        if t.layout != Lay::COLOR_ATTACHMENT_OPTIMAL {
-                            all_layouts_ready = false;
-                        }
-                        color_view_keys[0] = (t.view, Lay::COLOR_ATTACHMENT_OPTIMAL, false);
-                        color_atts[0] = vk::RenderingAttachmentInfo::default()
-                            .image_view(t.view)
-                            .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
-                            .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                            .store_op(vk::AttachmentStoreOp::DONT_CARE);
+                        // The pipeline still names one color target, which is left out.
                         color_att_count = 1;
                     }
 
@@ -1641,32 +1607,15 @@ impl Maxwell3dVkSession {
                             };
                             (d_att, s_att, d_key, s_key)
                         } else {
-                            let d = self.stand_in_depth(pass_layers)?;
-                            if d.layout != Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
-                                all_layouts_ready = false;
-                            }
-                            let d_att = Some(
-                                vk::RenderingAttachmentInfo::default()
-                                    .image_view(d.view)
-                                    .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                                    .store_op(vk::AttachmentStoreOp::DONT_CARE),
-                            );
-                            let s_att = Some(
-                                vk::RenderingAttachmentInfo::default()
-                                    .image_view(d.view)
-                                    .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                                    .store_op(vk::AttachmentStoreOp::DONT_CARE),
-                            );
-                            let key = Some((d.view, Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false));
-                            (d_att, s_att, key, key)
+                            (None, None, None, None)
                         };
 
                     if render_w == u32::MAX || render_h == u32::MAX {
+                        // Guests have no limit here but the size of the largest target.
                         let (fw, fh) = req.fallback_render_extent;
-                        render_w = fw.max(1);
-                        render_h = fh.max(1);
+                        let limits = &self.device_limits;
+                        render_w = fw.clamp(1, limits.max_framebuffer_width.max(1));
+                        render_h = fh.clamp(1, limits.max_framebuffer_height.max(1));
                     }
                     let area = vk::Rect2D::default().extent(vk::Extent2D {
                         width: render_w,
@@ -1675,6 +1624,7 @@ impl Maxwell3dVkSession {
                     let rasterizer_discard = req.desc.rasterizer_state.rasterizer_discard_enable;
                     let desired_pass_key = ActiveRenderPassKey {
                         render_area: area,
+                        layers: if rasterizer_discard { 1 } else { pass_layers },
                         rasterizer_discard,
                         color_views: if rasterizer_discard {
                             [(vk::ImageView::null(), vk::ImageLayout::UNDEFINED, false);
@@ -1732,44 +1682,25 @@ impl Maxwell3dVkSession {
                                 entry.current_layout = rt_layout;
                             }
                         }
-                        if req.rts.is_empty() {
-                            let t = self.stand_in_color(pass_layers)?;
-                            if t.layout != Lay::COLOR_ATTACHMENT_OPTIMAL {
-                                cmd_image_barrier(
+                        if let Some(h) = zeta_handle
+                            && let Some((aspect, zeta_read_only, zeta_layout)) = zeta_barrier_info
+                        {
+                            let entry = self
+                                .resident_surfaces
+                                .get_mut_by_handle(h)
+                                .ok_or_else(finished_err)?;
+                            if (!self.use_general_resident_layout && !zeta_read_only)
+                                || entry.current_layout != zeta_layout
+                            {
+                                cmd_resident_surface_barrier(
                                     &dev,
                                     cb,
-                                    t.image,
-                                    t.layout,
-                                    Lay::COLOR_ATTACHMENT_OPTIMAL,
-                                )?;
-                                t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
-                            }
-                        }
-                        if let Some(h) = zeta_handle {
-                            if let Some((aspect, zeta_read_only, zeta_layout)) = zeta_barrier_info {
-                                let entry = self
-                                    .resident_surfaces
-                                    .get_mut_by_handle(h)
-                                    .ok_or_else(finished_err)?;
-                                if (!self.use_general_resident_layout && !zeta_read_only)
-                                    || entry.current_layout != zeta_layout
-                                {
-                                    cmd_resident_surface_barrier(
-                                        &dev,
-                                        cb,
-                                        entry.image,
-                                        aspect,
-                                        entry.current_layout,
-                                        zeta_layout,
-                                    );
-                                    entry.current_layout = zeta_layout;
-                                }
-                            }
-                        } else {
-                            let d = self.stand_in_depth(pass_layers)?;
-                            if d.layout != Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
-                                cmd_depth_barrier_to_attachment(&dev, cb, d.image, d.layout);
-                                d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                                    entry.image,
+                                    aspect,
+                                    entry.current_layout,
+                                    zeta_layout,
+                                );
+                                entry.current_layout = zeta_layout;
                             }
                         }
                         let info = if rasterizer_discard {

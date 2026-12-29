@@ -1,5 +1,7 @@
 //! The fast image with blocks that run in the interpreter the first times.
 
+use std::time::Duration;
+
 #[cfg(windows)]
 use super::guest_ram::{GuestRam, RamEnv};
 use super::*;
@@ -111,6 +113,77 @@ fn a_block_is_translated_once_it_has_run_eight_times() {
     assert_eq!(all_translated.run(0, CODE), HaltReason::Svc { imm: 0 });
     assert_eq!(all_translated.registers(0).x[0], 1);
     assert_eq!(all_translated.counts(0), (0, 0), "nothing is counted then");
+}
+
+#[test]
+fn code_that_another_run_translated_is_there_before_it_runs() {
+    const LATER: u64 = 0x9000;
+    let long = Duration::from_secs(60);
+    let blocks_of = |m: &Machine| {
+        let mut blocks = Vec::new();
+        m.cores[0].translated_blocks(&mut blocks);
+        blocks.sort_unstable();
+        blocks
+    };
+    let mut before = Machine::cold().with(CODE, &BUMP).with(CODE + 8, &BUMP);
+    before.env.map_page(LATER, PagePerms::RWX);
+    before.env.write_insns(LATER, &BUMP);
+    assert_eq!(blocks_of(&before), []);
+    for at in [CODE, CODE + 8, LATER] {
+        before.warm(0, at);
+    }
+    let blocks = blocks_of(&before);
+    assert_eq!(blocks.len(), 3);
+
+    // The module of the last one is not there yet.
+    let mut m = Machine::cold().with(CODE, &BUMP).with(CODE + 8, &BUMP);
+    let Machine { cores, env } = &mut m;
+    assert_eq!(cores[0].translate_ahead(env, &[], long), 0);
+    let done = cores[0].translate_ahead(env, &blocks, Duration::ZERO);
+    assert_eq!(done, 1, "it looks at the time after each");
+    assert_eq!(cores[0].translate_ahead(env, &blocks, long), 3);
+    assert_eq!(m.counts(0), (0, 2));
+    assert_eq!(m.registers(0), Machine::cold().registers(0), "nothing ran");
+    for at in [CODE, CODE + 8] {
+        assert_eq!(m.run(0, at), HaltReason::Svc { imm: 0 });
+    }
+    assert_eq!(m.registers(0).x[0], 2);
+    assert_eq!(m.counts(0), (0, 2));
+    m.env.map_page(LATER, PagePerms::RWX);
+    m.env.write_insns(LATER, &BUMP);
+    assert_eq!(m.run(0, LATER), HaltReason::Svc { imm: 0 });
+    assert_eq!(m.counts(0), (1, 2), "it is cold as any other");
+
+    // Nor is anything else a block: one instruction at a time, half of a copy loop, or a place
+    // where no instruction begins.
+    let mut m = Machine::cold().with(CODE, &BUMP);
+    let Machine { cores, env } = &mut m;
+    let others = [CODE | 1 << 57, CODE | 1 << 58, CODE + 2];
+    assert_eq!(cores[0].translate_ahead(env, &others, long), 3);
+    assert_eq!(m.counts(0), (0, 0));
+
+    let mut all_translated = Machine::new(1, 0).with(CODE, &BUMP);
+    let Machine { cores, env } = &mut all_translated;
+    assert_eq!(cores[0].translate_ahead(env, &blocks, long), 0);
+    assert_eq!(blocks_of(&all_translated), []);
+}
+
+#[test]
+fn code_that_changed_is_translated_ahead_anew() {
+    let long = Duration::from_secs(60);
+    let add_two = 0x9100_0800;
+    let mut m = Machine::cold().with(CODE, &BUMP);
+    let Machine { cores, env } = &mut m;
+    assert_eq!(cores[0].translate_ahead(env, &[CODE], long), 1);
+    env.write_insns(CODE, &[add_two]);
+    cores[0]
+        .invalidate_cache_range(GuestVAddr::new(CODE), ByteLen::new(4))
+        .unwrap();
+    assert_eq!(cores[0].translate_ahead(env, &[CODE], long), 1);
+    assert_eq!(m.counts(0), (0, 2));
+    m.run(0, CODE);
+    assert_eq!(m.registers(0).x[0], 2);
+    assert_eq!(m.counts(0), (0, 2), "the second one stayed");
 }
 
 #[test]

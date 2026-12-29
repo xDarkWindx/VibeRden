@@ -17,6 +17,7 @@ use crate::pipeline::GpuVAddrRange;
 
 mod acquire_waiters;
 pub mod back_op;
+mod constants_ahead;
 pub mod dma;
 pub mod engine_2d;
 pub mod engine_3d;
@@ -37,6 +38,10 @@ pub use acquire_waiters::AcquireWaiters;
 pub use back_op::{
     AcquireCheck, BackDrawBase, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DrawStateGens,
     InlineCbufBatch, RootTableBankUpdate,
+};
+pub use constants_ahead::{
+    ConstBytes, ConstantWindow, ConstantsAhead, ConstantsMemory, ConstantsShared, ConstantsTracker,
+    DrawConstantNeeds, FoundConstants,
 };
 pub use dma::{
     BlockLinearRuns, DmaClearOp, DmaCopyKind, DmaCopyOp, DmaInterruptType, DmaOperandLayout,

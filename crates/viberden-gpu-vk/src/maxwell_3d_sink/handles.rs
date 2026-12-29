@@ -37,6 +37,7 @@ pub struct VkMaxwell3dPresentHandle {
     pub(super) worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
     pub(super) shader_builds: Arc<ShaderBuildCounters>,
     pub(super) vram_usage: Arc<VramUsageCounters>,
+    pub(super) constants: Arc<viberden_gpu_core::maxwell::ConstantsShared>,
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     pub(super) queued_frames: Arc<QueuedFrames>,
 }
@@ -193,6 +194,18 @@ impl VkMaxwell3dPresentHandle {
     #[must_use]
     pub fn vram_usage(&self) -> Option<VramUsageSnapshot> {
         self.vram_usage.snapshot()
+    }
+
+    /// How often the front had the constants of the draws, for the log.
+    #[must_use]
+    pub fn constants_summary(&self) -> String {
+        self.constants.summary()
+    }
+
+    /// Who held the memory of the card at that reading.
+    #[must_use]
+    pub fn vram_holders(&self) -> crate::VramHolders {
+        self.vram_usage.holders()
     }
 
     /// Captures a canonical `RGBA8` screenshot of the frame on screen, or of the next one shown when
@@ -593,6 +606,20 @@ impl VkMaxwell3dLandHandle {
     #[must_use]
     pub fn ssbo_land_waits(&self) -> u64 {
         self.dirty_ssbos.land_waits()
+    }
+
+    /// See [`super::SharedImageWrites::known_value`]. A shader may have written the 8 bytes since,
+    /// into a buffer that `writes` does not hold and memory does not have yet: `None` then.
+    #[must_use]
+    pub fn known_value(
+        &self,
+        writes: &super::SharedImageWrites,
+        at: u64,
+        images_seq: u64,
+    ) -> Option<u64> {
+        let (value, op_seq) = writes.known_value(at, images_seq)?;
+        let by_shader = (self.dirty_ssbos).max_op_seq_overlapping_phys(&[(at, 8)], true);
+        (by_shader < op_seq).then_some(value)
     }
 
     /// Returns `true` if any `ZPass` report page is currently registered whole-page in `HostMemory`.

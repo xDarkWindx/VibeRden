@@ -23,7 +23,7 @@ use crate::by_address::RecentChanges;
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::{
     BlendFactor, BlendState, Maxwell3dSampleCount, MaxwellDepthFormat, MaxwellDepthTarget,
-    target_view_type, verify_msaa_image_format_sample_count,
+    verify_msaa_image_format_sample_count,
 };
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceLayout, ResidentSurfaceViewKey};
 use crate::resources::{
@@ -81,7 +81,6 @@ pub(super) struct MaxwellColorTarget {
     pub(super) resolve_image: Option<(vk::Image, vk::DeviceMemory)>,
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) layers: u32,
     pub(super) rt_format: MaxwellRtFormat,
     pub(super) vk_format: vk::Format,
     pub(super) supports_blend: bool,
@@ -156,7 +155,6 @@ impl MaxwellColorTarget {
         height: u32,
         rt_format: MaxwellRtFormat,
         sample_count: Maxwell3dSampleCount,
-        layers: u32,
     ) -> Res<Self> {
         if sample_count.is_multisampled() && rt_format.numeric().is_integer() {
             return Err(E::UnsupportedPacket("unsupported_maxwell_msaa_integer_rt"));
@@ -171,7 +169,7 @@ impl MaxwellColorTarget {
             ctx,
             width,
             height,
-            layers,
+            1,
             vk_format,
             &[],
             sample_count.to_vk(),
@@ -180,9 +178,9 @@ impl MaxwellColorTarget {
         let (_, dev) = dev_handles(ctx)?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
-            .view_type(target_view_type(layers))
+            .view_type(vk::ImageViewType::TYPE_2D)
             .format(vk_format)
-            .subresource_range(COLOR_RANGE.layer_count(layers.max(1)));
+            .subresource_range(COLOR_RANGE);
         // SAFETY: `image` is bound to valid device memory on `dev`.
         let view = match unsafe { dev.create_image_view(&view_info, None) } {
             Ok(v) => v,
@@ -219,7 +217,6 @@ impl MaxwellColorTarget {
             resolve_image,
             width,
             height,
-            layers,
             rt_format,
             vk_format,
             supports_blend,
@@ -599,8 +596,7 @@ impl Maxwell3dVkSession {
         if color_changed {
             let mut created = Vec::with_capacity(formats.len());
             for &fmt in formats {
-                match MaxwellColorTarget::create(ctx, render_w, render_h, fmt, self.sample_count, 1)
-                {
+                match MaxwellColorTarget::create(ctx, render_w, render_h, fmt, self.sample_count) {
                     Ok(t) => created.push(t),
                     Err(e) => {
                         for t in created {
@@ -619,7 +615,6 @@ impl Maxwell3dVkSession {
                 render_h,
                 desired_depth_fmt,
                 self.sample_count,
-                1,
             ) {
                 Ok(d) => Some(d),
                 Err(e) => {
@@ -654,64 +649,6 @@ impl Maxwell3dVkSession {
                 &mut self.d24_emulated_via_d32_count,
                 &mut self.depth_fallback_logs,
             );
-        }
-        Ok(())
-    }
-
-    /// Monotonically grows `self.targets[0]` so a depth-only resident draw has a dummy color
-    /// attachment at least `(needed_w, needed_h)` without flushing when already large enough.
-    pub(super) fn ensure_dummy_color_at_least(&mut self, needed_w: u32, needed_h: u32) -> Res<()> {
-        let (cur_w, cur_h, rt_format) = {
-            let t0 = self.targets.first().ok_or_else(finished_err)?;
-            (t0.width, t0.height, t0.rt_format)
-        };
-        if cur_w >= needed_w && cur_h >= needed_h {
-            return Ok(());
-        }
-        let new_w = cur_w.max(needed_w);
-        let new_h = cur_h.max(needed_h);
-        let max_dim = self.device_limits.max_image_dimension_2d;
-        if new_w == 0 || new_h == 0 || new_w > max_dim || new_h > max_dim {
-            return Err(E::RecorderStateViolation("invalid_maxwell_target_extent"));
-        }
-        self.flush_pending_batch()?;
-        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let (_, dev) = dev_handles(ctx)?;
-        let new_target =
-            MaxwellColorTarget::create(ctx, new_w, new_h, rt_format, self.sample_count, 1)?;
-        if let Some(old) = self.targets.first_mut() {
-            let prev = std::mem::replace(old, new_target);
-            prev.destroy(dev);
-        } else {
-            new_target.destroy(dev);
-            return Err(finished_err());
-        }
-        Ok(())
-    }
-
-    /// Monotonically grows `self.depth_target` so a resident draw with no ZETA has a dummy
-    /// depth-stencil attachment at least `(needed_w, needed_h)` without flushing when already large enough.
-    pub(super) fn ensure_dummy_depth_at_least(&mut self, needed_w: u32, needed_h: u32) -> Res<()> {
-        let (cur_w, cur_h, depth_format) = {
-            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
-            (d.width, d.height, d.format)
-        };
-        if cur_w >= needed_w && cur_h >= needed_h {
-            return Ok(());
-        }
-        let new_w = cur_w.max(needed_w);
-        let new_h = cur_h.max(needed_h);
-        let max_dim = self.device_limits.max_image_dimension_2d;
-        if new_w == 0 || new_h == 0 || new_w > max_dim || new_h > max_dim {
-            return Err(E::RecorderStateViolation("invalid_maxwell_target_extent"));
-        }
-        self.flush_pending_batch()?;
-        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let (_, dev) = dev_handles(ctx)?;
-        let new_depth =
-            MaxwellDepthTarget::create(ctx, new_w, new_h, depth_format, self.sample_count, 1)?;
-        if let Some(old_depth) = self.depth_target.replace(new_depth) {
-            old_depth.destroy(dev);
         }
         Ok(())
     }

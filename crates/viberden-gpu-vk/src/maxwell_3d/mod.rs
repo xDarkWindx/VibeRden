@@ -43,8 +43,8 @@ mod zpass_counter;
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, PoisonError};
 
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
@@ -58,6 +58,7 @@ use viberden_types::{GpuFenceSeq, ImageHandle};
 
 use crate::bindless_heap::BindlessHeap;
 use crate::cmd_ops::{WaitOutcome, classify_wait_result};
+use crate::context::VkContextHandles;
 use crate::context_probe::vk_err;
 use crate::gpu_profiler::GpuProfiler;
 use crate::maxwell_3d_pool::{
@@ -372,7 +373,7 @@ struct LocalPipelineCacheEntry {
     fs_digest: ShaderBytecodeDigest,
     target_formats: [Option<MaxwellRtFormat>; MAX_COLOR_ATTACHMENTS],
     target_format_len: u8,
-    depth_format: MaxwellDepthFormat,
+    depth_format: Option<MaxwellDepthFormat>,
     emulated_d24: bool,
     topology: Maxwell3dTopology,
     vertex_layout: Maxwell3dVertexLayout,
@@ -410,7 +411,6 @@ pub struct Maxwell3dVkSession {
     last_presented: LastPresentedSource,
     targets: Vec<MaxwellColorTarget>,
     depth_target: Option<MaxwellDepthTarget>,
-    layered_stand_ins: surface_images::LayeredStandIns,
     native_width: u32,
     native_height: u32,
     resolution_scale: ResolutionScale,
@@ -577,7 +577,6 @@ impl Maxwell3dVkSession {
             render_h,
             rt_format,
             config.sample_count,
-            1,
         )?;
         let (_, dev) = dev_handles(&context)?;
         let depth_target = match MaxwellDepthTarget::create(
@@ -586,7 +585,6 @@ impl Maxwell3dVkSession {
             render_h,
             config.depth_format,
             config.sample_count,
-            1,
         ) {
             Ok(d) => d,
             Err(e) => {
@@ -664,9 +662,9 @@ impl Maxwell3dVkSession {
         );
         let mut format_blend_cache = FxHashMap::default();
         format_blend_cache.insert(target.vk_format, target.supports_blend);
-        let device_local_bytes = context.handles().map_or(0, |h| {
-            crate::context::sum_device_local_vram_bytes(&h.memory_properties)
-        });
+        let device_local_bytes = context
+            .handles()
+            .map_or(0, VkContextHandles::device_local_bytes);
         let image_bytes = recent_pool::image_bytes_to_keep(device_local_bytes);
         Ok(Self {
             context: Some(context),
@@ -674,7 +672,6 @@ impl Maxwell3dVkSession {
             last_presented: LastPresentedSource::None,
             targets: vec![target],
             depth_target: Some(depth_target),
-            layered_stand_ins: surface_images::LayeredStandIns::default(),
             native_width: config.width,
             native_height: config.height,
             resolution_scale: config.resolution_scale,
@@ -899,9 +896,7 @@ impl Maxwell3dVkSession {
         self.context
             .as_ref()
             .and_then(|ctx| ctx.handles().ok())
-            .map_or(0, |h| {
-                crate::context::sum_device_local_vram_bytes(&h.memory_properties)
-            })
+            .map_or(0, VkContextHandles::device_local_bytes)
     }
 
     /// Returns the physical-device limits snapshot captured at session creation.
@@ -1190,7 +1185,6 @@ impl Maxwell3dVkSession {
         if let Some(buf) = self.stencil_readback_staging.take() {
             buf.destroy(ctx);
         }
-        std::mem::take(&mut self.layered_stand_ins).destroy(dev);
         if let Some(depth) = self.depth_target.take() {
             depth.destroy(dev);
         }
@@ -1224,6 +1218,35 @@ impl Maxwell3dVkSession {
         self.context
             .as_ref()
             .and_then(VkHeadlessContext::query_vram_usage)
+    }
+
+    pub(crate) fn vram_holders(&self) -> crate::VramHolders {
+        let bytes = |parts: &[usize]| parts.iter().map(|&part| part as u64).sum::<u64>();
+        crate::VramHolders {
+            textures: bytes(&[self.resident_texture_bytes]),
+            surfaces: bytes(&[self.resident_surfaces.total_bytes()]),
+            buffers: self
+                .resident_ssbos
+                .bytes()
+                .saturating_add(self.texel_buffers.bytes()),
+            copies: bytes(&[
+                self.feedback_copy_cache.bytes(),
+                self.mip_chain_cache.bytes(),
+            ]),
+            spare_images: bytes(&[
+                self.feedback_image_pool.bytes(),
+                self.surface_image_pool.bytes(),
+            ]),
+            unused_parts: self
+                .context
+                .as_ref()
+                .and_then(|ctx| ctx.handles().ok())
+                .map_or(0, |handles| {
+                    let pool = handles.memory_pool.lock();
+                    pool.unwrap_or_else(PoisonError::into_inner)
+                        .unused_on_card()
+                }),
+        }
     }
 }
 

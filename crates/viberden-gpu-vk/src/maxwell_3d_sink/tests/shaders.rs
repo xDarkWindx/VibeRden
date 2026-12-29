@@ -560,6 +560,165 @@ fn what_a_core_stores_right_before_the_watch_is_read() {
     }
 }
 
+/// A vertex shader that writes `value` where the first constants say, and has no jump table.
+fn shader_that_stores(value: u32) -> Vec<u8> {
+    build_shader_stream(
+        MaxwellHeader::synthetic_vertex(&[], 0xF, &[]),
+        &[
+            (0xEF95u64 << 48) | PRED_PT | (255u64 << 8), // LDC.64 R0, c[0][0]
+            enc_mov32i(4, value),
+            (0xEEDCu64 << 48) | (1u64 << 45) | PRED_PT | 4, // STG.E.U32 [R0], R4
+            enc_exit(),
+        ],
+    )
+}
+
+/// Much is written in the 2 MiB around the programs of a scene, which says nothing about them.
+#[test]
+fn a_pair_of_shaders_is_known_until_a_page_of_its_own_changes() {
+    const PROGRAMS: [u64; 2] = [0x3_0000, 0x3_4000];
+    const FRAGMENT: u64 = 0x3_8000;
+    const ROOT: u64 = 0x4_0000;
+    const NEARBY: u64 = 0x4_4000;
+    const OUT: u64 = 0x5_0000;
+    let mut bus = ResidentTestBus::new(0xF_0000_0000);
+    bus.is_watched = true;
+    for (at, value) in PROGRAMS.into_iter().zip([10, 20]) {
+        bus.inner.write_bytes(at, &shader_that_stores(value));
+    }
+    let header = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let fragment = build_shader_stream(header, &[enc_exit()]);
+    bus.inner.write_bytes(FRAGMENT, &fragment);
+    bus.inner
+        .write_bytes(ROOT, &[OUT.to_le_bytes(), [0; 8]].concat());
+    bus.inner.map_zero(NEARBY, 64);
+    bus.inner.map_zero(OUT, 64);
+
+    let program = |at: u64| Maxwell3dShaderProgramSnapshot {
+        enabled: true,
+        offset: 0,
+        gpu_va: GpuVAddr::new(at),
+    };
+    let mut cmd = sample_draw_snapshot(Maxwell3dRenderTarget {
+        layer_stride: 0,
+        is_volume: false,
+        slot: 0,
+        address: GpuVAddr::new(0x20_0000),
+        width: 16,
+        height: 4,
+        depth: 1,
+        format: 0xD5,
+        layout: Maxwell3dSurfaceLayout::Linear,
+        range: GpuVAddrRange::new(GpuVAddr::new(0x20_0000), ByteLen::new(64)).unwrap(),
+    });
+    cmd.rt0 = None;
+    cmd.render_targets.clear();
+    cmd.zeta = None;
+    cmd.rasterize_enable = false;
+    cmd.fragment_program = program(FRAGMENT);
+    cmd.const_buffers[0][0] = Some(Maxwell3dConstBufferBinding {
+        address: GpuVAddr::new(ROOT),
+        size: 16,
+    });
+    cmd.vertex_streams = Vec::new();
+    cmd.vertex_attribs = Vec::new();
+    cmd.vertex_count = 3;
+
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        residency_mode: GpuResidencyMode::Resident,
+        validation: true,
+        ..VkMaxwell3dSinkConfig::default()
+    });
+    // Without a number of the state, so that only the pair is kept from one draw to the next.
+    let mut draw = |sink: &mut VkMaxwell3dSink, bus: &mut ResidentTestBus, which: usize| {
+        cmd.vertex_program = program(PROGRAMS[which]);
+        sink.draw_with_state_epoch(&cmd, 0, bus).unwrap();
+        sink.flush_dirty_ssbos(bus).unwrap();
+        u32::from_le_bytes(bus.inner.read_bytes(OUT, 4).try_into().unwrap())
+    };
+    // What the card can do is known after the first draw, and changes the shaders.
+    for which in [0, 0, 1] {
+        draw(&mut sink, &mut bus, which);
+    }
+    assert_eq!(sink.data.draw_shaders_cache.len(), 2);
+
+    // Whoever does not know the pair has to read the program again.
+    for at in PROGRAMS {
+        sink.data.shader_bytecode_cache.forget(at);
+    }
+    bus.counted = PROGRAMS[0]..FRAGMENT;
+    for (which, value) in [(0, 10), (1, 20), (0, 10)] {
+        bus.cpu_write(NEARBY, &[1; 64]);
+        assert_eq!(draw(&mut sink, &mut bus, which), value);
+    }
+    assert_eq!(bus.counted_reads, 0);
+
+    bus.cpu_write(PROGRAMS[0], &shader_that_stores(30));
+    assert_eq!(draw(&mut sink, &mut bus, 0), 30);
+    assert_ne!(bus.counted_reads, 0);
+    // Also the page of the other shader of the pair.
+    let kept = sink.data.draw_shaders_cache.values_mut();
+    let mut kept: Vec<_> = kept.filter(|pair| pair.vs_va == PROGRAMS[0]).collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].has_same_pages(&bus));
+    bus.cpu_write(FRAGMENT, &fragment);
+    assert!(!kept[0].has_same_pages(&bus));
+
+    let report = sink.finish().unwrap();
+    assert_eq!(report.error_count, 0, "{:?}", report.messages);
+}
+
+/// The pages of a program are watched since it was read. If somebody wrote there, whoever watches
+/// them again would take them for the program that was read before.
+#[test]
+fn the_pages_of_a_program_are_watched_only_when_it_is_read() {
+    const CODE: u64 = 0x3_0000;
+    let mut bus = ResidentTestBus::new(0x10_0000);
+    bus.is_watched = true;
+    bus.inner.write_bytes(CODE, &shader_that_stores(1));
+    bus.inner.map_zero(CODE + 0x1000, 64);
+    let mut cache = ShaderBytecodeCache::default();
+    let read = |cache: &mut ShaderBytecodeCache, bus: &mut ResidentTestBus| {
+        let (va, dirty) = (GpuVAddr::new(CODE), DirtySsboIndex::default());
+        let cbufs = [None; 18];
+        cache
+            .fetch_graphics_with_jump_tables(
+                va,
+                ShaderStage::Vertex,
+                false,
+                &cbufs,
+                None,
+                &dirty,
+                bus,
+            )
+            .unwrap();
+    };
+    let pages = |cache: &mut ShaderBytecodeCache, bus: &mut ResidentTestBus, stage| {
+        cache.watched_pages(GpuVAddr::new(CODE), stage, false, bus)
+    };
+    assert!(pages(&mut cache, &mut bus, ShaderStage::Vertex).is_empty());
+    read(&mut cache, &mut bus);
+    let watches = bus.arm_calls;
+    assert_ne!(watches, 0);
+    bus.cpu_write(CODE + 0x1000, &[1; 64]);
+    let first = pages(&mut cache, &mut bus, ShaderStage::Vertex);
+    assert_eq!((first.len(), bus.arm_calls), (1, watches));
+    assert!(pages(&mut cache, &mut bus, ShaderStage::Fragment).is_empty());
+
+    bus.cpu_write(CODE, &shader_that_stores(2));
+    assert!(pages(&mut cache, &mut bus, ShaderStage::Vertex).is_empty());
+    assert_eq!(bus.arm_calls, watches);
+    assert!(
+        cache
+            .cached_meta(GpuVAddr::new(CODE), ShaderStage::Vertex, false)
+            .is_none()
+    );
+    read(&mut cache, &mut bus);
+    let second = pages(&mut cache, &mut bus, ShaderStage::Vertex);
+    assert_eq!(second.len(), 1);
+    assert_ne!(first, second);
+}
+
 /// What was worked out for a draw is used again when its state comes back. The programs and their
 /// jump tables are no part of the state, so they may be others by then.
 #[test]

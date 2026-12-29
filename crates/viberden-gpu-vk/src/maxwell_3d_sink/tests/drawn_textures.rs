@@ -441,6 +441,16 @@ pub(super) const fn bytes_of(color: [f32; 4]) -> [u8; 4] {
 }
 
 #[test]
+fn the_session_has_no_more_video_memory_than_the_player_left_it() {
+    const LIMIT: u64 = 4 << 30;
+    let mut scene = Scene::with_policy(GpuResidencyMode::Resident, "vram_limit=4gb");
+    scene.paint_layers(faces(), &[RED; 6]).unwrap();
+    let bytes = scene.sink.image.device_local_bytes.load(Ordering::Acquire);
+    assert!((1..=LIMIT).contains(&bytes), "{bytes}");
+    scene.finish();
+}
+
+#[test]
 fn a_level_that_no_pass_drew_comes_from_memory() {
     const LEVELS: u32 = 3;
     let (layouts, _, _) =

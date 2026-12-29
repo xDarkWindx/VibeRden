@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use viberden_gpu_core::Maxwell3dReportWrite;
 use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, placeholder};
 use viberden_gpu_core::maxwell::{
-    BlockLinearRuns, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
-    Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib,
-    Maxwell3dWindowOriginMode,
+    BlockLinearRuns, ConstantsAhead, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot,
+    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout,
+    Maxwell3dVertexAttrib, Maxwell3dWindowOriginMode,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
@@ -68,6 +68,10 @@ use crate::cache_budget::CacheBudget;
 use crate::maxwell_3d::{MAX_COLOR_ATTACHMENTS, Maxwell3dTopology, Vk3dPerfAtomics};
 use crate::maxwell_3d_state::{BlendState, Maxwell3dSampleCount, RasterizerState, StencilState};
 use crate::resident_surfaces::ranges_overlap;
+
+/// Pairs of shaders kept with their translations. More than a scene uses: once they are too many
+/// all go, and each draw looks its shaders up anew.
+const MAX_DRAW_SHADERS: usize = 4096;
 
 /// Transform feedback layout and its `(buffer, address, size)` targets.
 type TransformFeedback = (Option<Arc<XfbConfig>>, Vec<CaptureTarget>);
@@ -767,6 +771,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         self.draw_with_state_epoch(cmd, 0, bus)
     }
 
+    fn offer_constants(&mut self, ahead: &mut Option<Box<ConstantsAhead>>) {
+        std::mem::swap(&mut self.data.constants, ahead);
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "orchestrates full Maxwell 3D draw validation, shader cache, resource fetch, and worker submit"
@@ -1313,6 +1321,7 @@ impl super::data_stage::DataStage {
                         &self.zero_cbuf_bindings,
                         &mut cbufs,
                         &mut cbuf_ids,
+                        Self::constants_of_draw(&mut self.constants, &self.config.constants),
                     );
                     self.scratch_cbuf_ids = cbuf_ids;
                     self.scratch_resident_ubos = resident_ubos;
@@ -1625,7 +1634,7 @@ impl super::data_stage::DataStage {
                         GpuVAddr::new(m.fs_va),
                         ByteLen::new(m.fs_len),
                     ) == Some(m.fs_region_epoch);
-                if vs_ok && fs_ok {
+                if (vs_ok && fs_ok) || m.has_same_pages(bus) {
                     m.global_write_epoch = cur_sh_global;
                     if m.armed_invalidation_epoch.is_some() {
                         m.armed_invalidation_epoch = cur_sh_armed;
@@ -1751,18 +1760,21 @@ impl super::data_stage::DataStage {
                         Some((0, 0, false))
                     };
                     if let Some((fs_len, fs_reg_ep, fs_has_tables)) = fs_meta_ok {
-                        let vs_stamps = bus
-                            .arm_ro_gpu_range(cmd.vertex_program.gpu_va, ByteLen::new(vs_len))
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
+                        let vs_stamps = self.shader_bytecode_cache.watched_pages(
+                            cmd.vertex_program.gpu_va,
+                            ShaderStage::Vertex,
+                            cmd.is_ampere_shader,
+                            bus,
+                        );
                         let fs_stamps = if cmd.fragment_program.enabled && fs_len > 0 {
-                            bus.arm_ro_gpu_range(cmd.fragment_program.gpu_va, ByteLen::new(fs_len))
-                                .ok()
-                                .flatten()
-                                .unwrap_or_default()
+                            self.shader_bytecode_cache.watched_pages(
+                                cmd.fragment_program.gpu_va,
+                                ShaderStage::Fragment,
+                                cmd.is_ampere_shader,
+                                bus,
+                            )
                         } else {
-                            Vec::new()
+                            Arc::from([])
                         };
                         let vs_region_epochs = ArmedRegionEpochs::capture(bus, &vs_stamps)
                             .read_since(sh_writes_seen, bus);
@@ -1778,7 +1790,7 @@ impl super::data_stage::DataStage {
                         for (dst, &src) in formats.iter_mut().zip(ctx.formats.iter()) {
                             *dst = src;
                         }
-                        if self.draw_shaders_cache.len() >= 512
+                        if self.draw_shaders_cache.len() >= MAX_DRAW_SHADERS
                             && !self.draw_shaders_cache.contains_key(&sh_pair_key)
                         {
                             self.draw_shaders_cache.clear();
@@ -1790,11 +1802,13 @@ impl super::data_stage::DataStage {
                                 vs_len,
                                 vs_region_epoch: vs_reg_ep,
                                 vs_region_epochs,
+                                vs_pages: vs_stamps,
                                 fs_enabled: cmd.fragment_program.enabled,
                                 fs_va: cmd.fragment_program.gpu_va.get(),
                                 fs_len,
                                 fs_region_epoch: fs_reg_ep,
                                 fs_region_epochs,
+                                fs_pages: fs_stamps,
                                 armed_invalidation_epoch,
                                 is_ampere: cmd.is_ampere_shader,
                                 gmmu_gen,
@@ -1963,6 +1977,7 @@ impl super::data_stage::DataStage {
             &self.zero_cbuf_bindings,
             &mut cbufs,
             &mut cbuf_ids,
+            Self::constants_of_draw(&mut self.constants, &self.config.constants),
         );
         self.scratch_cbuf_ids = cbuf_ids;
         self.scratch_resident_ubos = resident_ubos;

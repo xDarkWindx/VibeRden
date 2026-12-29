@@ -7,6 +7,8 @@
 use std::ffi::c_char;
 use std::fmt;
 use std::marker::PhantomData;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ash::vk;
@@ -79,6 +81,9 @@ pub(crate) struct VkContextHandles {
     pub(crate) queue_family_index: u32,
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub(crate) has_memory_budget: bool,
+    /// What the player left of the card (`vram_limit`), and how often it was not enough.
+    vram_limit: Option<NonZeroU64>,
+    vram_refusals: AtomicU64,
     device: Option<ash::Device>,
     pub(crate) depth_bias_control: Option<ash::ext::depth_bias_control::Device>,
     pub(crate) transform_feedback: Option<ash::ext::transform_feedback::Device>,
@@ -93,6 +98,54 @@ pub(crate) struct VkContextHandles {
 impl VkContextHandles {
     pub(crate) fn device(&self) -> Res<&ash::Device> {
         self.device.as_ref().ok_or_else(destroyed_err)
+    }
+
+    /// Bytes of the `DEVICE_LOCAL` heaps, as many as the player left of them.
+    pub(crate) fn device_local_bytes(&self) -> u64 {
+        within_limit(
+            sum_device_local_vram_bytes(&self.memory_properties),
+            self.vram_limit,
+        )
+    }
+
+    /// What this process uses of the `DEVICE_LOCAL` heaps, and what it may still take. `None`
+    /// from a device that does not tell.
+    pub(crate) fn vram_usage(&self) -> Option<crate::VramUsageSnapshot> {
+        if !self.has_memory_budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: `self.instance` and `self.physical_device` are live Vulkan 1.3 handles,
+        // `VK_EXT_memory_budget` is enabled on this device, and `budget` outlives the call.
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.physical_device, &mut props2);
+        }
+        let props = props2.memory_properties;
+        let mut usage = sum_device_local_vram_budget(&props, &budget);
+        let left = within_limit(u64::MAX, self.vram_limit).saturating_sub(usage.used_bytes);
+        usage.free_bytes = usage.free_bytes.min(left);
+        usage.refusals = self.vram_refusals.load(Ordering::Relaxed);
+        Some(usage)
+    }
+
+    /// `vkAllocateMemory`, which a card of the size that the player set would refuse as well.
+    pub(crate) fn allocate_memory(
+        &self,
+        dev: &ash::Device,
+        info: &vk::MemoryAllocateInfo<'_>,
+    ) -> Result<vk::DeviceMemory, vk::Result> {
+        if self.vram_limit.is_some()
+            && is_device_local(&self.memory_properties, info.memory_type_index)
+            && (self.vram_usage()).is_some_and(|usage| info.allocation_size > usage.free_bytes)
+        {
+            self.vram_refusals.fetch_add(1, Ordering::Relaxed);
+            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        }
+        // SAFETY: `dev` is the live device of `self`, and the callers fill `info` with a size above
+        // zero and a memory type of `self.memory_properties`.
+        unsafe { dev.allocate_memory(info, None) }
     }
 
     /// Enters `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` on Windows when backed by a hidden
@@ -341,6 +394,8 @@ fn create_instance_and_surface(
         queue_family_index: 0,
         memory_properties: vk::PhysicalDeviceMemoryProperties::default(),
         has_memory_budget: false,
+        vram_limit: None,
+        vram_refusals: AtomicU64::new(0),
         device: None,
         depth_bias_control: None,
         transform_feedback: None,
@@ -1172,6 +1227,22 @@ pub(crate) fn sum_device_local_vram_bytes(props: &vk::PhysicalDeviceMemoryProper
         .fold(0u64, |acc, heap| acc.saturating_add(heap.size))
 }
 
+fn within_limit(bytes: u64, limit: Option<NonZeroU64>) -> u64 {
+    limit.map_or(bytes, |limit| bytes.min(limit.get()))
+}
+
+/// Whether memory of the type `index` is that of the card.
+fn is_device_local(props: &vk::PhysicalDeviceMemoryProperties, index: u32) -> bool {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| props.memory_types_as_slice().get(index))
+        .and_then(|memory| {
+            let heap = usize::try_from(memory.heap_index).ok()?;
+            props.memory_heaps_as_slice().get(heap)
+        })
+        .is_some_and(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+}
+
 /// Sums per-process `DEVICE_LOCAL` VRAM usage and remaining OS budget from
 /// `VK_EXT_memory_budget` without overflowing.
 #[must_use]
@@ -1199,6 +1270,7 @@ pub(crate) fn sum_device_local_vram_budget(
     crate::VramUsageSnapshot {
         used_bytes: used,
         free_bytes: total_budget.saturating_sub(used),
+        refusals: 0,
     }
 }
 
@@ -1348,22 +1420,14 @@ impl VkHeadlessContext {
     /// `VK_EXT_memory_budget`, returning `None` when the device does not advertise the extension
     /// or the context was torn down.
     pub(crate) fn query_vram_usage(&self) -> Option<crate::VramUsageSnapshot> {
-        let h = self.handles.as_ref()?;
-        if !h.has_memory_budget {
-            return None;
+        self.handles.as_ref()?.vram_usage()
+    }
+
+    /// Leaves the session this much of the card's memory, before anything is allocated from it.
+    pub(crate) fn set_vram_limit(&mut self, limit: Option<NonZeroU64>) {
+        if let Some(handles) = self.handles.as_mut() {
+            handles.vram_limit = limit;
         }
-        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan 1.3 handles,
-        // `VK_EXT_memory_budget` is enabled on this device, and `budget` outlives the call.
-        unsafe {
-            h.instance
-                .get_physical_device_memory_properties2(h.physical_device, &mut props2);
-        }
-        Some(sum_device_local_vram_budget(
-            &props2.memory_properties,
-            &budget,
-        ))
     }
 
     /// Initializes a Vulkan 1.3 headless context (preferring `VK_EXT_headless_surface` and falling
@@ -3014,6 +3078,7 @@ mod tests {
             crate::VramUsageSnapshot {
                 used_bytes: 10 * 1024 * 1024 * 1024,
                 free_bytes: 0,
+                refusals: 0,
             }
         );
 

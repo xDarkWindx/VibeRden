@@ -40,6 +40,10 @@ impl<T: Kept> RecentPool<T> {
         }
     }
 
+    pub(super) const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(super) const fn most_bytes(&self) -> usize {
         self.most_bytes
     }

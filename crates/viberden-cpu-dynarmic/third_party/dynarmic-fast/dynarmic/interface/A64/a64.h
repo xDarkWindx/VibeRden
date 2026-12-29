@@ -60,6 +60,9 @@ public:
      */
     bool PrecompileBlock(std::uint64_t location);
 
+    /// Whether PrecompileBlock still has room.
+    bool WarmSpaceLeft();
+
     /// For the owner of a core with UserConfig::cold_block_runs, at the start of a block that it is
     /// about to run without a translation: whether Run would go on there, because the block is
     /// translated or has run often enough by now. If not, this run of it is counted.
@@ -96,6 +99,9 @@ public:
         std::uint32_t page_table_sites = 0;
     };
     std::vector<JitBlockMapEntry> GetBlockMap() const;
+
+    /// The blocks that this core has a translation of, as PrecompileBlock takes them.
+    std::vector<std::uint64_t> TranslatedBlocks() const;
 
     /**
      * Reset CPU state to state at startup. Does not clear code cache.

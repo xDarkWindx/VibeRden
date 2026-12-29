@@ -2614,6 +2614,118 @@ fn a_worker_error_drops_the_images_the_cache_forgets() {
 }
 
 #[test]
+fn a_texture_that_lost_its_place_before_it_was_sent_leaves_too() {
+    // Ocarina of Time on 8 GB: the heap alone is over the ceiling, so each new texture took the
+    // place of the one before it in the same draw. The worker kept them all, 33 GB in 97 frames.
+    let (mut cache, mut bus, words, _) = uploaded_texture_cache();
+    cache.take_evictions_for_draw();
+    bus.write_bytes(0x0040_0000, &[9_u8; 64]);
+    let lost = decode_resident(&mut cache, &mut bus, words);
+    cache.take_evictions_for_draw();
+    bus.write_bytes(0x0040_0000, &[5_u8; 64]);
+    let kept = decode_resident(&mut cache, &mut bus, words);
+    assert_ne!(lost, kept);
+    assert_eq!(cache.take_evictions_for_draw(), [], "it was never sent");
+
+    let before = cache.eviction_gen;
+    cache.mark_uploaded(lost);
+    cache.mark_uploaded(kept);
+    assert_ne!(cache.eviction_gen, before, "nobody may use it again");
+    assert_eq!(
+        cache.take_evictions_for_draw(),
+        [],
+        "the draw being built may still name it"
+    );
+    assert_eq!(cache.take_evictions_for_draw(), vec![lost]);
+    assert!(cache.is_uploaded(kept));
+}
+
+#[test]
+fn a_heap_over_the_budget_leaves_room_for_other_textures() {
+    // Ocarina of Time on 8 GB: with the heap over the budget each new texture threw out all that
+    // draws bound by themselves, which were decoded and sent again in every frame.
+    let mut bus = SparseBus::default();
+    let mut cache = super::super::texture_cache::TextureDecodeCache::with_residency_mode(
+        viberden_policy::GpuResidencyMode::Resident,
+    );
+    cache.budget = crate::cache_budget::CacheBudget {
+        expected: 20 * 32,
+        minimum: 15 * 32,
+    };
+    let mut texture = |cache: &mut _, at: u64| texture_of(cache, &mut bus, at, 1);
+    for at in 0..20 {
+        let id = texture(&mut cache, at);
+        cache.pin_content_id(id);
+    }
+    assert_eq!(cache.total_bytes, 20 * 32);
+
+    let others: Vec<u64> = (20..25).map(|at| texture(&mut cache, at)).collect();
+    let again: Vec<u64> = (20..25).map(|at| texture(&mut cache, at)).collect();
+    assert_eq!(others, again);
+    // A quarter of the budget is full. The oldest ones go, and not all of them.
+    texture(&mut cache, 25);
+    assert_eq!(cache.total_bytes, 22 * 32);
+    assert_eq!(texture(&mut cache, 24), others[4]);
+
+    // The heap is another one, so that nothing has to stay.
+    cache.clear_pinned_content_ids();
+    texture(&mut cache, 26);
+    assert_eq!(cache.total_bytes, 15 * 32);
+}
+
+#[test]
+fn the_room_beside_a_heap_shrinks_with_the_heap_and_with_the_budget() {
+    // 20 textures of a heap that fill the budget, and 4 beside them.
+    let filled = || {
+        let mut bus = SparseBus::default();
+        let mut cache = super::super::texture_cache::TextureDecodeCache::with_residency_mode(
+            viberden_policy::GpuResidencyMode::Resident,
+        );
+        cache.budget = crate::cache_budget::CacheBudget {
+            expected: 20 * 32,
+            minimum: 15 * 32,
+        };
+        for at in 0..24 {
+            let id = texture_of(&mut cache, &mut bus, at, 1);
+            if at < 20 {
+                cache.pin_content_id(id);
+            }
+        }
+        assert_eq!(cache.total_bytes, 24 * 32);
+        (cache, bus)
+    };
+
+    // There is room for a fifth one, and not once one of the heap has other pixels.
+    let (mut cache, mut bus) = filled();
+    texture_of(&mut cache, &mut bus, 24, 1);
+    assert_eq!(cache.total_bytes, 25 * 32);
+    texture_of(&mut cache, &mut bus, 0, 2);
+    assert_eq!(cache.total_bytes, 21 * 32);
+
+    // Nor on a device that gives half as much.
+    let (mut cache, mut bus) = filled();
+    cache.set_device_local_bytes(0);
+    cache.budget = crate::cache_budget::CacheBudget {
+        expected: 10 * 32,
+        minimum: 7 * 32,
+    };
+    texture_of(&mut cache, &mut bus, 24, 1);
+    assert_eq!(cache.total_bytes, 21 * 32);
+}
+
+/// Decodes a texture of 32 bytes that are all `fill`.
+fn texture_of(
+    cache: &mut super::super::texture_cache::TextureDecodeCache,
+    bus: &mut SparseBus,
+    at: u64,
+    fill: u8,
+) -> u64 {
+    let va = 0x0040_0000 + at * 0x100;
+    bus.write_bytes(va, &[fill; 64]);
+    decode_resident(cache, bus, make_tic_a8b8g8r8(va, 4, 2, false, 32, 1))
+}
+
+#[test]
 fn a_replaced_pinned_texture_leaves_after_the_draw_that_rebinds_it() {
     let (mut cache, mut bus, words, old) = uploaded_texture_cache();
     cache.pin_content_id(old);

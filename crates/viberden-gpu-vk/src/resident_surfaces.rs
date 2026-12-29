@@ -1287,9 +1287,8 @@ impl ResidentSurfaceTable {
         self.key_to_handle.len()
     }
 
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn total_bytes(&self) -> usize {
+    pub(crate) const fn total_bytes(&self) -> usize {
         self.total_bytes
     }
 

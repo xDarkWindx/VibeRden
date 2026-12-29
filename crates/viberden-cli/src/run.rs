@@ -25,13 +25,14 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotStatsSnapshot, SLOT_WORDS};
 use viberden_gpu_core::maxwell::{
-    AcquireWaiters, BackDrawDelta, BackOp, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT,
-    Fermi2dBlitSink, FrontRead, FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits,
-    GpuMemoryBus, GpuMemoryReader, InlineCbufBatch, KeplerComputeDispatchSnapshot,
-    KeplerComputeSink, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
-    Maxwell3dDrawSnapshot, Maxwell3dDrawState, MaxwellBackExecutor, MaxwellChannelExecutor,
-    MaxwellFrontExecutor, NativeQmdScheduler, ParkedAcquire, QueuedBackOpSink, QueuedFrontDiag,
-    SharedFrontComputeState, SubmitStats, TuringMmeSharedContext,
+    AcquireWaiters, BackDrawDelta, BackOp, BackReturnItem, BackStageProgress, ConstantsAhead,
+    ConstantsMemory, DEFAULT_FRONT_BATCH_LIMIT, Fermi2dBlitSink, FrontRead, FrontReadBridge,
+    FrontRecyclePools, GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, InlineCbufBatch,
+    KeplerComputeDispatchSnapshot, KeplerComputeSink, Maxwell2dBlitOp, Maxwell3dClearSnapshot,
+    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dDrawState, MaxwellBackExecutor,
+    MaxwellChannelExecutor, MaxwellFrontExecutor, NativeQmdScheduler, ParkedAcquire,
+    QueuedBackOpSink, QueuedFrontDiag, SharedFrontComputeState, SubmitStats,
+    TuringMmeSharedContext,
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
 use viberden_gpu_core::{
@@ -138,6 +139,8 @@ use viberden_cpu_dynarmic::{
 };
 
 use crate::args::{CpuBackend, RunArgs, RunTarget};
+#[cfg(feature = "dynarmic")]
+use crate::code_list::CodeList;
 use crate::control_server::{ControlServerHandle, ControlSessionState, LiveControlMetrics};
 use crate::host_romfs::HostDirRomFsStorage;
 use crate::host_sd_fs::{HostSaveDataBackend, HostSdFs};
@@ -612,6 +615,7 @@ impl DynamicGpuProducerLander {
                 if cb_gate.is_in_commands() {
                     // `DataStage` overlay fallback: leave `CommandsRun` around the image wait.
                     let reenter = cb_gate.temporarily_leave_commands();
+                    send_unsent_image_ops().map_err(|err| fail("image batch", &err))?;
                     let cutoff = cb_handle
                         .wait_images_for_dirty_ssbos(&page_range, false, false, None)
                         .map_err(|err| fail("ssbo image wait", &err))?;
@@ -659,6 +663,7 @@ impl DynamicGpuProducerLander {
                     }
                     return Ok(LandOutcome::Landed);
                 }
+                send_unsent_image_ops().map_err(|err| fail("image batch", &err))?;
                 // Guest CPU fault: wait outside `access_results()` for `ImageStage` and retry
                 // up to 4 times if `DataStage` kept advancing the producer (Rule 5).
                 for attempt in 0..4 {
@@ -6316,6 +6321,13 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
         res
     }
 
+    fn offer_constants(&mut self, ahead: &mut Option<Box<ConstantsAhead>>) {
+        match self.sink.try_borrow_mut() {
+            Ok(mut sink) => sink.offer_constants(ahead),
+            Err(_) => *ahead = None,
+        }
+    }
+
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
         let sink_ref = self.sink.try_borrow().ok();
         let vk_err = sink_ref.as_deref().and_then(|s| s.last_vk_error());
@@ -6670,7 +6682,7 @@ fn normalize_path_for_containment(path: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((resolved, containment_key))
 }
 
-fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         hash ^= u64::from(b);
@@ -6746,6 +6758,14 @@ fn pipeline_cache_path_outside(
     Some(resolved_candidate)
 }
 
+/// The file `name` beside the one that the driver's `pipelines` are kept in.
+fn beside_pipelines(pipelines: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = pipelines.with_file_name(name);
+    normalize_path_for_containment(&path)
+        .map(|(path, _)| path)
+        .ok_or_else(|| format!("`{}` leads somewhere else", path.display()))
+}
+
 /// The shaders of a game that are kept between runs, or why this run has none.
 struct KeptShaders {
     cache: Result<Arc<ShaderDiskCache>, String>,
@@ -6772,9 +6792,10 @@ impl KeptShaders {
         let Some(pipelines) = pipelines else {
             return Self::none("no folder that the game cannot see");
         };
-        let path = pipelines.with_file_name(format!("shaders-{:016x}.cache", game.get()));
-        let Some((path, _)) = normalize_path_for_containment(&path) else {
-            return Self::none(format!("`{}` leads somewhere else", path.display()));
+        let path = match beside_pipelines(pipelines, &format!("shaders-{:016x}.cache", game.get()))
+        {
+            Ok(path) => path,
+            Err(why) => return Self::none(why),
         };
         match ShaderDiskCache::open(&path) {
             Ok(cache) => Self {
@@ -6818,9 +6839,18 @@ impl KeptShaders {
         {
             let _ = write!(
                 line,
-                " vram_mib={} vram_free_mib={}",
+                " vram_mib={} vram_free_mib={} vram_refusals={}",
                 vram.used_bytes >> 20,
-                vram.free_bytes >> 20
+                vram.free_bytes >> 20,
+                vram.refusals
+            );
+        }
+        if let Some(builds) = &self.builds {
+            let _ = write!(
+                line,
+                "\n[Stop] vram_mib_by_holder: {}\n[Stop] constants_ahead: {}",
+                builds.vram_holders(),
+                builds.constants_summary()
             );
         }
         line
@@ -7517,6 +7547,23 @@ thread_local! {
     static IN_GPU_STAGE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Marks `viberden-gpu-image` so its fault-time landing skips waiting on `images_op_progress`.
     static IN_IMAGE_STAGE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What `viberden-gpu-back` has not sent to `ImageStage` yet, for a landing that it runs into in
+    /// the middle of a batch: it waits for ops that may be among these.
+    static UNSENT_IMAGE_OPS: RefCell<std::rc::Weak<RefCell<UnsentImageOps>>> =
+        const { RefCell::new(std::rc::Weak::new()) };
+}
+
+/// Sends what this thread holds back from `ImageStage`, before it waits for it. May block while the
+/// channel is full, so the caller has left the commands. Other threads hold nothing back.
+fn send_unsent_image_ops() -> Result<(), GpuExecError> {
+    let Some(unsent) = UNSENT_IMAGE_OPS.with(|unsent| unsent.borrow().upgrade()) else {
+        return Ok(());
+    };
+    let mut unsent = unsent
+        .try_borrow_mut()
+        .map_err(|_| GpuExecError::InvalidSurface("image_batch_reentrant_borrow"))?;
+    unsent.send();
+    Ok(())
 }
 
 struct ImageStageThreadGuard {
@@ -8087,6 +8134,52 @@ impl CliFrontReadBridge<'_, '_, '_> {
         reply_rx
             .recv()
             .map_err(|_| GpuExecError::InvalidSurface("gpu_back_stage_disconnected"))?
+    }
+}
+
+impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
+    fn constants_at(&mut self, va: u64, len: u64) -> Option<u64> {
+        let span = &mut self.scratch.span;
+        let found = lookup_or_fill_span_tlb(self.guards, self.as_view, va, len, span)?;
+        let (phys, is_readable, _, _) = found;
+        is_readable.then_some(phys)
+    }
+
+    fn constants_mapping(&self) -> (u64, u64) {
+        let host = self
+            .guards
+            .first()
+            .map_or(0, |guard| guard.host().translator().invalidation_epoch());
+        (self.as_view.invalidation_generation(), host)
+    }
+
+    fn writes_around(&self, phys: u64) -> Option<u64> {
+        let region = usize::try_from(phys >> 21).ok()?;
+        (self.guards.first()?.host()).physical_region_non_inline_write_epoch(region)
+    }
+
+    fn writes_told(&self) -> u64 {
+        (self.guards.first()).map_or(0, |guard| guard.host().settled_write_epoch())
+    }
+
+    fn writes_begun(&self) -> u64 {
+        (self.guards.first()).map_or(0, |guard| guard.host().begun_write_epoch())
+    }
+
+    fn gpu_has_newer(&self, phys: u64, len: u64) -> bool {
+        self.land_handle.is_some_and(|h| {
+            let single = [(phys, len)];
+            (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
+                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
+        })
+    }
+
+    fn read_constants(&mut self, phys: u64, dst: &mut [u8]) -> bool {
+        (self.guards.first()).is_some_and(|guard| {
+            guard
+                .read_physical_bytes(GuestPAddr::new(phys), dst)
+                .is_ok()
+        })
     }
 }
 
@@ -8890,76 +8983,122 @@ fn image_stage_msg_op_seq(msg: &ImageStageMsg) -> u64 {
     }
 }
 
+/// The ops that `DataStage` has not sent to `ImageStage` yet.
+struct UnsentImageOps {
+    tx: std::sync::mpsc::SyncSender<ImageStageMsg>,
+    ret_rx: std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
+    last_sent_op: Arc<std::sync::atomic::AtomicU64>,
+    /// Of the batch that `DataStage` works on.
+    as_view: Option<Arc<OwnedNvGpuAsView>>,
+    gpu_ticks: u64,
+    ops: Vec<BatchedImageOp>,
+    max_op_seq: u64,
+    last_flushed_op: u64,
+}
+
+impl UnsentImageOps {
+    /// Those of this thread, which [`send_unsent_image_ops`] finds for as long as they live.
+    fn of_this_thread(
+        tx: std::sync::mpsc::SyncSender<ImageStageMsg>,
+        ret_rx: std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
+        last_sent_op: Arc<std::sync::atomic::AtomicU64>,
+    ) -> std::rc::Rc<RefCell<Self>> {
+        let unsent = std::rc::Rc::new(RefCell::new(Self {
+            tx,
+            ret_rx,
+            last_sent_op,
+            as_view: None,
+            gpu_ticks: 0,
+            ops: Vec::with_capacity(IMAGE_BATCH_LIMIT),
+            max_op_seq: 0,
+            last_flushed_op: 0,
+        }));
+        UNSENT_IMAGE_OPS
+            .with(|of_thread| *of_thread.borrow_mut() = std::rc::Rc::downgrade(&unsent));
+        unsent
+    }
+
+    fn push(&mut self, op: BatchedImageOp) {
+        self.max_op_seq = self.max_op_seq.max(op.op_seq());
+        self.ops.push(op);
+    }
+
+    /// Takes them as one message. `None` when there are none.
+    fn take(&mut self) -> Option<ImageStageMsg> {
+        if self.ops.is_empty() {
+            return None;
+        }
+        let next =
+            (self.ret_rx.try_recv()).unwrap_or_else(|_| Vec::with_capacity(IMAGE_BATCH_LIMIT));
+        let ops = std::mem::replace(&mut self.ops, next);
+        let max_op_seq = std::mem::take(&mut self.max_op_seq);
+        self.last_flushed_op = self.last_flushed_op.max(max_op_seq);
+        Some(ImageStageMsg::OpBatch(ImageStageOpBatch {
+            as_view: self.as_view.clone(),
+            gpu_ticks: self.gpu_ticks,
+            max_op_seq,
+            ops,
+        }))
+    }
+
+    /// Sends them while no commands run, so it may wait for room.
+    fn send(&mut self) {
+        if let Some(msg) = self.take() {
+            send_image_msg_tracked(&self.tx, &self.last_sent_op, msg);
+        }
+    }
+}
+
 /// Coalesces consecutive `ImageStage` operations into recycled `ImageStageMsg::OpBatch` messages
 /// so `as_view` is cloned once per batch and `image_thread` wakes once per batch instead of per op.
 struct ImageStageBatchSender<'a, 's> {
-    tx: &'a std::sync::mpsc::SyncSender<ImageStageMsg>,
-    ret_rx: &'a std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
-    last_sent_op: &'a std::sync::atomic::AtomicU64,
+    unsent: &'a RefCell<UnsentImageOps>,
     images_op_progress: &'a BackStageProgress,
     submit_gate: &'s SubmitGate,
     commands_run: &'a RefCell<Option<crate::submit_gate::CommandsRun<'s>>>,
-    as_view: &'a Arc<OwnedNvGpuAsView>,
-    gpu_ticks: u64,
-    pending: Vec<BatchedImageOp>,
-    max_op_seq: u64,
-    last_flushed_op: u64,
     primer_sent: bool,
 }
 
 impl<'a, 's> ImageStageBatchSender<'a, 's> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "separate parts of the state that the caller has split already"
-    )]
     fn new(
-        tx: &'a std::sync::mpsc::SyncSender<ImageStageMsg>,
-        ret_rx: &'a std::sync::mpsc::Receiver<Vec<BatchedImageOp>>,
-        last_sent_op: &'a std::sync::atomic::AtomicU64,
+        unsent: &'a RefCell<UnsentImageOps>,
         images_op_progress: &'a BackStageProgress,
         submit_gate: &'s SubmitGate,
         commands_run: &'a RefCell<Option<crate::submit_gate::CommandsRun<'s>>>,
-        as_view: &'a Arc<OwnedNvGpuAsView>,
+        as_view: &Arc<OwnedNvGpuAsView>,
         gpu_ticks: u64,
     ) -> Self {
-        let pending = ret_rx
-            .try_recv()
-            .unwrap_or_else(|_| Vec::with_capacity(IMAGE_BATCH_LIMIT));
+        {
+            let mut unsent = unsent.borrow_mut();
+            unsent.as_view = Some(Arc::clone(as_view));
+            unsent.gpu_ticks = gpu_ticks;
+            unsent.last_flushed_op = 0;
+        }
         Self {
-            tx,
-            ret_rx,
-            last_sent_op,
+            unsent,
             images_op_progress,
             submit_gate,
             commands_run,
-            as_view,
-            gpu_ticks,
-            pending,
-            max_op_seq: 0,
-            last_flushed_op: 0,
             primer_sent: false,
         }
     }
 
-    #[inline]
-    fn take_recycled_vec(&self) -> Vec<BatchedImageOp> {
-        self.ret_rx
-            .try_recv()
-            .unwrap_or_else(|_| Vec::with_capacity(IMAGE_BATCH_LIMIT))
+    fn unsent(&self) -> Result<std::cell::RefMut<'a, UnsentImageOps>, GpuExecError> {
+        self.unsent
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("image_batch_reentrant_borrow"))
     }
 
     fn push(&mut self, op: BatchedImageOp) -> Result<(), GpuExecError> {
-        let seq = op.op_seq();
-        if seq > self.max_op_seq {
-            self.max_op_seq = seq;
-        }
-        self.pending.push(op);
-        let len = self.pending.len();
+        let mut unsent = self.unsent()?;
+        unsent.push(op);
+        let (len, last_flushed_op) = (unsent.ops.len(), unsent.last_flushed_op);
+        drop(unsent);
         if len >= IMAGE_BATCH_LIMIT {
             self.flush()
         } else if !self.primer_sent
             && len >= IMAGE_PRIMER_THRESHOLD
-            && self.images_op_progress.consumed_seq() >= self.last_flushed_op
+            && self.images_op_progress.consumed_seq() >= last_flushed_op
         {
             self.primer_sent = true;
             self.flush()
@@ -8969,59 +9108,34 @@ impl<'a, 's> ImageStageBatchSender<'a, 's> {
     }
 
     fn push_immediate(&mut self, op: BatchedImageOp) -> Result<(), GpuExecError> {
-        let seq = op.op_seq();
-        if seq > self.max_op_seq {
-            self.max_op_seq = seq;
-        }
-        self.pending.push(op);
+        self.unsent()?.push(op);
         self.flush()
     }
 
     fn flush(&mut self) -> Result<(), GpuExecError> {
-        if self.pending.is_empty() {
+        let mut unsent = self.unsent()?;
+        let Some(msg) = unsent.take() else {
             return Ok(());
-        }
-        let next_buf = self.take_recycled_vec();
-        let ops = std::mem::replace(&mut self.pending, next_buf);
-        let batch_max = std::mem::replace(&mut self.max_op_seq, 0);
-        if batch_max != 0 {
-            self.last_flushed_op = self.last_flushed_op.max(batch_max);
-        }
-        let msg = ImageStageMsg::OpBatch(ImageStageOpBatch {
-            as_view: Some(Arc::clone(self.as_view)),
-            gpu_ticks: self.gpu_ticks,
-            max_op_seq: batch_max,
-            ops,
-        });
+        };
         let mut cmd = self
             .commands_run
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("data_commands_run_reentrant"))?;
-        send_image_msg_dropping_gate(self.tx, self.last_sent_op, self.submit_gate, &mut cmd, msg)
+        let UnsentImageOps {
+            tx, last_sent_op, ..
+        } = &*unsent;
+        send_image_msg_dropping_gate(tx, last_sent_op, self.submit_gate, &mut cmd, msg)
     }
+}
 
-    /// Flushes when called from inside a path that already holds a mutable borrow on `commands_run`
-    /// (e.g., `UndoJournal` callback after releasing `CommandsRun`).
-    fn flush_without_gate_borrow(&mut self) {
-        if self.pending.is_empty() {
-            return;
+impl Drop for ImageStageBatchSender<'_, '_> {
+    /// Nothing of a batch goes on to the next one, which may have another address space.
+    fn drop(&mut self) {
+        if let Ok(mut unsent) = self.unsent.try_borrow_mut() {
+            unsent.ops.clear();
+            unsent.max_op_seq = 0;
+            unsent.as_view = None;
         }
-        let next_buf = self.take_recycled_vec();
-        let ops = std::mem::replace(&mut self.pending, next_buf);
-        let batch_max = std::mem::replace(&mut self.max_op_seq, 0);
-        if batch_max != 0 {
-            self.last_flushed_op = self.last_flushed_op.max(batch_max);
-        }
-        send_image_msg_tracked(
-            self.tx,
-            self.last_sent_op,
-            ImageStageMsg::OpBatch(ImageStageOpBatch {
-                as_view: Some(Arc::clone(self.as_view)),
-                gpu_ticks: self.gpu_ticks,
-                max_op_seq: batch_max,
-                ops,
-            }),
-        );
     }
 }
 
@@ -9907,19 +10021,19 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 );
                 // Ensure ImageStage can prune entries pushed at `current_write_op` even
                 // when no ImageOp carrying that op_seq has been emitted yet.
-                if let Ok(mut btx) = batch_tx.try_borrow_mut() {
-                    if prune_target > btx.last_sent_op.load(std::sync::atomic::Ordering::Acquire) {
-                        if prune_target > btx.max_op_seq {
-                            btx.max_op_seq = prune_target;
-                        }
-                        btx.pending.push(BatchedImageOp::PruneFence {
+                if let Ok(btx) = batch_tx.try_borrow()
+                    && let Ok(mut unsent) = btx.unsent()
+                {
+                    let last_sent_op = &unsent.last_sent_op;
+                    if prune_target > last_sent_op.load(std::sync::atomic::Ordering::Acquire) {
+                        unsent.push(BatchedImageOp::PruneFence {
                             op_seq: prune_target,
                         });
-                        btx.flush_without_gate_borrow();
+                        unsent.send();
                     } else if images_op_progress.consumed_seq() >= prune_target {
                         undo_journal.prune_up_to(prune_target);
                     } else {
-                        btx.flush_without_gate_borrow();
+                        unsent.send();
                     }
                 }
             },
@@ -10155,6 +10269,34 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             }
         }
         self.inner.read_gpu(gpu_va, dst)
+    }
+
+    /// Games release a semaphore over a report and ask for it right after that. The release writes
+    /// memory only when `Imagens` gets there, but says here already what that will be.
+    fn read_reports(&mut self, gpu_va: GpuVAddr, reports: &mut [u8]) -> Result<(), GpuExecError> {
+        let len = ByteLen::new(reports.len() as u64);
+        let Some(start) = self.inner.resolve_single_span_phys(gpu_va, len) else {
+            return self.read_gpu(gpu_va, reports);
+        };
+        let done = self.images_op_progress.consumed_seq();
+        let known = |at: u64| {
+            let handle = self.inner.land_handle?;
+            handle.known_value(self.image_writes, start.saturating_add(at), done)
+        };
+        let values = [known(0), (reports.len() > 16).then(|| known(16)).flatten()];
+        if values == [None, None] {
+            return self.read_gpu(gpu_va, reports);
+        }
+        for ((report, at), value) in reports.chunks_mut(16).zip([0, 16]).zip(values) {
+            let Some(bytes) = report.get_mut(..8) else {
+                return Err(GpuExecError::InvalidSurface("short_render_report"));
+            };
+            match value {
+                Some(value) => bytes.copy_from_slice(&value.to_le_bytes()),
+                None => self.read_gpu(GpuVAddr::new(gpu_va.get().wrapping_add(at)), bytes)?,
+            }
+        }
+        Ok(())
     }
 
     fn defers_render_conditions(&self) -> bool {
@@ -10853,6 +10995,13 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
         self.draw_with_state_epoch(cmd, 0, bus)
     }
 
+    fn offer_constants(&mut self, ahead: &mut Option<Box<ConstantsAhead>>) {
+        match self.data.try_borrow_mut() {
+            Ok(mut data) => data.offer_constants(ahead),
+            Err(_) => *ahead = None,
+        }
+    }
+
     fn draw_with_state_epoch(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
@@ -10912,10 +11061,7 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
             .prepare_select_zpass(counter);
-        if let Some(op) = maybe_op {
-            self.emit_op(op)?;
-        }
-        Ok(())
+        maybe_op.map_or(Ok(()), |op| self.emit_op(op))
     }
 
     fn clear_zpass_counter(&mut self, counter: ChannelHandle) -> Result<(), GpuExecError> {
@@ -11193,6 +11339,28 @@ fn note_dma_dst_write(
     }
 }
 
+/// Like [`note_dma_dst_write`], for a semaphore release, whose value is known already.
+fn note_release(
+    data: &mut viberden_gpu_vk::SplitDataStage,
+    op_seq: u64,
+    addr: GpuVAddr,
+    payload: u32,
+    len: ByteLen,
+    bus: &dyn GpuMemoryBus,
+) {
+    note_dma_dst_write(data, op_seq, addr, len, bus);
+    let mut phys = Vec::new();
+    if len.get() == 16
+        && bus
+            .resolve_gpu_physical_ranges(addr, len, &mut phys)
+            .is_ok()
+        && let [(at, 16)] = phys[..]
+    {
+        let done = data.images_op_progress().consumed_seq();
+        (data.image_writes()).note_known(op_seq, at, u64::from(payload), done);
+    }
+}
+
 /// 3-stage / 4-stage asynchronous GPU pipeline backend (`P16` / M15 Stage 3):
 /// `viberden-gpu-front` `||` `viberden-gpu-back` (`DataStage`) `||` optional `viberden-gpu-image`
 /// (`ImageStage`) `||` `viberden-vk-worker`.
@@ -11253,6 +11421,8 @@ impl AsyncGpuPipelineBackend {
         let list_slots = inner.carries_lists.then(|| inner.sink_3d.list_slots());
         let back_list_slots = list_slots.clone();
         let front_list_slots = list_slots;
+        let front_constants = inner.sink_3d.constants();
+        let back_constants = Arc::clone(&front_constants);
         inner.writer_id = GPU_PULLER_WRITER_ID;
 
         let progress = Arc::new(BackStageProgress::new());
@@ -12341,6 +12511,11 @@ impl AsyncGpuPipelineBackend {
                     let mut current_blit2d_ns = 0_u64;
                     let mut split_submit_count = 0_u64;
                     let data_last_sent_op = Arc::clone(split_data.last_sent_op_seq_arc());
+                    let unsent_image_ops = UnsentImageOps::of_this_thread(
+                        image_tx.clone(),
+                        img_ret_rx,
+                        Arc::clone(&data_last_sent_op),
+                    );
 
                     let recv_back_msg = || -> Option<BackStageMsg> {
                         const BACK_RECV_SPIN_ITERS: usize = 32;
@@ -12438,9 +12613,7 @@ impl AsyncGpuPipelineBackend {
                                                 RefCell::new(commands_run.take());
                                             let batch_tx_cell = RefCell::new(
                                                 ImageStageBatchSender::new(
-                                                    &image_tx,
-                                                    &img_ret_rx,
-                                                    &data_last_sent_op,
+                                                    &unsent_image_ops,
                                                     &prog_ref,
                                                     &data_submit_gate,
                                                     &commands_cell,
@@ -12448,7 +12621,10 @@ impl AsyncGpuPipelineBackend {
                                                     gpu_ticks,
                                                 ),
                                             );
+                                            let mut done = end_seq.saturating_sub(ops.len() as u64);
                                             for op in ops.drain(..) {
+                                                back_constants.note_done(done);
+                                                done = done.saturating_add(1);
                                                 let prev_emitted_op =
                                                     split_data.last_sent_op_seq();
                                                 let _traced = viberden_frame_trace::labelled(viberden_frame_trace::Kind::Op, op.kind_name());
@@ -12565,10 +12741,11 @@ impl AsyncGpuPipelineBackend {
                                                             land_handle: data_land_handle.as_ref(),
                                                             scratch: &data_bus_scratch,
                                                         };
-                                                        note_dma_dst_write(
+                                                        note_release(
                                                             &mut split_data,
                                                             op_seq,
                                                             report.addr,
+                                                            report.payload,
                                                             report.byte_len,
                                                             &bus,
                                                         );
@@ -12604,10 +12781,11 @@ impl AsyncGpuPipelineBackend {
                                                             land_handle: data_land_handle.as_ref(),
                                                             scratch: &data_bus_scratch,
                                                         };
-                                                        note_dma_dst_write(
+                                                        note_release(
                                                             &mut split_data,
                                                             op_seq,
                                                             addr,
+                                                            payload,
                                                             len,
                                                             &bus,
                                                         );
@@ -12945,6 +13123,7 @@ impl AsyncGpuPipelineBackend {
                                     g.push_op_batch(ops);
                                 }
                                 viberden_frame_trace::point(viberden_frame_trace::Kind::DataBatchEnd, end_seq);
+                                back_constants.note_done(end_seq);
                                 let _ = image_tx.send(ImageStageMsg::BatchEnd { end_seq });
                             }
                             BackStageMsg::GpuVisibleForRange {
@@ -13269,7 +13448,11 @@ impl AsyncGpuPipelineBackend {
                                                     timing_enabled,
                                                     blit2d_ns: 0,
                                                 };
+                                                let mut done =
+                                                    end_seq.saturating_sub(ops.len() as u64);
                                                 for op in ops.drain(..) {
+                                                    back_constants.note_done(done);
+                                                    done = done.saturating_add(1);
                                                     let _traced = viberden_frame_trace::labelled(
                                                         viberden_frame_trace::Kind::Op,
                                                         op.kind_name(),
@@ -13333,6 +13516,7 @@ impl AsyncGpuPipelineBackend {
                                     viberden_frame_trace::Kind::BackBatchEnd,
                                     end_seq,
                                 );
+                                back_constants.note_done(end_seq);
                                 back_progress.advance_to(end_seq);
                                 // A full queue needs no message: the front looks after each one.
                                 if back_progress.take_told() {
@@ -13740,7 +13924,7 @@ impl AsyncGpuPipelineBackend {
                 let mut channel_qmd_sched: BTreeMap<i32, Arc<Mutex<NativeQmdScheduler>>> =
                     BTreeMap::new();
                 let mut tsg_shared: BTreeMap<u32, SharedTsgContexts> = BTreeMap::new();
-                let mut pools = FrontRecyclePools::new();
+                let mut pools = FrontRecyclePools::with_constants(front_constants);
                 // Memory of each parked channel as its last submission or request of the guest saw it.
                 let mut parked_views: BTreeMap<i32, (Arc<OwnedNvGpuAsView>, u64)> = BTreeMap::new();
                 let mut seq = 0_u64;
@@ -14664,6 +14848,9 @@ struct BootedProcess {
     vi_state: Arc<Mutex<viberden_hos::services::ViState>>,
     service_set: ServiceSet,
     cheats: Option<viberden_hos::CheatEngine>,
+    /// Which code is where, unless nothing names it.
+    #[cfg(feature = "dynarmic")]
+    code_version: Option<u64>,
 }
 
 impl BootedGuest {
@@ -14681,6 +14868,8 @@ impl BootedGuest {
             vi_state: self.vi_state,
             service_set: self.service_set,
             cheats: None,
+            #[cfg(feature = "dynarmic")]
+            code_version: None,
         }
     }
 }
@@ -16039,7 +16228,19 @@ fn boot_exefs_guest_with_resources<P: MappingPublisher>(
         vi_state,
         service_set,
         cheats,
+        #[cfg(feature = "dynarmic")]
+        code_version: Some(code_version(&plan)),
     })
+}
+
+/// Tells apart the versions of a program: the modules that it has and where they are.
+#[cfg(feature = "dynarmic")]
+fn code_version(plan: &viberden_hos::loader::ExefsLoadPlan) -> u64 {
+    let modules = plan.modules.iter().flat_map(|module| {
+        let at = module.base_va.get().to_le_bytes();
+        module.image.header.module_id.into_iter().chain(at)
+    });
+    fnv1a_64_bytes(&modules.collect::<Vec<u8>>())
 }
 
 /// Binds the cheats of the launch, if any, to the `main` NSO of the process being booted.
@@ -19792,6 +19993,13 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         .is_some_and(|l| l.lock().is_ok_and(|w| w.selection().times_the_work()));
     let kept_pipelines = opts.pipeline_cache_path.as_deref();
     opts.shader_cache = KeptShaders::open(kept_pipelines, booted.kernel.program_id());
+    let game = booted.kernel.program_id().get();
+    let code_list = kept_pipelines
+        .zip(booted.code_version)
+        .and_then(|(path, version)| {
+            let path = beside_pipelines(path, &format!("code-{game:016x}.list")).ok()?;
+            Some(CodeList::open(path, version))
+        });
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -19902,6 +20110,9 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         Instant::now(),
     );
     machine.set_diagnostics(Arc::clone(&watch.diagnostics));
+    if let Some(list) = &code_list {
+        machine.set_known_code(list.known());
+    }
     let mut periodic = opts
         .session_log
         .as_ref()
@@ -20005,6 +20216,14 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     );
     watch.write_pending("stop");
     log_host_memory_stop(opts.session_log.as_ref(), host, &opts.shader_cache);
+    if let Some(list) = &code_list {
+        let line = list.close();
+        if let Some(log) = opts.session_log.as_ref()
+            && let Ok(mut writer) = log.lock()
+        {
+            let _ = writer.write_config_line(&format!("[Stop] {line}"));
+        }
+    }
     log_vi2_slot_diag_stop(opts.session_log.as_ref(), &booted.vi_state);
     log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
@@ -21814,6 +22033,8 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::FeedbackBarrier
             | PolicyId::AstcDecode
             | PolicyId::StorageSpeed
+            | PolicyId::VramLimit
+            | PolicyId::ConstantsAhead
             | PolicyId::GuestMemory
             | PolicyId::CpuColdCode
             | PolicyId::ImageAlias
@@ -46689,6 +46910,279 @@ mod tests {
             .read_bytes(GuestVAddr::new(guest_base.get() + 0x4000), &mut pixel)
             .unwrap();
         assert_eq!(u32::from_le_bytes(pixel), expected_rgba);
+        teardown_host_memory(&host).unwrap();
+    }
+
+    /// Clears a target to red, releases two semaphores over a pair of reports, and clears it to
+    /// green if the reports differ. Gives the pixel, the values of the reports, and how often the
+    /// data stage waited for the image stage.
+    fn clear_if_released_reports_differ(
+        before: [u32; 2],
+        released: [u32; 2],
+    ) -> ([u8; 4], [u32; 2], u64) {
+        use std::sync::{Arc, Mutex};
+        use viberden_gpu_core::maxwell3d_reg as reg;
+        use viberden_hos::memory_types::MemoryPermission;
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_hos::runner::MappingPublisher;
+        use viberden_hos::services::nvdrv::{
+            AsyncGpuSubmitJob, NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView,
+        };
+        use viberden_hw_spec::maxwell::{MaxwellEngineClass, puller_method};
+        use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch, WriterId};
+
+        const REPORTS: u64 = 0x2000;
+        const TARGET: u64 = 0x4000;
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let guest_base = GuestVAddr::new(0x0040_0000);
+        let (gpu_base, phys_base) = (0x0010_0000_u64, 0x0010_0000_u64);
+        let mut pub_host = super::HostMappingPublisher::new(host.as_ref());
+        pub_host
+            .publish_batch(&MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: guest_base,
+                    len: ByteLen::new(0x8000),
+                    paddr: GuestPAddr::new(phys_base),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            })
+            .unwrap();
+        let as_view =
+            OwnedNvGpuAsView::from_mappings(vec![(gpu_base, guest_base.get(), 0x8000)], None);
+        let nvdrv = Arc::new(Mutex::new(NvDrvState::new()));
+        let (sp, notify, published) = {
+            let mut st = nvdrv.lock().unwrap();
+            let sp = st.syncpoints_mut().allocate_syncpoint().unwrap();
+            (sp, st.syncpoint_notify(), st.published_syncpoints())
+        };
+
+        let at = |offset: u64| {
+            let va = gpu_base + offset;
+            [
+                u32::try_from(va >> 32).unwrap(),
+                u32::try_from(va & 0xFFFF_FFFF).unwrap(),
+            ]
+        };
+        let mut words = Vec::new();
+        let mut push = |method: u16, args: &[u32]| {
+            let count = u32::try_from(args.len()).unwrap();
+            words.push((1_u32 << 29) | (count << 16) | u32::from(method));
+            words.extend_from_slice(args);
+        };
+        let one = 1.0_f32.to_bits();
+        let [target_hi, target_lo] = at(TARGET);
+        push(
+            puller_method::SET_OBJECT,
+            &[MaxwellEngineClass::Maxwell3d as u32],
+        );
+        push(
+            reg::RT_BASE,
+            &[target_hi, target_lo, 64 * 4, 64, 0xD5, 1 << 12, 1],
+        );
+        push(reg::RT_CONTROL, &[1]);
+        push(reg::CLEAR_COLOR_BASE, &[one, 0, 0, one]);
+        push(reg::CLEAR_SURFACE, &[0x3C]);
+        for (report, value) in [REPORTS, REPORTS + 16].into_iter().zip(released) {
+            let [high, low] = at(report);
+            push(puller_method::SEMAPHORE_ADDRESS_HIGH, &[high]);
+            push(puller_method::SEMAPHORE_ADDRESS_LOW, &[low]);
+            push(puller_method::SEMAPHORE_SEQUENCE, &[value]);
+            push(puller_method::SEMAPHORE_TRIGGER, &[2]);
+        }
+        push(reg::RENDER_ENABLE_ADDRESS_HIGH, &at(REPORTS));
+        push(reg::RENDER_ENABLE_MODE, &[4]);
+        push(reg::CLEAR_COLOR_BASE, &[0, one, 0, one]);
+        push(reg::CLEAR_SURFACE, &[0x3C]);
+        push(puller_method::SYNCPOINT_ACTION, &[1 | (sp << 8)]);
+        let commands: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut write = |offset: u64, bytes: &[u8]| {
+            let at = GuestPAddr::new(phys_base + offset);
+            pub_host
+                .write_physical(at, bytes, WriterId::CpuCore(0))
+                .unwrap();
+        };
+        write(0, &commands);
+        write(REPORTS, &before[0].to_le_bytes());
+        write(REPORTS + 16, &before[1].to_le_bytes());
+
+        let policies = PolicySet::resolve(
+            &[],
+            Some("gpu_residency=resident,gpu_threading=split,gpu_front_back=on,gpu_data_image=on"),
+        )
+        .effective;
+        let mut inner =
+            super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], policies).unwrap();
+        let diag = inner.diagnostics();
+        inner.nvdrv_state_weak = Some(Arc::downgrade(&nvdrv));
+        let read = |offset: u64| {
+            let mut bytes = [0_u8; 4];
+            host.open_producer_view(WriterId::HleService(0))
+                .unwrap()
+                .read_bytes(GuestVAddr::new(guest_base.get() + offset), &mut bytes)
+                .unwrap();
+            bytes
+        };
+        inner.published_syncpoints = Some(published);
+        inner.data_image_split = true;
+        let (pixel, reports) = {
+            let mut pipeline = super::AsyncGpuPipelineBackend::spawn_with_config(
+                inner,
+                Arc::clone(&notify),
+                4,
+                4,
+                4,
+                std::time::Duration::ZERO,
+            )
+            .unwrap();
+            notify.begin_in_flight();
+            let entry = make_gpfifo_word(gpu_base, words.len());
+            assert_eq!(
+                pipeline.enqueue_async_submit(AsyncGpuSubmitJob {
+                    channel_fd: 1,
+                    channel_syncpoint: sp,
+                    num_entries: 1,
+                    fence_delta: 0,
+                    gpu_ticks: 0,
+                    as_view,
+                    entries: vec![entry],
+                    nvdrv_state: Arc::clone(&nvdrv),
+                }),
+                NvResult::Success
+            );
+            pipeline.drain_pending();
+            // The pixels are on the card for as long as the pipeline lives.
+            let reports = [read(REPORTS), read(REPORTS + 16)].map(u32::from_le_bytes);
+            (read(TARGET), reports)
+        };
+        let d = diag.lock().unwrap();
+        assert!(d.exec_errors.is_empty(), "{:?}", d.exec_errors);
+        let waits = d.vk3d_perf.d2i_img_write_waits;
+        drop(d);
+        teardown_host_memory(&host).unwrap();
+        (pixel, reports, waits)
+    }
+
+    #[test]
+    fn a_condition_knows_what_a_release_writes_before_the_image_stage_gets_there() {
+        let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+        // Memory says the opposite until the releases are done.
+        let told = clear_if_released_reports_differ([0, 1], [5, 5]);
+        assert_eq!(told, (red, [5, 5], 0));
+        let told = clear_if_released_reports_differ([3, 3], [5, 6]);
+        assert_eq!(told, (green, [5, 6], 0));
+    }
+
+    #[test]
+    fn a_landing_in_the_middle_of_a_batch_sends_the_ops_that_it_waits_for() {
+        use std::sync::{Arc, atomic::AtomicU64, mpsc};
+        use viberden_gpu_core::maxwell::{Maxwell3dDrawSink as _, Maxwell3dReportValue};
+        use viberden_hos::memory_types::MemoryPermission;
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_hos::runner::MappingPublisher;
+        use viberden_hos::services::nvdrv::{OwnedNvGpuAsView, SyncpointTable};
+        use viberden_types::{ByteLen, GpuVAddr, GuestPAddr, GuestVAddr, MappingEpoch};
+
+        const PAGE: u64 = 0x0010_0000;
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        super::HostMappingPublisher::new(host.as_ref())
+            .publish_batch(&MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(PAGE),
+                    len: ByteLen::new(0x1000),
+                    paddr: GuestPAddr::new(PAGE),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            })
+            .unwrap();
+        let as_view = Arc::new(OwnedNvGpuAsView::from_mappings(
+            vec![(PAGE, PAGE, 0x1000)],
+            None,
+        ));
+        let policies = PolicySet::resolve(&[], Some("gpu_residency=resident")).effective;
+        let mut backend =
+            super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], policies).unwrap();
+        // Starts the worker.
+        let mut words = [0; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
+        (backend.sink_3d).read_list_slots(&[0], &mut words).unwrap();
+        // The write below cannot stay on top of the report, as when another thread lands the page.
+        host.set_producer_cpu_write_overlay(false);
+        let gate = Arc::clone(&backend.submit_gate);
+        let land_handle = backend.land_handle.clone();
+        let progress = Arc::new(super::BackStageProgress::new());
+        let (mut data, mut image) = std::mem::replace(
+            &mut backend.sink_3d,
+            super::VkMaxwell3dSink::new(super::VkMaxwell3dSinkConfig::default()),
+        )
+        .split_into_data_image(
+            super::VkKeplerComputeSink::new(super::VkKeplerComputeSinkConfig::default()),
+            Arc::new(viberden_gpu_vk::UndoJournal::new()),
+            Arc::clone(&progress),
+        );
+
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (_ret_tx, ret_rx) = mpsc::sync_channel(4);
+        let image_stage = std::thread::spawn(move || {
+            let came = rx.recv_timeout(std::time::Duration::from_secs(5));
+            if let Ok(super::ImageStageMsg::OpBatch(batch)) = came {
+                for op in batch.ops {
+                    if let super::BatchedImageOp::Op(op) = op {
+                        image.execute_op_no_bus_deferred_progress(op).unwrap();
+                    }
+                }
+                progress.advance_to(batch.max_op_seq);
+                return (true, image);
+            }
+            // Lets the other thread go on, so that the test fails instead of hanging.
+            progress.advance_to(u64::MAX);
+            (false, image)
+        });
+
+        let mut guards = vec![
+            host.open_producer_view(super::GPU_PULLER_WRITER_ID)
+                .unwrap(),
+        ];
+        let scratch = RefCell::new(super::CliBusScratch::default());
+        let mut syncpoints = SyncpointTable::new();
+        let mut bus = super::CliGpuMemoryBus {
+            guards: &mut guards,
+            as_space: &as_view,
+            syncpoints: &mut syncpoints,
+            published_syncpoints: None,
+            gpu_ticks: 0,
+            land_handle: land_handle.as_ref(),
+            scratch: &scratch,
+        };
+        let commands = gate.run_commands();
+        let unsent = super::UnsentImageOps::of_this_thread(tx, ret_rx, Arc::new(AtomicU64::new(0)));
+        let report = super::Maxwell3dReportWrite {
+            value: Maxwell3dReportValue::ZPass(super::ChannelHandle::from_raw_parts(1, 1).unwrap()),
+            addr: GpuVAddr::new(PAGE),
+            byte_len: 16,
+        };
+        let op = data.prepare_zpass_report(&report, &mut bus).unwrap();
+        assert!(!op.needs_bus(), "the report waits for the card");
+        unsent.borrow_mut().push(super::BatchedImageOp::Op(op));
+        let beside = GuestVAddr::new(PAGE + 0x100);
+        let written = guards[0].write_bytes_draining_full_log(beside, &[7; 4]);
+        drop(commands);
+        // The worker lives for as long as the image stage.
+        let (was_sent, _image) = image_stage.join().unwrap();
+        assert!(
+            was_sent,
+            "the landing waited for an op that nobody had sent"
+        );
+        written.unwrap();
+        let mut bytes = [0_u8; 4];
+        guards[0].read_bytes(beside, &mut bytes).unwrap();
+        assert_eq!(bytes, [7; 4]);
+        assert!(unsent.borrow().ops.is_empty());
+        drop(guards);
         teardown_host_memory(&host).unwrap();
     }
 

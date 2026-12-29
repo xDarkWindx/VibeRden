@@ -82,6 +82,10 @@ pub(super) struct ResidentTexelBuffers {
 }
 
 impl ResidentTexelBuffers {
+    pub(super) const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     /// View of the buffer that `wanted` describes, uploaded if no earlier draw left it here.
     ///
     /// `retired` receives what the commands recorded up to now may still read: it must live until

@@ -15,6 +15,7 @@ mod cbufs;
 mod clear;
 mod compute;
 mod compute_ssbos;
+mod constants_ahead;
 mod cpu_copies;
 mod data_image_split;
 mod data_stage;
@@ -238,6 +239,8 @@ pub struct VkMaxwell3dSinkConfig {
     pub shader_builds: Arc<ShaderBuildCounters>,
     /// Live per-process `DEVICE_LOCAL` VRAM usage published by the Vulkan worker.
     pub vram_usage: Arc<crate::VramUsageCounters>,
+    /// What the data stage and the front tell each other about constants.
+    pub constants: Arc<viberden_gpu_core::maxwell::ConstantsShared>,
     /// Enable Turing/Ampere block-linear GOB bit-5/6 swap for Switch 2 (`T239`) surfaces.
     pub turing_gob_swap: bool,
     /// GPU timestamp profiling request.
@@ -257,6 +260,7 @@ impl Default for VkMaxwell3dSinkConfig {
             window_present: None,
             shader_builds: Arc::default(),
             vram_usage: Arc::default(),
+            constants: Arc::default(),
             turing_gob_swap: false,
             gpu_profile: GpuProfileConfig::default(),
         }
@@ -301,7 +305,10 @@ impl VkMaxwell3dSink {
     /// Constructs a new [`VkMaxwell3dSink`] without opening Vulkan or spawning any OS thread.
     #[must_use]
     #[expect(clippy::too_many_lines, reason = "initializes every cache of the sink")]
-    pub fn new(config: VkMaxwell3dSinkConfig) -> Self {
+    pub fn new(mut config: VkMaxwell3dSinkConfig) -> Self {
+        config.constants = Arc::new(viberden_gpu_core::maxwell::ConstantsShared::new(
+            config.policies.constants_ahead_mode(),
+        ));
         let translate_config =
             TranslateConfig::from_policy_set(&config.policies, ShaderDeviceCaps::default());
         let residency_mode = config.residency_mode;
@@ -406,6 +413,7 @@ impl VkMaxwell3dSink {
             ssbo_content_cache,
             geom_buffer_cache,
             cbuf_read_cache,
+            constants: None,
             shader_bytecode_cache: ShaderBytecodeCache::default(),
             shader_translation_cache: FxHashMap::default(),
             shader_translation_fifo: VecDeque::new(),
@@ -750,6 +758,12 @@ impl VkMaxwell3dSink {
         self.image.cached_land_handle.clone()
     }
 
+    /// What the data stage of this sink and a front that looks up constants tell each other.
+    #[must_use]
+    pub fn constants(&self) -> Arc<viberden_gpu_core::maxwell::ConstantsShared> {
+        Arc::clone(&self.data.config.constants)
+    }
+
     /// Returns the shared SL-5 indirect command-list slot table owned by this sink.
     #[must_use]
     pub fn list_slots(&self) -> Arc<ListSlotTable> {
@@ -1068,6 +1082,7 @@ impl VkMaxwell3dSink {
             worker_tx: Arc::clone(&self.image.worker_tx_shared),
             shader_builds: Arc::clone(&self.image.config.shader_builds),
             vram_usage: Arc::clone(&self.image.config.vram_usage),
+            constants: Arc::clone(&self.image.config.constants),
             swapchain_stats: Arc::clone(&self.image.swapchain_stats),
             queued_frames: Arc::clone(&self.image.queued_frames),
         })

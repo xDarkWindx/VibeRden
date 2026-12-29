@@ -1386,6 +1386,7 @@ mod tests {
         let packet = encode_vrvm(viberden_gpu_vk::VramUsageSnapshot {
             used_bytes: 0x0102_0304_0506_0708,
             free_bytes: 0x1112_1314_1516_1718,
+            refusals: 0,
         });
         assert_eq!(&packet[0..4], b"VRVM");
         assert_eq!(

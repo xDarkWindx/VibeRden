@@ -63,7 +63,7 @@ use crate::maxwell_3d_state::{
     Maxwell3dAddressMode, Maxwell3dMipCopyRegion, Maxwell3dSamplerConfig, SampleGrid,
     tex_target_to_vk_types,
 };
-use crate::resources::{VkBufferEntry, dev_handles, find_memory_type};
+use crate::resources::{VkBufferEntry, alloc_mem_preferred, dev_handles};
 use crate::shader_disk_cache::ShaderDiskCache;
 use crate::shaders::validate_spirv_words;
 
@@ -3324,29 +3324,13 @@ fn create_general_image_and_mem(
         unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
     // SAFETY: `image` belongs to `dev`.
     let reqs = unsafe { dev.get_image_memory_requirements(image) };
-    let mem_idx = match find_memory_type(
-        &h.memory_properties,
-        reqs.memory_type_bits,
-        vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        true,
-    ) {
-        Ok(i) => i,
-        Err(e) => {
-            // SAFETY: Memory selection failed; `image` is unreferenced.
-            unsafe { dev.destroy_image(image, None) };
-            return Err(e);
-        }
-    };
-    let alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(reqs.size)
-        .memory_type_index(mem_idx);
-    // SAFETY: `mem_idx` is valid for `reqs` on `dev`.
-    let memory = match unsafe { dev.allocate_memory(&alloc_info, None) } {
-        Ok(m) => m,
+    let on_card = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+    let memory = match alloc_mem_preferred(h, dev, reqs, on_card, on_card, true) {
+        Ok((memory, _)) => memory,
         Err(e) => {
             // SAFETY: Allocation failed; `image` is unreferenced.
             unsafe { dev.destroy_image(image, None) };
-            return Err(vk_err("vkAllocateMemory", e));
+            return Err(e);
         }
     };
     // SAFETY: `image` and `memory` belong to `dev` with matching requirements.
@@ -4830,6 +4814,10 @@ pub struct ComputeImageContext {
 }
 
 impl ComputeImageContext {
+    pub(crate) const fn knows_caps(&self) -> bool {
+        self.caps_synced
+    }
+
     /// Updates cached device capabilities once `VulkanWorker` reports them.
     pub(crate) fn sync_caps(&mut self, caps: ShaderDeviceCaps, limits: ComputeDeviceLimits) {
         if !self.caps_synced {

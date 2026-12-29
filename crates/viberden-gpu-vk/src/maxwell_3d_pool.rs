@@ -7,6 +7,7 @@
 
 use crate::resident_surfaces::FxHashMap;
 use std::collections::VecDeque;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -114,6 +115,41 @@ pub struct VramUsageSnapshot {
     pub used_bytes: u64,
     /// Remaining device-local VRAM budget available to this process, in bytes.
     pub free_bytes: u64,
+    /// Allocations that did not fit in what `vram_limit` leaves of the card.
+    pub refusals: u64,
+}
+
+/// Who holds the memory of the card, in bytes. What nobody here names is the rest of
+/// [`VramUsageSnapshot::used_bytes`]: the driver's own, the swapchain, the readback buffers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VramHolders {
+    /// Textures decoded from guest memory.
+    pub textures: u64,
+    /// Images that the game draws to, as many bytes as they have in guest memory.
+    pub surfaces: u64,
+    /// Buffers with guest memory: storage, vertices, indices.
+    pub buffers: u64,
+    /// Copies of surfaces that draws read while they draw to them.
+    pub copies: u64,
+    /// Images that nobody uses, kept for the next that has their shape.
+    pub spare_images: u64,
+    /// Parts of the shared allocations that nobody has.
+    pub unused_parts: u64,
+}
+
+impl fmt::Display for VramHolders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "textures={} surfaces={} buffers={} copies={} spare_images={} unused_parts={}",
+            self.textures >> 20,
+            self.surfaces >> 20,
+            self.buffers >> 20,
+            self.copies >> 20,
+            self.spare_images >> 20,
+            self.unused_parts >> 20
+        )
+    }
 }
 
 /// Live `DEVICE_LOCAL` VRAM usage published by the Vulkan worker for the frontend overlay.
@@ -122,9 +158,21 @@ pub struct VramUsageCounters {
     available: AtomicBool,
     used_bytes: AtomicU64,
     free_bytes: AtomicU64,
+    refusals: AtomicU64,
+    holders: Mutex<VramHolders>,
 }
 
 impl VramUsageCounters {
+    /// Who held the memory at the latest reading.
+    #[must_use]
+    pub fn holders(&self) -> VramHolders {
+        *self.holders.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn store_holders(&self, holders: VramHolders) {
+        *self.holders.lock().unwrap_or_else(PoisonError::into_inner) = holders;
+    }
+
     /// Returns the latest reading, or `None` when the GPU does not expose `VK_EXT_memory_budget`
     /// or no sample has been recorded yet.
     #[must_use]
@@ -135,6 +183,7 @@ impl VramUsageCounters {
         Some(VramUsageSnapshot {
             used_bytes: self.used_bytes.load(Ordering::Relaxed),
             free_bytes: self.free_bytes.load(Ordering::Relaxed),
+            refusals: self.refusals.load(Ordering::Relaxed),
         })
     }
 
@@ -142,6 +191,7 @@ impl VramUsageCounters {
     pub(crate) fn store(&self, snap: VramUsageSnapshot) {
         self.used_bytes.store(snap.used_bytes, Ordering::Relaxed);
         self.free_bytes.store(snap.free_bytes, Ordering::Relaxed);
+        self.refusals.store(snap.refusals, Ordering::Relaxed);
         self.available.store(true, Ordering::Release);
     }
 }
@@ -397,7 +447,7 @@ impl PoolShared {
                     gs_bytecode: job.req.gs_bytecode.as_deref(),
                     fs_bytecode: &job.req.fs_bytecode,
                     target_formats: &[Some(job.req.target_format)],
-                    depth_format: job.req.depth_format,
+                    depth_format: Some(job.req.depth_format),
                     topology: job.req.topology,
                     vertex_layout: &job.req.vertex_layout,
                     depth_state: job.req.depth_state,
@@ -672,7 +722,7 @@ impl PipelineCompilePool {
         fs_bytecode: &[u8],
         fs_digest: Option<ShaderBytecodeDigest>,
         target_formats: &[Option<MaxwellRtFormat>],
-        depth_format: MaxwellDepthFormat,
+        depth_format: Option<MaxwellDepthFormat>,
         topology: Maxwell3dTopology,
         vertex_layout: &Maxwell3dVertexLayout,
         depth_state: DepthState,

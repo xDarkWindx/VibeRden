@@ -5,17 +5,19 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use viberden_gpu_core::maxwell::{
-    GpuMemoryReader, Maxwell3dDescriptorPool, Maxwell3dDrawSink as _,
+    GpuMemoryBus as _, GpuMemoryReader, Maxwell3dDescriptorPool, Maxwell3dDrawSink as _,
+    pipeline_queue::BackStageProgress,
 };
 use viberden_gpu_core::{KeplerComputeDispatchSnapshot, KeplerComputeSink as _};
 use viberden_hw_spec::maxwell::TicDescriptor;
 use viberden_policy::GpuResidencyMode;
 use viberden_shader::frontend::maxwell::pack_bundles;
-use viberden_types::GpuVAddr;
+use viberden_types::{ByteLen, GpuVAddr};
 
 use super::super::VkMaxwell3dSink;
 use super::super::hand_over::drawn_snapshot;
 use super::super::texel_windows::WrittenBuffers;
+use super::super::undo_journal::UndoJournal;
 use super::super::worker::WorkerMsg;
 use super::drawn_textures::{
     ARRAY, BLUE, CUBE, GREEN, HEADERS, PLAIN, RED, SAMPLERS, SIDE, SIDES, Scene, TEXTURE,
@@ -249,6 +251,90 @@ fn a_compute_program_reads_the_layer_and_the_kind_that_it_names() {
         assert_eq!(computer.reads, 1);
     }
     computer.finish();
+}
+
+#[test]
+fn a_program_that_follows_draws_is_translated_for_the_device_on_two_threads_too() {
+    // Samples integers, so the image stage translates it again, and stores to an image whose format
+    // it does not name, which not every device can.
+    const TEX_LZ: u64 =
+        (0xC0B8 << 48) | (4 << 36) | (0xF << 31) | (PLAIN << 28) | (0xFF << 20) | PRED_PT | 4 << 8;
+    let half = 0.5_f32.to_bits();
+    let program = [
+        enc_mov32i(4, half),
+        enc_mov32i(5, half),
+        TEX_LZ,
+        enc_mov32i(4, 0),
+        enc_mov32i(5, 0),
+        store_color(5),
+        enc_exit(),
+    ];
+    let integers = header_of(TEXTURE, (SIDE, SIDE), 1, 0x08, 4);
+    let image = header_of(RESULT, (SIDE, SIDE), 1, 0x08, 2);
+    let mut computer = Computer::new();
+    computer.scene.paint_layers(faces(), &[RED; 6]).unwrap();
+    let dispatch = computer.program_with(&program, &[integers, image]);
+
+    let Computer {
+        scene: Scene { sink, mut bus, .. },
+        dispatches,
+        ..
+    } = computer;
+    let (mut data, mut image) = sink.split_into_data_image(
+        dispatches,
+        Arc::new(UndoJournal::new()),
+        Arc::new(BackStageProgress::new()),
+    );
+    let op = data
+        .prepare_compute(
+            &dispatch,
+            &mut |op| image.execute_op_no_bus(op),
+            &mut |wait| wait(),
+            &mut bus,
+        )
+        .unwrap();
+    assert_eq!(image.execute_op(op, &mut bus), Ok(()));
+}
+
+#[test]
+fn what_the_image_stage_brings_back_by_itself_is_a_write_in_flight() {
+    const LDC_RESULT_R8: u64 = (0xEF95 << 48) | PRED_PT | (255 << 8) | 8;
+    const STORE_R2_AT_R8: u64 = (0xEEDC << 48) | (1 << 45) | PRED_PT | (8 << 8) | 2;
+    let program = [LDC_RESULT_R8, enc_mov32i(2, 9), STORE_R2_AT_R8, enc_exit()];
+    for is_kept in [true, false] {
+        let mut computer = Computer::new();
+        let dispatch = computer.program(&program, [0; 8]);
+        let Computer {
+            scene: Scene { sink, mut bus, .. },
+            dispatches,
+            ..
+        } = computer;
+        bus.refuses_watches = !is_kept;
+        let mut result = Vec::new();
+        let at = GpuVAddr::new(RESULT);
+        bus.resolve_gpu_physical_ranges(at, ByteLen::new(4), &mut result)
+            .unwrap();
+        let (mut data, mut image) = sink.split_into_data_image(
+            dispatches,
+            Arc::new(UndoJournal::new()),
+            Arc::new(BackStageProgress::new()),
+        );
+        let op = data
+            .prepare_compute(
+                &dispatch,
+                &mut |op| image.execute_op_no_bus(op),
+                &mut |wait| wait(),
+                &mut bus,
+            )
+            .unwrap();
+        let writes = data.image_writes();
+        let told = writes.overlap_op_seq(&result, op.op_seq().saturating_sub(1));
+        // The dirty buffers tell of a window that is kept.
+        assert_eq!(told, (!is_kept).then_some(op.op_seq()));
+        assert_eq!(image.execute_op(op, &mut bus), Ok(()));
+        let in_memory = bus.inner.read_bytes(RESULT, 4);
+        assert_eq!(in_memory, [if is_kept { 0 } else { 9 }, 0, 0, 0]);
+    }
 }
 
 #[test]

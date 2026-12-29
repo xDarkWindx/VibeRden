@@ -1964,6 +1964,7 @@ mod tests {
         icache_ranges: Vec<(GuestVAddr, ByteLen)>,
         icache_clears: u32,
         next_interrupt: Option<viberden_types::ActiveInterrupts>,
+        ahead: Vec<u64>,
     }
 
     impl MiniA64Core {
@@ -1976,6 +1977,7 @@ mod tests {
                 icache_ranges: Vec::new(),
                 icache_clears: 0,
                 next_interrupt: None,
+                ahead: Vec::new(),
             }
         }
 
@@ -2133,6 +2135,31 @@ mod tests {
     }
 
     impl CpuCore<MockRunnerEnv> for MiniA64Core {
+        /// Two at a time.
+        fn translate_ahead(
+            &mut self,
+            _env: &mut MockRunnerEnv,
+            blocks: &[u64],
+            _budget: std::time::Duration,
+        ) -> usize {
+            let now = &blocks[..blocks.len().min(2)];
+            self.ahead.extend_from_slice(now);
+            now.len()
+        }
+
+        fn code_stats(&self) -> viberden_types::CodeStats {
+            viberden_types::CodeStats {
+                translations: self.ahead.len() as u64,
+                ..Default::default()
+            }
+        }
+
+        /// What it was given, and one of its own.
+        fn translated_blocks(&self, out: &mut Vec<u64>) {
+            out.extend(self.ahead.iter().map(|block| block.wrapping_add(100)));
+            out.push(1);
+        }
+
         fn run(&mut self, env: &mut MockRunnerEnv) -> HaltReason {
             loop {
                 if env.ticks_remaining() == 0 {
@@ -4073,6 +4100,24 @@ mod tests {
         assert_eq!(report.svc_histogram.get(&0x36).copied(), Some(1));
         let tls = m.thread_state(main_h).unwrap().tls_va.get();
         assert_eq!(m.env.read_ram_u32(GuestVAddr::new(tls + 0x100)), 0);
+    }
+
+    #[test]
+    fn a_core_without_a_thread_translates_the_code_of_earlier_runs() {
+        // Nobody starts the second one.
+        let (m, main_h, _) = two_thread_machine(&[OP_B_SELF], &[OP_B_SELF], 0, 1_000);
+        let mut machine = on_parallel_cores(m, main_h);
+        let known = Arc::new(crate::known_code::KnownCode::new(vec![10, 20, 30]));
+        machine.set_known_code(Arc::clone(&known));
+        let start = std::time::Instant::now();
+        // Three of the four cores have none.
+        let done = || known.progress() == (3, 9);
+        let ends = |_| done() || start.elapsed().as_secs() >= 10;
+        machine
+            .run_until_stop_with_observer(None, ends, || Ok(()))
+            .unwrap();
+        assert!(done(), "{:?}", known.progress());
+        assert_eq!(known.all(), [1, 10, 20, 30, 110, 120, 130]);
     }
 
     #[test]

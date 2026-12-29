@@ -14,7 +14,8 @@ use std::time::Instant;
 use viberden_gpu_core::KeplerComputeDispatchSnapshot;
 use viberden_gpu_core::maxwell::list_indirect::ListSlotTable;
 use viberden_gpu_core::maxwell::{
-    GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, NativeRootTables,
+    ConstantsAhead, GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget,
+    NativeRootTables,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
@@ -87,6 +88,8 @@ pub(super) struct DataStage {
     pub(super) ssbo_content_cache: SsboContentCache,
     pub(super) geom_buffer_cache: GeomBufferCache,
     pub(super) cbuf_read_cache: CbufReadCache,
+    /// What the front looked up for the draw that comes.
+    pub(super) constants: Option<Box<ConstantsAhead>>,
     pub(super) shader_bytecode_cache: ShaderBytecodeCache,
     pub(super) shader_translation_cache: FxHashMap<ShaderCacheKey, CachedShaderTranslation>,
     pub(super) shader_translation_fifo: VecDeque<ShaderCacheKey>,

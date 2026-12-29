@@ -31,13 +31,14 @@ pub use log_selection::{
 };
 pub use presets::FAST_PRESET;
 pub use registry::{
-    AstcDecodeMode, CpuAccuracyMode, CpuColdCodeMode, CpuThreadingMode, DepthD24EarlyZMode,
-    DetachedSurfaceMode, ENV_POLICY_VAR, FastmemFaultSiteMode, FeedbackBarrierMode,
-    GpuPointerReadMode, GpuResidencyMode, GuestMemoryMode, HeapTextureReadMode, ImageAliasMode,
-    ImageToBufferMode, LinearClearFillMode, MemoryLayoutMode, PageRewatchMode, PolicyId,
-    PolicyResolution, PolicySelection, PolicySet, PresentFilterMode, PresentFilterSpec,
-    ProducerCpuWriteMode, ReadTrapMode, ReadbackEagerMode, RequirementResolutionAction,
-    StorageSpeedMode, decide_requirement_action, read_env_policy,
+    AstcDecodeMode, ConstantsAheadMode, CpuAccuracyMode, CpuColdCodeMode, CpuThreadingMode,
+    DepthD24EarlyZMode, DetachedSurfaceMode, ENV_POLICY_VAR, FastmemFaultSiteMode,
+    FeedbackBarrierMode, GpuPointerReadMode, GpuResidencyMode, GuestMemoryMode,
+    HeapTextureReadMode, ImageAliasMode, ImageToBufferMode, LinearClearFillMode, MemoryLayoutMode,
+    PageRewatchMode, PolicyId, PolicyResolution, PolicySelection, PolicySet, PresentFilterMode,
+    PresentFilterSpec, ProducerCpuWriteMode, ReadTrapMode, ReadbackEagerMode,
+    RequirementResolutionAction, StorageSpeedMode, VramLimitMode, decide_requirement_action,
+    read_env_policy,
 };
 pub use spec::{
     ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,

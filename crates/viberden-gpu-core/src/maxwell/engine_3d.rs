@@ -6381,6 +6381,7 @@ impl Maxwell3dEngine {
             kind,
             conditional,
             state,
+            ahead: None,
         })))
     }
 

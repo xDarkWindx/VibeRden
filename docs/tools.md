@@ -293,10 +293,13 @@ A lista canônica e sempre atualizada de subcomandos e flags é impressa por `vi
 `--gamepad-layout nintendo|xbox` e `--frame-tcp <ip:port>`.
 
 **Cache em disco:** `--cache-dir` (Ajustes → Arquivos na janela; padrão `%LOCALAPPDATA%\VibeRden\pipeline-cache`) guarda, por
-pasta de SD, o cache de pipelines do driver (`maxwell3d.vkcache`) e os shaders traduzidos de cada jogo
-(`shaders-<title id>.cache`). Apagar qualquer um é seguro: a partida seguinte traduz ou compila de novo. `[Stop]
-shader_cache:` diz quantos shaders vieram do disco (`loaded`), quantos foram traduzidos (`added`), quantos pipelines o driver
-compilou (`pipelines_built`) e quantos já tinha (`pipelines_reused`), e a VRAM em uso.
+pasta de SD, o cache de pipelines do driver (`maxwell3d.vkcache`), os shaders traduzidos de cada jogo
+(`shaders-<title id>.cache`) e a lista do código que ele já rodou (`code-<title id>.list`). Apagar qualquer um é seguro: a
+partida seguinte traduz ou compila de novo. Para medir como a primeira partida, apague a lista. `[Stop] code_ahead:` diz
+quantos blocos vieram dela (`known`) e quantos são novos (`added`). `[Stop] shader_cache:` diz quantos shaders vieram do disco (`loaded`), quantos foram traduzidos (`added`), quantos pipelines o driver
+compilou (`pipelines_built`) e quantos já tinha (`pipelines_reused`), e a VRAM em uso. `[Stop]
+vram_mib_by_holder:` diz quem a ocupa (texturas, imagens em que o jogo desenha, buffers, cópias, sobras guardadas); o que falta
+para o total é do driver, da janela e da leitura de volta.
 
 **Mods e cheats:** `--mod-dir` aponta para a raiz que contém `<TITLE_ID>/<mod>/{exefs,romfs,cheats}`
 (a pasta `user/load` do Vibeden serve), nunca para a pasta do mod: ali nada casa e o log mostra
@@ -313,6 +316,11 @@ entram no git nem na pasta de distribuição: `cargo xtask check` reprova `.nca`
 **Ajustes por jogo:** `profiles/<TITLE_ID>.txt` ao lado do programa traz os que o projeto distribui
 (`dist/profiles/` no repositório); o arquivo de mesmo nome em `<user_root>/config/profiles` toma o lugar dele. Hoje: *Mario Strikers*, com
 `storage_speed=card` (leitura no ritmo de um cartão; o jogo só cabe na memória assim).
+
+**Simular uma placa menor:** `--policy vram_limit=8gb` (`12gb`, `8gb`, `6gb`, `4gb`; na GUI, aba Lab) dá ao emulador só
+essa parte da placa. Os caches encolhem para ela, e o que passar do limite é recusado como numa placa desse
+tamanho e vai para a memória do PC. `[Stop] shader_cache:` conta em `vram_refusals` quantas vezes isso aconteceu. Num
+driver sem `VK_EXT_memory_budget` só os caches encolhem. Não simula a velocidade nem a banda da outra placa.
 
 **Jogo lento, primeira olhada:** cada relatório periódico traz três linhas só dos quadros daquela janela
 (`--stats-window`, ou "Janela de agregação" na GUI); as outras linhas `[Stats]` somam desde o início da partida.

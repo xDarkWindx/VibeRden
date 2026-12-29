@@ -11,6 +11,7 @@ pub const FAST_PRESET: &[(&str, &str)] = &[
     ("gpu_residency", "resident"),
     ("producer_cpu_write", "overlay"),
     ("ungated_inline_writes", "on"),
+    ("constants_ahead", "on"),
     ("list_indirect", "on"),
     ("readback_eager", "history"),
     ("page_rewatch", "learned"),

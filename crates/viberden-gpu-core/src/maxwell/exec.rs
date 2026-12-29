@@ -312,6 +312,12 @@ pub trait GpuMemoryReader {
     /// Reads `dst.len()` bytes starting at `gpu_va`.
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError>;
 
+    /// Reads the reports of a render condition: a value of 8 bytes and, for a pair of them, a time
+    /// stamp, which may be left out of `reports`, and another value.
+    fn read_reports(&mut self, gpu_va: GpuVAddr, reports: &mut [u8]) -> Result<(), GpuExecError> {
+        self.read_gpu(gpu_va, reports)
+    }
+
     /// Whether the conditions of `RENDER_ENABLE_MODE` are decided further down the stream, instead
     /// of by reading their reports here.
     fn defers_render_conditions(&self) -> bool {
@@ -4634,6 +4640,7 @@ impl MaxwellBackExecutor {
                             stats.draws_culled = stats.draws_culled.saturating_add(1);
                             return Ok(());
                         } else if let Some(ref cached) = self.cached_draw_snap {
+                            sink_3d.offer_constants(&mut base.ahead);
                             sink_3d
                                 .select_zpass_counter(self.zpass_counter)
                                 .and_then(|()| {
@@ -4667,7 +4674,7 @@ impl MaxwellBackExecutor {
                 res
             }
 
-            BackOp::DrawDelta(delta) => {
+            BackOp::DrawDelta(mut delta) => {
                 self.last_op_tag = match delta.kind {
                     BackDrawKind::Arrays { .. } => "3d_draw_arrays",
                     BackDrawKind::Indexed { .. } => "3d_draw_indexed",
@@ -4774,6 +4781,7 @@ impl MaxwellBackExecutor {
                     return Ok(());
                 }
                 let state_epoch = delta.state_epoch;
+                sink_3d.offer_constants(&mut delta.ahead);
                 let done = sink_3d
                     .select_zpass_counter(self.zpass_counter)
                     .and_then(|()| sink_3d.draw_with_state_epoch(snap, state_epoch, bus));
@@ -4792,14 +4800,8 @@ impl MaxwellBackExecutor {
                 bus.note_exec_op_tag("rc");
                 let t_rc = self.timing_enabled.then(std::time::Instant::now);
                 let mut reports = [0_u8; RENDER_REPORT_BYTES];
-                // The timestamp between the values may be on its way, and nothing looks at it.
-                if let Some((first, rest)) = reports.split_first_chunk_mut::<8>() {
-                    bus.read_gpu(addr, first)?;
-                    if test.byte_len() > 8
-                        && let Some(second) = rest.last_chunk_mut::<8>()
-                    {
-                        bus.read_gpu(GpuVAddr::new(addr.get().wrapping_add(16)), second)?;
-                    }
+                if let Some(read) = reports.get_mut(..test.byte_len()) {
+                    bus.read_reports(addr, read)?;
                 }
                 self.render_condition = test.paints(&reports);
                 stats.render_conditions = stats.render_conditions.saturating_add(1);

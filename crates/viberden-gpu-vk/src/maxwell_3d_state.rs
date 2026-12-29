@@ -1264,22 +1264,12 @@ pub(crate) struct MaxwellDepthTarget {
     pub(crate) view: vk::ImageView,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) layers: u32,
     pub(crate) format: MaxwellDepthFormat,
     pub(crate) vk_format: vk::Format,
     pub(crate) emulated_d24_via_d32: bool,
     pub(crate) layout: Lay,
     pub(crate) initialized: bool,
     pub(crate) stencil_initialized: bool,
-}
-
-/// The view of a target with `layers` layers.
-pub(crate) const fn target_view_type(layers: u32) -> vk::ImageViewType {
-    if layers > 1 {
-        vk::ImageViewType::TYPE_2D_ARRAY
-    } else {
-        vk::ImageViewType::TYPE_2D
-    }
 }
 
 impl MaxwellDepthTarget {
@@ -1289,7 +1279,6 @@ impl MaxwellDepthTarget {
         height: u32,
         format: MaxwellDepthFormat,
         sample_count: Maxwell3dSampleCount,
-        layers: u32,
     ) -> Res<Self> {
         let (vk_format, emulated_d24_via_d32) = resolve_host_depth_vk_format(
             format,
@@ -1304,7 +1293,7 @@ impl MaxwellDepthTarget {
             ctx,
             width,
             height,
-            layers,
+            1,
             vk_format,
             &[],
             sample_count.to_vk(),
@@ -1313,7 +1302,7 @@ impl MaxwellDepthTarget {
         let (_, dev) = dev_handles(ctx)?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
-            .view_type(target_view_type(layers))
+            .view_type(vk::ImageViewType::TYPE_2D)
             .format(vk_format)
             .subresource_range(DEPTH_STENCIL_RANGE);
         // SAFETY: `image` is bound to valid device memory on `dev`.
@@ -1333,7 +1322,6 @@ impl MaxwellDepthTarget {
             view,
             width,
             height,
-            layers,
             format,
             vk_format,
             emulated_d24_via_d32,

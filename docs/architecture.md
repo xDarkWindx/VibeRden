@@ -448,6 +448,15 @@ de umas 50 instruções para soltá-lo; a thread avisada o destruía no meio. Ag
 - **Uma leitura ou escrita alinhada de até 8 bytes é uma só** também no interpretador (`device_memory.rs`), e as
   barreiras de `LDAR`/`STLR` são as do código gerado.
 
+- **O que as partidas anteriores traduziram vem pronto.** Uma cena nova traz dezenas de milhares de blocos de uma vez, e
+  o *Ocarina* passava os primeiros ~12 s do mundo abaixo de 10 FPS traduzindo; com a lista são ~5 s. Ao fechar, o emulador grava os endereços do que cada núcleo
+  traduziu (`code-<title id>.list`, ao lado do cache de shaders; só endereços, nenhum código do jogo). Na partida
+  seguinte, o núcleo sem thread traduz a lista em fatias de `100 µs` (`known_code.rs`) e volta a procurar trabalho
+  entre uma e outra; o código que ainda não foi carregado fica de fora e segue o caminho normal. A lista vale para os
+  mesmos módulos nos mesmos endereços (`code_version`): uma atualização do jogo começa outra. Traduzir antes não muda
+  o que roda, só quando: um `IC IVAU` nesse meio-tempo fica pendente no núcleo e é aplicado antes de ele entrar no
+  jogo. `[Stop] code_ahead:` diz quantos blocos eram conhecidos, quantos foram adiantados e quantos são novos.
+
 Só vale com vários núcleos, biblioteca rápida e jogo de 64 bits; fora disso o log diz por que o código é traduzido
 direto. `[Stop] cold_code:` conta paradas, blocos interpretados, traduções e a mais longa. O interpretador não guarda
 os avisos cumulativos do `FPSR` de contas comuns (inexato e outros). O teste `farewell` de `cargo xtask stress` repete a cena do
@@ -736,6 +745,27 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
 8. **`exact` continua sendo o oráculo:** as mesmas duas funções, chamadas em sequência para cada comando,
    na mesma thread e sem fila, diário ou espera. Encerramento: `Front` → `Dados` → `Imagens` →
    `VulkanWorker`.
+
+**Constantes procuradas antes, pelo `Front` (política `constants_ahead`).** Ler os cbufs de cada draw
+era a maior fatia de `Dados`, e o `Front` tem folga. Ele guarda uma cópia de cada janela de
+constantes que os shaders leem, aplica nela as escritas inline conforme passam e entrega os bytes
+com o draw (`maxwell/constants_ahead.rs`). O dono das constantes continua sendo `Dados`: o que vem do
+`Front` é um palpite conferido, e recusar um palpite só custa a leitura de sempre.
+
+| Pergunta | Quem responde |
+| --- | --- |
+| Que janelas o par de shaders lê | `Dados` publica (`tell_needs`) na primeira vez e quando mudam; `Front` não traduz shader |
+| Que escritas inline ainda não estão na RAM | `Front` (`PendingWrites`), por endereço físico; saem quando `Dados` publica `note_done(op_seq)` |
+| Uma escrita inline pendente ou uma da CPU veio por último | Ninguém: a janela não é entregue (`order_unknown`) |
+| Os bytes ainda valem na posição do draw | `Dados` (`GivenConstants::next`) |
+
+`Dados` só aceita a janela se: (1) é a que o shader lê, no endereço e com o tamanho que o draw ligou;
+(2) o mapeamento é o mesmo, ou o endereço ainda resolve para os mesmos bytes físicos; (3) a GPU não
+deve bytes dela (`owes_physical_range`: buffer, alvo de draw ou imagem em voo, por endereço físico);
+(4) a época de escritas não inline da região de 2 MiB não mudou, ou a memória tem os mesmos bytes. A
+ordem de (3) e (4) importa: um pouso avança a época antes de a GPU deixar de dever os bytes. Escrita da CPU em página aberta não avisa ninguém: a cópia do `Front` vale até o fim do
+submit, como a de `CbufReadCache`. Com `verify`, `Dados` lê do jeito de sempre, compara e lista as
+diferenças com as três versões (`Front`, `Dados`, RAM). Contadores em `[Stop] constants_ahead:`.
 
 **Testes de contrato na Camada 1**, com atraso semeado em cada estágio e comparação contra `exact`:
 cbuf inline sobre textura ainda não lida; cbuf em cache relido depois de um alvo em voo entrar em

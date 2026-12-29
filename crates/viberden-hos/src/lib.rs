@@ -11,6 +11,7 @@ pub mod handle_table;
 pub mod homebrew;
 pub mod ipc;
 pub mod kernel_objects;
+pub mod known_code;
 pub mod loader;
 pub mod memory_types;
 pub mod multicore;

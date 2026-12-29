@@ -386,59 +386,9 @@ pub(super) fn empty_bytes_arc() -> Arc<[u8]> {
     Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
 }
 
-pub(super) const INLINE_CBUF_CAP: usize = 128;
+pub(super) const INLINE_CBUF_CAP: usize = CbufData::INLINE;
 
-/// Constant-buffer payload stored inline on the stack up to 128 bytes to avoid cross-thread heap
-/// allocations and frees on per-draw dynamic UBOs, falling back to pooled `Arc<[u8]>` for larger
-/// buffers.
-#[derive(Clone)]
-pub(crate) enum CbufData {
-    Inline {
-        len: u16,
-        data: [u8; INLINE_CBUF_CAP],
-    },
-    Shared(Arc<[u8]>),
-}
-
-impl CbufData {
-    #[inline]
-    pub(super) fn from_slice(slice: &[u8]) -> Self {
-        if slice.len() <= INLINE_CBUF_CAP
-            && let Ok(len) = u16::try_from(slice.len())
-        {
-            let mut data = [0u8; INLINE_CBUF_CAP];
-            if let Some(dst) = data.get_mut(..slice.len()) {
-                dst.copy_from_slice(slice);
-            }
-            return Self::Inline { len, data };
-        }
-        Self::Shared(Arc::from(slice))
-    }
-
-    #[inline]
-    pub(super) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
-            Self::Shared(arc) => arc.as_ref(),
-        }
-    }
-}
-
-impl AsRef<[u8]> for CbufData {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl std::ops::Deref for CbufData {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
+pub(crate) use viberden_gpu_core::maxwell::ConstBytes as CbufData;
 
 /// Immutable shaders + vertex layout + blend states shared across consecutive draws hitting
 /// [`LastDrawPreambleCache`], collapsing per-draw shader/layout/blend clones & swaps into one `Arc`.
@@ -1484,7 +1434,7 @@ impl WorkerState {
                 extra_device_extensions: Vec::new(),
                 device_name_filter: self.config.device_name_filter.clone(),
             };
-            let ctx = if let Some(wp) = self.config.window_present.as_ref() {
+            let mut ctx = if let Some(wp) = self.config.window_present.as_ref() {
                 VkHeadlessContext::new_for_external_win32_hwnd(&vk_cfg, wp.hwnd)?
             } else {
                 #[cfg(test)]
@@ -1496,6 +1446,7 @@ impl WorkerState {
                     VkHeadlessContext::new(&vk_cfg)?
                 }
             };
+            ctx.set_vram_limit(self.config.policies.vram_limit_mode().bytes());
             let mut session_cfg = Maxwell3dSessionConfig::from_policy_set_rt(
                 target.width,
                 target.height,
@@ -1513,8 +1464,7 @@ impl WorkerState {
                 }
                 session_cfg.initial_pipeline_cache = blob;
             }
-            // Resident mode uses `depth_target` only as an unused dummy attachment when ZETA is
-            // unbound, so keep it on native D32S8 rather than triggering D24 emulation on dummy creation.
+            // Resident mode draws nothing in `depth_target`: native D32S8 needs no emulation.
             session_cfg.depth_format = if reconfigure {
                 target
                     .depth_format
@@ -1535,15 +1485,16 @@ impl WorkerState {
             if let Some(wp) = self.config.window_present.as_ref() {
                 session.attach_window_swapchain(wp.hwnd, wp.display)?;
             }
+            // The limits first: whoever finds the capabilities takes both, once.
+            *self
+                .synced_compute_limits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(session.compute_device_limits());
             *self
                 .synced_device_caps
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) =
                 Some(session.device_limits().to_shader_device_caps());
-            *self
-                .synced_compute_limits
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(session.compute_device_limits());
             self.d24_unorm_s8_supported.store(
                 session.device_limits().d24_unorm_s8_supported,
                 Ordering::Release,
@@ -2552,6 +2503,7 @@ impl WorkerState {
         self.save_pipeline_cache_if_configured();
         self.sync_swapchain_stats();
         self.cpu_copies.drop_copies();
+        self.sample_vram();
         let res = match self.session.take() {
             Some(session) => session.finish(),
             None => Ok(ValidationReport::default()),
@@ -2738,15 +2690,19 @@ impl WorkerState {
         {
             return;
         }
-        let Some(snap) = self
-            .session
-            .as_ref()
-            .and_then(Maxwell3dVkSession::query_vram_usage)
-        else {
+        self.last_vram_sample = Some(now);
+        self.sample_vram();
+    }
+
+    fn sample_vram(&self) {
+        let Some(session) = self.session.as_ref() else {
             return;
         };
-        self.last_vram_sample = Some(now);
+        let Some(snap) = session.query_vram_usage() else {
+            return;
+        };
         self.config.vram_usage.store(snap);
+        self.config.vram_usage.store_holders(session.vram_holders());
     }
 
     /// Nothing came for a while, so that no later work carries the recorded one to the GPU.
@@ -3918,6 +3874,7 @@ impl WorkerState {
         self.save_pipeline_cache_if_configured();
         self.sync_swapchain_stats();
         self.cpu_copies.drop_copies();
+        self.sample_vram();
         if let Some(session) = self.session.take() {
             let _ = session.finish();
         }

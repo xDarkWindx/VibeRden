@@ -523,9 +523,9 @@ pub(crate) struct SsboContentCache {
     /// re-armed so repeated `invalidate_phys_ranges_with_sig` calls for the same draw target
     /// signature short-circuit in O(1).
     pub(super) refresh_gen: u64,
-    /// Small ring of `(draw_target_sig, refresh_gen)` pairs already invalidated at `refresh_gen`.
-    pub(super) inval_sig_cache: [(u64, u64); 8],
-    pub(super) inval_sig_cursor: usize,
+    /// 64-slot direct-mapped cache of `(draw_target_sig, refresh_gen)` pairs already invalidated
+    /// at `refresh_gen`.
+    pub(super) inval_sig_cache: Box<[(u64, u64); 64]>,
     /// 64-slot direct-mapped negative cache `(page_va_shifted, gmmu_raw, host_raw)` for
     /// unmapped SSBO array pointers (`mapped_or_null`), avoiding repeated GMMU misses.
     pub(super) unmapped_va_cache: Box<[(u64, u64, Option<u64>); 64]>,
@@ -1089,8 +1089,7 @@ impl Default for SsboContentCache {
             inval_dirty_hits_scratch: Vec::new(),
             local_ro_hits: 0,
             refresh_gen: 1,
-            inval_sig_cache: [(0, 0); 8],
-            inval_sig_cursor: 0,
+            inval_sig_cache: Box::new([(0, 0); 64]),
             unmapped_va_cache: Box::new([(u64::MAX, 0, None); 64]),
         }
     }
@@ -1169,28 +1168,18 @@ impl SsboContentCache {
         mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
         bus: Option<&dyn GpuMemoryBus>,
     ) -> bool {
-        if sig != 0 {
-            let cur_gen = self.refresh_gen;
-            if self
-                .inval_sig_cache
-                .iter()
-                .any(|&(s, g)| s == sig && g == cur_gen)
-            {
+        let slot_idx = if sig != 0 {
+            let idx = usize::try_from(sig.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58).unwrap_or(0);
+            if self.inval_sig_cache[idx] == (sig, self.refresh_gen) {
                 return false;
             }
-        }
+            Some(idx)
+        } else {
+            None
+        };
         let touched = self.invalidate_phys_ranges(sorted_pa_len, mask, bus);
-        if sig != 0 {
-            let cur_gen = self.refresh_gen;
-            if let Some(slot) = self.inval_sig_cache.iter_mut().find(|(s, _)| *s == sig) {
-                slot.1 = cur_gen;
-            } else {
-                let idx = self.inval_sig_cursor & 7;
-                if let Some(slot) = self.inval_sig_cache.get_mut(idx) {
-                    *slot = (sig, cur_gen);
-                }
-                self.inval_sig_cursor = self.inval_sig_cursor.wrapping_add(1);
-            }
+        if let Some(idx) = slot_idx {
+            self.inval_sig_cache[idx] = (sig, self.refresh_gen);
         }
         touched
     }
@@ -3998,30 +3987,46 @@ impl SsboContentCache {
                     if dirty_pages.len().saturating_mul(2) > entry.page_stamps.len()
                         && any_asked_surf
                     {
-                        SSBO_PATCH_FGT_N.fetch_add(1, Ordering::Relaxed);
-                        let _t_fgt = NsTimer::start(timing_on, &SSBO_PATCH_FGT_NS);
-                        let forgot = bus.forget_leftovers(base, len)?;
-                        drop(_t_fgt);
-                        if forgot {
+                        let may_have_leftover = dirty_surfaces.is_none_or(|ds| {
+                            let mut runs: Vec<(u64, u64)> = Vec::with_capacity(8);
                             for &pg in &dirty_pages {
-                                entry.rearm_strikes.remove(&pg);
-                                if entry.gpu_invalidated_pages.len() < 8192 {
-                                    entry.gpu_invalidated_pages.insert(pg);
+                                let pa = pg.get().wrapping_shl(12);
+                                if let Some(last) = runs.last_mut()
+                                    && last.0.saturating_add(last.1) == pa
+                                {
+                                    last.1 = last.1.saturating_add(0x1000);
+                                } else {
+                                    runs.push((pa, 0x1000));
                                 }
                             }
-                            self.scratch_dirty_pages = dirty_pages;
-                            self.scratch_dirty_regs = dirty_regs;
-                            self.scratch_dirty_updates = dirty_updates;
-                            return self.get_or_probe_window(
-                                aligned_base,
-                                reach,
-                                min_offset_align,
-                                need_host_cached,
-                                None,
-                                dirty_surfaces,
-                                perf,
-                                bus,
-                            );
+                            ds.overlaps_leftovers(&runs)
+                        });
+                        if may_have_leftover {
+                            SSBO_PATCH_FGT_N.fetch_add(1, Ordering::Relaxed);
+                            let _t_fgt = NsTimer::start(timing_on, &SSBO_PATCH_FGT_NS);
+                            let forgot = bus.forget_leftovers(base, len)?;
+                            drop(_t_fgt);
+                            if forgot {
+                                for &pg in &dirty_pages {
+                                    entry.rearm_strikes.remove(&pg);
+                                    if entry.gpu_invalidated_pages.len() < 8192 {
+                                        entry.gpu_invalidated_pages.insert(pg);
+                                    }
+                                }
+                                self.scratch_dirty_pages = dirty_pages;
+                                self.scratch_dirty_regs = dirty_regs;
+                                self.scratch_dirty_updates = dirty_updates;
+                                return self.get_or_probe_window(
+                                    aligned_base,
+                                    reach,
+                                    min_offset_align,
+                                    need_host_cached,
+                                    None,
+                                    dirty_surfaces,
+                                    perf,
+                                    bus,
+                                );
+                            }
                         }
                     }
                     if dirty_pages.is_empty() {

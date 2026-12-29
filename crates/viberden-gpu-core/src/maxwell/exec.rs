@@ -2840,6 +2840,14 @@ impl MaxwellFrontExecutor {
                                             if class == MaxwellEngineClass::Ampere3d {
                                                 self.native_ampere_seen = true;
                                             }
+                                            if let Some(plain_res) = self
+                                                .maxwell_3d
+                                                .try_write_plain_single(class, method, argument)
+                                            {
+                                                self.last_op_tag = "engine_3d_method";
+                                                plain_res.map_err(GpuExecError::from)?;
+                                                return Ok(StreamControl::Continue);
+                                            }
                                             self.last_op_tag = "engine_3d_method";
                                             ops_3d.clear();
                                             let call_res = {

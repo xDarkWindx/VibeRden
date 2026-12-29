@@ -3115,6 +3115,25 @@ impl Maxwell3dEngine {
         self.apply_non_macro_method(pos, channel, dispatch.method, dispatch.argument, bus, out)
     }
 
+    /// Fast path for a single plain (non-special, non-macro) 3D register write when no macro call
+    /// is pending, bypassing `LazyFlushMacroBus` and `ops_3d` setup in the front executor loop.
+    #[inline]
+    pub(crate) fn try_write_plain_single(
+        &mut self,
+        class: MaxwellEngineClass,
+        method: u16,
+        argument: u32,
+    ) -> Option<Result<(), MaxwellFrontError>> {
+        if method < maxwell3d_reg::MACRO_REGISTERS_START
+            && self.pending_macro.is_none()
+            && !is_special_3d_method(method)
+        {
+            self.ampere_mode = class == MaxwellEngineClass::Ampere3d;
+            return Some(self.regs.write(method, argument).map(|_| ()));
+        }
+        None
+    }
+
     /// Fast path for a single direct non-macro or macro 3D method from the streaming puller.
     ///
     /// Pure register writes (no side effects or triggers) take 1 register write and zero

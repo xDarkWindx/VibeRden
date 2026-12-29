@@ -44,7 +44,7 @@ use super::{
     },
     exec_3d::{
         build_draw_arrays_snapshot_into, build_draw_indexed_snapshot_into,
-        restore_draw_state_scratch,
+        update_draw_arrays_snapshot_in_place, update_draw_indexed_snapshot_in_place,
     },
     list_indirect::{
         ComputeListFront, ComputeListPatches, ListEntryKind, ListEntryProbe, ListSlotTable,
@@ -4711,7 +4711,6 @@ impl MaxwellBackExecutor {
         sink_2d: Option<&mut dyn Fermi2dBlitSink>,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
-        bus.note_exec_op_tag("");
         match op {
             BackOp::InlineCbufBatch(batch) => {
                 self.last_op_tag = "3d_cbuf_update";
@@ -4736,40 +4735,68 @@ impl MaxwellBackExecutor {
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 let t_dapp = t_3o;
                 stats.draw_bases = stats.draw_bases.saturating_add(1);
-                let build_res = match base.kind {
-                    BackDrawKind::Arrays {
-                        first_vertex,
-                        vertex_count,
-                    } => {
-                        build_draw_arrays_snapshot_into(first_vertex, vertex_count, &mut base.state)
+                let build_res = if let Some(cached) = &mut self.cached_draw_snap {
+                    match base.kind {
+                        BackDrawKind::Arrays {
+                            first_vertex,
+                            vertex_count,
+                        } => update_draw_arrays_snapshot_in_place(
+                            &mut cached.snap,
+                            first_vertex,
+                            vertex_count,
+                            &mut base.state,
+                        ),
+                        BackDrawKind::Indexed {
+                            first_index,
+                            index_count,
+                            index_format_bytes,
+                            index_buffer,
+                        } => update_draw_indexed_snapshot_in_place(
+                            &mut cached.snap,
+                            first_index,
+                            index_count,
+                            index_format_bytes,
+                            index_buffer,
+                            &mut base.state,
+                        ),
                     }
-                    BackDrawKind::Indexed {
-                        first_index,
-                        index_count,
-                        index_format_bytes,
-                        index_buffer,
-                    } => build_draw_indexed_snapshot_into(
-                        first_index,
-                        index_count,
-                        index_format_bytes,
-                        index_buffer,
-                        &mut base.state,
-                    ),
+                    .map(|()| {
+                        cached.gens = base.gens;
+                    })
+                } else {
+                    match base.kind {
+                        BackDrawKind::Arrays {
+                            first_vertex,
+                            vertex_count,
+                        } => build_draw_arrays_snapshot_into(
+                            first_vertex,
+                            vertex_count,
+                            &mut base.state,
+                        ),
+                        BackDrawKind::Indexed {
+                            first_index,
+                            index_count,
+                            index_format_bytes,
+                            index_buffer,
+                        } => build_draw_indexed_snapshot_into(
+                            first_index,
+                            index_count,
+                            index_format_bytes,
+                            index_buffer,
+                            &mut base.state,
+                        ),
+                    }
+                    .map(|snap| {
+                        self.cached_draw_snap = Some(CachedDrawSnap {
+                            gens: base.gens,
+                            snap: Box::new(snap),
+                        });
+                    })
                 };
                 let res = match build_res {
-                    Ok(snap) => {
-                        // Install base unconditionally BEFORE calling `sink_3d.draw_with_state_epoch`
+                    Ok(()) => {
+                        // Base is already installed BEFORE calling `sink_3d.draw_with_state_epoch`
                         // so a failing draw followed by a DrawDelta still binds to the new base.
-                        if let Some(cached) = &mut self.cached_draw_snap {
-                            cached.gens = base.gens;
-                            let old = std::mem::replace(&mut *cached.snap, snap);
-                            restore_draw_state_scratch(&mut base.state, old);
-                        } else {
-                            self.cached_draw_snap = Some(CachedDrawSnap {
-                                gens: base.gens,
-                                snap: Box::new(snap),
-                            });
-                        }
                         self.recycle_draw_state_box(base.state);
                         if let Some(t) = t_dapp {
                             stats.back_dapp_ns = stats.back_dapp_ns.saturating_add(
@@ -4973,6 +5000,7 @@ impl MaxwellBackExecutor {
 
             BackOp::Barrier3d { method } => {
                 self.last_op_tag = "3d_barrier";
+                bus.note_exec_op_tag("");
                 let t_3o = self.timing_enabled.then(std::time::Instant::now);
                 let res = sink_3d.barrier(method);
                 if let Some(t) = t_3o {
@@ -4985,6 +5013,7 @@ impl MaxwellBackExecutor {
 
             BackOp::SyncpointIncrement { id } => {
                 self.last_op_tag = "3d_syncpoint";
+                bus.note_exec_op_tag("");
                 let t_sem = self.timing_enabled.then(std::time::Instant::now);
                 bus.increment_syncpoint(id)?;
                 if let Some(t) = t_sem {
@@ -5042,6 +5071,7 @@ impl MaxwellBackExecutor {
 
             BackOp::ZPassCounter { channel, op } => {
                 self.last_op_tag = "3d_zpass_counter";
+                bus.note_exec_op_tag("");
                 let t_rep = self.timing_enabled.then(std::time::Instant::now);
                 let res = match op {
                     Maxwell3dZPassCounterOp::Enable(enabled) => {
@@ -5116,6 +5146,7 @@ impl MaxwellBackExecutor {
             }
 
             BackOp::CpuMemorySync => {
+                bus.note_exec_op_tag("");
                 let t_sem = self.timing_enabled.then(std::time::Instant::now);
                 sink_3d.on_cpu_memory_sync();
                 if let Some(t) = t_sem {
@@ -5250,17 +5281,20 @@ impl MaxwellBackExecutor {
                 mme_snapshot,
                 front_applied_mme_upload,
                 turing_gob_swap,
-            } => self.execute_compute_method(
-                dispatch,
-                mme_snapshot,
-                front_applied_mme_upload,
-                turing_gob_swap,
-                false,
-                bus,
-                sink_3d,
-                compute_sink,
-                stats,
-            ),
+            } => {
+                bus.note_exec_op_tag("");
+                self.execute_compute_method(
+                    dispatch,
+                    mme_snapshot,
+                    front_applied_mme_upload,
+                    turing_gob_swap,
+                    false,
+                    bus,
+                    sink_3d,
+                    compute_sink,
+                    stats,
+                )
+            }
 
             BackOp::ComputeMethods(run) => {
                 self.last_op_tag = "compute_method";
@@ -5310,6 +5344,7 @@ impl MaxwellBackExecutor {
 
             BackOp::ReleaseListSlot { slot } => {
                 self.last_op_tag = "list_release";
+                bus.note_exec_op_tag("");
                 let t_list = self.timing_enabled.then(std::time::Instant::now);
                 if let Some(ref table) = self.list_slots {
                     table.back_drop(u32::from(slot));
@@ -5342,6 +5377,7 @@ impl MaxwellBackExecutor {
 
             BackOp::PatchComputeListState(patches) => {
                 self.last_op_tag = "list_patch_compute";
+                bus.note_exec_op_tag("");
                 let t_list = self.timing_enabled.then(std::time::Instant::now);
                 self.maxwell_compute.patch_list_state(&patches);
                 self.publish_compute_state_if_needed();

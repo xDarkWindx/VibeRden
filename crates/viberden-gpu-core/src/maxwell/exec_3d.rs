@@ -623,7 +623,180 @@ pub(crate) fn build_draw_indexed_snapshot_into(
     build_draw_snapshot_common(state, Some(ib), 0, 0)
 }
 
+/// Updates `dst` in place for a non-indexed `DrawArrays` invocation, swapping reusable heap
+/// allocations with `state` to avoid building and moving a full [`Maxwell3dDrawSnapshot`] on stack.
+pub(crate) fn update_draw_arrays_snapshot_in_place(
+    dst: &mut Maxwell3dDrawSnapshot,
+    first_vertex: u32,
+    vertex_count: u32,
+    state: &mut Maxwell3dDrawState,
+) -> Result<(), GpuExecError> {
+    update_draw_snapshot_common_in_place(dst, state, None, first_vertex, vertex_count)
+}
+
+/// Updates `dst` in place for a `DrawIndexed` invocation, swapping reusable heap allocations with
+/// `state` to avoid building and moving a full [`Maxwell3dDrawSnapshot`] on stack.
+pub(crate) fn update_draw_indexed_snapshot_in_place(
+    dst: &mut Maxwell3dDrawSnapshot,
+    first_index: u32,
+    index_count: u32,
+    index_format_bytes: u8,
+    index_buffer: GpuVAddrRange,
+    state: &mut Maxwell3dDrawState,
+) -> Result<(), GpuExecError> {
+    let limit = GpuVAddr::new(index_buffer.end_exclusive().get().wrapping_sub(1));
+    let ib = Maxwell3dIndexBufferSnapshot {
+        gpu_va: index_buffer.gpu_va(),
+        limit,
+        format_bytes: index_format_bytes,
+        first: first_index,
+        count: index_count,
+        range: index_buffer,
+    };
+    update_draw_snapshot_common_in_place(dst, state, Some(ib), 0, 0)
+}
+
+fn update_draw_snapshot_common_in_place(
+    dst: &mut Maxwell3dDrawSnapshot,
+    state: &mut Maxwell3dDrawState,
+    index_buffer: Option<Maxwell3dIndexBufferSnapshot>,
+    vertex_first: u32,
+    vertex_count: u32,
+) -> Result<(), GpuExecError> {
+    // Perform all fallible validations before mutating `dst`.
+    let vertex_a_enabled = if state.is_ampere_shader {
+        state.ampere_shader_addresses[0].is_some()
+    } else {
+        state.shader_offsets[0].is_some()
+    };
+    if vertex_a_enabled {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_vertex_a_shader_stage",
+        });
+    }
+    if (state.user_clip_enable & state.user_clip_op) != 0 {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_user_clip_op",
+        });
+    }
+    let msaa_mode =
+        Maxwell3dMsaaMode::from_raw(state.anti_alias_samples_mode_raw).map_err(|_| {
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_msaa_mode_reserved",
+            }
+        })?;
+    let (vertex_program, tcs_program, eval_program, gs_program, fragment_program) =
+        if state.is_ampere_shader {
+            (
+                resolve_ampere_shader_program(state.ampere_shader_addresses[1]),
+                resolve_ampere_shader_program(state.ampere_shader_addresses[2]),
+                resolve_ampere_shader_program(state.ampere_shader_addresses[3]),
+                resolve_ampere_shader_program(state.ampere_shader_addresses[4]),
+                resolve_ampere_shader_program(state.ampere_shader_addresses[5]),
+            )
+        } else {
+            let [tcs, tes, gs] =
+                resolve_optional_stage_programs(state.program_region, &state.shader_offsets)?;
+            (
+                resolve_shader_program(state.program_region, state.shader_offsets[1])?,
+                tcs,
+                tes,
+                gs,
+                resolve_shader_program(state.program_region, state.shader_offsets[5])?,
+            )
+        };
+    let (across, down) = msaa_mode.scale_xy();
+    let across = f32::from(u8::try_from(across).unwrap_or(1));
+    let down = f32::from(u8::try_from(down).unwrap_or(1));
+    dst.rt0 = state.render_target_slots.first().copied().flatten();
+    std::mem::swap(&mut dst.render_targets, &mut state.render_target_slots);
+    dst.zeta = state.zeta;
+    dst.viewport = Maxwell3dViewportSnapshot {
+        scale: [
+            f32::from_bits(state.viewport_scale_bits[0]) * across,
+            f32::from_bits(state.viewport_scale_bits[1]) * down,
+            f32::from_bits(state.viewport_scale_bits[2]),
+        ],
+        translate: [
+            f32::from_bits(state.viewport_translate_bits[0]) * across,
+            f32::from_bits(state.viewport_translate_bits[1]) * down,
+            f32::from_bits(state.viewport_translate_bits[2]),
+        ],
+        clip: state.viewport.on_sample_grid(msaa_mode),
+    };
+    dst.viewport_swizzle_raw = state.viewport_swizzle_raw;
+    dst.attribute_skip_mask = state.attribute_skip_mask;
+    dst.viewport_scale_offset_enable = state.viewport_scale_offset_enable;
+    dst.depth_mode_minus_one_to_one = state.depth_mode_minus_one_to_one;
+    dst.scissor = state.scissor.on_sample_grid(msaa_mode);
+    dst.depth_state = if state.zeta.is_some() {
+        state.depth_state
+    } else {
+        Maxwell3dDepthState {
+            test_enable: false,
+            write_enable: false,
+            bounds_test_enable: false,
+            ..state.depth_state
+        }
+    };
+    dst.alpha_test = state.alpha_test;
+    dst.blend_state = state.blend_state;
+    dst.blend_states = state.blend_states;
+    dst.blend_color_bits = state.blend_color_bits;
+    dst.vertex_program = vertex_program;
+    dst.tcs_program = tcs_program;
+    dst.tes_program = eval_program;
+    dst.gs_program = gs_program;
+    dst.fragment_program = fragment_program;
+    dst.const_buffers = state.const_buffers;
+    dst.tic_pool = state.tic_pool;
+    dst.tsc_pool = state.tsc_pool;
+    std::mem::swap(&mut dst.vertex_streams, &mut state.vertex_streams);
+    std::mem::swap(&mut dst.vertex_attribs, &mut state.vertex_attribs);
+    dst.index_buffer = index_buffer;
+    dst.topology = state.topology;
+    dst.vertex_first = vertex_first;
+    dst.vertex_count = vertex_count;
+    dst.instance_count = state.instance_count;
+    dst.base_vertex = state.base_vertex;
+    dst.base_instance = state.base_instance;
+    dst.draw_instance_offset = state.draw_instance_offset;
+    dst.cull_test_enable = state.cull_test_enable;
+    dst.front_face = state.front_face;
+    dst.cull_face = state.cull_face;
+    dst.stencil_enable = state.stencil_enable && state.zeta.is_some();
+    dst.stencil_state = state.stencil_state;
+    dst.color_mask_common = state.color_mask_common;
+    dst.bindless_texture_cb_slot = state.bindless_texture_cb_slot;
+    dst.sampler_binding = state.sampler_binding;
+    dst.window_origin = state.window_origin;
+    dst.surface_clip = state.surface_clip.on_sample_grid(msaa_mode);
+    dst.framebuffer_srgb = state.framebuffer_srgb;
+    dst.point_size_bits = (f32::from_bits(state.point_size_bits) * across).to_bits();
+    dst.point_size_program_enable = state.point_size_program_enable;
+    dst.point_sprite_enable = state.point_sprite_enable;
+    dst.point_sprite_origin_top = state.point_sprite_origin_top;
+    dst.rasterize_enable = state.rasterize_enable;
+    dst.polygon_mode_front = state.polygon_mode_front;
+    dst.polygon_mode_back = state.polygon_mode_back;
+    dst.polygon_offset = state.polygon_offset;
+    dst.primitive_restart = state.primitive_restart;
+    dst.patch_vertices = state.patch_vertices;
+    dst.logic_op = state.logic_op;
+    dst.mandated_early_z = state.mandated_early_z;
+    dst.user_clip_enable = state.user_clip_enable;
+    dst.user_clip_op = state.user_clip_op;
+    dst.msaa_mode = msaa_mode;
+    dst.alpha_to_coverage = state.alpha_to_coverage;
+    dst.is_ampere_shader = state.is_ampere_shader;
+    dst.mesh = state.mesh;
+    std::mem::swap(&mut dst.native_root_tables, &mut state.native_root_tables);
+    std::mem::swap(&mut dst.transform_feedback, &mut state.transform_feedback);
+    Ok(())
+}
+
 /// Returns reusable heap allocations from `snap` back into `state` after `sink.draw(&snap, bus)`.
+#[cfg(test)]
 pub(crate) fn restore_draw_state_scratch(
     state: &mut Maxwell3dDrawState,
     snap: Maxwell3dDrawSnapshot,

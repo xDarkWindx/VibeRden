@@ -481,7 +481,7 @@ pub(super) fn fetch_stage_graphics_storage_images_resident(
                                         )
                                     })))
                     });
-                    let mut page_stamps = Arc::from([]);
+                    let mut page_stamps = super::worker::empty_page_stamps();
                     let (initial_pixels, region_write_epoch) = if is_hit {
                         (None, None)
                     } else {

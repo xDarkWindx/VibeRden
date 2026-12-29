@@ -825,7 +825,7 @@ impl ImageStage {
                                     &s.page_stamps,
                                 )))
                 });
-                let (mut region_write_epoch, mut page_stamps) = (None, Arc::from([]));
+                let (mut region_write_epoch, mut page_stamps) = (None, super::worker::empty_page_stamps());
                 let initial_pixels = if is_hit {
                     self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
                     None
@@ -892,7 +892,7 @@ impl ImageStage {
                                 &s.page_stamps,
                             )))
             });
-            let (mut region_write_epoch, mut page_stamps) = (None, Arc::from([]));
+            let (mut region_write_epoch, mut page_stamps) = (None, super::worker::empty_page_stamps());
             let (initial_depth, initial_stencil) = if is_hit {
                 self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
                 (None, None)
@@ -1013,7 +1013,7 @@ impl ImageStage {
                     let mut next = s.clone();
                     if c.initial_pixels.is_some() {
                         next.region_write_epoch = None;
-                        next.page_stamps = Arc::from([]);
+                        next.page_stamps = super::worker::empty_page_stamps();
                     }
                     if c.region_write_epoch.is_some() || !c.page_stamps.is_empty() {
                         next.region_write_epoch = c.region_write_epoch;
@@ -1076,7 +1076,7 @@ impl ImageStage {
                     let mut next = s.clone();
                     if z.initial_depth.is_some() || z.initial_stencil.is_some() {
                         next.region_write_epoch = None;
-                        next.page_stamps = Arc::from([]);
+                        next.page_stamps = super::worker::empty_page_stamps();
                     }
                     if z.region_write_epoch.is_some() || !z.page_stamps.is_empty() {
                         next.region_write_epoch = z.region_write_epoch;

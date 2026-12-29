@@ -378,7 +378,7 @@ pub(super) mod tests {
             supports_storage: true,
             dirty_on_gpu: drawn,
             region_write_epoch: None,
-            page_stamps: Arc::from([]),
+            page_stamps: super::worker::empty_page_stamps(),
             footprint_bytes: 10,
             last_used_seq: 0,
         }

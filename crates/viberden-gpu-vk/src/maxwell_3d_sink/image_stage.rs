@@ -227,7 +227,7 @@ pub(super) struct ImageStage {
     pub(super) scratch_worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     pub(super) scratch_rt_keys: Vec<Option<DrawnTarget>>,
     pub(super) scratch_active_write_ranges: Vec<(u64, u64)>,
-    pub(super) scratch_res_tex_bindings: Vec<(ResidentTexBinding, bool)>,
+    pub(super) scratch_res_tex_normalized: Vec<bool>,
     pub(super) scratch_res_tex_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     pub(super) last_rt_zeta: Option<(u64, RtZetaMemo)>,
     pub(super) rt_zeta_memo: FxHashMap<u64, RtZetaMemo>,

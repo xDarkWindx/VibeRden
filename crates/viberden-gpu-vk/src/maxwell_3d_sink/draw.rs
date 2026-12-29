@@ -719,7 +719,8 @@ pub(super) struct StageTexBankMemo {
     uint_mask: u128,
     sint_mask: u128,
     sampled_buffer_mask: u128,
-    resident_bindings: Vec<(ResidentTexBinding, bool)>,
+    resident_bindings: Vec<ResidentTexBinding>,
+    resident_normalized: Vec<bool>,
     /// The first byte of the surfaces of each of `resident_bindings` and the one past the last.
     resident_bounds: Box<[(u64, u64)]>,
     /// Up to which change of the mirror those surfaces are known. `None`: not at all.
@@ -1195,7 +1196,12 @@ impl ImageStage {
             land_handle,
             phys_range_cache: &mut self.phys_range_cache,
             out_bindings: {
-                let mut v = std::mem::take(&mut self.scratch_res_tex_bindings);
+                let mut v = std::mem::take(&mut self.scratch_resident_textures);
+                v.clear();
+                v
+            },
+            out_normalized: {
+                let mut v = std::mem::take(&mut self.scratch_res_tex_normalized);
                 v.clear();
                 v
             },
@@ -1341,7 +1347,7 @@ impl ImageStage {
                     };
                     direct_write_ranges.is_empty()
                         || m.resident_bindings.iter().zip(&m.resident_bounds).all(
-                            |((rb, _), bounds)| {
+                            |(rb, bounds)| {
                                 !written(bounds)
                                     || rb.source.surfaces().all(|key| {
                                         !ranges_overlap(&key.phys_ranges, direct_write_ranges)
@@ -1409,7 +1415,7 @@ impl ImageStage {
                         &Arc<[(PageIndex, ContentEpoch)]>,
                     )> = Vec::new();
                     let mut all_dirty_now = true;
-                    let rbs_lookup_ok = m.resident_bindings.iter_mut().all(|(rb, _)| match &mut rb
+                    let rbs_lookup_ok = m.resident_bindings.iter_mut().all(|rb| match &mut rb
                         .source
                     {
                         ResidentTexSource::Direct {
@@ -1919,6 +1925,9 @@ impl ImageStage {
                         .out_bindings
                         .extend(m.resident_bindings.iter().cloned());
                     res_tex_ctx
+                        .out_normalized
+                        .extend(m.resident_normalized.iter().copied());
+                    res_tex_ctx
                         .out_guest_ranges
                         .extend(m.resident_guest_ranges.iter().copied());
                     if m.as_tex_hits > 0 {
@@ -2050,7 +2059,7 @@ impl ImageStage {
                 .get(res_bind_base..)
                 .unwrap_or_default()
                 .iter()
-                .any(|(rb, _)| {
+                .any(|rb| {
                     matches!(
                         &rb.source,
                         ResidentTexSource::MipChainAssemble { mips, .. }
@@ -2224,8 +2233,13 @@ impl ImageStage {
                         .get(res_bind_base..)
                         .unwrap_or_default()
                         .to_vec();
+                    let resident_normalized = res_tex_ctx
+                        .out_normalized
+                        .get(res_bind_base..)
+                        .unwrap_or_default()
+                        .to_vec();
                     // Any of these levels may be drawn next, which the memo would not notice.
-                    let has_guest_levels = resident_bindings.iter().any(|(binding, _)| {
+                    let has_guest_levels = resident_bindings.iter().any(|binding| {
                         matches!(
                             &binding.source,
                             ResidentTexSource::MipChainAssemble { guest_levels, .. }
@@ -2312,7 +2326,7 @@ impl ImageStage {
                         let mut all_clean_ok = true;
                         for key in resident_bindings
                             .iter()
-                            .flat_map(|(rb, _)| rb.source.surfaces())
+                            .flat_map(|rb| rb.source.surfaces())
                         {
                             match surfaces.get(key) {
                                 Some(s) if s.dirty_on_gpu => {}
@@ -2336,7 +2350,7 @@ impl ImageStage {
                     };
                     let resident_bounds = resident_bindings
                         .iter()
-                        .map(|(binding, _)| binding.source.bounds())
+                        .map(|binding| binding.source.bounds())
                         .collect();
                     let memory = if watched_epochs.all_memory_ok {
                         watched_epochs.memory.extend_from_slice(&watched_ranges);
@@ -2419,6 +2433,7 @@ impl ImageStage {
                         sint_mask,
                         sampled_buffer_mask,
                         resident_bindings,
+                        resident_normalized,
                         resident_bounds,
                         seen_changes: use_snap_map_tex.then(|| self.mirror.changes().now()),
                         resident_guest_ranges: res_tex_ctx
@@ -2875,12 +2890,8 @@ impl ImageStage {
                             break;
                         }
                     }
-                    let newly_bound_res: Vec<ResidentTexBinding> = res_tex_ctx
-                        .out_bindings
-                        .split_off(res_base)
-                        .into_iter()
-                        .map(|(b, _)| b)
-                        .collect();
+                    let newly_bound_res = res_tex_ctx.out_bindings.split_off(res_base);
+                    res_tex_ctx.out_normalized.truncate(res_base);
                     if patch_ok && let Some(ref mut cached) = self.cached_bindless_heap {
                         const HEAP_SLOT_BITSET_WORDS: usize =
                             (viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT as usize).div_ceil(64);
@@ -3151,10 +3162,10 @@ impl ImageStage {
                             .arm_ro_gpu_range(cmd.tic_pool.address, ByteLen::new(tic_bytes))
                             .ok()
                             .flatten()
-                            .map_or_else(|| Arc::from([]), Arc::from);
+                            .map_or_else(super::worker::empty_page_stamps, Arc::from);
                         (ep, stamps)
                     } else {
-                        (Some(0), Arc::from([]))
+                        (Some(0), super::worker::empty_page_stamps())
                     };
                     let (pre_tsc_ep, tsc_page_stamps) = if cmd.tsc_pool.address.get() != 0 {
                         let ep = bus.region_write_epoch_for_gpu_range(
@@ -3165,10 +3176,10 @@ impl ImageStage {
                             .arm_ro_gpu_range(cmd.tsc_pool.address, ByteLen::new(tsc_bytes))
                             .ok()
                             .flatten()
-                            .map_or_else(|| Arc::from([]), Arc::from);
+                            .map_or_else(super::worker::empty_page_stamps, Arc::from);
                         (ep, stamps)
                     } else {
-                        (Some(0), Arc::from([]))
+                        (Some(0), super::worker::empty_page_stamps())
                     };
                     let heap_preload_tx = can_preload_heap
                         .then(|| self.worker.as_ref().map(|w| &w.tx))
@@ -3473,7 +3484,8 @@ impl ImageStage {
             None
         };
         let sends_heap = heap_fetch.is_some();
-        let mut resident_tex_with_norm = res_tex_ctx.out_bindings;
+        let mut resident_textures = res_tex_ctx.out_bindings;
+        let resident_tex_normalized = res_tex_ctx.out_normalized;
         let resident_tex_ranges = res_tex_ctx.out_guest_ranges;
 
         let active_zeta_target = cached_rt_zeta_hit
@@ -3573,10 +3585,13 @@ impl ImageStage {
                     fsi | fs_bank.sint_mask,
                 )
             };
-        for (binding, normalized_coords) in &resident_tex_with_norm {
+        for (binding, normalized_coords) in resident_textures
+            .iter()
+            .zip(resident_tex_normalized.iter().copied())
+        {
             if binding.slot < 128 {
                 let bit = 1u128 << binding.slot;
-                if !*normalized_coords {
+                if !normalized_coords {
                     match binding.stage {
                         s if s == cmd.first_stage => vs_unnorm |= bit,
                         ShaderStage::Fragment => fs_unnorm |= bit,
@@ -3632,7 +3647,7 @@ impl ImageStage {
             [vs_bank.sample_grid, fs_bank.sample_grid]
                 .into_iter()
                 .chain(normal_textures.iter().map(|t| t.sample_grid))
-                .chain(resident_tex_with_norm.iter().map(|(b, _)| b.sample_grid)),
+                .chain(resident_textures.iter().map(|b| b.sample_grid)),
         )?
         .unwrap_or_default();
         rasterizer_state.geometry_passthrough =
@@ -3752,7 +3767,8 @@ impl ImageStage {
                     } else {
                         all_rt_dirty_handles = None;
                     }
-                    let (mut region_write_epoch, mut page_stamps) = (None, Arc::from([]));
+                    let (mut region_write_epoch, mut page_stamps) =
+                    (None, super::worker::empty_page_stamps());
                     let initial_pixels = if is_hit {
                         self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
                         if is_verify {
@@ -3866,7 +3882,8 @@ impl ImageStage {
                     } else {
                         all_rt_dirty_handles = None;
                     }
-                    let (mut region_write_epoch, mut page_stamps) = (None, Arc::from([]));
+                    let (mut region_write_epoch, mut page_stamps) =
+                    (None, super::worker::empty_page_stamps());
                     let (initial_depth, initial_stencil) = if is_hit {
                         self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
                         if is_verify
@@ -4090,7 +4107,10 @@ impl ImageStage {
             let synth_res_textures = if layered {
                 None
             } else {
-                self.synthesize_verify_resident_textures(&resident_tex_with_norm)?
+                self.synthesize_verify_resident_textures(
+                    &resident_textures,
+                    &resident_tex_normalized,
+                )?
             };
             if let Some(mut extra_tex) = synth_res_textures {
                 let mut verify_textures = normal_textures.clone();
@@ -4146,10 +4166,7 @@ impl ImageStage {
             None
         };
 
-        let mut resident_textures = std::mem::take(&mut self.scratch_resident_textures);
-        resident_textures.clear();
-        resident_textures.extend(resident_tex_with_norm.drain(..).map(|(b, _)| b));
-        self.scratch_res_tex_bindings = resident_tex_with_norm;
+        self.scratch_res_tex_normalized = resident_tex_normalized;
         self.scratch_res_tex_ranges = resident_tex_ranges;
 
         let written_ssbos: Vec<(u64, u64, u64)> =
@@ -4942,10 +4959,14 @@ impl ImageStage {
 
     fn synthesize_verify_resident_textures(
         &mut self,
-        resident_tex_with_norm: &[(ResidentTexBinding, bool)],
+        resident_textures: &[ResidentTexBinding],
+        resident_normalized: &[bool],
     ) -> Result<Option<Vec<DecodedTexture2d>>, GpuExecError> {
-        let mut out = Vec::with_capacity(resident_tex_with_norm.len());
-        for (rtex, normalized_coords) in resident_tex_with_norm {
+        let mut out = Vec::with_capacity(resident_textures.len());
+        for (rtex, normalized_coords) in resident_textures
+            .iter()
+            .zip(resident_normalized.iter().copied())
+        {
             let (surface_key, vk_format, aspect, swizzle) = match &rtex.source {
                 ResidentTexSource::Direct {
                     surface_key,
@@ -5010,7 +5031,7 @@ impl ImageStage {
                     height: surface_key.height,
                     depth: 1,
                 }]),
-                normalized_coords: *normalized_coords,
+                normalized_coords,
                 sample_grid: rtex.sample_grid,
                 guest_range: None,
                 guest_ranges: super::tic::empty_gpu_va_ranges(),

@@ -1145,7 +1145,7 @@ impl TextureDecodeCache {
         {
             entry.uploaded = true;
             if !entry.decoded.pixels.is_empty() {
-                entry.decoded.pixels = Arc::from([]);
+                entry.decoded.pixels = super::worker::empty_bytes_arc();
             }
         }
     }

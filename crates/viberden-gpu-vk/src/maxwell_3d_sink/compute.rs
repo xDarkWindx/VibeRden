@@ -117,8 +117,9 @@ impl ComputeTextureSource for DispatchTextures<'_> {
             )?;
         }
         let ranges = std::mem::take(&mut self.lookup.out_guest_ranges);
+        let _ = self.lookup.out_normalized.pop();
         let binding = self.lookup.out_bindings.pop().filter(|_| bound);
-        let drawn = binding.and_then(|(binding, _)| drawn_texture(binding, ranges));
+        let drawn = binding.and_then(|binding| drawn_texture(binding, ranges));
         Ok(drawn.filter(|drawn| self.stays(&drawn.image)))
     }
 
@@ -699,7 +700,7 @@ impl ImageStage {
                             return Ok(None);
                         }
                         let exact_fresh = there.is_some_and(|s| is_snap_fresh(s, bus));
-                        let mut page_stamps = Arc::from([]);
+                        let mut page_stamps = super::worker::empty_page_stamps();
                         let (need_initial_pixels, region_write_epoch) = if exact_fresh {
                             (false, None)
                         } else if writable {
@@ -816,6 +817,7 @@ impl ImageStage {
                     land_handle: &self.cached_land_handle,
                     phys_range_cache: &mut phys_cache_tex,
                     out_bindings: Vec::new(),
+                    out_normalized: Vec::new(),
                     out_guest_ranges: Vec::new(),
                     as_tex_hits: &self.resident_rt_as_tex_hits,
                     feedback_copies: &self.resident_rt_feedback_copies,

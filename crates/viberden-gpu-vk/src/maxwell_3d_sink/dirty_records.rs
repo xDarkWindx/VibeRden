@@ -386,7 +386,7 @@ impl DirtySsboRecord {
             write_seq,
             block_overlays: false,
             phys_segments: Arc::from([]),
-            phys_ranges: Arc::from([]),
+            phys_ranges: super::worker::empty_phys_ranges(),
             exact_phys_ranges: OnceCell::new(),
             pending_overlays: OverlayRuns::default(),
             in_flight_overlays: VecDeque::new(),

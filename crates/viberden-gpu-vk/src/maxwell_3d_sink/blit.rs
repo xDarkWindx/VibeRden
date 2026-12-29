@@ -659,7 +659,7 @@ impl ImageStage {
                             &s.page_stamps,
                         )))
         });
-        let (mut src_region_write_epoch, mut src_page_stamps) = (None, Arc::from([]));
+        let (mut src_region_write_epoch, mut src_page_stamps) = (None, super::worker::empty_page_stamps());
         let initial_src = if src_hit {
             self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
             None
@@ -690,7 +690,7 @@ impl ImageStage {
                             &s.page_stamps,
                         )))
         });
-        let (mut dst_region_write_epoch, mut dst_page_stamps) = (None, Arc::from([]));
+        let (mut dst_region_write_epoch, mut dst_page_stamps) = (None, super::worker::empty_page_stamps());
         let initial_dst = if dst_hit {
             self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
             None
@@ -859,7 +859,7 @@ impl ImageStage {
                     let mut next = s.clone();
                     if req.initial_src.is_some() {
                         next.region_write_epoch = None;
-                        next.page_stamps = Arc::from([]);
+                        next.page_stamps = super::worker::empty_page_stamps();
                     }
                     if req.src_region_write_epoch.is_some() || !req.src_page_stamps.is_empty() {
                         next.region_write_epoch = req.src_region_write_epoch;
@@ -907,7 +907,7 @@ impl ImageStage {
                 let mut next = s.clone();
                 if req.initial_dst.is_some() {
                     next.region_write_epoch = None;
-                    next.page_stamps = Arc::from([]);
+                    next.page_stamps = super::worker::empty_page_stamps();
                 }
                 if req.dst_region_write_epoch.is_some() || !req.dst_page_stamps.is_empty() {
                     next.region_write_epoch = req.dst_region_write_epoch;

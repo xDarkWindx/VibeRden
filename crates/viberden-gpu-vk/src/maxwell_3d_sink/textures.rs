@@ -84,7 +84,8 @@ pub(super) struct ResidentTexLookupCtx<'a> {
     pub(super) active_write_ranges: &'a [(u64, u64)],
     pub(super) land_handle: &'a VkMaxwell3dLandHandle,
     pub(super) phys_range_cache: &'a mut PhysRangeCache,
-    pub(super) out_bindings: Vec<(ResidentTexBinding, bool)>,
+    pub(super) out_bindings: Vec<ResidentTexBinding>,
+    pub(super) out_normalized: Vec<bool>,
     pub(super) out_guest_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     pub(super) as_tex_hits: &'a AtomicU64,
     pub(super) feedback_copies: &'a AtomicU64,
@@ -132,6 +133,12 @@ impl ResidentTexLookupCtx<'_> {
     pub(super) const fn goes_through_memory(&mut self, why: &'static str) -> bool {
         self.through_memory = why;
         false
+    }
+
+    #[inline]
+    pub(super) fn push_binding(&mut self, binding: ResidentTexBinding, normalized: bool) {
+        self.out_bindings.push(binding);
+        self.out_normalized.push(normalized);
     }
 }
 
@@ -956,7 +963,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                     }
                                 }
                             };
-                            rctx.out_bindings.push((
+                            rctx.push_binding(
                                 ResidentTexBinding {
                                     stage,
                                     slot,
@@ -966,7 +973,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                     sample_grid: fr.sample_grid,
                                 },
                                 fr.normalized_coords,
-                            ));
+                            );
                             rctx.out_guest_ranges.extend_from_slice(&fr.guest_ranges);
                             continue;
                         }
@@ -1137,8 +1144,10 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                         && let Some(rctx) = resident_ctx.as_deref()
                         && rctx.topology_epoch != 0
                         && rctx.out_bindings.len() == pre_res_bind_len.saturating_add(1)
-                        && let Some((binding, normalized_coords)) = rctx.out_bindings.last()
+                        && let Some(binding) = rctx.out_bindings.last()
                     {
+                        let normalized_coords =
+                            rctx.out_normalized.last().copied().unwrap_or(false);
                         match &binding.source {
                             ResidentTexSource::Direct {
                                 handle,
@@ -1173,7 +1182,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                             .flatten(),
                                             region_epochs,
                                             page_stamps: if snap.dirty_on_gpu {
-                                                Arc::from([])
+                                                super::worker::empty_page_stamps()
                                             } else {
                                                 Arc::clone(&snap.page_stamps)
                                             },
@@ -1188,7 +1197,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                             swizzle: *swizzle,
                                             view_type: binding.view_type,
                                             sample_grid: binding.sample_grid,
-                                            normalized_coords: *normalized_coords,
+                                            normalized_coords,
                                             guest_ranges: Arc::from(
                                                 rctx.out_guest_ranges
                                                     .get(pre_res_range_len..)
@@ -1232,7 +1241,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                             .flatten(),
                                             region_epochs,
                                             page_stamps: if snap.dirty_on_gpu {
-                                                Arc::from([])
+                                                super::worker::empty_page_stamps()
                                             } else {
                                                 Arc::clone(&snap.page_stamps)
                                             },
@@ -1247,7 +1256,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                             swizzle: *swizzle,
                                             view_type: binding.view_type,
                                             sample_grid: binding.sample_grid,
-                                            normalized_coords: *normalized_coords,
+                                            normalized_coords,
                                             guest_ranges: Arc::from(
                                                 rctx.out_guest_ranges
                                                     .get(pre_res_range_len..)
@@ -1309,7 +1318,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                             dirty_on_gpu: true,
                                             armed_invalidation_epoch: None,
                                             region_epochs: RegionEpochs::None,
-                                            page_stamps: Arc::from([]),
+                                            page_stamps: super::worker::empty_page_stamps(),
                                             source: CachedResidentTexFastSource::MipChain {
                                                 mips: Arc::clone(mips),
                                                 mip_image_ids: Arc::from(mip_image_ids),
@@ -1322,7 +1331,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                             swizzle: *swizzle,
                                             view_type: binding.view_type,
                                             sample_grid: binding.sample_grid,
-                                            normalized_coords: *normalized_coords,
+                                            normalized_coords,
                                             guest_ranges: Arc::from(
                                                 rctx.out_guest_ranges
                                                     .get(pre_res_range_len..)
@@ -1508,13 +1517,13 @@ pub(super) fn resolve_tic_texture(
             texel_window: None,
             aspect: decoded.aspect,
             swizzle: decoded.swizzle,
-            mip_regions: Arc::from([]),
+            mip_regions: super::worker::empty_mip_regions(),
             normalized_coords: tic.normalized_coords,
             sample_grid,
             guest_range: None,
             guest_ranges: super::tic::empty_gpu_va_ranges(),
             content_id: 0,
-            pixels: Arc::from([]),
+            pixels: super::worker::empty_bytes_arc(),
             astc_gpu_block_dims: None,
             sampler,
         }));
@@ -1536,7 +1545,7 @@ pub(super) fn resolve_tic_texture(
             normalized_coords: tic.normalized_coords,
             sample_grid,
             guest_range: range.ok(),
-            pixels: Arc::from([]),
+            pixels: super::worker::empty_bytes_arc(),
             ..make_null_decoded_texture_2d(stage, slot, target, sampler)
         }));
     }
@@ -2141,7 +2150,7 @@ mod fast_resident_tests {
             supports_storage: true,
             dirty_on_gpu: dirty,
             region_write_epoch: None,
-            page_stamps: Arc::from([]),
+            page_stamps: super::worker::empty_page_stamps(),
             footprint_bytes: 0x1000,
             last_used_seq: 0,
         }
@@ -2162,7 +2171,7 @@ mod fast_resident_tests {
             dirty_on_gpu: true,
             armed_invalidation_epoch: None,
             region_epochs: RegionEpochs::None,
-            page_stamps: Arc::from([]),
+            page_stamps: super::worker::empty_page_stamps(),
             source: CachedResidentTexFastSource::Single {
                 handle: None,
                 image_id: 1,
@@ -2175,7 +2184,7 @@ mod fast_resident_tests {
             view_type: vk::ImageViewType::TYPE_2D,
             sample_grid: None,
             normalized_coords: true,
-            guest_ranges: Arc::from([]),
+            guest_ranges: super::worker::empty_guest_ranges(),
         };
 
         // Unrelated surface landing bumps land_epoch (and even topology_epoch): fast_resident stays valid.
@@ -2222,7 +2231,7 @@ mod fast_resident_tests {
             dirty_on_gpu: true,
             armed_invalidation_epoch: None,
             region_epochs: RegionEpochs::None,
-            page_stamps: Arc::from([]),
+            page_stamps: super::worker::empty_page_stamps(),
             source: CachedResidentTexFastSource::MipChain {
                 mips: Arc::from([MipChainSlice {
                     surface: mip0.key.clone(),
@@ -2244,7 +2253,7 @@ mod fast_resident_tests {
             view_type: vk::ImageViewType::TYPE_2D,
             sample_grid: None,
             normalized_coords: true,
-            guest_ranges: Arc::from([]),
+            guest_ranges: super::worker::empty_guest_ranges(),
         };
 
         // Valid mip-chain with `slice.handle: None` revalidates through the `MipChain` check
@@ -2313,7 +2322,7 @@ mod fast_resident_tests {
             dirty_on_gpu: true,
             armed_invalidation_epoch: None,
             region_epochs: RegionEpochs::None,
-            page_stamps: Arc::from([]),
+            page_stamps: super::worker::empty_page_stamps(),
             source: CachedResidentTexFastSource::MipChain {
                 mips: Arc::from([MipChainSlice {
                     surface: mip0.key.clone(),
@@ -2335,7 +2344,7 @@ mod fast_resident_tests {
             view_type: vk::ImageViewType::TYPE_2D,
             sample_grid: None,
             normalized_coords: true,
-            guest_ranges: Arc::from([]),
+            guest_ranges: super::worker::empty_guest_ranges(),
         };
         assert!(revalidate_fast_resident(
             &mut fr_h,
@@ -2454,6 +2463,7 @@ mod fast_resident_tests {
                 land_handle: &land_handle,
                 phys_range_cache: &mut phys_cache,
                 out_bindings: Vec::new(),
+                out_normalized: Vec::new(),
                 out_guest_ranges: Vec::new(),
                 as_tex_hits: &zero_a,
                 feedback_copies: &zero_b,
@@ -2565,7 +2575,7 @@ mod fast_resident_tests {
             view_type: vk::ImageViewType::TYPE_2D,
             sample_grid: None,
             normalized_coords: true,
-            guest_ranges: Arc::from([]),
+            guest_ranges: super::worker::empty_guest_ranges(),
         };
 
         // Unrelated write in same 2 MiB region bumps armed/global/region epochs, but page 0x10
@@ -2685,13 +2695,13 @@ mod fast_resident_tests {
             texel_window: None,
             aspect: ash::vk::ImageAspectFlags::COLOR,
             swizzle: [ash::vk::ComponentSwizzle::IDENTITY; 4],
-            mip_regions: Arc::from([]),
+            mip_regions: super::worker::empty_mip_regions(),
             normalized_coords: true,
             sample_grid: None,
             guest_range: None,
-            guest_ranges: Arc::from([]),
+            guest_ranges: super::worker::empty_guest_ranges(),
             content_id: 1,
-            pixels: Arc::from([]),
+            pixels: super::worker::empty_bytes_arc(),
             astc_gpu_block_dims: None,
             sampler: Maxwell3dSamplerConfig::default(),
         };
@@ -2703,7 +2713,7 @@ mod fast_resident_tests {
             verified_no_surface_topo_epoch: 0,
             armed_invalidation_epoch: None,
             region_epochs: RegionEpochs::None,
-            page_stamps: Arc::from([]),
+            page_stamps: super::worker::empty_page_stamps(),
         };
         let dirty = DirtySurfaceIndex::default();
         let phys_ranges = [(0x10_0000_u64, 0x1000_u64)];

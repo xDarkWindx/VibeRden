@@ -130,7 +130,7 @@ impl HeapTexture for CachedHeapCandidateSlot {
     }
 
     fn forget_memory(&mut self) {
-        self.phys_ranges = Arc::from([]);
+        self.phys_ranges = super::worker::empty_phys_ranges();
     }
 }
 
@@ -1218,12 +1218,8 @@ pub(super) fn fetch_bindless_heap(
         }
     }
     if let Some(res_ctx) = resident_ctx {
-        out.resident = res_ctx
-            .out_bindings
-            .split_off(resident_base)
-            .into_iter()
-            .map(|(binding, _)| binding)
-            .collect();
+        out.resident = res_ctx.out_bindings.split_off(resident_base);
+        res_ctx.out_normalized.truncate(resident_base);
     }
     let sampler_limit = if via_header_index {
         header_pool.limit
@@ -2297,7 +2293,7 @@ impl CachedBindlessHeapState {
                     if !self.tic_unarmed_pages.is_empty() {
                         // Never leave partial stamps with an empty unarmed list: otherwise the
                         // pool looks fully armed if retry backoff skips re-arming.
-                        self.tic_page_stamps = Arc::from([]);
+                        self.tic_page_stamps = super::worker::empty_page_stamps();
                         self.tic_region_epochs = ArmedRegionEpochs::default();
                         self.tic_armed_epoch = None;
                         self.tic_arm_retry_submit = 0;
@@ -2558,7 +2554,7 @@ impl CachedBindlessHeapState {
                     if !self.tsc_unarmed_pages.is_empty() {
                         // Never leave partial stamps with an empty unarmed list: otherwise the
                         // pool looks fully armed if retry backoff skips re-arming.
-                        self.tsc_page_stamps = Arc::from([]);
+                        self.tsc_page_stamps = super::worker::empty_page_stamps();
                         self.tsc_region_epochs = ArmedRegionEpochs::default();
                         self.tsc_armed_epoch = None;
                         self.tsc_arm_retry_submit = 0;
@@ -3112,7 +3108,7 @@ impl CachedBindlessHeapState {
                 let resolved =
                     bus.resolve_gpu_physical_ranges(va, ByteLen::new(len), &mut phys_scratch);
                 if resolved.is_err() {
-                    return Arc::from([]);
+                    return super::worker::empty_phys_ranges();
                 }
                 join_phys_ranges(&mut phys_scratch);
                 Arc::from(phys_scratch.as_slice())
@@ -3144,7 +3140,7 @@ impl CachedBindlessHeapState {
             any_cand_changed = !incremental_inval || surfaces_moved || chains_moved;
             for texture in self.covered.values_mut() {
                 if may_have_moved(texture.address, texture.len, &texture.ranges) {
-                    texture.ranges = Arc::from([]);
+                    texture.ranges = super::worker::empty_phys_ranges();
                     covered_moved = true;
                 }
             }
@@ -3566,7 +3562,7 @@ mod tests {
             deferred_dirty_writes: Vec::new(),
             tic_epoch: 1,
             tic_region_epochs: ArmedRegionEpochs::default(),
-            tic_page_stamps: Arc::from([]),
+            tic_page_stamps: super::worker::empty_page_stamps(),
             tic_unarmed_pages: Vec::new(),
             tic_unarmed_region_epochs: RegionEpochs::None,
             tic_armed_epoch: None,
@@ -3581,7 +3577,7 @@ mod tests {
             tic_phys_addr: None,
             tsc_epoch: 1,
             tsc_region_epochs: ArmedRegionEpochs::default(),
-            tsc_page_stamps: Arc::from([]),
+            tsc_page_stamps: super::worker::empty_page_stamps(),
             tsc_unarmed_pages: Vec::new(),
             tsc_unarmed_region_epochs: RegionEpochs::None,
             tsc_armed_epoch: None,

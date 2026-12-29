@@ -386,6 +386,23 @@ pub(super) fn empty_bytes_arc() -> Arc<[u8]> {
     Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
 }
 
+pub(super) fn empty_mip_regions() -> Arc<[crate::maxwell_3d_state::Maxwell3dMipCopyRegion]> {
+    static EMPTY: std::sync::OnceLock<Arc<[crate::maxwell_3d_state::Maxwell3dMipCopyRegion]>> =
+        std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+pub(super) fn empty_phys_ranges() -> Arc<[(u64, u64)]> {
+    static EMPTY: std::sync::OnceLock<Arc<[(u64, u64)]>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+pub(super) fn empty_guest_ranges() -> Arc<[viberden_gpu_core::GpuVAddrRange]> {
+    static EMPTY: std::sync::OnceLock<Arc<[viberden_gpu_core::GpuVAddrRange]>> =
+        std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
 pub(super) const INLINE_CBUF_CAP: usize = CbufData::INLINE;
 
 pub(crate) use viberden_gpu_core::maxwell::ConstBytes as CbufData;

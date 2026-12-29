@@ -660,7 +660,7 @@ impl ShaderBytecodeCache {
         bus: &dyn GpuMemoryBus,
     ) -> Arc<[(PageIndex, ContentEpoch)]> {
         let Some(entry) = self.kept(gpu_va, expected_stage, is_ampere) else {
-            return Arc::from([]);
+            return super::worker::empty_page_stamps();
         };
         let len = ByteLen::new(entry.guest_byte_len);
         let pages = Arc::clone(&entry.page_stamps);
@@ -668,7 +668,7 @@ impl ShaderBytecodeCache {
             return pages;
         }
         self.drop_entry(Self::key(gpu_va, expected_stage, is_ampere));
-        Arc::from([])
+        super::worker::empty_page_stamps()
     }
 
     fn key(gpu_va: GpuVAddr, stage: ShaderStage, is_ampere: bool) -> ShaderBytecodeCacheKey {
@@ -822,7 +822,7 @@ impl ShaderBytecodeCache {
             .arm_ro_gpu_range(gpu_va, len)
             .ok()
             .flatten()
-            .map_or_else(|| Arc::from([]), Arc::from);
+            .map_or_else(super::worker::empty_page_stamps, Arc::from);
         // Under fastmem (`armed_invalidation_epoch().is_some()`), CPU writes to unarmed/Volatile
         // pages bypass `write_epoch` and `region_write_epochs`. Never cache an unarmed shader.
         if bus.armed_invalidation_epoch().is_some() && page_stamps.is_empty() {

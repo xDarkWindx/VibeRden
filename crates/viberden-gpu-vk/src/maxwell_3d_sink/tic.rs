@@ -686,7 +686,7 @@ impl TicDecodedData {
             view_layers: 1,
             mip_levels: 1,
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
-            mip_regions: Arc::from([]),
+            mip_regions: super::worker::empty_mip_regions(),
             guest_footprint: len as u64,
             guest_ranges: empty_gpu_va_ranges(),
             content_id: 0,

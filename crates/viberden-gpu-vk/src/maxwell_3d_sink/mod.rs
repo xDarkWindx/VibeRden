@@ -583,7 +583,7 @@ impl VkMaxwell3dSink {
             scratch_worker_ssbos: Vec::new(),
             scratch_rt_keys: Vec::new(),
             scratch_active_write_ranges: Vec::new(),
-            scratch_res_tex_bindings: Vec::new(),
+            scratch_res_tex_normalized: Vec::new(),
             scratch_res_tex_ranges: Vec::new(),
             last_rt_zeta: None,
             rt_zeta_memo: FxHashMap::default(),

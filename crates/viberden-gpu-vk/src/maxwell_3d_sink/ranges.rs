@@ -134,7 +134,7 @@ pub(super) fn mapped_parts(
 }
 
 const MAX_PHYS_RANGE_CACHE_ENTRIES: usize = 65_536;
-const PHYS_RANGE_L1_SLOTS: usize = 16;
+const PHYS_RANGE_L1_SLOTS: usize = 256;
 const PHYS_RANGE_L1_MASK: usize = PHYS_RANGE_L1_SLOTS - 1;
 const PHYS_RANGE_HIT_FLUSH_MASK: u64 = 255;
 
@@ -144,12 +144,12 @@ const PHYS_RANGE_HIT_FLUSH_MASK: u64 = 255;
     reason = "only the low bits choose a slot"
 )]
 const fn phys_range_l1_idx(va: u64, len: u64) -> usize {
-    (((va >> 12) ^ (len >> 12) ^ (va >> 20)) as usize) & PHYS_RANGE_L1_MASK
+    ((((va >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (len >> 12)) >> 56) as usize)
+        & PHYS_RANGE_L1_MASK
 }
 
 pub(super) type PhysRangeList = Arc<[(u64, u64)]>;
 
-#[derive(Default)]
 pub(super) struct PhysRangeCache {
     gmmu_gen: Option<u64>,
     host_epoch: Option<u64>,
@@ -164,6 +164,24 @@ pub(super) struct PhysRangeCache {
     partly_mapped: FxHashMap<(u64, u64), PhysRangeList>,
     partly_mapped_at: (Option<u64>, Option<u64>),
     perf: Option<Arc<Vk3dPerfAtomics>>,
+}
+
+impl Default for PhysRangeCache {
+    fn default() -> Self {
+        Self {
+            gmmu_gen: None,
+            host_epoch: None,
+            entries: FxHashMap::default(),
+            l1: std::array::from_fn(|_| None),
+            local_hits: 0,
+            untracked_scratch: super::worker::empty_phys_ranges(),
+            scratch_inval_vas: Vec::new(),
+            scratch_inval_phys: Vec::new(),
+            partly_mapped: FxHashMap::default(),
+            partly_mapped_at: (None, None),
+            perf: None,
+        }
+    }
 }
 
 impl Drop for PhysRangeCache {

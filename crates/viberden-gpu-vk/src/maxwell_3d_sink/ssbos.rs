@@ -456,7 +456,7 @@ pub(super) fn probe_contiguous_mapped_ssbo_fallback(
 /// for the worker's resident buffers. Trimming lowers `len` and never touches the shared bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SsboBytes {
-    data: Arc<Vec<u8>>,
+    data: Option<Arc<Vec<u8>>>,
     pub(crate) offset: usize,
     len: usize,
     pub(crate) content_id: u64,
@@ -467,7 +467,7 @@ impl SsboBytes {
         Self {
             len: data.len(),
             offset: 0,
-            data,
+            data: Some(data),
             content_id,
         }
     }
@@ -481,7 +481,7 @@ impl SsboBytes {
         let clamped_off = offset.min(data.len());
         let clamped_len = len.min(data.len().saturating_sub(clamped_off));
         Self {
-            data,
+            data: Some(data),
             offset: clamped_off,
             len: clamped_len,
             content_id,
@@ -489,9 +489,8 @@ impl SsboBytes {
     }
 
     pub(crate) fn resident_only(offset: usize, len: usize, content_id: u64) -> Self {
-        static EMPTY_VEC: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
         Self {
-            data: Arc::clone(EMPTY_VEC.get_or_init(|| Arc::new(Vec::new()))),
+            data: None,
             offset,
             len,
             content_id,
@@ -524,7 +523,8 @@ impl std::ops::Deref for SsboBytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         self.data
-            .get(self.offset..self.offset.saturating_add(self.len))
+            .as_deref()
+            .and_then(|d| d.get(self.offset..self.offset.saturating_add(self.len)))
             .unwrap_or(&[])
     }
 }

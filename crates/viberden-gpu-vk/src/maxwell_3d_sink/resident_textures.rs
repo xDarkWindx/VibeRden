@@ -448,7 +448,7 @@ impl<'a> SampledTexture<'a> {
         };
         counter.fetch_add(1, Ordering::Relaxed);
         ctx.out_guest_ranges.extend(ranges);
-        ctx.out_bindings.push((
+        ctx.push_binding(
             ResidentTexBinding {
                 stage: self.stage,
                 slot: self.slot,
@@ -458,7 +458,7 @@ impl<'a> SampledTexture<'a> {
                 sample_grid: self.sample_grid,
             },
             self.tic.normalized_coords,
-        ));
+        );
     }
 
     /// Binds the image of one surface, or a copy of the `extent` of it that the texture shows.

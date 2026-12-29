@@ -231,8 +231,6 @@ pub struct ConstantsCounters {
     pub shadow_fb_min_seq: AtomicU64,
     /// `try_shadow_query` fell back due to other reason (`u64::MAX` / `unknown_gen`).
     pub shadow_fb_other: AtomicU64,
-    /// Linked-list nodes visited in `PendingWrites::over_if_matching_counted`.
-    pub over_walk_steps: AtomicU64,
     _pad_front_back: [u64; 8],
     /// Windows that the data stage took.
     pub taken: AtomicU64,
@@ -254,7 +252,7 @@ impl std::fmt::Display for ConstantsCounters {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "looked={} kept={} read={} needs_unknown={} not_in_one_piece={} gpu_has_newer={} being_written={} order_unknown={} taken={} compared={} refused_needs={} refused_mapping={} refused_written={} refused_gpu={} wrong={} shadow=(no:{} full:{} part:{} ord:{} fb_pe:{} fb_ms:{} fb_oth:{} steps:{})",
+            "looked={} kept={} read={} needs_unknown={} not_in_one_piece={} gpu_has_newer={} being_written={} order_unknown={} taken={} compared={} refused_needs={} refused_mapping={} refused_written={} refused_gpu={} wrong={} shadow=(no:{} full:{} part:{} ord:{} fb_pe:{} fb_ms:{} fb_oth:{})",
             self.looked.load(Ordering::Relaxed),
             self.kept.load(Ordering::Relaxed),
             self.read.load(Ordering::Relaxed),
@@ -277,7 +275,6 @@ impl std::fmt::Display for ConstantsCounters {
             self.shadow_fb_prev_ep.load(Ordering::Relaxed),
             self.shadow_fb_min_seq.load(Ordering::Relaxed),
             self.shadow_fb_other.load(Ordering::Relaxed),
-            self.over_walk_steps.load(Ordering::Relaxed),
         )
     }
 }
@@ -471,22 +468,8 @@ impl std::hash::Hash for WindowKey {
     }
 }
 
-/// Inline constants within one page that the data stage may not have written yet.
-#[derive(Debug, Clone, Copy)]
-struct Pending {
-    seq: u64,
-    phys: u64,
-    /// Where the bytes are, counted from the first one ever.
-    at: u64,
-    len: u32,
-    /// [`ConstantsMemory::writes_around`] when the front saw them.
-    writes: Option<u64>,
-    /// Number of the one before in the same page.
-    before: Option<u64>,
-}
-
-/// Coalesced per-4 KiB-page shadow buffer for O(1) inline constant reads without walking the
-/// `PendingWrites` linked list.
+/// Coalesced per-4 KiB-page shadow buffer for O(1) inline constant reads without maintaining a
+/// per-write linked list.
 #[derive(Debug)]
 struct ShadowPage {
     max_seq: u64,
@@ -624,22 +607,19 @@ impl ShadowPage {
     }
 }
 
-/// Inline constants on their way to memory, in their order.
+/// Inline constants on their way to memory, coalesced per 4 KiB shadow page.
 #[derive(Debug, Default)]
 struct PendingWrites {
-    /// Number of the first one of `all`.
-    first: u64,
-    all: std::collections::VecDeque<Pending>,
-    /// Place of the first byte of `bytes`, counted from the first one ever.
-    bytes_from: u64,
-    bytes: Vec<u8>,
-    last_of_page: FastMap<u64, u64>,
-    /// 256-bit bloom filter over 4 KiB pages present in `last_of_page` for O(1) miss rejection.
+    /// 256-bit bloom filter over 4 KiB pages present in `shadow_pages` for O(1) miss rejection.
     page_bloom: [u64; 4],
     /// Coalesced per-page shadow buffers for O(1) read hits.
     shadow_pages: FastMap<u64, Box<ShadowPage>>,
     /// Recycled `ShadowPage` boxes (capped at `MAX_FREE_SHADOW_PAGES`).
     free_shadow_pages: Vec<Box<ShadowPage>>,
+    /// Highest `seq` pushed into `shadow_pages` (for O(1) empty/drained checks).
+    max_pushed_seq: u64,
+    /// Number of pushes since last dead-page sweep.
+    pushes_since_sweep: u32,
     /// Until the data stage is there, nobody knows what is on the way.
     unknown_until: u64,
     /// Bumped every time `unknown_until` advances so stale shadow pages reset cleanly.
@@ -647,10 +627,10 @@ struct PendingWrites {
 }
 
 impl PendingWrites {
-    /// Bytes that are done with before the rest moves up.
-    const COMPACT_AT: usize = 1 << 20;
-    const MAX_BYTES: usize = 32 << 20;
     const MAX_FREE_SHADOW_PAGES: usize = 128;
+    const MAX_SHADOW_PAGES: usize = 4096;
+    const SWEEP_INTERVAL_PUSHES: u32 = 1024;
+    const SWEEP_MIN_PAGES: usize = 128;
 
     #[inline]
     fn mark_unknown(&mut self, seq: u64) {
@@ -681,56 +661,42 @@ impl PendingWrites {
             .is_some_and(|&word| (word & (1_u64 << (bit & 63))) != 0)
     }
 
-    fn get(&self, number: u64) -> Option<&Pending> {
-        let at = number.checked_sub(self.first)?;
-        self.all.get(usize::try_from(at).ok()?)
-    }
-
-    fn bytes_of(&self, write: &Pending) -> Option<&[u8]> {
-        let start = usize::try_from(write.at.checked_sub(self.bytes_from)?).ok()?;
-        let len = usize::try_from(write.len).ok()?;
-        self.bytes.get(start..start.checked_add(len)?)
+    fn sweep_done(&mut self, done: u64) {
+        let dead: Vec<u64> = self
+            .shadow_pages
+            .iter()
+            .filter_map(|(&page, sp)| (sp.max_seq <= done).then_some(page))
+            .collect();
+        for page in dead {
+            if let Some(p) = self.shadow_pages.remove(&page) {
+                self.recycle_shadow_page(p);
+            }
+        }
+        let mut bloom = [0_u64; 4];
+        for &page in self.shadow_pages.keys() {
+            Self::bloom_mark(&mut bloom, page);
+        }
+        self.page_bloom = bloom;
+        self.pushes_since_sweep = 0;
     }
 
     fn drop_done(&mut self, done: u64) {
-        while self.all.front().is_some_and(|write| write.seq <= done) {
-            let _ = self.all.pop_front();
-            self.first = self.first.wrapping_add(1);
+        if self.shadow_pages.is_empty() {
+            return;
         }
-        let end = self.bytes_from.wrapping_add(self.bytes.len() as u64);
-        let keep_from = self.all.front().map_or(end, |write| write.at);
-        let gone = usize::try_from(keep_from.wrapping_sub(self.bytes_from)).unwrap_or(0);
-        if self.all.is_empty() {
-            self.bytes.clear();
-            self.last_of_page.clear();
-            self.page_bloom = [0; 4];
-            self.bytes_from = end;
+        if self.max_pushed_seq <= done {
             let free = &mut self.free_shadow_pages;
             for (_, p) in self.shadow_pages.drain() {
                 if free.len() < Self::MAX_FREE_SHADOW_PAGES {
                     free.push(p);
                 }
             }
-        } else if gone >= Self::COMPACT_AT && gone >= self.bytes.len() / 2 {
-            drop(self.bytes.drain(..gone));
-            self.bytes_from = keep_from;
-            let first = self.first;
-            self.last_of_page.retain(|_, number| *number >= first);
-            let mut bloom = [0_u64; 4];
-            for &page in self.last_of_page.keys() {
-                Self::bloom_mark(&mut bloom, page);
-            }
-            self.page_bloom = bloom;
-            let dead: Vec<u64> = self
-                .shadow_pages
-                .iter()
-                .filter_map(|(&page, sp)| (sp.max_seq <= done).then_some(page))
-                .collect();
-            for page in dead {
-                if let Some(p) = self.shadow_pages.remove(&page) {
-                    self.recycle_shadow_page(p);
-                }
-            }
+            self.page_bloom = [0; 4];
+            self.pushes_since_sweep = 0;
+        } else if self.shadow_pages.len() >= Self::SWEEP_MIN_PAGES
+            && self.pushes_since_sweep >= Self::SWEEP_INTERVAL_PUSHES
+        {
+            self.sweep_done(done);
         }
     }
 
@@ -744,6 +710,7 @@ impl PendingWrites {
     ) {
         while !bytes.is_empty() {
             let page = phys >> PAGE_SHIFT;
+            Self::bloom_mark(&mut self.page_bloom, page);
             let off = usize::try_from(phys & ((1_u64 << PAGE_SHIFT) - 1)).unwrap_or(0);
             let room = 4096_usize.saturating_sub(off);
             let take = room.min(bytes.len());
@@ -858,24 +825,18 @@ impl PendingWrites {
     }
 
     fn push(&mut self, seq: u64, phys: u64, bytes: &[u8], writes: Option<u64>, done: u64) {
-        if self.bytes.len().saturating_add(bytes.len()) > Self::MAX_BYTES {
-            self.mark_unknown(seq);
+        if bytes.is_empty() {
             return;
         }
-        let number = self.first.wrapping_add(self.all.len() as u64);
-        let at = self.bytes_from.wrapping_add(self.bytes.len() as u64);
-        self.bytes.extend_from_slice(bytes);
-        let page = phys >> PAGE_SHIFT;
-        let before = self.last_of_page.insert(page, number);
-        Self::bloom_mark(&mut self.page_bloom, page);
-        self.all.push_back(Pending {
-            seq,
-            phys,
-            at,
-            len: u32::try_from(bytes.len()).unwrap_or(0),
-            writes,
-            before,
-        });
+        if self.shadow_pages.len() >= Self::MAX_SHADOW_PAGES {
+            self.sweep_done(done);
+            if self.shadow_pages.len() >= Self::MAX_SHADOW_PAGES {
+                self.mark_unknown(seq);
+                return;
+            }
+        }
+        self.max_pushed_seq = self.max_pushed_seq.max(seq);
+        self.pushes_since_sweep = self.pushes_since_sweep.saturating_add(1);
         self.update_shadow(seq, phys, bytes, writes, done);
     }
 
@@ -883,7 +844,7 @@ impl PendingWrites {
         if self.unknown_until > done {
             return ShadowQuery::OrderUnknown;
         }
-        if self.all.is_empty() || len == 0 {
+        if self.shadow_pages.is_empty() || self.max_pushed_seq <= done || len == 0 {
             return ShadowQuery::NoOverlap;
         }
         if writes == u64::MAX {
@@ -1049,152 +1010,6 @@ impl PendingWrites {
             cursor = cursor.saturating_add(take);
         }
     }
-
-    /// Collects pending writes later than `done` overlapping `[phys, phys + len)` in order,
-    /// aborting immediately on unknown state or any overlapping write whose epoch differs from
-    /// `expected_writes`.
-    #[cfg(test)]
-    fn over_if_matching(
-        &self,
-        phys: u64,
-        len: u64,
-        done: u64,
-        expected_writes: u64,
-        out: &mut Vec<u64>,
-    ) -> bool {
-        let mut steps = 0_u64;
-        self.over_if_matching_counted(phys, len, done, expected_writes, out, &mut steps)
-    }
-
-    fn over_if_matching_counted(
-        &self,
-        phys: u64,
-        len: u64,
-        done: u64,
-        expected_writes: u64,
-        out: &mut Vec<u64>,
-        walk_steps: &mut u64,
-    ) -> bool {
-        out.clear();
-        if self.unknown_until > done {
-            return false;
-        }
-        if self.all.is_empty() || len == 0 {
-            return true;
-        }
-        let end = phys.saturating_add(len);
-        let p0 = phys >> PAGE_SHIFT;
-        let p1 = end.saturating_sub(1) >> PAGE_SHIFT;
-        if p0 == p1 && !self.bloom_may_contain(p0) {
-            return true;
-        }
-        for page in p0..=p1 {
-            if !self.bloom_may_contain(page) {
-                continue;
-            }
-            if let Some(sp) = self.shadow_pages.get(&page) {
-                if sp.max_seq <= done {
-                    continue;
-                }
-                if sp.unknown_gen == self.unknown_gen {
-                    let page_base = page << PAGE_SHIFT;
-                    let off =
-                        usize::try_from(phys.max(page_base).wrapping_sub(page_base)).unwrap_or(0);
-                    let p_end = usize::try_from(
-                        end.min(page_base.wrapping_add(4096))
-                            .wrapping_sub(page_base),
-                    )
-                    .unwrap_or(4096);
-                    if off >= p_end {
-                        continue;
-                    }
-                    let l0 = off >> 6;
-                    let l1 = (p_end - 1) >> 6;
-                    let mut may_overlap = false;
-                    for l in l0..=l1 {
-                        if sp.line_max_seq.get(l).copied().unwrap_or(0) <= done {
-                            continue;
-                        }
-                        let b0 = if l == l0 { off & 63 } else { 0 };
-                        let b1 = if l == l1 { (p_end - 1) & 63 } else { 63 };
-                        let mask = ShadowPage::word_mask(b0, b1);
-                        let bits = if sp.line_prev_epoch_seq.get(l).copied().unwrap_or(0) <= done {
-                            sp.line_latest_valid_bits.get(l).copied().unwrap_or(0)
-                        } else {
-                            sp.valid_bits.get(l).copied().unwrap_or(0)
-                        };
-                        if (bits & mask) != 0 {
-                            may_overlap = true;
-                            break;
-                        }
-                    }
-                    if !may_overlap {
-                        continue;
-                    }
-                }
-            }
-            let mut next = self.last_of_page.get(&page).copied();
-            while let Some(number) = next
-                && let Some(write) = self.get(number)
-                && write.seq > done
-            {
-                *walk_steps = walk_steps.saturating_add(1);
-                if write.phys < end && phys < write.phys.saturating_add(u64::from(write.len)) {
-                    if write.writes != Some(expected_writes) {
-                        return false;
-                    }
-                    out.push(number);
-                }
-                next = write.before;
-            }
-        }
-        if out.len() > 1 {
-            if p0 == p1 {
-                out.reverse();
-            } else {
-                out.sort_unstable();
-            }
-        }
-        true
-    }
-
-    /// Numbers of those later than `done` in the memory `[phys, phys + len)`, in their order.
-    #[cfg(test)]
-    fn over(&self, phys: u64, len: u64, done: u64, out: &mut Vec<u64>) {
-        out.clear();
-        if self.all.is_empty() || len == 0 {
-            return;
-        }
-        let end = phys.saturating_add(len);
-        let p0 = phys >> PAGE_SHIFT;
-        let p1 = end.saturating_sub(1) >> PAGE_SHIFT;
-        if p0 == p1 && !self.bloom_may_contain(p0) {
-            return;
-        }
-        for page in p0..=p1 {
-            if !self.bloom_may_contain(page) {
-                continue;
-            }
-            if self
-                .shadow_pages
-                .get(&page)
-                .is_some_and(|sp| sp.max_seq <= done)
-            {
-                continue;
-            }
-            let mut next = self.last_of_page.get(&page).copied();
-            while let Some(number) = next
-                && let Some(write) = self.get(number)
-                && write.seq > done
-            {
-                if write.phys < end && phys < write.phys.saturating_add(u64::from(write.len)) {
-                    out.push(number);
-                }
-                next = write.before;
-            }
-        }
-        out.sort_unstable();
-    }
 }
 
 /// Copies the part of `bytes` at `phys` that falls into the first `read` bytes of `into`, which is
@@ -1287,7 +1102,6 @@ struct LocalFrontCounters {
     shadow_fb_prev_ep: u64,
     shadow_fb_min_seq: u64,
     shadow_fb_other: u64,
-    over_walk_steps: u64,
 }
 
 impl LocalFrontCounters {
@@ -1314,7 +1128,6 @@ impl LocalFrontCounters {
         add(&dst.shadow_fb_prev_ep, &mut self.shadow_fb_prev_ep);
         add(&dst.shadow_fb_min_seq, &mut self.shadow_fb_min_seq);
         add(&dst.shadow_fb_other, &mut self.shadow_fb_other);
-        add(&dst.over_walk_steps, &mut self.over_walk_steps);
     }
 }
 
@@ -1334,7 +1147,6 @@ struct TrackerState {
     by_page: FastMap<u64, Vec<u32>>,
     pending: PendingWrites,
     scratch: Vec<u8>,
-    scratch_writes: Vec<u64>,
     front_counters: LocalFrontCounters,
 }
 
@@ -1841,67 +1653,26 @@ impl TrackerState {
                     self.front_counters.order_unknown.saturating_add(1);
                 return None;
             }
-            ShadowQuery::Fallback(reason) => match reason {
-                FallbackReason::PrevEpoch => {
-                    self.front_counters.shadow_fb_prev_ep =
-                        self.front_counters.shadow_fb_prev_ep.saturating_add(1);
+            ShadowQuery::Fallback(reason) => {
+                match reason {
+                    FallbackReason::PrevEpoch => {
+                        self.front_counters.shadow_fb_prev_ep =
+                            self.front_counters.shadow_fb_prev_ep.saturating_add(1);
+                    }
+                    FallbackReason::MinSeq => {
+                        self.front_counters.shadow_fb_min_seq =
+                            self.front_counters.shadow_fb_min_seq.saturating_add(1);
+                    }
+                    FallbackReason::Other => {
+                        self.front_counters.shadow_fb_other =
+                            self.front_counters.shadow_fb_other.saturating_add(1);
+                    }
                 }
-                FallbackReason::MinSeq => {
-                    self.front_counters.shadow_fb_min_seq =
-                        self.front_counters.shadow_fb_min_seq.saturating_add(1);
-                }
-                FallbackReason::Other => {
-                    self.front_counters.shadow_fb_other =
-                        self.front_counters.shadow_fb_other.saturating_add(1);
-                }
-            },
-        }
-        // Another write since the front saw them came before or after them, and only the data stage
-        // knows which.
-        if !self.pending.over_if_matching_counted(
-            phys,
-            len,
-            done,
-            writes,
-            &mut self.scratch_writes,
-            &mut self.front_counters.over_walk_steps,
-        ) {
-            self.front_counters.order_unknown =
-                self.front_counters.order_unknown.saturating_add(1);
-            return None;
-        }
-        if self.scratch_writes.is_empty()
-            && let Some(changed) = memory.read_constants_if_changed(phys, now)
-        {
-            self.front_counters.read = self.front_counters.read.saturating_add(1);
-            if changed {
-                copy.changed = true;
-            }
-            copy.submit = self.submit;
-            copy.writes = writes;
-            return Some(());
-        }
-        self.scratch.resize(read, 0);
-        if !memory.read_constants(phys, &mut self.scratch) {
-            self.front_counters.not_in_one_piece =
-                self.front_counters.not_in_one_piece.saturating_add(1);
-            return None;
-        }
-        for &number in &self.scratch_writes {
-            if let Some(write) = self.pending.get(number)
-                && let Some(bytes) = self.pending.bytes_of(write)
-            {
-                overlay(&mut self.scratch, phys, copy.key.read, write.phys, bytes);
+                self.front_counters.order_unknown =
+                    self.front_counters.order_unknown.saturating_add(1);
+                return None;
             }
         }
-        self.front_counters.read = self.front_counters.read.saturating_add(1);
-        if *now != *self.scratch {
-            now.copy_from_slice(&self.scratch);
-            copy.changed = true;
-        }
-        copy.submit = self.submit;
-        copy.writes = writes;
-        Some(())
     }
 }
 
@@ -2277,7 +2048,7 @@ mod tests {
             bytes: vec![1; 4],
         };
         tracker.note_inline(&batch, 1, &mut memory);
-        assert!(tracker.state.pending.all.is_empty());
+        assert!(tracker.state.pending.shadow_pages.is_empty());
         let mut delta = BackDrawDelta::empty();
         delta.state_epoch = EPOCH;
         tracker.for_delta(&mut delta, &mut memory);
@@ -2288,43 +2059,42 @@ mod tests {
     fn writes_that_are_done_make_room_for_others() {
         let mut writes = PendingWrites::default();
         let bytes = vec![1; 0x1000];
-        let last = 2 * (PendingWrites::COMPACT_AT / bytes.len()) as u64;
+        let last = (PendingWrites::SWEEP_MIN_PAGES as u64) * 2;
         for seq in 1..=last {
-            writes.push(seq, seq << PAGE_SHIFT, &bytes, None, 0);
+            writes.push(seq, seq << PAGE_SHIFT, &bytes, Some(1), 0);
         }
-        let mut found = Vec::new();
         writes.drop_done(last - 1);
-        assert_eq!(writes.bytes.len(), bytes.len());
-        writes.over((last - 1) << PAGE_SHIFT, 0x2000, 0, &mut found);
-        let write = *writes.get(found[0]).unwrap();
-        assert_eq!((found.len(), write.seq), (1, last));
-        assert_eq!(writes.bytes_of(&write).unwrap(), bytes);
-        writes.push(last + 1, last << PAGE_SHIFT, &[2; 4], None, 0);
-        writes.over(last << PAGE_SHIFT, 4, 0, &mut found);
-        assert_eq!(found.len(), 2, "in their order");
-        assert!(found[0] < found[1]);
+        assert_eq!(
+            writes.try_shadow_query(last << PAGE_SHIFT, 16, last - 1, 1),
+            ShadowQuery::FullShadow
+        );
+        writes.push(last + 1, last << PAGE_SHIFT, &[2; 4], Some(1), last - 1);
+        assert_eq!(
+            writes.try_shadow_query(last << PAGE_SHIFT, 4, last - 1, 1),
+            ShadowQuery::FullShadow
+        );
         writes.drop_done(last + 1);
-        assert!(writes.bytes.is_empty() && writes.last_of_page.is_empty());
+        assert!(writes.shadow_pages.is_empty());
+        assert_eq!(writes.page_bloom, [0; 4]);
 
-        // More than it keeps: nobody knows until the data stage is there.
-        let many = vec![0; PendingWrites::MAX_BYTES];
-        writes.push(last + 2, 0, &many, None, 0);
-        writes.push(last + 3, 0, &[1], None, 0);
-        assert_eq!(writes.unknown_until, last + 3);
+        // Overflowing MAX_SHADOW_PAGES marks unknown_until without panicking.
+        for seq in 1..=PendingWrites::MAX_SHADOW_PAGES as u64 {
+            writes.push(seq, seq << PAGE_SHIFT, &[1], Some(1), 0);
+        }
+        let overflow_seq = PendingWrites::MAX_SHADOW_PAGES as u64 + 1;
+        writes.push(overflow_seq, 0, &[1], Some(1), 0);
+        assert_eq!(writes.unknown_until, overflow_seq);
     }
 
     #[test]
     fn shadow_query_short_circuits_mismatched_line_epochs() {
-        let mut out = Vec::new();
-
-        // Single-epoch live mismatch returns OrderUnknown matching over_if_matching == false.
+        // Single-epoch live mismatch returns OrderUnknown.
         let mut pw = PendingWrites::default();
         pw.push(10, 0x1000, &[1u8; 16], Some(5), 0);
         assert_eq!(
             pw.try_shadow_query(0x1000, 16, 0, 6),
             ShadowQuery::OrderUnknown
         );
-        assert!(!pw.over_if_matching(0x1000, 16, 0, 6, &mut out));
         assert_eq!(
             pw.try_shadow_query(0x1000, 16, 0, 5),
             ShadowQuery::FullShadow
@@ -2340,12 +2110,10 @@ mod tests {
             pw.try_shadow_query(0x1000, 16, 5, 6),
             ShadowQuery::Fallback(FallbackReason::PrevEpoch)
         );
-        assert!(!pw.over_if_matching(0x1000, 16, 5, 6, &mut out));
         assert_eq!(
             pw.try_shadow_query(0x1010, 16, 5, 6),
             ShadowQuery::Fallback(FallbackReason::PrevEpoch)
         );
-        assert!(pw.over_if_matching(0x1010, 16, 5, 6, &mut out));
 
         // Once seq=10 drains (done=11), only seq=12 (epoch=6, [16..32)) remains live.
         assert_eq!(

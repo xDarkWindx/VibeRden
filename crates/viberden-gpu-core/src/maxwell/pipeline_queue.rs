@@ -586,22 +586,6 @@ impl QueuedWrites {
         best
     }
 
-    fn latest_inline_overlap_seq(&self, start: u64, len: u64, consumed: u64) -> u64 {
-        if consumed < self.inline_runs_overflow_seq
-            || consumed < self.last_dma_write_seq
-            || consumed < self.dma_phys_max_seq
-        {
-            return u64::MAX;
-        }
-        if len == 0 {
-            return 0;
-        }
-        Self::pieces(start, len)
-            .filter_map(|piece| self.inline_pieces.get(&piece).copied())
-            .max()
-            .unwrap_or(0)
-    }
-
     fn latest_inline_only_overlap_seq(&self, start: u64, len: u64, consumed: u64) -> u64 {
         if consumed < self.inline_runs_overflow_seq {
             return self.inline_runs_overflow_seq;
@@ -999,6 +983,30 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
         writes.last_dma_write_kind = kind;
     }
 
+    /// Records an image-stage ranged write (such as `CounterReport`) by physical 4 KiB pages
+    /// against `back_consumed_seq` without tainting `last_unknown_sem_write_seq` or `inline_pieces`.
+    fn note_image_ranged_write(&mut self, dst_va: GpuVAddr, byte_len: u64, op_seq: u64, kind: u8) {
+        self.note_write(dst_va, byte_len, op_seq);
+        if byte_len == 0 {
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.pools.writes.phys_scratch);
+        let resolved = self
+            .bridge
+            .try_resolve_gpu_phys_nonblocking(dst_va, byte_len, &mut scratch);
+        let consumed = self.bridge.back_consumed_seq();
+        let recorded = resolved
+            && self
+                .pools
+                .writes
+                .record_dma_phys_ranges(&scratch, op_seq, consumed);
+        self.pools.writes.phys_scratch = scratch;
+        if !recorded {
+            self.pools.writes.last_dma_write_seq = op_seq;
+            self.pools.writes.last_dma_write_kind = kind;
+        }
+    }
+
     /// Records a DMA/I2M write to `[dst_va, dst_va + byte_len)` by physical 4 KiB pages when
     /// non-blocking physical translation succeeds, falling back to `last_dma_write_seq` otherwise.
     fn note_dma_ranged_write(&mut self, dst_va: GpuVAddr, byte_len: u64, op_seq: u64, kind: u8) {
@@ -1051,6 +1059,43 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
         };
         self.pools.writes.phys_scratch = scratch;
         seq
+    }
+
+    fn try_read_clean_nonblocking_inner(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+        record_qmd_diag: bool,
+    ) -> bool {
+        let consumed = self.bridge.back_consumed_seq();
+        let data_consumed = self.bridge.data_consumed_seq();
+        let len_u64 = u64::try_from(dst.len()).unwrap_or(u64::MAX);
+        {
+            let writes = &self.pools.writes;
+            if consumed < writes.last_dma_write_seq {
+                if record_qmd_diag {
+                    self.diag.qmd_rd_dma = self.diag.qmd_rd_dma.saturating_add(1);
+                }
+                return false;
+            }
+            if writes.inline_overlaps_unconsumed(gpu_va.get(), len_u64, data_consumed) {
+                if record_qmd_diag {
+                    self.diag.qmd_rd_inl = self.diag.qmd_rd_inl.saturating_add(1);
+                }
+                return false;
+            }
+        }
+        if self.dma_phys_overlap_seq(gpu_va, len_u64, consumed, u64::MAX) > consumed {
+            if record_qmd_diag {
+                self.diag.qmd_rd_phys = self.diag.qmd_rd_phys.saturating_add(1);
+            }
+            return false;
+        }
+        let ok = self.bridge.try_read_gpu_clean_nonblocking(gpu_va, dst);
+        if !ok && record_qmd_diag {
+            self.diag.qmd_rd_mem = self.diag.qmd_rd_mem.saturating_add(1);
+        }
+        ok
     }
 
     /// What the word at `addr` holds when the queue is over, if that is known without a wait.
@@ -1113,7 +1158,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
                 }
             }
             BackOp::CounterReport { addr, byte_len, .. } => {
-                self.note_ranged_write(*addr, u64::from(*byte_len), op_seq);
+                self.note_image_ranged_write(*addr, u64::from(*byte_len), op_seq, 4);
             }
             BackOp::LandListWords { dst_va, count, .. } => {
                 self.note_ranged_write(*dst_va, u64::from(*count).saturating_mul(4), op_seq);
@@ -1333,7 +1378,7 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         // backing page. Mid-method entries (GPU-written indirect arguments) always wait on
         // `wait_seq` so `GPUBack` lands the producer before `GPUFront` reads the arguments.
         if wait_seq > 0 && between_methods {
-            if self.try_read_qmd_nonblocking(gpu_va, dst) {
+            if self.try_read_clean_nonblocking_inner(gpu_va, dst, false) {
                 return Ok(());
             }
             let consumed = self.bridge.back_consumed_seq();
@@ -1355,7 +1400,7 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
                 }
                 self.wait_until(needed, FrontRead::Commands)?;
                 FRONT_PB_PART.fetch_add(1, Relaxed);
-                if self.try_read_qmd_nonblocking(gpu_va, dst) {
+                if self.try_read_clean_nonblocking_inner(gpu_va, dst, false) {
                     return Ok(());
                 }
             }
@@ -1504,40 +1549,25 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
     }
 
     fn try_read_qmd_nonblocking(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> bool {
-        let consumed = self.bridge.back_consumed_seq();
-        let data_consumed = self.bridge.data_consumed_seq();
-        let len_u64 = u64::try_from(dst.len()).unwrap_or(u64::MAX);
-        {
-            let writes = &self.pools.writes;
-            if consumed < writes.last_dma_write_seq {
-                self.diag.qmd_rd_dma = self.diag.qmd_rd_dma.saturating_add(1);
-                return false;
-            }
-            if writes.inline_overlaps_unconsumed(gpu_va.get(), len_u64, data_consumed) {
-                self.diag.qmd_rd_inl = self.diag.qmd_rd_inl.saturating_add(1);
-                return false;
-            }
-        }
-        if self.dma_phys_overlap_seq(gpu_va, len_u64, consumed, u64::MAX) > consumed {
-            self.diag.qmd_rd_phys = self.diag.qmd_rd_phys.saturating_add(1);
-            return false;
-        }
-        let ok = self.bridge.try_read_gpu_clean_nonblocking(gpu_va, dst);
-        if !ok {
-            self.diag.qmd_rd_mem = self.diag.qmd_rd_mem.saturating_add(1);
-        }
-        ok
+        self.try_read_clean_nonblocking_inner(gpu_va, dst, true)
     }
 
     fn record_front_write_range(&mut self, addr: GpuVAddr, len: u64, op_seq: u64) {
         self.note_ranged_write(addr, len, op_seq);
     }
 
-    fn latest_inline_overlap_seq(&self, addr: GpuVAddr, len: u64) -> u64 {
+    fn latest_inline_overlap_seq(&mut self, addr: GpuVAddr, len: u64) -> u64 {
         let consumed = self.bridge.back_consumed_seq();
-        self.pools
+        let data_consumed = self.bridge.data_consumed_seq();
+        if consumed < self.pools.writes.last_dma_write_seq {
+            return u64::MAX;
+        }
+        let inl_seq = self
+            .pools
             .writes
-            .latest_inline_overlap_seq(addr.get(), len, consumed)
+            .latest_inline_only_overlap_seq(addr.get(), len, data_consumed);
+        let dma_seq = self.dma_phys_overlap_seq(addr, len, consumed, u64::MAX);
+        inl_seq.max(dma_seq)
     }
 
     fn note_dispatch_release(&mut self, addr: GpuVAddr, payload: u32, is_added: bool, op_seq: u64) {
@@ -4209,11 +4239,11 @@ mod tests {
                 sink.record_front_write_range(GpuVAddr::new(at), 4, seq);
             }
             sink.bridge.wait_for_back_seq(consumed).unwrap();
-            let found = MaxwellFrontExecutor::queued_front_qmd(&uploads, at, &sink);
+            let found = MaxwellFrontExecutor::queued_front_qmd(&uploads, at, &mut sink);
             let wanted = expected.then_some([7; QMD_WORDS]);
             assert_eq!(found, wanted, "{consumed} {other:?}");
             assert_eq!(
-                MaxwellFrontExecutor::queued_front_qmd(&uploads, at + 256, &sink),
+                MaxwellFrontExecutor::queued_front_qmd(&uploads, at + 256, &mut sink),
                 None
             );
         }

@@ -1565,16 +1565,23 @@ pub fn global_desc_diag() -> [u64; 13] {
 
 struct DescSetSlabEntry {
     hash: u64,
-    key: DescSetCacheKey,
+    set_layout_raw: u64,
     set: vk::DescriptorSet,
+    buf_start: u32,
+    img_start: u32,
+    buf_len: u8,
+    img_len: u8,
     next: Option<u32>,
 }
 
 /// Zero-copy set 0 descriptor-set cache: hashes and validates directly against raw descriptor
-/// info slices on hits, constructing a `DescSetCacheKey` only on misses.
+/// info slices on hits, storing only the active buffer/image descriptor keys in flat arenas so
+/// each slab entry is 40 bytes instead of 1.6 KiB.
 #[derive(Default)]
 pub(super) struct DescSetCache {
     slab: Vec<DescSetSlabEntry>,
+    buf_pool: Vec<BufferKey>,
+    img_pool: Vec<ImageKey>,
     buckets: FxHashMap<u64, u32>,
     last_idx: Option<usize>,
     /// Raw Vulkan handles (`VkBuffer`, `VkImageView`, `VkSampler`) referenced by cached sets so
@@ -1588,6 +1595,8 @@ pub(super) struct DescSetCache {
 impl DescSetCache {
     pub(super) fn clear(&mut self) {
         self.slab.clear();
+        self.buf_pool.clear();
+        self.img_pool.clear();
         self.buckets.clear();
         self.last_idx = None;
         self.referenced_handles.clear();
@@ -1628,6 +1637,74 @@ impl DescSetCache {
         removed
     }
 
+    #[inline]
+    fn matches_entry(
+        buf_pool: &[BufferKey],
+        img_pool: &[ImageKey],
+        entry: &DescSetSlabEntry,
+        set_layout_raw: u64,
+        buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+        ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+        image_infos: &[(u32, vk::DescriptorImageInfo)],
+        storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+    ) -> bool {
+        let total_bufs = buffer_infos.len().saturating_add(ssbo_infos.len());
+        let total_imgs = image_infos.len().saturating_add(storage_img_infos.len());
+        if entry.set_layout_raw != set_layout_raw
+            || usize::from(entry.buf_len) != total_bufs
+            || usize::from(entry.img_len) != total_imgs
+        {
+            return false;
+        }
+        let b0 = entry.buf_start as usize;
+        let ubo_len = buffer_infos.len();
+        if ubo_len > 0 {
+            let Some(ubo_slots) = buf_pool.get(b0..b0.saturating_add(ubo_len)) else {
+                return false;
+            };
+            for (slot, info) in ubo_slots.iter().zip(buffer_infos.iter()) {
+                if *slot != buffer_key(info) {
+                    return false;
+                }
+            }
+        }
+        if !ssbo_infos.is_empty() {
+            let s0 = b0.saturating_add(ubo_len);
+            let Some(ssbo_slots) = buf_pool.get(s0..b0.saturating_add(total_bufs)) else {
+                return false;
+            };
+            for (slot, info) in ssbo_slots.iter().zip(ssbo_infos.iter()) {
+                if *slot != buffer_key(info) {
+                    return false;
+                }
+            }
+        }
+        let i0 = entry.img_start as usize;
+        let tex_len = image_infos.len();
+        if tex_len > 0 {
+            let Some(tex_slots) = img_pool.get(i0..i0.saturating_add(tex_len)) else {
+                return false;
+            };
+            for (slot, info) in tex_slots.iter().zip(image_infos.iter()) {
+                if *slot != image_key(info) {
+                    return false;
+                }
+            }
+        }
+        if !storage_img_infos.is_empty() {
+            let si0 = i0.saturating_add(tex_len);
+            let Some(simg_slots) = img_pool.get(si0..i0.saturating_add(total_imgs)) else {
+                return false;
+            };
+            for (slot, info) in simg_slots.iter().zip(storage_img_infos.iter()) {
+                if *slot != image_key(info) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Checks the L0 `last_idx` slot before computing a hash; on miss returns `Err(hash)` so
     /// [`Self::insert_from_infos`] can reuse the computed hash directly.
     #[inline]
@@ -1639,11 +1716,15 @@ impl DescSetCache {
         image_infos: &[(u32, vk::DescriptorImageInfo)],
         storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
     ) -> Result<vk::DescriptorSet, u64> {
+        let set_layout_raw = vk::Handle::as_raw(set_layout);
         if let Some(idx) = self.last_idx
             && let Some(entry) = self.slab.get(idx)
             && entry.set != vk::DescriptorSet::null()
-            && entry.key.matches_infos(
-                set_layout,
+            && Self::matches_entry(
+                &self.buf_pool,
+                &self.img_pool,
+                entry,
+                set_layout_raw,
                 buffer_infos,
                 ssbo_infos,
                 image_infos,
@@ -1667,8 +1748,11 @@ impl DescSetCache {
             };
             if entry.set != vk::DescriptorSet::null()
                 && entry.hash == hash
-                && entry.key.matches_infos(
-                    set_layout,
+                && Self::matches_entry(
+                    &self.buf_pool,
+                    &self.img_pool,
+                    entry,
+                    set_layout_raw,
                     buffer_infos,
                     ssbo_infos,
                     image_infos,
@@ -1719,24 +1803,36 @@ impl DescSetCache {
         storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
         set: vk::DescriptorSet,
     ) {
-        let Some(key) = DescSetCacheKey::from_infos(
-            set_layout,
-            buffer_infos,
-            ssbo_infos,
-            image_infos,
-            storage_img_infos,
+        let total_bufs = buffer_infos.len().saturating_add(ssbo_infos.len());
+        let total_imgs = image_infos.len().saturating_add(storage_img_infos.len());
+        if total_bufs > DESC_CACHE_MAX_BUFS || total_imgs > DESC_CACHE_MAX_IMGS {
+            return;
+        }
+        let (Ok(buf_len), Ok(img_len)) = (u8::try_from(total_bufs), u8::try_from(total_imgs))
+        else {
+            return;
+        };
+        let (Ok(idx_u32), Ok(buf_start), Ok(img_start)) = (
+            u32::try_from(self.slab.len()),
+            u32::try_from(self.buf_pool.len()),
+            u32::try_from(self.img_pool.len()),
         ) else {
             return;
         };
-        let Ok(idx_u32) = u32::try_from(self.slab.len()) else {
-            return;
-        };
+        self.buf_pool
+            .extend(buffer_infos.iter().chain(ssbo_infos).map(buffer_key));
+        self.img_pool
+            .extend(image_infos.iter().chain(storage_img_infos).map(image_key));
         let prev_head = self.buckets.insert(hash, idx_u32);
         let idx = self.slab.len();
         self.slab.push(DescSetSlabEntry {
             hash,
-            key,
+            set_layout_raw: vk::Handle::as_raw(set_layout),
             set,
+            buf_start,
+            img_start,
+            buf_len,
+            img_len,
             next: prev_head,
         });
         self.last_idx = Some(idx);

@@ -222,16 +222,31 @@ impl OwnersByPage {
         };
         let mut newly_owned = 0_usize;
         for (owners, status) in slice.iter_mut().zip(out_slice.iter_mut()) {
-            let was_none = matches!(owners, PageOwners::None);
-            if was_none {
-                newly_owned = newly_owned.saturating_add(1);
-                *owners = PageOwners::One(owner);
-                *status = 3;
-                continue;
+            match owners {
+                PageOwners::None => {
+                    newly_owned = newly_owned.saturating_add(1);
+                    *owners = PageOwners::One(owner);
+                    *status = 3;
+                }
+                PageOwners::One(other) => {
+                    if *other == owner {
+                        *status = 1;
+                    } else {
+                        let both = if *other < owner {
+                            [*other, owner]
+                        } else {
+                            [owner, *other]
+                        };
+                        *owners = PageOwners::Two(both);
+                        *status = 2;
+                    }
+                }
+                _ => {
+                    let added_new = owners.add(owner);
+                    let is_sole = matches!(*owners, PageOwners::One(only) if only == owner);
+                    *status = u8::from(is_sole) | (u8::from(added_new) << 1);
+                }
             }
-            let added_new = owners.add(owner);
-            let is_sole = matches!(*owners, PageOwners::One(only) if only == owner);
-            *status = u8::from(is_sole) | (u8::from(added_new) << 1);
         }
         self.owned_pages = self.owned_pages.saturating_add(newly_owned);
         count
@@ -334,19 +349,44 @@ impl OwnersByPage {
         };
         let mut emptied = 0usize;
         for (owners, res) in slice.iter_mut().zip(out_slice.iter_mut()) {
-            if matches!(owners, PageOwners::None) {
-                *res = RemoveOutcome::Empty;
-                continue;
-            }
-            owners.remove(owner);
-            *res = match *owners {
+            match owners {
                 PageOwners::None => {
-                    emptied = emptied.saturating_add(1);
-                    RemoveOutcome::Empty
+                    *res = RemoveOutcome::Empty;
                 }
-                PageOwners::One(rem) => RemoveOutcome::Sole(rem),
-                PageOwners::Two(_) | PageOwners::Many(_) => RemoveOutcome::Many,
-            };
+                PageOwners::One(only) => {
+                    if *only == owner {
+                        *owners = PageOwners::None;
+                        emptied = emptied.saturating_add(1);
+                        *res = RemoveOutcome::Empty;
+                    } else {
+                        *res = RemoveOutcome::Sole(*only);
+                    }
+                }
+                PageOwners::Two([first, second]) => {
+                    if *first == owner {
+                        let rem = *second;
+                        *owners = PageOwners::One(rem);
+                        *res = RemoveOutcome::Sole(rem);
+                    } else if *second == owner {
+                        let rem = *first;
+                        *owners = PageOwners::One(rem);
+                        *res = RemoveOutcome::Sole(rem);
+                    } else {
+                        *res = RemoveOutcome::Many;
+                    }
+                }
+                PageOwners::Many(_) => {
+                    owners.remove(owner);
+                    *res = match *owners {
+                        PageOwners::None => {
+                            emptied = emptied.saturating_add(1);
+                            RemoveOutcome::Empty
+                        }
+                        PageOwners::One(rem) => RemoveOutcome::Sole(rem),
+                        PageOwners::Two(_) | PageOwners::Many(_) => RemoveOutcome::Many,
+                    };
+                }
+            }
         }
         self.owned_pages = self.owned_pages.saturating_sub(emptied);
         count

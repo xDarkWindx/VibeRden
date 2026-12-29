@@ -684,7 +684,7 @@ pub trait BackOpSink {
 
     /// Returns the newest inline/ranged write sequence overlapping `[addr, addr + len)`, or `0`
     /// if none is tracked (or `u64::MAX` if overflow/unknown DMA writes are unconsumed).
-    fn latest_inline_overlap_seq(&self, _addr: GpuVAddr, _len: u64) -> u64 {
+    fn latest_inline_overlap_seq(&mut self, _addr: GpuVAddr, _len: u64) -> u64 {
         0
     }
 

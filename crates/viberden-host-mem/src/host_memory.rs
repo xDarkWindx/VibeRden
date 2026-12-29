@@ -2837,20 +2837,32 @@ impl<T, L> HostMemory<T, L> {
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
         let stamps_before = state.ledger.armed_invalidation_epoch();
         let mut changed_pages: Vec<PageIndex> = Vec::new();
-        for &(start, end) in merged {
-            let batch = state.ledger.mark_gpu_producer_batch_only(
-                owner,
-                GuestPAddr::new(start),
-                ByteLen::new(end.saturating_sub(start)),
-                work_seq,
-                fence_seq,
-            )?;
-            for tr in batch.transitions() {
-                let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
-                let count = tr.host_page_count.saturating_mul(guest_per_host);
-                for idx in p0..p0.saturating_add(count) {
-                    changed_pages.push(PageIndex::new(idx));
-                }
+        let mut stack_ranges = [(GuestPAddr::ZERO, ByteLen::ZERO); 16];
+        let mut heap_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
+        let range_slice: &[(GuestPAddr, ByteLen)] = if merged.len() <= stack_ranges.len() {
+            for (slot, &(start, end)) in stack_ranges.iter_mut().zip(merged.iter()) {
+                *slot = (GuestPAddr::new(start), ByteLen::new(end.saturating_sub(start)));
+            }
+            stack_ranges.get(..merged.len()).unwrap_or(&[])
+        } else {
+            heap_ranges.extend(
+                merged
+                    .iter()
+                    .map(|&(start, end)| (GuestPAddr::new(start), ByteLen::new(end.saturating_sub(start)))),
+            );
+            heap_ranges.as_slice()
+        };
+        let batch = state.ledger.mark_gpu_producer_ranges_batch_only(
+            owner,
+            range_slice,
+            work_seq,
+            fence_seq,
+        )?;
+        for tr in batch.transitions() {
+            let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
+            let count = tr.host_page_count.saturating_mul(guest_per_host);
+            for idx in p0..p0.saturating_add(count) {
+                changed_pages.push(PageIndex::new(idx));
             }
         }
         let mut any_restamped = false;
@@ -2970,30 +2982,40 @@ impl<T, L> HostMemory<T, L> {
         let mut any_epoch_bump = false;
         let mut batch_err: Option<HostMemoryError> = None;
 
+        let mut stack_ranges = [(GuestPAddr::ZERO, ByteLen::ZERO); 16];
+        let mut heap_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
         for (owner, merged, bump_if_unchanged, needs_bump) in &mut prepared {
             let stamps_before = state.ledger.armed_invalidation_epoch();
             let item_pages_before = changed_pages.len();
-            for &(start, end) in merged.iter() {
-                match state.ledger.mark_gpu_producer_batch_only(
-                    *owner,
-                    GuestPAddr::new(start),
-                    ByteLen::new(end.saturating_sub(start)),
-                    work_seq,
-                    fence_seq,
-                ) {
-                    Ok(batch) => {
-                        for tr in batch.transitions() {
-                            let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
-                            let count = tr.host_page_count.saturating_mul(guest_per_host);
-                            for idx in p0..p0.saturating_add(count) {
-                                changed_pages.push(PageIndex::new(idx));
-                            }
+            let range_slice: &[(GuestPAddr, ByteLen)] = if merged.len() <= stack_ranges.len() {
+                for (slot, &(start, end)) in stack_ranges.iter_mut().zip(merged.iter()) {
+                    *slot = (GuestPAddr::new(start), ByteLen::new(end.saturating_sub(start)));
+                }
+                stack_ranges.get(..merged.len()).unwrap_or(&[])
+            } else {
+                heap_ranges.clear();
+                heap_ranges.extend(merged.iter().map(|&(start, end)| {
+                    (GuestPAddr::new(start), ByteLen::new(end.saturating_sub(start)))
+                }));
+                heap_ranges.as_slice()
+            };
+            match state.ledger.mark_gpu_producer_ranges_batch_only(
+                *owner,
+                range_slice,
+                work_seq,
+                fence_seq,
+            ) {
+                Ok(batch) => {
+                    for tr in batch.transitions() {
+                        let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
+                        let count = tr.host_page_count.saturating_mul(guest_per_host);
+                        for idx in p0..p0.saturating_add(count) {
+                            changed_pages.push(PageIndex::new(idx));
                         }
                     }
-                    Err(err) => {
-                        batch_err = Some(err.into());
-                        break;
-                    }
+                }
+                Err(err) => {
+                    batch_err = Some(err.into());
                 }
             }
             let stamps_ended = state.ledger.armed_invalidation_epoch() != stamps_before;

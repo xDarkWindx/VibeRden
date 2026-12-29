@@ -617,7 +617,7 @@ impl SplitDataStage {
             cache_unchanged,
         );
         if !newly.is_empty() {
-            self.invalidate_caches_on(&newly, bus);
+            self.invalidate_caches_on(sig, &newly, bus);
         }
         if sig != 0 {
             self.last_inval_sig = sig;
@@ -626,10 +626,20 @@ impl SplitDataStage {
     }
 
     /// Drops what the Data stage keeps of `phys_ranges`.
-    fn invalidate_caches_on(&mut self, phys_ranges: &[(u64, u64)], bus: Option<&dyn GpuMemoryBus>) {
+    fn invalidate_caches_on(
+        &mut self,
+        sig: u64,
+        phys_ranges: &[(u64, u64)],
+        bus: Option<&dyn GpuMemoryBus>,
+    ) {
         let meta = phys_mask_for_ranges(phys_ranges);
         let _ = (self.data.cbuf_read_cache).invalidate_phys_ranges(phys_ranges, meta);
-        let _ = (self.data.ssbo_content_cache).invalidate_phys_ranges(phys_ranges, meta, bus);
+        let _ = (self.data.ssbo_content_cache).invalidate_phys_ranges_with_sig(
+            sig,
+            phys_ranges,
+            meta,
+            bus,
+        );
         let _ = (self.data.geom_buffer_cache).invalidate_phys_ranges(phys_ranges, meta);
         if (self.data.shader_bytecode_cache).invalidate_phys_ranges(phys_ranges, meta) {
             self.data.draw_shaders_cache.clear();
@@ -1525,7 +1535,7 @@ impl SplitDataStage {
             let kept = self.cache_insert_gens();
             if self.last_report_inval != (frame, kept) {
                 self.last_report_inval = (frame, kept);
-                self.invalidate_caches_on(&[(frame, 0x1000)], Some(bus));
+                self.invalidate_caches_on(0, &[(frame, 0x1000)], Some(bus));
             }
         } else if let Ok(phys) =
             (self.data.phys_range_cache).resolve(report.addr, ByteLen::new(len), bus)

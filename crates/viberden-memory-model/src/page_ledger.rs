@@ -2566,6 +2566,71 @@ impl PageLedger {
         if write_pos == WritePos::ZERO {
             return Err(PageLedgerError::InvalidWritePos);
         }
+        let Some(arm_gen) = self.next_arm_gen.checked_add(1) else {
+            return Err(PageLedgerError::EpochExhausted);
+        };
+        self.next_arm_gen = arm_gen;
+        self.mark_gpu_producer_batch_only_with_arm_gen(
+            owner, paddr, len, write_pos, fence_seq, arm_gen,
+        )
+    }
+
+    /// Marks multiple physical ranges of one `(owner, work_seq, fence_seq)` GPU producer write
+    /// under a single shared `arm_gen` so multi-segment surfaces stay on the fast chunk path
+    /// during both arming and subsequent hand-over discards.
+    pub fn mark_gpu_producer_ranges_batch_only(
+        &mut self,
+        owner: ProducerOwner,
+        ranges: &[(GuestPAddr, ByteLen)],
+        work_seq: WorkSeq,
+        fence_seq: GpuFenceSeq,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        if ranges.is_empty() {
+            return Ok(ProtectionBatch {
+                transitions: Vec::new(),
+                skipped_noop_host_pages: 0,
+            });
+        }
+        let write_pos = WritePos::new(work_seq, 0);
+        if write_pos == WritePos::ZERO {
+            return Err(PageLedgerError::InvalidWritePos);
+        }
+        let Some(arm_gen) = self.next_arm_gen.checked_add(1) else {
+            return Err(PageLedgerError::EpochExhausted);
+        };
+        self.next_arm_gen = arm_gen;
+        if let &[(paddr, len)] = ranges {
+            return self.mark_gpu_producer_batch_only_with_arm_gen(
+                owner, paddr, len, write_pos, fence_seq, arm_gen,
+            );
+        }
+        let mut transitions = Vec::new();
+        let mut skipped_noop_host_pages = 0_u64;
+        for &(paddr, len) in ranges {
+            let batch = self.mark_gpu_producer_batch_only_with_arm_gen(
+                owner, paddr, len, write_pos, fence_seq, arm_gen,
+            )?;
+            skipped_noop_host_pages =
+                skipped_noop_host_pages.saturating_add(batch.skipped_noop_host_pages);
+            if !batch.transitions.is_empty() {
+                transitions.extend(batch.transitions);
+            }
+        }
+        Ok(ProtectionBatch {
+            transitions,
+            skipped_noop_host_pages,
+        })
+    }
+
+    fn mark_gpu_producer_batch_only_with_arm_gen(
+        &mut self,
+        owner: ProducerOwner,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        write_pos: WritePos,
+        fence_seq: GpuFenceSeq,
+        arm_gen: u64,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
         let range_start = paddr.get();
         let range_end = range_start.saturating_add(len.get());
@@ -2577,10 +2642,6 @@ impl PageLedger {
             range_end,
             write_pos,
         )?;
-        let Some(arm_gen) = self.next_arm_gen.checked_add(1) else {
-            return Err(PageLedgerError::EpochExhausted);
-        };
-        self.next_arm_gen = arm_gen;
 
         self.end_stamps_reached_by_producer(owner, start_page, end_page, range_start, range_end);
         self.max_producer_write_pos = self.max_producer_write_pos.max(write_pos);
@@ -2596,7 +2657,21 @@ impl PageLedger {
                 arm_gen,
             },
         );
-        let single_extent = extents.len() == 1;
+        let single_extent = if extents.len() == 1 {
+            true
+        } else if let Ok(idx) = extents.binary_search_by_key(&paddr.get(), |e| e.paddr.get()) {
+            let prev_ok = idx == 0
+                || extents
+                    .get(idx.saturating_sub(1))
+                    .is_some_and(|e| e.end_paddr().div_ceil(GUEST_PAGE_SIZE) <= start_page.get());
+            let next_ok = idx.saturating_add(1) == extents.len()
+                || extents
+                    .get(idx.saturating_add(1))
+                    .is_some_and(|e| PageIndex::from_paddr(e.paddr).get() >= end_page.get());
+            prev_ok && next_ok
+        } else {
+            false
+        };
         let fast_slot = ProducerSlotSnapshot {
             active_count: 1,
             arm_gen,
@@ -3389,44 +3464,65 @@ impl PageLedger {
                                     if let Some((cached_owner, fast_slot)) = chunk_sole
                                         && cached_owner == sole_rem
                                     {
-                                        let was_producer =
-                                            rec.protection_state == PageProtectionState::Producer;
-                                        let was_armed =
-                                            rec.protection_state == PageProtectionState::Armed;
-                                        let was_volatile =
-                                            rec.protection_state == PageProtectionState::Volatile;
-                                        if rec.host_access != HostPageAccess::NoAccess {
-                                            any_prot_change = true;
-                                        }
-                                        rec.buffer_producer = ProducerSlotSnapshot::default();
-                                        rec.image_producer = ProducerSlotSnapshot::default();
-                                        rec.query_producer = ProducerSlotSnapshot::default();
-                                        match sole_rem.domain() {
-                                            ProducerDomain::BufferProducer => {
-                                                rec.buffer_producer = fast_slot;
+                                        if rec.protection_state == PageProtectionState::Producer
+                                            && rec.host_access == HostPageAccess::NoAccess
+                                        {
+                                            rec.buffer_producer = ProducerSlotSnapshot::default();
+                                            rec.image_producer = ProducerSlotSnapshot::default();
+                                            rec.query_producer = ProducerSlotSnapshot::default();
+                                            match sole_rem.domain() {
+                                                ProducerDomain::BufferProducer => {
+                                                    rec.buffer_producer = fast_slot;
+                                                }
+                                                ProducerDomain::ImageProducer => {
+                                                    rec.image_producer = fast_slot;
+                                                }
+                                                ProducerDomain::QueryProducer => {
+                                                    rec.query_producer = fast_slot;
+                                                }
                                             }
-                                            ProducerDomain::ImageProducer => {
-                                                rec.image_producer = fast_slot;
+                                            rec.producers_in_ram = false;
+                                            rec.visibility = VisibilityState::DeviceDirty;
+                                        } else {
+                                            let was_producer = rec.protection_state
+                                                == PageProtectionState::Producer;
+                                            let was_armed =
+                                                rec.protection_state == PageProtectionState::Armed;
+                                            let was_volatile = rec.protection_state
+                                                == PageProtectionState::Volatile;
+                                            if rec.host_access != HostPageAccess::NoAccess {
+                                                any_prot_change = true;
                                             }
-                                            ProducerDomain::QueryProducer => {
-                                                rec.query_producer = fast_slot;
+                                            rec.buffer_producer = ProducerSlotSnapshot::default();
+                                            rec.image_producer = ProducerSlotSnapshot::default();
+                                            rec.query_producer = ProducerSlotSnapshot::default();
+                                            match sole_rem.domain() {
+                                                ProducerDomain::BufferProducer => {
+                                                    rec.buffer_producer = fast_slot;
+                                                }
+                                                ProducerDomain::ImageProducer => {
+                                                    rec.image_producer = fast_slot;
+                                                }
+                                                ProducerDomain::QueryProducer => {
+                                                    rec.query_producer = fast_slot;
+                                                }
                                             }
-                                        }
-                                        rec.producers_in_ram = false;
-                                        rec.protection_state = PageProtectionState::Producer;
-                                        rec.visibility = VisibilityState::DeviceDirty;
-                                        if !was_producer {
-                                            any_mirror_dirty = true;
-                                        }
-                                        if was_volatile {
-                                            volatile_to_remove.push(PageIndex::new(
-                                                cur_idx.saturating_add(rel as u64),
-                                            ));
-                                        }
-                                        if was_armed {
-                                            armed_to_bump.push(PageIndex::new(
-                                                cur_idx.saturating_add(rel as u64),
-                                            ));
+                                            rec.producers_in_ram = false;
+                                            rec.protection_state = PageProtectionState::Producer;
+                                            rec.visibility = VisibilityState::DeviceDirty;
+                                            if !was_producer {
+                                                any_mirror_dirty = true;
+                                            }
+                                            if was_volatile {
+                                                volatile_to_remove.push(PageIndex::new(
+                                                    cur_idx.saturating_add(rel as u64),
+                                                ));
+                                            }
+                                            if was_armed {
+                                                armed_to_bump.push(PageIndex::new(
+                                                    cur_idx.saturating_add(rel as u64),
+                                                ));
+                                            }
                                         }
                                     } else {
                                         fallback_pages.push(PageIndex::new(

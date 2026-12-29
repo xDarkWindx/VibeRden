@@ -2183,9 +2183,15 @@ impl Default for FrontQmdSchedulerState {
 }
 
 impl FrontQmdSchedulerState {
-    const MAX_OVERLAYS: usize = 256;
+    const MAX_OVERLAYS: usize = 512;
 
-    fn store_overlay(&mut self, aligned_va: u64, words: [u32; QMD_WORDS], op_seq: u64) {
+    fn store_overlay(
+        &mut self,
+        aligned_va: u64,
+        words: [u32; QMD_WORDS],
+        op_seq: u64,
+        data_consumed: u64,
+    ) {
         for slot in &mut self.overlays {
             if slot.0 == aligned_va {
                 slot.1 = words;
@@ -2196,6 +2202,10 @@ impl FrontQmdSchedulerState {
         if self.overlays.len() < Self::MAX_OVERLAYS {
             self.overlays.push((aligned_va, words, op_seq));
         } else {
+            if let Some(slot) = self.overlays.iter_mut().find(|s| s.2 <= data_consumed) {
+                *slot = (aligned_va, words, op_seq);
+                return;
+            }
             let idx = self.overlay_head % Self::MAX_OVERLAYS;
             if let Some(slot) = self.overlays.get_mut(idx) {
                 *slot = (aligned_va, words, op_seq);
@@ -3871,9 +3881,10 @@ impl MaxwellFrontExecutor {
         aligned_va: u64,
         words: [u32; super::engine_compute::QMD_WORDS],
         op_seq: u64,
+        data_consumed: u64,
     ) {
         if let Ok(mut front_qmd) = self.front_qmd.lock() {
-            front_qmd.store_overlay(aligned_va, words, op_seq);
+            front_qmd.store_overlay(aligned_va, words, op_seq, data_consumed);
         }
     }
 
@@ -3882,12 +3893,12 @@ impl MaxwellFrontExecutor {
     pub(super) fn queued_front_qmd(
         overlays: &[(u64, [u32; QMD_WORDS], u64)],
         aligned_va: u64,
-        sink: &dyn BackOpSink,
+        sink: &mut dyn BackOpSink,
     ) -> Option<[u32; QMD_WORDS]> {
         let &(_, words, seq) = overlays.iter().find(|&&(va, _, _)| va == aligned_va)?;
         let last_write =
             sink.latest_inline_overlap_seq(GpuVAddr::new(aligned_va), QMD_BYTE_SIZE as u64);
-        (seq > sink.back_consumed_seq() && seq >= last_write).then_some(words)
+        (seq > sink.data_consumed_seq() && seq >= last_write).then_some(words)
     }
 
     fn patch_front_qmd_overlay_bytes(
@@ -3916,7 +3927,7 @@ impl MaxwellFrontExecutor {
                 for (slot, &c4) in words.iter_mut().zip(chunks) {
                     *slot = u32::from_le_bytes(c4);
                 }
-                self.store_front_qmd_overlay(gran_va, words, op_seq);
+                self.store_front_qmd_overlay(gran_va, words, op_seq, sink.data_consumed_seq());
             } else {
                 let queued = self
                     .front_qmd
@@ -3947,7 +3958,7 @@ impl MaxwellFrontExecutor {
                     for (slot, &c4) in words.iter_mut().zip(chunks) {
                         *slot = u32::from_le_bytes(c4);
                     }
-                    self.store_front_qmd_overlay(gran_va, words, op_seq);
+                    self.store_front_qmd_overlay(gran_va, words, op_seq, sink.data_consumed_seq());
                 }
             }
             off = off.saturating_add(chunk);
@@ -4188,7 +4199,7 @@ impl MaxwellFrontExecutor {
                         .copied()
                         .unwrap_or(0);
                 }
-                self.store_front_qmd_overlay(inline_addr, words, op_seq);
+                self.store_front_qmd_overlay(inline_addr, words, op_seq, sink.data_consumed_seq());
                 sink.record_front_write_range(
                     GpuVAddr::new(inline_addr),
                     QMD_BYTE_SIZE as u64,
@@ -4268,7 +4279,7 @@ impl MaxwellFrontExecutor {
                 signal_va,
                 signal_arg,
                 |(sink_ref, _, _, rf, _), addr, dst_words| {
-                    if let Some(words) = Self::queued_front_qmd(overlays_slice, addr, &**sink_ref) {
+                    if let Some(words) = Self::queued_front_qmd(overlays_slice, addr, &mut **sink_ref) {
                         *dst_words = words;
                         return true;
                     }

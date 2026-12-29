@@ -519,6 +519,13 @@ pub(crate) struct SsboContentCache {
     pub(super) inval_set_aside_scratch: Vec<u64>,
     pub(super) inval_dirty_hits_scratch: Vec<u64>,
     pub(super) local_ro_hits: u64,
+    /// Monotonic generation bumped whenever any entry is inserted, re-probed, patched, or
+    /// re-armed so repeated `invalidate_phys_ranges_with_sig` calls for the same draw target
+    /// signature short-circuit in O(1).
+    pub(super) refresh_gen: u64,
+    /// Small ring of `(draw_target_sig, refresh_gen)` pairs already invalidated at `refresh_gen`.
+    pub(super) inval_sig_cache: [(u64, u64); 8],
+    pub(super) inval_sig_cursor: usize,
     /// 64-slot direct-mapped negative cache `(page_va_shifted, gmmu_raw, host_raw)` for
     /// unmapped SSBO array pointers (`mapped_or_null`), avoiding repeated GMMU misses.
     pub(super) unmapped_va_cache: Box<[(u64, u64, Option<u64>); 64]>,
@@ -1028,6 +1035,9 @@ impl Default for SsboContentCache {
             inval_set_aside_scratch: Vec::new(),
             inval_dirty_hits_scratch: Vec::new(),
             local_ro_hits: 0,
+            refresh_gen: 1,
+            inval_sig_cache: [(0, 0); 8],
+            inval_sig_cursor: 0,
             unmapped_va_cache: Box::new([(u64::MAX, 0, None); 64]),
         }
     }
@@ -1094,6 +1104,44 @@ impl SsboContentCache {
         clippy::similar_names,
         reason = "the names that the hardware or the addresses have"
     )]
+    #[inline]
+    fn bump_refresh_gen(&mut self) {
+        self.refresh_gen = self.refresh_gen.wrapping_add(1).max(1);
+    }
+
+    pub(super) fn invalidate_phys_ranges_with_sig(
+        &mut self,
+        sig: u64,
+        sorted_pa_len: &[(u64, u64)],
+        mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
+        bus: Option<&dyn GpuMemoryBus>,
+    ) -> bool {
+        if sig != 0 {
+            let cur_gen = self.refresh_gen;
+            if self
+                .inval_sig_cache
+                .iter()
+                .any(|&(s, g)| s == sig && g == cur_gen)
+            {
+                return false;
+            }
+        }
+        let touched = self.invalidate_phys_ranges(sorted_pa_len, mask, bus);
+        if sig != 0 {
+            let cur_gen = self.refresh_gen;
+            if let Some(slot) = self.inval_sig_cache.iter_mut().find(|(s, _)| *s == sig) {
+                slot.1 = cur_gen;
+            } else {
+                let idx = self.inval_sig_cursor & 7;
+                if let Some(slot) = self.inval_sig_cache.get_mut(idx) {
+                    *slot = (sig, cur_gen);
+                }
+                self.inval_sig_cursor = self.inval_sig_cursor.wrapping_add(1);
+            }
+        }
+        touched
+    }
+
     pub(super) fn invalidate_phys_ranges(
         &mut self,
         sorted_pa_len: &[(u64, u64)],
@@ -1195,8 +1243,11 @@ impl SsboContentCache {
                 }
                 overlapping_pages.sort_unstable();
                 overlapping_pages.dedup();
+                let has_strikes = !entry.rearm_strikes.is_empty();
                 for &pg in &overlapping_pages {
-                    entry.rearm_strikes.remove(&pg);
+                    if has_strikes {
+                        entry.rearm_strikes.remove(&pg);
+                    }
                     if entry.gpu_invalidated_pages.len() < 8192 {
                         entry.gpu_invalidated_pages.insert(pg);
                     }
@@ -2404,6 +2455,7 @@ impl SsboContentCache {
                     }
                     SSBO_SELF_MARK_OK.fetch_add(1, Ordering::Relaxed);
                 }
+                self.bump_refresh_gen();
                 (epoch_changed || removed_any_hot, removed_any_hot)
             } else {
                 SSBO_SELF_MARK_FAIL_PRE.fetch_add(1, Ordering::Relaxed);
@@ -2782,6 +2834,7 @@ impl SsboContentCache {
         self.scratch_spans = spans;
         self.scratch_new_stamps = new_stamps;
         if ok {
+            self.bump_refresh_gen();
             self.refresh_hot_pages_if_needed(entry_base, asked, surfaces, bus);
         }
         ok
@@ -4107,6 +4160,7 @@ impl SsboContentCache {
                                     entry.left_out.forget(&dirty_pages, &entry.phys_runs_by_pa);
                                     entry.bump_meta_rev();
                                     entry.patch_host_bytes(&patches);
+                                    self.refresh_gen = self.refresh_gen.wrapping_add(1).max(1);
                                     // From before the search, too.
                                     if cur_armed.is_some() && !entry.page_stamps.is_empty() {
                                         entry.armed_invalidation_epoch = cur_armed;
@@ -4198,6 +4252,7 @@ impl SsboContentCache {
                                 entry.clear_hot_pages();
                                 entry.page_stamps = new_stamps;
                                 entry.bump_meta_rev();
+                                self.refresh_gen = self.refresh_gen.wrapping_add(1).max(1);
                                 entry.region_epochs = pre_bulk_regions;
                                 entry.armed_invalidation_epoch = pre_bulk_armed;
                                 if entry.region_epochs.is_empty()
@@ -4495,6 +4550,7 @@ impl SsboContentCache {
         let phys_index_wide = self
             .phys_index
             .insert_ranges(probe_base, &phys_ranges_cached);
+        self.bump_refresh_gen();
         self.entries.insert(
             probe_base,
             SsboContentEntry {

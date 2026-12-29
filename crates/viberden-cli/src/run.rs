@@ -2372,14 +2372,14 @@ struct CliBusScratch {
     /// Per-page-bucket counters bumped on inline `DataGpuMemoryBus` writes so
     /// `verify_constants_ahead_batch` can memoize `EqualBytes` windows across unrelated inline
     /// cbuf writes without invalidating the entire cache.
-    inline_page_gen: [u64; 256],
-    /// Monotonic counter bumped when a write cannot be bounded to <= 64 pages or falls back to
-    /// the slow path.
+    inline_page_gen: Box<[u32; 2048]>,
+    /// Monotonic counter bumped when a write cannot be bounded to <= 64 pages, falls back to
+    /// the slow path, or a `u32` page-bucket counter wraps.
     inline_bulk_gen: u64,
-    /// 256-slot direct-mapped cache of
-    /// `(f.id, f.phys, region_non_inline_epoch, g0, g1, inline_bulk_gen)` entries already
-    /// verified `EqualBytes` by `verify_constants_ahead_batch`.
-    verified_equal_cbufs: Box<[(u64, u64, u64, u64, u64, u64); 256]>,
+    /// 1024-slot direct-mapped cache of
+    /// `(f.id, f.phys, region_non_inline_epoch, [g0, g1, g2, g3], inline_bulk_gen)` entries
+    /// already verified `EqualBytes` by `verify_constants_ahead_batch`.
+    verified_equal_cbufs: Box<[(u64, u64, u64, [u32; 4], u64); 1024]>,
 }
 
 impl CliBusScratch {
@@ -2395,8 +2395,13 @@ impl CliBusScratch {
             return;
         }
         for pg in p0..=p1 {
-            let slot = &mut self.inline_page_gen[(pg as usize) & 255];
-            *slot = slot.wrapping_add(1).max(1);
+            let slot = &mut self.inline_page_gen[(pg as usize) & 2047];
+            if let Some(next) = slot.checked_add(1) {
+                *slot = next;
+            } else {
+                *slot = 1;
+                self.inline_bulk_gen = self.inline_bulk_gen.wrapping_add(1).max(1);
+            }
         }
     }
 
@@ -2416,9 +2421,9 @@ impl Default for CliBusScratch {
             span: CliBusSpanTlbState::default(),
             exec_op_tag: "",
             undo_scratch: UndoWriteScratch::default(),
-            inline_page_gen: [1; 256],
+            inline_page_gen: Box::new([1; 2048]),
             inline_bulk_gen: 1,
-            verified_equal_cbufs: Box::new([(0, 0, 0, 0, 0, 0); 256]),
+            verified_equal_cbufs: Box::new([(0, 0, 0, [0; 4], 0); 1024]),
         }
     }
 }
@@ -11323,16 +11328,23 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             let p1 = end_byte >> 12;
             let can_cache = len > 0
                 && bulk_gen != 0
-                && p1 <= p0.saturating_add(1)
+                && p1 <= p0.saturating_add(3)
                 && (f.phys >> 21) == (end_byte >> 21);
-            let slot_idx = ((f.id as usize) ^ ((f.phys as usize) >> 8)) & 255;
+            let slot_idx =
+                usize::try_from((f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ f.phys) >> 12)
+                    .unwrap_or(0)
+                    & 1023;
             if can_cache
                 && let Some(ep) = cur_ep
                 && let Some(ref s) = scratch
             {
-                let g0 = s.inline_page_gen[(p0 as usize) & 255];
-                let g1 = s.inline_page_gen[(p1 as usize) & 255];
-                if s.verified_equal_cbufs[slot_idx] == (f.id, f.phys, ep, g0, g1, bulk_gen) {
+                let gens = [
+                    s.inline_page_gen[(p0 as usize) & 2047],
+                    s.inline_page_gen[(p0.saturating_add(1).min(p1) as usize) & 2047],
+                    s.inline_page_gen[(p0.saturating_add(2).min(p1) as usize) & 2047],
+                    s.inline_page_gen[(p1 as usize) & 2047],
+                ];
+                if s.verified_equal_cbufs[slot_idx] == (f.id, f.phys, ep, gens, bulk_gen) {
                     *dst = ConstantsAheadCheck::EqualBytes;
                     continue;
                 }
@@ -11349,9 +11361,13 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                         && p.host().physical_region_non_inline_write_epoch(region) == Some(ep)
                         && let Some(ref mut s) = scratch
                     {
-                        let g0 = s.inline_page_gen[(p0 as usize) & 255];
-                        let g1 = s.inline_page_gen[(p1 as usize) & 255];
-                        s.verified_equal_cbufs[slot_idx] = (f.id, f.phys, ep, g0, g1, bulk_gen);
+                        let gens = [
+                            s.inline_page_gen[(p0 as usize) & 2047],
+                            s.inline_page_gen[(p0.saturating_add(1).min(p1) as usize) & 2047],
+                            s.inline_page_gen[(p0.saturating_add(2).min(p1) as usize) & 2047],
+                            s.inline_page_gen[(p1 as usize) & 2047],
+                        ];
+                        s.verified_equal_cbufs[slot_idx] = (f.id, f.phys, ep, gens, bulk_gen);
                     }
                     *dst = ConstantsAheadCheck::EqualBytes;
                 } else {

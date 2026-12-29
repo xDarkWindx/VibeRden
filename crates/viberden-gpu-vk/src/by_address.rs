@@ -260,6 +260,9 @@ impl RecentChanges {
 
     /// Whether anything within `bounds` may have changed after [`Self::now`] was `then`.
     pub(crate) fn any_since(&self, then: u64, bounds: (u64, u64)) -> bool {
+        if self.count == then {
+            return false;
+        }
         self.forgotten > then
             || self
                 .last

@@ -72,21 +72,26 @@ impl ImageStage {
     ) -> Result<PreLanded, GpuExecError> {
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
         let mut cur_mirror_epoch = self.effective_mirror_epoch();
-        let mirror_unchanged =
-            cur_mirror_epoch != 0 && cur_mirror_epoch == self.last_pre_land_mirror_epoch;
         let mut cache_base_valid = !is_verify
             && cur_mirror_epoch != 0
             && self.mirror.surfaces(snapshots).are_current()
             && self.listed.topology == self.last_pre_land_topology_epoch
             && self.listed.land == self.last_pre_land_land_epoch;
+        let budget = CacheBudget::surfaces_from_device_local(
+            self.device_local_bytes.load(Ordering::Acquire),
+        );
+        let high_count = RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64);
+        let live_under_budget = if self.mirror.surfaces(snapshots).are_current() {
+            self.mirror.len() < high_count && self.mirror.total_bytes() < budget.expected
+        } else {
+            self.pre_land_under_budget
+        };
         if cache_base_valid
-            && self.pre_land_under_budget
+            && live_under_budget
             && target_keys.iter().all(|next| {
                 self.pre_land_clean_keys
                     .get(next.key)
-                    .is_some_and(|&(seen, bounds)| {
-                        mirror_unchanged || !self.mirror.changes().any_since(seen, bounds)
-                    })
+                    .is_some_and(|&(seen, bounds)| !self.mirror.changes().any_since(seen, bounds))
             })
         {
             return Ok(PreLanded::default());
@@ -107,9 +112,7 @@ impl ImageStage {
                 && self
                     .pre_land_clean_keys
                     .get(key)
-                    .is_some_and(|&(seen, bounds)| {
-                        mirror_unchanged || !self.mirror.changes().any_since(seen, bounds)
-                    })
+                    .is_some_and(|&(seen, bounds)| !self.mirror.changes().any_since(seen, bounds))
             {
                 continue;
             }
@@ -157,10 +160,18 @@ impl ImageStage {
                     HandedOver::Done => {
                         superseded_image_ids.truncate(superseded_by_others);
                         handed_over = handed_over.saturating_add(1);
-                        // What is known of the next targets was true before these images.
-                        cur_mirror_epoch = 0;
-                        cache_base_valid = false;
+                        // Earlier keys in `clean_now` were checked before this hand-over.
+                        clean_now.clear();
                         *snapshots = self.mirror.list();
+                        // `try_hand_over` recorded all touched physical ranges in
+                        // `self.mirror.changes()`, so keep `pre_land_clean_keys` warm and force
+                        // per-key `any_since` checks instead of wiping the whole table.
+                        cur_mirror_epoch = self.effective_mirror_epoch();
+                        cache_base_valid = !is_verify
+                            && cur_mirror_epoch != 0
+                            && self.mirror.surfaces(snapshots).are_current()
+                            && self.listed.topology == self.last_pre_land_topology_epoch
+                            && self.listed.land == self.last_pre_land_land_epoch;
                     }
                     HandedOver::Refused(why) => {
                         let land_handle = &self.cached_land_handle;
@@ -184,10 +195,6 @@ impl ImageStage {
                 .map(|s| u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX))
                 .sum()
         };
-        let budget = CacheBudget::surfaces_from_device_local(
-            self.device_local_bytes.load(Ordering::Acquire),
-        );
-        let high_count = RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64);
         let low_count = (high_count / 4).saturating_mul(3);
         if rem_count >= high_count || rem_bytes >= budget.expected {
             let mut candidates: Vec<&ResidentSurfaceSnapshot> = snapshots
@@ -373,11 +380,19 @@ impl ImageStage {
         self.listed.mirror = self.listed.mirror.wrapping_add(1);
         self.last_pre_land_mirror_epoch = 0;
         if topology_changed {
+            let old_topology = self.listed.topology;
             self.topology_epoch.fetch_add(1, Ordering::Release);
             self.listed.topology = self.listed.topology.wrapping_add(1);
-            self.last_pre_land_topology_epoch = 0;
-            self.pre_land_under_budget = false;
-            self.pre_land_clean_keys.clear();
+            // `self.mirror.update_with_trims` recorded every added, removed, and trimmed surface's
+            // physical ranges in `self.mirror.changes()`, so preserve `pre_land_clean_keys` and
+            // advance `last_pre_land_topology_epoch` when it was already current.
+            if self.last_pre_land_topology_epoch == old_topology && old_topology != 0 {
+                self.last_pre_land_topology_epoch = self.listed.topology;
+            } else {
+                self.last_pre_land_topology_epoch = 0;
+                self.pre_land_under_budget = false;
+                self.pre_land_clean_keys.clear();
+            }
         }
         if added_new_color_surface {
             self.has_optimistic_snapshots = true;

@@ -1168,7 +1168,7 @@ impl VkMaxwell3dLandHandle {
         &self,
         phys_ranges: &[(u64, u64)],
     ) -> Result<crate::maxwell_3d::ForgottenLeftovers, GpuExecError> {
-        if !self.forgets_leftovers || !self.dirty_surfaces.overlaps(phys_ranges) {
+        if !self.forgets_leftovers || !self.dirty_surfaces.overlaps_leftovers(phys_ranges) {
             return Ok(crate::maxwell_3d::ForgottenLeftovers::default());
         }
         self.pending_async.flush_with_shared_tx(&self.worker_tx)?;

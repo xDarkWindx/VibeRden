@@ -2411,7 +2411,7 @@ impl DirtySsboIndex {
         phys_ranges: &[(u64, u64)],
         exact: bool,
     ) -> u64 {
-        if phys_ranges.is_empty() || self.count() == 0 {
+        if !self.may_overlap_phys(phys_ranges) {
             return 0;
         }
         let guard = self.records();

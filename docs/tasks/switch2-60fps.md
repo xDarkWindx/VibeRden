@@ -6,7 +6,7 @@ where a page fault is the only notice of an access. `git rm` this file when both
 
 Ocarina's scene: saved world, standing still. Machine: Ryzen 7 5800X3D + RX 9070 XT, Windows 11. Policies:
 `gpu_threading=split,cpu_threading=multicore,image_alias=gpu,gpu_front_back=on,fastmem_fault_site=by-cause,gpu_data_image=on`, and `list_indirect=on` in every number up to 2026-12-27.
-Best set now, on top of those: `ungated_inline_writes=on,list_indirect=on,image_to_buffer=forget,gpu_pointer_read=known,heap_texture_read=known`,
+Since 2026-12-28 a plain start has all of that and the relaxed ones too (`FAST_PRESET`), which is what every later number is taken with,
 `--vsync immediate --speed-limit 1000 --audio off`, stats medium, no LTO. Scratch tooling, builds and logs (outside git):
 `E:\Temp\oot-60fps\cl\` (`build.ps1` under `pwsh`, `run.py`, `sample.py`, `gprof.py`, `adlmon.py`, `gpuutil.ps1`).
 
@@ -40,6 +40,11 @@ leaves out only `Texture Pool x2` by default; `VR_BENCH_DISABLE_MODS="Max Resolu
 | + a full clear drops the buffer bytes under it (`244d8a50`) | as Vibeden | 24.25 / 23.76 | 40.6 / 41.3 ms | | 16.4 / 16.2 FPS |
 | + the window outlives the old image over it (`4e49347b`; its base in the same session: 23.84 / 24.12) | as Vibeden | 24.17 / 24.19 | 40.7 / 40.7 ms | | 16.6 / 17.2 FPS |
 | all of it, as pushed (`d7f25008`; the build before the last review fixes in the same session: 23.78) | as Vibeden | 23.87 / 23.72 | 41.6 / 42.1 ms | 47.8 / 47.9 ms | 16.5 / 16.8 FPS |
+| the fast set before the constants looked up ahead (`b4fe8f50` with its review fixes) | as Vibeden | 23.4 / 23.4 | | | |
+| + `constants_ahead` (`ce43b6e5`) | as Vibeden | 24.8 / 24.7 | | | |
+| the review fixes and the video memory work after it (`b177b071`) | as Vibeden | 25.33 / 25.52 | | | |
+| + surfaces trimmed in place (`d727fb4f`), on the virtual display like the next row | as Vibeden | 26.49 / 26.39 | 37.5 / 37.6 ms | 42.9 / 43.0 ms | 17.9 / 18.3 FPS |
+| + pages left closed (`654da080`, finding 8; two pairs with the row above) | as Vibeden | 27.04 / 26.75 | 36.7 / 36.9 ms | 42.1 / 43.5 ms | 18.3 / 16.9 FPS |
 | Vibeden, same machine, stats medium | its own | 59.8 capped, 59.4 uncapped | | | |
 
 **A buffer of the scene was never written.** A dispatch writes, and the next one reads, a buffer at `0x8102fef000` that the
@@ -112,6 +117,15 @@ and the next one is normal. The GPU threads do their usual work per frame (back 
 frame instead of ~27, so the game waits for its own CPU. Not investigated. Such a run is no measurement.
 
 60 FPS needs every stage under 16.6 ms per frame and no wait for the GPU inside the frame.
+
+**A run could freeze for good (since `9edbb2c5`).** The landing that a write of the Data stage asked for waited for an operation of
+the Image stage that the Data stage still held back in its own batch. Seen once in ~100 runs, by the stacks of the frozen process:
+Data in `wait_images_for_dirty_ssbos`, Image idle on an empty queue. Whoever lands now sends first what its thread holds back
+(architecture §5.4, rule 1). The stop with `readback_eager=off` (below) may have been the same one: not checked.
+
+**The first seconds after the loading screen** are guest code and shaders, not the scene: both are now kept between runs (`92c2426b`,
+`eaf88150`). From the first frame of the world, 10 FPS come after ~4.5 s and 20 FPS after ~11 s. In between the guest cores wait 17-24% of
+the time for the lock of the kernel, which is held while a submit waits for its queue or for the card to drain. Not fixed.
 
 ## Frame model (Max Resolution on; `VIBERDEN_FRAME_TRACE=105:800`, read with `tools/frame-trace/frame_trace.py`)
 
@@ -197,7 +211,7 @@ speed, and VibeRden's frame costs the GPU about twice Vibeden's. GPU timestamps 
 | --- | --- | --- |
 | render passes | 211 (2120 of the draws at 2560x1440: 4.5 ms) | 6.2 |
 | compute dispatches | 150 (one of the game's, grid 64x36: 2.0 ms) | 4.2 |
-| image hand-overs | 56, converting 740 MB of image -> bytes -> image | 2.9 |
+| image hand-overs (before `d727fb4f`) | 56, converting 740 MB of image -> bytes -> image | 2.9 |
 | between the spans (barriers, copies) | spread thin, no single item over 0.7 | 3.3 |
 
 Passes end mostly for a submit (83 per frame, 3.7 draws each), a list slot (38), SSBO patch copies (35) and a change of
@@ -284,13 +298,10 @@ waits per frame for ~140 dispatches, against 1.8 ms there (weaker PC). The lengt
    instrumented run); letting DMA block only the bytes that it writes changed nothing. Taking the scheduler back while only
    `CpuMemorySync` is queued broke the scene twice with `gpu_coherence_fault_write_readback`, as did never parking:
    no ceiling was measured, and why that error appears is open.
-8. **Pages closed and opened again every frame for data that the CPU never reads.** The GPU's write takes the page from the
-   guest (2.2 ms per frame on the Data stage, under the gate) and the landing gives it back. Idea, not built: the landing
-   leaves the page closed and the first CPU access opens it. Being closed for longer is always safe. Verified in
-   `read_bytes_internal`: a slow read of such a page gives the right bytes but never opens it, so today each later access
-   would stay slow. The opening has to be one function, called by the slow path and by the fault handler (native code has
-   only the fault), and decided per host page (16 KiB on Android). RAM gets its bytes as before, so save states see no
-   difference.
+8. **Pages closed and opened again every frame for data that the CPU never reads: done**, architecture §7.2. The page stays closed after
+   the landing and the first access of the CPU opens it. In one run 3.3 M pages were left closed and the CPU opened 0.31 M: +0.36 and +0.55 FPS. Open: the reads
+   that go through the gate rose from 0.70 M to 2.0 M per run, three times what the opened pages explain. Suspect, not measured: a site that
+   meets a closed page is compiled again without fastmem (`fastmem_fault_site=by-cause`), and there is no way back for it.
 
 ## What Vibeden skips by policy, and what of it fits here
 
@@ -298,7 +309,7 @@ Read in its source at `e6822ae5` (`core/policy_registry.h`, 1381 lines, and the 
 
 | Vibeden | What it does not do | Here |
 | --- | --- | --- |
-| no copy between images of different shapes on one memory (`texture_cache.h:3805` only links them) | the 56 hand-overs and 740 MB per frame | **the largest one left.** Dropping the leftovers alone was a dead end (13.5 FPS, `docs/status.md`): the old image died with them. To try: the old image stays whole and goes on owing its bytes, and the new one takes nothing when a clear covers it |
+| no copy between images of different shapes on one memory (`texture_cache.h:3805` only links them) | the 56 hand-overs and 740 MB per frame | two thirds of them copy nothing since `d727fb4f` (`in_place_trims`, architecture §7.4.3); **the rest is still the largest one left.** Dropping the leftovers alone was a dead end (13.5 FPS, `docs/status.md`): the old image died with them. To try: the old image stays whole and goes on owing its bytes, and the new one takes nothing when a clear covers it |
 | `contained_images=discard`, `superseded_targets=sweep` | bringing back a target that a cleared one covers, or that was replaced and unused for 60 frames | goes with the line above; `image_to_buffer=forget` is this for one case |
 | `gpu_written_lists=indirect` | waiting for the commands that the card writes | `list_indirect` |
 | `native_read_back=trap-early` | copies at fences: a page comes back when the guest reads it, early if it read it before | `readback_eager=history` |
@@ -362,8 +373,11 @@ keeps no core of the guest waiting in a call, and measured nothing to +0.2 FPS. 
    (`patches/tempexp-longer-owner-change.patch`) took the holds from 2.84 to 7.15 ms and the median frame from 50.5 to
    54.2 ms (18.41 / 18.39 against 19.69 / 19.75 FPS), 0.87 ms of frame per ms held. One pass in place of two would win
    about half of it (H), so the constants (item 4) come first.
-3. Finding 8, the pages opened on the first access.
-4. Constants: the writes are done (finding 4). Left: what a draw reads again although nothing wrote it. Vibeden skips a binding that is already resolved
+3. Waits of the Data stage for the Image stage. The render condition no longer waits for a release in flight, whose value is known when
+   it is sent: 12.2 waits per frame became 6.2, and 2.6 ms became 1.5, with the FPS as before (24.8 / 25.4 against 25.1 / 24.9). Left: I2M
+   uploads and the windows of dispatches. Keeping exact ranges of what images write instead of whole pages gave nothing
+   (`exp/exact-image-writes`).
+4. Constants: the writes are done (finding 4) and most reads come from the Front. Left: what a draw reads again although nothing wrote it. Vibeden skips a binding that is already resolved
    (`buffer_cache.h` `UpdateUniformBuffers`) and copies an inline write straight to its pool.
 5. Report pages (`prepare_zpass_report`).
 6. Draws that skip what is kept of a prepared draw. `prepare_draw_with_state_epoch` leaves out both `draw_preambles` and
@@ -373,20 +387,25 @@ keeps no core of the guest waiting in a call, and measured nothing to +0.2 FPS. 
    them by kind first. A kept entry for a mesh draw also has to check its primitive header, which is in guest memory.
    In the same trace: `CounterReport` 3.8 ms, more than half of it in the slowest 5%, and `ComputeMethod/reg_written` 2.6 ms.
 
-Where the Data stage's frame goes (trace of `b8abd169`, 55 ms frames): idle 7.9 ms, of which 5.2 with the `Front` idle too,
+**Data stage now** (25 s sample of `b177b071`'s parent set, 77% of a core, % of samples): draws 30.4 (buffers 7.7, constants 6.7, geometry
+3.1, texture handles 2.1), dispatches 20.0 (windows of buffers 11.1, records of what they write 6.6, half of it page protection and the gate),
+reports 9.2 (their pages 5.6: page protection 2.0, the gate 2.4), inline constants 5.3, uploads 2.1, idle 16.6. The jump tables and
+hashes of compute programs do not show (under 0.7). The frame is ~40 ms and this stage ~28; 1 ms of it is worth ~0.8 ms of frame.
+**A sum of small steps does not reach 16.6 ms**: with every wait gone it is still ~23. What is left is to prepare draws beside this
+thread, as the constants are: the Front has room, and a guess that is checked costs only the check. Buffers that the card writes are the
+hard part, because a guess about them cannot be checked against memory. No design yet.
+
+Where the Data stage's frame went before all this (trace of `b8abd169`, 55 ms frames): idle 7.9 ms, of which 5.2 with the `Front` idle too,
 because the guest has handed nothing over yet; waits inside operations ~11 ms (gate 4.7, the surface landing 3.6, the pointer
 1.8, the Image stage 1.2); work ~35 ms. With every wait gone the work alone is still twice the 16.6 ms of 60 FPS. Of
 20 336 compute methods per frame, 2.5 take 7.1 ms, nearly all of it those waits; 19 993 take under 1 us each, 1.5 ms in all.
 
-- **Video memory: about twice what Vibeden uses in the same scene** (reported by the user on 2026-12-28, read in the Task
-  Manager on both, so it is not our overlay; not measured by us yet). To do: write the device-local use to `[Stop]`, split it
-  by owner (images that stay on the card, their CPU copies, buffer windows, staging, descriptor heap) and compare each with
-  what Vibeden keeps for the same thing. `[Stop] shader_cache:` has the total since `92c2426b` (`vram_mib`).
-  **A limit to play as a card of 6 or 8 GB** (asked for by the user): Vibeden has `EDEN_SIMULATE_VRAM_MIB`
-  (`vulkan_device.cpp`), which cuts the size of the card, the budget that the system reports and what the allocator may take.
-  Here: an option of the run and a row in the settings that go into `sum_device_local_vram_bytes` and
-  `sum_device_local_vram_budget` (`context.rs`), from which `cache_budget.rs` takes the limit of each cache, and an
-  allocation beyond it that fails as on the small card. The log says that the limit is on.
+- **Video memory was about twice what Vibeden uses in the same scene** (reported by the user on 2026-12-28, read in the Task
+  Manager on both). `[Stop] shader_cache:` tells who holds it. 10.6 GB became 8.4 GB by giving no image to passes without a color or
+  a depth. Left, in MiB: textures 4200, images that wait to be used again 1171, surfaces 670, buffers 359, copies 293, room in the blocks
+  228. Next: the images that wait. `textures_worker_safety_from_device_local` has a fixed margin of 1 GiB, which may sweep on small cards.
+  **A smaller card can be played** with `--policy vram_limit=8gb` (tools.md): one run each, 8 GB gives 25.4 FPS with nothing refused
+  (7418 allocations refused before), 6 GB gives 20.5 FPS with 8063 refused.
 
 ## Not re-verified this round (from the earlier handoff)
 

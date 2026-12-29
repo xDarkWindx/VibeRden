@@ -4,8 +4,8 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-28 · `dev`: `cargo xtask check` GREEN no Windows com a RX 9070 XT em `d7f25008`: `3843` testes em
-`65` suítes, com tela virtual ParsecVDD. Ainda não rodaram neste lote: a porta NVIDIA e a biblioteca de Switch 1 inteira.
+Atualizado: 2026-12-29 · `dev`: `cargo xtask check` GREEN no Windows com a RX 9070 XT em `654da080`: `3947` testes em
+`65` suítes. Ainda não rodaram neste lote: a porta NVIDIA e a biblioteca de Switch 1 inteira.
 A campanha de desempenho do Switch 2 e os experimentos dela estão todos na `dev`; o que cada um ainda deve está em
 [tasks/switch2-60fps.md](tasks/switch2-60fps.md).
 
@@ -54,29 +54,22 @@ segundo); imagem recusada pelo casador de *storage* quando outra superfície suj
 compute espera o worker; textura do banco com só parte dos níveis desenhados mostra zero no resto; trava do kernel segurada
 por até `2,8 ms` em `nvhost-nvdec`/`nvhost-vic`.
 
-**Fila de desempenho do Switch 2** (mundo salvo do Ocarina, 5800X3D + RX 9070 XT, com os mesmos mods do Vibeden, isto é,
-`Max Resolution` ligado: quadro de `48–50 ms`. O traço de quadro (`docs/tools.md` §8.6) mostra o `Data` passando uma vez
-por `35 mil` operações: `40–42 ms` ocupado, `~6 ms` preso no pouso de imagem e `~3 ms` parado à espera do `Front`, que fica
-`17 ms` num dreno da fila inteira; o guest está adiantado e espera o pipeline. Com atraso conhecido por draw, `1 ms` no
-`Data` vale `1,0 ms` de quadro, no `worker` `0,73`, no `Image` `0,54` e no `Front` `0,1`; números e método em
-[tasks/switch2-60fps.md](tasks/switch2-60fps.md)):
+**Fila de desempenho do Switch 2** (mundo salvo do Ocarina, 5800X3D + RX 9070 XT, padrão do jogador, com os mesmos mods do Vibeden,
+isto é, `Max Resolution` ligado: `~27 FPS`, quadro de `~37 ms`). O quadro é a thread `Dados` (`~28 ms`, `1 ms` dela vale `~0,8 ms` de
+quadro) somada à parte do próprio jogo, que só começa o quadro seguinte depois do anterior. Cortar as esperas uma a uma não chega a
+60 FPS: sem nenhuma, `Dados` ainda teria `~23 ms`. Números, amostragem e método em [tasks/switch2-60fps.md](tasks/switch2-60fps.md).
 
-0. **O buffer de 1280x720 que ocupa a sobra de um alvo de profundidade** custava duas vezes por quadro, e as duas têm política
-   relaxada, com o modo exato no padrão: a sobra da imagem que ele ocupa (`image_to_buffer=forget`, `+0,9 FPS`) e uma posição do
-   heap *bindless* em cima dele que nenhum desenho mostra (`heap_texture_read=known`, `+0,9/+1,3 FPS`). Um clear cheio na mesma
-   memória ainda o trazia de volta antes de apagar tudo: agora larga esses bytes, sem política (`+0,9 FPS`). Sobra a espera pelo
-   `worker` para esquecer a imagem, `~1,5 ms` por quadro.
-
-1. Reuso da memória dos alvos de desenho: `56` passagens de imagem por quadro convertem `740 MB` na placa e deixam sobras
-   de `9,3` e `2,8 MB` que pousam de forma síncrona; a placa gasta `16,6 ms` por quadro a meio clock (`~1550 MHz`) contra
-   `~7,8` do Vibeden.
-
-2. Compute no `Data`: `8,7 ms` por quadro mais `4,9` de esperas, contra `1,8` do Vibeden; um pouso de imagem (`1,6–2,1 ms`) sempre que um
-   buffer ocupa memória que uma imagem ainda deve, e `register_written_ssbos` (`2,7 ms`).
-3. Trava de coerência e `VirtualProtect`: `4,1` e `1,6 ms` por quadro só no `Data`; os núcleos do guest tomam a trava
-   `1,2 M` de vezes por segundo (leituras pelo caminho lento) e a seguram `20%` do tempo.
-4. Cbufs por draw (`5,1 ms`) e `write_inline_cbuf_batch` (`2,7 ms` fora a trava); depois `worker` (`~16 ms` de CPU, draws
-   `11 ms`) e `Image` (`~16 ms`, draws `12,7 ms`).
+0. **Preparar draws fora da thread `Dados`**, como já se faz com as constantes (`constants_ahead`, `+1,3 FPS`). Falta o desenho para
+   buffers em que a placa escreve, que não se conferem pela RAM.
+1. Reuso da memória dos alvos de desenho: das `~53` passagens de imagem por quadro, dois terços já não copiam nada
+   (`in_place_trims`). Falta o terço que ainda converte, e medir de novo a placa, que gastava `16,6 ms` por quadro contra `~7,8` do
+   Vibeden antes disso.
+2. `Dados`, em % da amostragem: draws `30`, compute `20` (janelas de buffer `11`, registro do que ele escreve `7`), relatórios `9`,
+   constantes inline `5`, parado `17`. Proteção de página e trava de coerência aparecem nos três primeiros.
+3. Memória de vídeo: `10,6` → `8,4 GB` sem imagens de enchimento nos passes sem cor ou sem profundidade. Sobram `1,2 GB` de imagens à
+   espera de reuso.
+4. Depois do carregamento: `~11 s` até 20 FPS. Os núcleos do guest esperam a trava do kernel `17–24%` do tempo, segurada enquanto um
+   envio espera a fila ou a placa.
 5. `list_indirect` (listas de comandos escritas pela placa, architecture §5): os caules brancos eram um contador que o guest
    zerava e a placa não via, corrigido em `806626d7` (architecture §7.2). Sozinha é neutra; com `gpu_pointer_read=known` (o
    endereço de buffer lido por último vale enquanto a placa deve a tabela) rende `+1,3 FPS`. Falta uma rodada longa olhando

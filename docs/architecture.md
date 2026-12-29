@@ -1480,6 +1480,10 @@ jogos abaixo de 10 FPS.
     (`maxwell_3d_sink/hand_over.rs`): marcar as novas, ler da RAM o que elas não recebem das antigas, mandar o
     trabalho e só então liberar as antigas. Assim uma escrita da CPU no meio ou já está na RAM lida ou espera, e um
     erro deixa tudo com as antigas.
+  - *Imagem nova coberta inteira pelo que a cria* (limpeza ou cópia total): nada é copiado. Cada antiga fica onde está e
+    perde só as linhas que a nova cobriu (`owned_rows`, `try_trim_in_place`); a que perde todas sai. Marcar a nova e
+    cortar as antigas é uma chamada só, com a trava na mão uma vez. Uma imagem cortada (`is_partial`) não serve mais como
+    alvo nem como textura inteira: só responde pelas linhas que ainda tem. O resumo conta os cortes (`in_place_trims`).
   - *Textura lida:* recebe uma cópia convertida (`ConvertedLevel`), e a dona continua a mesma.
 - **Contadores do resumo.** `[Stop] image_landings:` diz quem pediu os bytes, que imagens estavam lá e, entre
   parênteses, por que não deu para ficar na placa;

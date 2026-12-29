@@ -461,6 +461,141 @@ struct Pending {
     before: Option<u64>,
 }
 
+/// Coalesced per-4 KiB-page shadow buffer for O(1) inline constant reads without walking the
+/// `PendingWrites` linked list.
+#[derive(Debug)]
+struct ShadowPage {
+    max_seq: u64,
+    unknown_gen: u64,
+    /// Highest `seq` written to each 64-byte cache line in this 4 KiB page.
+    line_max_seq: [u64; 64],
+    /// Region non-inline write epoch shared by all live pending writes in each 64-byte cache line,
+    /// or `u64::MAX` when writes in that line mixed epochs or had `None`.
+    line_writes: [u64; 64],
+    /// 4096-bit byte-validity bitmap (`valid_bits[b >> 6] & (1 << (b & 63))`).
+    valid_bits: [u64; 64],
+    data: [u8; 4096],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShadowQuery {
+    NoOverlap,
+    FullShadow,
+    PartialShadow,
+    Fallback,
+}
+
+impl ShadowPage {
+    fn new_zeroed() -> Box<Self> {
+        Box::new(Self {
+            max_seq: 0,
+            unknown_gen: 0,
+            line_max_seq: [0; 64],
+            line_writes: [u64::MAX; 64],
+            valid_bits: [0; 64],
+            data: [0; 4096],
+        })
+    }
+
+    #[inline]
+    fn word_mask(start_bit: usize, end_bit_incl: usize) -> u64 {
+        let width = end_bit_incl - start_bit + 1;
+        if width >= 64 {
+            u64::MAX
+        } else {
+            ((1_u64 << width) - 1) << start_bit
+        }
+    }
+
+    fn set_valid_range(&mut self, off: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = off.saturating_add(len).min(4096);
+        if off >= end {
+            return;
+        }
+        let first_w = off >> 6;
+        let last_w = (end - 1) >> 6;
+        let first_bit = off & 63;
+        let last_bit = (end - 1) & 63;
+        if first_w == last_w {
+            if let Some(w) = self.valid_bits.get_mut(first_w) {
+                *w |= Self::word_mask(first_bit, last_bit);
+            }
+            return;
+        }
+        if let Some(w) = self.valid_bits.get_mut(first_w) {
+            *w |= Self::word_mask(first_bit, 63);
+        }
+        for w_idx in (first_w + 1)..last_w {
+            if let Some(w) = self.valid_bits.get_mut(w_idx) {
+                *w = u64::MAX;
+            }
+        }
+        if let Some(w) = self.valid_bits.get_mut(last_w) {
+            *w |= Self::word_mask(0, last_bit);
+        }
+    }
+
+    fn overlay_matching_into(&self, dst: &mut [u8], off: usize, done: u64, writes: u64) {
+        if dst.is_empty() {
+            return;
+        }
+        let end = off.saturating_add(dst.len()).min(4096);
+        if off >= end {
+            return;
+        }
+        let first_w = off >> 6;
+        let last_w = (end - 1) >> 6;
+        let first_bit = off & 63;
+        let last_bit = (end - 1) & 63;
+        for w_idx in first_w..=last_w {
+            if self.line_max_seq.get(w_idx).copied().unwrap_or(0) <= done
+                || self.line_writes.get(w_idx).copied().unwrap_or(u64::MAX) != writes
+            {
+                continue;
+            }
+            let b0 = if w_idx == first_w { first_bit } else { 0 };
+            let b1 = if w_idx == last_w { last_bit } else { 63 };
+            let mask = Self::word_mask(b0, b1);
+            let mut bits = self.valid_bits.get(w_idx).copied().unwrap_or(0) & mask;
+            if bits == 0 {
+                continue;
+            }
+            if bits == mask {
+                let abs_start = (w_idx << 6) + b0;
+                let abs_end = (w_idx << 6) + b1 + 1;
+                let rel_start = abs_start - off;
+                let rel_end = abs_end - off;
+                if let (Some(d), Some(s)) = (
+                    dst.get_mut(rel_start..rel_end),
+                    self.data.get(abs_start..abs_end),
+                ) {
+                    d.copy_from_slice(s);
+                }
+                continue;
+            }
+            while bits != 0 {
+                let run_start = bits.trailing_zeros() as usize;
+                let shifted = bits >> run_start;
+                let run_len = (!shifted).trailing_zeros() as usize;
+                let abs_start = (w_idx << 6) + run_start;
+                let abs_end = abs_start + run_len;
+                let rel_start = abs_start - off;
+                let rel_end = abs_end - off;
+                if let (Some(d), Some(s)) = (
+                    dst.get_mut(rel_start..rel_end),
+                    self.data.get(abs_start..abs_end),
+                ) {
+                    d.copy_from_slice(s);
+                }
+                bits &= !Self::word_mask(run_start, run_start + run_len - 1);
+            }
+        }
+    }
+}
+
 /// Inline constants on their way to memory, in their order.
 #[derive(Debug, Default)]
 struct PendingWrites {
@@ -473,14 +608,34 @@ struct PendingWrites {
     last_of_page: FastMap<u64, u64>,
     /// 256-bit bloom filter over 4 KiB pages present in `last_of_page` for O(1) miss rejection.
     page_bloom: [u64; 4],
+    /// Coalesced per-page shadow buffers for O(1) read hits.
+    shadow_pages: FastMap<u64, Box<ShadowPage>>,
+    /// Recycled `ShadowPage` boxes (capped at `MAX_FREE_SHADOW_PAGES`).
+    free_shadow_pages: Vec<Box<ShadowPage>>,
     /// Until the data stage is there, nobody knows what is on the way.
     unknown_until: u64,
+    /// Bumped every time `unknown_until` advances so stale shadow pages reset cleanly.
+    unknown_gen: u64,
 }
 
 impl PendingWrites {
     /// Bytes that are done with before the rest moves up.
     const COMPACT_AT: usize = 1 << 20;
     const MAX_BYTES: usize = 32 << 20;
+    const MAX_FREE_SHADOW_PAGES: usize = 128;
+
+    #[inline]
+    fn mark_unknown(&mut self, seq: u64) {
+        self.unknown_until = self.unknown_until.max(seq);
+        self.unknown_gen = self.unknown_gen.wrapping_add(1);
+    }
+
+    #[inline]
+    fn recycle_shadow_page(&mut self, page: Box<ShadowPage>) {
+        if self.free_shadow_pages.len() < Self::MAX_FREE_SHADOW_PAGES {
+            self.free_shadow_pages.push(page);
+        }
+    }
 
     #[inline]
     fn bloom_mark(bloom: &mut [u64; 4], page: u64) {
@@ -522,6 +677,12 @@ impl PendingWrites {
             self.last_of_page.clear();
             self.page_bloom = [0; 4];
             self.bytes_from = end;
+            let free = &mut self.free_shadow_pages;
+            for (_, p) in self.shadow_pages.drain() {
+                if free.len() < Self::MAX_FREE_SHADOW_PAGES {
+                    free.push(p);
+                }
+            }
         } else if gone >= Self::COMPACT_AT && gone >= self.bytes.len() / 2 {
             drop(self.bytes.drain(..gone));
             self.bytes_from = keep_from;
@@ -532,12 +693,89 @@ impl PendingWrites {
                 Self::bloom_mark(&mut bloom, page);
             }
             self.page_bloom = bloom;
+            let dead: Vec<u64> = self
+                .shadow_pages
+                .iter()
+                .filter_map(|(&page, sp)| (sp.max_seq <= done).then_some(page))
+                .collect();
+            for page in dead {
+                if let Some(p) = self.shadow_pages.remove(&page) {
+                    self.recycle_shadow_page(p);
+                }
+            }
         }
     }
 
-    fn push(&mut self, seq: u64, phys: u64, bytes: &[u8], writes: Option<u64>) {
+    fn update_shadow(
+        &mut self,
+        seq: u64,
+        mut phys: u64,
+        mut bytes: &[u8],
+        writes: Option<u64>,
+        done: u64,
+    ) {
+        while !bytes.is_empty() {
+            let page = phys >> PAGE_SHIFT;
+            let off = usize::try_from(phys & ((1_u64 << PAGE_SHIFT) - 1)).unwrap_or(0);
+            let room = 4096_usize.saturating_sub(off);
+            let take = room.min(bytes.len());
+            let (part, more) = bytes.split_at(take);
+            let cur_unknown_gen = self.unknown_gen;
+            let recycled = if self.shadow_pages.contains_key(&page) {
+                None
+            } else {
+                Some(
+                    self.free_shadow_pages
+                        .pop()
+                        .unwrap_or_else(ShadowPage::new_zeroed),
+                )
+            };
+            let sp = self
+                .shadow_pages
+                .entry(page)
+                .or_insert_with(|| recycled.unwrap_or_else(ShadowPage::new_zeroed));
+            if sp.max_seq <= done || sp.unknown_gen != cur_unknown_gen {
+                sp.line_max_seq = [0; 64];
+                sp.line_writes = [u64::MAX; 64];
+                sp.valid_bits = [0; 64];
+                sp.unknown_gen = cur_unknown_gen;
+            }
+            let w_tag = writes.filter(|&w| w != u64::MAX).unwrap_or(u64::MAX);
+            let l0 = off >> 6;
+            let l1 = (off + take - 1) >> 6;
+            // Reset per-line valid bits BEFORE setting the newly written range so stale bytes from
+            // drained writes in the same line never survive into the new epoch.
+            for l in l0..=l1 {
+                let prev_seq = sp.line_max_seq.get(l).copied().unwrap_or(0);
+                if prev_seq <= done {
+                    if let Some(vb) = sp.valid_bits.get_mut(l) {
+                        *vb = 0;
+                    }
+                    if let Some(lw) = sp.line_writes.get_mut(l) {
+                        *lw = w_tag;
+                    }
+                } else if let Some(lw) = sp.line_writes.get_mut(l)
+                    && *lw != w_tag
+                {
+                    *lw = u64::MAX;
+                }
+                if let Some(slot) = sp.line_max_seq.get_mut(l) {
+                    *slot = seq;
+                }
+            }
+            sp.max_seq = seq;
+            if let Some(dst) = sp.data.get_mut(off..off + take) {
+                dst.copy_from_slice(part);
+            }
+            sp.set_valid_range(off, take);
+            phys = page.wrapping_add(1) << PAGE_SHIFT;
+            bytes = more;
+        }
+    }
+
+    fn push(&mut self, seq: u64, phys: u64, bytes: &[u8], writes: Option<u64>, done: u64) {
         if self.bytes.len().saturating_add(bytes.len()) > Self::MAX_BYTES {
-            self.unknown_until = seq;
+            self.mark_unknown(seq);
             return;
         }
         let number = self.first.wrapping_add(self.all.len() as u64);
@@ -554,9 +792,198 @@ impl PendingWrites {
             writes,
             before,
         });
+        self.update_shadow(seq, phys, bytes, writes, done);
+    }
+
+    fn try_shadow_query(&self, phys: u64, len: u64, done: u64, writes: u64) -> ShadowQuery {
+        if self.all.is_empty() || len == 0 {
+            return ShadowQuery::NoOverlap;
+        }
+        if self.unknown_until > done || writes == u64::MAX {
+            return ShadowQuery::Fallback;
+        }
+        let end = phys.saturating_add(len);
+        let p0 = phys >> PAGE_SHIFT;
+        let p1 = end.saturating_sub(1) >> PAGE_SHIFT;
+        if p0 == p1 && !self.bloom_may_contain(p0) {
+            return ShadowQuery::NoOverlap;
+        }
+        let mut any_live = false;
+        let mut all_full = true;
+        for page in p0..=p1 {
+            if !self.bloom_may_contain(page) {
+                all_full = false;
+                continue;
+            }
+            let Some(sp) = self.shadow_pages.get(&page) else {
+                all_full = false;
+                continue;
+            };
+            if sp.max_seq <= done {
+                all_full = false;
+                continue;
+            }
+            if sp.unknown_gen != self.unknown_gen {
+                return ShadowQuery::Fallback;
+            }
+            let page_base = page << PAGE_SHIFT;
+            let off = usize::try_from(phys.max(page_base).wrapping_sub(page_base)).unwrap_or(0);
+            let p_end = usize::try_from(
+                end.min(page_base.wrapping_add(4096))
+                    .wrapping_sub(page_base),
+            )
+            .unwrap_or(4096);
+            if off >= p_end {
+                all_full = false;
+                continue;
+            }
+            let l0 = off >> 6;
+            let l1 = (p_end - 1) >> 6;
+            for l in l0..=l1 {
+                if sp.line_max_seq.get(l).copied().unwrap_or(0) <= done {
+                    all_full = false;
+                    continue;
+                }
+                let b0 = if l == l0 { off & 63 } else { 0 };
+                let b1 = if l == l1 { (p_end - 1) & 63 } else { 63 };
+                let mask = ShadowPage::word_mask(b0, b1);
+                let bits = sp.valid_bits.get(l).copied().unwrap_or(0) & mask;
+                if bits == 0 {
+                    all_full = false;
+                    continue;
+                }
+                if sp.line_writes.get(l).copied().unwrap_or(u64::MAX) != writes {
+                    return ShadowQuery::Fallback;
+                }
+                any_live = true;
+                if bits != mask {
+                    all_full = false;
+                }
+            }
+        }
+        if !any_live {
+            ShadowQuery::NoOverlap
+        } else if all_full {
+            ShadowQuery::FullShadow
+        } else {
+            ShadowQuery::PartialShadow
+        }
+    }
+
+    fn copy_full_shadow_into(&self, phys: u64, now: &mut [u8]) -> bool {
+        let len = now.len() as u64;
+        if len == 0 {
+            return false;
+        }
+        let end = phys.saturating_add(len);
+        let p0 = phys >> PAGE_SHIFT;
+        let p1 = end.saturating_sub(1) >> PAGE_SHIFT;
+        let mut changed = false;
+        let mut cursor = 0_usize;
+        for page in p0..=p1 {
+            let page_base = page << PAGE_SHIFT;
+            let off = usize::try_from(phys.max(page_base).wrapping_sub(page_base)).unwrap_or(0);
+            let p_end = usize::try_from(
+                end.min(page_base.wrapping_add(4096))
+                    .wrapping_sub(page_base),
+            )
+            .unwrap_or(4096);
+            let take = p_end.saturating_sub(off);
+            if let Some(sp) = self.shadow_pages.get(&page)
+                && let (Some(dst), Some(src)) =
+                    (now.get_mut(cursor..cursor + take), sp.data.get(off..p_end))
+                && *dst != *src
+            {
+                dst.copy_from_slice(src);
+                changed = true;
+            }
+            cursor = cursor.saturating_add(take);
+        }
+        changed
+    }
+
+    fn overlay_partial_shadow_into(&self, phys: u64, done: u64, writes: u64, dst: &mut [u8]) {
+        let len = dst.len() as u64;
+        if len == 0 {
+            return;
+        }
+        let end = phys.saturating_add(len);
+        let p0 = phys >> PAGE_SHIFT;
+        let p1 = end.saturating_sub(1) >> PAGE_SHIFT;
+        let mut cursor = 0_usize;
+        for page in p0..=p1 {
+            let page_base = page << PAGE_SHIFT;
+            let off = usize::try_from(phys.max(page_base).wrapping_sub(page_base)).unwrap_or(0);
+            let p_end = usize::try_from(
+                end.min(page_base.wrapping_add(4096))
+                    .wrapping_sub(page_base),
+            )
+            .unwrap_or(4096);
+            let take = p_end.saturating_sub(off);
+            if let Some(sp) = self.shadow_pages.get(&page)
+                && sp.max_seq > done
+                && let Some(slice) = dst.get_mut(cursor..cursor + take)
+            {
+                sp.overlay_matching_into(slice, off, done, writes);
+            }
+            cursor = cursor.saturating_add(take);
+        }
+    }
+
+    /// Collects pending writes later than `done` overlapping `[phys, phys + len)` in order,
+    /// aborting immediately on unknown state or any overlapping write whose epoch differs from
+    /// `expected_writes`.
+    fn over_if_matching(
+        &self,
+        phys: u64,
+        len: u64,
+        done: u64,
+        expected_writes: u64,
+        out: &mut Vec<u64>,
+    ) -> bool {
+        out.clear();
+        if self.unknown_until > done {
+            return false;
+        }
+        if self.all.is_empty() || len == 0 {
+            return true;
+        }
+        let end = phys.saturating_add(len);
+        let p0 = phys >> PAGE_SHIFT;
+        let p1 = end.saturating_sub(1) >> PAGE_SHIFT;
+        if p0 == p1 && !self.bloom_may_contain(p0) {
+            return true;
+        }
+        for page in p0..=p1 {
+            if !self.bloom_may_contain(page) {
+                continue;
+            }
+            let mut next = self.last_of_page.get(&page).copied();
+            while let Some(number) = next
+                && let Some(write) = self.get(number)
+                && write.seq > done
+            {
+                if write.phys < end && phys < write.phys.saturating_add(u64::from(write.len)) {
+                    if write.writes != Some(expected_writes) {
+                        return false;
+                    }
+                    out.push(number);
+                }
+                next = write.before;
+            }
+        }
+        if out.len() > 1 {
+            if p0 == p1 {
+                out.reverse();
+            } else {
+                out.sort_unstable();
+            }
+        }
+        true
     }
 
     /// Numbers of those later than `done` in the memory `[phys, phys + len)`, in their order.
+    #[cfg(test)]
     fn over(&self, phys: u64, len: u64, done: u64, out: &mut Vec<u64>) {
         out.clear();
         if self.all.is_empty() || len == 0 {
@@ -841,7 +1268,8 @@ impl TrackerState {
         shared: &ConstantsShared,
         memory: &mut impl ConstantsMemory,
     ) {
-        self.pending.drop_done(shared.done.load(Ordering::Acquire));
+        let done = shared.done.load(Ordering::Acquire);
+        self.pending.drop_done(done);
         for &(va, at, len) in &batch.runs {
             let Some(bytes) = at
                 .checked_add(len)
@@ -852,7 +1280,7 @@ impl TrackerState {
             };
             let Some(phys) = memory.constants_at(va, bytes.len() as u64) else {
                 // It lands in several places, or nowhere.
-                self.pending.unknown_until = seq;
+                self.pending.mark_unknown(seq);
                 self.submit = self.submit.wrapping_add(1);
                 continue;
             };
@@ -874,7 +1302,7 @@ impl TrackerState {
                     }
                 }
                 self.pending
-                    .push(seq, phys, part, memory.writes_around(phys));
+                    .push(seq, phys, part, memory.writes_around(phys), done);
                 phys = page_end;
                 rest = more;
             }
@@ -1137,36 +1565,82 @@ impl TrackerState {
             return None;
         }
         let mut done = *cached_done.get_or_insert_with(|| shared.done.load(Ordering::Acquire));
-        self.pending.over(phys, len, done, &mut self.scratch_writes);
-        // Another write since the front saw them came before or after them, and only the data stage
-        // knows which.
-        let mut is_in_order = self.pending.unknown_until <= done
-            && self.scratch_writes.iter().all(|&n| {
-                self.pending
-                    .get(n)
-                    .is_some_and(|w| w.writes == Some(writes))
-            });
-        if !is_in_order {
+        let mut q = self.pending.try_shadow_query(phys, len, done, writes);
+        if q == ShadowQuery::Fallback {
             let fresh_done = shared.done.load(Ordering::Acquire);
             if fresh_done != done {
                 done = fresh_done;
                 *cached_done = Some(done);
-                self.pending.over(phys, len, done, &mut self.scratch_writes);
-                is_in_order = self.pending.unknown_until <= done
-                    && self.scratch_writes.iter().all(|&n| {
-                        self.pending
-                            .get(n)
-                            .is_some_and(|w| w.writes == Some(writes))
-                    });
+                q = self.pending.try_shadow_query(phys, len, done, writes);
             }
         }
-        if !is_in_order {
+        let read = usize::try_from(copy.key.read).ok()?.min(copy.now.len());
+        let now = copy.now.get_mut(..read)?;
+        match q {
+            ShadowQuery::NoOverlap => {
+                if let Some(changed) = memory.read_constants_if_changed(phys, now) {
+                    self.front_counters.read = self.front_counters.read.saturating_add(1);
+                    if changed {
+                        copy.changed = true;
+                    }
+                    copy.submit = self.submit;
+                    copy.writes = writes;
+                    return Some(());
+                }
+                self.scratch.resize(read, 0);
+                if !memory.read_constants(phys, &mut self.scratch) {
+                    self.front_counters.not_in_one_piece =
+                        self.front_counters.not_in_one_piece.saturating_add(1);
+                    return None;
+                }
+                self.front_counters.read = self.front_counters.read.saturating_add(1);
+                if *now != *self.scratch {
+                    now.copy_from_slice(&self.scratch);
+                    copy.changed = true;
+                }
+                copy.submit = self.submit;
+                copy.writes = writes;
+                return Some(());
+            }
+            ShadowQuery::FullShadow => {
+                self.front_counters.read = self.front_counters.read.saturating_add(1);
+                if self.pending.copy_full_shadow_into(phys, now) {
+                    copy.changed = true;
+                }
+                copy.submit = self.submit;
+                copy.writes = writes;
+                return Some(());
+            }
+            ShadowQuery::PartialShadow => {
+                self.scratch.resize(read, 0);
+                if !memory.read_constants(phys, &mut self.scratch) {
+                    self.front_counters.not_in_one_piece =
+                        self.front_counters.not_in_one_piece.saturating_add(1);
+                    return None;
+                }
+                self.pending
+                    .overlay_partial_shadow_into(phys, done, writes, &mut self.scratch);
+                self.front_counters.read = self.front_counters.read.saturating_add(1);
+                if *now != *self.scratch {
+                    now.copy_from_slice(&self.scratch);
+                    copy.changed = true;
+                }
+                copy.submit = self.submit;
+                copy.writes = writes;
+                return Some(());
+            }
+            ShadowQuery::Fallback => {}
+        }
+        // Another write since the front saw them came before or after them, and only the data stage
+        // knows which.
+        if !self
+            .pending
+            .over_if_matching(phys, len, done, writes, &mut self.scratch_writes)
+        {
             self.front_counters.order_unknown =
                 self.front_counters.order_unknown.saturating_add(1);
             return None;
         }
-        let read = usize::try_from(copy.key.read).ok()?.min(copy.now.len());
-        let now = copy.now.get_mut(..read)?;
         if self.scratch_writes.is_empty()
             && let Some(changed) = memory.read_constants_if_changed(phys, now)
         {
@@ -1581,7 +2055,7 @@ mod tests {
         let bytes = vec![1; 0x1000];
         let last = 2 * (PendingWrites::COMPACT_AT / bytes.len()) as u64;
         for seq in 1..=last {
-            writes.push(seq, seq << PAGE_SHIFT, &bytes, None);
+            writes.push(seq, seq << PAGE_SHIFT, &bytes, None, 0);
         }
         let mut found = Vec::new();
         writes.drop_done(last - 1);
@@ -1590,7 +2064,7 @@ mod tests {
         let write = *writes.get(found[0]).unwrap();
         assert_eq!((found.len(), write.seq), (1, last));
         assert_eq!(writes.bytes_of(&write).unwrap(), bytes);
-        writes.push(last + 1, last << PAGE_SHIFT, &[2; 4], None);
+        writes.push(last + 1, last << PAGE_SHIFT, &[2; 4], None, 0);
         writes.over(last << PAGE_SHIFT, 4, 0, &mut found);
         assert_eq!(found.len(), 2, "in their order");
         assert!(found[0] < found[1]);
@@ -1599,8 +2073,8 @@ mod tests {
 
         // More than it keeps: nobody knows until the data stage is there.
         let many = vec![0; PendingWrites::MAX_BYTES];
-        writes.push(last + 2, 0, &many, None);
-        writes.push(last + 3, 0, &[1], None);
+        writes.push(last + 2, 0, &many, None, 0);
+        writes.push(last + 3, 0, &[1], None, 0);
         assert_eq!(writes.unknown_until, last + 3);
     }
 }

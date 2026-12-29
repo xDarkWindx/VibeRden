@@ -2436,6 +2436,7 @@ struct SharedBackRecycle {
     draw_states: Vec<Box<Maxwell3dDrawState>>,
     draw_deltas: Vec<Box<BackDrawDelta>>,
     cbuf_batches: Vec<Box<InlineCbufBatch>>,
+    constants_ahead: Vec<Box<viberden_gpu_core::maxwell::ConstantsAhead>>,
 }
 
 impl SharedBackRecycle {
@@ -2443,12 +2444,14 @@ impl SharedBackRecycle {
     const MAX_DRAW_STATES: usize = 512;
     const MAX_DRAW_DELTAS: usize = 1024;
     const MAX_CBUF_BATCHES: usize = 1024;
+    const MAX_CONSTANTS_AHEAD: usize = 512;
 
     fn drain_from_executor(&mut self, back_exec: &mut MaxwellBackExecutor) {
         back_exec.drain_recycled_into(
             &mut self.draw_states,
             &mut self.draw_deltas,
             &mut self.cbuf_batches,
+            &mut self.constants_ahead,
         );
         if self.draw_states.len() > Self::MAX_DRAW_STATES {
             self.draw_states.truncate(Self::MAX_DRAW_STATES);
@@ -2458,6 +2461,9 @@ impl SharedBackRecycle {
         }
         if self.cbuf_batches.len() > Self::MAX_CBUF_BATCHES {
             self.cbuf_batches.truncate(Self::MAX_CBUF_BATCHES);
+        }
+        if self.constants_ahead.len() > Self::MAX_CONSTANTS_AHEAD {
+            self.constants_ahead.truncate(Self::MAX_CONSTANTS_AHEAD);
         }
     }
 
@@ -8563,10 +8569,20 @@ impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
         };
         let p0 = phys >> 12;
         let p1 = phys.saturating_add(len.saturating_sub(1)) >> 12;
+        let host = guard.host();
+        if p0 == p1 {
+            let Some(st) = host.physical_page_stamp(p0) else {
+                return 0;
+            };
+            if (st & viberden_memory_model::PAGE_STAMP_GPU_DIRTY_BIT) != 0 {
+                return 0;
+            }
+            out[0] = st;
+            return 1;
+        }
         if p1 > p0.saturating_add(3) {
             return 0;
         }
-        let host = guard.host();
         let count = usize::try_from(p1.saturating_sub(p0).saturating_add(1)).unwrap_or(0);
         for (i, dst) in out.iter_mut().take(count).enumerate() {
             let Some(st) = host.physical_page_stamp(p0.saturating_add(i as u64)) else {
@@ -8586,6 +8602,9 @@ impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
         };
         let host = guard.host();
         let p0 = phys >> 12;
+        if let &[exp] = stamps {
+            return host.physical_page_stamp(p0) == Some(exp);
+        }
         stamps
             .iter()
             .enumerate()
@@ -8829,6 +8848,7 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                 &mut g.draw_states,
                 &mut g.draw_deltas,
                 &mut g.cbuf_batches,
+                &mut g.constants_ahead,
             );
         }
     }

@@ -1410,6 +1410,7 @@ impl TrackerState {
                 self.front_counters.needs_unknown.saturating_add(1);
             return;
         };
+        ahead.found.reserve(needs.windows.len());
         let mut copies = std::mem::take(&mut draw.copies);
         copies.resize(needs.windows.len(), u32::MAX);
         // Hoist bound `(va, size)` pairs onto the stack for the common `<= 16` window case so the
@@ -1485,7 +1486,7 @@ impl TrackerState {
                 None => self.add(key, mapping, memory)?,
             };
         }
-        let copy = self.copies.get(*at as usize)?;
+        let copy = self.copies.get_mut(*at as usize)?;
         let is_as_it_was = if copy.submit == self.submit && copy.mapping == mapping {
             let reg = copy.phys >> PART_SHIFT;
             let writes_now = if last_region.0 == reg {
@@ -1499,9 +1500,18 @@ impl TrackerState {
                 true
             } else if copy.page_stamp_count > 0 {
                 let count = usize::from(copy.page_stamp_count).min(copy.page_stamps.len());
-                copy.page_stamps
+                let matched = copy
+                    .page_stamps
                     .get(..count)
-                    .is_some_and(|stamps| memory.page_stamps_match(copy.phys, stamps))
+                    .is_some_and(|stamps| memory.page_stamps_match(copy.phys, stamps));
+                if matched && let Some(w) = writes_now {
+                    // `writes_now` was loaded before `page_stamps_match`, and `HostMemory` updates
+                    // `page_stamp_mirror` before `non_inline_region_write_epochs`: refreshing
+                    // `copy.writes` turns subsequent draws on both `gpu-front` and `gpu-back`
+                    // into O(1) region-epoch hits.
+                    copy.writes = w;
+                }
+                matched
             } else {
                 false
             }

@@ -3244,11 +3244,14 @@ impl MaxwellFrontExecutor {
                         })?;
                     }
                 }
-                Front3dOp::DrawBase(base) => {
+                Front3dOp::DrawBase(mut base) => {
                     self.last_op_tag = match base.kind {
                         BackDrawKind::Arrays { .. } => "3d_draw_arrays",
                         BackDrawKind::Indexed { .. } => "3d_draw_indexed",
                     };
+                    if base.ahead.is_none() {
+                        base.ahead = sink.take_recycled_constants_ahead();
+                    }
                     let _ = sink.push_op(BackOp::DrawBase(base))?;
                     if !self.maxwell_3d.has_recycled_draw_state()
                         && let Some(recycled) = sink.take_recycled_draw_state()
@@ -4494,6 +4497,11 @@ pub struct MaxwellBackExecutor {
         reason = "recycled inline cbuf batches keep allocated Vec capacities across draws"
     )]
     free_cbuf_batches: Vec<Box<InlineCbufBatch>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "recycled ConstantsAhead boxes keep found Vec capacities intact across DrawBases"
+    )]
+    free_constants_ahead: Vec<Box<super::ConstantsAhead>>,
 }
 
 impl MaxwellBackExecutor {
@@ -4524,6 +4532,7 @@ impl MaxwellBackExecutor {
             free_draw_states: Vec::new(),
             free_draw_deltas: Vec::new(),
             free_cbuf_batches: Vec::new(),
+            free_constants_ahead: Vec::new(),
         })
     }
 
@@ -4634,13 +4643,23 @@ impl MaxwellBackExecutor {
         self.free_cbuf_batches.pop()
     }
 
-    /// Moves all recycled draw-state, draw-delta, and inline-cbuf-batch boxes into caller-owned
-    /// shared pools in bulk without per-item channel sends.
+    /// Pops a cleared recycled [`ConstantsAhead`] allocation for return to `GPUFront`.
+    pub fn take_recycled_constants_ahead(&mut self) -> Option<Box<super::ConstantsAhead>> {
+        self.free_constants_ahead.pop()
+    }
+
+    /// Moves all recycled draw-state, draw-delta, inline-cbuf-batch, and constants-ahead boxes
+    /// into caller-owned shared pools in bulk without per-item channel sends.
+    #[expect(
+        clippy::vec_box,
+        reason = "recycled boxes keep inner Vec/Box capacities intact across threads"
+    )]
     pub fn drain_recycled_into(
         &mut self,
         draw_states: &mut Vec<Box<Maxwell3dDrawState>>,
         draw_deltas: &mut Vec<Box<BackDrawDelta>>,
         cbuf_batches: &mut Vec<Box<InlineCbufBatch>>,
+        constants_ahead: &mut Vec<Box<super::ConstantsAhead>>,
     ) {
         if !self.free_draw_states.is_empty() {
             draw_states.append(&mut self.free_draw_states);
@@ -4650,6 +4669,9 @@ impl MaxwellBackExecutor {
         }
         if !self.free_cbuf_batches.is_empty() {
             cbuf_batches.append(&mut self.free_cbuf_batches);
+        }
+        if !self.free_constants_ahead.is_empty() {
+            constants_ahead.append(&mut self.free_constants_ahead);
         }
     }
 
@@ -4685,6 +4707,14 @@ impl MaxwellBackExecutor {
         if self.free_cbuf_batches.len() < 512 {
             batch.clear();
             self.free_cbuf_batches.push(batch);
+        }
+    }
+
+    fn recycle_constants_ahead_box(&mut self, mut ahead: Box<super::ConstantsAhead>) {
+        if self.free_constants_ahead.len() < 512 {
+            ahead.found.clear();
+            ahead.needs = None;
+            self.free_constants_ahead.push(ahead);
         }
     }
 
@@ -4888,11 +4918,14 @@ impl MaxwellBackExecutor {
                             );
                         }
                         let done = if base.conditional && !self.render_condition {
+                            if let Some(ahead) = base.ahead.take() {
+                                self.recycle_constants_ahead_box(ahead);
+                            }
                             stats.draws_culled = stats.draws_culled.saturating_add(1);
                             return Ok(());
                         } else if let Some(ref cached) = self.cached_draw_snap {
                             sink_3d.offer_constants(&mut base.ahead);
-                            sink_3d
+                            let res = sink_3d
                                 .select_zpass_counter(self.zpass_counter)
                                 .and_then(|()| {
                                     sink_3d.draw_with_state_epoch(
@@ -4900,8 +4933,15 @@ impl MaxwellBackExecutor {
                                         base.state_epoch,
                                         bus,
                                     )
-                                })
+                                });
+                            if let Some(ahead) = base.ahead.take() {
+                                self.recycle_constants_ahead_box(ahead);
+                            }
+                            res
                         } else {
+                            if let Some(ahead) = base.ahead.take() {
+                                self.recycle_constants_ahead_box(ahead);
+                            }
                             Ok(())
                         };
                         count_or_skip(done, sink_3d, &mut stats.draws_3d)
@@ -4909,6 +4949,9 @@ impl MaxwellBackExecutor {
                     Err(err) => {
                         self.cached_draw_snap = None;
                         self.recycle_draw_state_box(base.state);
+                        if let Some(ahead) = base.ahead.take() {
+                            self.recycle_constants_ahead_box(ahead);
+                        }
                         if let Some(t) = t_dapp {
                             stats.back_dapp_ns = stats.back_dapp_ns.saturating_add(
                                 u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -5528,6 +5571,11 @@ impl BackOpSink for DirectBackOpSink<'_, '_> {
     #[inline]
     fn take_recycled_cbuf_batch(&mut self) -> Option<Box<InlineCbufBatch>> {
         self.back.take_recycled_cbuf_batch()
+    }
+
+    #[inline]
+    fn take_recycled_constants_ahead(&mut self) -> Option<Box<super::ConstantsAhead>> {
+        self.back.take_recycled_constants_ahead()
     }
 
     #[inline]

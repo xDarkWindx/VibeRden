@@ -587,6 +587,11 @@ pub trait BackOpSink {
         None
     }
 
+    /// Returns a recycled cleared [`ConstantsAhead`] box if available for [`BackOp::DrawBase`].
+    fn take_recycled_constants_ahead(&mut self) -> Option<Box<ConstantsAhead>> {
+        None
+    }
+
     /// Reads pushbuffer bytes for a GPFIFO entry.
     ///
     /// `wait_seq` is the [`BackOp`] sequence recorded at the most recent GPFIFO entry carrying

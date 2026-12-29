@@ -34,6 +34,8 @@ pub enum BackReturnItem {
     DrawDelta(Box<BackDrawDelta>),
     /// Cleared [`InlineCbufBatch`] allocation retaining `runs`/`bytes` capacities.
     CbufBatch(Box<InlineCbufBatch>),
+    /// Cleared [`ConstantsAhead`] allocation retaining `found` capacity.
+    ConstantsAhead(Box<super::ConstantsAhead>),
 }
 
 /// Diagnostic counters recorded by [`QueuedBackOpSink`] for front-end batching and waits.
@@ -667,6 +669,11 @@ pub struct FrontRecyclePools {
         reason = "recycled inline cbuf batches keep runs/bytes capacities intact across draws"
     )]
     cbuf_batches: Vec<Box<InlineCbufBatch>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "recycled ConstantsAhead boxes keep found Vec capacities intact across DrawBases"
+    )]
+    constants_ahead: Vec<Box<super::ConstantsAhead>>,
     writes: QueuedWrites,
     /// What the queue does to semaphores of every address space.
     releases: QueuedReleases,
@@ -684,6 +691,7 @@ impl FrontRecyclePools {
     const MAX_DRAW_STATES: usize = 512;
     const MAX_DRAW_DELTAS: usize = 1024;
     const MAX_CBUF_BATCHES: usize = 1024;
+    const MAX_CONSTANTS_AHEAD: usize = 512;
 
     /// Creates empty pools.
     #[must_use]
@@ -726,6 +734,13 @@ impl FrontRecyclePools {
                     self.cbuf_batches.push(batch);
                 }
             }
+            BackReturnItem::ConstantsAhead(mut ahead) => {
+                if self.constants_ahead.len() < Self::MAX_CONSTANTS_AHEAD {
+                    ahead.found.clear();
+                    ahead.needs = None;
+                    self.constants_ahead.push(ahead);
+                }
+            }
         }
     }
 
@@ -740,6 +755,7 @@ impl FrontRecyclePools {
         draw_states: &mut Vec<Box<Maxwell3dDrawState>>,
         draw_deltas: &mut Vec<Box<BackDrawDelta>>,
         cbuf_batches: &mut Vec<Box<InlineCbufBatch>>,
+        constants_ahead: &mut Vec<Box<super::ConstantsAhead>>,
     ) {
         for mut batch in op_batches.drain(..) {
             if self.op_batches.len() < Self::MAX_OP_BATCHES {
@@ -762,6 +778,13 @@ impl FrontRecyclePools {
             if self.cbuf_batches.len() < Self::MAX_CBUF_BATCHES {
                 batch.clear();
                 self.cbuf_batches.push(batch);
+            }
+        }
+        for mut ahead in constants_ahead.drain(..) {
+            if self.constants_ahead.len() < Self::MAX_CONSTANTS_AHEAD {
+                ahead.found.clear();
+                ahead.needs = None;
+                self.constants_ahead.push(ahead);
             }
         }
     }
@@ -796,6 +819,10 @@ impl FrontRecyclePools {
 
     fn take_cbuf_batch(&mut self) -> Option<Box<InlineCbufBatch>> {
         self.cbuf_batches.pop()
+    }
+
+    fn take_constants_ahead(&mut self) -> Option<Box<super::ConstantsAhead>> {
+        self.constants_ahead.pop()
     }
 }
 
@@ -1347,6 +1374,14 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         }
         self.pools.drain_from_bridge(self.bridge);
         self.pools.take_cbuf_batch()
+    }
+
+    fn take_recycled_constants_ahead(&mut self) -> Option<Box<super::ConstantsAhead>> {
+        if let Some(ahead) = self.pools.take_constants_ahead() {
+            return Some(ahead);
+        }
+        self.pools.drain_from_bridge(self.bridge);
+        self.pools.take_constants_ahead()
     }
 
     fn read_pushbuffer(
@@ -2129,6 +2164,9 @@ mod tests {
                             }
                             while let Some(c) = back.take_recycled_cbuf_batch() {
                                 let _ = ret_tx.try_send(BackReturnItem::CbufBatch(c));
+                            }
+                            while let Some(a) = back.take_recycled_constants_ahead() {
+                                let _ = ret_tx.try_send(BackReturnItem::ConstantsAhead(a));
                             }
                         }
                         let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));

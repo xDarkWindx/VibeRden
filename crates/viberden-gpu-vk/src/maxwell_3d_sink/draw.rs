@@ -4169,22 +4169,15 @@ impl ImageStage {
         self.scratch_res_tex_normalized = resident_tex_normalized;
         self.scratch_res_tex_ranges = resident_tex_ranges;
 
-        let written_ssbos: Vec<(u64, u64, u64)> =
-            if zero_draw || (fetched_ssbos.written.is_empty() && xfb_targets.is_empty()) {
-                Vec::new()
-            } else {
-                let mut written = std::mem::take(&mut self.scratch_written_ranges);
-                fetched_ssbos.written_ranges_into(&mut written);
-                for target in xfb_targets {
-                    target.add_written(&mut written);
-                }
-                let out = written
-                    .iter()
-                    .map(|r| (r.content_id, r.start, r.end))
-                    .collect();
-                self.scratch_written_ranges = written;
-                out
-            };
+        let has_written_ssbos =
+            !zero_draw && !(fetched_ssbos.written.is_empty() && xfb_targets.is_empty());
+        if has_written_ssbos {
+            self.scratch_written_ranges.clear();
+            fetched_ssbos.written_ranges_into(&mut self.scratch_written_ranges);
+            for target in xfb_targets {
+                target.add_written(&mut self.scratch_written_ranges);
+            }
+        }
         let is_indirect_draw = matches!(
             &kind,
             WorkerDrawKind::Arrays {
@@ -4346,9 +4339,20 @@ impl ImageStage {
             recycled.resident_ubos = Some(resident_ubos);
             std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
             self.scratch_worker_ssbos = worker_ssbos;
-            req.written_ssbos = written_ssbos;
+            req.written_ssbos.clear();
+            if has_written_ssbos {
+                req.written_ssbos.extend(
+                    self.scratch_written_ranges
+                        .iter()
+                        .map(|r| (r.content_id, r.start, r.end)),
+                );
+            }
             req.early_copies.clear();
-            req.shared_ssbo_groups = std::mem::take(&mut fetched_ssbos.shared_groups);
+            if fetched_ssbos.shared_groups.is_empty() {
+                req.shared_ssbo_groups.clear();
+            } else {
+                req.shared_ssbo_groups = std::mem::take(&mut fetched_ssbos.shared_groups);
+            }
             req.storage_images = storage_images;
             req.resident_storage_images = resident_storage_images;
             req.viewport = viewport;
@@ -4471,7 +4475,14 @@ impl ImageStage {
                 resident_ubos,
                 ssbos: worker_ssbos,
                 ssbo_updates: Vec::new(),
-                written_ssbos,
+                written_ssbos: if has_written_ssbos {
+                    self.scratch_written_ranges
+                        .iter()
+                        .map(|r| (r.content_id, r.start, r.end))
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 early_copies: Vec::new(),
                 shared_ssbo_groups: std::mem::take(&mut fetched_ssbos.shared_groups),
                 storage_images,
@@ -4775,12 +4786,13 @@ impl ImageStage {
                 }
                 self.heap_unsent &= !sends_heap;
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
-                for (cid, is_heap) in uploaded_draw_textures {
+                for &(cid, is_heap) in &uploaded_draw_textures {
                     self.texture_cache.mark_uploaded(cid);
                     if is_heap {
                         self.texture_cache.pin_content_id(cid);
                     }
                 }
+                self.scratch_uploaded_draw_textures = uploaded_draw_textures;
                 if has_any_resident_write {
                     self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
                 }
@@ -4811,12 +4823,13 @@ impl ImageStage {
                 return Err(err);
             }
         };
-        for (cid, is_heap) in uploaded_draw_textures {
+        for &(cid, is_heap) in &uploaded_draw_textures {
             self.texture_cache.mark_uploaded(cid);
             if is_heap {
                 self.texture_cache.pin_content_id(cid);
             }
         }
+        self.scratch_uploaded_draw_textures = uploaded_draw_textures;
         if has_any_resident_write {
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
         }

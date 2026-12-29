@@ -3485,6 +3485,35 @@ impl PageLedger {
             merge_u64_intervals(&mut heap_intervals);
             heap_intervals.as_slice()
         };
+        let protection_batch = self.remove_owner_page_intervals_chunked(owner, merged_intervals);
+        self.counters.recovery_producer_discards =
+            self.counters.recovery_producer_discards.saturating_add(1);
+        self.counters.recovery_discarded_bytes = self
+            .counters
+            .recovery_discarded_bytes
+            .saturating_add(discarded_bytes);
+        if self.recovery_discards.len() < MAX_RECOVERY_DISCARD_RECORDS {
+            self.recovery_discards.push(ProducerDiscardRecord {
+                owner,
+                reason,
+                discarded_bytes: ByteLen::new(discarded_bytes),
+            });
+        }
+        ProducerDiscardOutcome {
+            discarded_bytes: ByteLen::new(discarded_bytes),
+            protection_batch,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "chunked 256-page owner-removal fast path shared by discard and trim"
+    )]
+    fn remove_owner_page_intervals_chunked(
+        &mut self,
+        owner: ProducerOwner,
+        merged_intervals: &[(u64, u64)],
+    ) -> ProtectionBatch {
         let no_landings_global = self.page_landings.is_empty();
         let mut slots = None;
         let mut last_sole: Option<(ProducerOwner, Option<ProducerSlotSnapshot>)> = None;
@@ -3753,20 +3782,7 @@ impl PageLedger {
                 cur_idx = cur_idx.saturating_add(n as u64);
             }
         }
-        self.counters.recovery_producer_discards =
-            self.counters.recovery_producer_discards.saturating_add(1);
-        self.counters.recovery_discarded_bytes = self
-            .counters
-            .recovery_discarded_bytes
-            .saturating_add(discarded_bytes);
-        if self.recovery_discards.len() < MAX_RECOVERY_DISCARD_RECORDS {
-            self.recovery_discards.push(ProducerDiscardRecord {
-                owner,
-                reason,
-                discarded_bytes: ByteLen::new(discarded_bytes),
-            });
-        }
-        let protection_batch = if any_prot_change {
+        if any_prot_change {
             let mut stack_ranges = [(PageIndex::new(0), PageIndex::new(0)); 8];
             let mut heap_ranges: Vec<(PageIndex, PageIndex)> = Vec::new();
             let page_ranges: &[(PageIndex, PageIndex)] =
@@ -3793,10 +3809,6 @@ impl PageLedger {
                 transitions: Vec::new(),
                 skipped_noop_host_pages: total_pages,
             }
-        };
-        ProducerDiscardOutcome {
-            discarded_bytes: ByteLen::new(discarded_bytes),
-            protection_batch,
         }
     }
 
@@ -3828,7 +3840,7 @@ impl PageLedger {
             return ProducerDiscardOutcome::default();
         };
 
-        let (updated, removed_page_intervals, discarded_bytes) =
+        let (updated, mut removed_page_intervals, discarded_bytes) =
             trim_extents_by_cuts(extents, &cuts);
         if discarded_bytes == 0 {
             if !updated.is_empty() {
@@ -3847,21 +3859,9 @@ impl PageLedger {
             };
         }
 
-        let mut slots = None;
-        for &(start, end) in &removed_page_intervals {
-            for idx in start..end {
-                let page = PageIndex::new(idx);
-                let _ = self.page_producers.remove_with_remaining(page, owner);
-                let _ = self.clear_page_landing_for_owner(page, owner, None);
-                self.sync_page_after(page, &mut slots);
-            }
-        }
-
-        let page_ranges: Vec<(PageIndex, PageIndex)> = removed_page_intervals
-            .iter()
-            .map(|&(s, e)| (PageIndex::new(s), PageIndex::new(e)))
-            .collect();
-        let protection_batch = self.recompute_host_page_ranges(&page_ranges);
+        merge_u64_intervals(&mut removed_page_intervals);
+        let protection_batch =
+            self.remove_owner_page_intervals_chunked(owner, &removed_page_intervals);
 
         ProducerDiscardOutcome {
             discarded_bytes: ByteLen::new(discarded_bytes),

@@ -8553,6 +8553,44 @@ impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
             .read_physical_bytes_if_changed(GuestPAddr::new(phys), current)
             .ok()
     }
+
+    fn page_stamps_for(&self, phys: u64, len: u64, out: &mut [u64; 4]) -> u8 {
+        if len == 0 {
+            return 0;
+        }
+        let Some(guard) = self.guards.first() else {
+            return 0;
+        };
+        let p0 = phys >> 12;
+        let p1 = phys.saturating_add(len.saturating_sub(1)) >> 12;
+        if p1 > p0.saturating_add(3) {
+            return 0;
+        }
+        let host = guard.host();
+        let count = usize::try_from(p1.saturating_sub(p0).saturating_add(1)).unwrap_or(0);
+        for (i, dst) in out.iter_mut().take(count).enumerate() {
+            let Some(st) = host.physical_page_stamp(p0.saturating_add(i as u64)) else {
+                return 0;
+            };
+            if (st & viberden_memory_model::PAGE_STAMP_GPU_DIRTY_BIT) != 0 {
+                return 0;
+            }
+            *dst = st;
+        }
+        u8::try_from(count).unwrap_or(0)
+    }
+
+    fn page_stamps_match(&self, phys: u64, stamps: &[u64]) -> bool {
+        let Some(guard) = self.guards.first() else {
+            return false;
+        };
+        let host = guard.host();
+        let p0 = phys >> 12;
+        stamps
+            .iter()
+            .enumerate()
+            .all(|(i, &exp)| host.physical_page_stamp(p0.saturating_add(i as u64)) == Some(exp))
+    }
 }
 
 impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
@@ -11330,6 +11368,21 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             if cur_ep == Some(f.writes) {
                 *dst = ConstantsAheadCheck::Clean;
                 continue;
+            }
+            if f.page_stamp_count > 0
+                && let Some(p) = primary
+            {
+                let p0 = f.phys >> 12;
+                let host = p.host();
+                let count = usize::from(f.page_stamp_count).min(f.page_stamps.len());
+                if f.page_stamps.get(..count).is_some_and(|stamps| {
+                    stamps.iter().enumerate().all(|(i, &exp)| {
+                        host.physical_page_stamp(p0.saturating_add(i as u64)) == Some(exp)
+                    })
+                }) {
+                    *dst = ConstantsAheadCheck::Clean;
+                    continue;
+                }
             }
             let p0 = f.phys >> 12;
             let end_byte = f.phys.saturating_add(len.saturating_sub(1));

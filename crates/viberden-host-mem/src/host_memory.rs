@@ -2143,6 +2143,14 @@ impl<T, L> HostMemory<T, L> {
         1
     }
 
+    /// Lock-free read of a single physical page's `PageStampMirror` stamp (`PAGE_STAMP_GPU_DIRTY_BIT`
+    /// preserved, closed bits stripped). Returns `None` if `page` is out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn physical_page_stamp(&self, page: u64) -> Option<u64> {
+        self.page_stamp_mirror.stamp(page)
+    }
+
     /// Lock-free validation against `page_stamp_mirror` that every `(PageIndex, ContentEpoch)`
     /// in `stamps` still matches the current `PageLedger` epoch and has no active GPU producer
     /// (unless exempted by `stamped_beside_producer`).

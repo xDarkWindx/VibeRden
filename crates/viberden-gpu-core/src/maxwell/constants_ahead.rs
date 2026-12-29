@@ -164,6 +164,12 @@ pub struct FoundConstants {
     pub phys: u64,
     /// Writes to that part of the memory before the bytes were read.
     pub writes: u64,
+    /// Up to 4 clean (non-GPU-dirty) 4 KiB `PageStampMirror` stamps covering `[phys, phys + read)`
+    /// captured right before reading guest DRAM on `NoOverlap`, so `gpu-back` can skip
+    /// `bytes_equal_physical` when an unrelated page in the same 2 MiB region bumped `writes`.
+    pub page_stamps: [u64; 4],
+    /// Number of valid entries in `page_stamps` (`0..=4`); `0` disables the per-page fast path.
+    pub page_stamp_count: u8,
 }
 
 /// What the front has for one draw.
@@ -431,6 +437,19 @@ pub trait ConstantsMemory {
     fn read_constants_if_changed(&mut self, _phys: u64, _current: &mut [u8]) -> Option<bool> {
         None
     }
+
+    /// Captures up to 4 clean (non-GPU-dirty) 4 KiB page stamps covering `[phys, phys + len)`.
+    /// Returns the page count (`1..=4`) on success or `0` if empty, `> 4` pages, unsupported, or
+    /// any page has `PAGE_STAMP_GPU_DIRTY_BIT` set.
+    fn page_stamps_for(&self, _phys: u64, _len: u64, _out: &mut [u64; 4]) -> u8 {
+        0
+    }
+
+    /// Returns `true` iff all `stamps.len()` 4 KiB pages starting at `phys >> 12` still have the
+    /// exact saved `PageStampMirror` stamps.
+    fn page_stamps_match(&self, _phys: u64, _stamps: &[u64]) -> bool {
+        false
+    }
 }
 
 /// Shift of the parts of memory that [`ConstantsMemory::writes_around`] counts.
@@ -446,6 +465,8 @@ struct KeptWindow {
     submit: u64,
     mapping: (u64, u64),
     writes: u64,
+    page_stamps: [u64; 4],
+    page_stamp_count: u8,
     /// The bytes at this place of the stream, and zeros past those that are from memory.
     now: Vec<u8>,
     /// What the last draw got, with its number.
@@ -1308,6 +1329,7 @@ impl TrackerState {
                     .flatten()
                 {
                     if let Some(copy) = self.copies.get_mut(copy as usize) {
+                        copy.page_stamp_count = 0;
                         copy.changed |=
                             overlay(&mut copy.now, copy.phys, copy.key.read, phys, part);
                     }
@@ -1473,7 +1495,16 @@ impl TrackerState {
                 *last_region = (reg, w);
                 w
             };
-            writes_now == Some(copy.writes)
+            if writes_now == Some(copy.writes) {
+                true
+            } else if copy.page_stamp_count > 0 {
+                let count = usize::from(copy.page_stamp_count).min(copy.page_stamps.len());
+                copy.page_stamps
+                    .get(..count)
+                    .is_some_and(|stamps| memory.page_stamps_match(copy.phys, stamps))
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -1504,6 +1535,8 @@ impl TrackerState {
             read: key.read,
             phys: copy.phys,
             writes: copy.writes,
+            page_stamps: copy.page_stamps,
+            page_stamp_count: copy.page_stamp_count,
         })
     }
 
@@ -1538,6 +1571,8 @@ impl TrackerState {
             submit: self.submit.wrapping_sub(1),
             mapping,
             writes: 0,
+            page_stamps: [0; 4],
+            page_stamp_count: 0,
             now: vec![0; usize::try_from(key.len).ok()?],
             handed: None,
             changed: true,
@@ -1591,6 +1626,8 @@ impl TrackerState {
             ShadowQuery::NoOverlap => {
                 self.front_counters.shadow_no_ovl =
                     self.front_counters.shadow_no_ovl.saturating_add(1);
+                let mut page_stamps = [0u64; 4];
+                let page_stamp_count = memory.page_stamps_for(phys, len, &mut page_stamps);
                 if let Some(changed) = memory.read_constants_if_changed(phys, now) {
                     self.front_counters.read = self.front_counters.read.saturating_add(1);
                     if changed {
@@ -1598,6 +1635,8 @@ impl TrackerState {
                     }
                     copy.submit = self.submit;
                     copy.writes = writes;
+                    copy.page_stamps = page_stamps;
+                    copy.page_stamp_count = page_stamp_count;
                     return Some(());
                 }
                 self.scratch.resize(read, 0);
@@ -1613,6 +1652,8 @@ impl TrackerState {
                 }
                 copy.submit = self.submit;
                 copy.writes = writes;
+                copy.page_stamps = page_stamps;
+                copy.page_stamp_count = page_stamp_count;
                 return Some(());
             }
             ShadowQuery::FullShadow => {
@@ -1624,6 +1665,7 @@ impl TrackerState {
                 }
                 copy.submit = self.submit;
                 copy.writes = writes;
+                copy.page_stamp_count = 0;
                 return Some(());
             }
             ShadowQuery::PartialShadow => {
@@ -1644,6 +1686,7 @@ impl TrackerState {
                 }
                 copy.submit = self.submit;
                 copy.writes = writes;
+                copy.page_stamp_count = 0;
                 return Some(());
             }
             ShadowQuery::OrderUnknown => {

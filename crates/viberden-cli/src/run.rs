@@ -26658,10 +26658,10 @@ fn finish_run_session_artifacts(
         }
         let dd = viberden_gpu_vk::global_desc_diag();
         if dd[0] > 0 || dd[1] > 0 || dd[2] > 0 || dd[3] > 0 {
-            let (ubo_nd, ubo_rg) = viberden_gpu_vk::global_desc_ubo_np_split();
+            let (ubo_nd, ubo_rg, ubo_max_cb) = viberden_gpu_vk::global_desc_ubo_np_split();
             writer.write_config_line(&format!(
-                "[Stop] desc_diag: pers=(hit:{} miss:{}) reus=(hit:{} miss:{}) not_pers=(allow:{} shape:{}(texel:{} bufs:{} imgs:{}) ubo:{}(nd:{} rg:{}) ssbo:{} simg:{} ubocopy:{})",
-                dd[0], dd[1], dd[2], dd[3], dd[4], dd[5], dd[10], dd[11], dd[12], dd[6], ubo_nd, ubo_rg, dd[7], dd[8], dd[9],
+                "[Stop] desc_diag: pers=(hit:{} miss:{}) reus=(hit:{} miss:{}) not_pers=(allow:{} shape:{}(texel:{} bufs:{} imgs:{}) ubo:{}(nd:{} rg:{} max_cb:{}) ssbo:{} simg:{} ubocopy:{})",
+                dd[0], dd[1], dd[2], dd[3], dd[4], dd[5], dd[10], dd[11], dd[12], dd[6], ubo_nd, ubo_rg, ubo_max_cb, dd[7], dd[8], dd[9],
             ))?;
         }
         let fpb = viberden_gpu_core::maxwell::global_front_pb_diag();

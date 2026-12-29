@@ -1759,12 +1759,20 @@ impl CbufReadCache {
                 && (entry.arm_strikes < 3
                     || cur_frame.saturating_sub(entry.last_arm_inval_frame)
                         >= hot_cbuf_cooldown_frames(entry.arm_strikes));
+            let arm_len = if entry.zeroed_any {
+                match entry.phys_map {
+                    CbufPhysMapping::Single { len, .. } => len,
+                    _ => 0,
+                }
+            } else {
+                read_usize
+            };
             if !is_armed
+                && map_ok
                 && arm_strikes_ok
-                && !entry.zeroed_any
                 && cur_armed.is_some()
                 && !same_submit
-                && read_usize >= 16
+                && arm_len > 0
                 && Self::should_arm_ro(entry.clean_submits, entry.clean_frames, cur_frame)
                 && entry.consecutive_misses == 0
             {
@@ -1787,16 +1795,16 @@ impl CbufReadCache {
                     // A write that comes once the page is watched may move this number before the
                     // page tells of it.
                     checked_reg_ep.get_or_insert_with(|| {
-                        entry.region_write_epoch_now(address, read_usize, bus)
+                        entry.region_write_epoch_now(address, arm_len, bus)
                     });
                     checked_ni_reg_ep.get_or_insert_with(|| {
-                        entry.non_inline_region_write_epoch_now(read_usize, bus)
+                        entry.non_inline_region_write_epoch_now(arm_len, bus)
                     });
                     let pre_arm_armed = bus.armed_invalidation_epoch();
                     let pre_arm_reg_armed = entry
                         .phys_region_idx
                         .and_then(|r| bus.physical_region_armed_invalidation_epoch(r));
-                    match bus.arm_ro_gpu_range(address, ByteLen::new(read_usize as u64)) {
+                    match bus.arm_ro_gpu_range(address, ByteLen::new(arm_len as u64)) {
                         Ok(Some(stamps)) if !stamps.is_empty() => {
                             self.diag.arm_ok = self.diag.arm_ok.saturating_add(1);
                             newly_armed =
@@ -2368,7 +2376,11 @@ impl CbufReadCache {
                 {
                     Self::record_clean_observation(entry, same_submit, cur_frame);
                     if let Some((stamps, pre_arm_armed, pre_arm_reg_armed)) = newly_armed
-                        && !zeroed_any
+                        && (!zeroed_any
+                            || matches!(
+                                entry.phys_map,
+                                CbufPhysMapping::Single { len, .. } if len == arm_len
+                            ))
                     {
                         let reindex = matches!(
                             entry.phys_map,

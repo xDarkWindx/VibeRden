@@ -100,7 +100,7 @@ use by_draw_state::ByDrawState;
 pub use cbufs::CbufCacheDiag;
 use cbufs::CbufReadCache;
 use cpu_copies::{CpuCopies, DrawnForCpu};
-pub use data_image_split::{ImageOp, SplitDataStage, SplitImageStage};
+pub use data_image_split::{ActiveDescPools, ImageOp, SplitDataStage, SplitImageStage};
 use data_stage::DataStage;
 use descriptor_cache::DescriptorPoolCache;
 pub(crate) use descriptor_cache::tic_raw_address_is_unmapped;

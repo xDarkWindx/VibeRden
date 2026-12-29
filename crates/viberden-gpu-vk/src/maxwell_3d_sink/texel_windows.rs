@@ -22,7 +22,7 @@ use crate::resident_surfaces::DirtySurfaceIndex;
 
 /// The part of guest memory that the buffer texture of `tic` shows, in texels of `texel_bytes`.
 /// `None` for any other texture, and for one with pages that nothing backs.
-fn memory_of(tic: &TicDescriptor, texel_bytes: u32) -> Option<(u64, u64)> {
+pub(super) fn memory_of(tic: &TicDescriptor, texel_bytes: u32) -> Option<(u64, u64)> {
     let is_buffer = tic.header_version == TicHeaderVersion::OneDBuffer && !tic.is_sparse;
     let len = u64::from(tic.width.max(1)).checked_mul(u64::from(texel_bytes))?;
     (is_buffer && tic.address.get() != 0 && len <= MAX_SSBO_BIND_RANGE)

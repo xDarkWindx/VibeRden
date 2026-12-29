@@ -1574,6 +1574,16 @@ impl TextureDecodeCache {
                 self.misses = self.misses.saturating_add(1);
                 if !replayed {
                     self.insert_entry(read, &mut decoded);
+                } else if is_cacheable_texture_footprint(decoded.resident_vram_bytes()) {
+                    // Assign a one-shot uncached content_id and schedule eviction after the next
+                    // draw so `bindless_heap` uploads and binds the undo-reverted texture instead
+                    // of dropping it to a null/black slot (`content_id == 0`).
+                    self.next_content_id = self.next_content_id.wrapping_add(1);
+                    if self.next_content_id == 0 {
+                        self.next_content_id = 1;
+                    }
+                    decoded.content_id = self.next_content_id;
+                    self.evict_after_next_draw.push(decoded.content_id);
                 }
                 return Ok(decoded);
             }

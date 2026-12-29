@@ -704,3 +704,167 @@ pub(super) fn write_storage_image_readbacks_to_bus_gob_swap(
     }
     Ok(())
 }
+
+/// Resolves the physical memory ranges written by all writable graphics storage image bindings
+/// across all stages of `cmd` without reading texel contents.
+///
+/// Returns `true` if every writable binding either had a null TIC header or resolved cleanly into
+/// `out_phys`; returns `false` if any writable binding could not be decoded or resolved so the
+/// caller falls back to `UnknownWriteSrc::DrawStorageImg`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuses per-stage bindings, draw snapshot, extended-formats capability, and range cache"
+)]
+pub(super) fn resolve_graphics_written_storage_images_phys(
+    vs_imgs: &[viberden_shader::ir::StorageImageBinding],
+    fs_imgs: &[viberden_shader::ir::StorageImageBinding],
+    opt_stages: Option<&OptionalDrawStages>,
+    cmd: &Maxwell3dDrawSnapshot,
+    extended_formats_supported: bool,
+    phys_range_cache: &mut PhysRangeCache,
+    bus: &mut dyn GpuMemoryBus,
+    out_phys: &mut Vec<(u64, u64)>,
+) -> bool {
+    use viberden_shader::ir::StorageImageDim;
+    use viberden_types::GpuVAddr;
+    let resolve_stage = |bindings: &[viberden_shader::ir::StorageImageBinding],
+                         bg_stage: usize,
+                         phys_range_cache: &mut PhysRangeCache,
+                         bus: &mut dyn GpuMemoryBus,
+                         out_phys: &mut Vec<(u64, u64)>|
+     -> bool {
+        let root_tables = cmd.native_root_tables.as_deref();
+        let stage_cbufs = stage_const_buffers(cmd, bg_stage);
+        let tic_pool = cmd.tic_pool;
+        for img in bindings.iter().filter(|si| si.writable) {
+            let cb_slot = img.handle.cbuf_binding.unwrap_or(cmd.bindless_texture_cb_slot);
+            let handle = if NativeRootTables::is_bank(cb_slot) {
+                viberden_shader::ir::read_handle(img.handle.cbuf_byte_offset, |offset| {
+                    read_native_root_table_word(
+                        root_tables,
+                        cb_slot,
+                        offset,
+                        "maxwell3d_storage_image_cbuf_oob",
+                    )
+                })
+            } else {
+                let Ok(cb_slot_idx) = usize::try_from(cb_slot) else {
+                    return false;
+                };
+                let Some(cb) = stage_cbufs.get(cb_slot_idx).and_then(|opt| *opt) else {
+                    return false;
+                };
+                viberden_shader::ir::read_handle(img.handle.cbuf_byte_offset, |offset| {
+                    read_cbuf_word(&cb, offset, "maxwell3d_storage_image_cbuf_oob", bus)
+                })
+            };
+            let Ok(handle) = handle else {
+                return false;
+            };
+            let tic_index = handle & 0x000F_FFFF;
+            if tic_index > tic_pool.limit {
+                return false;
+            }
+            let Some(tic_va) = tic_pool.address.checked_add(ByteLen::new(
+                u64::from(tic_index).saturating_mul(DESCRIPTOR_BYTES),
+            )) else {
+                return false;
+            };
+            let mut tic_raw = [0u8; 32];
+            if bus.read_gpu(tic_va, &mut tic_raw).is_err() {
+                return false;
+            }
+            let mut tic_words = [0u32; 8];
+            for (dst, &chunk) in tic_words.iter_mut().zip(tic_raw.as_chunks::<4>().0) {
+                *dst = u32::from_le_bytes(chunk);
+            }
+            if TicDescriptor::is_null_header(&tic_words) {
+                continue;
+            }
+            let Ok(tic) = TicDescriptor::decode(tic_words) else {
+                return false;
+            };
+            if img.dim == StorageImageDim::Buffer1D {
+                let Ok(format) = crate::maxwell_3d::map_tic_format_to_vk(
+                    tic.format,
+                    tic.component_types,
+                    tic.srgb,
+                ) else {
+                    return false;
+                };
+                let Ok((_, texel_bytes)) =
+                    storage_image_view_format(img.format, format, extended_formats_supported)
+                else {
+                    return false;
+                };
+                let Some((addr, len)) = super::texel_windows::memory_of(&tic, texel_bytes) else {
+                    return false;
+                };
+                let Ok(phys) =
+                    phys_range_cache.resolve_slice(GpuVAddr::new(addr), ByteLen::new(len), bus)
+                else {
+                    return false;
+                };
+                out_phys.extend_from_slice(phys);
+                continue;
+            }
+            let mut slice_tic = tic;
+            slice_tic.res_max_mip_level = tic.res_min_mip_level.min(tic.max_mip_level);
+            let Ok(meta) = decode_tic_metadata_with_format(&slice_tic) else {
+                return false;
+            };
+            if validate_storage_image_tic_view(img.dim, &tic, &meta).is_err() {
+                return false;
+            }
+            let Ok((_, bpp)) =
+                storage_image_view_format(img.format, meta.vk_format, extended_formats_supported)
+            else {
+                return false;
+            };
+            let Ok(layout) = resolve_storage_image_slice_layout(img.dim, &tic, &meta, bpp) else {
+                return false;
+            };
+            if layout.slice_ranges.is_empty() {
+                return false;
+            }
+            for &sr in &layout.slice_ranges {
+                let Ok(phys) = phys_range_cache.resolve_slice(sr.gpu_va(), sr.len(), bus) else {
+                    return false;
+                };
+                out_phys.extend_from_slice(phys);
+            }
+        }
+        true
+    };
+    if !resolve_stage(vs_imgs, BIND_GROUP_STAGE_VERTEX, phys_range_cache, bus, out_phys) {
+        return false;
+    }
+    if let Some(opt) = opt_stages {
+        let mut ok = true;
+        let _ = opt.try_for_each_stage(|_stage, bg_stage, tr| {
+            if !resolve_stage(
+                &tr.resources.storage_images,
+                bg_stage,
+                phys_range_cache,
+                bus,
+                out_phys,
+            ) {
+                ok = false;
+            }
+            Ok(())
+        });
+        if !ok {
+            return false;
+        }
+    }
+    if !resolve_stage(
+        fs_imgs,
+        BIND_GROUP_STAGE_FRAGMENT,
+        phys_range_cache,
+        bus,
+        out_phys,
+    ) {
+        return false;
+    }
+    true
+}

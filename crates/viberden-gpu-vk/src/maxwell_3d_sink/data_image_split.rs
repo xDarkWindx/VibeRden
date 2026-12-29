@@ -269,6 +269,110 @@ pub(super) enum ImageReturnItem {
     },
 }
 
+/// Lock-free bbox + coalesced physical ranges of the active `TIC`/`TSC` descriptor pools
+/// last bound on `DataStage`, so `DataGpuMemoryBus` drains `ImageStage` before overwriting
+/// an active descriptor pool instead of poisoning `UndoJournal` and `CachedBindlessHeapState`.
+#[derive(Debug)]
+pub struct ActiveDescPools {
+    min_pa: AtomicU64,
+    max_pa: AtomicU64,
+    ranges: Mutex<Vec<(u64, u64)>>,
+}
+
+impl Default for ActiveDescPools {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActiveDescPools {
+    /// Creates an empty active descriptor-pool tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            min_pa: AtomicU64::new(u64::MAX),
+            max_pa: AtomicU64::new(0),
+            ranges: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Replaces the tracked sorted, disjoint `(pa, len)` physical ranges.
+    pub fn update_ranges(&self, ranges: Vec<(u64, u64)>) {
+        let mut min_pa = u64::MAX;
+        let mut max_pa = 0_u64;
+        for &(pa, len) in &ranges {
+            if len > 0 {
+                min_pa = min_pa.min(pa);
+                max_pa = max_pa.max(pa.saturating_add(len));
+            }
+        }
+        let mut g = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        *g = ranges;
+        self.min_pa.store(min_pa, Ordering::Release);
+        self.max_pa.store(max_pa, Ordering::Release);
+    }
+
+    /// Returns `true` if any `(pa, len)` span overlaps the active descriptor pools.
+    #[inline]
+    #[must_use]
+    pub fn overlaps_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        let min_pa = self.min_pa.load(Ordering::Acquire);
+        let max_pa = self.max_pa.load(Ordering::Acquire);
+        if min_pa >= max_pa {
+            return false;
+        }
+        let mut any_bbox = false;
+        for &(pa, len) in phys_ranges {
+            if len > 0 && pa < max_pa && pa.saturating_add(len) > min_pa {
+                any_bbox = true;
+                break;
+            }
+        }
+        if !any_bbox {
+            return false;
+        }
+        let g = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        for &(pa, len) in phys_ranges {
+            if len > 0
+                && super::image_writes::sorted_ranges_overlap(&g, pa, pa.saturating_add(len))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any `(pa, len_usize)` span overlaps the active descriptor pools.
+    #[inline]
+    #[must_use]
+    pub fn overlaps_phys_usize(&self, phys_ranges: &[(u64, usize)]) -> bool {
+        let min_pa = self.min_pa.load(Ordering::Acquire);
+        let max_pa = self.max_pa.load(Ordering::Acquire);
+        if min_pa >= max_pa {
+            return false;
+        }
+        let mut any_bbox = false;
+        for &(pa, len) in phys_ranges {
+            let l = len as u64;
+            if l > 0 && pa < max_pa && pa.saturating_add(l) > min_pa {
+                any_bbox = true;
+                break;
+            }
+        }
+        if !any_bbox {
+            return false;
+        }
+        let g = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        for &(pa, len) in phys_ranges {
+            let l = len as u64;
+            if l > 0 && super::image_writes::sorted_ranges_overlap(&g, pa, pa.saturating_add(l)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Key memoizing the last draw's resolved target physical ranges (RTs + writable ZETA).
 type DrawTargetPhysKey = (
     Option<u64>,
@@ -277,12 +381,17 @@ type DrawTargetPhysKey = (
     Option<(u64, u64)>,
 );
 
+/// Key memoizing the last resolved active `TIC`/`TSC` descriptor pool pair on `DataStage`.
+type ActiveDescPoolKey = (Option<u64>, Option<u64>, (u64, u32), (u64, u32));
+
 /// Data-phase half of a split [`VkMaxwell3dSink`], executed on `viberden-gpu-back`.
 pub struct SplitDataStage {
     pub(super) data: DataStage,
     compute_sink: VkKeplerComputeSink,
     caps: DataImageCaps,
     image_writes: Arc<SharedImageWrites>,
+    active_desc_pools: Arc<ActiveDescPools>,
+    last_desc_pool_key: Option<ActiveDescPoolKey>,
     undo_journal: Arc<UndoJournal>,
     images_op_progress: Arc<BackStageProgress>,
     ret_rx: Option<Receiver<Vec<ImageReturnItem>>>,
@@ -394,6 +503,8 @@ impl VkMaxwell3dSink {
             compute_sink,
             caps,
             image_writes: Arc::new(SharedImageWrites::new()),
+            active_desc_pools: Arc::new(ActiveDescPools::new()),
+            last_desc_pool_key: None,
             undo_journal: Arc::clone(&undo_journal),
             images_op_progress: Arc::clone(&images_op_progress),
             ret_rx: Some(ret_rx),
@@ -433,6 +544,66 @@ impl SplitDataStage {
     #[must_use]
     pub fn undo_journal(&self) -> &Arc<UndoJournal> {
         &self.undo_journal
+    }
+
+    /// Returns the shared [`ActiveDescPools`] tracker for draining `ImageStage` before
+    /// overwriting active `TIC`/`TSC` descriptor pools.
+    #[must_use]
+    pub fn active_desc_pools(&self) -> &Arc<ActiveDescPools> {
+        &self.active_desc_pools
+    }
+
+    fn note_active_desc_pools(
+        &mut self,
+        tic_pool: (u64, u32),
+        tsc_pool: (u64, u32),
+        bus: &dyn GpuMemoryBus,
+    ) {
+        let key: ActiveDescPoolKey = (
+            bus.gmmu_mapping_generation(),
+            bus.host_mapping_epoch(),
+            tic_pool,
+            tsc_pool,
+        );
+        if self.last_desc_pool_key == Some(key) {
+            return;
+        }
+        let mut resolved = Vec::new();
+        if tic_pool.0 != 0 {
+            let tic_len = u64::from(
+                tic_pool
+                    .1
+                    .saturating_add(1)
+                    .min(viberden_shader::TEXTURE_POOL_SLOTS),
+            )
+            .saturating_mul(32);
+            if let Ok(phys) = self.data.phys_range_cache.resolve_slice(
+                GpuVAddr::new(tic_pool.0),
+                ByteLen::new(tic_len),
+                bus,
+            ) {
+                resolved.extend_from_slice(phys);
+            }
+        }
+        if tsc_pool.0 != 0 {
+            let tsc_len = u64::from(
+                tsc_pool
+                    .1
+                    .saturating_add(1)
+                    .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT),
+            )
+            .saturating_mul(32);
+            if let Ok(phys) = self.data.phys_range_cache.resolve_slice(
+                GpuVAddr::new(tsc_pool.0),
+                ByteLen::new(tsc_len),
+                bus,
+            ) {
+                resolved.extend_from_slice(phys);
+            }
+        }
+        coalesce_pa_len_ranges(&mut resolved);
+        self.active_desc_pools.update_ranges(resolved);
+        self.last_desc_pool_key = Some(key);
     }
 
     /// Returns the shared `images_op_progress` tracker advanced by [`SplitImageStage`].
@@ -887,6 +1058,11 @@ impl SplitDataStage {
         if let Some(inl) = self.take_pending_inline_cbuf_op() {
             emit_op(inl)?;
         }
+        self.note_active_desc_pools(
+            (cmd.tic_pool.address.get(), cmd.tic_pool.limit),
+            (cmd.tsc_pool.address.get(), cmd.tsc_pool.limit),
+            bus,
+        );
         let t_data_ph = self.data.perf.start_timer();
         let synced_caps_arc = Arc::clone(&self.caps.synced_device_caps);
         let synced_cl_arc = Arc::clone(&self.caps.synced_compute_limits);
@@ -1097,10 +1273,48 @@ impl SplitDataStage {
                     }
                 };
                 if has_writable_si {
-                    self.image_writes.insert_unknown_tagged(
-                        op_seq,
-                        super::image_writes::UnknownWriteSrc::DrawStorageImg,
-                    );
+                    let mut si_phys = std::mem::take(&mut self.scratch_img_write_ranges);
+                    si_phys.clear();
+                    let resolved = match &op.inputs {
+                        ResidentDrawInputs::Owned {
+                            vs: (_, vs_tr, _, _),
+                            fs: (_, fs_tr, _, _),
+                            opt_stages,
+                            ..
+                        } => super::storage_images::resolve_graphics_written_storage_images_phys(
+                            &vs_tr.resources.storage_images,
+                            &fs_tr.resources.storage_images,
+                            opt_stages.as_ref(),
+                            cmd,
+                            ext_si_formats,
+                            &mut self.data.phys_range_cache,
+                            bus,
+                            &mut si_phys,
+                        ),
+                        ResidentDrawInputs::Cached { payload, .. } => {
+                            super::storage_images::resolve_graphics_written_storage_images_phys(
+                                &payload.vs_tr.resources.storage_images,
+                                &payload.fs_tr.resources.storage_images,
+                                None,
+                                cmd,
+                                ext_si_formats,
+                                &mut self.data.phys_range_cache,
+                                bus,
+                                &mut si_phys,
+                            )
+                        }
+                    };
+                    if resolved {
+                        if !si_phys.is_empty() {
+                            self.note_image_writes_with_bus(op_seq, &si_phys, bus);
+                        }
+                    } else {
+                        self.image_writes.insert_unknown_tagged(
+                            op_seq,
+                            super::image_writes::UnknownWriteSrc::DrawStorageImg,
+                        );
+                    }
+                    self.scratch_img_write_ranges = si_phys;
                 }
                 if !self.last_draw_target_phys.is_empty() {
                     let phys = std::mem::take(&mut self.last_draw_target_phys);
@@ -1361,6 +1575,17 @@ impl SplitDataStage {
         if let Some(inl) = self.take_pending_inline_cbuf_op() {
             emit_op(inl)?;
         }
+        self.note_active_desc_pools(
+            (
+                snapshot.tex_header_pool.address.get(),
+                snapshot.tex_header_pool.limit,
+            ),
+            (
+                snapshot.tex_sampler_pool.address.get(),
+                snapshot.tex_sampler_pool.limit,
+            ),
+            bus,
+        );
         let t_data_ph = self.data.perf.start_timer();
         self.data.caches_used_since_sync = true;
         self.try_pull_cached_caps();

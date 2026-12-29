@@ -9010,13 +9010,13 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
 const DATA_STAGE_UNDO_LARGE_WRITE_BYTES: usize = 256 * 1024;
 
 /// Maximum buffered messages between `viberden-gpu-back` (`DataStage`) and `viberden-gpu-image`.
-const DATA_IMAGE_QUEUE_CAP: usize = 2048;
+const DATA_IMAGE_QUEUE_CAP: usize = 64;
 /// Maximum ops coalesced into a single `ImageStageMsg::OpBatch`.
 const IMAGE_BATCH_LIMIT: usize = 32;
 /// Ops accumulated before sending a one-shot primer batch when `ImageStage` is idle.
 const IMAGE_PRIMER_THRESHOLD: usize = 4;
 /// Maximum recycled `Vec<BatchedImageOp>` buffers returned from `ImageStage` to `DataStage`.
-const IMAGE_BATCH_RETURN_CAP: usize = 512;
+const IMAGE_BATCH_RETURN_CAP: usize = 64;
 
 /// Diagnostics snapshot captured on `DataStage` for hot per-submit sync on `ImageStage`.
 #[derive(Debug, Clone)]
@@ -10138,6 +10138,7 @@ struct DataGpuMemoryBus<'a, 'b, 't, 'h, 'g, 's> {
     inner: CliGpuMemoryBus<'a, 'h, 'g>,
     batch_tx: &'b RefCell<ImageStageBatchSender<'t, 's>>,
     image_writes: &'a viberden_gpu_vk::SharedImageWrites,
+    active_desc_pools: &'a viberden_gpu_vk::ActiveDescPools,
     undo_journal: &'a viberden_gpu_vk::UndoJournal,
     images_op_progress: &'a BackStageProgress,
     submit_gate: &'s SubmitGate,
@@ -10435,6 +10436,11 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 })?;
             }
         }
+        if self.prev_emitted_op > self.images_op_progress.consumed_seq()
+            && self.active_desc_pools.overlaps_phys(phys_ranges)
+        {
+            self.wait_images_dropping_gate(self.prev_emitted_op)?;
+        }
         if total_bytes <= DATA_STAGE_UNDO_LARGE_WRITE_BYTES {
             let needs_undo = self.prev_emitted_op > self.images_op_progress.consumed_seq()
                 || overlaps_dirty_ssbo_after;
@@ -10657,7 +10663,11 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             return Ok(None);
         };
         if self.prev_emitted_op > self.images_op_progress.consumed_seq() {
-            self.record_undo_for_phys_slices(dirty_undo_slice)?;
+            if self.active_desc_pools.overlaps_phys_usize(dirty_undo_slice) {
+                self.wait_images_dropping_gate(self.prev_emitted_op)?;
+            } else {
+                self.record_undo_for_phys_slices(dirty_undo_slice)?;
+            }
         }
         let _data_op = viberden_gpu_vk::enter_data_op_seq(self.current_write_op);
         let Some(primary) = self.inner.guards.first() else {
@@ -13311,6 +13321,8 @@ impl AsyncGpuPipelineBackend {
                                             let mut blit2d_ns = 0_u64;
                                             let image_writes_arc =
                                                 Arc::clone(split_data.image_writes());
+                                            let active_desc_pools_arc =
+                                                Arc::clone(split_data.active_desc_pools());
                                             let undo_ref = Arc::clone(split_data.undo_journal());
                                             let prog_ref =
                                                 Arc::clone(split_data.images_op_progress());
@@ -13703,6 +13715,8 @@ impl AsyncGpuPipelineBackend {
                                                             },
                                                             batch_tx: &batch_tx_cell,
                                                             image_writes: &image_writes_arc,
+                                                            active_desc_pools:
+                                                                &active_desc_pools_arc,
                                                             undo_journal: &undo_ref,
                                                             images_op_progress: &prog_ref,
                                                             submit_gate: &data_submit_gate,

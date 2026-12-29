@@ -226,18 +226,20 @@ impl ImageStage {
 
         let work_seq = work_seqs.next()?;
         let pre_mark_seq = self.next_pre_mark_seq();
-        self.dirty_surfaces
-            .pre_mark(pre_mark_seq, Arc::from(owed.as_slice()));
-        if rows.len() > 1 {
-            let leftover_owed: Vec<(u64, u64)> = rows
+        let leftover_owed = (rows.len() > 1).then(|| {
+            let collected: Vec<(u64, u64)> = rows
                 .get(1..)
                 .unwrap_or(&[])
                 .iter()
                 .flat_map(|r| r.iter().copied())
                 .collect();
-            self.dirty_surfaces
-                .pre_mark_leftovers(pre_mark_seq, Arc::from(leftover_owed.as_slice()));
-        }
+            Arc::from(collected.as_slice())
+        });
+        self.dirty_surfaces.pre_mark_with_leftovers(
+            pre_mark_seq,
+            Arc::from(owed.as_slice()),
+            leftover_owed,
+        );
         let mut stack_new_ids = [0_u64; 8];
         let mut heap_new_ids: Vec<u64> = Vec::new();
         let new_ids: &[u64] = if added.len() <= stack_new_ids.len() {
@@ -414,16 +416,18 @@ impl ImageStage {
 
         let work_seq = work_seqs.next()?;
         let pre_mark_seq = self.next_pre_mark_seq();
-        self.dirty_surfaces
-            .pre_mark(pre_mark_seq, Arc::from(next_rows.as_slice()));
-        if !trimmed_sources.is_empty() {
-            let trimmed_owed: Vec<(u64, u64)> = trimmed_sources
+        let trimmed_owed = (!trimmed_sources.is_empty()).then(|| {
+            let collected: Vec<(u64, u64)> = trimmed_sources
                 .iter()
                 .flat_map(|(_, rows)| rows.iter().copied())
                 .collect();
-            self.dirty_surfaces
-                .pre_mark_leftovers(pre_mark_seq, Arc::from(trimmed_owed.as_slice()));
-        }
+            Arc::from(collected.as_slice())
+        });
+        self.dirty_surfaces.pre_mark_with_leftovers(
+            pre_mark_seq,
+            Arc::from(next_rows.as_slice()),
+            trimmed_owed,
+        );
 
         let marks = [(image_id, next_rows.as_slice(), !uncovered.is_empty())];
         let trim_refs: Vec<(u64, &[(u64, u64)])> = trim_cuts

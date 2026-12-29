@@ -878,57 +878,64 @@ impl DirtySurfaceIndex {
         clippy::needless_pass_by_value,
         reason = "the caller gives its only copy away"
     )]
-    pub(crate) fn pre_mark(&self, seq: u64, ranges: Arc<[(u64, u64)]>) {
-        if ranges.is_empty() {
-            return;
-        }
-        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        if seq <= st.retired_seq {
-            return;
-        }
-        // ALWAYS record the entry in `pending_pre_marks` even when `merged` already covers it so
-        // an earlier op retiring from `merged` cannot unmark these bytes.
-        let already_covered = ranges_cover(&st.merged, &ranges);
-        let owed = Arc::clone(&ranges);
-        st.pending_pre_marks.push((seq, owed));
-        let total_count = st
-            .worker_count
-            .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
-        if already_covered {
-            self.count.store(total_count, Ordering::Release);
-            return;
-        }
-        st.merged.extend_from_slice(&ranges);
-        normalize_phys_ranges(&mut st.merged);
-        for &(s, l) in ranges.iter() {
-            self.pa_bloom.insert_range(s, l);
-        }
-        let (min_s, max_e) = match (st.merged.first(), st.merged.last()) {
-            (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
-            _ => (u64::MAX, 0),
-        };
-        self.min_start.store(min_s, Ordering::Release);
-        self.max_end.store(max_e, Ordering::Release);
-        self.count.store(total_count, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::Release);
-    }
-
-    /// Pre-marks `ranges` as dirty `Leftover` ranges for an in-flight `HandOverAsync` op tagged
-    /// with `seq` (retired/cancelled alongside [`Self::pre_mark`]).
+    /// Pre-marks `ranges` (and optional `leftover_ranges`) for an in-flight async worker op
+    /// tagged with `seq` under a single write lock.
     #[expect(
         clippy::needless_pass_by_value,
-        reason = "the caller gives its only copy away"
+        reason = "the caller gives its only copies away"
     )]
-    pub(crate) fn pre_mark_leftovers(&self, seq: u64, ranges: Arc<[(u64, u64)]>) {
-        if ranges.is_empty() {
+    pub(crate) fn pre_mark_with_leftovers(
+        &self,
+        seq: u64,
+        ranges: Arc<[(u64, u64)]>,
+        leftover_ranges: Option<Arc<[(u64, u64)]>>,
+    ) {
+        let has_ranges = !ranges.is_empty();
+        let has_leftovers = leftover_ranges.as_ref().is_some_and(|r| !r.is_empty());
+        if !has_ranges && !has_leftovers {
             return;
         }
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         if seq <= st.retired_seq {
             return;
         }
-        st.pending_leftover_pre_marks.push((seq, ranges));
-        self.rebuild_and_publish_leftovers_locked(&mut st);
+        if has_ranges {
+            // ALWAYS record the entry in `pending_pre_marks` even when `merged` already covers it
+            // so an earlier op retiring from `merged` cannot unmark these bytes.
+            let already_covered = ranges_cover(&st.merged, &ranges);
+            let owed = Arc::clone(&ranges);
+            st.pending_pre_marks.push((seq, owed));
+            let total_count = st
+                .worker_count
+                .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
+            if already_covered {
+                self.count.store(total_count, Ordering::Release);
+            } else {
+                st.merged.extend_from_slice(&ranges);
+                normalize_phys_ranges(&mut st.merged);
+                for &(s, l) in ranges.iter() {
+                    self.pa_bloom.insert_range(s, l);
+                }
+                let (min_s, max_e) = match (st.merged.first(), st.merged.last()) {
+                    (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
+                    _ => (u64::MAX, 0),
+                };
+                self.min_start.store(min_s, Ordering::Release);
+                self.max_end.store(max_e, Ordering::Release);
+                self.count.store(total_count, Ordering::Release);
+                self.generation.fetch_add(1, Ordering::Release);
+            }
+        }
+        if let Some(leftovers) = leftover_ranges
+            && !leftovers.is_empty()
+        {
+            st.pending_leftover_pre_marks.push((seq, leftovers));
+            self.rebuild_and_publish_leftovers_locked(&mut st);
+        }
+    }
+
+    pub(crate) fn pre_mark(&self, seq: u64, ranges: Arc<[(u64, u64)]>) {
+        self.pre_mark_with_leftovers(seq, ranges, None);
     }
 
     pub(crate) fn publish(&self, surfaces: Option<&ResidentSurfaceTable>) {

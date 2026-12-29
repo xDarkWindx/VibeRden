@@ -43,9 +43,12 @@ const UNIFORM_KEEP_MASK: usize = UNIFORM_KEEP_SETS - 1;
 type UniformKeepDirectSlot = (u64, u64, vk::Buffer, u64, u64, u32);
 
 /// Persistent cross-frame 2-way set-associative cache (`8,192` slots, zero heap churn) of
-/// `UboRingBuffer`-staged constant buffers keyed by `(cbuf_id, size)`.
+/// `UboRingBuffer`-staged constant buffers keyed by `(cbuf_id, size)`, fronted by a 4-slot L1 MRU
+/// array for repeated scene/camera/material cbufs across consecutive draws.
 /// Entries stay valid while `ring_head_abs - pos_abs <= UBO_RING_REUSE_WINDOW`.
 pub(super) struct UniformKeepCache {
+    recent: [UniformKeepDirectSlot; 4],
+    recent_cursor: u8,
     sets: Box<[[UniformKeepDirectSlot; 2]]>,
     clear_gen: u32,
 }
@@ -60,6 +63,8 @@ impl UniformKeepCache {
     pub(super) fn new() -> Self {
         let empty = (0, 0, vk::Buffer::null(), 0, 0, 0);
         Self {
+            recent: [empty; 4],
+            recent_cursor: 0,
             sets: vec![[empty; 2]; UNIFORM_KEEP_SETS].into_boxed_slice(),
             clear_gen: 1,
         }
@@ -80,13 +85,26 @@ impl UniformKeepCache {
         upload_u64: u64,
         ring_head_abs: u64,
     ) -> Option<(vk::Buffer, u64, u64)> {
-        let idx = Self::set_idx(cbuf_id, upload_u64);
-        let pair = self.sets.get(idx)?;
         let cur_gen = self.clear_gen;
-        for &(id, len, buf, off, pos_abs, slot_gen) in pair {
+        for &(id, len, buf, off, pos_abs, slot_gen) in &self.recent {
             if slot_gen == cur_gen && id == cbuf_id && len == upload_u64 {
                 return (ring_head_abs.saturating_sub(pos_abs) <= UBO_RING_REUSE_WINDOW)
                     .then_some((buf, off, pos_abs));
+            }
+        }
+        let idx = Self::set_idx(cbuf_id, upload_u64);
+        let pair = self.sets.get(idx)?;
+        for &(id, len, buf, off, pos_abs, slot_gen) in pair {
+            if slot_gen == cur_gen && id == cbuf_id && len == upload_u64 {
+                if ring_head_abs.saturating_sub(pos_abs) <= UBO_RING_REUSE_WINDOW {
+                    let r_idx = usize::from(self.recent_cursor & 3);
+                    self.recent_cursor = self.recent_cursor.wrapping_add(1);
+                    if let Some(slot) = self.recent.get_mut(r_idx) {
+                        *slot = (id, len, buf, off, pos_abs, cur_gen);
+                    }
+                    return Some((buf, off, pos_abs));
+                }
+                return None;
             }
         }
         None
@@ -99,10 +117,6 @@ impl UniformKeepCache {
         upload_u64: u64,
         triple: (vk::Buffer, u64, u64),
     ) {
-        let idx = Self::set_idx(cbuf_id, upload_u64);
-        let Some(pair) = self.sets.get_mut(idx) else {
-            return;
-        };
         let cur_gen = self.clear_gen;
         let entry = (
             cbuf_id,
@@ -112,6 +126,25 @@ impl UniformKeepCache {
             triple.2,
             cur_gen,
         );
+        let mut updated_recent = false;
+        for slot in &mut self.recent {
+            if slot.5 == cur_gen && slot.0 == cbuf_id && slot.1 == upload_u64 {
+                *slot = entry;
+                updated_recent = true;
+                break;
+            }
+        }
+        if !updated_recent {
+            let r_idx = usize::from(self.recent_cursor & 3);
+            self.recent_cursor = self.recent_cursor.wrapping_add(1);
+            if let Some(slot) = self.recent.get_mut(r_idx) {
+                *slot = entry;
+            }
+        }
+        let idx = Self::set_idx(cbuf_id, upload_u64);
+        let Some(pair) = self.sets.get_mut(idx) else {
+            return;
+        };
         let [w0, w1] = pair;
         if w0.5 == cur_gen && w0.0 == cbuf_id && w0.1 == upload_u64 {
             *w0 = entry;
@@ -136,10 +169,21 @@ impl UniformKeepCache {
         self.clear_gen = self.clear_gen.wrapping_add(1);
         if self.clear_gen == 0 {
             let empty = (0, 0, vk::Buffer::null(), 0, 0, 0);
+            self.recent = [empty; 4];
             self.sets.fill([empty; 2]);
             self.clear_gen = 1;
         }
     }
+}
+
+/// Reusable scratch vectors for [`prepare_descriptors`], eliminating ~1.6 KiB of per-draw stack
+/// zero-initialization and per-draw heap allocations on `vk-maxwell3d`.
+#[derive(Default)]
+pub(super) struct DescPrepScratch {
+    pub(super) bufs: Vec<(u32, vk::DescriptorBufferInfo)>,
+    pub(super) ssbos: Vec<(u32, vk::DescriptorBufferInfo)>,
+    pub(super) imgs: Vec<(u32, vk::DescriptorImageInfo)>,
+    pub(super) texel_bufs: Vec<(u32, vk::BufferView)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1058,9 +1102,8 @@ fn prepare_ssbo_descriptors_into(
     arena: &mut UploadArena,
     transient: &mut DrawTransient,
     resident_ssbos: &mut ResidentSsboBuffers,
-    stack: &mut [(u32, vk::DescriptorBufferInfo); 16],
-    heap: &mut Vec<(u32, vk::DescriptorBufferInfo)>,
-) -> Res<(usize, bool)> {
+    out: &mut Vec<(u32, vk::DescriptorBufferInfo)>,
+) -> Res<bool> {
     let has_shared_ssbos = !shared_ssbos.is_empty();
     let mut all_persistent = !has_shared_ssbos;
     let mut shared_member_map: BTreeMap<(u8, u32), vk::DescriptorBufferInfo> = BTreeMap::new();
@@ -1107,27 +1150,16 @@ fn prepare_ssbo_descriptors_into(
         }
     }
 
-    let use_heap = specs.len() > stack.len();
-    if use_heap {
-        heap.reserve(specs.len());
-    }
-    let mut count = 0usize;
-    macro_rules! push_ssbo {
-        ($item:expr) => {
-            if use_heap {
-                heap.push($item);
-            } else if let Some(slot) = stack.get_mut(count) {
-                *slot = $item;
-            }
-            count = count.saturating_add(1);
-        };
+    out.clear();
+    if out.capacity() < specs.len() {
+        out.reserve(specs.len().saturating_sub(out.len()));
     }
     for spec in specs {
         if has_shared_ssbos
             && let Some(&info) =
                 shared_member_map.get(&(spec.stage.as_u8(), spec.descriptor_binding))
         {
-            push_ssbo!((spec.descriptor_binding, info));
+            out.push((spec.descriptor_binding, info));
             continue;
         }
         if let Some(zeros) =
@@ -1147,7 +1179,7 @@ fn prepare_ssbo_descriptors_into(
                 .buffer(buf)
                 .offset(offset)
                 .range(zeros.len() as u64);
-            push_ssbo!((spec.descriptor_binding, info));
+            out.push((spec.descriptor_binding, info));
             continue;
         }
         if let Some((buffer, offset_u64, len_u64)) = resident_ssbos.resident_for_binding(
@@ -1160,7 +1192,7 @@ fn prepare_ssbo_descriptors_into(
                 .buffer(buffer)
                 .offset(offset_u64)
                 .range(len_u64);
-            push_ssbo!((spec.descriptor_binding, info));
+            out.push((spec.descriptor_binding, info));
             continue;
         }
         let (data, len_u64) =
@@ -1180,7 +1212,7 @@ fn prepare_ssbo_descriptors_into(
                 .buffer(buf)
                 .offset(offset)
                 .range(len_u64);
-            push_ssbo!((spec.descriptor_binding, info));
+            out.push((spec.descriptor_binding, info));
             continue;
         }
         let sb = VkBufferEntry::create_readback(ctx, len_u64, BufUse::STORAGE_BUFFER)?;
@@ -1195,10 +1227,10 @@ fn prepare_ssbo_descriptors_into(
         transient
             .ssbos
             .push((spec.descriptor_binding, spec.writable, data.len(), sb));
-        push_ssbo!((spec.descriptor_binding, info));
+        out.push((spec.descriptor_binding, info));
     }
     resident_ssbos.draw_resident_bindings.clear();
-    Ok((count, all_persistent))
+    Ok(all_persistent)
 }
 
 pub(super) const UBO_UPLOAD_ALIGN: u64 = 256;
@@ -2165,6 +2197,7 @@ pub(super) fn prepare_descriptors(
     mut persistent_desc_cache: Option<&mut DescSetCache>,
     perf: Option<&Vk3dPerfAtomics>,
     mut ubo_gpu_copies: Option<&mut Vec<(vk::Buffer, u64, vk::Buffer, u64)>>,
+    prep_scratch: &mut DescPrepScratch,
 ) -> Res<Option<PreparedSet0>> {
     let timing_on = perf.is_some_and(Vk3dPerfAtomics::timing_enabled);
     let t_cb = timing_on.then(Instant::now);
@@ -2303,78 +2336,43 @@ pub(super) fn prepare_descriptors(
         )?;
         Ok((buf, offset, upload_u64))
     };
-    let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 24];
-    let mut buf_heap: Vec<(u32, vk::DescriptorBufferInfo)>;
-    let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] =
-        if in_binding_order && !has_resident_ubos && pipe.cbuf_bindings.len() <= 24 {
-            // Inline fast path for the common case (no resident UBOs, already in binding order),
-            // avoiding the multi-argument closure call per cbuf binding.
-            for (binding_idx, (slot, spec)) in
-                buf_stack.iter_mut().zip(&pipe.cbuf_bindings).enumerate()
-            {
-                let &(_, _, data) = cbufs
-                    .get(binding_idx)
-                    .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
-                let cbuf_id = cbuf_ids.get(binding_idx).copied().unwrap_or(0);
-                let (upload_u64, upload_usize) = validate_cbuf_upload_range(
-                    data.len(),
-                    spec.bound_bytes(data.len()),
-                    max_uniform_buffer_range,
-                )?;
-                let (buf, offset) = alloc_or_keep_cbuf(
-                    data,
-                    cbuf_id,
-                    upload_u64,
-                    upload_usize,
-                    transient,
-                    &mut all_ubos_persistent,
-                )?;
-                let desc_offset = if use_dynamic_ubos {
-                    push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
-                    0
-                } else {
-                    offset
-                };
-                *slot = (
-                    spec.descriptor_binding,
-                    vk::DescriptorBufferInfo::default()
-                        .buffer(buf)
-                        .offset(desc_offset)
-                        .range(upload_u64),
-                );
-            }
-            buf_stack
-                .get(..pipe.cbuf_bindings.len())
-                .unwrap_or(&buf_stack)
-        } else if pipe.cbuf_bindings.len() <= 24 {
-            for (binding_idx, (slot, spec)) in
-                buf_stack.iter_mut().zip(&pipe.cbuf_bindings).enumerate()
-            {
-                let (buf, offset, upload_u64) = resolve_cbuf_desc(
-                    binding_idx,
-                    spec,
-                    transient,
-                    resident_ssbos,
-                    &mut ubo_gpu_copies,
-                    &mut all_ubos_persistent,
-                )?;
-                let desc_offset = if use_dynamic_ubos {
-                    push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
-                    0
-                } else {
-                    offset
-                };
-                let info = vk::DescriptorBufferInfo::default()
+    prep_scratch.bufs.clear();
+    if in_binding_order && !has_resident_ubos {
+        // Inline fast path for the common case (no resident UBOs, already in binding order),
+        // avoiding the multi-argument closure call per cbuf binding.
+        for (binding_idx, spec) in pipe.cbuf_bindings.iter().enumerate() {
+            let &(_, _, data) = cbufs
+                .get(binding_idx)
+                .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+            let cbuf_id = cbuf_ids.get(binding_idx).copied().unwrap_or(0);
+            let (upload_u64, upload_usize) = validate_cbuf_upload_range(
+                data.len(),
+                spec.bound_bytes(data.len()),
+                max_uniform_buffer_range,
+            )?;
+            let (buf, offset) = alloc_or_keep_cbuf(
+                data,
+                cbuf_id,
+                upload_u64,
+                upload_usize,
+                transient,
+                &mut all_ubos_persistent,
+            )?;
+            let desc_offset = if use_dynamic_ubos {
+                push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
+                0
+            } else {
+                offset
+            };
+            prep_scratch.bufs.push((
+                spec.descriptor_binding,
+                vk::DescriptorBufferInfo::default()
                     .buffer(buf)
                     .offset(desc_offset)
-                    .range(upload_u64);
-                *slot = (spec.descriptor_binding, info);
-            }
-            buf_stack
-                .get(..pipe.cbuf_bindings.len())
-                .unwrap_or(&buf_stack)
-        } else {
-        buf_heap = Vec::with_capacity(pipe.cbuf_bindings.len());
+                    .range(upload_u64),
+            ));
+        }
+    } else {
         for (binding_idx, spec) in pipe.cbuf_bindings.iter().enumerate() {
             let (buf, offset, upload_u64) = resolve_cbuf_desc(
                 binding_idx,
@@ -2390,20 +2388,20 @@ pub(super) fn prepare_descriptors(
             } else {
                 offset
             };
-            let info = vk::DescriptorBufferInfo::default()
-                .buffer(buf)
-                .offset(desc_offset)
-                .range(upload_u64);
-            buf_heap.push((spec.descriptor_binding, info));
+            prep_scratch.bufs.push((
+                spec.descriptor_binding,
+                vk::DescriptorBufferInfo::default()
+                    .buffer(buf)
+                    .offset(desc_offset)
+                    .range(upload_u64),
+            ));
         }
-        &buf_heap
-    };
+    }
+    let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] = &prep_scratch.bufs;
     if let (Some(p), Some(t)) = (perf, t_cb) {
         Vk3dPerfAtomics::add_ns(&p.wk_cb_ns, t);
     }
 
-    let mut ssbo_stack = [(0u32, vk::DescriptorBufferInfo::default()); 16];
-    let mut ssbo_heap: Vec<(u32, vk::DescriptorBufferInfo)> = Vec::new();
     let (ssbo_infos, all_ssbos_persistent): (&[(u32, vk::DescriptorBufferInfo)], bool) =
         if pipe.ssbo_bindings.is_empty() && shared_ssbos.is_empty() {
             if !resident_ssbos.draw_resident_bindings.is_empty() {
@@ -2412,7 +2410,7 @@ pub(super) fn prepare_descriptors(
             (&[], true)
         } else {
             let t_ssbo = timing_on.then(Instant::now);
-            let (n, all_p) = prepare_ssbo_descriptors_into(
+            let all_p = prepare_ssbo_descriptors_into(
                 ctx,
                 &pipe.ssbo_bindings,
                 ssbos,
@@ -2422,67 +2420,37 @@ pub(super) fn prepare_descriptors(
                 arena,
                 transient,
                 resident_ssbos,
-                &mut ssbo_stack,
-                &mut ssbo_heap,
+                &mut prep_scratch.ssbos,
             )?;
             if let (Some(p), Some(t)) = (perf, t_ssbo) {
                 Vk3dPerfAtomics::add_ns(&p.wk_ssbo_ns, t);
             }
-            let slice = if pipe.ssbo_bindings.len() > ssbo_stack.len() {
-                &ssbo_heap
-            } else {
-                ssbo_stack.get(..n).unwrap_or(&ssbo_stack)
-            };
-            (slice, all_p)
+            (&prep_scratch.ssbos, all_p)
         };
 
-    let mut img_stack = [(0u32, vk::DescriptorImageInfo::default()); 8];
-    let mut img_heap: Vec<(u32, vk::DescriptorImageInfo)>;
-    let mut texel_buf_infos: Vec<(u32, vk::BufferView)> = Vec::new();
-    let image_infos: &[(u32, vk::DescriptorImageInfo)] = if pipe.tex2d_bindings.len() <= 8 {
-        let mut n = 0usize;
-        for spec in &pipe.tex2d_bindings {
-            let tex = bound_textures
-                .get(&(spec.stage.as_u8(), spec.slot))
-                .ok_or(E::RecorderStateViolation("missing_texture_2d_binding"))?;
-            if spec.is_texel_buffer {
-                if tex.buffer_view == vk::BufferView::null() {
-                    return Err(E::RecorderStateViolation("missing_texel_buffer_view"));
-                }
-                texel_buf_infos.push((spec.descriptor_binding, tex.buffer_view));
-            } else {
-                let info = vk::DescriptorImageInfo::default()
-                    .sampler(tex.sampler)
-                    .image_view(tex.view)
-                    .image_layout(tex.layout);
-                if let Some(slot) = img_stack.get_mut(n) {
-                    *slot = (spec.descriptor_binding, info);
-                    n = n.saturating_add(1);
-                }
+    prep_scratch.imgs.clear();
+    prep_scratch.texel_bufs.clear();
+    for spec in &pipe.tex2d_bindings {
+        let tex = bound_textures
+            .get(&(spec.stage.as_u8(), spec.slot))
+            .ok_or(E::RecorderStateViolation("missing_texture_2d_binding"))?;
+        if spec.is_texel_buffer {
+            if tex.buffer_view == vk::BufferView::null() {
+                return Err(E::RecorderStateViolation("missing_texel_buffer_view"));
             }
+            prep_scratch
+                .texel_bufs
+                .push((spec.descriptor_binding, tex.buffer_view));
+        } else {
+            let info = vk::DescriptorImageInfo::default()
+                .sampler(tex.sampler)
+                .image_view(tex.view)
+                .image_layout(tex.layout);
+            prep_scratch.imgs.push((spec.descriptor_binding, info));
         }
-        img_stack.get(..n).unwrap_or(&img_stack)
-    } else {
-        img_heap = Vec::with_capacity(pipe.tex2d_bindings.len());
-        for spec in &pipe.tex2d_bindings {
-            let tex = bound_textures
-                .get(&(spec.stage.as_u8(), spec.slot))
-                .ok_or(E::RecorderStateViolation("missing_texture_2d_binding"))?;
-            if spec.is_texel_buffer {
-                if tex.buffer_view == vk::BufferView::null() {
-                    return Err(E::RecorderStateViolation("missing_texel_buffer_view"));
-                }
-                texel_buf_infos.push((spec.descriptor_binding, tex.buffer_view));
-            } else {
-                let info = vk::DescriptorImageInfo::default()
-                    .sampler(tex.sampler)
-                    .image_view(tex.view)
-                    .image_layout(tex.layout);
-                img_heap.push((spec.descriptor_binding, info));
-            }
-        }
-        &img_heap
-    };
+    }
+    let image_infos: &[(u32, vk::DescriptorImageInfo)] = &prep_scratch.imgs;
+    let texel_buf_infos: &[(u32, vk::BufferView)] = &prep_scratch.texel_bufs;
     let storage_img_infos = if pipe.storage_image_bindings.is_empty() && storage_images.is_empty() {
         Vec::new()
     } else {

@@ -1252,6 +1252,7 @@ impl Maxwell3dVkSession {
             None,
             None,
             None,
+            &mut self.desc_prep_scratch,
         )
     }
 
@@ -2318,6 +2319,7 @@ impl Maxwell3dVkSession {
             None,
             None,
             None,
+            &mut self.desc_prep_scratch,
         )
     }
 

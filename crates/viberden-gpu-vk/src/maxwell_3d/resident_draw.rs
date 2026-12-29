@@ -985,6 +985,7 @@ impl Maxwell3dVkSession {
                 Some(&mut self.persistent_desc_cache),
                 Some(&self.perf),
                 Some(&mut scratch.ubo_gpu_copies),
+                &mut self.desc_prep_scratch,
             )?;
             if ps.as_ref().is_some_and(|p| p.allocated_from_reusable) {
                 self.reusable_desc_pool_allocs = self.reusable_desc_pool_allocs.saturating_add(1);

@@ -233,7 +233,9 @@ impl Maxwell3dVkSession {
         }
         let mut changed = false;
         if let Some(entry) = self.resident_surfaces.get_mut_by_handle(handle) {
-            let epoch_changed = epoch.is_some() && entry.region_write_epoch != epoch;
+            let has_effective_stamps = !stamps.is_empty() || !entry.page_stamps.is_empty();
+            let epoch_changed =
+                has_effective_stamps && epoch.is_some() && entry.region_write_epoch != epoch;
             let stamps_changed = !stamps.is_empty()
                 && !Arc::ptr_eq(&entry.page_stamps, stamps)
                 && entry.page_stamps.as_ref() != stamps.as_ref();
@@ -268,7 +270,9 @@ impl Maxwell3dVkSession {
         }
         let mut changed = false;
         if let Some(entry) = self.resident_surfaces.get_mut(key) {
-            let epoch_changed = epoch.is_some() && entry.region_write_epoch != epoch;
+            let has_effective_stamps = !stamps.is_empty() || !entry.page_stamps.is_empty();
+            let epoch_changed =
+                has_effective_stamps && epoch.is_some() && entry.region_write_epoch != epoch;
             let stamps_changed =
                 !stamps.is_empty() && entry.page_stamps.as_ref() != stamps.as_ref();
             if epoch_changed || stamps_changed {

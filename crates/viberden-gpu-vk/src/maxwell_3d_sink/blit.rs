@@ -812,6 +812,9 @@ impl ImageStage {
         });
         let dst_already_dirty = dst_snap.is_some_and(|s| s.dirty_on_gpu);
         let src_already_present = src_snap.is_some();
+        if !self.partial_clean_watches.is_empty() {
+            self.partial_clean_watches.remove(&req.dst_key);
+        }
         self.mark_written_again([&req.dst_key], &snapshots, &mut work_seqs, bus)?;
         if !is_verify && dst_already_dirty && src_already_present && superseded_image_ids.is_empty()
         {

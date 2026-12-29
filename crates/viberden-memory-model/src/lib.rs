@@ -39,7 +39,8 @@ pub use guest_access::{
     PodBufferStrategy, pod_buffer_strategy,
 };
 pub use page_ledger::{
-    ArmRoPagesOutcome, ContentEpochClock, CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind,
+    ArmRoPagesOutcome, ArmRoPartialOutcome, ContentEpochClock, CpuWriteOutcome, DisarmOutcome,
+    EmulatorWriteKind,
     HostMappingEligibility, HostPageAccess, MAX_RECOVERY_DISCARD_RECORDS, PAGE_LEDGER_CHUNK_PAGES,
     PAGE_STAMP_CLOSED_BIT, PAGE_STAMP_EPOCH_MASK, PAGE_STAMP_GPU_DIRTY_BIT, PageLedger,
     PageLedgerCounters, PageLedgerError, PageProtectionState, PageRewatchConfig, PageSnapshot,

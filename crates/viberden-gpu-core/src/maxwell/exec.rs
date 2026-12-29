@@ -958,6 +958,48 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     fn undo_reverts(&self) -> u64 {
         0
     }
+
+    /// Current command sequence number on split `ImageStage` buses (`0` on non-split buses).
+    fn current_op_seq(&self) -> u64 {
+        0
+    }
+
+    /// Like [`Self::arm_ro_gpu_range`], but tolerates up to `max_volatile` `Volatile` pages,
+    /// future `DataStage` SSBO producer pages, and future `UndoJournal` entries
+    /// (`op_seq > current_op_seq`).
+    fn arm_ro_gpu_range_partial(
+        &mut self,
+        _gpu_va: GpuVAddr,
+        _len: ByteLen,
+        _max_volatile: usize,
+    ) -> Result<Option<PartialRoWatch>, GpuExecError> {
+        Ok(None)
+    }
+
+    /// Lock-free exact comparison of raw `page_stamp_mirror` words for future-producer watches.
+    fn validate_raw_physical_page_stamps(&self, _raw_stamps: &[(PageIndex, u64)]) -> bool {
+        false
+    }
+
+    /// Like [`Self::bytes_equal_physical`], but replays `UndoJournal` entries on split
+    /// `ImageStage` buses when comparing `<= 4096` bytes.
+    fn bytes_equal_physical_at_op(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+        self.bytes_equal_physical(phys, expected)
+    }
+}
+
+/// Result of [`GpuMemoryBus::arm_ro_gpu_range_partial`].
+#[derive(Debug, Clone, Default)]
+pub struct PartialRoWatch {
+    /// Quiet/disjoint pages armed RO with their `(PageIndex, ContentEpoch)` stamps.
+    pub armed_stamps: Vec<(PageIndex, ContentEpoch)>,
+    /// `Volatile` pages skipped so the caller can byte-compare them.
+    pub unarmed_volatile: Vec<PageIndex>,
+    /// Raw `page_stamp_mirror` words (with `PAGE_STAMP_GPU_DIRTY_BIT` intact) for future-`op_seq`
+    /// SSBO producer pages verified by `DirtySsboIndex`.
+    pub future_producer_stamps: Vec<(PageIndex, u64)>,
+    /// Earliest command `op_seq > current_op_seq` where a future SSBO or `UndoJournal` write lands.
+    pub valid_until_op_seq: Option<u64>,
 }
 
 /// Batched coherence epochs snapshot from [`GpuMemoryBus::bus_epoch_snapshot`].

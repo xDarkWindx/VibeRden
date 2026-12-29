@@ -670,6 +670,19 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.overlaps_exact_phys(phys_ranges)
     }
 
+    /// Returns `(allowed_future_producer_ids, earliest_future_op_seq)` for an `ImageStage`
+    /// clean-surface watch at `cur_op`, or `None` if an in-flight landing or pre-`cur_op` SSBO
+    /// write overlaps `phys_ranges`.
+    #[must_use]
+    pub fn future_ssbo_producers_for_image_read(
+        &self,
+        cur_op: u64,
+        phys_ranges: &[(u64, u64)],
+    ) -> Option<(Vec<u64>, Option<u64>)> {
+        self.dirty_ssbos
+            .future_ssbo_producers_for_image_read(cur_op, phys_ranges)
+    }
+
     /// Returns `true` iff every range in `ranges` resides on an active dirty SSBO page (with no
     /// dirty resident surface sharing the page and no early landing active) and does not overlap
     /// any exact compute-written byte span, allowing a sub-page CPU read to bypass GPU landing.

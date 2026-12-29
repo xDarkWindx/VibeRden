@@ -120,6 +120,7 @@ use image_stage::ImageStage;
 pub use bindless_heap::{global_heap_diag, global_heap_ns_diag};
 pub use clear::global_clear_diag;
 pub use compute_ssbos::global_cp_ssbo_diag;
+pub use draw::global_rt_miss_diag;
 pub use ssbo_cache::{global_ssbo_patch_diag, global_ssbo_probe_diag};
 pub use image_writes::{
     ImageWritesInFlight, SharedImageWrites, WordInFlight, global_image_write_wait_causes,
@@ -585,6 +586,7 @@ impl VkMaxwell3dSink {
             scratch_res_tex_ranges: Vec::new(),
             last_rt_zeta: None,
             rt_zeta_memo: FxHashMap::default(),
+            partial_clean_watches: FxHashMap::default(),
             draw_seq: 0,
             stage_tex_bank_memo: [FxHashMap::default(), FxHashMap::default()],
             changed_mappings: stage_memory::ChangedMappings::default(),

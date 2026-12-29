@@ -945,6 +945,14 @@ impl ImageStage {
         let zeta_already_dirty = zeta_req
             .as_ref()
             .is_none_or(|z| surfaces.get(&z.key).is_some_and(|s| s.dirty_on_gpu));
+        if !self.partial_clean_watches.is_empty() {
+            if let Some(c) = color_req.as_ref() {
+                self.partial_clean_watches.remove(&c.key);
+            }
+            if let Some(z) = zeta_req.as_ref() {
+                self.partial_clean_watches.remove(&z.key);
+            }
+        }
         let t_mw = self.perf.start_timer();
         self.mark_written_again(
             color_req

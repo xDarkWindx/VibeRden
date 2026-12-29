@@ -596,6 +596,50 @@ impl DirtySsboRecord {
         }
     }
 
+    /// Returns `Err(())` when any write visible at `cur_op` (`op < cur_op`) overlaps `phys_ranges`.
+    /// Otherwise returns `Ok(min_future_op)` with the earliest `op >= cur_op` overlapping
+    /// `phys_ranges` (`None` if no future span overlaps).
+    pub(super) fn classify_phys_overlap_at_op(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        cur_op: u64,
+    ) -> Result<Option<u64>, ()> {
+        if self.whole_page_registered {
+            return if self.first_op_seq < cur_op {
+                Err(())
+            } else {
+                Ok(Some(self.first_op_seq))
+            };
+        }
+        if self.exact_phys_overlaps_before(phys_ranges, cur_op) {
+            return Err(());
+        }
+        let mut min_future: Option<u64> = None;
+        if !self.dirty_span_ops.is_empty() {
+            for &(s, e, op) in &self.dirty_span_ops {
+                if op < cur_op || s >= e {
+                    continue;
+                }
+                if min_future.is_some_and(|m| op >= m) {
+                    continue;
+                }
+                let clipped = clip_segments_to_spans(&self.phys_segments, &[(s, e)]);
+                let hits = phys_ranges.iter().any(|&(start, len)| {
+                    let end = start.saturating_add(len);
+                    clipped
+                        .iter()
+                        .any(|&(cs, cl)| start < cs.saturating_add(cl) && cs < end)
+                });
+                if hits {
+                    min_future = Some(op);
+                }
+            }
+        } else if self.exact_phys_overlaps(phys_ranges) {
+            min_future = Some(self.first_op_seq);
+        }
+        Ok(min_future)
+    }
+
     /// Returns `true` when any exact GPU-written byte span from `op < op_seq` overlaps `phys_ranges`.
     pub(super) fn exact_phys_overlaps_before(
         &self,

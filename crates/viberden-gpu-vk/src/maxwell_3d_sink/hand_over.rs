@@ -267,6 +267,12 @@ impl ImageStage {
         for (snap, rows) in added.iter().zip(&rows) {
             self.note_written(snap.image_id, rows, work_seq);
         }
+        if !self.partial_clean_watches.is_empty() {
+            self.partial_clean_watches.remove(next.key);
+            for &(_, src_key, ..) in &drawn {
+                self.partial_clean_watches.remove(src_key);
+            }
+        }
         let (expected_surface_count, expected_dirty_count) =
             self.apply_optimistic_surface_updates(added, &removed, unknown_storage);
         let sent = self.send_async_worker_msg(WorkerMsg::HandOverAsync {
@@ -435,6 +441,12 @@ impl ImageStage {
         }
         self.note_written(image_id, &next_rows, work_seq);
 
+        if !self.partial_clean_watches.is_empty() {
+            self.partial_clean_watches.remove(next.key);
+            for &(_, src_key, ..) in drawn {
+                self.partial_clean_watches.remove(src_key);
+            }
+        }
         let (expected_surface_count, expected_dirty_count) = self
             .apply_optimistic_surface_updates_with_trims(
                 vec![next_snap],

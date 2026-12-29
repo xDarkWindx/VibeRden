@@ -592,6 +592,29 @@ impl UndoJournal {
         false
     }
 
+    /// Returns the earliest `entry.op_seq > p_op_seq` overlapping `phys_ranges`, if any.
+    #[inline]
+    pub fn first_op_seq_after(&self, p_op_seq: u64, phys_ranges: &[(u64, u64)]) -> Option<u64> {
+        if phys_ranges.is_empty() || self.active_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        if !self.may_overlap_ranges_lockfree(phys_ranges) {
+            return None;
+        }
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let first_idx = guard.entries.partition_point(|e| e.op_seq <= p_op_seq);
+        for entry in guard.entries.range(first_idx..) {
+            let e_end = entry.pa.saturating_add(entry.len as u64);
+            for &(pa, len) in phys_ranges {
+                if len > 0 && pa < e_end && entry.pa < pa.saturating_add(len) {
+                    return Some(entry.op_seq);
+                }
+            }
+        }
+        None
+    }
+
     /// Patches the `"previous bytes"` of the FIRST undo entry with `entry.op_seq > p_op_seq`
     /// covering each byte of `[pa, pa + gpu_bytes.len())` (`docs/architecture.md` §5.4 Rule 3).
     ///

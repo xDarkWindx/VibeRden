@@ -520,6 +520,33 @@ pub enum ArmRoPagesOutcome {
     ProducerBlocked,
 }
 
+/// Outcome of [`PageLedger::arm_ro_and_snapshot_pages_partial`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArmRoPartialOutcome {
+    /// Non-volatile pages were armed (or kept beside disjoint producers); `unarmed_volatile` lists
+    /// the skipped `Volatile` pages (`len <= max_volatile`), and `producer_pages` lists producer
+    /// pages accepted by `allow_producer` (left with `PAGE_STAMP_GPU_DIRTY_BIT` intact).
+    Armed {
+        /// Pages that transitioned into `Armed` and require fastmem protection synchronization.
+        changed_pages: Vec<PageIndex>,
+        /// Snapshot of `(PageIndex, ContentEpoch)` for every non-volatile, non-overlapping page.
+        stamps: Vec<(PageIndex, ContentEpoch)>,
+        /// `Volatile` pages left unarmed so the caller can byte-compare them.
+        unarmed_volatile: Vec<PageIndex>,
+        /// Producer pages whose overlapping owners were accepted by `allow_producer`.
+        producer_pages: Vec<PageIndex>,
+    },
+    /// More than `max_volatile` pages were `Volatile`; no pages were mutated.
+    TooManyVolatile {
+        /// Total `Volatile` pages seen across the input slice.
+        volatile_pages: usize,
+        /// Total pages in the input slice.
+        total_pages: usize,
+    },
+    /// A GPU producer holds at least one of the bytes asked for; no pages were mutated.
+    ProducerBlocked,
+}
+
 /// Result of [`PageLedger::record_guest_ram_write`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CpuWriteOutcome {
@@ -2117,6 +2144,151 @@ impl PageLedger {
         Ok(ArmRoPagesOutcome::Armed {
             changed_pages,
             stamps,
+        })
+    }
+
+    /// Like [`Self::arm_ro_and_snapshot_pages`], but tolerates up to `max_volatile`
+    /// `Volatile` pages and producer pages whose overlapping owners all satisfy
+    /// `allow_producer`. Allowed overlapping producer pages are returned in `producer_pages`
+    /// without inserting into `stamped_beside_producer`, keeping `PAGE_STAMP_GPU_DIRTY_BIT` intact.
+    /// Returns `TooManyVolatile` or `ProducerBlocked` with zero mutations if limits are violated.
+    pub fn arm_ro_and_snapshot_pages_partial(
+        &mut self,
+        pages: &[PageIndex],
+        ranges: &[(GuestPAddr, ByteLen)],
+        max_volatile: usize,
+        allow_producer: impl Fn(ProducerOwner) -> bool,
+    ) -> Result<ArmRoPartialOutcome, PageLedgerError> {
+        let mut volatile_count = 0_usize;
+        let mut allowed_prod_pages: Vec<PageIndex> = Vec::new();
+        for &page in pages {
+            self.validate_page(page)?;
+            let rec = self.read_record_or_default(page);
+            match rec.protection_state {
+                PageProtectionState::Volatile => {
+                    volatile_count = volatile_count.saturating_add(1);
+                    continue;
+                }
+                PageProtectionState::Producer | PageProtectionState::Landing(_) => {
+                    let (page_start, page_end) = page_byte_bounds(page);
+                    let mut overlaps_producer = false;
+                    for &owner in self.page_producers.of(page) {
+                        let Some(exts) = self.producer_extents.get(&owner) else {
+                            continue;
+                        };
+                        let hits = exts.iter().any(|ext| {
+                            let es = ext.paddr.get().max(page_start);
+                            let ee = ext.end_paddr().min(page_end);
+                            es < ee
+                                && ranges.iter().any(|&(paddr, len)| {
+                                    let rs = paddr.get();
+                                    let re = rs.saturating_add(len.get());
+                                    rs < ee && re > es
+                                })
+                        });
+                        if hits {
+                            if !allow_producer(owner) {
+                                return Ok(ArmRoPartialOutcome::ProducerBlocked);
+                            }
+                            overlaps_producer = true;
+                        }
+                    }
+                    if overlaps_producer {
+                        allowed_prod_pages.push(page);
+                    }
+                }
+                PageProtectionState::Armed
+                | PageProtectionState::Untracked
+                | PageProtectionState::Quiet => {}
+            }
+            if !rec.has_any_watch() {
+                if rec.watch_images.checked_add(1).is_none() {
+                    return Err(PageLedgerError::RefCountOverflow { page });
+                }
+                if stamp_watch_owner(page).is_none() {
+                    return Err(PageLedgerError::PageOutOfBounds {
+                        page,
+                        total_pages: self.total_guest_pages,
+                    });
+                }
+            }
+        }
+
+        if volatile_count > max_volatile {
+            return Ok(ArmRoPartialOutcome::TooManyVolatile {
+                volatile_pages: volatile_count,
+                total_pages: pages.len(),
+            });
+        }
+
+        let mut changed_pages = Vec::new();
+        let mut stamps = Vec::with_capacity(
+            pages
+                .len()
+                .saturating_sub(volatile_count)
+                .saturating_sub(allowed_prod_pages.len()),
+        );
+        let mut unarmed_volatile = Vec::with_capacity(volatile_count);
+        let mut producer_pages = Vec::with_capacity(allowed_prod_pages.len());
+        let mut allowed_idx = 0_usize;
+        for &page in pages {
+            let state = self.read_record_or_default(page).protection_state;
+            if state == PageProtectionState::Volatile {
+                unarmed_volatile.push(page);
+                continue;
+            }
+            if allowed_prod_pages.get(allowed_idx) == Some(&page) {
+                allowed_idx = allowed_idx.saturating_add(1);
+                if let Some(rec) = self.ensure_record_mut(page)
+                    && !rec.has_any_watch()
+                {
+                    rec.watch_images = rec.watch_images.saturating_add(1);
+                    if let Some(owner) = stamp_watch_owner(page) {
+                        let next_page = PageIndex::new(page.get().saturating_add(1));
+                        let _ = self.watch_owners.insert(owner, vec![(page, next_page)]);
+                    }
+                }
+                producer_pages.push(page);
+                continue;
+            }
+            if state.is_producer_or_landing() && !self.is_stamped_beside(page) {
+                let epoch = self.content_epoch_clock.advance()?;
+                if let Some(rec) = self.ensure_record_mut(page) {
+                    rec.content_epoch = epoch;
+                }
+                self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
+                self.insert_stamped_beside(page);
+            }
+            let Some(rec) = self.ensure_record_mut(page) else {
+                continue;
+            };
+            if matches!(
+                state,
+                PageProtectionState::Untracked | PageProtectionState::Quiet
+            ) {
+                rec.protection_state = PageProtectionState::Armed;
+                changed_pages.push(page);
+            }
+            stamps.push((page, rec.content_epoch));
+            if !rec.has_any_watch() {
+                rec.watch_images = rec.watch_images.saturating_add(1);
+                if let Some(owner) = stamp_watch_owner(page) {
+                    let next_page = PageIndex::new(page.get().saturating_add(1));
+                    let _ = self.watch_owners.insert(owner, vec![(page, next_page)]);
+                }
+            }
+        }
+        for &page in &changed_pages {
+            self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
+        }
+        if !changed_pages.is_empty() {
+            let _ = self.recompute_host_pages_slice(&changed_pages);
+        }
+        Ok(ArmRoPartialOutcome::Armed {
+            changed_pages,
+            stamps,
+            unarmed_volatile,
+            producer_pages,
         })
     }
 
@@ -11481,5 +11653,199 @@ mod tests {
             )],
         );
         assert_eq!(big_out.protection_batch.skipped_noop_host_pages(), 1);
+    }
+
+    #[test]
+    fn arm_ro_partial_arms_quiet_pages_and_skips_volatile_atomically() {
+        use super::ArmRoPartialOutcome;
+        let hp = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let mut ledger = PageLedger::new(
+            8,
+            hp,
+            PageRewatchConfig::Learned {
+                promote_after_consecutive_frames: 1,
+                demote_after_quiet_frames: 10,
+            },
+        )
+        .unwrap();
+        // Promote page 1 to Volatile.
+        let p0 = PageIndex::new(0);
+        let p1 = PageIndex::new(1);
+        let p2 = PageIndex::new(2);
+        let p3 = PageIndex::new(3);
+        let r1 = (GuestPAddr::new(GUEST_PAGE_SIZE), ByteLen::new(GUEST_PAGE_SIZE));
+        let _ = ledger.watch_write(test_buf_owner(1), r1.0, r1.1).unwrap();
+        let _ = ledger
+            .record_guest_ram_write(
+                r1.0,
+                r1.1,
+                EmulatorWriteKind::CpuTrapWrite,
+                Some(FrameId::new(1)),
+            )
+            .unwrap();
+        let _ = ledger.watch_write(test_buf_owner(1), r1.0, r1.1).unwrap();
+        let _ = ledger
+            .record_guest_ram_write(
+                r1.0,
+                r1.1,
+                EmulatorWriteKind::CpuTrapWrite,
+                Some(FrameId::new(2)),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger.page_snapshot(p1).unwrap().protection_state,
+            PageProtectionState::Volatile
+        );
+
+        let all_pages = [p0, p1, p2];
+        let all_range = [(GuestPAddr::new(0), ByteLen::new(GUEST_PAGE_SIZE * 3))];
+        // max_volatile == 0 refuses atomically without mutating p0 or p2.
+        assert_eq!(
+            ledger
+                .arm_ro_and_snapshot_pages_partial(&all_pages, &all_range, 0, |_| false)
+                .unwrap(),
+            ArmRoPartialOutcome::TooManyVolatile {
+                volatile_pages: 1,
+                total_pages: 3,
+            }
+        );
+        assert_eq!(
+            ledger.page_snapshot(p0).unwrap().protection_state,
+            PageProtectionState::Untracked
+        );
+        assert_eq!(
+            ledger.page_snapshot(p2).unwrap().protection_state,
+            PageProtectionState::Untracked
+        );
+
+        // Producer on p3 blocks atomically without mutating p0 or p2.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                test_img_prod(7),
+                GuestPAddr::new(GUEST_PAGE_SIZE * 3),
+                ByteLen::new(GUEST_PAGE_SIZE),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let prod_range = [(GuestPAddr::new(0), ByteLen::new(GUEST_PAGE_SIZE * 4))];
+        assert_eq!(
+            ledger
+                .arm_ro_and_snapshot_pages_partial(&[p0, p1, p2, p3], &prod_range, 4, |_| false)
+                .unwrap(),
+            ArmRoPartialOutcome::ProducerBlocked
+        );
+        assert_eq!(
+            ledger.page_snapshot(p0).unwrap().protection_state,
+            PageProtectionState::Untracked
+        );
+
+        // With max_volatile >= 1 and no blocking producer, arms p0 and p2 while skipping p1.
+        let outcome = ledger
+            .arm_ro_and_snapshot_pages_partial(&all_pages, &all_range, 1, |_| false)
+            .unwrap();
+        match outcome {
+            ArmRoPartialOutcome::Armed {
+                changed_pages,
+                stamps,
+                unarmed_volatile,
+                producer_pages,
+            } => {
+                assert_eq!(changed_pages, vec![p0, p2]);
+                assert_eq!(stamps.len(), 2);
+                assert_eq!(stamps[0].0, p0);
+                assert_eq!(stamps[1].0, p2);
+                assert_eq!(unarmed_volatile, vec![p1]);
+                assert!(producer_pages.is_empty());
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(
+            ledger.page_snapshot(p0).unwrap().protection_state,
+            PageProtectionState::Armed
+        );
+        assert_eq!(
+            ledger.page_snapshot(p1).unwrap().protection_state,
+            PageProtectionState::Volatile
+        );
+        assert_eq!(
+            ledger.page_snapshot(p2).unwrap().protection_state,
+            PageProtectionState::Armed
+        );
+    }
+
+    #[test]
+    fn arm_ro_partial_allows_filtered_producer_without_clearing_gpu_dirty_bit() {
+        use super::{ArmRoPartialOutcome, PAGE_STAMP_GPU_DIRTY_BIT};
+        let hp = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let mut ledger = PageLedger::new(8, hp, PageRewatchConfig::Always).unwrap();
+        let p0 = PageIndex::new(0);
+        let p1 = PageIndex::new(1);
+        let allowed_owner = test_img_prod(42);
+        let denied_owner = test_img_prod(99);
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                allowed_owner,
+                GuestPAddr::new(GUEST_PAGE_SIZE),
+                ByteLen::new(GUEST_PAGE_SIZE),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let range = [(GuestPAddr::new(0), ByteLen::new(GUEST_PAGE_SIZE * 2))];
+
+        // Non-matching owner is rejected atomically.
+        assert_eq!(
+            ledger
+                .arm_ro_and_snapshot_pages_partial(&[p0, p1], &range, 0, |o| o == denied_owner)
+                .unwrap(),
+            ArmRoPartialOutcome::ProducerBlocked
+        );
+        assert_eq!(
+            ledger.page_snapshot(p0).unwrap().protection_state,
+            PageProtectionState::Untracked
+        );
+
+        // Matching owner keeps Producer state & PAGE_STAMP_GPU_DIRTY_BIT while arming p0.
+        let outcome = ledger
+            .arm_ro_and_snapshot_pages_partial(&[p0, p1], &range, 0, |o| o == allowed_owner)
+            .unwrap();
+        match outcome {
+            ArmRoPartialOutcome::Armed {
+                changed_pages,
+                stamps,
+                unarmed_volatile,
+                producer_pages,
+            } => {
+                assert_eq!(changed_pages, vec![p0]);
+                assert_eq!(stamps.len(), 1);
+                assert_eq!(stamps[0].0, p0);
+                assert!(unarmed_volatile.is_empty());
+                assert_eq!(producer_pages, vec![p1]);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(!ledger.is_stamped_beside(p1));
+        assert_ne!(ledger.packed_page_stamp(p1) & PAGE_STAMP_GPU_DIRTY_BIT, 0);
+        assert!(ledger.page_snapshot(p1).unwrap().has_any_watch());
+
+        // Disarming the producer settles p1 straight into Armed because watch_images was set.
+        let _ = ledger
+            .disarm_gpu_producer_extent_at(
+                allowed_owner,
+                GuestPAddr::new(GUEST_PAGE_SIZE),
+                ByteLen::new(GUEST_PAGE_SIZE),
+                ledger.page_snapshot(p1).unwrap().image_producer.arm_gen,
+                WritePos::new(WorkSeq::new(1), 0),
+                GpuFenceSeq::new(1),
+                WritePos::new(WorkSeq::new(1), 0),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger.page_snapshot(p1).unwrap().protection_state,
+            PageProtectionState::Armed
+        );
+        assert_eq!(ledger.packed_page_stamp(p1) & PAGE_STAMP_GPU_DIRTY_BIT, 0);
     }
 }

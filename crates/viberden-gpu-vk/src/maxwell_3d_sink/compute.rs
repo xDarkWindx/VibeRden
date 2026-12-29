@@ -1075,6 +1075,13 @@ impl ImageStage {
                 }
             }
         }
+        if !self.partial_clean_watches.is_empty() {
+            for img in storage_images.iter().filter(|img| img.writable) {
+                if let Some(key) = img.resident_surface.as_ref() {
+                    self.partial_clean_watches.remove(key);
+                }
+            }
+        }
         self.mark_written_again(
             storage_images
                 .iter()

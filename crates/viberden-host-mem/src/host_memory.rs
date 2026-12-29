@@ -2151,6 +2151,19 @@ impl<T, L> HostMemory<T, L> {
         true
     }
 
+    /// Lock-free exact comparison of raw `page_stamp_mirror` words (including
+    /// `PAGE_STAMP_GPU_DIRTY_BIT` and `PAGE_STAMP_CLOSED_BIT`) for future-producer watches.
+    #[must_use]
+    pub fn validate_raw_physical_page_stamps(&self, raw_stamps: &[(PageIndex, u64)]) -> bool {
+        let mirror = &self.page_stamp_mirror;
+        for &(page, expected) in raw_stamps {
+            if mirror.stamp(page.get()) != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Lock-free scan appending every `(page, expected_epoch)` in `stamps` whose current epoch
     /// or producer state no longer matches `page_stamp_mirror` into `out_dirty_pages`.
     pub fn find_dirty_physical_pages(
@@ -4880,6 +4893,120 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
         ranges: &[(GuestPAddr, ByteLen)],
     ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, HostMemoryError> {
         self.arm_ro_and_snapshot_physical_pages_inner(ranges, false)
+    }
+
+    /// Like [`Self::try_arm_ro_and_snapshot_physical_pages`], but tolerates up to `max_volatile`
+    /// `Volatile` pages, returning `(armed_stamps, unarmed_volatile_pages, future_producer_stamps)`.
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns armed stamps, skipped volatile pages, and raw future-producer stamps"
+    )]
+    pub fn try_arm_ro_partial_and_snapshot_physical_pages(
+        &self,
+        ranges: &[(GuestPAddr, ByteLen)],
+        max_volatile: usize,
+    ) -> Result<
+        Option<(
+            Vec<(PageIndex, ContentEpoch)>,
+            Vec<PageIndex>,
+            Vec<(PageIndex, u64)>,
+        )>,
+        HostMemoryError,
+    > {
+        self.try_arm_ro_partial_and_snapshot_physical_pages_with_filter(
+            ranges,
+            max_volatile,
+            |_| false,
+        )
+    }
+
+    /// Like [`Self::try_arm_ro_partial_and_snapshot_physical_pages`], but also accepts overlapping
+    /// producer pages whose owners all satisfy `allow_producer`, returning their raw
+    /// `page_stamp_mirror` words (with `PAGE_STAMP_GPU_DIRTY_BIT` preserved) in the third vector.
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns armed stamps, skipped volatile pages, and raw future-producer stamps"
+    )]
+    pub fn try_arm_ro_partial_and_snapshot_physical_pages_with_filter(
+        &self,
+        ranges: &[(GuestPAddr, ByteLen)],
+        max_volatile: usize,
+        allow_producer: impl Fn(ProducerOwner) -> bool,
+    ) -> Result<
+        Option<(
+            Vec<(PageIndex, ContentEpoch)>,
+            Vec<PageIndex>,
+            Vec<(PageIndex, u64)>,
+        )>,
+        HostMemoryError,
+    > {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let mut unique_pages = Vec::new();
+        let mut spans = 0usize;
+        for &(paddr, len) in ranges {
+            if len.is_zero() {
+                continue;
+            }
+            let _ = self.device_memory.validate_physical_range(paddr, len)?;
+            let (start_page, end_page) = page_span_for_range(paddr, len)
+                .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
+            spans = spans.saturating_add(1);
+            for page_idx in start_page..end_page {
+                unique_pages.push(PageIndex::new(page_idx));
+            }
+        }
+        if unique_pages.is_empty() {
+            return Ok(Some((Vec::new(), Vec::new(), Vec::new())));
+        }
+        if spans > 1 {
+            unique_pages.sort_unstable();
+            unique_pages.dedup();
+        }
+        let mut state = self.lock_gate()?;
+        let (changed_pages, mut stamps, unarmed_volatile, producer_pages) = match state
+            .ledger
+            .arm_ro_and_snapshot_pages_partial(&unique_pages, ranges, max_volatile, allow_producer)?
+        {
+            viberden_memory_model::ArmRoPartialOutcome::Armed {
+                changed_pages,
+                stamps,
+                unarmed_volatile,
+                producer_pages,
+            } => (changed_pages, stamps, unarmed_volatile, producer_pages),
+            viberden_memory_model::ArmRoPartialOutcome::TooManyVolatile { .. }
+            | viberden_memory_model::ArmRoPartialOutcome::ProducerBlocked => return Ok(None),
+        };
+        sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
+        for (page, epoch) in &mut stamps {
+            if let Some(stamp) = self.page_stamp_mirror.stamp(page.get()) {
+                *epoch = ContentEpoch::new(stamp & PAGE_STAMP_EPOCH_MASK);
+            }
+        }
+        let mut future_producer_stamps = Vec::with_capacity(producer_pages.len());
+        for page in producer_pages {
+            let Some(raw) = self.page_stamp_mirror.stamp(page.get()) else {
+                return Ok(None);
+            };
+            future_producer_stamps.push((page, raw));
+        }
+        if !changed_pages.is_empty()
+            && let Some(binding) = &self.fastmem
+        {
+            let reserved_pages = self.trapped_reservation_pages();
+            sync_shared_fastmem_for_physical_pages(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                &changed_pages,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            )?;
+        }
+        Ok(Some((stamps, unarmed_volatile, future_producer_stamps)))
     }
 
     fn arm_ro_and_snapshot_physical_pages_inner(
@@ -8223,5 +8350,80 @@ mod tests {
             })
             .unwrap();
         assert_eq!(p2_state, PageProtectionState::Untracked);
+    }
+
+    #[test]
+    fn partial_arm_future_producer_raw_stamp_invalidation() {
+        let hp = viberden_types::HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let dram = ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(4));
+        let cfg = HostMemoryConfig {
+            dram_bytes: dram,
+            host_page_size: hp,
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::default(),
+            write_log_max_writers: 2,
+            write_log_capacity_per_writer: 8,
+            max_land_revalidation_retries: 2,
+        };
+        let dev_mem = DeviceMemory::new_aligned(dram, hp).unwrap();
+        let host =
+            HostMemory::with_device_memory(dev_mem, cfg, FlatGuestMap::new(), NoopProducerLander)
+                .unwrap();
+        let img = ImageHandle::from_raw_parts(171, 0x8000_0000).unwrap();
+        let owner = ProducerOwner::Image(img);
+        let p0 = PageIndex::new(0);
+        let p1 = PageIndex::new(1);
+        let pa1 = GuestPAddr::new(GUEST_PAGE_SIZE);
+        let page_len = ByteLen::new(GUEST_PAGE_SIZE);
+
+        host.mark_image_producer_physical_ranges(
+            img,
+            &[(pa1, page_len)],
+            GpuFenceSeq::new(1),
+            WorkSeq::new(1),
+        )
+        .unwrap();
+
+        let (armed, unarm, fut) = host
+            .try_arm_ro_partial_and_snapshot_physical_pages_with_filter(
+                &[(GuestPAddr::new(0), ByteLen::new(GUEST_PAGE_SIZE * 2))],
+                0,
+                |o| o == owner,
+            )
+            .unwrap()
+            .expect("filtered future producer should succeed");
+        assert_eq!(armed.len(), 1);
+        assert_eq!(armed[0].0, p0);
+        assert!(unarm.is_empty());
+        assert_eq!(fut.len(), 1);
+        assert_eq!(fut[0].0, p1);
+        // Raw stamp keeps PAGE_STAMP_GPU_DIRTY_BIT: validate_physical_page_epochs rejects it,
+        // while validate_raw_physical_page_stamps accepts it.
+        assert_ne!(fut[0].1 & PAGE_STAMP_GPU_DIRTY_BIT, 0);
+        assert!(!host.validate_physical_page_epochs(&[(p1, ContentEpoch::new(fut[0].1 & PAGE_STAMP_EPOCH_MASK))]));
+        assert!(host.validate_raw_physical_page_stamps(&fut));
+
+        // Overlay write on producer page bumps ContentEpoch and invalidates raw stamp.
+        host.with_ledger_mut(|ledger| {
+            let _ = ledger
+                .record_producer_overlay_write(pa1, page_len, None)
+                .unwrap();
+        })
+        .unwrap();
+        assert!(!host.validate_raw_physical_page_stamps(&fut));
+
+        // Re-capture raw stamp, then land with 0 changed bytes -> clears GPU dirty bit -> invalidates.
+        let (_, _, fut2) = host
+            .try_arm_ro_partial_and_snapshot_physical_pages_with_filter(
+                &[(pa1, page_len)],
+                0,
+                |o| o == owner,
+            )
+            .unwrap()
+            .expect("re-capture should succeed");
+        assert!(host.validate_raw_physical_page_stamps(&fut2));
+        host.commit_ssbo_producer_landing_bytes(img, &[(pa1, page_len)], &[], GpuFenceSeq::new(2))
+            .unwrap();
+        assert!(!host.validate_raw_physical_page_stamps(&fut2));
     }
 }

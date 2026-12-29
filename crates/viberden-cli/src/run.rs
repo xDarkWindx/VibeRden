@@ -3326,6 +3326,87 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         self.write_gpu_batch(writes)?;
         Ok(None)
     }
+
+    fn arm_ro_gpu_range_partial_allowing(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        max_volatile: usize,
+        allowed_producer_ids: &[u64],
+    ) -> Result<Option<viberden_gpu_core::maxwell::PartialRoWatch>, GpuExecError> {
+        if self.guards.is_empty() {
+            return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+        }
+        if len.is_zero() {
+            return Ok(Some(viberden_gpu_core::maxwell::PartialRoWatch::default()));
+        }
+        let mut scratch = self.scratch.borrow_mut();
+        let CliBusScratch {
+            phys_ranges,
+            phys_segs,
+            epoch_ranges,
+            tlb,
+            span,
+            exec_op_tag: _,
+            undo_scratch: _,
+            ..
+        } = &mut *scratch;
+        phys_ranges.clear();
+        resolve_backing_ranges_cached(
+            self.guards,
+            self.as_space,
+            gpu_va,
+            len.get(),
+            phys_segs,
+            tlb,
+            span,
+            phys_ranges,
+        )?;
+        epoch_ranges.clear();
+        epoch_ranges.reserve(phys_ranges.len());
+        for &(start, run_len) in phys_ranges.iter() {
+            epoch_ranges.push((GuestPAddr::new(start), ByteLen::new(run_len)));
+        }
+        let Some(primary) = self.guards.first() else {
+            return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+        };
+        if let Some(h) = self.land_handle
+            && h.may_overlap_whole_page_report_phys(phys_ranges)
+        {
+            narrow_whole_page_reports_on_guards(
+                self.guards,
+                h,
+                phys_ranges,
+                true,
+                viberden_gpu_vk::ZPassNarrowReason::Watch,
+            );
+        }
+        let allow_producer = |owner: ProducerOwner| {
+            !allowed_producer_ids.is_empty()
+                && allowed_producer_ids.contains(&producer_number(Some(owner)))
+        };
+        match primary
+            .host()
+            .try_arm_ro_partial_and_snapshot_physical_pages_with_filter(
+                epoch_ranges,
+                max_volatile,
+                allow_producer,
+            ) {
+            Ok(Some((armed_stamps, unarmed_volatile, future_producer_stamps)))
+                if !armed_stamps.is_empty()
+                    || !unarmed_volatile.is_empty()
+                    || !future_producer_stamps.is_empty() =>
+            {
+                Ok(Some(viberden_gpu_core::maxwell::PartialRoWatch {
+                    armed_stamps,
+                    unarmed_volatile,
+                    future_producer_stamps,
+                    valid_until_op_seq: None,
+                }))
+            }
+            Ok(_) | Err(_) => Ok(None),
+        }
+    }
 }
 
 impl GpuMemoryReader for CliGpuMemoryBus<'_, '_, '_> {
@@ -4086,6 +4167,15 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         }
     }
 
+    fn arm_ro_gpu_range_partial(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        max_volatile: usize,
+    ) -> Result<Option<viberden_gpu_core::maxwell::PartialRoWatch>, GpuExecError> {
+        self.arm_ro_gpu_range_partial_allowing(gpu_va, len, max_volatile, &[])
+    }
+
     fn arm_ro_gpu_ranges_batch(
         &mut self,
         ranges: &[(GpuVAddr, ByteLen)],
@@ -4179,6 +4269,12 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         self.guards
             .first()
             .is_some_and(|primary| primary.host().validate_physical_page_epochs(stamps))
+    }
+
+    fn validate_raw_physical_page_stamps(&self, raw_stamps: &[(PageIndex, u64)]) -> bool {
+        self.guards
+            .first()
+            .is_some_and(|primary| primary.host().validate_raw_physical_page_stamps(raw_stamps))
     }
 
     fn gmmu_mapping_generation(&self) -> Option<u64> {
@@ -5207,6 +5303,16 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         self.inner.arm_ro_gpu_range(gpu_va, len)
     }
 
+    fn arm_ro_gpu_range_partial(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        max_volatile: usize,
+    ) -> Result<Option<viberden_gpu_core::maxwell::PartialRoWatch>, GpuExecError> {
+        self.inner
+            .arm_ro_gpu_range_partial(gpu_va, len, max_volatile)
+    }
+
     fn arm_ro_gpu_ranges_batch(
         &mut self,
         ranges: &[(GpuVAddr, ByteLen)],
@@ -5220,6 +5326,10 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
         self.inner.validate_gpu_page_epochs(stamps)
+    }
+
+    fn validate_raw_physical_page_stamps(&self, raw_stamps: &[(PageIndex, u64)]) -> bool {
+        self.inner.validate_raw_physical_page_stamps(raw_stamps)
     }
 
     fn gmmu_mapping_generation(&self) -> Option<u64> {
@@ -9719,12 +9829,102 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
         self.inner.arm_ro_gpu_range(gpu_va, len)
     }
 
+    fn current_op_seq(&self) -> u64 {
+        self.current_op_seq
+    }
+
+    fn arm_ro_gpu_range_partial(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        max_volatile: usize,
+    ) -> Result<Option<viberden_gpu_core::maxwell::PartialRoWatch>, GpuExecError> {
+        let mut ranges = Vec::new();
+        if !len.is_zero() {
+            self.inner
+                .resolve_gpu_physical_ranges(gpu_va, len, &mut ranges)?;
+        }
+        let (allowed_ids, ssbo_until) = if let Some(h) = self.inner.land_handle
+            && !ranges.is_empty()
+        {
+            if h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&ranges) {
+                return Ok(None);
+            }
+            let Some(res) = h.future_ssbo_producers_for_image_read(self.current_op_seq, &ranges)
+            else {
+                return Ok(None);
+            };
+            if res.1.is_some_and(|u| u <= self.current_op_seq) {
+                return Ok(None);
+            }
+            res
+        } else {
+            (Vec::new(), None)
+        };
+        let Some(mut watch) = self.inner.arm_ro_gpu_range_partial_allowing(
+            gpu_va,
+            len,
+            max_volatile,
+            &allowed_ids,
+        )?
+        else {
+            return Ok(None);
+        };
+        // Query `UndoJournal` AFTER arming so any concurrent early-land into the journal is seen.
+        let undo_until = if !ranges.is_empty() && !self.undo_journal.is_empty() {
+            self.undo_journal
+                .first_op_seq_after(self.current_op_seq, &ranges)
+        } else {
+            None
+        };
+        let valid_until = match (ssbo_until, undo_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if !watch.future_producer_stamps.is_empty()
+            && !valid_until.is_some_and(|u| u > self.current_op_seq)
+        {
+            return Ok(None);
+        }
+        watch.valid_until_op_seq = valid_until;
+        Ok(Some(watch))
+    }
+
+    fn bytes_equal_physical_at_op(&self, phys: u64, expected: &[u8]) -> Option<bool> {
+        if expected.is_empty() {
+            return Some(true);
+        }
+        let len_u64 = expected.len() as u64;
+        if self.inner.owes_physical_range(phys, len_u64) {
+            return None;
+        }
+        if expected.len() <= 4096
+            && self
+                .undo_journal
+                .overlaps_after(self.current_op_seq, &[(phys, len_u64)])
+        {
+            let mut buf = [0_u8; 4096];
+            let slice = buf.get_mut(..expected.len())?;
+            if !self.read_physical_bytes(phys, slice) {
+                return None;
+            }
+            return Some(slice == expected);
+        }
+        self.inner.bytes_equal_physical(phys, expected)
+    }
+
     fn forget_leftovers(&mut self, gpu_va: GpuVAddr, len: ByteLen) -> Result<bool, GpuExecError> {
         self.inner.forget_leftovers(gpu_va, len)
     }
 
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
         self.inner.validate_gpu_page_epochs(stamps)
+    }
+
+    fn validate_raw_physical_page_stamps(&self, raw_stamps: &[(PageIndex, u64)]) -> bool {
+        self.inner.validate_raw_physical_page_stamps(raw_stamps)
     }
 
     fn gmmu_mapping_generation(&self) -> Option<u64> {
@@ -11120,6 +11320,37 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         self.inner.arm_ro_gpu_range(gpu_va, len)
     }
 
+    fn arm_ro_gpu_range_partial(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        max_volatile: usize,
+    ) -> Result<Option<viberden_gpu_core::maxwell::PartialRoWatch>, GpuExecError> {
+        if !len.is_zero() {
+            if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len) {
+                let single = [(pa, len.get())];
+                self.wait_rule2_for_phys(&single, "arm")?;
+                if self.inner.land_handle.is_some_and(|h| {
+                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single)
+                }) {
+                    self.flush_image_batch()?;
+                }
+            } else {
+                let mut ranges = Vec::new();
+                self.inner
+                    .resolve_gpu_physical_ranges(gpu_va, len, &mut ranges)?;
+                self.wait_rule2_for_phys(&ranges, "arm")?;
+                if self.inner.land_handle.is_some_and(|h| {
+                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&ranges)
+                }) {
+                    self.flush_image_batch()?;
+                }
+            }
+        }
+        self.inner
+            .arm_ro_gpu_range_partial(gpu_va, len, max_volatile)
+    }
+
     fn arm_ro_gpu_ranges_batch(
         &mut self,
         ranges: &[(GpuVAddr, ByteLen)],
@@ -11178,6 +11409,10 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
 
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
         self.inner.validate_gpu_page_epochs(stamps)
+    }
+
+    fn validate_raw_physical_page_stamps(&self, raw_stamps: &[(PageIndex, u64)]) -> bool {
+        self.inner.validate_raw_physical_page_stamps(raw_stamps)
     }
 
     fn gmmu_mapping_generation(&self) -> Option<u64> {
@@ -26372,6 +26607,13 @@ fn finish_run_session_artifacts(
                 cd[2] as f64 / 1e6,
                 cd[3] as f64 / 1e6,
                 cd[4] as f64 / 1e6,
+            ))?;
+        }
+        let rmd = viberden_gpu_vk::global_rt_miss_diag();
+        if rmd.iter().any(|&v| v > 0) {
+            writer.write_config_line(&format!(
+                "[Stop] rt_miss_diag: rt={} zeta={} arm_empty={} partial=(ok:{} fail:{} hit:{}) clean_mirror_upd={} fut_prod_pages_max={}",
+                rmd[0], rmd[1], rmd[2], rmd[3], rmd[4], rmd[5], rmd[6], rmd[7],
             ))?;
         }
         let pd = viberden_host_mem::global_protect_diag();

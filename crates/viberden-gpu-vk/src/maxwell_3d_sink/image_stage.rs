@@ -231,6 +231,8 @@ pub(super) struct ImageStage {
     pub(super) scratch_res_tex_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     pub(super) last_rt_zeta: Option<(u64, RtZetaMemo)>,
     pub(super) rt_zeta_memo: FxHashMap<u64, RtZetaMemo>,
+    pub(super) partial_clean_watches:
+        FxHashMap<ResidentSurfaceKey, super::draw::PartialCleanSurfaceWatch>,
     pub(super) draw_seq: u64,
     pub(super) stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
     pub(super) changed_mappings: stage_memory::ChangedMappings,
@@ -682,6 +684,7 @@ impl ImageStage {
         self.pre_land_clean_keys.clear();
         self.has_optimistic_snapshots = false;
         self.mirror = SurfaceMirror::default();
+        self.partial_clean_watches.clear();
         self.cached_bindless_heap = None;
         self.last_rt_zeta = None;
         self.rt_zeta_memo.clear();

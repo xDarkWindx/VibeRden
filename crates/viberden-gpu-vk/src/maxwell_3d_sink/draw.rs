@@ -2,8 +2,197 @@
 
 use super::captures::CaptureTarget;
 use super::texel_windows::WrittenBuffers;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+
+static RT_MISS_RT: AtomicU64 = AtomicU64::new(0);
+static RT_MISS_ZETA: AtomicU64 = AtomicU64::new(0);
+static RT_MISS_ARM_EMPTY: AtomicU64 = AtomicU64::new(0);
+static RT_MISS_PARTIAL_OK: AtomicU64 = AtomicU64::new(0);
+static RT_MISS_PARTIAL_FAIL: AtomicU64 = AtomicU64::new(0);
+static RT_MISS_PARTIAL_HIT: AtomicU64 = AtomicU64::new(0);
+static RT_MISS_CLEAN_MIRROR_UPD: AtomicU64 = AtomicU64::new(0);
+static RT_MISS_FUT_PROD_PAGES_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `[rt, zeta, arm_empty, partial_ok, partial_fail, partial_hit, clean_mirror_upd,
+/// fut_prod_pages_max]`.
+#[must_use]
+pub fn global_rt_miss_diag() -> [u64; 8] {
+    [
+        RT_MISS_RT.load(Ordering::Relaxed),
+        RT_MISS_ZETA.load(Ordering::Relaxed),
+        RT_MISS_ARM_EMPTY.load(Ordering::Relaxed),
+        RT_MISS_PARTIAL_OK.load(Ordering::Relaxed),
+        RT_MISS_PARTIAL_FAIL.load(Ordering::Relaxed),
+        RT_MISS_PARTIAL_HIT.load(Ordering::Relaxed),
+        RT_MISS_CLEAN_MIRROR_UPD.load(Ordering::Relaxed),
+        RT_MISS_FUT_PROD_PAGES_MAX.load(Ordering::Relaxed),
+    ]
+}
+
+const MAX_PARTIAL_CLEAN_WATCHES: usize = 32;
+const MAX_PARTIAL_VOLATILE_PAGES: usize = 64;
+
+/// Image-stage coherence watch for a clean resident RT/ZETA surface that has a small tail of
+/// `Volatile` pages, future-`op_seq` `DataStage` SSBO producer pages, or a future `UndoJournal`
+/// write ceiling preventing a whole-range RO watch.
+pub(super) struct PartialCleanSurfaceWatch {
+    image_id: u64,
+    gmmu_gen: u64,
+    host_epoch: Option<u64>,
+    valid_until_op_seq: Option<u64>,
+    armed_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    armed_regions: ArmedRegionEpochs,
+    armed_epoch: Option<u64>,
+    unarmed_pages: Vec<(PageIndex, Box<[u8; 4096]>)>,
+    future_producer_stamps: Arc<[(PageIndex, u64)]>,
+}
+
+enum PartialWatchCapture {
+    Full(Arc<[(PageIndex, ContentEpoch)]>),
+    Partial(PartialCleanSurfaceWatch),
+}
+
+impl ImageStage {
+    fn try_hit_partial_clean_watch(
+        &mut self,
+        key: &ResidentSurfaceKey,
+        image_id: u64,
+        bus: &dyn GpuMemoryBus,
+    ) -> bool {
+        let Some(watch) = self.partial_clean_watches.get_mut(key) else {
+            return false;
+        };
+        let valid_meta = watch.image_id == image_id
+            && Some(watch.gmmu_gen) == bus.gmmu_mapping_generation()
+            && watch.host_epoch == bus.host_mapping_epoch()
+            && watch
+                .valid_until_op_seq
+                .is_none_or(|until| bus.current_op_seq() < until);
+        if !valid_meta {
+            self.partial_clean_watches.remove(key);
+            return false;
+        }
+        // Always check raw future-producer stamps even when `armed_invalidation_epoch` matches,
+        // because CPU overlay writes on Producer pages do not bump `armed_invalidation_epoch`.
+        if !watch.future_producer_stamps.is_empty()
+            && !bus.validate_raw_physical_page_stamps(&watch.future_producer_stamps)
+        {
+            self.partial_clean_watches.remove(key);
+            return false;
+        }
+        let cur_armed = bus.armed_invalidation_epoch();
+        if !watch.armed_stamps.is_empty() {
+            let fast_ok = (watch.armed_epoch.is_some() && cur_armed == watch.armed_epoch)
+                || watch.armed_regions.is_valid(bus);
+            if !fast_ok {
+                if !bus.validate_gpu_page_epochs(&watch.armed_stamps) {
+                    self.partial_clean_watches.remove(key);
+                    return false;
+                }
+                watch.armed_epoch = cur_armed;
+                watch.armed_regions = ArmedRegionEpochs::capture(bus, &watch.armed_stamps);
+            }
+        }
+        for (page, expected) in &watch.unarmed_pages {
+            if bus.bytes_equal_physical_at_op(page.get() << 12, expected.as_slice()) != Some(true) {
+                self.partial_clean_watches.remove(key);
+                return false;
+            }
+        }
+        RT_MISS_PARTIAL_HIT.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn capture_partial_clean_watch(
+        image_id: u64,
+        gpu_va: GpuVAddr,
+        footprint: u64,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<PartialWatchCapture> {
+        let watch = bus
+            .arm_ro_gpu_range_partial(gpu_va, ByteLen::new(footprint), MAX_PARTIAL_VOLATILE_PAGES)
+            .ok()??;
+        if watch.unarmed_volatile.is_empty()
+            && watch.future_producer_stamps.is_empty()
+            && watch.valid_until_op_seq.is_none()
+            && !watch.armed_stamps.is_empty()
+        {
+            return Some(PartialWatchCapture::Full(Arc::from(watch.armed_stamps)));
+        }
+        if watch
+            .valid_until_op_seq
+            .is_some_and(|u| u <= bus.current_op_seq())
+        {
+            return None;
+        }
+        let gmmu_gen = bus.gmmu_mapping_generation()?;
+        let host_epoch = bus.host_mapping_epoch();
+        let armed_epoch = bus.armed_invalidation_epoch();
+        let armed_regions = ArmedRegionEpochs::capture(bus, &watch.armed_stamps);
+        let mut unarmed_pages = Vec::with_capacity(watch.unarmed_volatile.len());
+        for page in watch.unarmed_volatile {
+            let mut buf = Box::new([0_u8; 4096]);
+            if !bus.read_physical_bytes(page.get() << 12, buf.as_mut_slice()) {
+                return None;
+            }
+            unarmed_pages.push((page, buf));
+        }
+        if !watch.future_producer_stamps.is_empty() {
+            RT_MISS_FUT_PROD_PAGES_MAX.fetch_max(
+                watch.future_producer_stamps.len() as u64,
+                Ordering::Relaxed,
+            );
+        }
+        Some(PartialWatchCapture::Partial(PartialCleanSurfaceWatch {
+            image_id,
+            gmmu_gen,
+            host_epoch,
+            valid_until_op_seq: watch.valid_until_op_seq,
+            armed_stamps: Arc::from(watch.armed_stamps),
+            armed_regions,
+            armed_epoch,
+            unarmed_pages,
+            future_producer_stamps: Arc::from(watch.future_producer_stamps),
+        }))
+    }
+
+    fn finalize_partial_clean_watch(
+        &mut self,
+        key: &ResidentSurfaceKey,
+        watch: PartialCleanSurfaceWatch,
+        bus: &dyn GpuMemoryBus,
+    ) {
+        let valid_until_ok = watch
+            .valid_until_op_seq
+            .is_none_or(|u| bus.current_op_seq() < u);
+        let fut_ok = watch.future_producer_stamps.is_empty()
+            || bus.validate_raw_physical_page_stamps(&watch.future_producer_stamps);
+        let cur_armed = bus.armed_invalidation_epoch();
+        let armed_ok = watch.armed_stamps.is_empty()
+            || (watch.armed_epoch.is_some() && cur_armed == watch.armed_epoch)
+            || watch.armed_regions.is_valid(bus)
+            || bus.validate_gpu_page_epochs(&watch.armed_stamps);
+        let unarmed_ok = valid_until_ok
+            && fut_ok
+            && armed_ok
+            && watch.unarmed_pages.iter().all(|(page, expected)| {
+                bus.bytes_equal_physical_at_op(page.get() << 12, expected.as_slice()) == Some(true)
+            });
+        if unarmed_ok {
+            if self.partial_clean_watches.len() >= MAX_PARTIAL_CLEAN_WATCHES
+                && !self.partial_clean_watches.contains_key(key)
+            {
+                self.partial_clean_watches.clear();
+            }
+            self.partial_clean_watches.insert(key.clone(), watch);
+            RT_MISS_PARTIAL_OK.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.partial_clean_watches.remove(key);
+            RT_MISS_PARTIAL_FAIL.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
@@ -3526,7 +3715,7 @@ impl ImageStage {
                         resident_rts.push(None);
                         continue;
                     };
-                    let (is_hit, is_dirty, snap_handle) = {
+                    let (mut is_hit, is_dirty, snap_handle, snap_image_id) = {
                         let snap = self.mirror.surfaces(&snapshots).get(key);
                         let dirty = snap.is_some_and(|s| s.dirty_on_gpu);
                         let hit = snap.is_some_and(|s| {
@@ -3543,8 +3732,19 @@ impl ImageStage {
                                             &s.page_stamps,
                                         )))
                         });
-                        (hit, dirty, snap.and_then(|s| s.handle))
+                        (
+                            hit,
+                            dirty,
+                            snap.and_then(|s| s.handle),
+                            snap.map(|s| s.image_id),
+                        )
                     };
+                    if !is_hit
+                        && !is_dirty
+                        && let Some(img_id) = snap_image_id
+                    {
+                        is_hit = self.try_hit_partial_clean_watch(key, img_id, bus);
+                    }
                     if is_dirty && let Some(h) = snap_handle {
                         if let Some(ref mut v) = all_rt_dirty_handles {
                             v.push(Some((key.clone(), packing.clone(), *fmt, h)));
@@ -3564,16 +3764,42 @@ impl ImageStage {
                         None
                     } else {
                         self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
+                        RT_MISS_RT.fetch_add(1, Ordering::Relaxed);
                         rt_misses_this_draw = rt_misses_this_draw.saturating_add(1);
                         let t_miss = t_rt_prep.is_some().then(std::time::Instant::now);
                         (region_write_epoch, page_stamps) =
                             watch_before_read(&[(rt.address, ByteLen::new(*footprint))], bus);
+                        let mut pending_partial = None;
+                        if page_stamps.is_empty() {
+                            RT_MISS_ARM_EMPTY.fetch_add(1, Ordering::Relaxed);
+                            if !is_dirty
+                                && let Some(img_id) = snap_image_id
+                                && let Some(cap) = Self::capture_partial_clean_watch(
+                                    img_id,
+                                    rt.address,
+                                    *footprint,
+                                    bus,
+                                )
+                            {
+                                match cap {
+                                    PartialWatchCapture::Full(stamps) => {
+                                        page_stamps = stamps;
+                                    }
+                                    PartialWatchCapture::Partial(watch) => {
+                                        pending_partial = Some(watch);
+                                    }
+                                }
+                            }
+                        }
                         let px = read_rt_layers(
                             rt,
                             key.target_layers(),
                             self.config.turing_gob_swap,
                             bus,
                         )?;
+                        if let Some(watch) = pending_partial {
+                            self.finalize_partial_clean_watch(key, watch, bus);
+                        }
                         if let Some(tm) = t_miss {
                             rt_miss_read_ms = rt_miss_read_ms.saturating_add(
                                 u64::try_from(tm.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -3605,7 +3831,7 @@ impl ImageStage {
                         ..
                     } = surface;
                     let footprint = *footprint;
-                    let (is_hit, is_dirty, snap_handle) = {
+                    let (mut is_hit, is_dirty, snap_handle, snap_image_id) = {
                         let snap = self.mirror.surfaces(&snapshots).get(key);
                         let dirty = snap.is_some_and(|s| s.dirty_on_gpu);
                         let hit = snap.is_some_and(|s| {
@@ -3622,8 +3848,19 @@ impl ImageStage {
                                             &s.page_stamps,
                                         )))
                         });
-                        (hit, dirty, snap.and_then(|s| s.handle))
+                        (
+                            hit,
+                            dirty,
+                            snap.and_then(|s| s.handle),
+                            snap.map(|s| s.image_id),
+                        )
                     };
+                    if !is_hit
+                        && !is_dirty
+                        && let Some(img_id) = snap_image_id
+                    {
+                        is_hit = self.try_hit_partial_clean_watch(key, img_id, bus);
+                    }
                     if is_dirty && let Some(h) = snap_handle {
                         memo_zeta_entry = Some((key.clone(), packing.clone(), h));
                     } else {
@@ -3641,10 +3878,33 @@ impl ImageStage {
                         (None, None)
                     } else {
                         self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
+                        RT_MISS_ZETA.fetch_add(1, Ordering::Relaxed);
                         zeta_miss_this_draw = true;
                         let t_miss = t_rt_prep.is_some().then(std::time::Instant::now);
                         (region_write_epoch, page_stamps) =
                             watch_before_read(&[(zeta.address, ByteLen::new(footprint))], bus);
+                        let mut pending_partial = None;
+                        if page_stamps.is_empty() {
+                            RT_MISS_ARM_EMPTY.fetch_add(1, Ordering::Relaxed);
+                            if !is_dirty
+                                && let Some(img_id) = snap_image_id
+                                && let Some(cap) = Self::capture_partial_clean_watch(
+                                    img_id,
+                                    zeta.address,
+                                    footprint,
+                                    bus,
+                                )
+                            {
+                                match cap {
+                                    PartialWatchCapture::Full(stamps) => {
+                                        page_stamps = stamps;
+                                    }
+                                    PartialWatchCapture::Partial(watch) => {
+                                        pending_partial = Some(watch);
+                                    }
+                                }
+                            }
+                        }
                         let (d, s) = read_zeta_layers(
                             &zeta,
                             key.target_layers(),
@@ -3652,6 +3912,9 @@ impl ImageStage {
                             &mut self.scratch_buffers,
                             bus,
                         )?;
+                        if let Some(watch) = pending_partial {
+                            self.finalize_partial_clean_watch(key, watch, bus);
+                        }
                         if let Some(tm) = t_miss {
                             zeta_miss_read_ms = zeta_miss_read_ms.saturating_add(
                                 u64::try_from(tm.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -4404,8 +4667,55 @@ impl ImageStage {
                         added_snaps.push(next);
                     }
                 }
+                if !self.partial_clean_watches.is_empty() {
+                    for target in rt_keys.iter().flatten() {
+                        self.partial_clean_watches.remove(&target.surface.key);
+                    }
+                    if zeta_writes && let Some((zeta, _)) = zeta_key_info.as_ref() {
+                        self.partial_clean_watches.remove(&zeta.key);
+                    }
+                    for r in req.resident_storage_images.iter().filter(|r| r.writable) {
+                        self.partial_clean_watches.remove(&r.key);
+                    }
+                }
+                if !zeta_writes
+                    && let Some(z) = req.zeta.as_ref()
+                    && (z.initial_depth.is_some() || z.initial_stencil.is_some())
+                    && !z.page_stamps.is_empty()
+                    && let Some(s) = self.mirror.surfaces(&snapshots).get(&z.key)
+                    && !s.dirty_on_gpu
+                    && !added_snaps.iter().any(|a| a.key == s.key)
+                {
+                    let mut next = s.clone();
+                    next.region_write_epoch = z.region_write_epoch;
+                    next.page_stamps = Arc::clone(&z.page_stamps);
+                    added_snaps.push(next);
+                    RT_MISS_CLEAN_MIRROR_UPD.fetch_add(1, Ordering::Relaxed);
+                }
+                for r in req.resident_storage_images.iter().filter(|r| !r.writable) {
+                    if r.initial_pixels.is_some()
+                        && !r.page_stamps.is_empty()
+                        && let Some(s) = self.mirror.surfaces(&snapshots).get(&r.key)
+                        && !s.dirty_on_gpu
+                        && !added_snaps.iter().any(|a| a.key == s.key)
+                    {
+                        let mut next = s.clone();
+                        next.region_write_epoch = r.region_write_epoch;
+                        next.page_stamps = Arc::clone(&r.page_stamps);
+                        added_snaps.push(next);
+                        RT_MISS_CLEAN_MIRROR_UPD.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 let optimistic_sync = if added_snaps.is_empty() {
                     None
+                } else if newly_dirty_producers.is_empty() {
+                    let (expected_surface_count, expected_dirty_count) =
+                        self.apply_optimistic_surface_updates(added_snaps, &[], false);
+                    Some(OptimisticSurfaceSync {
+                        pre_mark_seq: 0,
+                        expected_surface_count,
+                        expected_dirty_count,
+                    })
                 } else {
                     let pre_seq = self.next_pre_mark_seq();
                     self.dirty_surfaces
@@ -4439,7 +4749,9 @@ impl ImageStage {
                     optimistic_sync,
                 }) {
                     if let Some(sync) = optimistic_sync {
-                        self.dirty_surfaces.cancel_pre_mark(sync.pre_mark_seq);
+                        if sync.pre_mark_seq != 0 {
+                            self.dirty_surfaces.cancel_pre_mark(sync.pre_mark_seq);
+                        }
                         self.cached_mirror_epoch = 0;
                     }
                     return Err(err);

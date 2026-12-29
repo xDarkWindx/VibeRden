@@ -2313,6 +2313,39 @@ impl DirtySsboIndex {
         }
     }
 
+    /// Classifies dirty SSBO records overlapping `phys_ranges` at `ImageStage` command `cur_op`.
+    /// Returns `None` if an in-flight landing or any write with `op < cur_op` overlaps
+    /// `phys_ranges`; otherwise returns `Some((allowed_producer_ids, earliest_future_op_seq))`.
+    pub(super) fn future_ssbo_producers_for_image_read(
+        &self,
+        cur_op: u64,
+        phys_ranges: &[(u64, u64)],
+    ) -> Option<(Vec<u64>, Option<u64>)> {
+        if phys_ranges.is_empty() {
+            return Some((Vec::new(), None));
+        }
+        if self.in_flight.overlaps_other_thread(phys_ranges, true) {
+            return None;
+        }
+        if !self.may_overlap_phys(phys_ranges) {
+            return Some((Vec::new(), None));
+        }
+        let guard = self.records();
+        let mut allowed_ids = Vec::new();
+        let mut min_future: Option<u64> = None;
+        for id in guard.pages().on(phys_ranges) {
+            let Some(rec) = guard.get(id) else {
+                continue;
+            };
+            let future_op = rec.classify_phys_overlap_at_op(phys_ranges, cur_op).ok()?;
+            if let Some(op) = future_op {
+                allowed_ids.push(ssbo_producer_id(id));
+                min_future = Some(min_future.map_or(op, |m| m.min(op)));
+            }
+        }
+        Some((allowed_ids, min_future))
+    }
+
     /// Returns `true` iff every non-empty range in `phys_ranges` is fully covered by active
     /// page-aligned dirty SSBO records (proving the `Producer` page is owned by `DirtySsboIndex`),
     /// none of those records is mid-early-land (`block_overlays == true`), and NO dirty SSBO

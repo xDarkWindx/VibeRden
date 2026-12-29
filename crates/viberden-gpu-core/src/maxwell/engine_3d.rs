@@ -2635,6 +2635,7 @@ pub struct Maxwell3dEngine {
     root_tables_pool: Option<Box<NativeRootTables>>,
     fast_draw_capture: bool,
     const_buffers_gen: u64,
+    const_buffers_dirty_mask: u128,
     const_buffers:
         [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
     list_slots: Option<Arc<ListSlotTable>>,
@@ -2780,6 +2781,7 @@ impl Maxwell3dEngine {
             root_tables_pool: None,
             fast_draw_capture: false,
             const_buffers_gen: 1,
+            const_buffers_dirty_mask: 0,
             const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
             list_slots: None,
             list_draw_front: DrawListFront::default(),
@@ -4061,6 +4063,7 @@ impl Maxwell3dEngine {
                         && let Some(entry) = stage_slots.get_mut(slot)
                     {
                         *entry = prev_cb;
+                        self.mark_const_buffer_dirty(stage, slot);
                     }
                 }
                 if !rt_undo.is_empty()
@@ -4221,6 +4224,7 @@ impl Maxwell3dEngine {
                     {
                         *binding_slot = next_binding;
                         self.const_buffers_gen = self.const_buffers_gen.wrapping_add(1);
+                        self.mark_const_buffer_dirty(stage_idx, slot);
                     }
                     self.turing_mme.record_hle_execution(4, 0);
                 } else {
@@ -4310,6 +4314,7 @@ impl Maxwell3dEngine {
                     {
                         *binding_slot = next_binding;
                         self.const_buffers_gen = self.const_buffers_gen.wrapping_add(1);
+                        self.mark_const_buffer_dirty(bg_stage, 1);
                     }
                     self.turing_mme.record_hle_execution(9, 0);
                 } else {
@@ -5835,8 +5840,17 @@ impl Maxwell3dEngine {
         if *binding_slot != next_binding {
             *binding_slot = next_binding;
             self.const_buffers_gen = self.const_buffers_gen.wrapping_add(1);
+            self.mark_const_buffer_dirty(stage, slot);
         }
         Ok(())
+    }
+
+    #[inline]
+    fn mark_const_buffer_dirty(&mut self, stage: usize, slot: usize) {
+        let bit = stage.saturating_mul(MAX_CONST_BUFFER_SLOTS).saturating_add(slot);
+        if bit < 128 {
+            self.const_buffers_dirty_mask |= 1_u128 << bit;
+        }
     }
 
     fn active_topology(&self) -> Result<u32, MaxwellFrontError> {
@@ -6303,21 +6317,27 @@ impl Maxwell3dEngine {
                 }
                 delta.const_buffer_updates.clear();
                 if last.const_buffers_gen != self.const_buffers_gen {
-                    for (stage_idx, (cur_stage, last_stage)) in self
-                        .const_buffers
-                        .iter()
-                        .zip(last.const_buffers.iter_mut())
-                        .enumerate()
-                    {
-                        let stage_u8 = u8::try_from(stage_idx).unwrap_or(0);
-                        for (slot_idx, (cur, prev)) in
-                            cur_stage.iter().zip(last_stage.iter_mut()).enumerate()
+                    let mut mask = self.const_buffers_dirty_mask;
+                    self.const_buffers_dirty_mask = 0;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let stage_idx = bit / MAX_CONST_BUFFER_SLOTS;
+                        let slot_idx = bit % MAX_CONST_BUFFER_SLOTS;
+                        if let Some(cur) = self
+                            .const_buffers
+                            .get(stage_idx)
+                            .and_then(|s| s.get(slot_idx))
+                            && let Some(prev) = last
+                                .const_buffers
+                                .get_mut(stage_idx)
+                                .and_then(|s| s.get_mut(slot_idx))
+                            && cur != prev
                         {
-                            if cur != prev {
-                                *prev = *cur;
-                                let slot_u8 = u8::try_from(slot_idx).unwrap_or(0);
-                                delta.const_buffer_updates.push((stage_u8, slot_u8, *cur));
-                            }
+                            *prev = *cur;
+                            let stage_u8 = u8::try_from(stage_idx).unwrap_or(0);
+                            let slot_u8 = u8::try_from(slot_idx).unwrap_or(0);
+                            delta.const_buffer_updates.push((stage_u8, slot_u8, *cur));
                         }
                     }
                     last.const_buffers_gen = self.const_buffers_gen;
@@ -6380,6 +6400,7 @@ impl Maxwell3dEngine {
         } else {
             [0_u64; NativeRootTables::COUNT]
         };
+        self.const_buffers_dirty_mask = 0;
         self.last_front_draw = Some(LastFrontDrawState {
             draw_state_gen: final_draw_gen,
             draw_state_hash: cur_draw_hash,

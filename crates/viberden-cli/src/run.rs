@@ -2368,6 +2368,13 @@ struct CliBusScratch {
     span: CliBusSpanTlbState,
     exec_op_tag: &'static str,
     undo_scratch: UndoWriteScratch,
+    /// Monotonic counter bumped on every `DataGpuMemoryBus` write (`write_gpu`, `write_gpu_batch`,
+    /// `write_inline_cbuf_batch`) so `verify_constants_ahead_batch` can memoize `EqualBytes`
+    /// results safely across repeated draws without re-reading guest physical memory.
+    inline_write_gen: u64,
+    /// 64-slot direct-mapped cache of `(f.id, f.phys, region_non_inline_epoch, inline_write_gen)`
+    /// entries already verified `EqualBytes` by `verify_constants_ahead_batch`.
+    verified_equal_cbufs: [(u64, u64, u64, u64); 64],
 }
 
 impl Default for CliBusScratch {
@@ -2380,6 +2387,8 @@ impl Default for CliBusScratch {
             span: CliBusSpanTlbState::default(),
             exec_op_tag: "",
             undo_scratch: UndoWriteScratch::default(),
+            inline_write_gen: 1,
+            verified_equal_cbufs: [(0, 0, 0, 0); 64],
         }
     }
 }
@@ -3974,6 +3983,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             span,
             exec_op_tag: _,
             undo_scratch: _,
+            ..
         } = &mut *scratch;
         phys_ranges.clear();
         resolve_backing_ranges_cached(
@@ -4041,6 +4051,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             span,
             exec_op_tag: _,
             undo_scratch: _,
+            ..
         } = &mut *scratch;
         phys_ranges.clear();
         for &(gpu_va, len) in ranges {
@@ -4163,6 +4174,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 span,
                 exec_op_tag: _,
                 undo_scratch: _,
+                ..
             } = &mut *scratch;
             // Zero-alloc single-span TLB fast path covering contiguous GPU buffers directly on stack.
             if let Some((phys_start, _, _, _)) =
@@ -4223,6 +4235,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             span,
             exec_op_tag: _,
             undo_scratch: _,
+            ..
         } = &mut *scratch;
         if let Some((phys_start, _, _, _)) =
             lookup_or_fill_span_tlb(self.guards, self.as_space, va, len.get(), span)
@@ -10386,6 +10399,9 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     self.prepare_write_phys(&ranges, src.len())?;
                 }
             }
+            if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
+                s.inline_write_gen = s.inline_write_gen.wrapping_add(1).max(1);
+            }
         }
         let _data_op = viberden_gpu_vk::enter_data_op_seq(self.current_write_op);
         self.inner.write_gpu(gpu_va, src)
@@ -10431,6 +10447,9 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 .as_deref()
                 .unwrap_or_else(|| stack_ranges.get(..stack_n).unwrap_or(&[]));
             self.prepare_write_phys(slice, total_bytes)?;
+            if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
+                s.inline_write_gen = s.inline_write_gen.wrapping_add(1).max(1);
+            }
         }
         let _data_op = viberden_gpu_vk::enter_data_op_seq(self.current_write_op);
         self.inner.write_gpu_batch(writes)
@@ -10443,6 +10462,9 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
     ) -> Result<Option<usize>, GpuExecError> {
         if writes.is_empty() {
             return Ok(Some(0));
+        }
+        if let Ok(mut s) = self.inner.scratch.try_borrow_mut() {
+            s.inline_write_gen = s.inline_write_gen.wrapping_add(1).max(1);
         }
         if self.inner.guards.len() == 1 && writes.len() <= out_written_phys.len() {
             let fast = match writes.len() {
@@ -10727,6 +10749,8 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             && ssbo_active
             && land_handle.is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice));
 
+        let mut scratch = self.inner.scratch.try_borrow_mut().ok();
+        let cur_inl = scratch.as_ref().map_or(0, |s| s.inline_write_gen);
         for (opt_f, dst) in found.iter().zip(out.iter_mut()) {
             let Some(f) = opt_f else {
                 *dst = ConstantsAheadCheck::Unchecked;
@@ -10755,19 +10779,39 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 *dst = ConstantsAheadCheck::Changed;
                 continue;
             };
-            if primary.is_some_and(|p| {
-                p.host().physical_region_non_inline_write_epoch(region) == Some(f.writes)
-            }) {
+            let cur_ep =
+                primary.and_then(|p| p.host().physical_region_non_inline_write_epoch(region));
+            if cur_ep == Some(f.writes) {
                 *dst = ConstantsAheadCheck::Clean;
+                continue;
+            }
+            let slot_idx = (f.id as usize) & 63;
+            if let Some(ep) = cur_ep
+                && cur_inl != 0
+                && let Some(ref s) = scratch
+                && s.verified_equal_cbufs[slot_idx] == (f.id, f.phys, ep, cur_inl)
+            {
+                *dst = ConstantsAheadCheck::EqualBytes;
                 continue;
             }
             let bytes = usize::try_from(len)
                 .ok()
                 .and_then(|l| f.bytes.get(..l));
-            if let (Some(p), Some(b)) = (primary, bytes)
-                && p.bytes_equal_physical(GuestPAddr::new(f.phys), b).ok() == Some(true)
-            {
-                *dst = ConstantsAheadCheck::EqualBytes;
+            if let (Some(p), Some(b)) = (primary, bytes) {
+                let begun = p.host().begun_write_epoch();
+                if p.bytes_equal_physical(GuestPAddr::new(f.phys), b).ok() == Some(true) {
+                    if let Some(ep) = cur_ep
+                        && cur_inl != 0
+                        && p.host().settled_write_epoch() == begun
+                        && p.host().physical_region_non_inline_write_epoch(region) == Some(ep)
+                        && let Some(ref mut s) = scratch
+                    {
+                        s.verified_equal_cbufs[slot_idx] = (f.id, f.phys, ep, cur_inl);
+                    }
+                    *dst = ConstantsAheadCheck::EqualBytes;
+                } else {
+                    *dst = ConstantsAheadCheck::Changed;
+                }
             } else {
                 *dst = ConstantsAheadCheck::Changed;
             }

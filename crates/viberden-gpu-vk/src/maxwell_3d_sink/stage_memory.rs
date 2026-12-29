@@ -5,7 +5,7 @@
 use viberden_gpu_core::maxwell::GpuMemoryBus;
 use viberden_types::{ByteLen, GpuVAddr};
 
-use super::ranges::{PhysRangeCache, all_mapping_epochs, effective_mapping_epochs};
+use super::ranges::PhysRangeCache;
 use crate::spans;
 
 /// How many mappings of the GPU and of the CPU were taken away or replaced so far. For what lacks
@@ -52,11 +52,24 @@ pub(super) struct MappingCounts {
 }
 
 impl MappingCounts {
+    #[cfg(test)]
     pub(super) fn now(bus: &dyn GpuMemoryBus) -> Option<Self> {
         let (replaced, all) = (effective_mapping_epochs(bus), all_mapping_epochs(bus));
         Some(Self {
             replaced: (replaced.0?, replaced.1),
             all: (all.0?, all.1),
+        })
+    }
+
+    pub(super) const fn from_epoch_snapshot(
+        ep: viberden_gpu_core::maxwell::BusEpochSnapshot,
+    ) -> Option<Self> {
+        let (Some(gmmu_eff), Some(gmmu_raw)) = (ep.gmmu_eff, ep.gmmu_raw) else {
+            return None;
+        };
+        Some(Self {
+            replaced: (gmmu_eff, ep.host_eff),
+            all: (gmmu_raw, ep.host_raw),
         })
     }
 

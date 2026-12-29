@@ -397,8 +397,10 @@ void A64EmitX64::EmitA64WriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
 
 void A64EmitX64::EmitA64ClearExclusive(A64EmitContext& ctx, IR::Inst*) {
     code.mov(code.byte[code.ABI_JIT_PTR + offsetof(A64JitState, exclusive_state)], u8(0));
-    ctx.reg_alloc.HostCall(code, nullptr);
-    Devirtualize<&A64::UserCallbacks::MemoryClearExclusive>(conf.callbacks).EmitCall(code);
+    if (!conf.fastmem_exclusive_access) {
+        ctx.reg_alloc.HostCall(code, nullptr);
+        Devirtualize<&A64::UserCallbacks::MemoryClearExclusive>(conf.callbacks).EmitCall(code);
+    }
 }
 
 void A64EmitX64::EmitA64ExclusiveReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {

@@ -9,9 +9,10 @@ use std::sync::Arc;
 use viberden_gpu_core::maxwell::GpuMemoryBus;
 
 use super::bindless_heap::{
-    CachedBindlessHeapState, HEAP_SLOT_BITSET_WORDS, MAX_INCREMENTAL_HEAP_PATCH, mark_slot,
-    match_candidate_against_surface,
+    CachedBindlessHeapState, HEAP_SLOT_BITSET_WORDS, MAX_INCREMENTAL_HEAP_PATCH,
+    bump_heap_follow_page_val, mark_slot, match_candidate_against_surface,
 };
+use super::texture_cache::ArmedRegionEpochs;
 use crate::maxwell_3d::{MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, SurfaceList};
 use crate::resident_surfaces::{FxHashMap, ResidentSurfaceKey, ranges_overlap};
 
@@ -55,6 +56,9 @@ struct Seen {
     drawn: bool,
     /// A texture may be read from it: guest memory did not change under it.
     usable: bool,
+    /// Armed 2 MiB region epochs captured when a clean surface was validated, avoiding full
+    /// 4 KiB page-stamp walks whenever an unrelated page elsewhere bumps `armed_invalidation_epoch`.
+    region_epochs: ArmedRegionEpochs,
     round: u64,
 }
 
@@ -65,18 +69,21 @@ pub(super) struct SeenSurfaces {
     round: u64,
     last_armed_epoch: Option<u64>,
     last_host_epoch: Option<u64>,
+    clean_regions: ArmedRegionEpochs,
+    has_untracked_clean: bool,
 }
 
 impl SeenSurfaces {
     pub(super) fn of(surfaces: &SurfaceList, bus: &dyn GpuMemoryBus) -> Self {
         let mut seen = Self::default();
-        seen.follow(surfaces, bus);
+        let _ = seen.follow(surfaces, bus);
         seen
     }
 
     /// Compares `surfaces` with those of the last time and keeps them for the next. Returns the
-    /// memory of the ones that came, left or changed state. The first time that is all of them.
-    fn follow(&mut self, surfaces: &SurfaceList, bus: &dyn GpuMemoryBus) -> Stretches {
+    /// memory of the ones that came, left or changed state, plus whether any clean surface was
+    /// added, removed, or changed state. The first time that is all of them.
+    fn follow(&mut self, surfaces: &SurfaceList, bus: &dyn GpuMemoryBus) -> (Stretches, bool) {
         self.round = self.round.wrapping_add(1);
         let round = self.round;
         // Capture epochs before validating so any concurrent invalidation is caught next call.
@@ -86,6 +93,8 @@ impl SeenSurfaces {
             && cur_armed == self.last_armed_epoch
             && cur_host == self.last_host_epoch;
         let mut changed: Vec<Arc<[(u64, u64)]>> = Vec::new();
+        let mut any_clean_changed = false;
+        let mut clean_slices_changed = false;
         for surface in surfaces.iter() {
             let ranges = &surface.key.phys_ranges;
             let drawn = surface.dirty_on_gpu;
@@ -96,26 +105,69 @@ impl SeenSurfaces {
                         true
                     } else if surface.page_stamps.is_empty() {
                         false
+                    } else if !seen.drawn && !seen.usable {
+                        // Monotonic page epochs never move backwards: once a clean surface's
+                        // stamps are invalidated, it stays unusable until replaced or drawn again.
+                        false
                     } else if armed_clean && !seen.drawn && seen.usable {
                         // Already validated with RO stamps at the exact same armed/host epochs.
                         true
+                    } else if !seen.drawn
+                        && seen.usable
+                        && cur_host == self.last_host_epoch
+                        && !seen.region_epochs.is_empty()
+                        && seen.region_epochs.is_valid(bus)
+                    {
+                        // None of this clean surface's 2 MiB regions suffered an armed disarm.
+                        true
                     } else {
-                        bus.validate_gpu_page_epochs(&surface.page_stamps)
+                        bump_heap_follow_page_val();
+                        let ok = bus.validate_gpu_page_epochs(&surface.page_stamps);
+                        seen.region_epochs = if ok {
+                            ArmedRegionEpochs::capture(bus, &surface.page_stamps)
+                        } else {
+                            ArmedRegionEpochs::NONE
+                        };
+                        clean_slices_changed = true;
+                        ok
                     };
                     if (seen.drawn, seen.usable) != (drawn, usable) {
                         changed.push(Arc::clone(ranges));
+                        if !drawn || !seen.drawn {
+                            any_clean_changed = true;
+                            clean_slices_changed = true;
+                        }
+                    }
+                    if drawn && !seen.drawn {
+                        seen.region_epochs = ArmedRegionEpochs::NONE;
                     }
                     (seen.drawn, seen.usable, seen.round) = (drawn, usable, round);
                 }
                 Entry::Vacant(place) => {
-                    let usable = drawn
-                        || (!surface.page_stamps.is_empty()
-                            && bus.validate_gpu_page_epochs(&surface.page_stamps));
+                    let (usable, region_epochs) = if drawn {
+                        (true, ArmedRegionEpochs::NONE)
+                    } else if surface.page_stamps.is_empty() {
+                        (false, ArmedRegionEpochs::NONE)
+                    } else {
+                        bump_heap_follow_page_val();
+                        let ok = bus.validate_gpu_page_epochs(&surface.page_stamps);
+                        let regs = if ok {
+                            ArmedRegionEpochs::capture(bus, &surface.page_stamps)
+                        } else {
+                            ArmedRegionEpochs::NONE
+                        };
+                        (ok, regs)
+                    };
                     changed.push(Arc::clone(ranges));
+                    if !drawn {
+                        any_clean_changed = true;
+                        clean_slices_changed = true;
+                    }
                     place.insert(Seen {
                         ranges: Arc::clone(ranges),
                         drawn,
                         usable,
+                        region_epochs,
                         round,
                     });
                 }
@@ -124,21 +176,66 @@ impl SeenSurfaces {
         self.by_image.retain(|_, seen| {
             if seen.round != round {
                 changed.push(Arc::clone(&seen.ranges));
+                if !seen.drawn {
+                    any_clean_changed = true;
+                    clean_slices_changed = true;
+                }
             }
             seen.round == round
         });
+        if clean_slices_changed || cur_host != self.last_host_epoch {
+            let mut slices: Vec<&[(viberden_types::PageIndex, viberden_types::ContentEpoch)]> =
+                Vec::new();
+            let mut untracked = false;
+            for surface in surfaces.iter() {
+                if !surface.dirty_on_gpu
+                    && self
+                        .by_image
+                        .get(&surface.image_id)
+                        .is_some_and(|s| !s.drawn && s.usable)
+                {
+                    if surface.page_stamps.is_empty() {
+                        untracked = true;
+                    } else {
+                        slices.push(&surface.page_stamps);
+                    }
+                }
+            }
+            self.has_untracked_clean = untracked;
+            self.clean_regions = if slices.is_empty() {
+                ArmedRegionEpochs::NONE
+            } else {
+                ArmedRegionEpochs::capture_from_slices(bus, &slices)
+            };
+        }
         self.last_armed_epoch = cur_armed;
         self.last_host_epoch = cur_host;
-        Stretches::new(changed.iter().flat_map(|ranges| ranges.iter()))
+        (
+            Stretches::new(changed.iter().flat_map(|ranges| ranges.iter())),
+            any_clean_changed,
+        )
     }
 
-    /// Whether armed/host invalidation epochs match the last `follow()` snapshot.
+    /// Whether armed/host invalidation epochs (or all tracked clean-surface 2 MiB armed regions)
+    /// match the last `follow()` snapshot.
     #[inline]
-    pub(super) fn armed_clean(&self, bus: &dyn GpuMemoryBus) -> bool {
+    pub(super) fn armed_clean(&mut self, bus: &dyn GpuMemoryBus) -> bool {
+        let cur_host = bus.host_mapping_epoch();
+        if cur_host != self.last_host_epoch {
+            return false;
+        }
         let cur_armed = bus.armed_invalidation_epoch();
-        cur_armed.is_some()
-            && cur_armed == self.last_armed_epoch
-            && bus.host_mapping_epoch() == self.last_host_epoch
+        if cur_armed.is_some() && cur_armed == self.last_armed_epoch {
+            return true;
+        }
+        if !self.has_untracked_clean
+            && !self.clean_regions.is_empty()
+            && self.clean_regions.is_valid(bus)
+        {
+            self.last_armed_epoch = cur_armed;
+            return true;
+        }
+        false
     }
 
     fn is_usable(&self, surface: &ResidentSurfaceSnapshot) -> bool {
@@ -174,10 +271,12 @@ impl CachedBindlessHeapState {
         changed_tics: &mut Vec<(u32, [u32; 8])>,
         bus: &dyn GpuMemoryBus,
     ) -> Result<RematchedSlots, TooManySlots> {
-        let changed = self.seen_surfaces.follow(surfaces, bus);
+        let (changed, any_clean_changed) = self.seen_surfaces.follow(surfaces, bus);
         if !everything && changed.0.is_empty() {
+            super::bindless_heap::bump_heap_slow_match_empty();
             return Ok(self.no_rematched_slots());
         }
+        super::bindless_heap::bump_heap_slow_match_work();
         self.deferred_dirty_writes.clear();
         let touched = |ranges: &[(u64, u64)]| everything || changed.overlap(ranges);
         let there: Vec<&ResidentSurfaceSnapshot> = surfaces
@@ -225,6 +324,7 @@ impl CachedBindlessHeapState {
             .collect();
         let mut chains = Vec::new();
         let mut place = 0_usize;
+        let mip_chains_before = self.mip_chain_slots.len();
         self.mip_chain_slots.retain(|chain| {
             let mut changed = false;
             let whole = (chain.mips.iter().flat_map(MipChainSlice::surfaces)).all(|key| {
@@ -245,17 +345,20 @@ impl CachedBindlessHeapState {
             }
             stays
         });
+        let mip_chains_removed = self.mip_chain_slots.len() != mip_chains_before;
 
         // Textures that wait for the surfaces of all their levels.
         self.last_drawn.clear();
-        for surface in surfaces.iter() {
-            let Some(&(first, _)) = surface.key.phys_ranges.first() else {
-                continue;
-            };
-            for texture in self.mip_chain_candidates.starting_at(first) {
-                let over_change = texture.phys_ranges.as_deref().is_none_or(&touched);
-                if over_change && !has_slot(found, texture.slot) {
-                    again.push(texture.slot);
+        if !self.mip_chain_candidates.is_empty() {
+            for surface in surfaces.iter() {
+                let Some(&(first, _)) = surface.key.phys_ranges.first() else {
+                    continue;
+                };
+                for texture in self.mip_chain_candidates.starting_at(first) {
+                    let over_change = texture.phys_ranges.as_deref().is_none_or(&touched);
+                    if over_change && !has_slot(found, texture.slot) {
+                        again.push(texture.slot);
+                    }
                 }
             }
         }
@@ -265,6 +368,7 @@ impl CachedBindlessHeapState {
                 again.push(slot);
             }
         }
+        let resident_slots_changed = !left.is_empty() || self.resident_slots.len() != first_surface;
         // Without a surface they go back to guest memory or to nothing.
         again.extend(left.into_iter().filter(|&slot| !has_slot(found, slot)));
 
@@ -277,8 +381,12 @@ impl CachedBindlessHeapState {
                 return Err(TooManySlots);
             }
         }
-        self.refresh_has_crop_slots();
-        self.refresh_followed_clean_keys(surfaces);
+        if resident_slots_changed || mip_chains_removed {
+            self.refresh_has_crop_slots();
+        }
+        if everything || any_clean_changed {
+            self.refresh_followed_clean_keys(surfaces);
+        }
         Ok(RematchedSlots {
             first_surface,
             chains,
@@ -455,24 +563,24 @@ mod tests {
             list(&[clean(1, 0x1000, 1), drawn(2, 0x2000), clean(3, 0x3000, 3)]);
         let mut seen = SeenSurfaces::of(&first, &guest);
         assert!(first.iter().all(|surface| seen.is_usable(surface)));
-        assert_eq!(seen.follow(&first, &guest).0, []);
+        assert_eq!(seen.follow(&first, &guest).0.0, []);
 
         // One leaves, one comes, and one is drawn into.
         let second: SurfaceList = list(&[clean(1, 0x1000, 1), drawn(3, 0x3000), drawn(4, 0x4000)]);
-        let changed = seen.follow(&second, &guest);
+        let changed = seen.follow(&second, &guest).0;
         let of = |at: u64| (at, at + 0x100);
         assert_eq!(changed.0, [of(0x2000), of(0x3000), of(0x4000)]);
-        assert_eq!(seen.follow(&second, &guest).0, []);
+        assert_eq!(seen.follow(&second, &guest).0.0, []);
 
         // The guest writes over all of them. Only what is in its memory anyway is lost.
         guest.0 = vec![1, 3, 4];
-        assert_eq!(seen.follow(&second, &guest).0, [of(0x1000)]);
+        assert_eq!(seen.follow(&second, &guest).0.0, [of(0x1000)]);
         assert!(!seen.is_usable(second.get(0).unwrap()));
         assert!(seen.is_usable(second.get(1).unwrap()));
-        assert_eq!(seen.follow(&second, &guest).0, []);
+        assert_eq!(seen.follow(&second, &guest).0.0, []);
         // Nothing says what a surface without stamps holds.
         let unknown = surface(5, &[(0x5000, 0x100)], false);
-        seen.follow(&list(std::slice::from_ref(&unknown)), &guest);
+        let _ = seen.follow(&list(std::slice::from_ref(&unknown)), &guest);
         assert!(!seen.is_usable(&unknown));
         assert!(!seen.is_usable(second.get(1).unwrap()));
     }

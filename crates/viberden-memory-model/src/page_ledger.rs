@@ -1164,6 +1164,13 @@ pub struct PageLedger {
     /// Region indices whose `region_armed_invalidation_epochs` entry advanced since the last
     /// [`Self::drain_dirty_armed_regions`] mirror sync.
     dirty_armed_regions: Vec<usize>,
+    /// Extents whose pages are already `Producer` + `NoAccess` + `DeviceDirty` with
+    /// `producers_in_ram == false` and `owner` registered in `page_producers` (O(1) re-mark skip).
+    owner_dirty_fast: BTreeMap<ProducerOwner, Vec<(GuestPAddr, ByteLen)>>,
+    /// Monotonic high-water mark of every `ProducerExtent::write_pos` inserted into `producer_extents`.
+    max_producer_write_pos: WritePos,
+    /// Monotonic high-water mark of every `WritePos` inserted into `landed_work_seq`.
+    max_landed_write_pos: WritePos,
 }
 
 impl PageLedger {
@@ -1237,6 +1244,9 @@ impl PageLedger {
             armed_invalidation_epoch: 0,
             region_armed_invalidation_epochs: vec![0u64; region_count].into_boxed_slice(),
             dirty_armed_regions: Vec::new(),
+            owner_dirty_fast: BTreeMap::new(),
+            max_producer_write_pos: WritePos::ZERO,
+            max_landed_write_pos: WritePos::ZERO,
         })
     }
 
@@ -1534,14 +1544,46 @@ impl PageLedger {
         Ok(max_epoch)
     }
 
+    /// Refreshes a cold [`PageSnapshot`]'s producer slot maxima from [`Self::producer_extents`]
+    /// so O(1) extent-only re-marks in `mark_gpu_producer_batch_only` remain 100% exact on faults.
+    fn refresh_snapshot_from_extents(&self, page: PageIndex, snap: &mut PageSnapshot) {
+        if !snap.has_any_producer() {
+            return;
+        }
+        let (page_start, page_end) = page_byte_bounds(page);
+        for &owner in self.page_producers.of(page) {
+            let Some(extents) = self.producer_extents.get(&owner) else {
+                continue;
+            };
+            let slot = match owner.domain() {
+                ProducerDomain::BufferProducer => &mut snap.buffer_producer,
+                ProducerDomain::ImageProducer => &mut snap.image_producer,
+                ProducerDomain::QueryProducer => &mut snap.query_producer,
+            };
+            for ext in extents {
+                if ext.paddr.get() < page_end && ext.end_paddr() > page_start {
+                    slot.arm_gen = slot.arm_gen.max(ext.arm_gen);
+                    slot.latest_work_seq = WorkSeq::new(
+                        slot.latest_work_seq.get().max(ext.write_pos.work_seq.get()),
+                    );
+                    slot.latest_fence_seq = GpuFenceSeq::new(
+                        slot.latest_fence_seq.get().max(ext.fence_seq.get()),
+                    );
+                }
+            }
+        }
+    }
+
     /// Returns a read-only snapshot of `page` without allocating an untouched chunk.
     pub fn page_snapshot(&self, page: PageIndex) -> Result<PageSnapshot, PageLedgerError> {
         self.validate_page(page)?;
-        Ok(self
+        let mut snap = self
             .read_record_ref(page)
             .copied()
             .unwrap_or_default()
-            .to_snapshot())
+            .to_snapshot();
+        self.refresh_snapshot_from_extents(page, &mut snap);
+        Ok(snap)
     }
 
     /// Returns `true` iff every `(page, expected_epoch)` in `stamps` is in bounds, still holds
@@ -1709,7 +1751,9 @@ impl PageLedger {
                             let hit_page = PageIndex::new(
                                 page.saturating_add(u64::try_from(offset).unwrap_or(0)),
                             );
-                            return Ok(Some((hit_page, rec.to_snapshot())));
+                            let mut snap = rec.to_snapshot();
+                            self.refresh_snapshot_from_extents(hit_page, &mut snap);
+                            return Ok(Some((hit_page, snap)));
                         }
                     }
                 }
@@ -2272,6 +2316,7 @@ impl PageLedger {
         self.next_arm_gen = arm_gen;
 
         self.end_stamps_reached_by_producer(owner, start_page, end_page, range_start, range_end);
+        self.max_producer_write_pos = self.max_producer_write_pos.max(write_pos);
         let extents = self.producer_extents.entry(owner).or_default();
         put_extent(
             extents,
@@ -2417,6 +2462,7 @@ impl PageLedger {
         let Some(extents) = self.producer_extents.get_mut(&owner) else {
             return Ok(false);
         };
+        let _ = self.owner_dirty_fast.remove(&owner);
         let Some(covering) = extents_on(extents, page_start, page_end)
             .iter()
             .find(|ext| ext.paddr.get() <= page_start && ext.end_paddr() >= page_end)
@@ -2441,6 +2487,69 @@ impl PageLedger {
             );
         }
         Ok(true)
+    }
+
+    /// Returns `true` when `page` has no producer other than `owner` and is currently `Armed`
+    /// or already `stamped_beside_producer`, so a partial-page self-write by `owner` can safely
+    /// preserve a beside-stamp for `owner`'s own cache window.
+    #[must_use]
+    pub fn is_page_eligible_for_self_beside(&self, owner: ProducerOwner, page: PageIndex) -> bool {
+        if !self.page_producers.of(page).iter().all(|&o| o == owner) {
+            return false;
+        }
+        let rec = self.read_record_or_default(page);
+        rec.protection_state == PageProtectionState::Armed || self.is_stamped_beside(page)
+    }
+
+    /// Re-stamps `page` in `stamped_beside_producer` when `owner` is its sole active producer.
+    ///
+    /// If `page` is already stamped beside `owner`, returns its existing `ContentEpoch` without
+    /// advancing the clock. Otherwise advances `ContentEpoch` (invalidating any other reader's
+    /// older stamp on `page`), ensures a watch refcount is active so `page` settles back to
+    /// `Armed` on landing, and inserts `page` into `stamped_beside_producer`.
+    pub fn restamp_sole_producer_beside_page(
+        &mut self,
+        owner: ProducerOwner,
+        page: PageIndex,
+    ) -> Result<Option<ContentEpoch>, PageLedgerError> {
+        let owners = self.page_producers.of(page);
+        if owners.len() != 1 || owners.first().copied() != Some(owner) {
+            return Ok(None);
+        }
+        let rec_snap = self.read_record_or_default(page);
+        if !rec_snap.protection_state.is_producer_or_landing() {
+            return Ok(None);
+        }
+        if self.is_stamped_beside(page) {
+            return Ok(Some(rec_snap.content_epoch));
+        }
+        let need_watch = !rec_snap.has_any_watch();
+        let watch_owner = if need_watch {
+            if rec_snap.watch_images.checked_add(1).is_none() {
+                return Err(PageLedgerError::RefCountOverflow { page });
+            }
+            let Some(wo) = stamp_watch_owner(page) else {
+                return Err(PageLedgerError::PageOutOfBounds {
+                    page,
+                    total_pages: self.total_guest_pages,
+                });
+            };
+            Some(wo)
+        } else {
+            None
+        };
+        let epoch = self.content_epoch_clock.advance()?;
+        if let Some(rec) = self.ensure_record_mut(page) {
+            rec.content_epoch = epoch;
+            if let Some(wo) = watch_owner {
+                rec.watch_images = rec.watch_images.saturating_add(1);
+                let next_page = PageIndex::new(page.get().saturating_add(1));
+                let _ = self.watch_owners.insert(wo, vec![(page, next_page)]);
+            }
+        }
+        self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
+        self.insert_stamped_beside(page);
+        Ok(Some(epoch))
     }
 
     /// Marks `[paddr, paddr + len)` as a GPU producer for `owner` without allocating per-page
@@ -2474,6 +2583,7 @@ impl PageLedger {
         self.next_arm_gen = arm_gen;
 
         self.end_stamps_reached_by_producer(owner, start_page, end_page, range_start, range_end);
+        self.max_producer_write_pos = self.max_producer_write_pos.max(write_pos);
         let extents = self.producer_extents.entry(owner).or_default();
         put_extent(
             extents,
@@ -2500,12 +2610,30 @@ impl PageLedger {
                 .range(start_page..end_page)
                 .next()
                 .is_none();
+        if self.host_page_size.get() == GUEST_PAGE_SIZE
+            && range_no_landings
+            && self
+                .owner_dirty_fast
+                .get(&owner)
+                .is_some_and(|ranges| ranges.contains(&(paddr, len)))
+        {
+            let skipped = end_page.get().saturating_sub(start_page.get());
+            self.counters.noop_protection_skips =
+                self.counters.noop_protection_skips.saturating_add(skipped);
+            return Ok(ProtectionBatch {
+                transitions: Vec::new(),
+                skipped_noop_host_pages: skipped,
+            });
+        }
         let mut slots = None;
         let mut any_prot_change = self.host_page_size.get() != GUEST_PAGE_SIZE;
         let domain = owner.domain();
-        let mut statuses = [0_u8; 64];
+        let mut statuses = [0_u8; 256];
         let mut cur_idx = start_page.get();
         let end_idx = end_page.get();
+        let mut volatile_to_remove: Vec<PageIndex> = Vec::new();
+        let mut armed_to_bump: Vec<PageIndex> = Vec::new();
+        let mut fallback_pages: Vec<PageIndex> = Vec::new();
         while cur_idx < end_idx {
             let n = self
                 .page_producers
@@ -2513,28 +2641,113 @@ impl PageLedger {
             if n == 0 {
                 break;
             }
-            for (rel, &status) in statuses.get(..n).unwrap_or(&[]).iter().enumerate() {
-                let page = PageIndex::new(cur_idx.saturating_add(rel as u64));
-                let sole_owner = (status & 1) != 0;
-                let added_new = (status & 2) != 0;
-                let stayed_noaccess = if sole_owner && single_extent && range_no_landings {
-                    self.apply_single_owner_producer_page(page, domain, fast_slot, true)
-                } else if added_new && single_extent && range_no_landings {
-                    match self.apply_added_owner_producer_page(page, domain, fast_slot) {
-                        Some(stayed) => stayed,
-                        None => self.sync_page_after_opt(page, &mut slots, false, true),
+            if single_extent
+                && range_no_landings
+                && let Some(rec_slice) = self.ensure_chunk_slice_mut(cur_idx, n)
+            {
+                let mut any_mirror_dirty = false;
+                volatile_to_remove.clear();
+                armed_to_bump.clear();
+                fallback_pages.clear();
+                let st_slice = statuses.get(..n).unwrap_or(&[]);
+                for (rel, (rec, &status)) in rec_slice.iter_mut().zip(st_slice.iter()).enumerate() {
+                    let sole_owner = (status & 1) != 0;
+                    let added_new = (status & 2) != 0;
+                    if sole_owner {
+                        let was_producer = rec.protection_state == PageProtectionState::Producer;
+                        let was_armed = rec.protection_state == PageProtectionState::Armed;
+                        let was_volatile = rec.protection_state == PageProtectionState::Volatile;
+                        if rec.host_access != HostPageAccess::NoAccess {
+                            any_prot_change = true;
+                        }
+                        rec.reset_volatile_streaks();
+                        rec.buffer_producer = ProducerSlotSnapshot::default();
+                        rec.image_producer = ProducerSlotSnapshot::default();
+                        rec.query_producer = ProducerSlotSnapshot::default();
+                        match domain {
+                            ProducerDomain::BufferProducer => rec.buffer_producer = fast_slot,
+                            ProducerDomain::ImageProducer => rec.image_producer = fast_slot,
+                            ProducerDomain::QueryProducer => rec.query_producer = fast_slot,
+                        }
+                        rec.producers_in_ram = false;
+                        rec.protection_state = PageProtectionState::Producer;
+                        rec.visibility = VisibilityState::DeviceDirty;
+                        if !was_producer {
+                            any_mirror_dirty = true;
+                        }
+                        if was_volatile {
+                            volatile_to_remove.push(PageIndex::new(cur_idx.saturating_add(rel as u64)));
+                        }
+                        if was_armed {
+                            armed_to_bump.push(PageIndex::new(cur_idx.saturating_add(rel as u64)));
+                        }
+                    } else if rec.protection_state == PageProtectionState::Producer {
+                        if rec.host_access != HostPageAccess::NoAccess {
+                            any_prot_change = true;
+                        }
+                        rec.reset_volatile_streaks();
+                        let slot = match domain {
+                            ProducerDomain::BufferProducer => &mut rec.buffer_producer,
+                            ProducerDomain::ImageProducer => &mut rec.image_producer,
+                            ProducerDomain::QueryProducer => &mut rec.query_producer,
+                        };
+                        if added_new {
+                            slot.active_count = slot.active_count.saturating_add(1);
+                        }
+                        slot.arm_gen = slot.arm_gen.max(fast_slot.arm_gen);
+                        slot.latest_work_seq = slot.latest_work_seq.max(fast_slot.latest_work_seq);
+                        slot.latest_fence_seq =
+                            slot.latest_fence_seq.max(fast_slot.latest_fence_seq);
+                        rec.producers_in_ram = false;
+                        rec.visibility = VisibilityState::DeviceDirty;
+                    } else {
+                        fallback_pages.push(PageIndex::new(cur_idx.saturating_add(rel as u64)));
                     }
-                } else if !added_new && range_no_landings {
-                    match self.apply_existing_owner_producer_page(page, domain, fast_slot) {
-                        Some(stayed) => stayed,
-                        None => self.sync_page_after_opt(page, &mut slots, false, true),
-                    }
-                } else {
-                    self.sync_page_after_opt(page, &mut slots, !range_no_landings, true)
-                };
-                any_prot_change |= !stayed_noaccess;
+                }
+                if any_mirror_dirty {
+                    self.mark_stamp_mirror_dirty_range(cur_idx, cur_idx.saturating_add(n as u64));
+                }
+                for &p in &volatile_to_remove {
+                    let _ = self.volatile_pages.remove(&p);
+                }
+                for &p in &armed_to_bump {
+                    self.bump_armed_invalidation_for_page(p);
+                }
+                for &p in &fallback_pages {
+                    let stayed = self.sync_page_after_opt(p, &mut slots, false, true);
+                    any_prot_change |= !stayed;
+                }
+            } else {
+                for (rel, &status) in statuses.get(..n).unwrap_or(&[]).iter().enumerate() {
+                    let page = PageIndex::new(cur_idx.saturating_add(rel as u64));
+                    let sole_owner = (status & 1) != 0;
+                    let added_new = (status & 2) != 0;
+                    let stayed_noaccess = if sole_owner && single_extent && range_no_landings {
+                        self.apply_single_owner_producer_page(page, domain, fast_slot, true)
+                    } else if added_new && single_extent && range_no_landings {
+                        match self.apply_added_owner_producer_page(page, domain, fast_slot) {
+                            Some(stayed) => stayed,
+                            None => self.sync_page_after_opt(page, &mut slots, false, true),
+                        }
+                    } else if !added_new && range_no_landings {
+                        match self.apply_existing_owner_producer_page(page, domain, fast_slot) {
+                            Some(stayed) => stayed,
+                            None => self.sync_page_after_opt(page, &mut slots, false, true),
+                        }
+                    } else {
+                        self.sync_page_after_opt(page, &mut slots, !range_no_landings, true)
+                    };
+                    any_prot_change |= !stayed_noaccess;
+                }
             }
             cur_idx = cur_idx.saturating_add(n as u64);
+        }
+
+        if self.host_page_size.get() == GUEST_PAGE_SIZE && range_no_landings {
+            let entry = self.owner_dirty_fast.entry(owner).or_default();
+            if !entry.contains(&(paddr, len)) {
+                entry.push((paddr, len));
+            }
         }
 
         if !any_prot_change {
@@ -2559,13 +2772,29 @@ impl PageLedger {
         range_end: u64,
         write_pos: WritePos,
     ) -> Result<(), PageLedgerError> {
+        if write_pos > self.max_producer_write_pos && write_pos > self.max_landed_write_pos {
+            return Ok(());
+        }
         let range = (range_start, range_end);
         if end_page.get().saturating_sub(start_page.get()) == 1 {
             for &other in self.page_producers.of(start_page) {
                 self.check_write_order_after(other, owner, range, write_pos)?;
             }
         } else {
-            for other in self.collect_owners_in_page_range(start_page, end_page) {
+            let mut stack_owners = [owner; 8];
+            let mut heap_owners = Vec::new();
+            let n = self.page_producers.collect_distinct_owners_in_range(
+                start_page,
+                end_page,
+                &mut stack_owners,
+                &mut heap_owners,
+            );
+            for &other in stack_owners
+                .get(..n)
+                .unwrap_or(&[])
+                .iter()
+                .chain(heap_owners.iter())
+            {
                 self.check_write_order_after(other, owner, range, write_pos)?;
             }
         }
@@ -2634,6 +2863,7 @@ impl PageLedger {
             }
         }
 
+        self.owner_dirty_fast.clear();
         for &page in pages {
             let landings = self.page_landings.entry(page).or_default();
             let merged = landings.get(&owner).map_or(fence_seq, |prev| {
@@ -2769,6 +2999,7 @@ impl PageLedger {
             });
         }
 
+        let _ = self.owner_dirty_fast.remove(&token.owner);
         let owner_still_on_page = if let Some(extents) = self.producer_extents.get_mut(&token.owner)
         {
             for &(cut_start, cut_end) in &clipped {
@@ -2876,6 +3107,7 @@ impl PageLedger {
             });
         }
 
+        let _ = self.owner_dirty_fast.remove(&owner);
         let owner_removed = if let Some(extents) = self.producer_extents.get_mut(&owner) {
             subtract_extent_range(extents, cut_start, cut_end, |ext| {
                 extent_disarmable_by_token(
@@ -2990,6 +3222,7 @@ impl PageLedger {
         owner: ProducerOwner,
         reason: ProducerDiscardReason,
     ) -> ProducerDiscardOutcome {
+        let _ = self.owner_dirty_fast.remove(&owner);
         let Some(extents) = self.producer_extents.remove(&owner) else {
             return ProducerDiscardOutcome::default();
         };
@@ -3030,6 +3263,11 @@ impl PageLedger {
         let mut last_sole: Option<(ProducerOwner, Option<ProducerSlotSnapshot>)> = None;
         let mut any_prot_change = self.host_page_size.get() != GUEST_PAGE_SIZE;
         let mut total_pages = 0_u64;
+        let mut outcomes = [RemoveOutcome::Empty; 256];
+        let mut volatile_to_remove: Vec<PageIndex> = Vec::new();
+        let mut armed_to_bump: Vec<PageIndex> = Vec::new();
+        let mut empty_beside_pages: Vec<PageIndex> = Vec::new();
+        let mut fallback_pages: Vec<PageIndex> = Vec::new();
         for &(start, end) in merged_intervals {
             total_pages = total_pages.saturating_add(end.saturating_sub(start));
             let range_no_landings = no_landings_global
@@ -3038,61 +3276,220 @@ impl PageLedger {
                     .range(PageIndex::new(start)..PageIndex::new(end))
                     .next()
                     .is_none();
-            for idx in start..end {
-                let page = PageIndex::new(idx);
-                let rem = self.page_producers.remove_with_remaining(page, owner);
-                if !range_no_landings {
-                    let _ = self.clear_page_landing_for_owner(page, owner, None);
+            let mut cur_idx = start;
+            while cur_idx < end {
+                let n = self
+                    .page_producers
+                    .remove_chunk_outcomes(cur_idx, end, owner, &mut outcomes);
+                if n == 0 {
+                    break;
                 }
-                match rem {
-                    RemoveOutcome::Empty => {
-                        any_prot_change = true;
-                        if range_no_landings {
-                            self.clear_producer_state_on_empty_page(page);
-                        } else {
-                            let _ = self.sync_page_after_opt(page, &mut slots, true, false);
+                let out_slice = outcomes.get(..n).unwrap_or(&[]);
+                if range_no_landings {
+                    // Resolve the primary remaining sole owner (typical hand-over case) once
+                    // before borrowing the 256-page chunk slice mutably.
+                    let mut chunk_sole: Option<(ProducerOwner, ProducerSlotSnapshot)> = None;
+                    for &rem in out_slice {
+                        if let RemoveOutcome::Sole(sole_rem) = rem {
+                            let fast_slot = match last_sole {
+                                Some((cached_owner, cached_slot)) if cached_owner == sole_rem => {
+                                    cached_slot
+                                }
+                                _ => {
+                                    let resolved = self.producer_extents.get(&sole_rem).and_then(
+                                        |exts| match exts.as_slice() {
+                                            [ext] => Some(ProducerSlotSnapshot {
+                                                active_count: 1,
+                                                arm_gen: ext.arm_gen,
+                                                latest_work_seq: ext.write_pos.work_seq,
+                                                latest_fence_seq: ext.fence_seq,
+                                            }),
+                                            [first, rest @ ..] => {
+                                                let same_meta = rest.iter().all(|e| {
+                                                    e.arm_gen == first.arm_gen
+                                                        && e.write_pos.work_seq
+                                                            == first.write_pos.work_seq
+                                                        && e.fence_seq == first.fence_seq
+                                                });
+                                                let page_disjoint = same_meta
+                                                    && exts.windows(2).all(|w| {
+                                                        w.first().zip(w.get(1)).is_some_and(
+                                                            |(a, b)| {
+                                                                a.end_paddr()
+                                                                    .div_ceil(GUEST_PAGE_SIZE)
+                                                                    <= PageIndex::from_paddr(
+                                                                        b.paddr,
+                                                                    )
+                                                                    .get()
+                                                            },
+                                                        )
+                                                    });
+                                                page_disjoint.then_some(ProducerSlotSnapshot {
+                                                    active_count: 1,
+                                                    arm_gen: first.arm_gen,
+                                                    latest_work_seq: first.write_pos.work_seq,
+                                                    latest_fence_seq: first.fence_seq,
+                                                })
+                                            }
+                                            [] => None,
+                                        },
+                                    );
+                                    last_sole = Some((sole_rem, resolved));
+                                    resolved
+                                }
+                            };
+                            if let Some(slot) = fast_slot {
+                                chunk_sole = Some((sole_rem, slot));
+                            }
+                            break;
                         }
                     }
-                    RemoveOutcome::Sole(sole_rem) if range_no_landings => {
-                        // Typical hand-over case: old owner leaves while the single new owner stays.
-                        let fast_slot = match last_sole {
-                            Some((cached_owner, cached_slot)) if cached_owner == sole_rem => {
-                                cached_slot
+                    let has_beside = !self.stamped_beside_producer.is_empty();
+                    if let Some(rec_slice) = self.ensure_chunk_slice_mut(cur_idx, n) {
+                        let mut any_mirror_dirty = false;
+                        volatile_to_remove.clear();
+                        armed_to_bump.clear();
+                        empty_beside_pages.clear();
+                        fallback_pages.clear();
+                        for (rel, (rec, &rem)) in rec_slice.iter_mut().zip(out_slice.iter()).enumerate() {
+                            match rem {
+                                RemoveOutcome::Empty => {
+                                    any_prot_change = true;
+                                    any_mirror_dirty = true;
+                                    let was_armed =
+                                        rec.protection_state == PageProtectionState::Armed;
+                                    let was_volatile =
+                                        rec.protection_state == PageProtectionState::Volatile;
+                                    rec.buffer_producer = ProducerSlotSnapshot::default();
+                                    rec.image_producer = ProducerSlotSnapshot::default();
+                                    rec.query_producer = ProducerSlotSnapshot::default();
+                                    rec.visibility = VisibilityState::GuestAuthoritative;
+                                    rec.protection_state = rec.settled_non_producer_state();
+                                    if has_beside {
+                                        empty_beside_pages.push(PageIndex::new(
+                                            cur_idx.saturating_add(rel as u64),
+                                        ));
+                                    }
+                                    if was_volatile
+                                        && rec.protection_state != PageProtectionState::Volatile
+                                    {
+                                        volatile_to_remove.push(PageIndex::new(
+                                            cur_idx.saturating_add(rel as u64),
+                                        ));
+                                    }
+                                    if was_armed
+                                        && rec.protection_state != PageProtectionState::Armed
+                                    {
+                                        armed_to_bump.push(PageIndex::new(
+                                            cur_idx.saturating_add(rel as u64),
+                                        ));
+                                    }
+                                }
+                                RemoveOutcome::Sole(sole_rem) => {
+                                    if let Some((cached_owner, fast_slot)) = chunk_sole
+                                        && cached_owner == sole_rem
+                                    {
+                                        let was_producer =
+                                            rec.protection_state == PageProtectionState::Producer;
+                                        let was_armed =
+                                            rec.protection_state == PageProtectionState::Armed;
+                                        let was_volatile =
+                                            rec.protection_state == PageProtectionState::Volatile;
+                                        if rec.host_access != HostPageAccess::NoAccess {
+                                            any_prot_change = true;
+                                        }
+                                        rec.buffer_producer = ProducerSlotSnapshot::default();
+                                        rec.image_producer = ProducerSlotSnapshot::default();
+                                        rec.query_producer = ProducerSlotSnapshot::default();
+                                        match sole_rem.domain() {
+                                            ProducerDomain::BufferProducer => {
+                                                rec.buffer_producer = fast_slot;
+                                            }
+                                            ProducerDomain::ImageProducer => {
+                                                rec.image_producer = fast_slot;
+                                            }
+                                            ProducerDomain::QueryProducer => {
+                                                rec.query_producer = fast_slot;
+                                            }
+                                        }
+                                        rec.producers_in_ram = false;
+                                        rec.protection_state = PageProtectionState::Producer;
+                                        rec.visibility = VisibilityState::DeviceDirty;
+                                        if !was_producer {
+                                            any_mirror_dirty = true;
+                                        }
+                                        if was_volatile {
+                                            volatile_to_remove.push(PageIndex::new(
+                                                cur_idx.saturating_add(rel as u64),
+                                            ));
+                                        }
+                                        if was_armed {
+                                            armed_to_bump.push(PageIndex::new(
+                                                cur_idx.saturating_add(rel as u64),
+                                            ));
+                                        }
+                                    } else {
+                                        fallback_pages.push(PageIndex::new(
+                                            cur_idx.saturating_add(rel as u64),
+                                        ));
+                                    }
+                                }
+                                RemoveOutcome::Many => {
+                                    fallback_pages.push(PageIndex::new(
+                                        cur_idx.saturating_add(rel as u64),
+                                    ));
+                                }
                             }
-                            _ => {
-                                let resolved = self.producer_extents.get(&sole_rem).and_then(
-                                    |exts| match exts.as_slice() {
-                                        [ext] => Some(ProducerSlotSnapshot {
-                                            active_count: 1,
-                                            arm_gen: ext.arm_gen,
-                                            latest_work_seq: ext.write_pos.work_seq,
-                                            latest_fence_seq: ext.fence_seq,
-                                        }),
-                                        _ => None,
-                                    },
-                                );
-                                last_sole = Some((sole_rem, resolved));
-                                resolved
-                            }
-                        };
-                        let stayed_noaccess = if let Some(slot) = fast_slot {
-                            self.apply_single_owner_producer_page(
-                                page,
-                                sole_rem.domain(),
-                                slot,
-                                false,
-                            )
-                        } else {
-                            self.sync_page_after_opt(page, &mut slots, false, false)
-                        };
-                        any_prot_change |= !stayed_noaccess;
-                    }
-                    RemoveOutcome::Sole(_) | RemoveOutcome::Many => {
-                        let stayed_noaccess =
-                            self.sync_page_after_opt(page, &mut slots, !range_no_landings, false);
-                        any_prot_change |= !stayed_noaccess;
+                        }
+                        if any_mirror_dirty {
+                            self.mark_stamp_mirror_dirty_range(
+                                cur_idx,
+                                cur_idx.saturating_add(n as u64),
+                            );
+                        }
+                        for &p in &empty_beside_pages {
+                            self.remove_stamped_beside(p);
+                        }
+                        for &p in &volatile_to_remove {
+                            let _ = self.volatile_pages.remove(&p);
+                        }
+                        for &p in &armed_to_bump {
+                            self.bump_armed_invalidation_for_page(p);
+                        }
+                        for &p in &fallback_pages {
+                            let stayed = self.sync_page_after_opt(p, &mut slots, false, false);
+                            any_prot_change |= !stayed;
+                        }
+                        cur_idx = cur_idx.saturating_add(n as u64);
+                        continue;
                     }
                 }
+                for (rel, &rem) in out_slice.iter().enumerate() {
+                    let page = PageIndex::new(cur_idx.saturating_add(rel as u64));
+                    if !range_no_landings {
+                        let _ = self.clear_page_landing_for_owner(page, owner, None);
+                    }
+                    match rem {
+                        RemoveOutcome::Empty => {
+                            any_prot_change = true;
+                            if range_no_landings {
+                                self.clear_producer_state_on_empty_page(page);
+                            } else {
+                                let _ = self.sync_page_after_opt(page, &mut slots, true, false);
+                            }
+                        }
+                        RemoveOutcome::Sole(_) | RemoveOutcome::Many => {
+                            let stayed_noaccess = self.sync_page_after_opt(
+                                page,
+                                &mut slots,
+                                !range_no_landings,
+                                false,
+                            );
+                            any_prot_change |= !stayed_noaccess;
+                        }
+                    }
+                }
+                cur_idx = cur_idx.saturating_add(n as u64);
             }
         }
         self.counters.recovery_producer_discards =
@@ -3211,6 +3608,7 @@ impl PageLedger {
         let coalesced =
             build_coalesced_landed_pieces(&points, &removed, range_start, range_end, write_pos);
         for (start, end, pos) in coalesced {
+            self.max_landed_write_pos = self.max_landed_write_pos.max(pos);
             let _ = self.landed_work_seq.insert(start, (end, pos));
         }
         Ok(())
@@ -3489,6 +3887,7 @@ impl PageLedger {
                 superseded_tokens = superseded_tokens.saturating_add(1);
                 continue;
             }
+            let _ = self.owner_dirty_fast.remove(&owner);
             if let Some(extents) = self.producer_extents.get_mut(&owner) {
                 for &(cut_start, cut_end) in slices {
                     subtract_extent_range(extents, cut_start, cut_end, |ext| {
@@ -3571,6 +3970,7 @@ impl PageLedger {
         page: PageIndex,
     ) -> Result<ProtectionBatch, PageLedgerError> {
         self.validate_page(page)?;
+        self.owner_dirty_fast.clear();
         if let Some(rec) = self.ensure_record_mut(page) {
             rec.producers_in_ram = rec.protection_state == PageProtectionState::Producer;
         }
@@ -3957,6 +4357,26 @@ impl PageLedger {
 
     fn read_record_or_default(&self, page: PageIndex) -> PageRecord {
         self.read_record_ref(page).copied().unwrap_or_default()
+    }
+
+    fn ensure_chunk_slice_mut(
+        &mut self,
+        start_page: u64,
+        count: usize,
+    ) -> Option<&mut [PageRecord]> {
+        let (raw_chunk_idx, chunk_idx, in_chunk) = Self::chunk_coords(PageIndex::new(start_page))?;
+        let chunk_len = self.chunk_len_for(raw_chunk_idx);
+        let slot = self.chunks.get_mut(chunk_idx)?;
+        let chunk = slot.get_or_insert_with(|| {
+            self.allocated_chunks = self.allocated_chunks.saturating_add(1);
+            self.high_water_allocated_chunks =
+                self.high_water_allocated_chunks.max(self.allocated_chunks);
+            (0..chunk_len)
+                .map(|_| PageRecord::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        chunk.get_mut(in_chunk..in_chunk.saturating_add(count))
     }
 
     fn ensure_record_mut(&mut self, page: PageIndex) -> Option<&mut PageRecord> {

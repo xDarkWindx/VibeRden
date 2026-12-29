@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 
+use viberden_gpu_core::maxwell::GpuMemoryBus;
 use viberden_types::{PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
 
 use crate::resident_surfaces::DirtySurfaceIndex;
@@ -59,6 +60,7 @@ impl LeftOutPages {
     ///
     /// Pages left out before that remain in `changed` count as such until [`Self::forget`], since
     /// bringing them up to date may fail.
+    #[cfg(test)]
     pub(super) fn leave_out(
         &mut self,
         changed: &mut Vec<PageIndex>,
@@ -67,10 +69,51 @@ impl LeftOutPages {
         surfaces: Option<&DirtySurfaceIndex>,
         runs: &PhysRuns,
     ) {
+        let _ = self.leave_out_with_bus(changed, searched, asked, surfaces, runs, None);
+    }
+
+    /// Like [`Self::leave_out`], also leaving out unasked pages overlapped by in-flight
+    /// `ImageStage` writes so `DataStage` does not stall Rule 2 on unasked tail pages.
+    ///
+    /// Returns `true` when at least one remaining (asked) page in `changed` overlapped a
+    /// dirty surface or an in-flight `ImageStage` write.
+    pub(super) fn leave_out_with_bus(
+        &mut self,
+        changed: &mut Vec<PageIndex>,
+        searched: Option<&[usize]>,
+        asked: &Range<usize>,
+        surfaces: Option<&DirtySurfaceIndex>,
+        runs: &PhysRuns,
+        in_flight_bus: Option<&dyn GpuMemoryBus>,
+    ) -> bool {
         let mut drawn = surfaces.map_or_else(Vec::new, |surfaces| surfaces.drawn_pages(changed));
+        let pre_drawn_len = drawn.len();
         drawn.retain(|&page| !is_asked(page, asked, runs));
+        let mut any_asked_surface_or_inflight = drawn.len() < pre_drawn_len;
+        if let Some(bus) = in_flight_bus
+            && bus.has_in_flight_image_writes()
+        {
+            for &page in changed.iter() {
+                let asked_page = is_asked(page, asked, runs);
+                if !asked_page {
+                    if drawn.binary_search(&page).is_err()
+                        && bus.overlaps_in_flight_image_write(&[(page.get() << 12, 0x1000)])
+                    {
+                        drawn.push(page);
+                    }
+                } else if !any_asked_surface_or_inflight
+                    && bus.overlaps_in_flight_image_write(&[(page.get() << 12, 0x1000)])
+                {
+                    any_asked_surface_or_inflight = true;
+                }
+            }
+            if drawn.len() > 1 {
+                drawn.sort_unstable();
+                drawn.dedup();
+            }
+        }
         if self.pages.is_empty() && drawn.is_empty() {
-            return;
+            return any_asked_surface_or_inflight;
         }
         let was_searched = |page: PageIndex| {
             let region = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT);
@@ -83,6 +126,7 @@ impl LeftOutPages {
         pages.dedup();
         self.set_pages(pages, runs);
         changed.retain(|page| drawn.binary_search(page).is_err());
+        any_asked_surface_or_inflight
     }
 
     /// Adds `pages`, which are in order and out of date.

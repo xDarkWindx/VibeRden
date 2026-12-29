@@ -251,6 +251,7 @@ impl DataStage {
             // `local.held.1` already covers `exact` under the current `non_report_inval_gen`, so
             // `dirty_span_ops` already covers `exact`; pass `(0, 0)` to skip re-scanning it.
             let number = self.number_registered_write(
+                entry_base,
                 content_id,
                 pages,
                 (0, 0),
@@ -312,8 +313,9 @@ impl DataStage {
                 } else {
                     None
                 };
-                let number = self
-                    .number_registered_write(content_id, pages, exact, &phys, op_seq, None, bus)?;
+                let number = self.number_registered_write(
+                    entry_base, content_id, pages, exact, &phys, op_seq, None, bus,
+                )?;
                 if let Some(number) = number {
                     if let Some(early) = early {
                         early.ask(content_id, number.get());
@@ -371,22 +373,26 @@ impl DataStage {
         (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
         // Only these bytes: something else that is on the same page may be read and watched as if
         // the GPU had not written there.
-        let armed_pair = bus.mark_gpu_image_producer_ranges_with_armed_epochs(
+        self.ssbo_content_cache
+            .sync_armed_epoch_from_regions_before_self_mark(entry_base, content_id, bus);
+        let mut restamped_beside: Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)> =
+            Vec::new();
+        let armed_triple = bus.mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
             ssbo_producer_id(content_id),
             &added.new_phys,
             write_seq,
+            &mut restamped_beside,
         )?;
         let mut final_meta_rev = published_meta_rev;
-        if let Some((pre_armed, post_armed)) = armed_pair
-            && added.new_phys.iter().all(|&(pa, len)| {
-                len > 0 && pa.is_multiple_of(0x1000) && len.is_multiple_of(0x1000)
-            })
-            && self.ssbo_content_cache.note_self_producer_marked(
+        if let Some((pre_armed, post_armed, partial_preserved)) = armed_triple
+            && self.ssbo_content_cache.note_self_producer_marked_with_beside(
                 entry_base,
                 content_id,
                 &added.new_phys,
                 pre_armed,
                 post_armed,
+                partial_preserved,
+                &restamped_beside,
                 bus,
             )
             && let Some(updated_meta) = self
@@ -471,6 +477,7 @@ impl DataStage {
     )]
     fn number_registered_write(
         &mut self,
+        entry_base: u64,
         content_id: u64,
         pages: (u64, u64),
         exact: (u64, u64),
@@ -493,8 +500,41 @@ impl DataStage {
         };
         let producer = ssbo_producer_id(content_id);
         if !new.is_empty() {
-            // Whoever read these bytes from their page must look again.
-            bus.mark_gpu_image_producer_ranges(producer, new, write_seq)?;
+            // Whoever read these bytes from their page must look again; preserve self-beside
+            // stamps and armed epochs so this window does not self-invalidate on next probe.
+            self.ssbo_content_cache
+                .sync_armed_epoch_from_regions_before_self_mark(entry_base, content_id, bus);
+            let mut restamped_beside: Vec<(
+                viberden_types::PageIndex,
+                viberden_types::ContentEpoch,
+            )> = Vec::new();
+            let armed_triple = bus.mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
+                producer,
+                new,
+                write_seq,
+                &mut restamped_beside,
+            )?;
+            if let Some((pre_armed, post_armed, partial_preserved)) = armed_triple
+                && self.ssbo_content_cache.note_self_producer_marked_with_beside(
+                    entry_base,
+                    content_id,
+                    new,
+                    pre_armed,
+                    post_armed,
+                    partial_preserved,
+                    &restamped_beside,
+                    bus,
+                )
+                && let Some(updated_meta) = self
+                    .ssbo_content_cache
+                    .written_buffer_meta(entry_base, content_id)
+            {
+                if let Some(local) = self.local_dirty_ssbo_spans.get_mut(&content_id) {
+                    local.published_meta_rev = updated_meta.meta_rev;
+                }
+                self.dirty_ssbos
+                    .update_written_meta(content_id, updated_meta, op_seq);
+            }
         }
         if let EarlyLandWriteSeqStatus::EarlyLandingActive(all) = status {
             bus.advance_gpu_image_producer_work_seq(producer, &others(&all, new), write_seq)?;

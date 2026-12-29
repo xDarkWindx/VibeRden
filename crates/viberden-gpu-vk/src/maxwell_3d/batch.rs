@@ -14,7 +14,7 @@ use viberden_types::{ContentEpoch, GpuFenceSeq, ImageHandle, PageIndex};
 use super::barriers::{
     buffer_writers, cmd_post_render_pass_general_barrier, cmd_resident_surface_barrier_layers,
 };
-use super::descriptors::create_reusable_descriptor_pool;
+use super::descriptors::{create_persistent_descriptor_pool, create_reusable_descriptor_pool};
 use super::fused_draw::DrawTransient;
 use super::perf::{SubmitCause, Vk3dPerfAtomics};
 use super::present::LastPresentedSource;
@@ -31,24 +31,22 @@ use crate::upload_arena::UploadArena;
 
 pub(super) const SOFT_BATCHED_RESIDENT_OPS: u32 = 2048;
 pub(super) const MAX_BATCHED_RESIDENT_OPS: u32 = 4096;
-const MAX_IN_FLIGHT_BATCHES: usize = 8;
+const MAX_IN_FLIGHT_BATCHES: usize = 64;
 pub(super) const MAX_EAGER_STAGING_POOL: usize = 8;
 
 pub(super) struct InFlightBatch {
     cb: vk::CommandBuffer,
-    pub(super) desc_pool: vk::DescriptorPool,
-    pub(super) upload_arena: UploadArena,
+    pub(super) desc_pool: Option<vk::DescriptorPool>,
+    pub(super) retired_persistent_pools: Vec<vk::DescriptorPool>,
+    pub(super) upload_arena: Option<UploadArena>,
+    pub(super) ubo_ring_min_ref_abs: Option<u64>,
     pub(super) transient: DrawTransient,
     pub(super) fence: GpuFenceSeq,
 }
 
-pub(super) struct FreeBatchSlot {
-    cb: vk::CommandBuffer,
-    pub(super) desc_pool: vk::DescriptorPool,
-    pub(super) upload_arena: UploadArena,
-    pub(super) transient: DrawTransient,
-}
 const MIN_BATCH_UPLOAD_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_REUSABLE_DESC_POOL_ALLOCS_BEFORE_ROTATE: u32 = 6144;
+pub(super) const MAX_PERSISTENT_DESC_POOL_ALLOCS_BEFORE_ROTATE: u32 = 32_768;
 
 pub(super) type PendingCoherenceCommit = (
     ResidentSurfaceKey,
@@ -181,6 +179,7 @@ impl Maxwell3dVkSession {
             return;
         }
         if let Some(entry) = self.resident_surfaces.get_mut(key)
+            && !entry.deferred_leftover
             && entry.current_layout != Lay::GENERAL
         {
             let aspect = if entry.key.is_depth_stencil {
@@ -381,6 +380,71 @@ impl Maxwell3dVkSession {
         counted
     }
 
+    /// Ensures `self.ubo_ring` has at least `need_bytes` of safe non-overlapping headroom before
+    /// overwriting any in-flight batch's referenced bytes, returning `safe_end_abs`.
+    pub(super) fn ensure_ubo_ring_headroom(&mut self, need_bytes: u64) -> Res<u64> {
+        let ring_size = self.ubo_ring.size_bytes();
+        loop {
+            let head = self.ubo_ring.head_abs();
+            let oldest_in_flight = self
+                .in_flight_batches
+                .iter()
+                .filter_map(|b| b.ubo_ring_min_ref_abs)
+                .min();
+            let cur_batch_min = self.ubo_ring.batch_min_ref_abs();
+            let effective_min = match (oldest_in_flight, cur_batch_min) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let safe_end = effective_min.map_or(u64::MAX, |m| m.saturating_add(ring_size));
+            if head.saturating_add(need_bytes) <= safe_end {
+                return Ok(safe_end);
+            }
+            if oldest_in_flight.is_some()
+                && oldest_in_flight.unwrap_or(u64::MAX) <= cur_batch_min.unwrap_or(u64::MAX)
+            {
+                self.recycle_completed_in_flight_batches(true)?;
+                continue;
+            }
+            if self.pending_cb.is_some() {
+                self.submit_pending_batch_async()?;
+                continue;
+            }
+            return Ok(safe_end);
+        }
+    }
+
+    /// Retires the current `persistent_desc_pool` (reset after GPU fence completion) and clears
+    /// `persistent_desc_cache` so newly-allocated sets never reference destroyed/reused handles.
+    pub(super) fn retire_persistent_desc_pool(&mut self) {
+        self.persistent_desc_cache.clear();
+        self.persistent_desc_pool_allocs = 0;
+        let old = std::mem::replace(&mut self.persistent_desc_pool, vk::DescriptorPool::null());
+        if old != vk::DescriptorPool::null() {
+            if self.pending_cb.is_some() {
+                self.pending_retired_persistent_pools.push(old);
+            } else if let Some(last) = self.in_flight_batches.back_mut() {
+                last.retired_persistent_pools.push(old);
+            } else if let Some(ctx) = self.context.as_ref()
+                && let Ok((_, dev)) = dev_handles(ctx)
+            {
+                // SAFETY: No pending or in-flight batch references `old`.
+                let _ = unsafe {
+                    dev.reset_descriptor_pool(old, vk::DescriptorPoolResetFlags::empty())
+                };
+                self.free_persistent_desc_pools.push(old);
+            }
+        }
+        if let Some(pool) = self.free_persistent_desc_pools.pop() {
+            self.persistent_desc_pool = pool;
+        } else if let Some(ctx) = self.context.as_ref()
+            && let Ok((_, dev)) = dev_handles(ctx)
+            && let Ok(pool) = create_persistent_descriptor_pool(dev)
+        {
+            self.persistent_desc_pool = pool;
+        }
+    }
+
     /// Makes what `batch`, whose fence completed, holds of use to others.
     fn free_batch(&mut self, mut batch: InFlightBatch) {
         let t_ret = Instant::now();
@@ -388,20 +452,30 @@ impl Maxwell3dVkSession {
         if let Some(ctx) = self.context.as_ref()
             && let Ok((_, dev)) = dev_handles(ctx)
         {
-            batch.upload_arena.reset(ctx);
-            if batch.desc_pool != vk::DescriptorPool::null() {
-                let flags = vk::DescriptorPoolResetFlags::empty();
-                // SAFETY: `batch.fence` completed, so no GPU work references `batch.desc_pool`.
-                let _ = unsafe { dev.reset_descriptor_pool(batch.desc_pool, flags) };
+            if let Some(mut arena) = batch.upload_arena {
+                arena.reset(ctx);
+                self.free_arenas.push(arena);
+            }
+            if let Some(pool) = batch.desc_pool {
+                if pool != vk::DescriptorPool::null() {
+                    let flags = vk::DescriptorPoolResetFlags::empty();
+                    // SAFETY: `batch.fence` completed, so no GPU work references `pool`.
+                    let _ = unsafe { dev.reset_descriptor_pool(pool, flags) };
+                    self.free_desc_pools.push(pool);
+                }
+            }
+            for pool in batch.retired_persistent_pools {
+                if pool != vk::DescriptorPool::null() {
+                    let flags = vk::DescriptorPoolResetFlags::empty();
+                    // SAFETY: `batch.fence` completed, so no GPU work references `pool`.
+                    let _ = unsafe { dev.reset_descriptor_pool(pool, flags) };
+                    self.free_persistent_desc_pools.push(pool);
+                }
             }
         }
         Vk3dPerfAtomics::add_ns(&self.perf.wk_retire_ns, t_ret);
-        self.free_batch_slots.push(FreeBatchSlot {
-            cb: batch.cb,
-            desc_pool: batch.desc_pool,
-            upload_arena: batch.upload_arena,
-            transient: batch.transient,
-        });
+        self.free_cbs.push(batch.cb);
+        self.free_transients.push(batch.transient);
     }
 
     pub(super) fn retire_resident_surfaces(
@@ -411,6 +485,18 @@ impl Maxwell3dVkSession {
         if retired.is_empty() {
             return Ok(());
         }
+        let mut real_retired = Vec::with_capacity(retired.len());
+        for entry in retired {
+            if entry.deferred_leftover {
+                self.release_deferred_rest(entry.image_id, &mut real_retired);
+            } else {
+                real_retired.push(entry);
+            }
+        }
+        if real_retired.is_empty() {
+            return Ok(());
+        }
+        let retired = real_retired;
         // Feedback copies are keyed by ephemeral `ImageHandle` so retired sources cannot be found
         // again. `mip_chain_cache` owns its own `PooledFeedbackImage` keyed by physical backing
         // span and validates per-slice `(image_id, producer_gen)` + `RecentChanges`, so keeping it
@@ -433,6 +519,32 @@ impl Maxwell3dVkSession {
             if hits_last_presented {
                 self.last_presented = LastPresentedSource::None;
             }
+        }
+        // Selectively tombstone only descriptor sets referencing the retired surface/feedback
+        // views so unrelated live sets stay hot across frames.
+        if !self.persistent_desc_cache.is_empty() {
+            let _ = self.persistent_desc_cache.invalidate_handles(
+                retired
+                    .iter()
+                    .flat_map(|r| r.views.values().map(|&v| vk::Handle::as_raw(v)))
+                    .chain(
+                        evicted_fb
+                            .iter()
+                            .flat_map(|fb| fb.views.values().map(|&v| vk::Handle::as_raw(v))),
+                    ),
+            );
+        }
+        if !self.desc_set_cache.is_empty() {
+            let _ = self.desc_set_cache.invalidate_handles(
+                retired
+                    .iter()
+                    .flat_map(|r| r.views.values().map(|&v| vk::Handle::as_raw(v)))
+                    .chain(
+                        evicted_fb
+                            .iter()
+                            .flat_map(|fb| fb.views.values().map(|&v| vk::Handle::as_raw(v))),
+                    ),
+            );
         }
         self.retire(DrawTransient {
             retired_surfaces: retired,
@@ -723,36 +835,60 @@ impl Maxwell3dVkSession {
                 return Err(err);
             }
         };
-        let old_desc_pool =
-            std::mem::replace(&mut self.reusable_desc_pool, vk::DescriptorPool::null());
-        let old_arena = std::mem::take(&mut self.upload_arena);
-        self.uniform_keep_cache.clear();
-        self.desc_set_cache.clear();
+        // Keep `upload_arena`, `reusable_desc_pool`, `uniform_keep_cache`, and `desc_set_cache`
+        // hot across intra-frame submits (e.g. `IdleEager`, `EagerEnd`, `QuietReport`), rotating
+        // them only on `Present` or when capacity/fallback requires a fresh pool/arena. Because
+        // both are strictly append-only during a frame and are only retired with the fence of the
+        // rotating submit, all earlier submits referencing them have completed before reset.
+        let rotate_pools = matches!(cause, SubmitCause::Present)
+            || self.pending_transient.desc_pool != vk::DescriptorPool::null()
+            || self.reusable_desc_pool_allocs >= MAX_REUSABLE_DESC_POOL_ALLOCS_BEFORE_ROTATE
+            || !self
+                .upload_arena
+                .has_room(MIN_BATCH_UPLOAD_HEADROOM_BYTES, 1);
+        let (old_desc_pool, old_arena) = if rotate_pools {
+            let p = std::mem::replace(&mut self.reusable_desc_pool, vk::DescriptorPool::null());
+            let a = std::mem::take(&mut self.upload_arena);
+            self.desc_set_cache.clear();
+            self.reusable_desc_pool_allocs = 0;
+            (Some(p), Some(a))
+        } else {
+            (None, None)
+        };
         let old_transient = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
+        let ubo_ring_min_ref_abs = self.ubo_ring.take_batch_watermark();
+        let retired_persistent_pools = std::mem::take(&mut self.pending_retired_persistent_pools);
         self.batch_retained_pipelines.clear();
         self.pending_ops = 0;
         self.in_flight_batches.push_back(InFlightBatch {
             cb,
             desc_pool: old_desc_pool,
+            retired_persistent_pools,
             upload_arena: old_arena,
+            ubo_ring_min_ref_abs,
             transient: old_transient,
             fence: next_fence,
         });
-        let must_wait = self.free_batch_slots.is_empty()
-            && self.in_flight_batches.len() > MAX_IN_FLIGHT_BATCHES;
+        let must_wait =
+            self.free_cbs.is_empty() && self.in_flight_batches.len() > MAX_IN_FLIGHT_BATCHES;
         self.recycle_completed_in_flight_batches(must_wait)?;
-        if let Some(slot) = self.free_batch_slots.pop() {
-            self.active_batch_cb = Some(slot.cb);
-            self.reusable_desc_pool = slot.desc_pool;
-            self.upload_arena = slot.upload_arena;
-            self.pending_transient = slot.transient;
+        self.active_batch_cb = Some(if let Some(cb) = self.free_cbs.pop() {
+            cb
         } else {
-            let new_cb = self.alloc_primary_command_buffer()?;
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (_, dev) = dev_handles(ctx)?;
-            let new_pool = create_reusable_descriptor_pool(dev)?;
-            self.active_batch_cb = Some(new_cb);
-            self.reusable_desc_pool = new_pool;
+            self.alloc_primary_command_buffer()?
+        });
+        if let Some(transient) = self.free_transients.pop() {
+            self.pending_transient = transient;
+        }
+        if rotate_pools {
+            self.upload_arena = self.free_arenas.pop().unwrap_or_default();
+            self.reusable_desc_pool = if let Some(pool) = self.free_desc_pools.pop() {
+                pool
+            } else {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                create_reusable_descriptor_pool(dev)?
+            };
         }
         Ok(Some(next_fence))
     }

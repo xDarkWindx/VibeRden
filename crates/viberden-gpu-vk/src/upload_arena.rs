@@ -16,6 +16,128 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// Batches in a row that leave a piece alone before it is given back.
 const IDLE_BATCHES: u32 = 256;
 
+/// Size of the single persistent circular UBO ring buffer (`64 MiB`).
+const UBO_RING_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum byte distance behind `head_abs` for reusing a cached static UBO in [`UboRingBuffer`].
+/// Keeping this at `1/4` of the ring guarantees at least `48 MiB` of safe headroom ahead of any
+/// reused static UBO across in-flight batches.
+pub(crate) const UBO_RING_REUSE_WINDOW: u64 = UBO_RING_BYTES / 4;
+
+/// Persistent single-`VkBuffer` circular ring for dynamic UBO uploads.
+///
+/// Because the `vk::Buffer` handle never changes across `Present` boundaries, dynamic UBO
+/// descriptors `(buffer, offset = 0, range)` remain stable across frames and static UBOs stay
+/// cached in [`super::maxwell_3d::descriptors::UniformKeepCache`] without per-frame re-copies.
+pub(crate) struct UboRingBuffer {
+    buffer: Option<VkBufferEntry>,
+    head_abs: u64,
+    batch_min_ref_abs: Option<u64>,
+    size_bytes: u64,
+}
+
+impl Default for UboRingBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UboRingBuffer {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            buffer: None,
+            head_abs: 0,
+            batch_min_ref_abs: None,
+            size_bytes: UBO_RING_BYTES,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn vk_buffer(&self) -> vk::Buffer {
+        self.buffer
+            .as_ref()
+            .map_or(vk::Buffer::null(), |b| b.buffer)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn head_abs(&self) -> u64 {
+        self.head_abs
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn batch_min_ref_abs(&self) -> Option<u64> {
+        self.batch_min_ref_abs
+    }
+
+    #[inline]
+    pub(crate) fn note_reuse(&mut self, pos_abs: u64) {
+        self.batch_min_ref_abs = Some(match self.batch_min_ref_abs {
+            Some(prev) => prev.min(pos_abs),
+            None => pos_abs,
+        });
+    }
+
+    #[inline]
+    pub(crate) fn take_batch_watermark(&mut self) -> Option<u64> {
+        self.batch_min_ref_abs.take()
+    }
+
+    /// Stages `bytes` into the circular ring if `[aligned_abs, end_abs) <= safe_end_abs`.
+    /// Returns `Some((vk_buffer, phys_offset, aligned_abs))`, or `None` to fall back to `UploadArena`.
+    pub(crate) fn stage_ubo(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        bytes: &[u8],
+        align: u64,
+        safe_end_abs: u64,
+    ) -> Option<(vk::Buffer, u64, u64)> {
+        let len = u64::try_from(bytes.len()).ok()?;
+        if len == 0 || len > self.size_bytes / 4 {
+            return None;
+        }
+        if self.buffer.is_none() {
+            let usage = vk::BufferUsageFlags::UNIFORM_BUFFER
+                .bitor(vk::BufferUsageFlags::TRANSFER_SRC);
+            let memory = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+            self.buffer = VkBufferEntry::create(ctx, self.size_bytes, usage, memory, false).ok();
+        }
+        let buf = self.buffer.as_ref()?;
+        let align_eff = align.max(1);
+        let mut aligned_abs = self.head_abs.checked_next_multiple_of(align_eff)?;
+        let mut phys_off = aligned_abs % self.size_bytes;
+        if phys_off.checked_add(len)? > self.size_bytes {
+            aligned_abs = aligned_abs
+                .checked_sub(phys_off)?
+                .checked_add(self.size_bytes)?;
+            phys_off = 0;
+        }
+        let end_abs = aligned_abs.checked_add(len)?;
+        if end_abs > safe_end_abs {
+            return None;
+        }
+        buf.write_host_at(phys_off, bytes).ok()?;
+        let vk_buf = buf.buffer;
+        self.head_abs = end_abs;
+        self.note_reuse(aligned_abs);
+        Some((vk_buf, phys_off, aligned_abs))
+    }
+
+    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Some(buf) = self.buffer {
+            buf.destroy(ctx);
+        }
+    }
+}
+
 struct Piece {
     buffer: VkBufferEntry,
     used: u64,

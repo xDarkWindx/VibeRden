@@ -17,8 +17,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The largest block that comes from a list.
 pub const LARGEST: usize = 32 * 1024;
-/// The strictest alignment that a block from a list has.
+/// The smallest block size step in a list.
 pub const ALIGN: usize = 16;
+/// The strictest alignment that a block from a list has.
+pub const MAX_ALIGN: usize = 64;
 
 /// Up to here there is a list for each multiple of [`ALIGN`], and four lists per doubling above.
 const FINE: usize = 1024;
@@ -32,17 +34,29 @@ struct Free {
     next_batch: *mut Free,
 }
 const _: () = assert!(size_of::<Free>() <= ALIGN && align_of::<Free>() <= ALIGN);
+const _: () = assert!(MAX_ALIGN >= ALIGN && MAX_ALIGN.is_power_of_two());
 
 /// The list and the size of the blocks for `layout`, or `None` if the system has them.
 #[expect(
     clippy::arithmetic_side_effects,
-    reason = "the size is between 1 and LARGEST, and past FINE its logarithm is at least 10"
+    reason = "size is bounded to LARGEST and rounded up to align <= MAX_ALIGN; past FINE ilog2 >= 10"
 )]
 const fn class_of(layout: Layout) -> Option<(usize, usize)> {
-    let size = layout.size();
-    if layout.align() > ALIGN || size > LARGEST {
+    let align = layout.align();
+    let raw_size = layout.size();
+    if align > MAX_ALIGN || raw_size > LARGEST {
         return None;
     }
+    let size = if align > ALIGN {
+        let min_size = if raw_size == 0 { align } else { raw_size };
+        let rounded = (min_size + align - 1) & !(align - 1);
+        if rounded > LARGEST {
+            return None;
+        }
+        rounded
+    } else {
+        raw_size
+    };
     if size <= FINE {
         let class = size.saturating_sub(1) / ALIGN;
         return Some((class, (class + 1) * ALIGN));
@@ -63,9 +77,13 @@ const fn batch_of(size: usize) -> usize {
 }
 
 /// The free blocks of one size that a thread has.
+///
+/// Keeps an `active` list of `0..batch` blocks plus a `spare` exact full batch (`batch` blocks)
+/// for O(1) hysteresis and O(1) shelf handoff without walking the linked list via `cut()`.
 struct List {
     head: Cell<*mut Free>,
     count: Cell<usize>,
+    spare: Cell<*mut Free>,
 }
 
 struct Own {
@@ -81,7 +99,13 @@ thread_local! {
     // Without a destructor: it can be used at any time, by the destructors of other values too.
     static OWN: Own = const {
         Own {
-            lists: [const { List { head: Cell::new(null_mut()), count: Cell::new(0) } }; CLASSES],
+            lists: [const {
+                List {
+                    head: Cell::new(null_mut()),
+                    count: Cell::new(0),
+                    spare: Cell::new(null_mut()),
+                }
+            }; CLASSES],
             leaves: Cell::new(false),
         }
     };
@@ -99,11 +123,15 @@ struct Shelf {
 // SAFETY: free blocks belong to whoever holds them, on any thread.
 unsafe impl Send for Shelf {}
 
-static SHELVES: [Mutex<Shelf>; CLASSES] = [const {
-    Mutex::new(Shelf {
+/// Cache-line padded shelf mutex so adjacent size classes never false-share across threads.
+#[repr(align(64))]
+struct PaddedShelf(Mutex<Shelf>);
+
+static SHELVES: [PaddedShelf; CLASSES] = [const {
+    PaddedShelf(Mutex::new(Shelf {
         batches: null_mut(),
         loose: null_mut(),
-    })
+    }))
 }; CLASSES];
 
 /// Bytes that the lists and shelves got from the system, with those in use now.
@@ -118,7 +146,7 @@ pub fn bytes_from_system() -> usize {
 fn shelf(class: usize) -> Option<MutexGuard<'static, Shelf>> {
     let shelf = SHELVES.get(class)?;
     // Nothing that holds the lock can panic, but a thread that panics allocates.
-    Some(shelf.lock().unwrap_or_else(PoisonError::into_inner))
+    Some(shelf.0.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 /// Ends the list that starts at `head` after `count` blocks, or where it ends before that. Returns
@@ -196,7 +224,7 @@ impl Shelf {
 fn new_batch(size: usize) -> Option<(*mut Free, usize)> {
     let batch = batch_of(size);
     let bytes = size.checked_mul(batch)?;
-    let layout = Layout::from_size_align(bytes, ALIGN).ok()?;
+    let layout = Layout::from_size_align(bytes, MAX_ALIGN).ok()?;
     // SAFETY: `batch_of` is at least 2 and `size` at least `ALIGN`.
     let chunk = unsafe { System.alloc(layout) };
     if chunk.is_null() {
@@ -253,6 +281,13 @@ impl List {
     /// Fills the empty list and takes a block from it, or returns null if there is no memory.
     #[cold]
     fn refill(&self, class: usize, size: usize, leaves: &Cell<bool>) -> *mut Free {
+        let spare = self.spare.get();
+        if !spare.is_null() {
+            self.spare.set(null_mut());
+            self.head.set(spare);
+            self.count.set(batch_of(size));
+            return self.pop();
+        }
         if !leaves.get() {
             leave_later(leaves);
             // That may have filled the list.
@@ -270,16 +305,18 @@ impl List {
         self.pop()
     }
 
-    /// Puts the last batch that came here on the shelf.
+    /// Moves a full active batch into `spare` in O(1), or pushes it directly to the shelf in O(1)
+    /// when `spare` is already full — eliminating the O(batch) `cut()` walk on every handoff.
     #[cold]
-    fn give_batch(&self, class: usize, size: usize) {
-        let head = self.head.get();
-        // SAFETY: the blocks of the list are free and belong to this thread.
-        let (given, rest) = unsafe { cut(head, batch_of(size)) };
-        self.head.set(rest);
-        self.count.set(self.count.get().wrapping_sub(given));
+    fn give_batch(&self, class: usize) {
+        let head = self.head.replace(null_mut());
+        self.count.set(0);
+        if self.spare.get().is_null() {
+            self.spare.set(head);
+            return;
+        }
         if let Some(mut shelf) = shelf(class) {
-            // SAFETY: the list has more than a batch, and what was cut off is no longer in it.
+            // SAFETY: `head` contains exactly `batch_of(size)` blocks and is no longer in this list.
             unsafe { shelf.put_batch(head) };
         }
     }
@@ -291,11 +328,18 @@ impl Drop for Leaver {
             for (class, list) in own.lists.iter().enumerate() {
                 list.count.set(0);
                 let head = list.head.replace(null_mut());
-                if !head.is_null()
+                let spare = list.spare.replace(null_mut());
+                if (!head.is_null() || !spare.is_null())
                     && let Some(mut shelf) = shelf(class)
                 {
-                    // SAFETY: the blocks are free and no longer in the list.
-                    unsafe { shelf.put_loose(head) };
+                    if !spare.is_null() {
+                        // SAFETY: `spare` is an exact full batch no longer owned by this thread.
+                        unsafe { shelf.put_batch(spare) };
+                    }
+                    if !head.is_null() {
+                        // SAFETY: the blocks are free and no longer in the list.
+                        unsafe { shelf.put_loose(head) };
+                    }
                 }
             }
             // What the thread frees from here on stays in its lists for good. It is little.
@@ -343,8 +387,8 @@ unsafe impl GlobalAlloc for ByThread {
             if let Some(list) = own.lists.get(class) {
                 // SAFETY: `alloc` got it from a list of this size, and the caller gives it back.
                 let count = unsafe { list.push(block.cast()) };
-                if count >= batch_of(size).wrapping_mul(2) {
-                    list.give_batch(class, size);
+                if count >= batch_of(size) {
+                    list.give_batch(class);
                 }
             }
         });

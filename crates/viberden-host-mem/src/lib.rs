@@ -43,6 +43,7 @@ pub use host_info::{
 };
 pub use host_memory::{
     HostMemory, HostMemoryAccessGuard, ImageProducerMark, SsboProducerLandingBatchItem,
+    global_protect_diag,
 };
 pub use os_vm::{
     MAX_ADDRESS_SPACE_BITS, MIN_ADDRESS_SPACE_BITS, OsVmError, VmProtect,

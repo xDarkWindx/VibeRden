@@ -181,6 +181,14 @@ impl Maxwell3dVkSession {
     ) -> Res<Option<ImageHandle>> {
         let existing_h = self.resident_surfaces.find(key, handle);
         if let Some(h) = existing_h {
+            if !self.deferred_rests.is_empty()
+                && self
+                    .resident_surfaces
+                    .get_by_handle(h)
+                    .is_some_and(|e| e.deferred_leftover)
+            {
+                self.materialize_deferred_leftover(key)?;
+            }
             self.resident_surfaces
                 .use_again(h, packing_meta, clear_coherence);
             return Ok(Some(h));
@@ -219,6 +227,7 @@ impl Maxwell3dVkSession {
             footprint_bytes,
             last_used_seq: 0,
             origin,
+            deferred_leftover: false,
         };
         let (new_handle, retired) = self
             .resident_surfaces
@@ -247,6 +256,14 @@ impl Maxwell3dVkSession {
     ) -> Res<Option<ImageHandle>> {
         let existing_h = self.resident_surfaces.find(key, handle);
         if let Some(h) = existing_h {
+            if !self.deferred_rests.is_empty()
+                && self
+                    .resident_surfaces
+                    .get_by_handle(h)
+                    .is_some_and(|e| e.deferred_leftover)
+            {
+                self.materialize_deferred_leftover(key)?;
+            }
             if (self.resident_surfaces.get_by_handle(h)).is_some_and(|s| !s.supports_storage) {
                 return Err(E::UnsupportedDeviceFeature("storage_image_format"));
             }
@@ -285,6 +302,7 @@ impl Maxwell3dVkSession {
             footprint_bytes,
             last_used_seq: 0,
             origin,
+            deferred_leftover: false,
         };
         let (new_handle, retired) = self
             .resident_surfaces
@@ -339,6 +357,14 @@ impl Maxwell3dVkSession {
     ) -> Res<Option<ImageHandle>> {
         let existing_h = self.resident_surfaces.find(key, handle);
         if let Some(h) = existing_h {
+            if !self.deferred_rests.is_empty()
+                && self
+                    .resident_surfaces
+                    .get_by_handle(h)
+                    .is_some_and(|e| e.deferred_leftover)
+            {
+                self.materialize_deferred_leftover(key)?;
+            }
             self.resident_surfaces
                 .use_again(h, packing_meta, clear_coherence);
             return Ok(Some(h));
@@ -415,6 +441,7 @@ impl Maxwell3dVkSession {
             footprint_bytes,
             last_used_seq: 0,
             origin: crate::resident_surfaces::SurfaceOrigin::Zeta,
+            deferred_leftover: false,
         };
         let (new_handle, retired) = self
             .resident_surfaces
@@ -915,6 +942,14 @@ impl Maxwell3dVkSession {
         &mut self,
         key: &ResidentSurfaceKey,
     ) -> Res<Option<ResidentSurfaceReadbackBytes>> {
+        if !self.deferred_rests.is_empty()
+            && self
+                .resident_surfaces
+                .get(key)
+                .is_some_and(|e| e.deferred_leftover)
+        {
+            self.materialize_deferred_leftover(key)?;
+        }
         let Some((
             image,
             old_layout,

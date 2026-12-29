@@ -248,6 +248,19 @@ impl Fermi2dEngine {
         method == fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT
     }
 
+    /// Records a single Fermi 2D register write (for destination range tracking on `GPUFront`)
+    /// and returns the destination VA range when `method` triggers a blit.
+    pub fn track_method_dst_range(&mut self, method: u16, argument: u32) -> Option<GpuVAddrRange> {
+        let _ = self.regs.write(method, argument).ok()?;
+        if Self::method_triggers_blit(method) {
+            self.decode_surface(fermi2d_reg::DST_BASE, "fermi2d_dst", false)
+                .ok()
+                .map(|(_, range)| range)
+        } else {
+            None
+        }
+    }
+
     /// Processes a single forwarded [`EngineMethodDispatch`] for class `0x902D`, returning
     /// `Ok(Some(Maxwell2dBlitOp))` when `PIXELS_FROM_MEMORY_SRC_Y0_INT` (`0x0237`) triggers a blit.
     pub fn call_method(

@@ -508,6 +508,18 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     /// Records the active `BackOp` tag for diagnostic landing attribution (no-op by default).
     fn note_exec_op_tag(&mut self, _tag: &'static str) {}
 
+    /// Lock-free hint returning `true` when any known-range image write is in flight ahead of
+    /// `ImageStage` (`DataStage` split bus only; `false` by default).
+    fn has_in_flight_image_writes(&self) -> bool {
+        false
+    }
+
+    /// Lock-free check returning `true` when any known-range in-flight image write overlaps
+    /// `phys_ranges` (`DataStage` split bus only; `false` by default).
+    fn overlaps_in_flight_image_write(&self, _phys_ranges: &[(u64, u64)]) -> bool {
+        false
+    }
+
     /// Fast O(1) lookup returning the physical start address when `[gpu_va, gpu_va + len)` is
     /// covered by a single readable contiguous physical span, or `None` otherwise.
     fn resolve_single_span_phys(&self, _gpu_va: GpuVAddr, _len: ByteLen) -> Option<u64> {
@@ -600,6 +612,25 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         _len: ByteLen,
     ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
         Ok(None)
+    }
+
+    /// Batches `arm_ro_gpu_range` across multiple `(gpu_va, len)` spans in a single
+    /// coherence-gate acquisition and fastmem protection sync when supported by the bus.
+    fn arm_ro_gpu_ranges_batch(
+        &mut self,
+        ranges: &[(GpuVAddr, ByteLen)],
+    ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+        let mut out = Vec::new();
+        for &(va, len) in ranges {
+            if len.is_zero() {
+                continue;
+            }
+            let Some(st) = self.arm_ro_gpu_range(va, len)? else {
+                return Ok(None);
+            };
+            out.extend_from_slice(&st);
+        }
+        Ok(Some(out))
     }
 
     /// Ends what the leftovers of old images owe of this memory, which a shader uses as a buffer, if
@@ -778,6 +809,26 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     ) -> Result<Option<(u64, u64)>, GpuExecError> {
         self.mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)?;
         Ok(None)
+    }
+
+    /// Like [`Self::mark_gpu_image_producer_ranges_with_armed_epochs`], also preserving
+    /// `stamped_beside_producer` on eligible partial boundary pages so the caller's own
+    /// resident SSBO window can advance `armed_invalidation_epoch` on non-4 KiB-aligned writes.
+    /// Returns `Some((pre_armed, post_armed, all_partial_preserved))`.
+    fn mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+        out_restamped: &mut Vec<(PageIndex, ContentEpoch)>,
+    ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
+        out_restamped.clear();
+        let all_aligned = phys_ranges
+            .iter()
+            .all(|&(pa, len)| len > 0 && pa.is_multiple_of(0x1000) && len.is_multiple_of(0x1000));
+        Ok(self
+            .mark_gpu_image_producer_ranges_with_armed_epochs(image_id, phys_ranges, work_seq)?
+            .map(|(pre, post)| (pre, post, all_aligned)))
     }
 
     /// Advances `work_seq` on an already-marked GPU producer without bumping global/region write
@@ -3202,9 +3253,12 @@ impl MaxwellFrontExecutor {
                     }
                 }
                 ListEntryProbe::Clean => {
-                    self.raw_bytes_scratch.resize(byte_len, 0u8);
-                    if sink.try_read_qmd_nonblocking(entry.addr, &mut self.raw_bytes_scratch) {
-                        let (word_chunks, _) = self.raw_bytes_scratch.as_chunks::<4>();
+                    if self.raw_bytes_scratch.len() < byte_len {
+                        self.raw_bytes_scratch.resize(byte_len, 0u8);
+                    }
+                    let dst = self.raw_bytes_scratch.get_mut(..byte_len).unwrap_or(&mut []);
+                    if sink.try_read_qmd_nonblocking(entry.addr, dst) {
+                        let (word_chunks, _) = dst.as_chunks::<4>();
                         out_words.clear();
                         out_words.reserve(word_count);
                         out_words.extend(word_chunks.iter().copied().map(u32::from_le_bytes));
@@ -3216,16 +3270,19 @@ impl MaxwellFrontExecutor {
                 ListEntryProbe::Fallback => {}
             }
         }
-        self.raw_bytes_scratch.resize(byte_len, 0u8);
+        if self.raw_bytes_scratch.len() < byte_len {
+            self.raw_bytes_scratch.resize(byte_len, 0u8);
+        }
+        let dst = self.raw_bytes_scratch.get_mut(..byte_len).unwrap_or(&mut []);
         self.last_op_tag = "gpfifo_fetch";
         sink.read_pushbuffer_entry(
             entry.addr,
-            &mut self.raw_bytes_scratch,
+            dst,
             self.last_sync_seq,
             !puller.in_method(),
         )?;
 
-        let (word_chunks, _) = self.raw_bytes_scratch.as_chunks::<4>();
+        let (word_chunks, _) = dst.as_chunks::<4>();
         out_words.clear();
         out_words.reserve(word_count);
         out_words.extend(word_chunks.iter().copied().map(u32::from_le_bytes));
@@ -4347,6 +4404,25 @@ impl MaxwellBackExecutor {
         self.free_cbuf_batches.pop()
     }
 
+    /// Moves all recycled draw-state, draw-delta, and inline-cbuf-batch boxes into caller-owned
+    /// shared pools in bulk without per-item channel sends.
+    pub fn drain_recycled_into(
+        &mut self,
+        draw_states: &mut Vec<Box<Maxwell3dDrawState>>,
+        draw_deltas: &mut Vec<Box<BackDrawDelta>>,
+        cbuf_batches: &mut Vec<Box<InlineCbufBatch>>,
+    ) {
+        if !self.free_draw_states.is_empty() {
+            draw_states.append(&mut self.free_draw_states);
+        }
+        if !self.free_draw_deltas.is_empty() {
+            draw_deltas.append(&mut self.free_draw_deltas);
+        }
+        if !self.free_cbuf_batches.is_empty() {
+            cbuf_batches.append(&mut self.free_cbuf_batches);
+        }
+    }
+
     /// Resets back-end channel state while attaching fresh TSG-shared contexts.
     pub fn reset_with_contexts(
         &mut self,
@@ -4363,20 +4439,20 @@ impl MaxwellBackExecutor {
     }
 
     fn recycle_draw_state_box(&mut self, state: Box<Maxwell3dDrawState>) {
-        if self.free_draw_states.len() < 64 {
+        if self.free_draw_states.len() < 256 {
             self.free_draw_states.push(state);
         }
     }
 
     fn recycle_draw_delta_box(&mut self, mut delta: Box<BackDrawDelta>) {
-        if self.free_draw_deltas.len() < 64 {
+        if self.free_draw_deltas.len() < 512 {
             delta.clear_for_recycle();
             self.free_draw_deltas.push(delta);
         }
     }
 
     fn recycle_cbuf_batch_box(&mut self, mut batch: Box<InlineCbufBatch>) {
-        if self.free_cbuf_batches.len() < 64 {
+        if self.free_cbuf_batches.len() < 512 {
             batch.clear();
             self.free_cbuf_batches.push(batch);
         }
@@ -4392,13 +4468,16 @@ impl MaxwellBackExecutor {
         mme_snapshot: Option<Arc<TuringMmeProgramSnapshot>>,
         front_applied_mme_upload: bool,
         turing_gob_swap: bool,
+        defer_publish: bool,
         bus: &mut dyn GpuMemoryBus,
         sink_3d: &mut dyn Maxwell3dDrawSink,
         compute_sink: Option<&mut dyn KeplerComputeSink>,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
-        self.last_op_tag = "compute_method";
-        bus.note_exec_op_tag("compute");
+        if !defer_publish {
+            self.last_op_tag = "compute_method";
+            bus.note_exec_op_tag("compute");
+        }
         if let Some(upload) = self
             .maxwell_compute
             .call_upload_method(dispatch, DEFAULT_MAX_INLINE_UPLOAD_BYTES)?
@@ -4444,7 +4523,9 @@ impl MaxwellBackExecutor {
                             );
                         }
                     }
-                    self.publish_compute_state_if_needed();
+                    if !defer_publish {
+                        self.publish_compute_state_if_needed();
+                    }
                     Ok(())
                 }
                 Err(err) => {
@@ -4466,7 +4547,9 @@ impl MaxwellBackExecutor {
             let res = self
                 .maxwell_compute
                 .call_method_with_front_upload(dispatch, front_applied_mme_upload);
-            self.publish_compute_state_if_needed();
+            if !defer_publish {
+                self.publish_compute_state_if_needed();
+            }
             res
         }
     }
@@ -5030,6 +5113,7 @@ impl MaxwellBackExecutor {
                 mme_snapshot,
                 front_applied_mme_upload,
                 turing_gob_swap,
+                false,
                 bus,
                 sink_3d,
                 compute_sink,
@@ -5037,6 +5121,8 @@ impl MaxwellBackExecutor {
             ),
 
             BackOp::ComputeMethods(run) => {
+                self.last_op_tag = "compute_method";
+                bus.note_exec_op_tag("compute");
                 let mut compute_sink = compute_sink;
                 for dispatch in run.dispatches() {
                     self.execute_compute_method(
@@ -5044,6 +5130,7 @@ impl MaxwellBackExecutor {
                         None,
                         false,
                         run.turing_gob_swap(),
+                        true,
                         bus,
                         sink_3d,
                         match &mut compute_sink {
@@ -5053,6 +5140,7 @@ impl MaxwellBackExecutor {
                         stats,
                     )?;
                 }
+                self.publish_compute_state_if_needed();
                 Ok(())
             }
 

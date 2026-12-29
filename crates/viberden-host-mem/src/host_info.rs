@@ -296,10 +296,13 @@ fn win_probe_cpu_name() -> Option<String> {
 pub struct HighResTimerGuard {
     #[cfg(windows)]
     active: bool,
+    #[cfg(windows)]
+    nt_active: bool,
 }
 
 impl HighResTimerGuard {
-    /// Requests 1 ms timer resolution for the lifetime of the returned guard.
+    /// Requests 0.5 ms NT timer resolution (with 1 ms WinMM fallback) for the lifetime of the
+    /// returned guard so short guest sleeps and condvar timeouts do not oversleep by 1+ ms.
     #[must_use]
     pub fn acquire() -> Self {
         #[cfg(windows)]
@@ -308,10 +311,26 @@ impl HighResTimerGuard {
             unsafe extern "system" {
                 fn timeBeginPeriod(u_period: u32) -> u32;
             }
+            #[link(name = "ntdll")]
+            unsafe extern "system" {
+                fn NtSetTimerResolution(
+                    desired_resolution: u32,
+                    set_resolution: u8,
+                    current_resolution: *mut u32,
+                ) -> i32;
+            }
             // SAFETY: `timeBeginPeriod(1)` is a standard process-wide WinMM timer request with no
             // pointer arguments; paired with `timeEndPeriod(1)` in `Drop` iff it returns `0`.
             let rc = unsafe { timeBeginPeriod(1) };
-            Self { active: rc == 0 }
+            let mut cur_res: u32 = 0;
+            // SAFETY: `NtSetTimerResolution(5000, 1, &mut cur_res)` requests 0.5 ms (5000 * 100 ns)
+            // timer resolution for this process; paired with `set_resolution = 0` in `Drop` iff
+            // it succeeds (`NTSTATUS >= 0`).
+            let nt_rc = unsafe { NtSetTimerResolution(5000, 1, &raw mut cur_res) };
+            Self {
+                active: rc == 0,
+                nt_active: nt_rc >= 0,
+            }
         }
         #[cfg(not(windows))]
         {
@@ -323,14 +342,30 @@ impl HighResTimerGuard {
 impl Drop for HighResTimerGuard {
     fn drop(&mut self) {
         #[cfg(windows)]
-        if self.active {
-            #[link(name = "winmm")]
-            unsafe extern "system" {
-                fn timeEndPeriod(u_period: u32) -> u32;
+        {
+            if self.nt_active {
+                #[link(name = "ntdll")]
+                unsafe extern "system" {
+                    fn NtSetTimerResolution(
+                        desired_resolution: u32,
+                        set_resolution: u8,
+                        current_resolution: *mut u32,
+                    ) -> i32;
+                }
+                let mut cur_res: u32 = 0;
+                // SAFETY: Matches the prior successful `NtSetTimerResolution(5000, 1, ..)` call.
+                let _ = unsafe { NtSetTimerResolution(5000, 0, &raw mut cur_res) };
+                self.nt_active = false;
             }
-            // SAFETY: Matches the prior successful `timeBeginPeriod(1)` call in `acquire`.
-            let _ = unsafe { timeEndPeriod(1) };
-            self.active = false;
+            if self.active {
+                #[link(name = "winmm")]
+                unsafe extern "system" {
+                    fn timeEndPeriod(u_period: u32) -> u32;
+                }
+                // SAFETY: Matches the prior successful `timeBeginPeriod(1)` call in `acquire`.
+                let _ = unsafe { timeEndPeriod(1) };
+                self.active = false;
+            }
         }
     }
 }
@@ -435,6 +470,9 @@ pub struct PhysicalCoreTopology {
     /// One single-bit logical CPU mask per usable physical core, ordered with the largest L3
     /// domain at the end.
     pub primary_core_masks: Vec<usize>,
+    /// Full usable logical CPU mask (primary + SMT siblings) per physical core, matching the
+    /// exact order of [`Self::primary_core_masks`].
+    pub full_core_masks: Vec<usize>,
     /// Bitwise OR of all entries in [`Self::primary_core_masks`].
     pub all_primary_mask: usize,
 }
@@ -450,50 +488,55 @@ pub fn select_physical_core_masks(
     if process_mask == 0 {
         return PhysicalCoreTopology::default();
     }
-    let mut primaries: Vec<usize> = Vec::new();
+    let mut entries: Vec<(usize, usize)> = Vec::new();
     for &mask in core_masks {
         let usable = mask & process_mask;
         if usable == 0 {
             continue;
         }
         let lowest = usable.isolate_lowest_one();
-        if !primaries.contains(&lowest) {
-            primaries.push(lowest);
+        if !entries.iter().any(|&(p, _)| p == lowest) {
+            entries.push((lowest, usable));
         }
     }
-    primaries.sort_unstable();
+    entries.sort_unstable_by_key(|&(p, _)| p);
 
-    if l3_masks.len() >= 2 && primaries.len() >= 2 {
+    if l3_masks.len() >= 2 && entries.len() >= 2 {
         let mut best_l3 = 0_usize;
         let mut best_count = 0_usize;
         for &l3 in l3_masks {
-            let cnt = primaries.iter().filter(|&&bit| (bit & l3) != 0).count();
+            let cnt = entries.iter().filter(|&&(bit, _)| (bit & l3) != 0).count();
             if cnt > best_count {
                 best_count = cnt;
                 best_l3 = l3;
             }
         }
-        if best_l3 != 0 && best_count < primaries.len() {
-            let mut others = Vec::with_capacity(primaries.len());
+        if best_l3 != 0 && best_count < entries.len() {
+            let mut others = Vec::with_capacity(entries.len());
             let mut preferred = Vec::with_capacity(best_count);
-            for bit in primaries {
-                if (bit & best_l3) != 0 {
-                    preferred.push(bit);
+            for entry in entries {
+                if (entry.0 & best_l3) != 0 {
+                    preferred.push(entry);
                 } else {
-                    others.push(bit);
+                    others.push(entry);
                 }
             }
             others.extend(preferred);
-            primaries = others;
+            entries = others;
         }
     }
 
+    let mut primaries = Vec::with_capacity(entries.len());
+    let mut fulls = Vec::with_capacity(entries.len());
     let mut all_primary_mask = 0_usize;
-    for &bit in &primaries {
+    for (bit, full) in entries {
+        primaries.push(bit);
+        fulls.push(full);
         all_primary_mask |= bit;
     }
     PhysicalCoreTopology {
         primary_core_masks: primaries,
+        full_core_masks: fulls,
         all_primary_mask,
     }
 }

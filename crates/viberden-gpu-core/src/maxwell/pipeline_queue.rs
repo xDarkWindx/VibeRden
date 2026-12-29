@@ -9,8 +9,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 
-use viberden_types::GpuVAddr;
+use viberden_types::{ChannelHandle, GpuVAddr};
 
+use super::dma::{DmaOperandLayout, I2mLayout};
 use super::list_indirect::ListEntryProbe;
 use super::queued_releases::{InQueue, QueuedReleases};
 use super::{
@@ -339,10 +340,29 @@ pub trait FrontReadBridge {
         None
     }
 
+    /// Bulk-drains recycled allocations from `GPUBack` into `pools` without blocking.
+    /// Defaults to polling [`Self::try_recv_recycled`] one item at a time.
+    fn drain_recycled_into(&mut self, pools: &mut FrontRecyclePools) {
+        while let Some(item) = self.try_recv_recycled() {
+            pools.push_return_item(item);
+        }
+    }
+
     /// Non-blockingly reads clean guest memory at `gpu_va` into `dst` without contacting `GPUBack`
     /// or landing dirty GPU buffers/surfaces. Returns `false` if any dirty surface/SSBO overlaps
     /// the range, if the address targets a syncpoint shim, or if translation misses the fast path.
     fn try_read_gpu_clean_nonblocking(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> bool {
+        false
+    }
+
+    /// Non-blockingly resolves `[gpu_va, gpu_va + len)` to physical `(paddr, len)` segments.
+    /// Returns `false` if unmapped or unavailable (caller falls back to `last_dma_write_seq`).
+    fn try_resolve_gpu_phys_nonblocking(
+        &mut self,
+        _gpu_va: GpuVAddr,
+        _len: u64,
+        _out: &mut Vec<(u64, u64)>,
+    ) -> bool {
         false
     }
 
@@ -383,9 +403,17 @@ struct QueuedWrites {
     last_unknown_mem_write_seq: u64,
     last_unknown_sem_write_seq: u64,
     last_dma_write_seq: u64,
+    last_dma_write_kind: u8,
     /// Last queued write of each 256-byte piece of memory, by position in the queue.
     inline_pieces: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<PieceHasher>>,
     inline_runs_overflow_seq: u64,
+    /// Last queued DMA/I2M write to each 4 KiB physical page (`pa >> 12`), by position in the queue.
+    /// Keyed by physical page so distinct GPU VAs aliasing the same physical RAM still collide.
+    dma_phys_pages: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<PieceHasher>>,
+    /// Highest `op_seq` currently recorded in `dma_phys_pages`.
+    dma_phys_max_seq: u64,
+    /// Reusable scratch buffer for non-blocking physical range translation.
+    phys_scratch: Vec<(u64, u64)>,
 }
 
 /// Spreads a piece's number over the table: the numbers are addresses, close to each other.
@@ -424,8 +452,11 @@ impl QueuedWrites {
         self.last_unknown_mem_write_seq = base_seq;
         self.last_unknown_sem_write_seq = base_seq;
         self.last_dma_write_seq = base_seq;
+        self.last_dma_write_kind = 0;
         self.inline_pieces.clear();
         self.inline_runs_overflow_seq = base_seq;
+        self.dma_phys_pages.clear();
+        self.dma_phys_max_seq = base_seq;
     }
 
     fn pieces(start: u64, len: u64) -> std::ops::RangeInclusive<u64> {
@@ -473,8 +504,71 @@ impl QueuedWrites {
         })
     }
 
+    fn record_dma_phys_ranges(&mut self, ranges: &[(u64, u64)], op_seq: u64, consumed: u64) -> bool {
+        let mut total_pages = 0_u64;
+        for &(pa, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let p0 = pa >> 12;
+            let p1 = pa.saturating_add(len.saturating_sub(1)) >> 12;
+            total_pages = total_pages.saturating_add(p1.saturating_sub(p0).saturating_add(1));
+            if total_pages > Self::MAX_PIECES_OF_A_WRITE {
+                return false;
+            }
+        }
+        if total_pages == 0 {
+            return true;
+        }
+        if self.dma_phys_pages.len() >= Self::PRUNE_AT {
+            self.dma_phys_pages.retain(|_, seq| *seq > consumed);
+            if self.dma_phys_pages.len() >= Self::MAX_PIECES {
+                self.dma_phys_pages.clear();
+                return false;
+            }
+        }
+        for &(pa, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let p0 = pa >> 12;
+            let p1 = pa.saturating_add(len.saturating_sub(1)) >> 12;
+            for pg in p0..=p1 {
+                let _ = self.dma_phys_pages.insert(pg, op_seq);
+            }
+        }
+        self.dma_phys_max_seq = self.dma_phys_max_seq.max(op_seq);
+        true
+    }
+
+    fn latest_dma_phys_overlap_seq(&self, ranges: &[(u64, u64)], consumed: u64) -> u64 {
+        if consumed >= self.dma_phys_max_seq {
+            return 0;
+        }
+        let mut best = 0_u64;
+        for &(pa, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let p0 = pa >> 12;
+            let p1 = pa.saturating_add(len.saturating_sub(1)) >> 12;
+            for pg in p0..=p1 {
+                if let Some(&seq) = self.dma_phys_pages.get(&pg)
+                    && seq > consumed
+                    && seq > best
+                {
+                    best = seq;
+                }
+            }
+        }
+        best
+    }
+
     fn latest_inline_overlap_seq(&self, start: u64, len: u64, consumed: u64) -> u64 {
-        if consumed < self.inline_runs_overflow_seq || consumed < self.last_dma_write_seq {
+        if consumed < self.inline_runs_overflow_seq
+            || consumed < self.last_dma_write_seq
+            || consumed < self.dma_phys_max_seq
+        {
             return u64::MAX;
         }
         if len == 0 {
@@ -485,6 +579,67 @@ impl QueuedWrites {
             .max()
             .unwrap_or(0)
     }
+
+    fn latest_inline_only_overlap_seq(&self, start: u64, len: u64, consumed: u64) -> u64 {
+        if consumed < self.inline_runs_overflow_seq {
+            return self.inline_runs_overflow_seq;
+        }
+        if len == 0 {
+            return 0;
+        }
+        Self::pieces(start, len)
+            .filter_map(|piece| self.inline_pieces.get(&piece).copied())
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+static FRONT_PB_MID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRONT_PB_PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRONT_PB_DMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRONT_PB_INL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRONT_PB_CLEAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRONT_PB_DMA_K_I2M: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRONT_PB_DMA_K_COPY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRONT_PB_DMA_K_CLEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRONT_PB_DMA_K_2D: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn record_front_pb_dma_kind(kind: u8) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match kind {
+        1 => {
+            FRONT_PB_DMA_K_I2M.fetch_add(1, Relaxed);
+        }
+        2 => {
+            FRONT_PB_DMA_K_COPY.fetch_add(1, Relaxed);
+        }
+        3 => {
+            FRONT_PB_DMA_K_CLEAR.fetch_add(1, Relaxed);
+        }
+        4 => {
+            FRONT_PB_DMA_K_2D.fetch_add(1, Relaxed);
+        }
+        _ => {}
+    }
+}
+
+/// Returns global `GPUFront` pushbuffer wait-cause counters
+/// `[mid_method, partial_wait, dma_full, inl_full, clean_fail, dma_k_i2m, dma_k_copy, dma_k_clear, dma_k_2d]`.
+#[must_use]
+pub fn global_front_pb_diag() -> [u64; 9] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        FRONT_PB_MID.load(Relaxed),
+        FRONT_PB_PART.load(Relaxed),
+        FRONT_PB_DMA.load(Relaxed),
+        FRONT_PB_INL.load(Relaxed),
+        FRONT_PB_CLEAN.load(Relaxed),
+        FRONT_PB_DMA_K_I2M.load(Relaxed),
+        FRONT_PB_DMA_K_COPY.load(Relaxed),
+        FRONT_PB_DMA_K_CLEAR.load(Relaxed),
+        FRONT_PB_DMA_K_2D.load(Relaxed),
+    ]
 }
 
 /// Reusable allocation pools retained on `GPUFront` across submits/channels.
@@ -509,13 +664,19 @@ pub struct FrontRecyclePools {
     writes: QueuedWrites,
     /// What the queue does to semaphores of every address space.
     releases: QueuedReleases,
+    /// Per-channel shadow Fermi 2D register banks for exact blit destination tracking on `GPUFront`.
+    #[expect(
+        clippy::vec_box,
+        reason = "shadow Fermi2dEngine is ~2.4 KiB; boxing keeps FrontRecyclePools compact"
+    )]
+    fermi2d_shadows: Vec<(ChannelHandle, Box<Fermi2dEngine>)>,
 }
 
 impl FrontRecyclePools {
-    const MAX_OP_BATCHES: usize = 128;
-    const MAX_DRAW_STATES: usize = 256;
-    const MAX_DRAW_DELTAS: usize = 256;
-    const MAX_CBUF_BATCHES: usize = 256;
+    const MAX_OP_BATCHES: usize = 256;
+    const MAX_DRAW_STATES: usize = 512;
+    const MAX_DRAW_DELTAS: usize = 1024;
+    const MAX_CBUF_BATCHES: usize = 1024;
 
     /// Creates empty pools.
     #[must_use]
@@ -523,35 +684,75 @@ impl FrontRecyclePools {
         Self::default()
     }
 
-    /// Drains all currently queued recycled items from `bridge` into local pools without blocking.
-    pub fn drain_from_bridge<B: FrontReadBridge>(&mut self, bridge: &mut B) {
-        while let Some(item) = bridge.try_recv_recycled() {
-            match item {
-                BackReturnItem::OpBatch(mut batch) => {
-                    if self.op_batches.len() < Self::MAX_OP_BATCHES {
-                        batch.clear();
-                        self.op_batches.push(batch);
-                    }
+    /// Inserts one recycled [`BackReturnItem`] if its pool is below capacity.
+    pub fn push_return_item(&mut self, item: BackReturnItem) {
+        match item {
+            BackReturnItem::OpBatch(mut batch) => {
+                if self.op_batches.len() < Self::MAX_OP_BATCHES {
+                    batch.clear();
+                    self.op_batches.push(batch);
                 }
-                BackReturnItem::DrawState(state) => {
-                    if self.draw_states.len() < Self::MAX_DRAW_STATES {
-                        self.draw_states.push(state);
-                    }
+            }
+            BackReturnItem::DrawState(state) => {
+                if self.draw_states.len() < Self::MAX_DRAW_STATES {
+                    self.draw_states.push(state);
                 }
-                BackReturnItem::DrawDelta(mut delta) => {
-                    if self.draw_deltas.len() < Self::MAX_DRAW_DELTAS {
-                        delta.clear_for_recycle();
-                        self.draw_deltas.push(delta);
-                    }
+            }
+            BackReturnItem::DrawDelta(mut delta) => {
+                if self.draw_deltas.len() < Self::MAX_DRAW_DELTAS {
+                    delta.clear_for_recycle();
+                    self.draw_deltas.push(delta);
                 }
-                BackReturnItem::CbufBatch(mut batch) => {
-                    if self.cbuf_batches.len() < Self::MAX_CBUF_BATCHES {
-                        batch.clear();
-                        self.cbuf_batches.push(batch);
-                    }
+            }
+            BackReturnItem::CbufBatch(mut batch) => {
+                if self.cbuf_batches.len() < Self::MAX_CBUF_BATCHES {
+                    batch.clear();
+                    self.cbuf_batches.push(batch);
                 }
             }
         }
+    }
+
+    /// Moves recycled allocations in bulk from shared vectors into local pools up to capacity.
+    #[expect(
+        clippy::vec_box,
+        reason = "recycled boxes keep inner Vec/Box capacities intact across threads"
+    )]
+    pub fn extend_from_shared(
+        &mut self,
+        op_batches: &mut Vec<Vec<BackOp>>,
+        draw_states: &mut Vec<Box<Maxwell3dDrawState>>,
+        draw_deltas: &mut Vec<Box<BackDrawDelta>>,
+        cbuf_batches: &mut Vec<Box<InlineCbufBatch>>,
+    ) {
+        for mut batch in op_batches.drain(..) {
+            if self.op_batches.len() < Self::MAX_OP_BATCHES {
+                batch.clear();
+                self.op_batches.push(batch);
+            }
+        }
+        for state in draw_states.drain(..) {
+            if self.draw_states.len() < Self::MAX_DRAW_STATES {
+                self.draw_states.push(state);
+            }
+        }
+        for mut delta in draw_deltas.drain(..) {
+            if self.draw_deltas.len() < Self::MAX_DRAW_DELTAS {
+                delta.clear_for_recycle();
+                self.draw_deltas.push(delta);
+            }
+        }
+        for mut batch in cbuf_batches.drain(..) {
+            if self.cbuf_batches.len() < Self::MAX_CBUF_BATCHES {
+                batch.clear();
+                self.cbuf_batches.push(batch);
+            }
+        }
+    }
+
+    /// Drains all currently queued recycled items from `bridge` into local pools without blocking.
+    pub fn drain_from_bridge<B: FrontReadBridge>(&mut self, bridge: &mut B) {
+        bridge.drain_recycled_into(self);
     }
 
     /// Whether a release that `GPUBack` has not run yet meets `acquire` in the address space.
@@ -756,12 +957,67 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
         self.note_write(addr, len, seq);
     }
 
-    /// The same for a copy, clear or upload.
-    fn note_unranged_write(&mut self, seq: u64) {
+    /// The same for a copy, clear or upload when its physical pages cannot be tracked.
+    fn note_unranged_write_kind(&mut self, seq: u64, kind: u8) {
         let writes = &mut self.pools.writes;
         writes.last_unknown_mem_write_seq = seq;
         writes.last_unknown_sem_write_seq = seq;
         writes.last_dma_write_seq = seq;
+        writes.last_dma_write_kind = kind;
+    }
+
+    /// Records a DMA/I2M write to `[dst_va, dst_va + byte_len)` by physical 4 KiB pages when
+    /// non-blocking physical translation succeeds, falling back to `last_dma_write_seq` otherwise.
+    fn note_dma_ranged_write(&mut self, dst_va: GpuVAddr, byte_len: u64, op_seq: u64, kind: u8) {
+        {
+            let writes = &mut self.pools.writes;
+            writes.last_unknown_mem_write_seq = op_seq;
+            writes.last_unknown_sem_write_seq = op_seq;
+        }
+        self.note_write(dst_va, byte_len, op_seq);
+        if byte_len == 0 {
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.pools.writes.phys_scratch);
+        let resolved = self
+            .bridge
+            .try_resolve_gpu_phys_nonblocking(dst_va, byte_len, &mut scratch);
+        let consumed = self.bridge.back_consumed_seq();
+        let recorded = resolved
+            && self
+                .pools
+                .writes
+                .record_dma_phys_ranges(&scratch, op_seq, consumed);
+        self.pools.writes.phys_scratch = scratch;
+        if !recorded {
+            self.pools.writes.last_dma_write_seq = op_seq;
+            self.pools.writes.last_dma_write_kind = kind;
+        }
+    }
+
+    fn dma_phys_overlap_seq(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: u64,
+        consumed: u64,
+        fallback_seq: u64,
+    ) -> u64 {
+        if consumed >= self.pools.writes.dma_phys_max_seq || len == 0 {
+            return 0;
+        }
+        let mut scratch = std::mem::take(&mut self.pools.writes.phys_scratch);
+        let ok = self
+            .bridge
+            .try_resolve_gpu_phys_nonblocking(gpu_va, len, &mut scratch);
+        let seq = if ok {
+            self.pools
+                .writes
+                .latest_dma_phys_overlap_seq(&scratch, consumed)
+        } else {
+            fallback_seq
+        };
+        self.pools.writes.phys_scratch = scratch;
+        seq
     }
 
     /// What the word at `addr` holds when the queue is over, if that is known without a wait.
@@ -832,21 +1088,68 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
             BackOp::DrawBase(_) | BackOp::DrawDelta(_) | BackOp::ClearSurface { .. } => {
                 self.pools.writes.last_unknown_mem_write_seq = op_seq;
             }
-            BackOp::I2mUpload { upload, .. } => {
-                self.note_unranged_write(op_seq);
-                self.note_write(upload.dst_va, upload.bytes.len() as u64, op_seq);
-            }
+            BackOp::I2mUpload { upload, .. } => match upload.layout {
+                I2mLayout::Linear {
+                    pitch,
+                    line_length,
+                    line_count,
+                } => {
+                    let span = if line_count == 0 {
+                        0
+                    } else if line_count == 1 {
+                        u64::from(line_length)
+                    } else {
+                        u64::from(pitch)
+                            .saturating_mul(u64::from(line_count.saturating_sub(1)))
+                            .saturating_add(u64::from(line_length))
+                    };
+                    self.note_dma_ranged_write(upload.dst_va, span, op_seq, 1);
+                }
+                I2mLayout::BlockLinear { .. } => {
+                    self.note_unranged_write_kind(op_seq, 1);
+                    self.note_write(upload.dst_va, upload.bytes.len() as u64, op_seq);
+                }
+            },
             BackOp::DmaCopy { copy, .. } => {
-                self.note_unranged_write(op_seq);
-                self.note_write(copy.dst_va, copy.dst_byte_len.get(), op_seq);
+                if !matches!(copy.dst_layout, DmaOperandLayout::Pitch2D { pitch } if pitch < 0) {
+                    self.note_dma_ranged_write(copy.dst_va, copy.dst_byte_len.get(), op_seq, 2);
+                } else {
+                    self.note_unranged_write_kind(op_seq, 2);
+                    self.note_write(copy.dst_va, copy.dst_byte_len.get(), op_seq);
+                }
             }
             BackOp::DmaClear { clear, .. } => {
-                self.note_unranged_write(op_seq);
-                self.note_write(clear.dst_va, clear.byte_len.get(), op_seq);
+                if !matches!(clear.dst_layout, DmaOperandLayout::Pitch2D { pitch } if pitch < 0) {
+                    self.note_dma_ranged_write(clear.dst_va, clear.byte_len.get(), op_seq, 3);
+                } else {
+                    self.note_unranged_write_kind(op_seq, 3);
+                    self.note_write(clear.dst_va, clear.byte_len.get(), op_seq);
+                }
             }
-            BackOp::Fermi2dMethod { dispatch, .. } => {
+            BackOp::Fermi2dMethod {
+                channel, dispatch, ..
+            } => {
+                let dst_range = if let Some((_, shadow)) = self
+                    .pools
+                    .fermi2d_shadows
+                    .iter_mut()
+                    .find(|(ch, _)| *ch == *channel)
+                {
+                    shadow.track_method_dst_range(dispatch.method, dispatch.argument)
+                } else if self.pools.fermi2d_shadows.len() < 32 {
+                    let mut shadow = Box::new(Fermi2dEngine::new());
+                    let r = shadow.track_method_dst_range(dispatch.method, dispatch.argument);
+                    self.pools.fermi2d_shadows.push((*channel, shadow));
+                    r
+                } else {
+                    None
+                };
                 if Fermi2dEngine::method_triggers_blit(dispatch.method) {
-                    self.note_unranged_write(op_seq);
+                    if let Some(range) = dst_range {
+                        self.note_dma_ranged_write(range.gpu_va(), range.len().get(), op_seq, 4);
+                    } else {
+                        self.note_unranged_write_kind(op_seq, 4);
+                    }
                 }
             }
             BackOp::ComputeMethod { dispatch, .. } => {
@@ -983,12 +1286,51 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         wait_seq: u64,
         between_methods: bool,
     ) -> Result<(), GpuExecError> {
+        use std::sync::atomic::Ordering::Relaxed;
         // Between-methods GPFIFO entries (`puller.in_method() == false`) are CPU-written command
         // lists unless an unconsumed inline/I2M/DMA write overlaps or a GPU producer owns the
         // backing page. Mid-method entries (GPU-written indirect arguments) always wait on
         // `wait_seq` so `GPUBack` lands the producer before `GPUFront` reads the arguments.
-        if wait_seq > 0 && between_methods && self.try_read_qmd_nonblocking(gpu_va, dst) {
-            return Ok(());
+        if wait_seq > 0 && between_methods {
+            if self.try_read_qmd_nonblocking(gpu_va, dst) {
+                return Ok(());
+            }
+            let consumed = self.bridge.back_consumed_seq();
+            let len_u64 = u64::try_from(dst.len()).unwrap_or(u64::MAX);
+            let dma_seq = self.pools.writes.last_dma_write_seq;
+            let dma_kind = self.pools.writes.last_dma_write_kind;
+            let inl_seq = self
+                .pools
+                .writes
+                .latest_inline_only_overlap_seq(gpu_va.get(), len_u64, consumed);
+            let phys_seq = self.dma_phys_overlap_seq(gpu_va, len_u64, consumed, wait_seq);
+            let needed = dma_seq.max(inl_seq).max(phys_seq).min(wait_seq);
+            if consumed < needed && needed < wait_seq {
+                if consumed < dma_seq {
+                    record_front_pb_dma_kind(dma_kind);
+                }
+                if needed > self.last_flushed_seq {
+                    self.flush_pending()?;
+                }
+                self.wait_until(needed, FrontRead::Commands)?;
+                FRONT_PB_PART.fetch_add(1, Relaxed);
+                if self.try_read_qmd_nonblocking(gpu_va, dst) {
+                    return Ok(());
+                }
+            }
+            let consumed_after = self.bridge.back_consumed_seq();
+            if consumed_after < wait_seq {
+                if consumed_after < dma_seq {
+                    record_front_pb_dma_kind(dma_kind);
+                    FRONT_PB_DMA.fetch_add(1, Relaxed);
+                } else if consumed_after < inl_seq {
+                    FRONT_PB_INL.fetch_add(1, Relaxed);
+                } else {
+                    FRONT_PB_CLEAN.fetch_add(1, Relaxed);
+                }
+            }
+        } else if wait_seq > 0 && !between_methods && self.bridge.back_consumed_seq() < wait_seq {
+            FRONT_PB_MID.fetch_add(1, Relaxed);
         }
         self.read_pushbuffer(gpu_va, dst, wait_seq)
     }
@@ -1117,11 +1459,16 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
 
     fn try_read_qmd_nonblocking(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> bool {
         let consumed = self.bridge.back_consumed_seq();
-        let writes = &self.pools.writes;
         let len_u64 = u64::try_from(dst.len()).unwrap_or(u64::MAX);
-        if consumed < writes.last_dma_write_seq
-            || writes.inline_overlaps_unconsumed(gpu_va.get(), len_u64, consumed)
         {
+            let writes = &self.pools.writes;
+            if consumed < writes.last_dma_write_seq
+                || writes.inline_overlaps_unconsumed(gpu_va.get(), len_u64, consumed)
+            {
+                return false;
+            }
+        }
+        if self.dma_phys_overlap_seq(gpu_va, len_u64, consumed, u64::MAX) > consumed {
             return false;
         }
         self.bridge.try_read_gpu_clean_nonblocking(gpu_va, dst)

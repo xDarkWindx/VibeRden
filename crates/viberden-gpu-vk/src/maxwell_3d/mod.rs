@@ -73,19 +73,24 @@ use crate::resident_surfaces::{
     FxHashMap, FxHashSet, ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfaceTable,
 };
 use crate::resources::{VkBufferEntry, dev_handles};
-use crate::upload_arena::UploadArena;
+use crate::upload_arena::{UboRingBuffer, UploadArena};
 use crate::window_presenter::WindowSwapchainCore;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 
-use batch::{FreeBatchSlot, InFlightBatch, PendingCoherenceCommit};
+use batch::{InFlightBatch, PendingCoherenceCommit};
 pub(crate) use blit::resident_blit_is_raw_alias_copy;
 use compute::ResidentComputeState;
 use copy_cache::CopyCache;
 use copy_images::CopyImageKind;
 pub(crate) use copy_images::TexelsBeside;
-pub use descriptors::Maxwell3dStorageImageInput;
-use descriptors::{DescSetCache, PreparedSet0, UniformKeepCache, create_reusable_descriptor_pool};
-pub(crate) use descriptors::{validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps};
+pub use descriptors::{Maxwell3dStorageImageInput, global_desc_diag};
+use descriptors::{
+    DescSetCache, PreparedSet0, UniformKeepCache, create_persistent_descriptor_pool,
+    create_reusable_descriptor_pool,
+};
+pub(crate) use descriptors::{
+    PipelineLayoutCache, validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps,
+};
 pub(crate) use formats::map_target_format;
 pub use formats::{
     Maxwell3dClearColor, UnsupportedHostFormatReason, color_output_type_for_rt,
@@ -456,9 +461,14 @@ pub struct Maxwell3dVkSession {
     stencil_upload_staging: Option<VkBufferEntry>,
     stencil_readback_staging: Option<VkBufferEntry>,
     upload_arena: UploadArena,
+    ubo_ring: UboRingBuffer,
     reusable_desc_pool: vk::DescriptorPool,
+    reusable_desc_pool_allocs: u32,
+    persistent_desc_pool: vk::DescriptorPool,
+    persistent_desc_pool_allocs: u32,
     uniform_keep_cache: UniformKeepCache,
     desc_set_cache: DescSetCache,
+    persistent_desc_cache: DescSetCache,
     active_batch_cb: Option<vk::CommandBuffer>,
     pending_cb: Option<vk::CommandBuffer>,
     active_render_pass: Option<ActiveRenderPassKey>,
@@ -478,10 +488,19 @@ pub struct Maxwell3dVkSession {
     batch_retained_pipelines: FxHashSet<vk::Pipeline>,
     pending_ops: u32,
     in_flight_batches: std::collections::VecDeque<InFlightBatch>,
-    free_batch_slots: Vec<FreeBatchSlot>,
+    free_cbs: Vec<vk::CommandBuffer>,
+    free_desc_pools: Vec<vk::DescriptorPool>,
+    free_persistent_desc_pools: Vec<vk::DescriptorPool>,
+    pending_retired_persistent_pools: Vec<vk::DescriptorPool>,
+    free_arenas: Vec<UploadArena>,
+    free_transients: Vec<DrawTransient>,
     /// Images of copies that nobody uses.
     feedback_image_pool: RecentPool<PooledFeedbackImage>,
     surface_image_pool: SurfaceImagePool,
+    deferred_origins: FxHashMap<u64, hand_over::DeferredOriginSlot>,
+    deferred_origin_order: std::collections::VecDeque<u64>,
+    deferred_origin_bytes: usize,
+    deferred_rests: FxHashMap<u64, Vec<(u64, Vec<(u64, u64)>)>>,
     heap_images: HeapImages,
     feedback_copy_cache: CopyCache<FeedbackCopyKey, CachedFeedbackImage>,
     mip_chain_cache: CopyCache<MipChainCacheKey, CachedMipChainImage>,
@@ -505,7 +524,7 @@ pub struct Maxwell3dVkSession {
     /// with precomputed digests (cleared before `pool.destroy_cached_pipelines` and on eviction).
     local_pipeline_slab: Vec<LocalPipelineCacheEntry>,
     local_pipeline_cache: FxHashMap<u64, Vec<usize>>,
-    last_local_pipelines: [usize; 4],
+    last_local_pipelines: [usize; 8],
     local_pipe_count: usize,
     local_pipe_hits: u64,
     local_pipe_evicted_seen: u64,
@@ -621,6 +640,21 @@ impl Maxwell3dVkSession {
                 return Err(e);
             }
         };
+        let persistent_desc_pool = match create_persistent_descriptor_pool(dev) {
+            Ok(p) => p,
+            Err(e) => {
+                // SAFETY: Initialization failed; no sets are in flight.
+                unsafe { dev.destroy_descriptor_pool(reusable_desc_pool, None) };
+                let mut pool = pool;
+                pool.shutdown_workers();
+                pool.destroy_cached_pipelines(dev);
+                // SAFETY: Descriptor pool initialization failed; no pipelines or workers remain.
+                unsafe { dev.destroy_pipeline_cache(vk_pipeline_cache, None) };
+                depth_target.destroy(dev);
+                target.destroy(dev);
+                return Err(e);
+            }
+        };
         let mut d24_emulated_via_d32_count = 0u64;
         let mut depth_fallback_logs = Vec::new();
         record_depth_fallback_if_emulated(
@@ -684,9 +718,14 @@ impl Maxwell3dVkSession {
             stencil_upload_staging: None,
             stencil_readback_staging: None,
             upload_arena: UploadArena::default(),
+            ubo_ring: UboRingBuffer::new(),
             reusable_desc_pool,
+            reusable_desc_pool_allocs: 0,
+            persistent_desc_pool,
+            persistent_desc_pool_allocs: 0,
             uniform_keep_cache: UniformKeepCache::new(),
             desc_set_cache: DescSetCache::default(),
+            persistent_desc_cache: DescSetCache::default(),
             active_batch_cb: None,
             pending_cb: None,
             active_render_pass: None,
@@ -706,9 +745,18 @@ impl Maxwell3dVkSession {
             batch_retained_pipelines: FxHashSet::default(),
             pending_ops: 0,
             in_flight_batches: std::collections::VecDeque::new(),
-            free_batch_slots: Vec::new(),
+            free_cbs: Vec::new(),
+            free_desc_pools: Vec::new(),
+            free_persistent_desc_pools: Vec::new(),
+            pending_retired_persistent_pools: Vec::new(),
+            free_arenas: Vec::new(),
+            free_transients: Vec::new(),
             feedback_image_pool: RecentPool::new(MAX_FREE_COPY_IMAGES, image_bytes),
             surface_image_pool: SurfaceImagePool::new(image_bytes),
+            deferred_origins: FxHashMap::default(),
+            deferred_origin_order: std::collections::VecDeque::new(),
+            deferred_origin_bytes: 0,
+            deferred_rests: FxHashMap::default(),
             heap_images: HeapImages::default(),
             feedback_copy_cache: CopyCache::new(MAX_COPIES, MAX_COPY_BYTES),
             mip_chain_cache: CopyCache::new(MAX_COPIES, MAX_COPY_BYTES),
@@ -729,7 +777,7 @@ impl Maxwell3dVkSession {
             shader_builds: Arc::clone(&config.shader_builds),
             local_pipeline_slab: Vec::new(),
             local_pipeline_cache: FxHashMap::default(),
-            last_local_pipelines: [usize::MAX; 4],
+            last_local_pipelines: [usize::MAX; 8],
             local_pipe_count: 0,
             local_pipe_hits: 0,
             local_pipe_evicted_seen: 0,
@@ -991,31 +1039,69 @@ impl Maxwell3dVkSession {
         }
         self.local_pipeline_cache.clear();
         self.local_pipeline_slab.clear();
-        self.last_local_pipelines = [usize::MAX; 4];
+        self.last_local_pipelines = [usize::MAX; 8];
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);
         self.zpass.destroy(dev);
+        self.uniform_keep_cache.clear();
+        self.desc_set_cache.clear();
+        self.persistent_desc_cache.clear();
         if self.reusable_desc_pool != vk::DescriptorPool::null() {
             let desc_pool =
                 std::mem::replace(&mut self.reusable_desc_pool, vk::DescriptorPool::null());
             // SAFETY: Device is idle and all command buffers referencing `desc_pool` have completed.
             unsafe { dev.destroy_descriptor_pool(desc_pool, None) };
         }
+        if self.persistent_desc_pool != vk::DescriptorPool::null() {
+            let desc_pool =
+                std::mem::replace(&mut self.persistent_desc_pool, vk::DescriptorPool::null());
+            // SAFETY: Device is idle and all command buffers referencing `desc_pool` have completed.
+            unsafe { dev.destroy_descriptor_pool(desc_pool, None) };
+        }
+        for pool in self.pending_retired_persistent_pools.drain(..) {
+            if pool != vk::DescriptorPool::null() {
+                // SAFETY: Device is idle.
+                unsafe { dev.destroy_descriptor_pool(pool, None) };
+            }
+        }
+        for pool in self.free_persistent_desc_pools.drain(..) {
+            if pool != vk::DescriptorPool::null() {
+                // SAFETY: Device is idle.
+                unsafe { dev.destroy_descriptor_pool(pool, None) };
+            }
+        }
         std::mem::take(&mut self.upload_arena).destroy(ctx);
+        std::mem::take(&mut self.ubo_ring).destroy(ctx);
         for batch in self.in_flight_batches.drain(..) {
             batch.transient.destroy(ctx);
-            if batch.desc_pool != vk::DescriptorPool::null() {
+            if let Some(pool) = batch.desc_pool
+                && pool != vk::DescriptorPool::null()
+            {
                 // SAFETY: Device is idle.
-                unsafe { dev.destroy_descriptor_pool(batch.desc_pool, None) };
+                unsafe { dev.destroy_descriptor_pool(pool, None) };
             }
-            batch.upload_arena.destroy(ctx);
+            for pool in batch.retired_persistent_pools {
+                if pool != vk::DescriptorPool::null() {
+                    // SAFETY: Device is idle.
+                    unsafe { dev.destroy_descriptor_pool(pool, None) };
+                }
+            }
+            if let Some(arena) = batch.upload_arena {
+                arena.destroy(ctx);
+            }
         }
-        for slot in self.free_batch_slots.drain(..) {
-            if slot.desc_pool != vk::DescriptorPool::null() {
+        self.free_cbs.clear();
+        for pool in self.free_desc_pools.drain(..) {
+            if pool != vk::DescriptorPool::null() {
                 // SAFETY: Device is idle.
-                unsafe { dev.destroy_descriptor_pool(slot.desc_pool, None) };
+                unsafe { dev.destroy_descriptor_pool(pool, None) };
             }
-            slot.upload_arena.destroy(ctx);
+        }
+        for arena in self.free_arenas.drain(..) {
+            arena.destroy(ctx);
+        }
+        for transient in self.free_transients.drain(..) {
+            transient.destroy(ctx);
         }
         if self.vk_pipeline_cache != vk::PipelineCache::null() {
             let cache = std::mem::replace(&mut self.vk_pipeline_cache, vk::PipelineCache::null());
@@ -1073,6 +1159,12 @@ impl Maxwell3dVkSession {
             buf.destroy(ctx);
         }
         self.resident_texture_bytes = 0;
+        self.deferred_rests.clear();
+        self.deferred_origin_order.clear();
+        self.deferred_origin_bytes = 0;
+        for (_, slot) in std::mem::take(&mut self.deferred_origins) {
+            slot.entry.destroy(dev);
+        }
         self.resident_surfaces.destroy(dev);
         for (_, entry) in std::mem::take(&mut self.sampler_cache) {
             // SAFETY: Device is idle and all command buffers referencing `sampler` have completed.

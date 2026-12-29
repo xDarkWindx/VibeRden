@@ -77,6 +77,7 @@ pub(super) struct RecycledDrawScratch {
 #[derive(Default)]
 pub(super) struct RecycledComputeScratch {
     pub(super) cbufs: Option<Vec<(ShaderStage, u32, CbufData)>>,
+    pub(super) cbuf_ids: Option<Vec<u64>>,
     #[expect(
         clippy::type_complexity,
         reason = "spelled out where it is used, and nowhere else"
@@ -622,6 +623,7 @@ impl ImageStage {
                         pending_async: worker_pending_async,
                         eager_land_armed: false,
                         last_vram_sample: None,
+                        last_early_land_poll: None,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);

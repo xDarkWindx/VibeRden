@@ -48,11 +48,18 @@ fn main() -> ExitCode {
             viberden_build_info::CURRENT.version_tag()
         );
     }
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size([1160.0, 740.0])
+        .with_min_inner_size([820.0, 520.0]);
+    if std::env::var_os("VIBERDEN_GUI_HIDDEN").is_some_and(|v| !v.is_empty() && v != "0") {
+        viewport = viewport
+            .with_position([-4000.0, 0.0])
+            .with_active(false)
+            .with_taskbar(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size([1160.0, 740.0])
-            .with_min_inner_size([820.0, 520.0]),
+        viewport,
         ..eframe::NativeOptions::default()
     };
 

@@ -352,6 +352,27 @@ fn pieces_of(key: &ResidentSurfaceKey, layer_len: u64) -> Option<Vec<Vec<Piece>>
     Some(layers)
 }
 
+/// Intersection of two sorted, non-overlapping `(start, len)` physical range slices.
+pub(crate) fn intersect_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while let (Some(&(as_, al)), Some(&(bs, bl))) = (a.get(i), b.get(j)) {
+        let ae = as_.saturating_add(al);
+        let be = bs.saturating_add(bl);
+        let s = as_.max(bs);
+        let e = ae.min(be);
+        if s < e {
+            out.push((s, e.saturating_sub(s)));
+        }
+        if ae <= be {
+            i = i.saturating_add(1);
+        } else {
+            j = j.saturating_add(1);
+        }
+    }
+    out
+}
+
 /// The parts of `ranges` that are not in `taken`, both of them sorted and without overlaps.
 fn without(ranges: &[(u64, u64)], taken: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut left = Vec::new();
@@ -502,6 +523,110 @@ impl HandOver {
             plan.place(&target.bytes, layer);
         }
         plan.target = target;
+        if plan.buffer_bytes > MAX_BUFFER_BYTES {
+            return Err("too_many_bytes");
+        }
+        Ok(plan)
+    }
+
+    /// Builds a target-only plan from sources whose contributions are clipped to disjoint
+    /// physical `allowed` subranges (used when expanding deferred leftovers from original drawn
+    /// `VkImage`s without copying dead leftover bytes).
+    pub(crate) fn plan_clipped(
+        target: &ResidentSurfaceKey,
+        clipped_sources: &[(&ResidentSurfaceKey, &[(u64, u64)])],
+    ) -> Result<Self, &'static str> {
+        let rows = target.rows();
+        let new = sorted_apart(rows.to_vec()).ok_or("a_byte_twice")?;
+        let mut old_raw: Vec<(u64, u64)> = Vec::new();
+        for &(_, allowed) in clipped_sources {
+            for &(s, l) in allowed {
+                if l > 0 {
+                    old_raw.push((s, l));
+                }
+            }
+        }
+        if old_raw.is_empty() {
+            return Err("nothing_to_take");
+        }
+        let old = sorted_apart(old_raw).ok_or("a_byte_of_two")?;
+        let from_memory = without(&new, &old);
+
+        let mut memory = [new, old].concat();
+        normalize_phys_ranges(&mut memory);
+        let len = memory
+            .iter()
+            .try_fold(0_u64, |sum, &(_, len)| sum.checked_add(len))
+            .ok_or("too_many_bytes")?;
+        let mut plan = Self {
+            memory,
+            len,
+            sources: Vec::with_capacity(clipped_sources.len()),
+            target: Part::new(target)?,
+            from_memory,
+            rest: Vec::new(),
+            buffer_bytes: len,
+        };
+        for &(key, allowed) in clipped_sources {
+            let mut source = Part::new(key)?;
+            let mut total_pieces = 0usize;
+            for layer in &mut source.layers {
+                let mut clipped = Vec::new();
+                for &piece in &layer.pieces {
+                    let ps = piece.physical;
+                    let pe = ps.saturating_add(piece.len);
+                    for &(as_, al) in allowed {
+                        let ae = as_.saturating_add(al);
+                        if ae <= ps {
+                            continue;
+                        }
+                        if as_ >= pe {
+                            break;
+                        }
+                        let s = ps.max(as_);
+                        let e = pe.min(ae);
+                        let clen = e.saturating_sub(s);
+                        if clen == 0 || !s.is_multiple_of(4) || !clen.is_multiple_of(4) {
+                            return Err("clipped_not_words");
+                        }
+                        clipped.push(Piece {
+                            offset: piece.offset.saturating_add(s.saturating_sub(ps)),
+                            physical: s,
+                            len: clen,
+                        });
+                    }
+                }
+                total_pieces = total_pieces.saturating_add(clipped.len());
+                if total_pieces > MAX_PIECES {
+                    return Err("pieces");
+                }
+                layer.pieces = clipped;
+            }
+            source.layers.retain(|l| !l.pieces.is_empty());
+            if source.layers.is_empty() {
+                return Err("nothing_to_take");
+            }
+            for layer in &mut source.layers {
+                // Force texel-buffer copy + `job_to_guest` so clipped sub-ranges are masked
+                // byte-exact even for plain linear origins.
+                let texels = source.bytes.texels_at(plan.buffer_bytes);
+                plan.buffer_bytes = texels.end;
+                layer.texels = Some(texels);
+            }
+            plan.sources.push(source);
+        }
+        let mut target_part = plan.target.clone();
+        for layer in &mut target_part.layers {
+            layer.guest_at = Some(if let &[only] = &*layer.pieces {
+                plan.at(only.physical)
+            } else {
+                let at = plan.buffer_bytes.next_multiple_of(PART_ALIGN);
+                plan.buffer_bytes = at.saturating_add(target_part.bytes.len);
+                at
+            });
+            plan.place(&target_part.bytes, layer);
+        }
+        plan.target = target_part;
         if plan.buffer_bytes > MAX_BUFFER_BYTES {
             return Err("too_many_bytes");
         }

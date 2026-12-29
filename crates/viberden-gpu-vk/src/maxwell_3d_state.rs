@@ -1658,6 +1658,14 @@ pub(crate) struct ResidentTextureImage {
 }
 
 impl ResidentTextureImage {
+    /// Iterates over every raw `VkImageView` handle currently owned by this texture image.
+    pub(crate) fn all_view_raws(&self) -> impl Iterator<Item = u64> + '_ {
+        self.primary_view
+            .iter()
+            .map(|&(_, v)| vk::Handle::as_raw(v))
+            .chain(self.views.values().map(|&v| vk::Handle::as_raw(v)))
+    }
+
     pub(crate) fn create_general(
         ctx: &VkHeadlessContext,
         upload: &Maxwell3dTextureUpload<'_>,

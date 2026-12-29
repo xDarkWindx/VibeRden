@@ -473,6 +473,7 @@ impl ImageStage {
             mut work_seqs,
             shader: (code, code_hash, isa, tr),
             mut cbufs,
+            mut cbuf_ids,
             mut resident_ubos,
             mut fetched_ssbos,
             mut resident_rw_meta,
@@ -997,9 +998,12 @@ impl ImageStage {
                 ));
                 continue;
             }
-            if let Some((_, _, data)) = cbufs.iter().find(|(_, slot, _)| *slot == cb.binding) {
+            if let Some((idx, (_, _, data))) =
+                cbufs.iter().enumerate().find(|(_, (_, slot, _))| *slot == cb.binding)
+            {
+                let cid = cbuf_ids.get(idx).copied().unwrap_or(0);
                 req.ubos
-                    .push((desc_binding, ResidentComputeUbo::Inline(data.clone())));
+                    .push((desc_binding, ResidentComputeUbo::Inline(data.clone(), cid)));
             }
         }
         req.ssbos.clear();
@@ -1230,8 +1234,10 @@ impl ImageStage {
         }
         resident_rw_meta.clear();
         cbufs.clear();
+        cbuf_ids.clear();
         resident_ubos.clear();
         recycled.cbufs = Some(cbufs);
+        recycled.cbuf_ids = Some(cbuf_ids);
         recycled.resident_ubos = Some(resident_ubos);
         recycled.ssbo_ranges = Some(fetched_ssbos.ranges);
         recycled.ssbo_min_ends = Some(fetched_ssbos.range_min_ends);

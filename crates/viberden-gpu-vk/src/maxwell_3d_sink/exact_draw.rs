@@ -1058,9 +1058,10 @@ impl super::data_stage::DataStage {
         } else {
             cmd
         };
-        // The fast paths below follow a vertex and a fragment program only; a mesh draw also depends
-        // on its primitive header in guest memory.
-        let has_opt_stages = cmd.has_optional_shader_stages() || cmd.mesh.is_some();
+        // Fast paths cover vertex+fragment and pure mesh+fragment draws (validating the 80-byte
+        // mesh primitive header via `CbufReadCache`); optional stages (TCS/TES/GS/Task) take the
+        // full path.
+        let has_opt_stages = cmd.has_optional_shader_stages();
         let has_xfb = cmd.transform_feedback.is_some();
         if !has_opt_stages
             && !has_xfb
@@ -1085,7 +1086,28 @@ impl super::data_stage::DataStage {
                 }
                 ok
             };
+            let mesh_ok = cached.mesh_registers == cmd.mesh
+                && match cmd.mesh {
+                    None => true,
+                    Some(reg) => match reg.primitive_header {
+                        None => cached.mesh_primitive_header == [0u8; MAXWELL_HEADER_BYTES],
+                        Some(va) => {
+                            if let Some(data) = self.cbuf_read_cache.read_cached_span_fast(
+                                va,
+                                MAXWELL_HEADER_BYTES,
+                                bus,
+                            ) {
+                                data.as_slice() == cached.mesh_primitive_header
+                            } else {
+                                let mut hdr = [0u8; MAXWELL_HEADER_BYTES];
+                                bus.read_gpu(va, &mut hdr).is_ok()
+                                    && hdr == cached.mesh_primitive_header
+                            }
+                        }
+                    },
+                };
             let hit = mapping_ok
+                && mesh_ok
                 && cached.is_ampere == cmd.is_ampere_shader
                 && cached.device_caps_synced == self.device_caps_synced
                 && cached.demote == cur_demote
@@ -1519,6 +1541,7 @@ impl super::data_stage::DataStage {
             wants_dual_src.hash(&mut h);
             ctx.via_header_index.hash(&mut h);
             cmd.is_ampere_shader.hash(&mut h);
+            cmd.mesh.hash(&mut h);
             xfb_config.hash(&mut h);
             (
                 cmd.vertex_program.gpu_va.get(),
@@ -1555,6 +1578,24 @@ impl super::data_stage::DataStage {
             && m.device_caps_synced == self.device_caps_synced
             && m.vertex_input_types == vertex_input_types
             && m.xfb_config == xfb_config
+            && m.mesh_registers == cmd.mesh
+            && match cmd.mesh {
+                None => true,
+                Some(reg) => match reg.primitive_header {
+                    None => m.mesh_primitive_header == [0u8; MAXWELL_HEADER_BYTES],
+                    Some(va) => {
+                        if let Some(data) =
+                            self.cbuf_read_cache
+                                .read_cached_span_fast(va, MAXWELL_HEADER_BYTES, bus)
+                        {
+                            data.as_slice() == m.mesh_primitive_header
+                        } else {
+                            let mut hdr = [0u8; MAXWELL_HEADER_BYTES];
+                            bus.read_gpu(va, &mut hdr).is_ok() && hdr == m.mesh_primitive_header
+                        }
+                    }
+                },
+            }
         {
             let shaders_armed = m.armed_invalidation_epoch.is_some() || cur_sh_armed.is_none();
             let mem_ok = if !shaders_armed {
@@ -1775,6 +1816,10 @@ impl super::data_stage::DataStage {
                                 device_caps_synced: self.device_caps_synced,
                                 vertex_input_types,
                                 xfb_config: xfb_config.clone(),
+                                mesh_registers: cmd.mesh,
+                                mesh_primitive_header: mesh_state
+                                    .as_ref()
+                                    .map_or([0u8; MAXWELL_HEADER_BYTES], |s| *s.primitive_header()),
                                 with_tables: [
                                     vs_has_tables.then(|| Arc::clone(&vs_bc)),
                                     fs_has_tables.then(|| Arc::clone(&fs_bc)),
@@ -1990,6 +2035,8 @@ impl super::data_stage::DataStage {
                 let sh_device_caps_synced = sh_mru.device_caps_synced;
                 let sh_demote = sh_mru.demote;
                 let sh_dual_src_supported = sh_mru.dual_src_supported;
+                let sh_mesh_registers = sh_mru.mesh_registers;
+                let sh_mesh_primitive_header = sh_mru.mesh_primitive_header;
                 let with_tables = sh_mru.with_tables.clone();
                 let stream_attr_ends = compute_stream_attr_ends(&vertex_layout)?;
                 let payload = if let Some(mut arc) = self.take_recycled_preamble_arc()
@@ -2036,6 +2083,8 @@ impl super::data_stage::DataStage {
                 let new_cache = LastDrawPreambleCache {
                     state_epoch,
                     is_ampere: cmd.is_ampere_shader,
+                    mesh_registers: sh_mesh_registers,
+                    mesh_primitive_header: sh_mesh_primitive_header,
                     gmmu_gen: sh_gmmu_gen,
                     host_epoch: sh_host_epoch,
                     last_raw_gmmu: None,

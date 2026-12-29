@@ -32,21 +32,22 @@ use crate::kepler_compute_sink::{
     storage_image_linear_vk_format, validate_storage_image_format_compat_with_caps,
 };
 use crate::maxwell_3d_state::{Tex2dBindingSpec, tex_target_to_vk_types};
-use crate::resident_surfaces::FxHashMap;
+use crate::resident_surfaces::{FxHashMap, FxHashSet};
 use crate::resources::{VkBufferEntry, dev_handles};
-use crate::upload_arena::UploadArena;
+use crate::upload_arena::{UBO_RING_REUSE_WINDOW, UboRingBuffer, UploadArena};
 use crate::{VkBackendError as E, VkHeadlessContext};
 
-const UNIFORM_KEEP_DIRECT_SLOTS: usize = 1024;
-const UNIFORM_KEEP_DIRECT_MASK: usize = UNIFORM_KEEP_DIRECT_SLOTS - 1;
+const UNIFORM_KEEP_SETS: usize = 4096;
+const UNIFORM_KEEP_MASK: usize = UNIFORM_KEEP_SETS - 1;
 
-type UniformKeepDirectSlot = (u64, u64, vk::Buffer, u64, u32);
+type UniformKeepDirectSlot = (u64, u64, vk::Buffer, u64, u64, u32);
 
-/// Uploaded constant buffers by content id and size, fronted by an L1 direct-mapped cache.
+/// Persistent cross-frame 2-way set-associative cache (`8,192` slots, zero heap churn) of
+/// `UboRingBuffer`-staged constant buffers keyed by `(cbuf_id, size)`.
+/// Entries stay valid while `ring_head_abs - pos_abs <= UBO_RING_REUSE_WINDOW`.
 pub(super) struct UniformKeepCache {
-    direct: Box<[UniformKeepDirectSlot]>,
+    sets: Box<[[UniformKeepDirectSlot; 2]]>,
     clear_gen: u32,
-    map: FxHashMap<(u64, u64), (vk::Buffer, u64)>,
 }
 
 impl Default for UniformKeepCache {
@@ -57,53 +58,85 @@ impl Default for UniformKeepCache {
 
 impl UniformKeepCache {
     pub(super) fn new() -> Self {
+        let empty = (0, 0, vk::Buffer::null(), 0, 0, 0);
         Self {
-            direct: vec![(0, 0, vk::Buffer::null(), 0, 0); UNIFORM_KEEP_DIRECT_SLOTS]
-                .into_boxed_slice(),
+            sets: vec![[empty; 2]; UNIFORM_KEEP_SETS].into_boxed_slice(),
             clear_gen: 1,
-            map: FxHashMap::default(),
         }
     }
 
     #[inline]
-    fn direct_idx(cbuf_id: u64, upload_u64: u64) -> usize {
-        let h = cbuf_id ^ (cbuf_id >> 6) ^ (upload_u64 >> 4);
-        usize::try_from(h & (UNIFORM_KEEP_DIRECT_MASK as u64)).unwrap_or(0)
+    fn set_idx(cbuf_id: u64, upload_u64: u64) -> usize {
+        let h = cbuf_id
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ upload_u64.wrapping_mul(0x517C_C1B7_2722_0A95);
+        usize::try_from((h >> 52) & (UNIFORM_KEEP_MASK as u64)).unwrap_or(0)
     }
 
     #[inline]
-    pub(super) fn get(&mut self, cbuf_id: u64, upload_u64: u64) -> Option<(vk::Buffer, u64)> {
-        let idx = Self::direct_idx(cbuf_id, upload_u64);
-        if let Some(&(id, len, buf, off, slot_gen)) = self.direct.get(idx)
-            && slot_gen == self.clear_gen
-            && id == cbuf_id
-            && len == upload_u64
-        {
-            return Some((buf, off));
-        }
-        let pair = *self.map.get(&(cbuf_id, upload_u64))?;
-        if let Some(slot) = self.direct.get_mut(idx) {
-            *slot = (cbuf_id, upload_u64, pair.0, pair.1, self.clear_gen);
-        }
-        Some(pair)
-    }
-
-    #[inline]
-    pub(super) fn insert(&mut self, cbuf_id: u64, upload_u64: u64, pair: (vk::Buffer, u64)) {
-        if self.map.len() < 4096 {
-            self.map.insert((cbuf_id, upload_u64), pair);
-            let idx = Self::direct_idx(cbuf_id, upload_u64);
-            if let Some(slot) = self.direct.get_mut(idx) {
-                *slot = (cbuf_id, upload_u64, pair.0, pair.1, self.clear_gen);
+    pub(super) fn get(
+        &mut self,
+        cbuf_id: u64,
+        upload_u64: u64,
+        ring_head_abs: u64,
+    ) -> Option<(vk::Buffer, u64, u64)> {
+        let idx = Self::set_idx(cbuf_id, upload_u64);
+        let pair = self.sets.get(idx)?;
+        let cur_gen = self.clear_gen;
+        for &(id, len, buf, off, pos_abs, slot_gen) in pair {
+            if slot_gen == cur_gen && id == cbuf_id && len == upload_u64 {
+                return (ring_head_abs.saturating_sub(pos_abs) <= UBO_RING_REUSE_WINDOW)
+                    .then_some((buf, off, pos_abs));
             }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn insert(
+        &mut self,
+        cbuf_id: u64,
+        upload_u64: u64,
+        triple: (vk::Buffer, u64, u64),
+    ) {
+        let idx = Self::set_idx(cbuf_id, upload_u64);
+        let Some(pair) = self.sets.get_mut(idx) else {
+            return;
+        };
+        let cur_gen = self.clear_gen;
+        let entry = (
+            cbuf_id,
+            upload_u64,
+            triple.0,
+            triple.1,
+            triple.2,
+            cur_gen,
+        );
+        let [w0, w1] = pair;
+        if w0.5 == cur_gen && w0.0 == cbuf_id && w0.1 == upload_u64 {
+            *w0 = entry;
+            return;
+        }
+        if w1.5 == cur_gen && w1.0 == cbuf_id && w1.1 == upload_u64 {
+            *w1 = entry;
+            return;
+        }
+        if w0.5 != cur_gen {
+            *w0 = entry;
+        } else if w1.5 != cur_gen {
+            *w1 = entry;
+        } else if w0.4 <= w1.4 {
+            *w0 = entry;
+        } else {
+            *w1 = entry;
         }
     }
 
     pub(super) fn clear(&mut self) {
-        self.map.clear();
         self.clear_gen = self.clear_gen.wrapping_add(1);
         if self.clear_gen == 0 {
-            self.direct.fill((0, 0, vk::Buffer::null(), 0, 0));
+            let empty = (0, 0, vk::Buffer::null(), 0, 0, 0);
+            self.sets.fill([empty; 2]);
             self.clear_gen = 1;
         }
     }
@@ -222,20 +255,153 @@ pub(super) fn merge_cbuf_bindings_stages(
     Ok(merged.into_values().collect())
 }
 
-fn create_set0_descriptor_layout(
-    dev: &ash::Device,
+/// Canonical key for interning set-0 `VkDescriptorSetLayout` handles across pipelines:
+/// `(binding, descriptor_type_raw, descriptor_count, stage_flags_raw)`.
+type Set0LayoutKey = Vec<(u32, i32, u32, u32)>;
+
+/// Session-scoped interning cache for graphics `VkDescriptorSetLayout` and `VkPipelineLayout`
+/// handles.
+///
+/// Sharing identical descriptor set layouts across pipelines enables cross-pipeline hits in
+/// [`DescSetCache`] and preserves pipeline-layout compatibility for set 1 (the bindless texture
+/// heap) across pipeline switches.
+#[derive(Default)]
+pub(crate) struct PipelineLayoutCache {
+    set0_layouts: FxHashMap<Set0LayoutKey, vk::DescriptorSetLayout>,
+    heap_set_layout: Option<vk::DescriptorSetLayout>,
+    pipeline_layouts:
+        FxHashMap<(vk::DescriptorSetLayout, vk::DescriptorSetLayout, bool), vk::PipelineLayout>,
+}
+
+impl PipelineLayoutCache {
+    /// Interns `(set0_layout, heap_set_layout, pipeline_layout)` for the given merged graphics
+    /// bindings. Destroyed in [`Self::destroy`] after all compiled pipelines are destroyed.
+    pub(super) fn get_or_create_graphics(
+        &mut self,
+        dev: &ash::Device,
+        merged: &MergedStageBindings,
+        use_dynamic_ubos: bool,
+        uses_heap: bool,
+        reads_instance_id: bool,
+    ) -> Res<(vk::DescriptorSetLayout, vk::DescriptorSetLayout, vk::PipelineLayout)> {
+        let vk_bindings = build_set0_layout_bindings(
+            &merged.cbuf,
+            use_dynamic_ubos,
+            &merged.ssbo,
+            &merged.tex2d,
+            &merged.storage_img,
+        )?;
+        let set0 = if vk_bindings.is_empty() && !uses_heap {
+            vk::DescriptorSetLayout::null()
+        } else {
+            let key: Set0LayoutKey = vk_bindings
+                .iter()
+                .map(|b| {
+                    (
+                        b.binding,
+                        b.descriptor_type.as_raw(),
+                        b.descriptor_count,
+                        b.stage_flags.as_raw(),
+                    )
+                })
+                .collect();
+            if let Some(&cached) = self.set0_layouts.get(&key) {
+                cached
+            } else {
+                let dsl_info =
+                    vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
+                // SAFETY: `dev` is live and `vk_bindings` lives across `vkCreateDescriptorSetLayout`.
+                let created = unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
+                    .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))?;
+                self.set0_layouts.insert(key, created);
+                created
+            }
+        };
+        let heap = if uses_heap {
+            if let Some(cached) = self.heap_set_layout {
+                cached
+            } else {
+                let created = crate::bindless_heap::create_heap_set_layout(dev)?;
+                self.heap_set_layout = Some(created);
+                created
+            }
+        } else {
+            vk::DescriptorSetLayout::null()
+        };
+        let pl_key = (set0, heap, reads_instance_id);
+        let pipeline_layout = if let Some(&cached) = self.pipeline_layouts.get(&pl_key) {
+            cached
+        } else {
+            let mut set_layouts = [vk::DescriptorSetLayout::null(); 2];
+            let mut count = 0_usize;
+            if set0 != vk::DescriptorSetLayout::null() {
+                if let Some(slot) = set_layouts.get_mut(count) {
+                    *slot = set0;
+                    count = count.saturating_add(1);
+                }
+            }
+            if heap != vk::DescriptorSetLayout::null() {
+                if let Some(slot) = set_layouts.get_mut(count) {
+                    *slot = heap;
+                    count = count.saturating_add(1);
+                }
+            }
+            let active_sets = set_layouts.get(..count).unwrap_or(&[]);
+            let push_ranges = [vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::VERTEX,
+                offset: viberden_shader::DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.offset,
+                size: viberden_shader::DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.size,
+            }];
+            let mut pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(active_sets);
+            if reads_instance_id {
+                pl_info = pl_info.push_constant_ranges(&push_ranges);
+            }
+            // SAFETY: `dev` is live and `active_sets` contains valid layouts created on `dev`.
+            let created = unsafe { dev.create_pipeline_layout(&pl_info, None) }
+                .map_err(|e| vk_err("vkCreatePipelineLayout", e))?;
+            self.pipeline_layouts.insert(pl_key, created);
+            created
+        };
+        Ok((set0, heap, pipeline_layout))
+    }
+
+    /// Destroys all interned pipeline layouts and descriptor set layouts. Caller must ensure
+    /// device is idle and all pipelines referencing these layouts have already been destroyed.
+    pub(crate) fn destroy(&mut self, dev: &ash::Device) {
+        for (_, pl) in self.pipeline_layouts.drain() {
+            if pl != vk::PipelineLayout::null() {
+                // SAFETY: Device is idle and all pipelines referencing `pl` are destroyed.
+                unsafe { dev.destroy_pipeline_layout(pl, None) };
+            }
+        }
+        for (_, dsl) in self.set0_layouts.drain() {
+            if dsl != vk::DescriptorSetLayout::null() {
+                // SAFETY: All pipeline layouts referencing `dsl` are destroyed.
+                unsafe { dev.destroy_descriptor_set_layout(dsl, None) };
+            }
+        }
+        if let Some(heap) = self.heap_set_layout.take()
+            && heap != vk::DescriptorSetLayout::null()
+        {
+            // SAFETY: All pipeline layouts referencing `heap` are destroyed.
+            unsafe { dev.destroy_descriptor_set_layout(heap, None) };
+        }
+    }
+}
+
+fn build_set0_layout_bindings(
     cbuf_bindings: &[CbufBindingSpec],
     use_dynamic_ubos: bool,
     ssbo_bindings: &[SsboBindingSpec],
     tex2d_bindings: &[Tex2dBindingSpec],
     storage_image_bindings: &[StorageImageBindingSpec],
-) -> Res<vk::DescriptorSetLayout> {
+) -> Res<Vec<vk::DescriptorSetLayoutBinding<'static>>> {
     if cbuf_bindings.is_empty()
         && ssbo_bindings.is_empty()
         && tex2d_bindings.is_empty()
         && storage_image_bindings.is_empty()
     {
-        return Ok(vk::DescriptorSetLayout::null());
+        return Ok(Vec::new());
     }
     let mut plan_entries = Vec::with_capacity(
         cbuf_bindings
@@ -303,7 +469,7 @@ fn create_set0_descriptor_layout(
         });
     }
     let plan = build_binding_plan(plan_entries).map_err(E::Shader)?;
-    let vk_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = plan
+    let vk_bindings: Vec<vk::DescriptorSetLayoutBinding<'static>> = plan
         .entries
         .iter()
         .map(|entry| {
@@ -329,45 +495,7 @@ fn create_set0_descriptor_layout(
                 .stage_flags(stage_to_vk_flags(entry.stage))
         })
         .collect();
-    let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
-    // SAFETY: `dev` is live and `vk_bindings` lives across `vkCreateDescriptorSetLayout`.
-    unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
-        .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))
-}
-
-/// Set 0 layout (resource bindings) and, when a stage reads the bindless heap, the set 1 heap
-/// layout. Set 1 needs a set 0 entry in the pipeline layout, so set 0 is then created even empty.
-pub(super) fn create_graphics_set_layouts(
-    dev: &ash::Device,
-    merged: &MergedStageBindings,
-    use_dynamic_ubos: bool,
-    uses_heap: bool,
-) -> Res<(vk::DescriptorSetLayout, vk::DescriptorSetLayout)> {
-    let mut set0 = create_set0_descriptor_layout(
-        dev,
-        &merged.cbuf,
-        use_dynamic_ubos,
-        &merged.ssbo,
-        &merged.tex2d,
-        &merged.storage_img,
-    )?;
-    if !uses_heap {
-        return Ok((set0, vk::DescriptorSetLayout::null()));
-    }
-    if set0 == vk::DescriptorSetLayout::null() {
-        let info = vk::DescriptorSetLayoutCreateInfo::default();
-        // SAFETY: `dev` is live; an empty layout has no external references.
-        set0 = unsafe { dev.create_descriptor_set_layout(&info, None) }
-            .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))?;
-    }
-    match crate::bindless_heap::create_heap_set_layout(dev) {
-        Ok(heap) => Ok((set0, heap)),
-        Err(e) => {
-            // SAFETY: `set0` was just created and is unreferenced.
-            unsafe { dev.destroy_descriptor_set_layout(set0, None) };
-            Err(e)
-        }
-    }
+    Ok(vk_bindings)
 }
 
 pub(super) fn validate_cbuf_upload_range(
@@ -915,8 +1043,9 @@ fn prepare_ssbo_descriptors_into(
     resident_ssbos: &mut ResidentSsboBuffers,
     stack: &mut [(u32, vk::DescriptorBufferInfo); 16],
     heap: &mut Vec<(u32, vk::DescriptorBufferInfo)>,
-) -> Res<usize> {
+) -> Res<(usize, bool)> {
     let has_shared_ssbos = !shared_ssbos.is_empty();
+    let mut all_persistent = !has_shared_ssbos;
     let mut shared_member_map: BTreeMap<(u8, u32), vk::DescriptorBufferInfo> = BTreeMap::new();
     for group in shared_ssbos {
         let group_len = u64::try_from(group.bytes.len())
@@ -987,6 +1116,7 @@ fn prepare_ssbo_descriptors_into(
         if let Some(zeros) =
             resident_ssbos.scratch_for_binding(spec.stage, spec.descriptor_binding)?
         {
+            all_persistent = false;
             let (buf, offset) = alloc_transient_buffer(
                 ctx,
                 arena,
@@ -1018,6 +1148,7 @@ fn prepare_ssbo_descriptors_into(
         }
         let (data, len_u64) =
             validate_ssbo_upload_slice(ssbos, spec.stage, spec.descriptor_binding)?;
+        all_persistent = false;
         if !spec.writable {
             let (buf, offset) = alloc_transient_buffer(
                 ctx,
@@ -1050,7 +1181,7 @@ fn prepare_ssbo_descriptors_into(
         push_ssbo!((spec.descriptor_binding, info));
     }
     resident_ssbos.draw_resident_bindings.clear();
-    Ok(count)
+    Ok((count, all_persistent))
 }
 
 pub(super) const UBO_UPLOAD_ALIGN: u64 = 256;
@@ -1078,6 +1209,32 @@ pub(super) fn alloc_transient_buffer(
     let buf = entry.buffer;
     transient.owned_buffers.push(entry);
     Ok((buf, 0))
+}
+
+pub(super) fn create_persistent_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool> {
+    let pool_sizes = [
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(65_536),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            .descriptor_count(131_072),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(65_536),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(131_072),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(16_384),
+    ];
+    let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(40_960)
+        .pool_sizes(&pool_sizes);
+    // SAFETY: `dev` is live and `pool_sizes` lives across `vkCreateDescriptorPool`.
+    unsafe { dev.create_descriptor_pool(&pool_info, None) }
+        .map_err(|e| vk_err("vkCreateDescriptorPool", e))
 }
 
 pub(super) fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool> {
@@ -1123,6 +1280,8 @@ pub(super) struct PreparedSet0 {
     pub(super) set: vk::DescriptorSet,
     dyn_offset_count: u8,
     dyn_offsets: [u32; MAX_DYNAMIC_UBOS],
+    pub(super) allocated_from_reusable: bool,
+    pub(super) allocated_from_persistent: bool,
 }
 
 impl PartialEq for PreparedSet0 {
@@ -1178,19 +1337,22 @@ fn image_key(&(binding, info): &(u32, vk::DescriptorImageInfo)) -> ImageKey {
     )
 }
 
+const DESC_CACHE_MAX_BUFS: usize = 32;
+const DESC_CACHE_MAX_IMGS: usize = 24;
+
 #[derive(Clone, Copy, Eq)]
 pub(super) struct DescSetCacheKey {
-    pipe_layout_raw: u64,
+    set_layout_raw: u64,
     buf_len: u8,
     img_len: u8,
-    buf_slots: [BufferKey; 16],
-    img_slots: [ImageKey; 16],
+    buf_slots: [BufferKey; DESC_CACHE_MAX_BUFS],
+    img_slots: [ImageKey; DESC_CACHE_MAX_IMGS],
 }
 
 impl PartialEq for DescSetCacheKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.pipe_layout_raw == other.pipe_layout_raw
+        self.set_layout_raw == other.set_layout_raw
             && self.bufs() == other.bufs()
             && self.imgs() == other.imgs()
     }
@@ -1199,7 +1361,7 @@ impl PartialEq for DescSetCacheKey {
 impl std::hash::Hash for DescSetCacheKey {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.pipe_layout_raw.hash(state);
+        self.set_layout_raw.hash(state);
         self.bufs().hash(state);
         self.imgs().hash(state);
     }
@@ -1221,7 +1383,7 @@ impl DescSetCacheKey {
     #[inline]
     fn matches_infos(
         &self,
-        pipe_layout: vk::PipelineLayout,
+        set_layout: vk::DescriptorSetLayout,
         buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
         ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
         image_infos: &[(u32, vk::DescriptorImageInfo)],
@@ -1229,7 +1391,7 @@ impl DescSetCacheKey {
     ) -> bool {
         let total_bufs = buffer_infos.len().saturating_add(ssbo_infos.len());
         let total_imgs = image_infos.len().saturating_add(storage_img_infos.len());
-        if self.pipe_layout_raw != vk::Handle::as_raw(pipe_layout)
+        if self.set_layout_raw != vk::Handle::as_raw(set_layout)
             || usize::from(self.buf_len) != total_bufs
             || usize::from(self.img_len) != total_imgs
         {
@@ -1282,7 +1444,7 @@ impl DescSetCacheKey {
 
     #[inline]
     fn hash_infos(
-        pipe_layout: vk::PipelineLayout,
+        set_layout: vk::DescriptorSetLayout,
         buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
         ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
         image_infos: &[(u32, vk::DescriptorImageInfo)],
@@ -1316,7 +1478,7 @@ impl DescSetCacheKey {
         let total_bufs = buffer_infos.len().saturating_add(ssbo_infos.len()) as u64;
         let total_imgs = image_infos.len().saturating_add(storage_img_infos.len()) as u64;
         let mut h = crate::resident_surfaces::FxHasher::default();
-        h.write_u64(vk::Handle::as_raw(pipe_layout));
+        h.write_u64(vk::Handle::as_raw(set_layout));
         h.write_u64(total_bufs | total_imgs.wrapping_shl(32));
         hash_buf_slice(&mut h, buffer_infos);
         if !ssbo_infos.is_empty() {
@@ -1330,7 +1492,7 @@ impl DescSetCacheKey {
     }
 
     fn from_infos(
-        pipe_layout: vk::PipelineLayout,
+        set_layout: vk::DescriptorSetLayout,
         buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
         ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
         image_infos: &[(u32, vk::DescriptorImageInfo)],
@@ -1338,17 +1500,17 @@ impl DescSetCacheKey {
     ) -> Option<Self> {
         let total_bufs = buffer_infos.len().saturating_add(ssbo_infos.len());
         let total_imgs = image_infos.len().saturating_add(storage_img_infos.len());
-        if total_bufs > 16 || total_imgs > 16 {
+        if total_bufs > DESC_CACHE_MAX_BUFS || total_imgs > DESC_CACHE_MAX_IMGS {
             return None;
         }
-        let mut buf_slots = [(0u32, 0u64, 0u64, 0u64); 16];
+        let mut buf_slots = [(0u32, 0u64, 0u64, 0u64); DESC_CACHE_MAX_BUFS];
         for (slot, info) in buf_slots
             .iter_mut()
             .zip(buffer_infos.iter().chain(ssbo_infos))
         {
             *slot = buffer_key(info);
         }
-        let mut img_slots = [(0u32, 0u64, 0u64, 0i32); 16];
+        let mut img_slots = [(0u32, 0u64, 0u64, 0i32); DESC_CACHE_MAX_IMGS];
         for (slot, info) in img_slots
             .iter_mut()
             .zip(image_infos.iter().chain(storage_img_infos))
@@ -1356,13 +1518,49 @@ impl DescSetCacheKey {
             *slot = image_key(info);
         }
         Some(Self {
-            pipe_layout_raw: vk::Handle::as_raw(pipe_layout),
+            set_layout_raw: vk::Handle::as_raw(set_layout),
             buf_len: u8::try_from(total_bufs).ok()?,
             img_len: u8::try_from(total_imgs).ok()?,
             buf_slots,
             img_slots,
         })
     }
+}
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DESC_PERS_HIT: AtomicU64 = AtomicU64::new(0);
+static DESC_PERS_MISS: AtomicU64 = AtomicU64::new(0);
+static DESC_REUS_HIT: AtomicU64 = AtomicU64::new(0);
+static DESC_REUS_MISS: AtomicU64 = AtomicU64::new(0);
+static DESC_NP_ALLOW: AtomicU64 = AtomicU64::new(0);
+static DESC_NP_SHAPE: AtomicU64 = AtomicU64::new(0);
+static DESC_NP_UBO: AtomicU64 = AtomicU64::new(0);
+static DESC_NP_SSBO: AtomicU64 = AtomicU64::new(0);
+static DESC_NP_SIMG: AtomicU64 = AtomicU64::new(0);
+static DESC_NP_UBOCOPY: AtomicU64 = AtomicU64::new(0);
+static DESC_NP_SHAPE_TEXEL: AtomicU64 = AtomicU64::new(0);
+static DESC_NP_SHAPE_BUFS: AtomicU64 = AtomicU64::new(0);
+static DESC_NP_SHAPE_IMGS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns global set 0 descriptor-set cache hit/miss and non-persistent reason counters.
+#[must_use]
+pub fn global_desc_diag() -> [u64; 13] {
+    [
+        DESC_PERS_HIT.load(Ordering::Relaxed),
+        DESC_PERS_MISS.load(Ordering::Relaxed),
+        DESC_REUS_HIT.load(Ordering::Relaxed),
+        DESC_REUS_MISS.load(Ordering::Relaxed),
+        DESC_NP_ALLOW.load(Ordering::Relaxed),
+        DESC_NP_SHAPE.load(Ordering::Relaxed),
+        DESC_NP_UBO.load(Ordering::Relaxed),
+        DESC_NP_SSBO.load(Ordering::Relaxed),
+        DESC_NP_SIMG.load(Ordering::Relaxed),
+        DESC_NP_UBOCOPY.load(Ordering::Relaxed),
+        DESC_NP_SHAPE_TEXEL.load(Ordering::Relaxed),
+        DESC_NP_SHAPE_BUFS.load(Ordering::Relaxed),
+        DESC_NP_SHAPE_IMGS.load(Ordering::Relaxed),
+    ]
 }
 
 struct DescSetSlabEntry {
@@ -1379,6 +1577,12 @@ pub(super) struct DescSetCache {
     slab: Vec<DescSetSlabEntry>,
     buckets: FxHashMap<u64, u32>,
     last_idx: Option<usize>,
+    /// Raw Vulkan handles (`VkBuffer`, `VkImageView`, `VkSampler`) referenced by cached sets so
+    /// persistent cross-frame caches only retire when a referenced handle is actually destroyed.
+    referenced_handles: FxHashSet<u64>,
+    /// Reverse index from raw Vulkan handle to slab indices referencing it for O(1) selective
+    /// tombstoning without wiping unrelated live descriptor sets.
+    handle_to_entries: FxHashMap<u64, Vec<u32>>,
 }
 
 impl DescSetCache {
@@ -1386,14 +1590,50 @@ impl DescSetCache {
         self.slab.clear();
         self.buckets.clear();
         self.last_idx = None;
+        self.referenced_handles.clear();
+        self.handle_to_entries.clear();
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.slab.is_empty()
+    }
+
+    /// Selectively tombstones only the cached descriptor sets that reference any handle in
+    /// `handles`, leaving all unrelated live sets intact.
+    pub(super) fn invalidate_handles(&mut self, handles: impl IntoIterator<Item = u64>) -> usize {
+        if self.referenced_handles.is_empty() {
+            return 0;
+        }
+        let mut removed = 0_usize;
+        for raw in handles {
+            if raw != 0
+                && self.referenced_handles.remove(&raw)
+                && let Some(indices) = self.handle_to_entries.remove(&raw)
+            {
+                for idx_u32 in indices {
+                    let idx = idx_u32 as usize;
+                    if let Some(entry) = self.slab.get_mut(idx)
+                        && entry.set != vk::DescriptorSet::null()
+                    {
+                        entry.set = vk::DescriptorSet::null();
+                        removed = removed.saturating_add(1);
+                        if self.last_idx == Some(idx) {
+                            self.last_idx = None;
+                        }
+                    }
+                }
+            }
+        }
+        removed
     }
 
     /// Checks the L0 `last_idx` slot before computing a hash; on miss returns `Err(hash)` so
     /// [`Self::insert_from_infos`] can reuse the computed hash directly.
     #[inline]
-    fn get_hit_or_compute_hash(
+    pub(super) fn get_hit_or_compute_hash(
         &mut self,
-        pipe_layout: vk::PipelineLayout,
+        set_layout: vk::DescriptorSetLayout,
         buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
         ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
         image_infos: &[(u32, vk::DescriptorImageInfo)],
@@ -1401,8 +1641,9 @@ impl DescSetCache {
     ) -> Result<vk::DescriptorSet, u64> {
         if let Some(idx) = self.last_idx
             && let Some(entry) = self.slab.get(idx)
+            && entry.set != vk::DescriptorSet::null()
             && entry.key.matches_infos(
-                pipe_layout,
+                set_layout,
                 buffer_infos,
                 ssbo_infos,
                 image_infos,
@@ -1412,7 +1653,7 @@ impl DescSetCache {
             return Ok(entry.set);
         }
         let hash = DescSetCacheKey::hash_infos(
-            pipe_layout,
+            set_layout,
             buffer_infos,
             ssbo_infos,
             image_infos,
@@ -1424,9 +1665,10 @@ impl DescSetCache {
             let Some(entry) = self.slab.get(idx) else {
                 break;
             };
-            if entry.hash == hash
+            if entry.set != vk::DescriptorSet::null()
+                && entry.hash == hash
                 && entry.key.matches_infos(
-                    pipe_layout,
+                    set_layout,
                     buffer_infos,
                     ssbo_infos,
                     image_infos,
@@ -1446,7 +1688,7 @@ impl DescSetCache {
     fn get_hit(
         &mut self,
         hash: u64,
-        pipe_layout: vk::PipelineLayout,
+        set_layout: vk::DescriptorSetLayout,
         buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
         ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
         image_infos: &[(u32, vk::DescriptorImageInfo)],
@@ -1454,7 +1696,7 @@ impl DescSetCache {
     ) -> Option<vk::DescriptorSet> {
         let _ = hash;
         self.get_hit_or_compute_hash(
-            pipe_layout,
+            set_layout,
             buffer_infos,
             ssbo_infos,
             image_infos,
@@ -1467,10 +1709,10 @@ impl DescSetCache {
         clippy::too_many_arguments,
         reason = "inserts a newly allocated set 0 descriptor set keyed by its raw descriptor info slices"
     )]
-    fn insert_from_infos(
+    pub(super) fn insert_from_infos(
         &mut self,
         hash: u64,
-        pipe_layout: vk::PipelineLayout,
+        set_layout: vk::DescriptorSetLayout,
         buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
         ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
         image_infos: &[(u32, vk::DescriptorImageInfo)],
@@ -1478,7 +1720,7 @@ impl DescSetCache {
         set: vk::DescriptorSet,
     ) {
         let Some(key) = DescSetCacheKey::from_infos(
-            pipe_layout,
+            set_layout,
             buffer_infos,
             ssbo_infos,
             image_infos,
@@ -1498,6 +1740,65 @@ impl DescSetCache {
             next: prev_head,
         });
         self.last_idx = Some(idx);
+    }
+
+    /// Like [`Self::insert_from_infos`], also recording all non-ring buffer, image-view, and
+    /// sampler raw handles in `referenced_handles` for exact persistent-cache invalidation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inserts a persistent set 0 descriptor set and records its referenced Vulkan handles"
+    )]
+    pub(super) fn insert_from_infos_tracking(
+        &mut self,
+        hash: u64,
+        set_layout: vk::DescriptorSetLayout,
+        buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+        ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+        image_infos: &[(u32, vk::DescriptorImageInfo)],
+        storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+        ubo_ring_buf: vk::Buffer,
+        set: vk::DescriptorSet,
+    ) {
+        let before = self.slab.len();
+        self.insert_from_infos(
+            hash,
+            set_layout,
+            buffer_infos,
+            ssbo_infos,
+            image_infos,
+            storage_img_infos,
+            set,
+        );
+        if self.slab.len() == before {
+            return;
+        }
+        let Ok(slab_idx) = u32::try_from(before) else {
+            return;
+        };
+        let ring_raw = vk::Handle::as_raw(ubo_ring_buf);
+        let mut track = |raw: u64| {
+            self.referenced_handles.insert(raw);
+            let list = self.handle_to_entries.entry(raw).or_default();
+            if list.last().copied() != Some(slab_idx) {
+                list.push(slab_idx);
+            }
+        };
+        for &(_, ref info) in buffer_infos.iter().chain(ssbo_infos) {
+            let raw = vk::Handle::as_raw(info.buffer);
+            if raw != 0 && raw != ring_raw {
+                track(raw);
+            }
+        }
+        for &(_, ref info) in image_infos.iter().chain(storage_img_infos) {
+            let v_raw = vk::Handle::as_raw(info.image_view);
+            if v_raw != 0 {
+                track(v_raw);
+            }
+            let s_raw = vk::Handle::as_raw(info.sampler);
+            if s_raw != 0 {
+                track(s_raw);
+            }
+        }
     }
 }
 
@@ -1524,11 +1825,15 @@ pub(super) fn prepare_descriptors(
     ubo_offset_align: u64,
     min_ssbo_offset_align: u64,
     arena: &mut UploadArena,
+    mut ubo_ring: Option<(&mut UboRingBuffer, u64)>,
     reusable_pool: vk::DescriptorPool,
+    persistent_pool: vk::DescriptorPool,
+    allow_persistent_desc: bool,
     transient: &mut DrawTransient,
     resident_ssbos: &mut ResidentSsboBuffers,
     mut uniform_keep_cache: Option<&mut UniformKeepCache>,
     mut desc_set_cache: Option<&mut DescSetCache>,
+    mut persistent_desc_cache: Option<&mut DescSetCache>,
     perf: Option<&Vk3dPerfAtomics>,
     mut ubo_gpu_copies: Option<&mut Vec<(vk::Buffer, u64, vk::Buffer, u64)>>,
 ) -> Res<Option<PreparedSet0>> {
@@ -1546,23 +1851,42 @@ pub(super) fn prepare_descriptors(
     let use_dynamic_ubos = pipe.use_dynamic_ubos;
     let mut dyn_offsets = [0u32; MAX_DYNAMIC_UBOS];
     let mut dyn_offset_count = 0u8;
+    let mut all_ubos_persistent = use_dynamic_ubos || pipe.cbuf_bindings.is_empty();
 
     let mut alloc_or_keep_cbuf = |data: &[u8],
                                   cbuf_id: u64,
                                   upload_u64: u64,
                                   upload_usize: usize,
-                                  transient: &mut DrawTransient|
+                                  transient: &mut DrawTransient,
+                                  all_ubos_persistent: &mut bool|
      -> Res<(vk::Buffer, u64)> {
-        if cbuf_id != 0
-            && let Some(cache) = uniform_keep_cache.as_deref_mut()
-            && let Some(cached) = cache.get(cbuf_id, upload_u64)
-        {
-            return Ok(cached);
+        if let Some((ring, safe_end_abs)) = ubo_ring.as_mut() {
+            if cbuf_id != 0
+                && let Some(cache) = uniform_keep_cache.as_deref_mut()
+                && let Some((buf, off, pos_abs)) = cache.get(cbuf_id, upload_u64, ring.head_abs())
+            {
+                ring.note_reuse(pos_abs);
+                return Ok((buf, off));
+            }
+            let upload_slice = data
+                .get(..upload_usize)
+                .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
+            if let Some((buf, off, pos_abs)) =
+                ring.stage_ubo(ctx, upload_slice, ubo_offset_align, *safe_end_abs)
+            {
+                if cbuf_id != 0
+                    && let Some(cache) = uniform_keep_cache.as_deref_mut()
+                {
+                    cache.insert(cbuf_id, upload_u64, (buf, off, pos_abs));
+                }
+                return Ok((buf, off));
+            }
         }
+        *all_ubos_persistent = false;
         let upload_slice = data
             .get(..upload_usize)
             .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
-        let pair = alloc_transient_buffer(
+        alloc_transient_buffer(
             ctx,
             arena,
             upload_slice,
@@ -1570,13 +1894,7 @@ pub(super) fn prepare_descriptors(
             BufUse::UNIFORM_BUFFER,
             host_flags,
             transient,
-        )?;
-        if cbuf_id != 0
-            && let Some(cache) = uniform_keep_cache.as_deref_mut()
-        {
-            cache.insert(cbuf_id, upload_u64, pair);
-        }
-        Ok(pair)
+        )
     };
     let has_resident_ubos = resident_ssbos.has_resident_ubos();
     let mut resolve_cbuf_desc = |spec: &CbufBindingSpec,
@@ -1584,7 +1902,8 @@ pub(super) fn prepare_descriptors(
                                  resident_ssbos: &mut ResidentSsboBuffers,
                                  ubo_gpu_copies: &mut Option<
         &mut Vec<(vk::Buffer, u64, vk::Buffer, u64)>,
-    >|
+    >,
+                                 all_ubos_persistent: &mut bool|
      -> Res<(vk::Buffer, u64, u64)> {
         if has_resident_ubos
             && let Some((cid, buf_offset, len)) =
@@ -1604,6 +1923,7 @@ pub(super) fn prepare_descriptors(
                 return Ok((src_buf, buf_offset, upload_u64));
             }
             if let Some(copies) = ubo_gpu_copies.as_deref_mut() {
+                *all_ubos_persistent = false;
                 let dst = VkBufferEntry::create(
                     ctx,
                     upload_u64.max(16),
@@ -1625,15 +1945,27 @@ pub(super) fn prepare_descriptors(
             spec.bound_bytes(data.len()),
             max_uniform_buffer_range,
         )?;
-        let (buf, offset) = alloc_or_keep_cbuf(data, cbuf_id, upload_u64, upload_usize, transient)?;
+        let (buf, offset) = alloc_or_keep_cbuf(
+            data,
+            cbuf_id,
+            upload_u64,
+            upload_usize,
+            transient,
+            all_ubos_persistent,
+        )?;
         Ok((buf, offset, upload_u64))
     };
     let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 8];
     let mut buf_heap: Vec<(u32, vk::DescriptorBufferInfo)>;
     let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] = if pipe.cbuf_bindings.len() <= 8 {
         for (slot, spec) in buf_stack.iter_mut().zip(&pipe.cbuf_bindings) {
-            let (buf, offset, upload_u64) =
-                resolve_cbuf_desc(spec, transient, resident_ssbos, &mut ubo_gpu_copies)?;
+            let (buf, offset, upload_u64) = resolve_cbuf_desc(
+                spec,
+                transient,
+                resident_ssbos,
+                &mut ubo_gpu_copies,
+                &mut all_ubos_persistent,
+            )?;
             let desc_offset = if use_dynamic_ubos {
                 push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
                 0
@@ -1652,8 +1984,13 @@ pub(super) fn prepare_descriptors(
     } else {
         buf_heap = Vec::with_capacity(pipe.cbuf_bindings.len());
         for spec in &pipe.cbuf_bindings {
-            let (buf, offset, upload_u64) =
-                resolve_cbuf_desc(spec, transient, resident_ssbos, &mut ubo_gpu_copies)?;
+            let (buf, offset, upload_u64) = resolve_cbuf_desc(
+                spec,
+                transient,
+                resident_ssbos,
+                &mut ubo_gpu_copies,
+                &mut all_ubos_persistent,
+            )?;
             let desc_offset = if use_dynamic_ubos {
                 push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
                 0
@@ -1674,15 +2011,15 @@ pub(super) fn prepare_descriptors(
 
     let mut ssbo_stack = [(0u32, vk::DescriptorBufferInfo::default()); 16];
     let mut ssbo_heap: Vec<(u32, vk::DescriptorBufferInfo)> = Vec::new();
-    let ssbo_infos: &[(u32, vk::DescriptorBufferInfo)] =
+    let (ssbo_infos, all_ssbos_persistent): (&[(u32, vk::DescriptorBufferInfo)], bool) =
         if pipe.ssbo_bindings.is_empty() && shared_ssbos.is_empty() {
             if !resident_ssbos.draw_resident_bindings.is_empty() {
                 resident_ssbos.draw_resident_bindings.clear();
             }
-            &[]
+            (&[], true)
         } else {
             let t_ssbo = timing_on.then(Instant::now);
-            let n = prepare_ssbo_descriptors_into(
+            let (n, all_p) = prepare_ssbo_descriptors_into(
                 ctx,
                 &pipe.ssbo_bindings,
                 ssbos,
@@ -1698,11 +2035,12 @@ pub(super) fn prepare_descriptors(
             if let (Some(p), Some(t)) = (perf, t_ssbo) {
                 Vk3dPerfAtomics::add_ns(&p.wk_ssbo_ns, t);
             }
-            if pipe.ssbo_bindings.len() > ssbo_stack.len() {
+            let slice = if pipe.ssbo_bindings.len() > ssbo_stack.len() {
                 &ssbo_heap
             } else {
                 ssbo_stack.get(..n).unwrap_or(&ssbo_stack)
-            }
+            };
+            (slice, all_p)
         };
 
     let mut img_stack = [(0u32, vk::DescriptorImageInfo::default()); 8];
@@ -1771,19 +2109,29 @@ pub(super) fn prepare_descriptors(
         infos
     };
     let t_dset = timing_on.then(Instant::now);
-    let cacheable_set = reusable_pool != vk::DescriptorPool::null()
-        && texel_buf_infos.is_empty()
-        && buffer_infos.len().saturating_add(ssbo_infos.len()) <= 16
-        && image_infos.len().saturating_add(storage_img_infos.len()) <= 16;
-    let cache_hash = if cacheable_set && let Some(cache) = desc_set_cache.as_deref_mut() {
-        match cache.get_hit_or_compute_hash(
-            pipe.pipeline_layout,
+    let total_bufs = buffer_infos.len().saturating_add(ssbo_infos.len());
+    let total_imgs = image_infos.len().saturating_add(storage_img_infos.len());
+    let cacheable_shape = texel_buf_infos.is_empty()
+        && total_bufs <= DESC_CACHE_MAX_BUFS
+        && total_imgs <= DESC_CACHE_MAX_IMGS;
+    let use_persistent = allow_persistent_desc
+        && cacheable_shape
+        && all_ubos_persistent
+        && all_ssbos_persistent
+        && storage_img_infos.is_empty()
+        && ubo_gpu_copies.as_deref().is_none_or(Vec::is_empty)
+        && persistent_pool != vk::DescriptorPool::null()
+        && persistent_desc_cache.is_some();
+    if use_persistent && let Some(cache) = persistent_desc_cache.as_deref_mut() {
+        let cache_hash = match cache.get_hit_or_compute_hash(
+            pipe.descriptor_set_layout,
             buffer_infos,
             ssbo_infos,
             image_infos,
             &storage_img_infos,
         ) {
             Ok(cached_set) => {
+                DESC_PERS_HIT.fetch_add(1, Ordering::Relaxed);
                 if let (Some(p), Some(t)) = (perf, t_dset) {
                     Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
                 }
@@ -1791,9 +2139,106 @@ pub(super) fn prepare_descriptors(
                     set: cached_set,
                     dyn_offset_count,
                     dyn_offsets,
+                    allocated_from_reusable: false,
+                    allocated_from_persistent: false,
                 }));
             }
-            Err(hash) => Some(hash),
+            Err(hash) => {
+                DESC_PERS_MISS.fetch_add(1, Ordering::Relaxed);
+                hash
+            }
+        };
+        let res = allocate_and_write_set0_descriptor_set(
+            dev,
+            pipe,
+            buffer_infos,
+            ssbo_infos,
+            image_infos,
+            &texel_buf_infos,
+            &storage_img_infos,
+            persistent_pool,
+            transient,
+        );
+        let allocated_from_persistent = transient.desc_pool == vk::DescriptorPool::null();
+        if let Ok(set) = &res
+            && allocated_from_persistent
+        {
+            let ring_buf = ubo_ring
+                .as_ref()
+                .map_or(vk::Buffer::null(), |(r, _)| r.vk_buffer());
+            cache.insert_from_infos_tracking(
+                cache_hash,
+                pipe.descriptor_set_layout,
+                buffer_infos,
+                ssbo_infos,
+                image_infos,
+                &storage_img_infos,
+                ring_buf,
+                *set,
+            );
+        }
+        let res = res.map(|set| {
+            Some(PreparedSet0 {
+                set,
+                dyn_offset_count,
+                dyn_offsets,
+                allocated_from_reusable: false,
+                allocated_from_persistent,
+            })
+        });
+        if let (Some(p), Some(t)) = (perf, t_dset) {
+            Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
+        }
+        return res;
+    }
+    if !allow_persistent_desc {
+        DESC_NP_ALLOW.fetch_add(1, Ordering::Relaxed);
+    } else if !cacheable_shape {
+        DESC_NP_SHAPE.fetch_add(1, Ordering::Relaxed);
+        if !texel_buf_infos.is_empty() {
+            DESC_NP_SHAPE_TEXEL.fetch_add(1, Ordering::Relaxed);
+        }
+        if total_bufs > DESC_CACHE_MAX_BUFS {
+            DESC_NP_SHAPE_BUFS.fetch_add(1, Ordering::Relaxed);
+        }
+        if total_imgs > DESC_CACHE_MAX_IMGS {
+            DESC_NP_SHAPE_IMGS.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if !all_ubos_persistent {
+        DESC_NP_UBO.fetch_add(1, Ordering::Relaxed);
+    } else if !all_ssbos_persistent {
+        DESC_NP_SSBO.fetch_add(1, Ordering::Relaxed);
+    } else if !storage_img_infos.is_empty() {
+        DESC_NP_SIMG.fetch_add(1, Ordering::Relaxed);
+    } else if !ubo_gpu_copies.as_deref().is_none_or(Vec::is_empty) {
+        DESC_NP_UBOCOPY.fetch_add(1, Ordering::Relaxed);
+    }
+    let cacheable_set = reusable_pool != vk::DescriptorPool::null() && cacheable_shape;
+    let cache_hash = if cacheable_set && let Some(cache) = desc_set_cache.as_deref_mut() {
+        match cache.get_hit_or_compute_hash(
+            pipe.descriptor_set_layout,
+            buffer_infos,
+            ssbo_infos,
+            image_infos,
+            &storage_img_infos,
+        ) {
+            Ok(cached_set) => {
+                DESC_REUS_HIT.fetch_add(1, Ordering::Relaxed);
+                if let (Some(p), Some(t)) = (perf, t_dset) {
+                    Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
+                }
+                return Ok(Some(PreparedSet0 {
+                    set: cached_set,
+                    dyn_offset_count,
+                    dyn_offsets,
+                    allocated_from_reusable: false,
+                    allocated_from_persistent: false,
+                }));
+            }
+            Err(hash) => {
+                DESC_REUS_MISS.fetch_add(1, Ordering::Relaxed);
+                Some(hash)
+            }
         }
     } else {
         None
@@ -1812,21 +2257,29 @@ pub(super) fn prepare_descriptors(
     if let (Ok(set), Some(hash), Some(cache)) = (&res, cache_hash, desc_set_cache)
         && transient.desc_pool == vk::DescriptorPool::null()
     {
-        cache.insert_from_infos(
+        let ring_buf = ubo_ring
+            .as_ref()
+            .map_or(vk::Buffer::null(), |(r, _)| r.vk_buffer());
+        cache.insert_from_infos_tracking(
             hash,
-            pipe.pipeline_layout,
+            pipe.descriptor_set_layout,
             buffer_infos,
             ssbo_infos,
             image_infos,
             &storage_img_infos,
+            ring_buf,
             *set,
         );
     }
+    let allocated_from_reusable =
+        reusable_pool != vk::DescriptorPool::null() && transient.desc_pool == vk::DescriptorPool::null();
     let res = res.map(|set| {
         Some(PreparedSet0 {
             set,
             dyn_offset_count,
             dyn_offsets,
+            allocated_from_reusable,
+            allocated_from_persistent: false,
         })
     });
     if let (Some(p), Some(t)) = (perf, t_dset) {
@@ -2501,7 +2954,7 @@ mod cache_tests {
         assert!(
             dcache
                 .get_hit_or_compute_hash(
-                    vk::PipelineLayout::from_raw(2),
+                    vk::DescriptorSetLayout::from_raw(2),
                     &bufs_a,
                     &ssbos_a,
                     &imgs_a,

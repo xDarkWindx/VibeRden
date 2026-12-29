@@ -1,9 +1,40 @@
 //! Storage buffers of a compute dispatch, resolved to the cached windows that hold them.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
 use viberden_gpu_core::GpuVAddrRange;
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_shader::{ShaderStage, SsboBinding};
 use viberden_types::{ByteLen, GpuVAddr};
+
+static CP_SSBO_DIAG_LOCATE_NS: AtomicU64 = AtomicU64::new(0);
+static CP_SSBO_DIAG_PROBE_NS: AtomicU64 = AtomicU64::new(0);
+static CP_SSBO_DIAG_COALESCE_NS: AtomicU64 = AtomicU64::new(0);
+static CP_SSBO_DIAG_TEXELS_NS: AtomicU64 = AtomicU64::new(0);
+static CP_SSBO_DIAG_RETRIES: AtomicU64 = AtomicU64::new(0);
+static CP_SSBO_DIAG_OVERLAP: AtomicU64 = AtomicU64::new(0);
+static CP_SSBO_DIAG_PROBES: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+#[inline]
+pub(super) fn add_cp_ssbo_texels_ns(ns: u64) {
+    CP_SSBO_DIAG_TEXELS_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+/// Returns `(texels_ns, locate_ns, probe_ns, coalesce_ns, retries, overlap_clusters, probes)`.
+#[must_use]
+pub fn global_cp_ssbo_diag() -> (u64, u64, u64, u64, u64, u64, u64) {
+    (
+        CP_SSBO_DIAG_TEXELS_NS.load(Ordering::Relaxed),
+        CP_SSBO_DIAG_LOCATE_NS.load(Ordering::Relaxed),
+        CP_SSBO_DIAG_PROBE_NS.load(Ordering::Relaxed),
+        CP_SSBO_DIAG_COALESCE_NS.load(Ordering::Relaxed),
+        CP_SSBO_DIAG_RETRIES.load(Ordering::Relaxed),
+        CP_SSBO_DIAG_OVERLAP.load(Ordering::Relaxed),
+        CP_SSBO_DIAG_PROBES.load(Ordering::Relaxed),
+    )
+}
 
 use super::pointer_tables::TableMemories;
 use super::ssbo_cache::{BindingReach, SsboContentCache, SsboEpochSnapshot};
@@ -67,11 +98,15 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         written: &mut Vec<WrittenWindow>,
     ) -> Result<(FetchedComputeSsbos, u64), GpuExecError> {
         let buffers = self.bindings.len().saturating_add(self.texels.len());
-        for _ in 0..buffers.saturating_add(SPARE_PASSES) {
+        for pass in 0..buffers.saturating_add(SPARE_PASSES) {
+            if pass > 0 {
+                CP_SSBO_DIAG_RETRIES.fetch_add(1, Ordering::Relaxed);
+            }
             acc.clear();
             written.clear();
-            let ssbo_epochs = self.look_up(lookup, bus, &mut acc, written)?;
+            let ssbo_epochs = self.look_up(lookup, bus, &mut acc, written, pass > 0)?;
             let bytes = acc.probed_bytes;
+            let t_coal = lookup.perf.timing_enabled().then(Instant::now);
             let mut fetched = coalesce_overlapping_compute_ssbos_resident(
                 std::mem::take(&mut acc),
                 bus,
@@ -82,6 +117,15 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 Some(lookup.perf),
                 Some(&mut *lookup.last_err),
             )?;
+            if let Some(t) = t_coal {
+                CP_SSBO_DIAG_COALESCE_NS.fetch_add(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+            }
+            if !fetched.shared_groups.is_empty() {
+                CP_SSBO_DIAG_OVERLAP.fetch_add(1, Ordering::Relaxed);
+            }
             let named = fetched.ssbos.iter().map(|(_, bytes, _)| bytes.content_id);
             let groups = fetched.shared_groups.iter().filter_map(|g| g.resident);
             if !lookup
@@ -103,6 +147,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         bus: &mut dyn GpuMemoryBus,
         acc: &mut StageSsboAcc,
         written: &mut Vec<WrittenWindow>,
+        sync_landed: bool,
     ) -> Result<Option<SsboEpochSnapshot>, GpuExecError> {
         let align_mask = u64::from(self.align).saturating_sub(1);
         let mut tables = TableMemories::default();
@@ -110,7 +155,10 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         if self.bindings.is_empty() && self.texels.is_empty() {
             return Ok(None);
         }
-        lookup.cache.sync_landed_ssbos(bus);
+        if sync_landed {
+            lookup.cache.sync_landed_ssbos(bus);
+        }
+        let timing_on = lookup.perf.timing_enabled();
         let mut ssbo_epochs = (!self.bindings.is_empty())
             .then(|| SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
         for ssbo in self.bindings {
@@ -132,19 +180,26 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
             let align = u64::from(self.align);
             let known = lookup.cache.known_pointers.as_mut();
             let tables = &mut tables;
-            let buffer =
-                match locate_ssbo(ssbo, self.bindings, cbuf_bytes, align, tables, known, bus)? {
-                    LocatedSsbo::Guest(buffer) => buffer,
-                    LocatedSsbo::Null => {
-                        acc.push_null(ShaderStage::Compute, ssbo);
-                        continue;
-                    }
-                    LocatedSsbo::Own(bytes) => {
-                        let own = (ShaderStage::Compute, ssbo.binding, bytes.into());
-                        acc.null_slices.push(own);
-                        continue;
-                    }
-                };
+            let t_loc = timing_on.then(Instant::now);
+            let located = locate_ssbo(ssbo, self.bindings, cbuf_bytes, align, tables, known, bus);
+            if let Some(t) = t_loc {
+                CP_SSBO_DIAG_LOCATE_NS.fetch_add(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+            }
+            let buffer = match located? {
+                LocatedSsbo::Guest(buffer) => buffer,
+                LocatedSsbo::Null => {
+                    acc.push_null(ShaderStage::Compute, ssbo);
+                    continue;
+                }
+                LocatedSsbo::Own(bytes) => {
+                    let own = (ShaderStage::Compute, ssbo.binding, bytes.into());
+                    acc.null_slices.push(own);
+                    continue;
+                }
+            };
             let guest_va = buffer.address;
             let aligned_base = guest_va & !align_mask;
             let sub_offset = guest_va & align_mask;
@@ -155,6 +210,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 .max(4);
             let min_aligned = (min_bytes.saturating_add(3)) & !3;
             let misses_before = lookup.cache.misses;
+            let t_prb = timing_on.then(Instant::now);
             let probed = lookup.cache.get_or_probe_for_access_with_epochs(
                 aligned_base,
                 buffer.reach(sub_offset, min_bytes),
@@ -165,6 +221,13 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 Some(lookup.perf),
                 bus,
             );
+            if let Some(t) = t_prb {
+                CP_SSBO_DIAG_PROBE_NS.fetch_add(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+            }
+            CP_SSBO_DIAG_PROBES.fetch_add(1, Ordering::Relaxed);
             if lookup.cache.misses != misses_before {
                 ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
             }
@@ -224,8 +287,17 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
             }
             acc.slices.push((ShaderStage::Compute, ssbo.binding, bytes));
         }
-        for texels in self.texels {
-            self.look_up_texels(texels, lookup, bus, acc, written)?;
+        if !self.texels.is_empty() {
+            let t_tex = timing_on.then(Instant::now);
+            for texels in self.texels {
+                self.look_up_texels(texels, lookup, bus, acc, written)?;
+            }
+            if let Some(t) = t_tex {
+                CP_SSBO_DIAG_TEXELS_NS.fetch_add(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+            }
         }
         Ok(ssbo_epochs)
     }

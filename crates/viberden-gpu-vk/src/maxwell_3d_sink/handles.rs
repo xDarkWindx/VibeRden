@@ -1108,11 +1108,23 @@ impl VkMaxwell3dLandHandle {
         }
     }
 
+    /// Returns whether `image_to_buffer=forget` is enabled for this handle.
+    #[must_use]
+    pub const fn forgets_leftovers_enabled(&self) -> bool {
+        self.forgets_leftovers
+    }
+
+    /// Lock-free check for whether any dirty `SurfaceOrigin::Leftover` overlaps `phys_ranges`.
+    #[must_use]
+    pub fn overlaps_dirty_leftovers(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.dirty_surfaces.overlaps_leftovers(phys_ranges)
+    }
+
     /// With `image_to_buffer=forget`, ends what the leftovers of old images on `phys_ranges` owe,
     /// without waiting for the GPU, and tells which images those are. Guest memory keeps the bytes from
     /// before they were drawn, and the caller has to end what the page ledger says that they owe.
     pub fn forget_leftovers(&self, phys_ranges: &[(u64, u64)]) -> Result<Vec<u64>, GpuExecError> {
-        if !self.forgets_leftovers || !self.dirty_surfaces.overlaps(phys_ranges) {
+        if !self.forgets_leftovers || !self.dirty_surfaces.overlaps_leftovers(phys_ranges) {
             return Ok(Vec::new());
         }
         self.pending_async.flush_with_shared_tx(&self.worker_tx)?;

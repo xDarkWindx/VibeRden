@@ -106,6 +106,14 @@ impl Maxwell3dVkSession {
         params_override: Option<WindowSwapchainParams>,
         screenshot_out: Option<&mut Option<PresentedScreenshot>>,
     ) -> Res<bool> {
+        if !self.deferred_rests.is_empty()
+            && self
+                .resident_surfaces
+                .get(key)
+                .is_some_and(|e| e.deferred_leftover)
+        {
+            self.materialize_deferred_leftover(key)?;
+        }
         if screenshot_out.is_some() {
             self.flush_pending_batch_with_cause(super::perf::SubmitCause::Present)?;
         } else {
@@ -208,6 +216,14 @@ impl Maxwell3dVkSession {
         else {
             return Ok(None);
         };
+        if !self.deferred_rests.is_empty()
+            && self
+                .resident_surfaces
+                .get(&key)
+                .is_some_and(|e| e.deferred_leftover)
+        {
+            self.materialize_deferred_leftover(&key)?;
+        }
         let Some(base_format) = self.resident_surfaces.get(&key).and_then(|e| {
             let valid_dims =
                 e.key.bpp_bytes == 4 && e.key.depth.max(1) == 1 && e.key.array_layers.max(1) == 1;

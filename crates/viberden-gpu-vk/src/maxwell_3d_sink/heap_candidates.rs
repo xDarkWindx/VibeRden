@@ -28,6 +28,11 @@ impl<T> Default for HeapCandidates<T> {
 }
 
 impl<T: HeapTexture> HeapCandidates<T> {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_first_phys.is_empty()
+    }
+
     pub(super) fn new(textures: Vec<T>) -> Self {
         let mut candidates = Self::default();
         for texture in textures {

@@ -114,7 +114,7 @@ pub use mme_turing::{
 };
 pub use pipeline_queue::{
     BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT, FrontRead, FrontReadBridge,
-    FrontRecyclePools, QueuedBackOpSink, QueuedFrontDiag,
+    FrontRecyclePools, QueuedBackOpSink, QueuedFrontDiag, global_front_pb_diag,
 };
 pub use puller::{
     EngineMethodDispatch, Puller, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,

@@ -248,6 +248,19 @@ impl Maxwell3dVkSession {
         copies: &mut Vec<MipChainCopy>,
     ) -> Res<(vk::Image, vk::ImageView)> {
         self.device_limits.check_view(req.view_type)?;
+        if !self.deferred_rests.is_empty() {
+            for slice in req.slices.iter() {
+                for key in slice.surfaces() {
+                    if self
+                        .resident_surfaces
+                        .get(key)
+                        .is_some_and(|e| e.deferred_leftover)
+                    {
+                        self.materialize_deferred_leftover(key)?;
+                    }
+                }
+            }
+        }
         let first = req.slices.first().ok_or_else(finished_err)?;
         let (width, height) = req
             .slices
@@ -322,6 +335,22 @@ impl Maxwell3dVkSession {
             let in_heap = |kept: &CachedMipChainImage| is_in_heap(heap, &kept.fb);
             let evicted = (self.mip_chain_cache).insert(cache_key.clone(), chain, in_heap);
             (self.perf.wk_mc_evicts).fetch_add(evicted.len() as u64, Ordering::Relaxed);
+            if !evicted.is_empty() {
+                if !self.persistent_desc_cache.is_empty() {
+                    let _ = self.persistent_desc_cache.invalidate_handles(
+                        evicted
+                            .iter()
+                            .flat_map(|old| old.fb.views.values().map(|&v| vk::Handle::as_raw(v))),
+                    );
+                }
+                if !self.desc_set_cache.is_empty() {
+                    let _ = self.desc_set_cache.invalidate_handles(
+                        evicted
+                            .iter()
+                            .flat_map(|old| old.fb.views.values().map(|&v| vk::Handle::as_raw(v))),
+                    );
+                }
+            }
             (transient.pooled_feedback_images).extend(evicted.into_iter().map(|old| old.fb));
             self.note_kept_copies();
         }

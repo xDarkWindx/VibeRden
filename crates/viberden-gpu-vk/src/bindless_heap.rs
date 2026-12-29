@@ -154,6 +154,8 @@ pub(crate) struct BindlessHeap {
     active: usize,
     /// True while a recorded, not yet submitted command buffer bound any set in the ring.
     pub(crate) used_in_pending: bool,
+    /// Monotonic counter bumped whenever any ring slot's views or idle state change.
+    slot_change_gen: u64,
 }
 
 fn add_view_tic(map: &mut FxHashMap<vk::ImageView, Vec<u32>>, view: vk::ImageView, tic: u32) {
@@ -263,6 +265,7 @@ impl BindlessHeap {
             places: Vec::new(),
             active: 0,
             used_in_pending: false,
+            slot_change_gen: 1,
         };
         for s in &heap.slots {
             heap.write_all_null_set(dev, s.set);
@@ -386,6 +389,10 @@ impl BindlessHeap {
             .is_some_and(|slot| slot.view_tics.contains_key(&view))
     }
 
+    pub(crate) const fn slot_change_gen(&self) -> u64 {
+        self.slot_change_gen
+    }
+
     pub(crate) fn any_slot_contains_view(&self, view: vk::ImageView) -> bool {
         self.slots
             .iter()
@@ -452,6 +459,7 @@ impl BindlessHeap {
             if gone_images.is_empty() {
                 continue;
             }
+            self.slot_change_gen = self.slot_change_gen.wrapping_add(1);
             let (places, infos): (Vec<_>, Vec<_>) = gone_images
                 .into_iter()
                 .map(|image| {
@@ -503,10 +511,15 @@ impl BindlessHeap {
     }
 
     pub(crate) fn on_fence_completed(&mut self, completed_seq: u64) {
+        let mut any_became_idle = false;
         for slot in &mut self.slots {
             if slot.last_fence_seq != 0 && slot.last_fence_seq <= completed_seq {
                 slot.last_fence_seq = 0;
+                any_became_idle = true;
             }
+        }
+        if any_became_idle {
+            self.slot_change_gen = self.slot_change_gen.wrapping_add(1);
         }
     }
 
@@ -524,6 +537,9 @@ impl BindlessHeap {
 
     pub(crate) fn switch_to_slot(&mut self, idx: usize) {
         if let Some(slot) = self.slots.get(idx) {
+            if self.active != idx {
+                self.slot_change_gen = self.slot_change_gen.wrapping_add(1);
+            }
             self.active = idx;
             self.set = slot.set;
         }
@@ -773,6 +789,7 @@ impl BindlessHeap {
             slot.images.extend_from_slice(images);
             slot.samplers.clear();
             slot.samplers.extend_from_slice(samplers);
+            self.slot_change_gen = self.slot_change_gen.wrapping_add(1);
         }
     }
 
@@ -919,6 +936,9 @@ impl BindlessHeap {
                         cur.samplers.insert(idx, (tsc, sampler));
                     }
                 }
+            }
+            if !updates.is_empty() || !cleared_tics.is_empty() {
+                self.slot_change_gen = self.slot_change_gen.wrapping_add(1);
             }
         }
     }

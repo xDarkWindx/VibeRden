@@ -1295,11 +1295,18 @@ pub(crate) fn decode_tic_metadata_only(
         view_layers: array_layers,
         mip_levels,
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
-        mip_regions: Arc::from([]),
+        mip_regions: {
+            static EMPTY_MIPS: std::sync::OnceLock<Arc<[Maxwell3dMipCopyRegion]>> =
+                std::sync::OnceLock::new();
+            Arc::clone(EMPTY_MIPS.get_or_init(|| Arc::from([])))
+        },
         guest_footprint: 0,
         guest_ranges: empty_gpu_va_ranges(),
         content_id: 0,
-        pixels: Arc::from([]),
+        pixels: {
+            static EMPTY_PIXELS: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
+            Arc::clone(EMPTY_PIXELS.get_or_init(|| Arc::from([])))
+        },
         astc_gpu_block_dims: None,
     })
 }

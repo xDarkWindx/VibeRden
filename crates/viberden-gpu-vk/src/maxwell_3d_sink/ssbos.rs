@@ -100,6 +100,7 @@ pub(super) fn ssbo_tail_extended(
         .is_ok()
         && !after.is_empty()
         && !dirty_surfaces.is_some_and(|d| d.count() > 0 && d.overlaps(&after))
+        && !bus.overlaps_in_flight_image_write(&after)
 }
 
 /// Finds a coarse-aligned mapped start VA `<= aligned_base` (less than 4 MiB below, bounded so
@@ -142,7 +143,8 @@ pub(super) fn probe_ssbo_aligned_start(
         match bus.resolve_gpu_physical_ranges(GpuVAddr::new(start), ByteLen::new(span), tmp) {
             Ok(()) if tmp.is_empty() => None, // Bus does not expose GMMU physical ranges.
             Ok(()) => {
-                let dirty = dirty_surfaces.is_some_and(|d| d.count() > 0 && d.overlaps(tmp));
+                let dirty = dirty_surfaces.is_some_and(|d| d.count() > 0 && d.overlaps(tmp))
+                    || bus.overlaps_in_flight_image_write(tmp);
                 Some(!dirty)
             }
             Err(_) => Some(false),
@@ -275,11 +277,16 @@ pub(super) fn probe_contiguous_mapped_len(
     // Stop the speculative greedy tail `[kept..lo)` before any dirty resident surface so probing a
     // buffer inside a shared GPU heap never forces unrelated dirty RTs to land to RAM.
     let kept = min_aligned.max(wanted.min(lo).saturating_add(3) & !3);
+    let has_dirty_surfaces = dirty_surfaces.is_some_and(|d| d.count() > 0);
+    let has_in_flight_iw = bus.has_in_flight_image_writes();
     if lo > kept
-        && let Some(dirty) = dirty_surfaces
-        && dirty.count() > 0
+        && (has_dirty_surfaces || has_in_flight_iw)
         && let Some(tail_va) = aligned_base.checked_add(kept)
     {
+        let range_dirty = |ranges: &[(u64, u64)]| {
+            (has_dirty_surfaces && dirty_surfaces.is_some_and(|d| d.overlaps(ranges)))
+                || (has_in_flight_iw && bus.overlaps_in_flight_image_write(ranges))
+        };
         tmp.clear();
         if bus
             .resolve_gpu_physical_ranges(
@@ -288,7 +295,7 @@ pub(super) fn probe_contiguous_mapped_len(
                 &mut tmp,
             )
             .is_ok()
-            && dirty.overlaps(&tmp)
+            && range_dirty(&tmp)
         {
             // At a page of the guest, wherever the window starts: see `ssbo_tail_extended`.
             let mut clean = tail_va;
@@ -307,7 +314,7 @@ pub(super) fn probe_contiguous_mapped_len(
                         &mut tmp,
                     )
                     .is_ok()
-                    && dirty.overlaps(&tmp);
+                    && range_dirty(&tmp);
                 if tail_overlaps {
                     drawn = mid;
                 } else {

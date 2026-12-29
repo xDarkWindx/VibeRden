@@ -19,6 +19,7 @@ use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotTable, SL
 use viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress;
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSnapshot,
+    Maxwell3dSurfaceLayout,
 };
 use viberden_gpu_core::{KeplerComputeDispatchSnapshot, Maxwell3dReportWrite};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
@@ -111,6 +112,16 @@ pub(super) struct ImageComputeOp {
     pub(super) snapshot: Box<KeplerComputeDispatchSnapshot>,
 }
 
+/// Reusable heap slot for [`ImageComputeOp`] + [`KeplerComputeDispatchSnapshot`] so resident
+/// compute dispatches avoid allocating/freeing two `Box`es per dispatch.
+#[derive(Default)]
+pub(super) struct ImageComputeSlot {
+    op: Option<ImageComputeOp>,
+    recycled_snapshot: Option<Box<KeplerComputeDispatchSnapshot>>,
+}
+
+const MAX_RECYCLED_COMPUTE_SLOTS: usize = 64;
+
 /// Opaque stream-ordered operation sent from [`SplitDataStage`] (`viberden-gpu-back`) to
 /// [`SplitImageStage`] (`viberden-gpu-image`).
 pub struct ImageOp(ImageOpInner);
@@ -141,7 +152,18 @@ enum ImageOpInner {
         work_seqs: ImageWorkSeqBudget,
         cmd: Box<Maxwell3dClearSnapshot>,
     },
-    ResidentCompute(Box<ImageComputeOp>),
+    LinearSsboClear {
+        op_seq: u64,
+        target: ActiveSessionKey,
+        content_id: u64,
+        offset: u64,
+        len: u64,
+        data: u32,
+        phys_ranges: Vec<(u64, u64)>,
+        ssbo_updates: Vec<crate::maxwell_3d::ResidentSsboUpdate>,
+        early_copies: Vec<EarlyCopy>,
+    },
+    ResidentCompute(Box<ImageComputeSlot>),
     Blit2d {
         op_seq: u64,
         work_seqs: ImageWorkSeqBudget,
@@ -202,6 +224,7 @@ impl ImageOp {
             },
             ImageOpInner::ExactDraw { op_seq, .. }
             | ImageOpInner::ResidentClear { op_seq, .. }
+            | ImageOpInner::LinearSsboClear { op_seq, .. }
             | ImageOpInner::Blit2d { op_seq, .. }
             | ImageOpInner::Report { op_seq, .. }
             | ImageOpInner::SelectZPass { op_seq, .. }
@@ -213,7 +236,10 @@ impl ImageOp {
             | ImageOpInner::WorkerPassThrough { op_seq, .. }
             | ImageOpInner::SyncDeviceCaps { op_seq, .. }
             | ImageOpInner::ReadListSlots { op_seq, .. } => *op_seq,
-            ImageOpInner::ResidentCompute(op) => op.op_seq,
+            ImageOpInner::ResidentCompute(slot) => match slot.op.as_ref() {
+                Some(op) => op.op_seq,
+                None => 0,
+            },
         }
     }
 
@@ -237,6 +263,7 @@ impl ImageOp {
             ImageOpInner::ResidentDraw(_) => "ResidentDraw",
             ImageOpInner::ExactDraw { .. } => "ExactDraw",
             ImageOpInner::ResidentClear { .. } => "ResidentClear",
+            ImageOpInner::LinearSsboClear { .. } => "LinearSsboClear",
             ImageOpInner::ResidentCompute(_) => "ResidentCompute",
             ImageOpInner::Blit2d { .. } => "Blit2d",
             ImageOpInner::Report { .. } => "Report",
@@ -263,7 +290,10 @@ pub(super) enum ImageReturnItem {
         scratch: RecycledDrawScratch,
         draw_slot: Option<Box<ImageDrawSlot>>,
     },
-    ComputeScratch(RecycledComputeScratch),
+    ComputeScratch {
+        scratch: RecycledComputeScratch,
+        compute_slot: Option<Box<ImageComputeSlot>>,
+    },
 }
 
 /// Key memoizing the last draw's resolved target physical ranges (RTs + writable ZETA).
@@ -282,12 +312,17 @@ pub struct SplitDataStage {
     image_writes: Arc<SharedImageWrites>,
     undo_journal: Arc<UndoJournal>,
     images_op_progress: Arc<BackStageProgress>,
-    ret_rx: Option<Receiver<ImageReturnItem>>,
+    ret_rx: Option<Receiver<Vec<ImageReturnItem>>>,
     #[expect(
         clippy::vec_box,
         reason = "the boxes go to the next stage and back as they are"
     )]
     draw_slot_pool: Vec<Box<ImageDrawSlot>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "the boxes go to the next stage and back as they are"
+    )]
+    compute_slot_pool: Vec<Box<ImageComputeSlot>>,
     scratch_img_write_ranges: Vec<(u64, u64)>,
     last_draw_target_key: Option<DrawTargetPhysKey>,
     last_draw_target_sig: u64,
@@ -301,6 +336,7 @@ pub struct SplitDataStage {
     last_report_inval: (u64, (u64, u64, u64, u64)),
     pending_inline_pages: Vec<u64>,
     last_sent_op_seq: Arc<AtomicU64>,
+    last_sent_zpass_counter: Option<Option<ChannelHandle>>,
     cached_compute_limits: Option<ComputeDeviceLimits>,
     turing_gob_swap: bool,
     residency_mode: GpuResidencyMode,
@@ -312,7 +348,8 @@ pub struct SplitImageStage {
     compute_ctx: ComputeImageContext,
     undo_journal: Arc<UndoJournal>,
     images_op_progress: Arc<BackStageProgress>,
-    ret_tx: Option<SyncSender<ImageReturnItem>>,
+    ret_tx: Option<SyncSender<Vec<ImageReturnItem>>>,
+    ret_batch: Vec<ImageReturnItem>,
 }
 
 impl std::fmt::Debug for SplitDataStage {
@@ -370,7 +407,7 @@ impl VkMaxwell3dSink {
         let residency_mode = image.config.residency_mode;
         let compute_ctx = compute_sink.create_image_context();
         let last_sent_op_seq = Arc::new(AtomicU64::new(0));
-        let (ret_tx, ret_rx) = mpsc::sync_channel(1024);
+        let (ret_tx, ret_rx) = mpsc::sync_channel(64);
         image.cached_land_handle.attach_data_image_sync(
             Arc::clone(&undo_journal),
             Arc::clone(&images_op_progress),
@@ -385,6 +422,7 @@ impl VkMaxwell3dSink {
             images_op_progress: Arc::clone(&images_op_progress),
             ret_rx: Some(ret_rx),
             draw_slot_pool: Vec::new(),
+            compute_slot_pool: Vec::new(),
             scratch_img_write_ranges: Vec::new(),
             last_draw_target_key: None,
             last_draw_target_sig: 0,
@@ -396,6 +434,7 @@ impl VkMaxwell3dSink {
             last_report_inval: (u64::MAX, (0, 0, 0, 0)),
             pending_inline_pages: Vec::new(),
             last_sent_op_seq,
+            last_sent_zpass_counter: None,
             cached_compute_limits: None,
             turing_gob_swap,
             residency_mode,
@@ -406,6 +445,7 @@ impl VkMaxwell3dSink {
             undo_journal,
             images_op_progress,
             ret_tx: Some(ret_tx),
+            ret_batch: Vec::with_capacity(32),
         };
         (data_half, image_half)
     }
@@ -466,20 +506,32 @@ impl SplitDataStage {
         let Some(rx) = self.ret_rx.as_ref() else {
             return;
         };
-        while let Ok(item) = rx.try_recv() {
-            match item {
-                ImageReturnItem::DrawScratch {
-                    mut scratch,
-                    draw_slot,
-                } => {
-                    self.data.recycle_draw_scratch(&mut scratch);
-                    if let Some(slot) = draw_slot
-                        && self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS
-                    {
-                        self.draw_slot_pool.push(slot);
+        while let Ok(batch) = rx.try_recv() {
+            for item in batch {
+                match item {
+                    ImageReturnItem::DrawScratch {
+                        mut scratch,
+                        draw_slot,
+                    } => {
+                        self.data.recycle_draw_scratch(&mut scratch);
+                        if let Some(slot) = draw_slot
+                            && self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS
+                        {
+                            self.draw_slot_pool.push(slot);
+                        }
+                    }
+                    ImageReturnItem::ComputeScratch {
+                        mut scratch,
+                        compute_slot,
+                    } => {
+                        self.data.recycle_compute_scratch(&mut scratch);
+                        if let Some(slot) = compute_slot
+                            && self.compute_slot_pool.len() < MAX_RECYCLED_COMPUTE_SLOTS
+                        {
+                            self.compute_slot_pool.push(slot);
+                        }
                     }
                 }
-                ImageReturnItem::ComputeScratch(mut s) => self.data.recycle_compute_scratch(&mut s),
             }
         }
     }
@@ -750,10 +802,14 @@ impl SplitDataStage {
         }))
     }
 
-    /// Prepares a `SelectZPass` op in stream order.
-    pub fn prepare_select_zpass(&mut self, counter: Option<ChannelHandle>) -> ImageOp {
+    /// Prepares a `SelectZPass` op in stream order when the active counter actually changed.
+    pub fn prepare_select_zpass(&mut self, counter: Option<ChannelHandle>) -> Option<ImageOp> {
+        if self.last_sent_zpass_counter == Some(counter) {
+            return None;
+        }
+        self.last_sent_zpass_counter = Some(counter);
         let op_seq = self.allocate_op_seq();
-        ImageOp(ImageOpInner::SelectZPass { op_seq, counter })
+        Some(ImageOp(ImageOpInner::SelectZPass { op_seq, counter }))
     }
 
     /// Prepares a `ClearZPass` op in stream order.
@@ -1028,7 +1084,9 @@ impl SplitDataStage {
     }
 
     /// Prepares a Maxwell 3D `CLEAR_SURFACE` on `DataStage` and records target physical ranges
-    /// in [`ImageWritesInFlight`] (Rule 2).
+    /// in [`ImageWritesInFlight`] (Rule 2). Routes full-rect 4-bpp linear clears overlapping
+    /// cached SSBO windows directly to `vkCmdFillBuffer` when no dirty surface or in-flight
+    /// image write aliases the range.
     pub fn prepare_clear(
         &mut self,
         cmd: &Maxwell3dClearSnapshot,
@@ -1040,6 +1098,10 @@ impl SplitDataStage {
         if req_mask == 0 && !cmd.clear_z && !cmd.clear_s {
             Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
             return Ok(None);
+        }
+        if let Some(op) = self.try_prepare_linear_ssbo_clear(cmd, req_mask, bus)? {
+            Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
+            return Ok(Some(op));
         }
         let op_seq = self.allocate_op_seq();
         let work_seqs = self.data.alloc_image_work_seqs();
@@ -1080,6 +1142,161 @@ impl SplitDataStage {
             op_seq,
             work_seqs,
             cmd: Box::new(cmd.clone()),
+        })))
+    }
+
+    /// Attempts to route a full-rect 4-bpp linear clear overlapping `SsboContentCache` directly
+    /// to `vkCmdFillBuffer` on `DataStage`, avoiding fake resident-surface creation, SSBO
+    /// invalidation, and Rule 2 stalls when no dirty surface or in-flight image write aliases it.
+    fn try_prepare_linear_ssbo_clear(
+        &mut self,
+        cmd: &Maxwell3dClearSnapshot,
+        req_mask: u8,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<Option<ImageOp>, GpuExecError> {
+        if !self.data.linear_clear_fill_enabled
+            || !self.data.device_caps_synced
+            || req_mask == 0
+            || cmd.clear_z
+            || cmd.clear_s
+        {
+            return Ok(None);
+        }
+        let Some(rt) = cmd.rt else {
+            return Ok(None);
+        };
+        if rt.layout != Maxwell3dSurfaceLayout::Linear {
+            return Ok(None);
+        }
+        let Ok((pixel_width, raw_fmt)) = rt_pixel_width_and_format(&rt) else {
+            return Ok(None);
+        };
+        let fmt = raw_fmt.effective_with_framebuffer_srgb(cmd.framebuffer_srgb);
+        let physical_mask = fmt.physical_channel_mask();
+        let effective_mask = req_mask & physical_mask;
+        if effective_mask == 0 || effective_mask != physical_mask {
+            return Ok(None);
+        }
+        let Some(rect) = resolve_clear_rect(
+            cmd.scissor,
+            cmd.window_origin,
+            cmd.surface_clip,
+            pixel_width,
+            rt.height,
+        ) else {
+            return Ok(None);
+        };
+        if !is_full_target_rect(rect, pixel_width, rt.height) {
+            return Ok(None);
+        }
+        let va = rt.address.get();
+        let footprint = u64::from(rt.width).saturating_mul(u64::from(rt.height));
+        if u64::from(rt.width) != u64::from(pixel_width).saturating_mul(4)
+            || !(4..=viberden_shader::MAX_SSBO_BIND_RANGE).contains(&footprint)
+            || (footprint & 3) != 0
+            || (va & 3) != 0
+        {
+            return Ok(None);
+        }
+        let Ok(fill_word) = super::clear::pack_linear_4bpp_clear_word(fmt, cmd) else {
+            return Ok(None);
+        };
+        if !self.data.ssbo_content_cache.overlaps_any_va(va, footprint) {
+            return Ok(None);
+        }
+        let Ok(phys_ranges) =
+            self.data
+                .phys_range_cache
+                .resolve(rt.address, ByteLen::new(footprint), bus)
+        else {
+            return Ok(None);
+        };
+        if phys_ranges.is_empty()
+            || self.data.dirty_surfaces.overlaps(&phys_ranges)
+            || self
+                .image_writes
+                .overlaps_after(&phys_ranges, self.images_op_progress.consumed_seq())
+        {
+            return Ok(None);
+        }
+        let align = u64::from(
+            self.data
+                .translate_config
+                .device_caps
+                .effective_ssbo_offset_align()
+                .max(4),
+        );
+        let align_mask = align.saturating_sub(1);
+        let aligned_base = va & !align_mask;
+        let sub_off = va & align_mask;
+        let needed = sub_off.saturating_add(footprint);
+        if needed > viberden_shader::MAX_SSBO_BIND_RANGE {
+            return Ok(None);
+        }
+        self.data.ssbo_content_cache.sync_landed_ssbos(bus);
+        let probed = self.data.ssbo_content_cache.get_or_probe_for_access(
+            aligned_base,
+            super::ssbo_cache::BindingReach::exactly(needed),
+            align,
+            true,
+            Some(&self.data.dirty_surfaces),
+            Some(&self.data.perf),
+            bus,
+        );
+        let (bytes, _) = match probed {
+            Ok(v) => v,
+            Err(GpuExecError::UnmappedGpuVa { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let needed_usize = usize::try_from(needed).unwrap_or(usize::MAX);
+        if bytes.content_id == 0 || bytes.len() < needed_usize {
+            return Ok(None);
+        }
+        let entry_base = aligned_base.saturating_sub(bytes.offset as u64);
+        let rel_off = va.saturating_sub(entry_base);
+        if (rel_off & 3) != 0 {
+            return Ok(None);
+        }
+        let content_id = bytes.content_id;
+        self.data
+            .ssbo_content_cache
+            .flush_pending_cpu_overlays_for(entry_base, content_id);
+        let op_seq = self.allocate_op_seq();
+        let mut early_copies = Vec::new();
+        self.data.register_written_ssbos(
+            &[WrittenRange {
+                entry_base,
+                content_id,
+                start: rel_off,
+                end: rel_off.saturating_add(footprint),
+                write_bounded: true,
+            }],
+            &mut early_copies,
+            op_seq,
+            bus,
+        )?;
+        if early_copies.iter().any(EarlyCopy::has_bytes) {
+            self.data
+                .eager_ssbo_written_in_submit
+                .store(true, Ordering::Release);
+        }
+        let ssbo_updates = self.data.ssbo_content_cache.take_pending_updates();
+        self.data
+            .perf
+            .linear_clear_fill_ok
+            .fetch_add(1, Ordering::Relaxed);
+        let target =
+            ActiveSessionKey::single(pixel_width, rt.height, fmt, None, Maxwell3dSampleCount::S1);
+        Ok(Some(ImageOp(ImageOpInner::LinearSsboClear {
+            op_seq,
+            target,
+            content_id,
+            offset: rel_off,
+            len: footprint,
+            data: fill_word,
+            phys_ranges: phys_ranges.to_vec(),
+            ssbo_updates,
+            early_copies,
         })))
     }
 
@@ -1131,14 +1348,24 @@ impl SplitDataStage {
         {
             self.note_written_images(&prepared, snapshot, bus);
         }
+        let mut slot = self
+            .compute_slot_pool
+            .pop()
+            .unwrap_or_else(|| Box::new(ImageComputeSlot::default()));
+        let snap_box = match slot.recycled_snapshot.take() {
+            Some(mut b) => {
+                *b = *snapshot;
+                b
+            }
+            None => Box::new(*snapshot),
+        };
+        slot.op = Some(ImageComputeOp {
+            op_seq,
+            prepared,
+            snapshot: snap_box,
+        });
         Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
-        Ok(ImageOp(ImageOpInner::ResidentCompute(Box::new(
-            ImageComputeOp {
-                op_seq,
-                prepared,
-                snapshot: Box::new(*snapshot),
-            },
-        ))))
+        Ok(ImageOp(ImageOpInner::ResidentCompute(slot)))
     }
 
     /// Enters the images that a dispatch writes, for whoever reads that memory on this stage before
@@ -1238,8 +1465,17 @@ impl SplitDataStage {
             && let Some(frame) = self.report_page(addr & !0xFFF, bus)
         {
             let images_seq = self.images_op_progress.consumed_seq();
-            self.image_writes
-                .insert_report(op_seq, frame.saturating_add(offset), len, images_seq);
+            let is_known_value = matches!(
+                report.value,
+                viberden_gpu_core::Maxwell3dReportValue::Known(_)
+            );
+            self.image_writes.insert_report_with_kind(
+                op_seq,
+                frame.saturating_add(offset),
+                len,
+                is_known_value,
+                images_seq,
+            );
             // Whatever is kept of the page is read again, once: what comes to be kept later waits.
             let kept = self.cache_insert_gens();
             if self.last_report_inval != (frame, kept) {
@@ -1526,6 +1762,31 @@ impl SplitImageStage {
         }
     }
 
+    #[inline]
+    fn push_return_item(&mut self, item: ImageReturnItem) {
+        if self.ret_tx.is_none() {
+            return;
+        }
+        self.ret_batch.push(item);
+        if self.ret_batch.len() >= 16 {
+            self.flush_return_batch();
+        }
+    }
+
+    /// Flushes any buffered recycled draw/compute scratch back to `SplitDataStage` in one batch.
+    #[inline]
+    pub fn flush_return_batch(&mut self) {
+        if self.ret_batch.is_empty() {
+            return;
+        }
+        if let Some(ref tx) = self.ret_tx {
+            let batch = std::mem::replace(&mut self.ret_batch, Vec::with_capacity(32));
+            let _ = tx.try_send(batch);
+        } else {
+            self.ret_batch.clear();
+        }
+    }
+
     /// Executes a metadata / pass-through [`ImageOp`] (`!op.needs_bus()`) on `viberden-gpu-image`
     /// without acquiring `SubmitGate::run_image_commands()` or opening a [`GpuMemoryBus`].
     pub fn execute_op_no_bus(&mut self, op: ImageOp) -> Result<(), GpuExecError> {
@@ -1540,6 +1801,26 @@ impl SplitImageStage {
     pub fn execute_op_no_bus_deferred_progress(&mut self, op: ImageOp) -> Result<(), GpuExecError> {
         let t_img_ph = self.image.perf.start_timer();
         let res = match op.0 {
+            ImageOpInner::LinearSsboClear {
+                target,
+                content_id,
+                offset,
+                len,
+                data,
+                phys_ranges,
+                ssbo_updates,
+                early_copies,
+                ..
+            } => self.exec_linear_ssbo_clear(
+                target,
+                content_id,
+                offset,
+                len,
+                data,
+                phys_ranges,
+                ssbo_updates,
+                early_copies,
+            ),
             ImageOpInner::SelectZPass { counter, .. } => self.image.send_zpass_selection(counter),
             ImageOpInner::ClearZPass { counter, .. } => self
                 .image
@@ -1569,6 +1850,7 @@ impl SplitImageStage {
             ImageOpInner::EndSubmit {
                 eager_ssbo_written, ..
             } => {
+                self.flush_return_batch();
                 let next_seq = self.image.submit_seq.wrapping_add(1).max(1);
                 self.image.submit_seq = next_seq;
                 self.image.descriptor_pool_cache.on_submit_boundary();
@@ -1631,6 +1913,56 @@ impl SplitImageStage {
         res
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches prepared split-mode linear SSBO clear to VulkanWorker"
+    )]
+    fn exec_linear_ssbo_clear(
+        &mut self,
+        target: ActiveSessionKey,
+        content_id: u64,
+        offset: u64,
+        len: u64,
+        data: u32,
+        phys_ranges: Vec<(u64, u64)>,
+        ssbo_updates: Vec<crate::maxwell_3d::ResidentSsboUpdate>,
+        early_copies: Vec<EarlyCopy>,
+    ) -> Result<(), GpuExecError> {
+        let mut discard_surfaces = Vec::new();
+        for snap in self.image.mirror.list().iter() {
+            if crate::resident_surfaces::ranges_overlap(&snap.key.phys_ranges, &phys_ranges) {
+                self.image.clear_only_surface_ids.remove(&snap.image_id);
+                if !discard_surfaces.contains(&snap.key) {
+                    discard_surfaces.push(snap.key.clone());
+                }
+            }
+        }
+        if !discard_surfaces.is_empty() {
+            self.image.cached_mirror_epoch = 0;
+        }
+        self.image.check_async_error()?;
+        self.image
+            .send_async_worker_msg(WorkerMsg::FillResidentSsbo {
+                target,
+                content_id,
+                offset,
+                len,
+                data,
+                ssbo_updates,
+                early_copies,
+                discard_surfaces,
+            })?;
+        self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
+        if self.image.ssbo_filled_ranges.len() >= 64 {
+            self.image.ssbo_filled_ranges.clear();
+        }
+        self.image.ssbo_filled_ranges.extend_from_slice(&phys_ranges);
+        if let Some(ref mut heap) = self.image.cached_bindless_heap {
+            heap.mark_crop_dirty_for_ranges(&phys_ranges);
+        }
+        Ok(())
+    }
+
     /// Executes a single [`ImageOp`] on `viberden-gpu-image`, returning recycled scratch buffers
     /// non-blockingly and advancing `images_op_progress` + pruning `undo_journal`.
     pub fn execute_op(
@@ -1690,12 +2022,10 @@ impl SplitImageStage {
                     &mut recycled,
                     bus,
                 );
-                if let Some(ref tx) = self.ret_tx {
-                    let _ = tx.try_send(ImageReturnItem::DrawScratch {
-                        scratch: recycled,
-                        draw_slot: Some(slot),
-                    });
-                }
+                self.push_return_item(ImageReturnItem::DrawScratch {
+                    scratch: recycled,
+                    draw_slot: Some(slot),
+                });
                 res
             }
             ImageOpInner::ExactDraw { op, .. } => {
@@ -1708,8 +2038,10 @@ impl SplitImageStage {
             ImageOpInner::ResidentClear { work_seqs, cmd, .. } => {
                 self.exec_resident_clear(&cmd, work_seqs, bus)
             }
-            ImageOpInner::ResidentCompute(comp) => {
-                let comp = *comp;
+            ImageOpInner::ResidentCompute(mut slot) => {
+                let Some(comp) = slot.op.take() else {
+                    return Ok(());
+                };
                 let mut recycled = RecycledComputeScratch::default();
                 let res = self.image.finish_resident_compute_images(
                     comp.prepared,
@@ -1718,9 +2050,11 @@ impl SplitImageStage {
                     &mut recycled,
                     bus,
                 );
-                if let Some(ref tx) = self.ret_tx {
-                    let _ = tx.try_send(ImageReturnItem::ComputeScratch(recycled));
-                }
+                slot.recycled_snapshot = Some(comp.snapshot);
+                self.push_return_item(ImageReturnItem::ComputeScratch {
+                    scratch: recycled,
+                    compute_slot: Some(slot),
+                });
                 res.map(|_| ())
             }
             ImageOpInner::Blit2d {
@@ -1734,6 +2068,26 @@ impl SplitImageStage {
                 work_seq,
                 report,
             } => self.image.write_report(&report, work_seq, op_seq, bus),
+            ImageOpInner::LinearSsboClear {
+                target,
+                content_id,
+                offset,
+                len,
+                data,
+                phys_ranges,
+                ssbo_updates,
+                early_copies,
+                ..
+            } => self.exec_linear_ssbo_clear(
+                target,
+                content_id,
+                offset,
+                len,
+                data,
+                phys_ranges,
+                ssbo_updates,
+                early_copies,
+            ),
             ImageOpInner::SelectZPass { counter, .. } => self.image.send_zpass_selection(counter),
             ImageOpInner::ClearZPass { counter, .. } => self
                 .image
@@ -1763,6 +2117,7 @@ impl SplitImageStage {
             ImageOpInner::EndSubmit {
                 eager_ssbo_written, ..
             } => {
+                self.flush_return_batch();
                 let next_seq = self.image.submit_seq.wrapping_add(1).max(1);
                 self.image.submit_seq = next_seq;
                 self.image.descriptor_pool_cache.on_submit_boundary();

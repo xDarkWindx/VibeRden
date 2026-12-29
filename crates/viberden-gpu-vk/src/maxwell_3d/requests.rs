@@ -442,7 +442,7 @@ pub(crate) enum ResidentComputeSsboSlice {
 /// Constant-buffer payload for a resident compute dispatch: either CPU-uploaded bytes or a
 /// zero-readback slice directly backed by a live GPU-resident SSBO `vk::Buffer`.
 pub(crate) enum ResidentComputeUbo {
-    Inline(crate::maxwell_3d_sink::CbufData),
+    Inline(crate::maxwell_3d_sink::CbufData, u64),
     ResidentSsbo {
         content_id: u64,
         buf_offset: u64,

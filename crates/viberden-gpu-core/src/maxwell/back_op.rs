@@ -382,6 +382,11 @@ impl ComputeMethodRun {
         (self.writes.iter()).map(|&(method, argument)| EngineMethodDispatch {
             method,
             argument,
+            is_last_call: if method >= maxwell_compute_reg::MACRO_REGISTERS_START {
+                false
+            } else {
+                self.first.is_last_call
+            },
             ..self.first
         })
     }
@@ -402,9 +407,11 @@ impl BackOp {
                 mme_snapshot: None,
                 front_applied_mme_upload: false,
                 turing_gob_swap,
-            } if dispatch.method < maxwell_compute_reg::MACRO_REGISTERS_START
+            } if (dispatch.method < maxwell_compute_reg::MACRO_REGISTERS_START
                 && (dispatch.method == i2m_reg::LOAD_INLINE_DATA
-                    || !MaxwellComputeEngine::method_may_write_memory(*dispatch)) =>
+                    || !MaxwellComputeEngine::method_may_write_memory(*dispatch)))
+                || (dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START
+                    && !dispatch.is_last_call) =>
             {
                 Some((*dispatch, *turing_gob_swap))
             }

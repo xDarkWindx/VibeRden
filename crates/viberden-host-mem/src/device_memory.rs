@@ -817,7 +817,114 @@ impl DeviceMemory {
 ///   `validate_physical_range`).
 /// - `exp` must be valid for reading `len` bytes.
 unsafe fn atomic_bytes_equal_backing(src: *const AtomicU8, exp: *const u8, len: usize) -> bool {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(miri)))]
+    {
+        let src_ptr = src.cast::<u8>();
+        let exp_ptr = exp;
+        let count = len;
+        let mut eq: u64 = 1;
+        // SAFETY: `src_ptr` and `exp_ptr` are valid, non-null for `count` bytes (`start..end`
+        // validated by `validate_physical_range`); x86-64 AVX2/SSE2/GPR loads perform relaxed
+        // byte-atomic loads without constructing `&[u8]` over `DeviceMemory` backing.
+        unsafe {
+            core::arch::asm!(
+                "21:",
+                "cmp {cnt}, 128",
+                "jb 2f",
+                "vmovdqu {y0}, ymmword ptr [{src}]",
+                "vmovdqu {y1}, ymmword ptr [{exp}]",
+                "vpcmpeqb {y0}, {y0}, {y1}",
+                "vmovdqu {y1}, ymmword ptr [{src} + 32]",
+                "vmovdqu {y2}, ymmword ptr [{exp} + 32]",
+                "vpcmpeqb {y1}, {y1}, {y2}",
+                "vpand {y0}, {y0}, {y1}",
+                "vmovdqu {y1}, ymmword ptr [{src} + 64]",
+                "vmovdqu {y2}, ymmword ptr [{exp} + 64]",
+                "vpcmpeqb {y1}, {y1}, {y2}",
+                "vpand {y0}, {y0}, {y1}",
+                "vmovdqu {y1}, ymmword ptr [{src} + 96]",
+                "vmovdqu {y2}, ymmword ptr [{exp} + 96]",
+                "vpcmpeqb {y1}, {y1}, {y2}",
+                "vpand {y0}, {y0}, {y1}",
+                "vpmovmskb {a:e}, {y0}",
+                "cmp {a:e}, -1",
+                "jne 8f",
+                "add {src}, 128",
+                "add {exp}, 128",
+                "sub {cnt}, 128",
+                "jmp 21b",
+                "2:",
+                "cmp {cnt}, 32",
+                "jb 3f",
+                "vmovdqu {y0}, ymmword ptr [{src}]",
+                "vmovdqu {y1}, ymmword ptr [{exp}]",
+                "vpcmpeqb {y0}, {y0}, {y1}",
+                "vpmovmskb {a:e}, {y0}",
+                "cmp {a:e}, -1",
+                "jne 8f",
+                "add {src}, 32",
+                "add {exp}, 32",
+                "sub {cnt}, 32",
+                "jmp 2b",
+                "3:",
+                "cmp {cnt}, 16",
+                "jb 4f",
+                "vmovdqu {y0:x}, xmmword ptr [{src}]",
+                "vmovdqu {y1:x}, xmmword ptr [{exp}]",
+                "vpcmpeqb {y0:x}, {y0:x}, {y1:x}",
+                "vpmovmskb {a:e}, {y0:x}",
+                "cmp {a:e}, 0xffff",
+                "jne 8f",
+                "add {src}, 16",
+                "add {exp}, 16",
+                "sub {cnt}, 16",
+                "jmp 3b",
+                "4:",
+                "test {cnt}, 8",
+                "jz 5f",
+                "mov {a}, qword ptr [{src}]",
+                "cmp {a}, qword ptr [{exp}]",
+                "jne 8f",
+                "add {src}, 8",
+                "add {exp}, 8",
+                "5:",
+                "test {cnt}, 4",
+                "jz 6f",
+                "mov {a:e}, dword ptr [{src}]",
+                "cmp {a:e}, dword ptr [{exp}]",
+                "jne 8f",
+                "add {src}, 4",
+                "add {exp}, 4",
+                "6:",
+                "and {cnt}, 3",
+                "jz 9f",
+                "7:",
+                "mov {a:l}, byte ptr [{src}]",
+                "cmp {a:l}, byte ptr [{exp}]",
+                "jne 8f",
+                "inc {src}",
+                "inc {exp}",
+                "dec {cnt}",
+                "jnz 7b",
+                "jmp 9f",
+                "8:",
+                "xor {eq:e}, {eq:e}",
+                "9:",
+                src = inout(reg) src_ptr => _,
+                exp = inout(reg) exp_ptr => _,
+                cnt = inout(reg) count => _,
+                eq = inout(reg) eq,
+                a = out(reg) _,
+                y0 = out(ymm_reg) _,
+                y1 = out(ymm_reg) _,
+                y2 = out(ymm_reg) _,
+                options(nostack, readonly),
+            );
+        }
+        eq != 0
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2"), not(miri)))]
     {
         let src_ptr = src.cast::<u8>();
         let exp_ptr = exp;
@@ -937,7 +1044,111 @@ unsafe fn atomic_first_diff_chunk_backing(
     exp: *const u8,
     len: usize,
 ) -> usize {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(miri)))]
+    {
+        let src_ptr = src.cast::<u8>();
+        let exp_ptr = exp;
+        let mut rem = len;
+        // SAFETY: `src_ptr` and `exp_ptr` are valid, non-null for `rem` bytes (`start..end`
+        // validated by `validate_physical_range`); x86-64 AVX2/SSE2/GPR loads perform relaxed
+        // byte-atomic loads without constructing `&[u8]` over `DeviceMemory` backing.
+        unsafe {
+            core::arch::asm!(
+                "21:",
+                "cmp {cnt}, 128",
+                "jb 2f",
+                "vmovdqu {y0}, ymmword ptr [{src}]",
+                "vmovdqu {y1}, ymmword ptr [{exp}]",
+                "vpcmpeqb {y0}, {y0}, {y1}",
+                "vmovdqu {y1}, ymmword ptr [{src} + 32]",
+                "vmovdqu {y2}, ymmword ptr [{exp} + 32]",
+                "vpcmpeqb {y1}, {y1}, {y2}",
+                "vpand {y0}, {y0}, {y1}",
+                "vmovdqu {y1}, ymmword ptr [{src} + 64]",
+                "vmovdqu {y2}, ymmword ptr [{exp} + 64]",
+                "vpcmpeqb {y1}, {y1}, {y2}",
+                "vpand {y0}, {y0}, {y1}",
+                "vmovdqu {y1}, ymmword ptr [{src} + 96]",
+                "vmovdqu {y2}, ymmword ptr [{exp} + 96]",
+                "vpcmpeqb {y1}, {y1}, {y2}",
+                "vpand {y0}, {y0}, {y1}",
+                "vpmovmskb {a:e}, {y0}",
+                "cmp {a:e}, -1",
+                "jne 8f",
+                "add {src}, 128",
+                "add {exp}, 128",
+                "sub {cnt}, 128",
+                "jmp 21b",
+                "2:",
+                "cmp {cnt}, 32",
+                "jb 3f",
+                "vmovdqu {y0}, ymmword ptr [{src}]",
+                "vmovdqu {y1}, ymmword ptr [{exp}]",
+                "vpcmpeqb {y0}, {y0}, {y1}",
+                "vpmovmskb {a:e}, {y0}",
+                "cmp {a:e}, -1",
+                "jne 8f",
+                "add {src}, 32",
+                "add {exp}, 32",
+                "sub {cnt}, 32",
+                "jmp 2b",
+                "3:",
+                "cmp {cnt}, 16",
+                "jb 4f",
+                "vmovdqu {y0:x}, xmmword ptr [{src}]",
+                "vmovdqu {y1:x}, xmmword ptr [{exp}]",
+                "vpcmpeqb {y0:x}, {y0:x}, {y1:x}",
+                "vpmovmskb {a:e}, {y0:x}",
+                "cmp {a:e}, 0xffff",
+                "jne 8f",
+                "add {src}, 16",
+                "add {exp}, 16",
+                "sub {cnt}, 16",
+                "jmp 3b",
+                "4:",
+                "test {cnt}, 8",
+                "jz 5f",
+                "mov {a}, qword ptr [{src}]",
+                "cmp {a}, qword ptr [{exp}]",
+                "jne 8f",
+                "add {src}, 8",
+                "add {exp}, 8",
+                "sub {cnt}, 8",
+                "5:",
+                "test {cnt}, 4",
+                "jz 6f",
+                "mov {a:e}, dword ptr [{src}]",
+                "cmp {a:e}, dword ptr [{exp}]",
+                "jne 8f",
+                "add {src}, 4",
+                "add {exp}, 4",
+                "sub {cnt}, 4",
+                "6:",
+                "test {cnt}, {cnt}",
+                "jz 8f",
+                "7:",
+                "mov {a:l}, byte ptr [{src}]",
+                "cmp {a:l}, byte ptr [{exp}]",
+                "jne 8f",
+                "inc {src}",
+                "inc {exp}",
+                "dec {cnt}",
+                "jnz 7b",
+                "8:",
+                src = inout(reg) src_ptr => _,
+                exp = inout(reg) exp_ptr => _,
+                cnt = inout(reg) rem,
+                a = out(reg) _,
+                y0 = out(ymm_reg) _,
+                y1 = out(ymm_reg) _,
+                y2 = out(ymm_reg) _,
+                options(nostack, readonly),
+            );
+        }
+        len.saturating_sub(rem)
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2"), not(miri)))]
     {
         let src_ptr = src.cast::<u8>();
         let exp_ptr = exp;
@@ -1161,7 +1372,7 @@ unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usiz
             );
         }
         return;
-    } else if len >= 512 {
+    } else if len >= 16384 {
         let src_ptr = src.cast::<u8>();
         let dst_ptr = dst;
         let count = len;
@@ -1181,6 +1392,88 @@ unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usiz
         }
         return;
     } else if len >= 16 {
+        #[cfg(target_feature = "avx2")]
+        {
+            let src_ptr = src.cast::<u8>();
+            let dst_ptr = dst;
+            let count = len;
+            // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, and non-overlapping for `count`
+            // bytes (`start..end` validated by `validate_physical_range`); each byte is copied
+            // exactly once via AVX2/GPR instructions without constructing `&mut [u8]` over backing.
+            unsafe {
+                core::arch::asm!(
+                    "21:",
+                    "cmp {cnt}, 128",
+                    "jb 2f",
+                    "vmovdqu {v}, ymmword ptr [{src}]",
+                    "vmovdqu {v1}, ymmword ptr [{src} + 32]",
+                    "vmovdqu {v2}, ymmword ptr [{src} + 64]",
+                    "vmovdqu {v3}, ymmword ptr [{src} + 96]",
+                    "vmovdqu ymmword ptr [{dst}], {v}",
+                    "vmovdqu ymmword ptr [{dst} + 32], {v1}",
+                    "vmovdqu ymmword ptr [{dst} + 64], {v2}",
+                    "vmovdqu ymmword ptr [{dst} + 96], {v3}",
+                    "add {src}, 128",
+                    "add {dst}, 128",
+                    "sub {cnt}, 128",
+                    "jmp 21b",
+                    "2:",
+                    "cmp {cnt}, 32",
+                    "jb 3f",
+                    "vmovdqu {v}, ymmword ptr [{src}]",
+                    "vmovdqu ymmword ptr [{dst}], {v}",
+                    "add {src}, 32",
+                    "add {dst}, 32",
+                    "sub {cnt}, 32",
+                    "jmp 2b",
+                    "3:",
+                    "cmp {cnt}, 16",
+                    "jb 4f",
+                    "vmovdqu {v:x}, xmmword ptr [{src}]",
+                    "vmovdqu xmmword ptr [{dst}], {v:x}",
+                    "add {src}, 16",
+                    "add {dst}, 16",
+                    "sub {cnt}, 16",
+                    "jmp 3b",
+                    "4:",
+                    "test {cnt}, 8",
+                    "jz 5f",
+                    "mov {q}, qword ptr [{src}]",
+                    "mov qword ptr [{dst}], {q}",
+                    "add {src}, 8",
+                    "add {dst}, 8",
+                    "5:",
+                    "test {cnt}, 4",
+                    "jz 6f",
+                    "mov {q:e}, dword ptr [{src}]",
+                    "mov dword ptr [{dst}], {q:e}",
+                    "add {src}, 4",
+                    "add {dst}, 4",
+                    "6:",
+                    "and {cnt}, 3",
+                    "jz 8f",
+                    "7:",
+                    "mov {q:l}, byte ptr [{src}]",
+                    "mov byte ptr [{dst}], {q:l}",
+                    "inc {src}",
+                    "inc {dst}",
+                    "dec {cnt}",
+                    "jnz 7b",
+                    "8:",
+                    src = inout(reg) src_ptr => _,
+                    dst = inout(reg) dst_ptr => _,
+                    cnt = inout(reg) count => _,
+                    v = out(ymm_reg) _,
+                    v1 = out(ymm_reg) _,
+                    v2 = out(ymm_reg) _,
+                    v3 = out(ymm_reg) _,
+                    q = out(reg) _,
+                    options(nostack),
+                );
+            }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
         let src_ptr = src.cast::<u8>();
         let dst_ptr = dst;
         let count = len;
@@ -1248,6 +1541,7 @@ unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usiz
                 q = out(reg) _,
                 options(nostack),
             );
+        }
         }
         return;
     }
@@ -1321,7 +1615,7 @@ unsafe fn atomic_copy_to_backing(src: *const u8, dst: *const AtomicU8, len: usiz
             );
         }
         return;
-    } else if len >= 512 {
+    } else if len >= 16384 {
         let src_ptr = src;
         let dst_ptr = dst.cast::<u8>().cast_mut();
         let count = len;
@@ -1341,6 +1635,89 @@ unsafe fn atomic_copy_to_backing(src: *const u8, dst: *const AtomicU8, len: usiz
         }
         return;
     } else if len >= 16 {
+        #[cfg(target_feature = "avx2")]
+        {
+            let src_ptr = src;
+            let dst_ptr = dst.cast::<u8>().cast_mut();
+            let count = len;
+            // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, and non-overlapping for
+            // `count` bytes (`start..end` validated by `validate_physical_range`); each byte is
+            // copied once via AVX2/GPR instructions without constructing `&mut [u8]` over backing.
+            unsafe {
+                core::arch::asm!(
+                    "21:",
+                    "cmp {cnt}, 128",
+                    "jb 2f",
+                    "vmovdqu {v}, ymmword ptr [{src}]",
+                    "vmovdqu {v1}, ymmword ptr [{src} + 32]",
+                    "vmovdqu {v2}, ymmword ptr [{src} + 64]",
+                    "vmovdqu {v3}, ymmword ptr [{src} + 96]",
+                    "vmovdqu ymmword ptr [{dst}], {v}",
+                    "vmovdqu ymmword ptr [{dst} + 32], {v1}",
+                    "vmovdqu ymmword ptr [{dst} + 64], {v2}",
+                    "vmovdqu ymmword ptr [{dst} + 96], {v3}",
+                    "add {src}, 128",
+                    "add {dst}, 128",
+                    "sub {cnt}, 128",
+                    "jmp 21b",
+                    "2:",
+                    "cmp {cnt}, 32",
+                    "jb 3f",
+                    "vmovdqu {v}, ymmword ptr [{src}]",
+                    "vmovdqu ymmword ptr [{dst}], {v}",
+                    "add {src}, 32",
+                    "add {dst}, 32",
+                    "sub {cnt}, 32",
+                    "jmp 2b",
+                    "3:",
+                    "cmp {cnt}, 16",
+                    "jb 4f",
+                    "vmovdqu {v:x}, xmmword ptr [{src}]",
+                    "vmovdqu xmmword ptr [{dst}], {v:x}",
+                    "add {src}, 16",
+                    "add {dst}, 16",
+                    "sub {cnt}, 16",
+                    "jmp 3b",
+                    "4:",
+                    "test {cnt}, 8",
+                    "jz 5f",
+                    "mov {q}, qword ptr [{src}]",
+                    "mov qword ptr [{dst}], {q}",
+                    "add {src}, 8",
+                    "add {dst}, 8",
+                    "5:",
+                    "test {cnt}, 4",
+                    "jz 6f",
+                    "mov {q:e}, dword ptr [{src}]",
+                    "mov dword ptr [{dst}], {q:e}",
+                    "add {src}, 4",
+                    "add {dst}, 4",
+                    "6:",
+                    "and {cnt}, 3",
+                    "jz 8f",
+                    "7:",
+                    "mov {q:l}, byte ptr [{src}]",
+                    "mov byte ptr [{dst}], {q:l}",
+                    "inc {src}",
+                    "inc {dst}",
+                    "dec {cnt}",
+                    "jnz 7b",
+                    "8:",
+                    src = inout(reg) src_ptr => _,
+                    dst = inout(reg) dst_ptr => _,
+                    cnt = inout(reg) count => _,
+                    v = out(ymm_reg) _,
+                    v1 = out(ymm_reg) _,
+                    v2 = out(ymm_reg) _,
+                    v3 = out(ymm_reg) _,
+                    q = out(reg) _,
+                    options(nostack),
+                );
+            }
+            return;
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
         let src_ptr = src;
         let dst_ptr = dst.cast::<u8>().cast_mut();
         let count = len;
@@ -1410,6 +1787,7 @@ unsafe fn atomic_copy_to_backing(src: *const u8, dst: *const AtomicU8, len: usiz
             );
         }
         return;
+        }
     }
 
     // SAFETY: Caller guarantees `src` is valid for `len` `u8` reads.

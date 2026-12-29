@@ -1,8 +1,61 @@
 //! Bindless descriptor heap contents and their revalidation.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+static HEAP_DIAG_FAST_O1: AtomicU64 = AtomicU64::new(0);
+static HEAP_DIAG_FAST_OWED: AtomicU64 = AtomicU64::new(0);
+static HEAP_DIAG_SLOW_STATIC: AtomicU64 = AtomicU64::new(0);
+static HEAP_DIAG_SLOW_MATCH_EMPTY: AtomicU64 = AtomicU64::new(0);
+static HEAP_DIAG_SLOW_MATCH_WORK: AtomicU64 = AtomicU64::new(0);
+static HEAP_DIAG_FOLLOW_PAGE_VAL: AtomicU64 = AtomicU64::new(0);
+static HEAP_NS_STATIC_OK: AtomicU64 = AtomicU64::new(0);
+static HEAP_NS_SLOW_TIC: AtomicU64 = AtomicU64::new(0);
+static HEAP_NS_SLOW_TSC: AtomicU64 = AtomicU64::new(0);
+static HEAP_NS_SLOW_WAT: AtomicU64 = AtomicU64::new(0);
+static HEAP_NS_MATCH: AtomicU64 = AtomicU64::new(0);
+
+/// Returns nanosecond breakdown `(static_ok_ns, slow_tic_ns, slow_tsc_ns, slow_wat_ns, match_ns)`.
+#[must_use]
+pub fn global_heap_ns_diag() -> [u64; 5] {
+    [
+        HEAP_NS_STATIC_OK.load(Ordering::Relaxed),
+        HEAP_NS_SLOW_TIC.load(Ordering::Relaxed),
+        HEAP_NS_SLOW_TSC.load(Ordering::Relaxed),
+        HEAP_NS_SLOW_WAT.load(Ordering::Relaxed),
+        HEAP_NS_MATCH.load(Ordering::Relaxed),
+    ]
+}
+
+#[inline]
+pub(super) fn bump_heap_slow_match_empty() {
+    HEAP_DIAG_SLOW_MATCH_EMPTY.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn bump_heap_slow_match_work() {
+    HEAP_DIAG_SLOW_MATCH_WORK.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn bump_heap_follow_page_val() {
+    HEAP_DIAG_FOLLOW_PAGE_VAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Returns `(fast_o1, fast_owed, slow_static, slow_match_empty, slow_match_work, follow_page_val)`.
+#[must_use]
+pub fn global_heap_diag() -> (u64, u64, u64, u64, u64, u64) {
+    (
+        HEAP_DIAG_FAST_O1.load(Ordering::Relaxed),
+        HEAP_DIAG_FAST_OWED.load(Ordering::Relaxed),
+        HEAP_DIAG_SLOW_STATIC.load(Ordering::Relaxed),
+        HEAP_DIAG_SLOW_MATCH_EMPTY.load(Ordering::Relaxed),
+        HEAP_DIAG_SLOW_MATCH_WORK.load(Ordering::Relaxed),
+        HEAP_DIAG_FOLLOW_PAGE_VAL.load(Ordering::Relaxed),
+    )
+}
 
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
@@ -1951,6 +2004,7 @@ impl CachedBindlessHeapState {
             }
             !phys_regions.is_empty() && phys_regions.is_valid(bus_ref)
         };
+        let t_st_ok = Instant::now();
         let static_fast_ok = if all_heap_armed {
             let direct = (self.armed_invalidation_epoch.is_some()
                 && cur_armed == self.armed_invalidation_epoch)
@@ -2079,7 +2133,14 @@ impl CachedBindlessHeapState {
                     self.tic_phys_span,
                     &self.tic_phys_region_epochs,
                     bus,
-                )
+                ) && {
+                    if self.tic_checked_global != cur_global {
+                        self.tic_checked_global = cur_global;
+                        self.tic_checked_non_inline = cur_non_inline;
+                    }
+                    self.tic_checked_inline_seq = cur_inline_seq;
+                    true
+                }
             };
             let tsc_ok = if sampler_pool.address.get() == 0 {
                 true
@@ -2127,10 +2188,30 @@ impl CachedBindlessHeapState {
                     self.tsc_phys_span,
                     &self.tsc_phys_region_epochs,
                     bus,
-                )
+                ) && {
+                    if self.tsc_checked_global != cur_global {
+                        self.tsc_checked_global = cur_global;
+                        self.tsc_checked_non_inline = cur_non_inline;
+                    }
+                    self.tsc_checked_inline_seq = cur_inline_seq;
+                    true
+                }
             };
-            unarmed_watches_ok && watched_ok && tic_ok && tsc_ok
+            if unarmed_watches_ok && watched_ok && tic_ok && tsc_ok {
+                if self.global_write_epoch != cur_global {
+                    self.global_write_epoch = cur_global;
+                    self.non_inline_write_epoch = cur_non_inline;
+                }
+                self.inline_page_seq = cur_inline_seq;
+                true
+            } else {
+                false
+            }
         };
+        HEAP_NS_STATIC_OK.fetch_add(
+            u64::try_from(t_st_ok.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         let dirty_deferred_ok = (self.dirty_crop_slots.is_empty()
             && self.dirty_mip_chain_slots.is_empty())
             || (!self.deferred_dirty_writes.is_empty()
@@ -2147,9 +2228,11 @@ impl CachedBindlessHeapState {
             && general_feedback
         {
             if dirty_deferred_ok {
+                HEAP_DIAG_FAST_O1.fetch_add(1, Ordering::Relaxed);
                 self.last_drawn.clear();
                 return HeapCacheOutcome::HitNone;
             }
+            HEAP_DIAG_FAST_OWED.fetch_add(1, Ordering::Relaxed);
             let rematched = self.no_rematched_slots();
             let bindings = self.owed_bindings(&rematched, active_write_ranges);
             if bindings.is_empty()
@@ -2195,6 +2278,8 @@ impl CachedBindlessHeapState {
         let static_unchanged = if !mapping_changed && static_fast_ok {
             true
         } else {
+            HEAP_DIAG_SLOW_STATIC.fetch_add(1, Ordering::Relaxed);
+            let t_tic = Instant::now();
             let tic_count = header_pool
                 .limit
                 .saturating_add(1)
@@ -2452,6 +2537,11 @@ impl CachedBindlessHeapState {
                 .saturating_add(1)
                 .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT);
             let tsc_bytes = u64::from(tsc_count).saturating_mul(32);
+            HEAP_NS_SLOW_TIC.fetch_add(
+                u64::try_from(t_tic.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            let t_tsc = Instant::now();
             let tsc_mapping_changed = mapping_changed
                 && (!incremental_inval
                     || va_range_overlaps_any(
@@ -2684,6 +2774,11 @@ impl CachedBindlessHeapState {
                     }
                 }
             }
+            HEAP_NS_SLOW_TSC.fetch_add(
+                u64::try_from(t_tsc.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            let t_wat = Instant::now();
             let armed_watches_unchanged = !mapping_changed
                 && self.watched_armed_epoch.is_some()
                 && cur_armed == self.watched_armed_epoch;
@@ -2945,11 +3040,16 @@ impl CachedBindlessHeapState {
                     self.tsc_epoch = ep;
                 }
             }
+            HEAP_NS_SLOW_WAT.fetch_add(
+                u64::try_from(t_wat.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
             true
         };
         if !static_unchanged {
             return HeapCacheOutcome::Miss(HeapMissReason::Watch);
         }
+        let t_mat = Instant::now();
         if raw_map_changed {
             // Only probe previously-unmapped TIC slots on pure-map generation bumps, keeping
             // all already-mapped watched textures on O(1) armed / incremental invalidation paths.
@@ -3074,6 +3174,10 @@ impl CachedBindlessHeapState {
             self.land_epoch = land_epoch;
             self.mirror_epoch = mirror_epoch;
         }
+        HEAP_NS_MATCH.fetch_add(
+            u64::try_from(t_mat.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         let bindings = if general_feedback {
             self.owed_bindings(&rematched, active_write_ranges)
         } else {

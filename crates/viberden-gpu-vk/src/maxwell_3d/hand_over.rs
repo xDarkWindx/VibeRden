@@ -8,18 +8,131 @@ use ash::vk;
 use ash::vk::ImageLayout as Lay;
 use ash::vk::MemoryPropertyFlags as Mpf;
 
-use super::barriers::{cmd_resident_surface_barrier, make_readback_host_barrier};
+use super::barriers::cmd_resident_surface_barrier;
 use super::{DrawTransient, Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::astc_gpu::create_compute_pipeline;
 use crate::context::VkHeadlessContext;
 use crate::context_probe::vk_err;
-use crate::maxwell_3d_state::MaxwellDepthFormat;
+use crate::maxwell_3d_state::{Maxwell3dSampleCount, MaxwellDepthFormat};
 use crate::resident_surfaces::{
     FxHashMap, ResidentSurfaceEntry, ResidentSurfaceKey, ResidentSurfacePackingMeta,
+    SurfaceContent, SurfaceOrigin, normalize_phys_ranges,
 };
 use crate::resources::{VkBufferEntry, dev_handles};
-use crate::surface_bytes::{Conventions, HandOver, Job, Part};
+use crate::surface_bytes::{Conventions, HandOver, Job, Part, intersect_ranges};
+
+/// Maximum number of original drawn images kept alive exclusively to back deferred leftovers.
+const MAX_DEFERRED_ORIGINS: usize = 48;
+/// Maximum total footprint (in bytes) of original drawn images backing deferred leftovers.
+const MAX_DEFERRED_ORIGIN_BYTES: usize = 512 << 20;
+
+/// Original drawn resident surface held alive until all deferred leftovers referencing it are
+/// overwritten, retired, or materialized on demand.
+pub(super) struct DeferredOriginSlot {
+    pub(super) entry: ResidentSurfaceEntry,
+    pub(super) refcount: u32,
+}
+
+/// Exact texel size in bytes for uncompressed color `VkFormat`s eligible for direct
+/// `vkCmdCopyImage` format-reinterpretation aliases (`Vulkan 1.3` size-compatible copy).
+const fn vk_format_uncompressed_color_bpp(fmt: vk::Format) -> Option<u32> {
+    match fmt {
+        vk::Format::R8_UNORM
+        | vk::Format::R8_SNORM
+        | vk::Format::R8_UINT
+        | vk::Format::R8_SINT => Some(1),
+        vk::Format::R16_UNORM
+        | vk::Format::R16_SNORM
+        | vk::Format::R16_UINT
+        | vk::Format::R16_SINT
+        | vk::Format::R16_SFLOAT
+        | vk::Format::R8G8_UNORM
+        | vk::Format::R8G8_SNORM
+        | vk::Format::R8G8_UINT
+        | vk::Format::R8G8_SINT
+        | vk::Format::R5G6B5_UNORM_PACK16
+        | vk::Format::R5G5B5A1_UNORM_PACK16
+        | vk::Format::A1R5G5B5_UNORM_PACK16
+        | vk::Format::R4G4B4A4_UNORM_PACK16 => Some(2),
+        vk::Format::R32_UINT
+        | vk::Format::R32_SINT
+        | vk::Format::R32_SFLOAT
+        | vk::Format::R16G16_UNORM
+        | vk::Format::R16G16_SNORM
+        | vk::Format::R16G16_UINT
+        | vk::Format::R16G16_SINT
+        | vk::Format::R16G16_SFLOAT
+        | vk::Format::R8G8B8A8_UNORM
+        | vk::Format::R8G8B8A8_SNORM
+        | vk::Format::R8G8B8A8_UINT
+        | vk::Format::R8G8B8A8_SINT
+        | vk::Format::R8G8B8A8_SRGB
+        | vk::Format::B8G8R8A8_UNORM
+        | vk::Format::B8G8R8A8_SRGB
+        | vk::Format::A2B10G10R10_UNORM_PACK32
+        | vk::Format::A2B10G10R10_UINT_PACK32
+        | vk::Format::B10G11R11_UFLOAT_PACK32
+        | vk::Format::E5B9G9R9_UFLOAT_PACK32 => Some(4),
+        vk::Format::R32G32_UINT
+        | vk::Format::R32G32_SINT
+        | vk::Format::R32G32_SFLOAT
+        | vk::Format::R16G16B16A16_UNORM
+        | vk::Format::R16G16B16A16_SNORM
+        | vk::Format::R16G16B16A16_UINT
+        | vk::Format::R16G16B16A16_SINT
+        | vk::Format::R16G16B16A16_SFLOAT => Some(8),
+        vk::Format::R32G32B32A32_UINT
+        | vk::Format::R32G32B32A32_SINT
+        | vk::Format::R32G32B32A32_SFLOAT => Some(16),
+        _ => None,
+    }
+}
+
+fn can_direct_copy_image(
+    src: &ResidentSurfaceEntry,
+    dst_key: &ResidentSurfaceKey,
+    dst_fmt: vk::Format,
+) -> bool {
+    !src.key.is_depth_stencil
+        && !dst_key.is_depth_stencil
+        && !src.key.is_3d
+        && !dst_key.is_3d
+        && src.key.depth <= 1
+        && dst_key.depth <= 1
+        && src.key.sample_count == Maxwell3dSampleCount::S1
+        && dst_key.sample_count == Maxwell3dSampleCount::S1
+        && src.key.width == dst_key.width
+        && src.key.height == dst_key.height
+        && src.key.array_layers == dst_key.array_layers
+        && src.key.bpp_bytes == dst_key.bpp_bytes
+        && src.key.layout == dst_key.layout
+        && src.key.phys_ranges == dst_key.phys_ranges
+        && vk_format_uncompressed_color_bpp(src.base_format) == Some(src.key.bpp_bytes)
+        && vk_format_uncompressed_color_bpp(dst_fmt) == Some(dst_key.bpp_bytes)
+}
+
+fn group_origin_ranges(
+    pairs: &[(u64, Vec<(u64, u64)>)],
+    clip_to: &[(u64, u64)],
+) -> Vec<(u64, Vec<(u64, u64)>)> {
+    let mut grouped: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
+    for (oid, ranges) in pairs {
+        let hit = intersect_ranges(ranges, clip_to);
+        if hit.is_empty() {
+            continue;
+        }
+        if let Some((_, existing)) = grouped.iter_mut().find(|(id, _)| *id == *oid) {
+            existing.extend(hit);
+        } else {
+            grouped.push((*oid, hit));
+        }
+    }
+    for (_, ranges) in &mut grouped {
+        normalize_phys_ranges(ranges);
+    }
+    grouped
+}
 
 const SURFACE_BYTES_SPV: &[u8] = include_bytes!("../../shaders/surface_bytes.spv");
 const PUSH_BYTES: u32 = 52;
@@ -460,19 +573,6 @@ impl BytesRun {
 
 /// Where an image has its texels in the buffer, for the copies between the two: for each layer the
 /// color, or the depth and then the stencil.
-/// What the GPU profile calls a hand-over that read `sources` images and staged `staged` copies.
-fn profile_label(req: &HandOverReq, sources: usize, staged: usize) -> String {
-    let plan = &req.plan;
-    format!(
-        "HO bytes={} target={}x{} fill={} sources={sources} rest={} staged={staged}",
-        plan.buffer_bytes,
-        plan.target.key.width,
-        plan.target.key.height,
-        !req.skip_target_fill,
-        plan.rest.len(),
-    )
-}
-
 fn copies_of(part: &Part) -> Vec<vk::BufferImageCopy> {
     let key = &part.key;
     let mut copies = Vec::with_capacity(part.layers.len());
@@ -570,8 +670,223 @@ const ANY_STEP: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
 );
 
 impl Maxwell3dVkSession {
+    /// Decrements reference counts on original drawn images held by deferred leftover
+    /// `rest_image_id`, pushing any origins reaching zero references into `dead_origins`.
+    pub(super) fn release_deferred_rest(
+        &mut self,
+        rest_image_id: u64,
+        dead_origins: &mut Vec<ResidentSurfaceEntry>,
+    ) {
+        let Some(slices) = self.deferred_rests.remove(&rest_image_id) else {
+            return;
+        };
+        for (oid, _) in slices {
+            let became_dead = if let Some(slot) = self.deferred_origins.get_mut(&oid) {
+                slot.refcount = slot.refcount.saturating_sub(1);
+                slot.refcount == 0
+            } else {
+                false
+            };
+            if became_dead && let Some(slot) = self.deferred_origins.remove(&oid) {
+                self.deferred_origin_bytes = self
+                    .deferred_origin_bytes
+                    .saturating_sub(slot.entry.footprint_bytes);
+                dead_origins.push(slot.entry);
+            }
+        }
+    }
+
+    /// Materializes a deferred leftover surface into a real `VkImage` by unpacking its exact
+    /// physical byte slice from its backing `deferred_origins` via `surface_bytes.spv`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "allocates real leftover VkImage, runs clipped unpack from origins, and releases refs"
+    )]
+    pub(super) fn materialize_deferred_leftover(&mut self, key: &ResidentSurfaceKey) -> Res<()> {
+        let Some((image_id, base_format, supports_storage)) = self
+            .resident_surfaces
+            .get(key)
+            .filter(|e| e.deferred_leftover)
+            .map(|e| (e.image_id, e.base_format, e.supports_storage))
+        else {
+            return Ok(());
+        };
+        let slices = self
+            .deferred_rests
+            .remove(&image_id)
+            .ok_or(E::RecorderStateViolation("deferred_rest_missing"))?;
+        let mut clipped_keys: Vec<(ResidentSurfaceKey, &[(u64, u64)])> =
+            Vec::with_capacity(slices.len());
+        for (oid, ranges) in &slices {
+            let slot = self
+                .deferred_origins
+                .get(oid)
+                .ok_or(E::RecorderStateViolation("deferred_origin_missing"))?;
+            clipped_keys.push((slot.entry.key.clone(), ranges.as_slice()));
+        }
+        let clipped_refs: Vec<(&ResidentSurfaceKey, &[(u64, u64)])> = clipped_keys
+            .iter()
+            .map(|(k, r)| (k, *r))
+            .collect();
+        let plan = HandOver::plan_clipped(key, &clipped_refs)
+            .map_err(|_| E::RecorderStateViolation("deferred_materialize_plan_failed"))?;
+        let (image, memory, views) =
+            self.take_color_surface_image(key, base_format, supports_storage)?;
+        let mut transient = DrawTransient::empty();
+        let cb = self.acquire_batched_command_buffer()?;
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let dev = dev_handles(ctx)?.1.clone();
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+        let run = self.bytes_run(plan.buffer_bytes, &mut transient)?;
+        let mut src_images = Vec::with_capacity(slices.len());
+        for (oid, _) in &slices {
+            let slot = self
+                .deferred_origins
+                .get_mut(oid)
+                .ok_or(E::RecorderStateViolation("deferred_origin_missing"))?;
+            let to = Lay::TRANSFER_SRC_OPTIMAL;
+            let (src_img, aspects) = (slot.entry.image, slot.entry.aspects());
+            cmd_resident_surface_barrier(&dev, cb, src_img, aspects, slot.entry.current_layout, to);
+            slot.entry.current_layout = to;
+            src_images.push(SourceImage {
+                image: src_img,
+                layout: to,
+                format: slot.entry.base_format,
+            });
+        }
+        let record_res = run.record_inner(
+            &dev,
+            cb,
+            &plan,
+            None,
+            &src_images,
+            Conventions {
+                turing_gob_swap: false,
+                host_depth_is_24_bits: false,
+            },
+            true,
+        );
+        if let Err(err) = record_res {
+            self.pending_transient.merge_from(&mut transient);
+            // Put image into a temporary entry so it gets destroyed safely.
+            let dummy = ResidentSurfaceEntry {
+                handle: None,
+                key: key.clone(),
+                image,
+                memory,
+                base_format,
+                supports_storage,
+                current_layout: Lay::UNDEFINED,
+                views,
+                content: SurfaceContent::default(),
+                image_id: 0,
+                region_write_epoch: None,
+                page_stamps: Arc::from([]),
+                packing_meta: ResidentSurfacePackingMeta::Fermi2d {
+                    surface: viberden_gpu_core::maxwell::Fermi2dSurface {
+                        address: viberden_types::GpuVAddr::new(0),
+                        format: 0xE4,
+                        width: key.width,
+                        height: key.height,
+                        depth: 1,
+                        layer: 0,
+                        layout: viberden_gpu_core::maxwell::Fermi2dSurfaceLayout::Linear {
+                            pitch: key.width.saturating_mul(key.bpp_bytes),
+                        },
+                    },
+                    bpp_bytes: key.bpp_bytes,
+                },
+                footprint_bytes: 0,
+                last_used_seq: 0,
+                origin: SurfaceOrigin::Leftover,
+                deferred_leftover: false,
+            };
+            let _ = self.retire_resident_surfaces(vec![dummy]);
+            return Err(err);
+        }
+        if let Some(entry) = self.resident_surfaces.get_mut(key) {
+            entry.image = image;
+            entry.memory = memory;
+            entry.views = views;
+            entry.current_layout = Lay::UNDEFINED;
+            entry.deferred_leftover = false;
+        }
+        let copies = copies_of(&plan.target);
+        self.fill_hand_over_image(&dev, cb, run.buffer, key, &copies)?;
+        self.pending_transient.merge_from(&mut transient);
+        self.pending_ops = self.pending_ops.saturating_add(1);
+
+        let mut dead_origins = Vec::new();
+        for (oid, _) in slices {
+            let became_dead = if let Some(slot) = self.deferred_origins.get_mut(&oid) {
+                slot.refcount = slot.refcount.saturating_sub(1);
+                slot.refcount == 0
+            } else {
+                false
+            };
+            if became_dead && let Some(slot) = self.deferred_origins.remove(&oid) {
+                self.deferred_origin_bytes = self
+                    .deferred_origin_bytes
+                    .saturating_sub(slot.entry.footprint_bytes);
+                dead_origins.push(slot.entry);
+            }
+        }
+        if !dead_origins.is_empty() {
+            self.retire_resident_surfaces(dead_origins)?;
+        }
+        Ok(())
+    }
+
+    fn evict_excess_deferred_origins(&mut self) -> Res<()> {
+        while self.deferred_origins.len() > MAX_DEFERRED_ORIGINS
+            || self.deferred_origin_bytes > MAX_DEFERRED_ORIGIN_BYTES
+        {
+            let Some(oid) = self.deferred_origin_order.pop_front() else {
+                break;
+            };
+            if !self.deferred_origins.contains_key(&oid) {
+                continue;
+            }
+            let rest_ids: Vec<u64> = self
+                .deferred_rests
+                .iter()
+                .filter_map(|(&rest_id, slices)| {
+                    slices.iter().any(|(id, _)| *id == oid).then_some(rest_id)
+                })
+                .collect();
+            for rest_id in rest_ids {
+                if let Some(key) = self
+                    .resident_surfaces
+                    .find_by_image_id(rest_id)
+                    .map(|e| e.key.clone())
+                {
+                    self.materialize_deferred_leftover(&key)?;
+                }
+            }
+            if let Some(slot) = self.deferred_origins.remove(&oid) {
+                self.deferred_origin_bytes = self
+                    .deferred_origin_bytes
+                    .saturating_sub(slot.entry.footprint_bytes);
+                self.retire_resident_surfaces(vec![slot.entry])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Makes the new surface and those of the rest, with the bytes that the old ones held.
+    ///
+    /// Leftover (`plan.rest`) surfaces are created lazily without GPU copies or `VkImage`
+    /// allocations, referencing their original drawn images in `deferred_origins` until either
+    /// overwritten for free (`0 ms` GPU) or materialized on demand if actually read. Same-shape
+    /// color aliases (`fill=true, src=1, rest=0`) use direct `vkCmdCopyImage` instead of
+    /// round-tripping through `surface_bytes.spv`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates deferred leftover propagation, direct image copy, and clipped target fill"
+    )]
     pub(crate) fn resident_hand_over(&mut self, req: &HandOverReq) -> Res<()> {
+        self.hand_over_seq = self.hand_over_seq.saturating_add(1);
         let mut transient = DrawTransient::empty();
         // The table lets go of the old images first, so that making room cannot take one of them.
         let mut sources = Vec::with_capacity(req.plan.sources.len());
@@ -582,10 +897,358 @@ impl Maxwell3dVkSession {
             };
             sources.push(entry);
         }
-        let res = self.record_hand_over(req, &mut sources, &mut transient);
+
+        // Expand taken sources (real images and already-deferred leftovers) into flat origin slices.
+        let mut old_origin_refs: Vec<u64> = Vec::with_capacity(sources.len());
+        let mut source_origin_ranges: Vec<(u64, Vec<(u64, u64)>)> =
+            Vec::with_capacity(sources.len());
+        for src in sources {
+            if src.deferred_leftover {
+                let slices = self
+                    .deferred_rests
+                    .remove(&src.image_id)
+                    .ok_or(E::RecorderStateViolation("deferred_rest_missing"))?;
+                for (oid, ranges) in slices {
+                    old_origin_refs.push(oid);
+                    source_origin_ranges.push((oid, ranges));
+                }
+            } else {
+                let oid = src.image_id;
+                let rows = src.key.rows().to_vec();
+                let bytes = src.footprint_bytes;
+                let prev = self.deferred_origins.insert(
+                    oid,
+                    DeferredOriginSlot {
+                        entry: src,
+                        refcount: 1,
+                    },
+                );
+                if let Some(old_slot) = prev {
+                    self.deferred_origin_bytes = self
+                        .deferred_origin_bytes
+                        .saturating_sub(old_slot.entry.footprint_bytes);
+                    self.retire_resident_surfaces(vec![old_slot.entry])?;
+                }
+                self.deferred_origin_bytes = self.deferred_origin_bytes.saturating_add(bytes);
+                self.deferred_origin_order.push_back(oid);
+                old_origin_refs.push(oid);
+                source_origin_ranges.push((oid, rows));
+            }
+        }
+
+        // Allocate the target surface VkImage.
+        let mut protected = Vec::with_capacity(req.rest.len().saturating_add(1));
+        let target_key = &req.plan.target.key;
+        let target_handle = match req.format {
+            TargetFormat::Color(format) => self.ensure_resident_color_entry_with_id(
+                None,
+                target_key,
+                format,
+                req.packing.clone(),
+                false,
+                false,
+                &protected,
+                Some(req.image_id),
+                SurfaceOrigin::HandOver,
+            )?,
+            TargetFormat::Depth(format) => self.ensure_resident_zeta_entry_with_id(
+                None,
+                target_key,
+                format,
+                req.packing.clone(),
+                false,
+                false,
+                &protected,
+                Some(req.image_id),
+            )?,
+        };
+        protected.extend(target_handle);
+
+        let mut recorded_gpu_work = false;
+        if !req.skip_target_fill {
+            let target_rows = target_key.rows();
+            let target_slices = group_origin_ranges(&source_origin_ranges, &target_rows);
+            let target_format = self
+                .resident_surfaces
+                .get(target_key)
+                .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?
+                .base_format;
+            // Fast path: single size-compatible color image with identical layout and footprint.
+            let direct_oid = if req.from_memory.is_empty()
+                && let &[(oid, _)] = target_slices.as_slice()
+                && self
+                    .deferred_origins
+                    .get(&oid)
+                    .is_some_and(|s| can_direct_copy_image(&s.entry, target_key, target_format))
+            {
+                Some(oid)
+            } else {
+                None
+            };
+            if let Some(oid) = direct_oid {
+                let cb = self.acquire_batched_command_buffer()?;
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let dev = dev_handles(ctx)?.1.clone();
+                self.end_active_render_pass(&dev, cb);
+                self.flush_pending_cp_barriers_all(&dev, cb);
+                let prof_span = self.begin_operation_profile(cb)?;
+                let (src_img, src_aspects, src_old_layout) = {
+                    let slot = self
+                        .deferred_origins
+                        .get_mut(&oid)
+                        .ok_or(E::RecorderStateViolation("deferred_origin_missing"))?;
+                    let old = slot.entry.current_layout;
+                    slot.entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                    (slot.entry.image, slot.entry.aspects(), old)
+                };
+                cmd_resident_surface_barrier(
+                    &dev,
+                    cb,
+                    src_img,
+                    src_aspects,
+                    src_old_layout,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                );
+                let general = self.use_general_resident_layout;
+                let (dst_img, dst_aspects, dst_old_layout) = {
+                    let entry = self
+                        .resident_surfaces
+                        .get_mut(target_key)
+                        .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?;
+                    let old = entry.current_layout;
+                    entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
+                    (entry.image, entry.aspects(), old)
+                };
+                cmd_resident_surface_barrier(
+                    &dev,
+                    cb,
+                    dst_img,
+                    dst_aspects,
+                    dst_old_layout,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                );
+                let layers = target_key.array_layers.max(1);
+                let region = vk::ImageCopy::default()
+                    .src_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: layers,
+                    })
+                    .dst_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: layers,
+                    })
+                    .extent(vk::Extent3D {
+                        width: target_key.width.max(1),
+                        height: target_key.height.max(1),
+                        depth: 1,
+                    });
+                // SAFETY: Both color images have identical dimensions, layer count, and
+                // uncompressed texel byte size, and are in TRANSFER_SRC/TRANSFER_DST layouts.
+                unsafe {
+                    dev.cmd_copy_image(
+                        cb,
+                        src_img,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        dst_img,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        std::slice::from_ref(&region),
+                    );
+                }
+                if general {
+                    cmd_resident_surface_barrier(
+                        &dev,
+                        cb,
+                        dst_img,
+                        dst_aspects,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        Lay::GENERAL,
+                    );
+                    if let Some(entry) = self.resident_surfaces.get_mut(target_key) {
+                        entry.current_layout = Lay::GENERAL;
+                    }
+                }
+                if let Some((submit, span)) = prof_span {
+                    self.gpu_profiler.end(&dev, cb, span);
+                    let label = format!(
+                        "HO_COPY target={}x{} bpp={}",
+                        target_key.width, target_key.height, target_key.bpp_bytes
+                    );
+                    self.gpu_profiler.label(submit, span, label);
+                }
+                recorded_gpu_work = true;
+            } else {
+                let mut clipped_keys: Vec<(ResidentSurfaceKey, &[(u64, u64)])> =
+                    Vec::with_capacity(target_slices.len());
+                for (oid, ranges) in &target_slices {
+                    let slot = self
+                        .deferred_origins
+                        .get(oid)
+                        .ok_or(E::RecorderStateViolation("deferred_origin_missing"))?;
+                    clipped_keys.push((slot.entry.key.clone(), ranges.as_slice()));
+                }
+                let clipped_refs: Vec<(&ResidentSurfaceKey, &[(u64, u64)])> =
+                    clipped_keys.iter().map(|(k, r)| (k, *r)).collect();
+                let plan = HandOver::plan_clipped(target_key, &clipped_refs)
+                    .map_err(|_| E::RecorderStateViolation("hand_over_clipped_plan_failed"))?;
+                let cb = self.acquire_batched_command_buffer()?;
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let dev = dev_handles(ctx)?.1.clone();
+                self.end_active_render_pass(&dev, cb);
+                self.flush_pending_cp_barriers_all(&dev, cb);
+                let prof_span = self.begin_operation_profile(cb)?;
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let from_memory = if req.from_memory.is_empty() {
+                    None
+                } else {
+                    let len = u64::try_from(req.from_memory.len())
+                        .map_err(|_| E::RecorderStateViolation("hand_over_upload_size_mismatch"))?;
+                    let host = Mpf::HOST_VISIBLE | Mpf::HOST_COHERENT;
+                    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+                    let buffer = VkBufferEntry::create(ctx, len, usage, host, false)?;
+                    let written = buffer.write_host(ctx, &req.from_memory);
+                    let handle = buffer.buffer;
+                    transient.owned_buffers.push(buffer);
+                    written?;
+                    Some(handle)
+                };
+                let run = self.bytes_run(plan.buffer_bytes, &mut transient)?;
+                let mut images = Vec::with_capacity(target_slices.len());
+                for (oid, _) in &target_slices {
+                    let slot = self
+                        .deferred_origins
+                        .get_mut(oid)
+                        .ok_or(E::RecorderStateViolation("deferred_origin_missing"))?;
+                    let to = Lay::TRANSFER_SRC_OPTIMAL;
+                    let (image, aspects) = (slot.entry.image, slot.entry.aspects());
+                    cmd_resident_surface_barrier(
+                        &dev,
+                        cb,
+                        image,
+                        aspects,
+                        slot.entry.current_layout,
+                        to,
+                    );
+                    slot.entry.current_layout = to;
+                    images.push(SourceImage {
+                        image,
+                        layout: to,
+                        format: slot.entry.base_format,
+                    });
+                }
+                run.record_inner(
+                    &dev,
+                    cb,
+                    &plan,
+                    from_memory,
+                    &images,
+                    Conventions {
+                        turing_gob_swap: req.turing_gob_swap,
+                        host_depth_is_24_bits: target_format == vk::Format::D24_UNORM_S8_UINT,
+                    },
+                    true,
+                )?;
+                let copies = copies_of(&plan.target);
+                self.fill_hand_over_image(&dev, cb, run.buffer, target_key, &copies)?;
+                if let Some((submit, span)) = prof_span {
+                    self.gpu_profiler.end(&dev, cb, span);
+                    let label = format!(
+                        "HO bytes={} target={}x{} fill=true sources={} rest=0 staged=0",
+                        plan.buffer_bytes,
+                        target_key.width,
+                        target_key.height,
+                        images.len(),
+                    );
+                    self.gpu_profiler.label(submit, span, label);
+                }
+                recorded_gpu_work = true;
+            }
+        }
+
+        // Insert deferred leftovers (zero GPU work, zero VkImage allocation until actually read).
+        let mut eager_rest_keys: Vec<ResidentSurfaceKey> = Vec::new();
+        for (rest_key, (rest_packing, rest_id)) in req.plan.rest.iter().zip(&req.rest) {
+            let rest_rows = rest_key.rows();
+            let rest_slices = group_origin_ranges(&source_origin_ranges, &rest_rows);
+            let overlap_retired = self.resident_surfaces.remove_clean_overlapping(rest_key);
+            if !overlap_retired.is_empty() {
+                self.perf
+                    .wk_overlap_evicts
+                    .fetch_add(overlap_retired.len() as u64, Ordering::Relaxed);
+                self.retire_resident_surfaces(overlap_retired)?;
+            }
+            let supports_storage = self.surface_supports_storage(rest_key.canonical_format)?;
+            let entry = ResidentSurfaceEntry {
+                handle: None,
+                key: rest_key.clone(),
+                image: vk::Image::null(),
+                memory: vk::DeviceMemory::null(),
+                base_format: rest_key.canonical_format,
+                supports_storage,
+                current_layout: Lay::UNDEFINED,
+                views: FxHashMap::default(),
+                content: SurfaceContent::default(),
+                image_id: *rest_id,
+                region_write_epoch: None,
+                page_stamps: Arc::from([]),
+                packing_meta: rest_packing.clone(),
+                footprint_bytes: super::surface_bytes(rest_key),
+                last_used_seq: 0,
+                origin: SurfaceOrigin::Leftover,
+                deferred_leftover: true,
+            };
+            let (new_handle, retired) = self
+                .resident_surfaces
+                .insert_or_replace_with_handles(entry, &protected);
+            if !retired.is_empty() {
+                self.retire_resident_surfaces(retired)?;
+            }
+            protected.extend(new_handle);
+            for (oid, _) in &rest_slices {
+                if let Some(slot) = self.deferred_origins.get_mut(oid) {
+                    slot.refcount = slot.refcount.saturating_add(1);
+                }
+            }
+            self.deferred_rests.insert(*rest_id, rest_slices);
+            if self.hand_over_created_batch.len() >= 512 {
+                self.hand_over_created_batch.clear();
+            }
+            self.hand_over_created_batch
+                .insert(*rest_id, self.resident_batch_flushes);
+            if should_stage_ready_rest_copy(
+                &self.hand_over_rest_history,
+                self.hand_over_seq,
+                rest_key,
+            )
+            .is_some()
+            {
+                eager_rest_keys.push(rest_key.clone());
+            }
+        }
+
+        // Release references held by the taken source surfaces; retire origins no longer referenced.
+        let mut dead_origins = Vec::new();
+        for oid in old_origin_refs {
+            let became_dead = if let Some(slot) = self.deferred_origins.get_mut(&oid) {
+                slot.refcount = slot.refcount.saturating_sub(1);
+                slot.refcount == 0
+            } else {
+                false
+            };
+            if became_dead && let Some(slot) = self.deferred_origins.remove(&oid) {
+                self.deferred_origin_bytes = self
+                    .deferred_origin_bytes
+                    .saturating_sub(slot.entry.footprint_bytes);
+                dead_origins.push(slot.entry);
+            }
+        }
         self.pending_transient.merge_from(&mut transient);
-        self.retire_resident_surfaces(sources)?;
-        let staged_rest = res?;
+        if !dead_origins.is_empty() {
+            self.retire_resident_surfaces(dead_origins)?;
+        }
 
         let made = std::iter::once((&req.plan.target.key, req.image_id))
             .chain(req.plan.rest.iter().zip(req.rest.iter().map(|&(_, id)| id)));
@@ -595,66 +1258,18 @@ impl Maxwell3dVkSession {
                 .and_then(|handle| self.resident_surfaces.note_drawn(handle))
                 .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?;
         }
-        for (rest_id, byte_len, staging) in staged_rest {
-            if let Some(entry) = self.resident_surfaces.find_by_image_id(rest_id) {
-                let copy = ReadyRestCopy {
-                    producer_gen: entry.content.producer_gen(),
-                    byte_len,
-                    staging,
-                    fence: None,
-                };
-                if let Some(old) = self.ready_rest_copies.insert(rest_id, copy) {
-                    self.pending_transient.owned_buffers.push(old.staging);
-                }
-                self.perf.rest_copy_staged.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.pending_transient.owned_buffers.push(staging);
+
+        for rest_key in eager_rest_keys {
+            self.materialize_deferred_leftover(&rest_key)?;
+        }
+        self.evict_excess_deferred_origins()?;
+
+        if recorded_gpu_work {
+            let can_defer = self.can_defer_current_op(false, false, vk::DescriptorPool::null());
+            self.pending_ops = self.pending_ops.saturating_add(1);
+            if !can_defer {
+                self.submit_pending_batch_async()?;
             }
-        }
-
-        let can_defer = self.can_defer_current_op(false, false, vk::DescriptorPool::null());
-        self.pending_ops = self.pending_ops.saturating_add(1);
-        if !can_defer {
-            self.submit_pending_batch_async()?;
-        }
-        Ok(())
-    }
-
-    fn make_hand_over_images(&mut self, req: &HandOverReq) -> Res<()> {
-        let mut protected = Vec::with_capacity(req.rest.len().saturating_add(1));
-        let target = &req.plan.target.key;
-        let id = Some(req.image_id);
-        let packing = req.packing.clone();
-        let handle = match req.format {
-            TargetFormat::Color(format) => self.ensure_resident_color_entry_with_id(
-                None,
-                target,
-                format,
-                packing,
-                false,
-                false,
-                &protected,
-                id,
-                crate::resident_surfaces::SurfaceOrigin::HandOver,
-            )?,
-            TargetFormat::Depth(format) => self.ensure_resident_zeta_entry_with_id(
-                None, target, format, packing, false, false, &protected, id,
-            )?,
-        };
-        protected.extend(handle);
-        for (key, (packing, id)) in req.plan.rest.iter().zip(&req.rest) {
-            let handle = self.ensure_resident_color_entry_with_id(
-                None,
-                key,
-                key.canonical_format,
-                packing.clone(),
-                false,
-                false,
-                &protected,
-                Some(*id),
-                crate::resident_surfaces::SurfaceOrigin::Leftover,
-            )?;
-            protected.extend(handle);
         }
         Ok(())
     }
@@ -674,164 +1289,6 @@ impl Maxwell3dVkSession {
             pipe_layout: pass.pipe_layout,
             pipeline: pass.pipeline,
         })
-    }
-
-    fn record_hand_over(
-        &mut self,
-        req: &HandOverReq,
-        sources: &mut [ResidentSurfaceEntry],
-        transient: &mut DrawTransient,
-    ) -> Res<Vec<(u64, usize, VkBufferEntry)>> {
-        let plan = &req.plan;
-        self.hand_over_seq = self.hand_over_seq.saturating_add(1);
-        self.make_hand_over_images(req)?;
-        if req.skip_target_fill && plan.rest.is_empty() {
-            return Ok(Vec::new());
-        }
-        let cb = self.acquire_batched_command_buffer()?;
-        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let dev = dev_handles(ctx)?.1.clone();
-        self.end_active_render_pass(&dev, cb);
-        self.flush_pending_cp_barriers_all(&dev, cb);
-
-        let prof_span = self.begin_operation_profile(cb)?;
-        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let from_memory = if req.from_memory.is_empty() {
-            None
-        } else {
-            let len = u64::try_from(req.from_memory.len())
-                .map_err(|_| E::RecorderStateViolation("hand_over_upload_size_mismatch"))?;
-            let host = Mpf::HOST_VISIBLE | Mpf::HOST_COHERENT;
-            let usage = vk::BufferUsageFlags::TRANSFER_SRC;
-            let buffer = VkBufferEntry::create(ctx, len, usage, host, false)?;
-            let written = buffer.write_host(ctx, &req.from_memory);
-            let handle = buffer.buffer;
-            transient.owned_buffers.push(buffer);
-            written?;
-            Some(handle)
-        };
-        let run = self.bytes_run(plan.buffer_bytes, transient)?;
-        let mut images = Vec::with_capacity(sources.len());
-        for entry in sources {
-            let to = Lay::TRANSFER_SRC_OPTIMAL;
-            let (image, aspects) = (entry.image, entry.aspects());
-            cmd_resident_surface_barrier(&dev, cb, image, aspects, entry.current_layout, to);
-            entry.current_layout = to;
-            images.push(SourceImage {
-                image,
-                layout: to,
-                format: entry.base_format,
-            });
-        }
-        let target_format = self
-            .resident_surfaces
-            .get(&plan.target.key)
-            .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?
-            .base_format;
-        run.record_inner(
-            &dev,
-            cb,
-            plan,
-            from_memory,
-            &images,
-            Conventions {
-                turing_gob_swap: req.turing_gob_swap,
-                host_depth_is_24_bits: target_format == vk::Format::D24_UNORM_S8_UINT,
-            },
-            !req.skip_target_fill,
-        )?;
-
-        let target = (!req.skip_target_fill)
-            .then(|| (&plan.target.key, copies_of(&plan.target)))
-            .into_iter();
-        let rest = plan.rest.iter().map(|key| {
-            let start = key.phys_ranges.first().map_or(0, |&(start, _)| start);
-            let copy = vk::BufferImageCopy::default()
-                .buffer_offset(plan.at(start))
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D {
-                    width: key.width,
-                    height: key.height,
-                    depth: 1,
-                });
-            (key, vec![copy])
-        });
-        for (key, copies) in target.chain(rest) {
-            self.fill_hand_over_image(&dev, cb, run.buffer, key, &copies)?;
-        }
-        let mut staged_rest: Vec<(u64, usize, VkBufferEntry)> = Vec::new();
-        for (key, &(_, rest_id)) in plan.rest.iter().zip(&req.rest) {
-            if self.hand_over_created_batch.len() >= 512 {
-                self.hand_over_created_batch.clear();
-            }
-            self.hand_over_created_batch
-                .insert(rest_id, self.resident_batch_flushes);
-            let Some((first_phys, first_len)) =
-                should_stage_ready_rest_copy(&self.hand_over_rest_history, self.hand_over_seq, key)
-            else {
-                continue;
-            };
-            let Ok(byte_len) = usize::try_from(first_len) else {
-                continue;
-            };
-            let Some(ctx) = self.context.as_ref() else {
-                transient
-                    .owned_buffers
-                    .extend(staged_rest.into_iter().map(|(_, _, b)| b));
-                return Err(finished_err());
-            };
-            let pool_idx = self
-                .ready_rest_staging_pool
-                .iter()
-                .position(|b| b.size_bytes >= first_len);
-            let staging = if let Some(idx) = pool_idx {
-                self.ready_rest_staging_pool.swap_remove(idx)
-            } else {
-                match VkBufferEntry::create_readback(
-                    ctx,
-                    first_len.next_power_of_two().max(4096),
-                    vk::BufferUsageFlags::TRANSFER_DST,
-                ) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                }
-            };
-            let region = vk::BufferCopy {
-                src_offset: plan.at(first_phys),
-                dst_offset: 0,
-                size: first_len,
-            };
-            // SAFETY: `run.buffer` holds unpacked guest bytes for `first_phys..first_phys+first_len`
-            // (synchronized to `COPY_READ` at end of `record_inner`), `staging` is `TRANSFER_DST`
-            // with capacity `>= first_len`, and `cb` is recording outside a render pass.
-            unsafe {
-                dev.cmd_copy_buffer(cb, run.buffer, staging.buffer, &[region]);
-            }
-            let host_bar = make_readback_host_barrier(staging.buffer, first_len);
-            // SAFETY: Makes the preceding `cmd_copy_buffer` transfer write visible to host reads.
-            unsafe {
-                dev.cmd_pipeline_barrier(
-                    cb,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[host_bar],
-                    &[],
-                );
-            }
-            staged_rest.push((rest_id, byte_len, staging));
-        }
-        if let Some((submit, span)) = prof_span {
-            self.gpu_profiler.end(&dev, cb, span);
-            let label = profile_label(req, images.len(), staged_rest.len());
-            self.gpu_profiler.label(submit, span, label);
-        }
-        Ok(staged_rest)
     }
 
     fn fill_hand_over_image(

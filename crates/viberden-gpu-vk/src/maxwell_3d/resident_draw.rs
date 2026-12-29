@@ -75,6 +75,7 @@ pub(super) struct ActiveRenderPassKey {
 #[derive(Default)]
 pub(super) struct ResidentDrawScratch {
     transient_bound_keys: Vec<(u8, u32)>,
+    non_persistent_bound_keys: Vec<(u8, u32)>,
     protected_handles: Vec<ImageHandle>,
     rt_handles: Vec<Option<ImageHandle>>,
     rt_upload_bufs: Vec<Option<(ImageHandle, vk::Buffer, u32, u32)>>,
@@ -101,6 +102,7 @@ pub(super) struct ResidentDrawScratch {
 impl ResidentDrawScratch {
     fn clear(&mut self) {
         self.transient_bound_keys.clear();
+        self.non_persistent_bound_keys.clear();
         self.protected_handles.clear();
         self.rt_handles.clear();
         self.rt_upload_bufs.clear();
@@ -211,6 +213,7 @@ impl Maxwell3dVkSession {
             let _ = self.flush_pending_batch();
             self.uniform_keep_cache.clear();
             self.desc_set_cache.clear();
+            self.retire_persistent_desc_pool();
             self.retire(std::mem::replace(&mut transient, DrawTransient::empty()));
             self.batch_retained_pipelines.clear();
             let t_ret = self.perf.start_timer();
@@ -285,6 +288,11 @@ impl Maxwell3dVkSession {
             true,
             tex_uploads_out,
         )?;
+        if !scratch.transient_bound_keys.is_empty() {
+            scratch
+                .non_persistent_bound_keys
+                .extend_from_slice(&scratch.transient_bound_keys);
+        }
         // Like buffer uploads, the texels live in the arena of this batch: binding the heap below may
         // submit it, and the copies have to go with it.
         if !tex_uploads_out.is_empty() {
@@ -500,12 +508,20 @@ impl Maxwell3dVkSession {
                     aspect,
                     swizzle,
                 } => {
-                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                    let (_, dev) = dev_handles(ctx)?;
                     let resolved_h = (*handle)
                         .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
                         .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
                         .ok_or_else(finished_err)?;
+                    if !self.deferred_rests.is_empty()
+                        && self
+                            .resident_surfaces
+                            .get_by_handle(resolved_h)
+                            .is_some_and(|e| e.deferred_leftover)
+                    {
+                        self.materialize_deferred_leftover(surface_key)?;
+                    }
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let (_, dev) = dev_handles(ctx)?;
                     let entry = self
                         .resident_surfaces
                         .get_mut_by_handle(resolved_h)
@@ -554,6 +570,14 @@ impl Maxwell3dVkSession {
                         .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
                         .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
                         .ok_or_else(finished_err)?;
+                    if !self.deferred_rests.is_empty()
+                        && self
+                            .resident_surfaces
+                            .get_by_handle(resolved_h)
+                            .is_some_and(|e| e.deferred_leftover)
+                    {
+                        self.materialize_deferred_leftover(surface_key)?;
+                    }
                     let (shape, aspect_all, src_image_id, src_producer_gen) = {
                         let entry = self
                             .resident_surfaces
@@ -585,6 +609,16 @@ impl Maxwell3dVkSession {
                     if there == Some(false)
                         && let Some(old) = self.feedback_copy_cache.remove(&cache_key)
                     {
+                        if !self.persistent_desc_cache.is_empty() {
+                            let _ = self.persistent_desc_cache.invalidate_handles(
+                                old.fb.views.values().map(|&v| vk::Handle::as_raw(v)),
+                            );
+                        }
+                        if !self.desc_set_cache.is_empty() {
+                            let _ = self.desc_set_cache.invalidate_handles(
+                                old.fb.views.values().map(|&v| vk::Handle::as_raw(v)),
+                            );
+                        }
                         transient.pooled_feedback_images.push(old.fb);
                     }
                     if there != Some(true) {
@@ -597,6 +631,22 @@ impl Maxwell3dVkSession {
                         let heap = self.bindless_heap.as_ref();
                         let in_heap = |kept: &CachedFeedbackImage| is_in_heap(heap, &kept.fb);
                         let evicted = self.feedback_copy_cache.insert(cache_key, copy, in_heap);
+                        if !evicted.is_empty() {
+                            if !self.persistent_desc_cache.is_empty() {
+                                let _ = self.persistent_desc_cache.invalidate_handles(
+                                    evicted.iter().flat_map(|old| {
+                                        old.fb.views.values().map(|&v| vk::Handle::as_raw(v))
+                                    }),
+                                );
+                            }
+                            if !self.desc_set_cache.is_empty() {
+                                let _ = self.desc_set_cache.invalidate_handles(
+                                    evicted.iter().flat_map(|old| {
+                                        old.fb.views.values().map(|&v| vk::Handle::as_raw(v))
+                                    }),
+                                );
+                            }
+                        }
                         (transient.pooled_feedback_images)
                             .extend(evicted.into_iter().map(|old| old.fb));
                         self.note_kept_copies();
@@ -867,10 +917,12 @@ impl Maxwell3dVkSession {
         let texels = (req.normal_textures.iter()).filter_map(|(.., upload, _)| upload.texel_window);
         (scratch.read_buffers).extend(texels.map(|window| window.content_id));
         let desc_set = if let Some(ref p) = pipe {
+            let ubo_ring_safe_end = self.ensure_ubo_ring_headroom(1024 * 1024)?;
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
             let ubo_offset_align = self.device_limits.effective_ubo_offset_align();
             let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
             let reusable_pool = self.reusable_desc_pool;
+            let persistent_pool = self.persistent_desc_pool;
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
             let arena = &mut self.upload_arena;
@@ -935,6 +987,15 @@ impl Maxwell3dVkSession {
             self.perf
                 .wk_vb_bytes
                 .fetch_add(vb_ib_bytes, Ordering::Relaxed);
+            let set0_uses_transient_tex = !scratch.non_persistent_bound_keys.is_empty()
+                && p.tex2d_bindings.iter().any(|spec| {
+                    scratch
+                        .non_persistent_bound_keys
+                        .contains(&(spec.stage.as_u8(), spec.slot))
+                });
+            let allow_persistent_desc =
+                (p.storage_image_bindings.is_empty() || resident_storage_views.is_empty())
+                    && !set0_uses_transient_tex;
             let ps = prepare_descriptors(
                 ctx,
                 dev,
@@ -950,20 +1011,39 @@ impl Maxwell3dVkSession {
                 ubo_offset_align,
                 min_ssbo_align,
                 arena,
+                Some((&mut self.ubo_ring, ubo_ring_safe_end)),
                 reusable_pool,
+                persistent_pool,
+                allow_persistent_desc,
                 transient,
                 &mut self.resident_ssbos,
                 Some(&mut self.uniform_keep_cache),
                 Some(&mut self.desc_set_cache),
+                Some(&mut self.persistent_desc_cache),
                 Some(&self.perf),
                 Some(&mut scratch.ubo_gpu_copies),
             )?;
+            if ps.as_ref().is_some_and(|p| p.allocated_from_reusable) {
+                self.reusable_desc_pool_allocs = self.reusable_desc_pool_allocs.saturating_add(1);
+            }
+            let retire_persistent_now = if ps.as_ref().is_some_and(|p| p.allocated_from_persistent)
+            {
+                self.persistent_desc_pool_allocs =
+                    self.persistent_desc_pool_allocs.saturating_add(1);
+                self.persistent_desc_pool_allocs
+                    >= super::batch::MAX_PERSISTENT_DESC_POOL_ALLOCS_BEFORE_ROTATE
+            } else {
+                false
+            };
             self.resident_ssbos.clear_resident_ubos();
             if !req.xfb_buffers.is_empty() {
                 if !self.device_limits.transform_feedback {
                     return Err(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"));
                 }
                 transient.xfb = prepare_xfb(ctx, req.xfb_buffers, &mut self.resident_ssbos)?;
+            }
+            if retire_persistent_now {
+                self.retire_persistent_desc_pool();
             }
             ps
         } else {
@@ -981,8 +1061,16 @@ impl Maxwell3dVkSession {
             (
                 dev.clone(),
                 h.depth_bias_control.clone(),
-                h.transform_feedback.clone(),
-                h.mesh_shader.clone(),
+                if !req.xfb_buffers.is_empty() {
+                    h.transform_feedback.clone()
+                } else {
+                    None
+                },
+                if matches!(req.kind, super::DrawKind::Arrays { .. }) {
+                    h.mesh_shader.clone()
+                } else {
+                    None
+                },
             )
         };
         self.flush_pending_cp_barriers_all(&dev, cb);
@@ -1813,6 +1901,29 @@ impl Maxwell3dVkSession {
                         self.bound_heap_set = want;
                     }
                 }
+                // Coalesce contiguous dirty vertex-buffer bindings into batched
+                // `vkCmdBindVertexBuffers2` calls (typically 1 call per draw instead of 1 per VB).
+                let mut run_first: u32 = 0;
+                let mut run_len: usize = 0;
+                let mut run_bufs = [vk::Buffer::null(); 16];
+                let mut run_offs = [0u64; 16];
+                let mut run_sizes = [0u64; 16];
+                let flush_vb_run = |first: u32,
+                                    len: usize,
+                                    bufs: &[vk::Buffer; 16],
+                                    offs: &[u64; 16],
+                                    sizes: &[u64; 16]| {
+                    if len > 0
+                        && let (Some(b), Some(o), Some(s)) =
+                            (bufs.get(..len), offs.get(..len), sizes.get(..len))
+                    {
+                        // SAFETY: Every buffer in `b` belongs to `dev` and covers `s[i]` bytes
+                        // at `o[i]` for binding `first + i`.
+                        unsafe {
+                            dev.cmd_bind_vertex_buffers2(cb, first, b, o, Some(s), None);
+                        }
+                    }
+                };
                 for &(binding, buf, offset, size_bytes) in &scratch.vbs {
                     let b_idx = usize::try_from(binding).unwrap_or(usize::MAX);
                     if let Some(bound) = self.bound_vbs.get_mut(b_idx) {
@@ -1822,18 +1933,28 @@ impl Maxwell3dVkSession {
                         }
                         *bound = want_vb;
                     }
-                    // SAFETY: `buf` belongs to `dev` and covers `size_bytes` at `offset` for `binding`.
-                    unsafe {
-                        dev.cmd_bind_vertex_buffers2(
-                            cb,
-                            binding,
-                            &[buf],
-                            &[offset],
-                            Some(&[size_bytes]),
-                            None,
-                        );
+                    if run_len > 0
+                        && (binding != run_first.saturating_add(u32::try_from(run_len).unwrap_or(u32::MAX))
+                            || run_len >= 16)
+                    {
+                        flush_vb_run(run_first, run_len, &run_bufs, &run_offs, &run_sizes);
+                        run_len = 0;
+                    }
+                    if run_len == 0 {
+                        run_first = binding;
+                    }
+                    if let (Some(sb), Some(so), Some(ss)) = (
+                        run_bufs.get_mut(run_len),
+                        run_offs.get_mut(run_len),
+                        run_sizes.get_mut(run_len),
+                    ) {
+                        *sb = buf;
+                        *so = offset;
+                        *ss = size_bytes;
+                        run_len = run_len.saturating_add(1);
                     }
                 }
+                flush_vb_run(run_first, run_len, &run_bufs, &run_offs, &run_sizes);
                 self.count_zpass_of_next_draw(&dev, cb)?;
                 if let Some(ref xfb) = transient.xfb {
                     let tfb = tfb_dev

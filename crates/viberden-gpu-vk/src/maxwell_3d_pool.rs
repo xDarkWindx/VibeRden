@@ -21,7 +21,7 @@ use crate::context_probe::vk_err;
 use crate::maxwell_3d::{
     AsyncPipelineCompileMode, CompilePipelineInputs, Maxwell3dDeviceLimits, Maxwell3dPipelineKey,
     Maxwell3dTopology, Maxwell3dVertexLayout, Maxwell3dVkPipeline, PipelineCompileRequest,
-    compile_maxwell_pipeline_unlocked, compute_pipeline_key_with_depth_policy,
+    PipelineLayoutCache, compile_maxwell_pipeline_unlocked, compute_pipeline_key_with_depth_policy,
     compute_pipeline_key_with_depth_policy_and_digests,
 };
 use crate::maxwell_3d_state::{
@@ -310,6 +310,7 @@ struct PoolShared {
     max_queue_depth: usize,
     max_compiled_pipelines: usize,
     cache: Mutex<CacheState>,
+    layouts: Mutex<PipelineLayoutCache>,
     queue: Mutex<QueueState>,
     queue_cv: Condvar,
     cache_hits: AtomicU64,
@@ -388,6 +389,7 @@ impl PoolShared {
             let compiled = compile_maxwell_pipeline_unlocked(
                 &self.dev,
                 self.vk_pipeline_cache,
+                &self.layouts,
                 &CompilePipelineInputs {
                     vs_bytecode: &job.req.vs_bytecode,
                     tcs_bytecode: None,
@@ -453,6 +455,7 @@ impl PipelineCompilePool {
             max_queue_depth,
             max_compiled_pipelines,
             cache: Mutex::new(CacheState::new()),
+            layouts: Mutex::new(PipelineLayoutCache::default()),
             queue: Mutex::new(QueueState {
                 jobs: VecDeque::new(),
                 shutdown: false,
@@ -755,6 +758,7 @@ impl PipelineCompilePool {
                 let compiled = compile_maxwell_pipeline_unlocked(
                     &self.shared.dev,
                     self.shared.vk_pipeline_cache,
+                    &self.shared.layouts,
                     &CompilePipelineInputs {
                         vs_bytecode,
                         tcs_bytecode: ctrl_bytecode,
@@ -838,6 +842,11 @@ impl PipelineCompilePool {
         for pipe in ready {
             pipe.destroy(dev);
         }
+        self.shared
+            .layouts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .destroy(dev);
     }
 }
 

@@ -24,10 +24,6 @@ const BUCKET_COUNT: usize = BUCKET_WORDS * 64;
 const MAX_BUCKET_PAGES_PER_ENTRY: u64 = 64;
 /// Minimum arena length before mid-stream compaction drains consumed prefix bytes.
 const MIN_COMPACT_ARENA_BYTES: usize = 1_048_576;
-/// Stack-buffered pre-write byte limit in `record_batch_before_write`.
-const STACK_UNDO_BYTES: usize = 4096;
-/// Stack-buffered entry limit in `record_batch_before_write`.
-const STACK_UNDO_ENTRIES: usize = 64;
 
 #[inline]
 const fn page_bucket(pg: u64) -> usize {
@@ -132,6 +128,14 @@ struct UndoJournalInner {
     max_entries: usize,
     max_bytes: usize,
     disconnected: bool,
+}
+
+/// Reusable caller-owned scratch for [`UndoJournal::record_batch_before_write_with_scratch`]
+/// avoiding both 5.5 KiB per-call stack zero-fills and per-call heap allocations.
+#[derive(Debug, Default)]
+pub struct UndoWriteScratch {
+    bytes: Vec<u8>,
+    meta: Vec<(u64, usize, usize)>,
 }
 
 /// Snapshot of [`UndoJournal`] diagnostic counters.
@@ -312,14 +316,40 @@ impl UndoJournal {
         clippy::type_complexity,
         reason = "spelled out where it is used, and nowhere else"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one sequence of steps over the same state, in the order that they happen"
-    )]
     pub fn record_batch_before_write(
         &self,
         op_seq: u64,
         writes: &[(u64, usize)],
+        read_prev: impl FnMut(u64, &mut [u8]) -> Result<(), GpuExecError>,
+        before_wait: impl FnMut(),
+        after_wait: impl FnMut(),
+    ) -> Result<(), GpuExecError> {
+        let mut scratch = UndoWriteScratch::default();
+        self.record_batch_before_write_with_scratch(
+            op_seq,
+            writes,
+            &mut scratch,
+            read_prev,
+            before_wait,
+            after_wait,
+        )
+    }
+
+    /// Like [`Self::record_batch_before_write`], reusing caller-owned `scratch` to avoid both
+    /// 5.5 KiB per-call stack zero-fills and per-call heap allocations on hot `InlineCbufBatch`es.
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
+    pub fn record_batch_before_write_with_scratch(
+        &self,
+        op_seq: u64,
+        writes: &[(u64, usize)],
+        scratch: &mut UndoWriteScratch,
         mut read_prev: impl FnMut(u64, &mut [u8]) -> Result<(), GpuExecError>,
         mut before_wait: impl FnMut(),
         mut after_wait: impl FnMut(),
@@ -336,19 +366,16 @@ impl UndoJournal {
             return Ok(());
         }
 
-        if self.disconnected_atomic.load(Ordering::Acquire) {
+        if self.disconnected_atomic.load(Ordering::Relaxed) {
             return Err(GpuExecError::InvalidSurface("undo_journal_disconnected"));
         }
         // Fast path: skip the pre-check mutex lock when atomic watermarks show room.
-        let fast_fits = self.active_count.load(Ordering::Acquire) == 0
-            || (self
-                .active_count
-                .load(Ordering::Acquire)
-                .saturating_add(needed_entries)
-                <= self.max_entries
+        let active = self.active_count.load(Ordering::Relaxed);
+        let fast_fits = active == 0
+            || (active.saturating_add(needed_entries) <= self.max_entries
                 && self
                     .live_bytes_atomic
-                    .load(Ordering::Acquire)
+                    .load(Ordering::Relaxed)
                     .saturating_add(needed_bytes)
                     <= self.max_bytes);
         let mut waited_once = false;
@@ -382,60 +409,34 @@ impl UndoJournal {
             waited_once = true;
         }
 
-        // Read previous bytes outside the journal mutex so slow memory reads never stall
-        // `ImageStage` or early landings. Use stack buffers for small writes (`<= 4 KiB`, `<= 64`).
-        let use_stack = needed_bytes <= STACK_UNDO_BYTES && needed_entries <= STACK_UNDO_ENTRIES;
-        let mut stack_scratch = [0_u8; STACK_UNDO_BYTES];
-        let mut stack_meta = [(0_u64, 0_usize, 0_usize); STACK_UNDO_ENTRIES];
-        let mut heap_scratch = Vec::new();
-        let mut heap_meta: Vec<(u64, usize, usize)> = Vec::new();
-        if !use_stack {
-            heap_scratch.reserve(needed_bytes);
-            heap_meta.reserve(needed_entries);
-        }
+        // Read previous bytes outside the journal mutex into reusable caller scratch so slow
+        // memory reads never stall `ImageStage` or early landings and hot inline writes avoid
+        // 5.5 KiB stack zero-fills and heap allocations.
         let read_into_scratch =
             |read_prev: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), GpuExecError>,
-             stack_scratch: &mut [u8; STACK_UNDO_BYTES],
-             stack_meta: &mut [(u64, usize, usize); STACK_UNDO_ENTRIES],
-             heap_scratch: &mut Vec<u8>,
-             heap_meta: &mut Vec<(u64, usize, usize)>|
-             -> Result<(usize, usize), GpuExecError> {
-                heap_scratch.clear();
-                heap_meta.clear();
-                let mut s_byte_off = 0_usize;
-                let mut s_meta_len = 0_usize;
+             scratch: &mut UndoWriteScratch|
+             -> Result<(), GpuExecError> {
+                scratch.bytes.clear();
+                scratch.bytes.resize(needed_bytes, 0);
+                scratch.meta.clear();
+                if scratch.meta.capacity() < needed_entries {
+                    scratch.meta.reserve(needed_entries);
+                }
+                let mut off = 0_usize;
                 for &(pa, len) in writes {
                     if len == 0 {
                         continue;
                     }
-                    if use_stack {
-                        let end = s_byte_off.saturating_add(len);
-                        if let Some(dst) = stack_scratch.get_mut(s_byte_off..end) {
-                            read_prev(pa, dst)?;
-                        }
-                        if let Some(slot) = stack_meta.get_mut(s_meta_len) {
-                            *slot = (pa, len, s_byte_off);
-                        }
-                        s_byte_off = end;
-                        s_meta_len = s_meta_len.saturating_add(1);
-                    } else {
-                        let rel = heap_scratch.len();
-                        heap_scratch.resize(rel.saturating_add(len), 0);
-                        if let Some(dst) = heap_scratch.get_mut(rel..rel.saturating_add(len)) {
-                            read_prev(pa, dst)?;
-                        }
-                        heap_meta.push((pa, len, rel));
+                    let end = off.saturating_add(len);
+                    if let Some(dst) = scratch.bytes.get_mut(off..end) {
+                        read_prev(pa, dst)?;
                     }
+                    scratch.meta.push((pa, len, off));
+                    off = end;
                 }
-                Ok((s_byte_off, s_meta_len))
+                Ok(())
             };
-        let (mut s_byte_off, mut s_meta_len) = read_into_scratch(
-            &mut read_prev,
-            &mut stack_scratch,
-            &mut stack_meta,
-            &mut heap_scratch,
-            &mut heap_meta,
-        )?;
+        read_into_scratch(&mut read_prev, scratch)?;
 
         let mut guard = loop {
             let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -478,27 +479,13 @@ impl UndoJournal {
             after_wait();
             waited_once = true;
             // Re-read previous bytes in case a guest fault landed GPU bytes while waiting.
-            (s_byte_off, s_meta_len) = read_into_scratch(
-                &mut read_prev,
-                &mut stack_scratch,
-                &mut stack_meta,
-                &mut heap_scratch,
-                &mut heap_meta,
-            )?;
+            read_into_scratch(&mut read_prev, scratch)?;
         };
         let _ = waited_once;
         Self::maybe_compact(&mut guard);
         let base_off = guard.arena.len();
-        let (scratch_slice, meta_slice): (&[u8], &[(u64, usize, usize)]) = if use_stack {
-            (
-                stack_scratch.get(..s_byte_off).unwrap_or(&[]),
-                stack_meta.get(..s_meta_len).unwrap_or(&[]),
-            )
-        } else {
-            (heap_scratch.as_slice(), heap_meta.as_slice())
-        };
-        guard.arena.extend_from_slice(scratch_slice);
-        for &(pa, len, rel) in meta_slice {
+        guard.arena.extend_from_slice(scratch.bytes.as_slice());
+        for &(pa, len, rel) in &scratch.meta {
             let entry = UndoEntry {
                 op_seq,
                 pa,

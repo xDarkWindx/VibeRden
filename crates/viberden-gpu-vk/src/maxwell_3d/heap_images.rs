@@ -20,6 +20,7 @@ pub(super) struct HeapImages {
     textures: Vec<ResidentTextureImage>,
     surfaces: Vec<ResidentSurfaceEntry>,
     copies: Vec<PooledFeedbackImage>,
+    last_heap_gen: u64,
 }
 
 impl HeapImages {
@@ -32,6 +33,14 @@ impl HeapImages {
             && gone.retired_textures.is_empty()
             && gone.retired_surfaces.is_empty()
             && gone.pooled_feedback_images.is_empty()
+        {
+            return;
+        }
+        let cur_heap_gen = heap.slot_change_gen();
+        if gone.retired_textures.is_empty()
+            && gone.retired_surfaces.is_empty()
+            && gone.pooled_feedback_images.is_empty()
+            && self.last_heap_gen == cur_heap_gen
         {
             return;
         }
@@ -49,6 +58,7 @@ impl HeapImages {
             gone.retired_textures.append(&mut self.textures);
             gone.retired_surfaces.append(&mut self.surfaces);
             gone.pooled_feedback_images.append(&mut self.copies);
+            self.last_heap_gen = heap.slot_change_gen();
             return;
         }
         heap.forget_in_idle_slots(dev, &views);
@@ -66,6 +76,7 @@ impl HeapImages {
             self.copies
                 .extract_if(.., |copy| copy.views.values().all(free)),
         );
+        self.last_heap_gen = heap.slot_change_gen();
     }
 
     #[cfg(test)]
@@ -106,6 +117,96 @@ impl Maxwell3dVkSession {
 
     /// Like [`Self::destroy_transient`], but keeps for later what others can use.
     pub(super) fn recycle_transient(&mut self, gone: &mut DrawTransient) {
+        let may_reuse_desc_handles = !gone.owned_buffers.is_empty()
+            || !gone.ssbos.is_empty()
+            || !gone.storage_images.is_empty()
+            || !gone.retired_surfaces.is_empty()
+            || !gone.retired_textures.is_empty()
+            || !gone.transient_textures.is_empty()
+            || !gone.feedback_images.is_empty()
+            || !gone.dropped_images.is_empty()
+            || !gone.pooled_feedback_images.is_empty()
+            || !gone.retired_samplers.is_empty();
+        if may_reuse_desc_handles {
+            if !self.persistent_desc_cache.is_empty() {
+                let _ = self.persistent_desc_cache.invalidate_handles(
+                    gone.owned_buffers
+                        .iter()
+                        .map(|b| vk::Handle::as_raw(b.buffer))
+                        .chain(
+                            gone.ssbos
+                                .iter()
+                                .map(|(_, _, _, b)| vk::Handle::as_raw(b.buffer)),
+                        )
+                        .chain(
+                            gone.storage_images
+                                .iter()
+                                .map(|si| vk::Handle::as_raw(si.view)),
+                        )
+                        .chain(
+                            gone.retired_surfaces
+                                .iter()
+                                .flat_map(|s| s.views.values().map(|&v| vk::Handle::as_raw(v))),
+                        )
+                        .chain(gone.retired_textures.iter().flat_map(|t| t.all_view_raws()))
+                        .chain(
+                            gone.transient_textures
+                                .iter()
+                                .flat_map(|t| t.all_view_raws()),
+                        )
+                        .chain(
+                            gone.pooled_feedback_images
+                                .iter()
+                                .flat_map(|fb| fb.views.values().map(|&v| vk::Handle::as_raw(v))),
+                        )
+                        .chain(
+                            gone.feedback_images
+                                .iter()
+                                .map(|&(_, _, v)| vk::Handle::as_raw(v)),
+                        )
+                        .chain(gone.retired_samplers.iter().map(|&s| vk::Handle::as_raw(s))),
+                );
+            }
+            if !self.desc_set_cache.is_empty() {
+                let _ = self.desc_set_cache.invalidate_handles(
+                    gone.owned_buffers
+                        .iter()
+                        .map(|b| vk::Handle::as_raw(b.buffer))
+                        .chain(
+                            gone.ssbos
+                                .iter()
+                                .map(|(_, _, _, b)| vk::Handle::as_raw(b.buffer)),
+                        )
+                        .chain(
+                            gone.storage_images
+                                .iter()
+                                .map(|si| vk::Handle::as_raw(si.view)),
+                        )
+                        .chain(
+                            gone.retired_surfaces
+                                .iter()
+                                .flat_map(|s| s.views.values().map(|&v| vk::Handle::as_raw(v))),
+                        )
+                        .chain(gone.retired_textures.iter().flat_map(|t| t.all_view_raws()))
+                        .chain(
+                            gone.transient_textures
+                                .iter()
+                                .flat_map(|t| t.all_view_raws()),
+                        )
+                        .chain(
+                            gone.pooled_feedback_images
+                                .iter()
+                                .flat_map(|fb| fb.views.values().map(|&v| vk::Handle::as_raw(v))),
+                        )
+                        .chain(
+                            gone.feedback_images
+                                .iter()
+                                .map(|&(_, _, v)| vk::Handle::as_raw(v)),
+                        )
+                        .chain(gone.retired_samplers.iter().map(|&s| vk::Handle::as_raw(s))),
+                );
+            }
+        }
         self.keep_heap_images(gone);
         reclaim_transient_pools(
             &mut self.feedback_image_pool,

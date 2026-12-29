@@ -1,7 +1,31 @@
 //! Render target and depth clears.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+
+static CLEAR_DIAG_SSBO_DROP_NS: AtomicU64 = AtomicU64::new(0);
+static CLEAR_DIAG_SSBO_LAND_NS: AtomicU64 = AtomicU64::new(0);
+static CLEAR_DIAG_PLAND_NS: AtomicU64 = AtomicU64::new(0);
+static CLEAR_DIAG_MARK_NS: AtomicU64 = AtomicU64::new(0);
+static CLEAR_DIAG_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+static CLEAR_DIAG_ALREADY_DIRTY: AtomicU64 = AtomicU64::new(0);
+static CLEAR_DIAG_OPT_ASYNC: AtomicU64 = AtomicU64::new(0);
+static CLEAR_DIAG_SYNC_RT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `[ssbo_drop_ns, ssbo_land_ns, pland_ns, mark_ns, sync_ns, already_dirty, opt_async, sync_rt]`.
+#[must_use]
+pub fn global_clear_diag() -> [u64; 8] {
+    [
+        CLEAR_DIAG_SSBO_DROP_NS.load(Ordering::Relaxed),
+        CLEAR_DIAG_SSBO_LAND_NS.load(Ordering::Relaxed),
+        CLEAR_DIAG_PLAND_NS.load(Ordering::Relaxed),
+        CLEAR_DIAG_MARK_NS.load(Ordering::Relaxed),
+        CLEAR_DIAG_SYNC_NS.load(Ordering::Relaxed),
+        CLEAR_DIAG_ALREADY_DIRTY.load(Ordering::Relaxed),
+        CLEAR_DIAG_OPT_ASYNC.load(Ordering::Relaxed),
+        CLEAR_DIAG_SYNC_RT.load(Ordering::Relaxed),
+    ]
+}
 
 use viberden_gpu_core::maxwell::{
     BlockLinearRuns, GpuExecError, GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dRenderTarget,
@@ -696,6 +720,7 @@ impl ImageStage {
             });
         // Bringing a buffer to memory that is cleared as a whole would be for nobody, and make early
         // copies bring it after each later write.
+        let t_drop = self.perf.start_timer();
         for (surface, is_overwritten) in [
             (&pre_color_key, is_full_rect),
             (&pre_zeta_key, full_zeta_clear),
@@ -710,6 +735,8 @@ impl ImageStage {
                 self.commit_landed_ssbos(dropped, bus)?;
             }
         }
+        Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_SSBO_DROP_NS, t_drop);
+        let t_sland = self.perf.start_timer();
         let mut ssbo_overlap_ranges: Vec<(u64, u64)> = Vec::new();
         if self.dirty_ssbos.count() > 0 {
             if let Some(ref surface) = pre_color_key
@@ -741,6 +768,8 @@ impl ImageStage {
             )?;
             self.commit_landed_ssbos(landed, bus)?;
         }
+        Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_SSBO_LAND_NS, t_sland);
+        let t_pl = self.perf.start_timer();
         let superseded_image_ids = {
             let mut target_keys = Vec::new();
             if let Some(ref surface) = pre_color_key {
@@ -758,6 +787,7 @@ impl ImageStage {
             )?
             .superseded
         };
+        Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_PLAND_NS, t_pl);
 
         let mut color_req: Option<Box<WorkerResidentClearColorReq>> = None;
         let mut color_key_for_verify: Option<(ResidentSurfaceKey, Maxwell3dClearColor)> = None;
@@ -917,6 +947,7 @@ impl ImageStage {
         let zeta_already_dirty = zeta_req
             .as_ref()
             .is_none_or(|z| surfaces.get(&z.key).is_some_and(|s| s.dirty_on_gpu));
+        let t_mw = self.perf.start_timer();
         self.mark_written_again(
             color_req
                 .iter()
@@ -926,7 +957,9 @@ impl ImageStage {
             &mut work_seqs,
             bus,
         )?;
+        Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_MARK_NS, t_mw);
         if !force_flush && color_already_dirty && zeta_already_dirty {
+            CLEAR_DIAG_ALREADY_DIRTY.fetch_add(1, Ordering::Relaxed);
             self.check_async_error()?;
             self.send_async_worker_msg(WorkerMsg::ResidentClearAsync {
                 target,
@@ -1087,6 +1120,7 @@ impl ImageStage {
                 self.dirty_surfaces
                     .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
             }
+            let t_mw2 = self.perf.start_timer();
             for (img_id, phys) in &newly_dirty_producers {
                 if let Err(err) = work_seqs
                     .next()
@@ -1102,6 +1136,8 @@ impl ImageStage {
                     let _ = bus.discard_gpu_image_producer(*old_id);
                 }
             }
+            Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_MARK_NS, t_mw2);
+            CLEAR_DIAG_OPT_ASYNC.fetch_add(1, Ordering::Relaxed);
             let (expected_surface_count, expected_dirty_count) = self
                 .apply_optimistic_surface_updates(added_snaps, &removed_ids, added_unknown_storage);
             if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentClearAsync {
@@ -1147,8 +1183,10 @@ impl ImageStage {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
+        CLEAR_DIAG_SYNC_RT.fetch_add(1, Ordering::Relaxed);
         let t_rclear_w = self.perf.start_timer();
         let (color_id, zeta_id, _) = self.finish_worker_reply(reply_rx.recv())?;
+        Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_SYNC_NS, t_rclear_w);
         self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
         if let Some(ref mut heap) = self.cached_bindless_heap {
             if let Some(ref phys) = color_phys {

@@ -521,11 +521,21 @@ impl Maxwell3dVkSession {
             }
         }
         if !retired_images.is_empty() {
+            let retired_view_raws: Vec<u64> = retired
+                .iter()
+                .filter(|t| retired_images.contains(&t.image))
+                .flat_map(|t| t.all_view_raws())
+                .collect();
+            if !self.persistent_desc_cache.is_empty() {
+                self.persistent_desc_cache
+                    .invalidate_handles(retired_view_raws.iter().copied());
+            }
             let prev_bound_len = self.bound_textures.len();
             self.bound_textures
                 .retain(|_, b| !retired_images.contains(&b.image));
             if self.bound_textures.len() != prev_bound_len {
-                self.desc_set_cache.clear();
+                self.desc_set_cache
+                    .invalidate_handles(retired_view_raws.iter().copied());
             }
         }
     }
@@ -728,6 +738,7 @@ impl Maxwell3dVkSession {
             let _ = self.flush_pending_batch();
             self.uniform_keep_cache.clear();
             self.desc_set_cache.clear();
+            self.retire_persistent_desc_pool();
             self.destroy_transient(&mut transient);
         }
         Vk3dPerfAtomics::add_ns(&self.perf.wk_tex_ns, t_tex);

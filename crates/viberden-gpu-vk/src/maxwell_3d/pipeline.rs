@@ -10,7 +10,7 @@ use viberden_shader::mesh::{
     MeshProgramState, mesh_info, per_primitive_generics, split_mesh_state,
 };
 use viberden_shader::{
-    AttrId, BINDING_PLAN_VERSION, BindingClass, DRAW_INSTANCE_OFFSET_PUSH_CONSTANT,
+    AttrId, BINDING_PLAN_VERSION, BindingClass,
     MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderBytecodeDigest, ShaderCacheKey, ShaderError,
     ShaderIsa, ShaderStage, SsboBinding, TranslateConfig, TranslateResult, XfbConfig,
     array_element_binding, resolve_descriptor_binding, split_array_binding, translate_to_spirv,
@@ -18,8 +18,8 @@ use viberden_shader::{
 };
 
 use super::descriptors::{
-    CbufBindingSpec, MAX_DYNAMIC_UBOS, SsboBindingSpec, StorageImageBindingSpec,
-    create_graphics_set_layouts, merge_cbuf_bindings_stages, validate_graphics_subgroup_caps,
+    CbufBindingSpec, MAX_DYNAMIC_UBOS, PipelineLayoutCache, SsboBindingSpec,
+    StorageImageBindingSpec, merge_cbuf_bindings_stages, validate_graphics_subgroup_caps,
     validate_ssbo_feature_gates, validate_storage_image_feature_gates,
 };
 use super::formats::{color_output_type_for_rt, map_rt_format_to_vk};
@@ -150,19 +150,9 @@ impl Maxwell3dVkPipeline {
     pub(crate) fn destroy(&self, dev: &ash::Device) {
         if self.pipeline != vk::Pipeline::null() {
             // SAFETY: Caller ensures GPU work referencing `self.pipeline` has completed.
+            // `pipeline_layout`, `descriptor_set_layout`, and `heap_set_layout` are interned in
+            // `PipelineLayoutCache` and destroyed together on session teardown.
             unsafe { dev.destroy_pipeline(self.pipeline, None) };
-        }
-        if self.pipeline_layout != vk::PipelineLayout::null() {
-            // SAFETY: `self.pipeline` is destroyed and `self.pipeline_layout` belongs to `dev`.
-            unsafe { dev.destroy_pipeline_layout(self.pipeline_layout, None) };
-        }
-        if self.descriptor_set_layout != vk::DescriptorSetLayout::null() {
-            // SAFETY: `self.pipeline_layout` is destroyed and `self.descriptor_set_layout` belongs to `dev`.
-            unsafe { dev.destroy_descriptor_set_layout(self.descriptor_set_layout, None) };
-        }
-        if self.heap_set_layout != vk::DescriptorSetLayout::null() {
-            // SAFETY: `self.pipeline_layout` is destroyed and `self.heap_set_layout` belongs to `dev`.
-            unsafe { dev.destroy_descriptor_set_layout(self.heap_set_layout, None) };
         }
     }
 
@@ -1176,7 +1166,6 @@ fn create_modules_and_build_pipeline(
     dev: &ash::Device,
     vk_pipeline_cache: vk::PipelineCache,
     pipeline_layout: vk::PipelineLayout,
-    desc_set_layout: vk::DescriptorSetLayout,
     spirv: &StageSpirvSet<'_>,
     vk_formats: &[vk::Format],
     depth_vk_format: vk::Format,
@@ -1212,7 +1201,6 @@ fn create_modules_and_build_pipeline(
         Ok(m) => m,
         Err(e) => {
             destroy_shader_modules(dev, &created);
-            destroy_layouts(dev, pipeline_layout, desc_set_layout);
             return Err(e);
         }
     };
@@ -1235,13 +1223,7 @@ fn create_modules_and_build_pipeline(
     );
     destroy_shader_modules(dev, &created);
 
-    match pipe_res {
-        Ok(p) => Ok(p),
-        Err(e) => {
-            destroy_layouts(dev, pipeline_layout, desc_set_layout);
-            Err(e)
-        }
-    }
+    pipe_res
 }
 
 fn translate_and_validate(bytecode: &[u8], cfg: &TranslateConfig) -> Res<TranslateResult> {
@@ -1545,6 +1527,7 @@ pub(super) fn validate_fs_clip_distance_inputs(
 pub(crate) fn compile_maxwell_pipeline_unlocked(
     dev: &ash::Device,
     vk_pipeline_cache: vk::PipelineCache,
+    layouts: &std::sync::Mutex<PipelineLayoutCache>,
     inputs: &CompilePipelineInputs<'_>,
 ) -> Res<Maxwell3dVkPipeline> {
     validate_mrt_blend_attachments(
@@ -1676,44 +1659,21 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
             <= inputs
                 .device_limits
                 .max_descriptor_set_uniform_buffers_dynamic;
-    let (desc_set_layout, heap_set_layout) =
-        create_graphics_set_layouts(dev, &merged, use_dynamic_ubos, uses_heap)?;
-    let set_layouts: Vec<vk::DescriptorSetLayout> = [desc_set_layout, heap_set_layout]
-        .into_iter()
-        .filter(|l| *l != vk::DescriptorSetLayout::null())
-        .collect();
     let reads_instance_id = !is_mesh
         && pre
             .vs
             .resources
             .sys_vals
             .contains(&viberden_shader::SysVal::InstanceIndex);
-    let push_ranges = [vk::PushConstantRange {
-        stage_flags: vk::ShaderStageFlags::VERTEX,
-        offset: DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.offset,
-        size: DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.size,
-    }];
-    let mut pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
-    if reads_instance_id {
-        pl_info = pl_info.push_constant_ranges(&push_ranges);
-    }
-    // SAFETY: `dev` is live and `set_layouts` contains only valid layouts created on `dev`.
-    let pipeline_layout = match unsafe { dev.create_pipeline_layout(&pl_info, None) } {
-        Ok(pl) => pl,
-        Err(e) => {
-            for layout in set_layouts {
-                // SAFETY: Pipeline layout creation failed; `layout` is unreferenced.
-                unsafe { dev.destroy_descriptor_set_layout(layout, None) };
-            }
-            return Err(vk_err("vkCreatePipelineLayout", e));
-        }
-    };
+    let (desc_set_layout, heap_set_layout, pipeline_layout) = layouts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_create_graphics(dev, &merged, use_dynamic_ubos, uses_heap, reads_instance_id)?;
 
     let (pipeline, from_cache) = create_modules_and_build_pipeline(
         dev,
         vk_pipeline_cache,
         pipeline_layout,
-        desc_set_layout,
         &spirv_set,
         &vk_formats,
         depth_vk_format,
@@ -1734,21 +1694,6 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         from_cache,
         is_mesh,
     })
-}
-
-fn destroy_layouts(
-    dev: &ash::Device,
-    pipeline_layout: vk::PipelineLayout,
-    desc_set_layout: vk::DescriptorSetLayout,
-) {
-    if pipeline_layout != vk::PipelineLayout::null() {
-        // SAFETY: No pipeline references `pipeline_layout`.
-        unsafe { dev.destroy_pipeline_layout(pipeline_layout, None) };
-    }
-    if desc_set_layout != vk::DescriptorSetLayout::null() {
-        // SAFETY: `pipeline_layout` is destroyed; `desc_set_layout` is unreferenced.
-        unsafe { dev.destroy_descriptor_set_layout(desc_set_layout, None) };
-    }
 }
 
 #[expect(
@@ -2122,7 +2067,7 @@ impl Maxwell3dVkSession {
             if cur_evicted != self.local_pipe_evicted_seen {
                 self.local_pipeline_cache.clear();
                 self.local_pipeline_slab.clear();
-                self.last_local_pipelines = [usize::MAX; 4];
+                self.last_local_pipelines = [usize::MAX; 8];
                 self.local_pipe_count = 0;
                 self.local_pipe_evicted_seen = cur_evicted;
             }
@@ -2134,23 +2079,23 @@ impl Maxwell3dVkSession {
                 ..*rasterizer_state
             };
             let mut mru_hit: Option<(usize, Arc<Maxwell3dVkPipeline>)> = None;
-            for (pos, &last_idx) in self.last_local_pipelines.iter().enumerate() {
-                if last_idx == usize::MAX {
+            for (pos, &cand_idx) in self.last_local_pipelines.iter().enumerate() {
+                if cand_idx == usize::MAX {
                     break;
                 }
-                if let Some(e) = self.local_pipeline_slab.get(last_idx)
+                if let Some(e) = self.local_pipeline_slab.get(cand_idx)
+                    && e.fs_digest == fs_d
                     && e.vs_digest == vs_d
+                    && e.topology == topology
+                    && e.depth_state == norm_depth
+                    && e.stencil_state == norm_stencil
+                    && e.gs_digest == gs_d_eff
                     && e.tcs_digest == tcs_d_eff
                     && e.tes_digest == tes_d_eff
-                    && e.gs_digest == gs_d_eff
-                    && e.fs_digest == fs_d
                     && usize::from(e.target_format_len) == fmt_len
                     && e.target_formats.get(..fmt_len) == Some(formats_only)
                     && e.depth_format == depth_format
                     && e.emulated_d24 == emulated_d24
-                    && e.topology == topology
-                    && e.depth_state == norm_depth
-                    && e.stencil_state == norm_stencil
                     && usize::from(e.blend_state_len) == fmt_len
                     && e.blend_states.get(..fmt_len) == Some(norm_blends)
                     && e.rasterizer_state == norm_rast
@@ -2286,7 +2231,7 @@ impl Maxwell3dVkSession {
             if self.local_pipe_count >= MAX_LOCAL_PIPE_CACHE_ENTRIES {
                 self.local_pipeline_cache.clear();
                 self.local_pipeline_slab.clear();
-                self.last_local_pipelines = [usize::MAX; 4];
+                self.last_local_pipelines = [usize::MAX; 8];
                 self.local_pipe_count = 0;
             }
             if let Ok(len_u8) = u8::try_from(fmt_len) {

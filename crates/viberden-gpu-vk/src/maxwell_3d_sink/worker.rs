@@ -589,6 +589,8 @@ pub(super) enum ResidentDrawInputs {
 pub(super) struct LastDrawPreambleCache {
     pub(super) state_epoch: u64,
     pub(super) is_ampere: bool,
+    pub(super) mesh_registers: Option<viberden_gpu_core::Maxwell3dMeshState>,
+    pub(super) mesh_primitive_header: [u8; viberden_shader::MAXWELL_HEADER_BYTES],
     pub(super) gmmu_gen: u64,
     pub(super) host_epoch: Option<u64>,
     pub(super) last_raw_gmmu: Option<u64>,
@@ -1041,7 +1043,7 @@ pub(super) type PreambleArcPool = Arc<Mutex<Vec<Arc<CachedDrawPreamblePayload>>>
 
 fn reset_compute_req_for_pool(req: &mut ResidentComputeReq, local_cbuf_arcs: &mut Vec<Arc<[u8]>>) {
     for (_, ubo) in req.ubos.drain(..) {
-        if let ResidentComputeUbo::Inline(CbufData::Shared(mut arc)) = ubo
+        if let ResidentComputeUbo::Inline(CbufData::Shared(mut arc), _) = ubo
             && arc.len() <= MAX_RECYCLED_CBUF_LEN
             && local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS
             && Arc::get_mut(&mut arc).is_some()
@@ -1245,6 +1247,8 @@ pub(super) struct WorkerState {
     pub(super) eager_land_armed: bool,
     /// Last time `VK_EXT_memory_budget` was polled on the worker thread.
     pub(super) last_vram_sample: Option<Instant>,
+    /// Last time mid-burst eager early-land completion was polled while busy.
+    pub(super) last_early_land_poll: Option<Instant>,
 }
 
 pub(super) fn session_needs_recreate_for_samples(
@@ -3120,12 +3124,20 @@ impl WorkerState {
         }
     }
 
-    fn land_known_reports(&mut self) {
+    fn drain_completed_eager_ssbos(&mut self) {
+        self.last_early_land_poll = Some(Instant::now());
         self.land_ready_early_copies_batched();
     }
 
-    fn drain_completed_eager_ssbos(&mut self) {
-        self.land_ready_early_copies_batched();
+    fn drain_completed_eager_ssbos_throttled(&mut self) {
+        const MIN_MID_BURST_POLL: Duration = Duration::from_micros(500);
+        if self
+            .last_early_land_poll
+            .is_some_and(|at| at.elapsed() < MIN_MID_BURST_POLL)
+        {
+            return;
+        }
+        self.drain_completed_eager_ssbos();
     }
 
     fn flush_idle_before_sleep(&mut self) {
@@ -3769,8 +3781,7 @@ impl WorkerState {
                     self.sync_resident_batch_flushes();
                 }
                 self.eager_land_armed = true;
-                self.drain_completed_eager_ssbos();
-                self.land_known_reports();
+                self.drain_completed_eager_ssbos_throttled();
             }
             WorkerMsg::CopyForCpu(images) => self.copy_for_cpu(&images),
             WorkerMsg::Batch(mut msgs) => {
@@ -3782,7 +3793,7 @@ impl WorkerState {
                     }
                 }
                 if self.eager_land_armed {
-                    self.drain_completed_eager_ssbos();
+                    self.drain_completed_eager_ssbos_throttled();
                 }
                 self.finish_cpu_copies();
                 flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);

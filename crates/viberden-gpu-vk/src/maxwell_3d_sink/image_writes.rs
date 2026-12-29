@@ -804,6 +804,20 @@ impl ImageWritesInFlight {
     }
 }
 
+static WAIT_CAUSE_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+static WAIT_CAUSE_REPORT: AtomicU64 = AtomicU64::new(0);
+static WAIT_CAUSE_RANGE: AtomicU64 = AtomicU64::new(0);
+
+/// Returns cumulative `SharedImageWrites::overlap_op_seq` hit counts `(unknown, report, range)`.
+#[must_use]
+pub fn global_image_write_wait_causes() -> (u64, u64, u64) {
+    (
+        WAIT_CAUSE_UNKNOWN.load(Ordering::Relaxed),
+        WAIT_CAUSE_REPORT.load(Ordering::Relaxed),
+        WAIT_CAUSE_RANGE.load(Ordering::Relaxed),
+    )
+}
+
 /// Lock-free fast-reject wrapper around [`ImageWritesInFlight`] shared between `SplitDataStage`
 /// and `DataGpuMemoryBus`.
 #[derive(Debug)]
@@ -816,10 +830,27 @@ pub struct SharedImageWrites {
     inner: Mutex<ImageWritesInFlight>,
     /// The writes among them whose bytes are known, in the order of the stream.
     known: Mutex<VecDeque<KnownWrite>>,
-    /// Reports of counters. Each comes between two draws, whose own entry can only grow while it is
-    /// the last one in `inner`.
-    reports: Mutex<Vec<ReportRun>>,
+    known_last_op: AtomicU64,
+    /// Reports of counters (both all reports and unknown-value reports) under one mutex so
+    /// `insert_report_with_kind` takes a single lock while readers keep lock-free bbox rejects.
+    report_runs: Mutex<ReportRunsInner>,
     last_report: AtomicU64,
+    report_bbox_seq: AtomicU64,
+    report_min_pa: AtomicU64,
+    report_max_pa: AtomicU64,
+    last_unknown_report: AtomicU64,
+    unknown_report_bbox_seq: AtomicU64,
+    unknown_report_min_pa: AtomicU64,
+    unknown_report_max_pa: AtomicU64,
+    wait_cause_unknown: AtomicU64,
+    wait_cause_report: AtomicU64,
+    wait_cause_range: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct ReportRunsInner {
+    all: Vec<ReportRun>,
+    unknown: Vec<ReportRun>,
 }
 
 /// Reports that follow one another in memory, up to the last of them in the stream.
@@ -839,6 +870,8 @@ struct KnownWrite {
     op_seq: u64,
     pa: u64,
     value: u32,
+    /// `true` when the release is 8+ bytes wide and writes `0_u32` at `pa + 4`.
+    has_hi_zero: bool,
 }
 
 /// Where the bytes of a word are, for a reader ahead of `ImageStage`.
@@ -875,33 +908,181 @@ impl SharedImageWrites {
             ],
             inner: Mutex::new(ImageWritesInFlight::new()),
             known: Mutex::new(VecDeque::new()),
-            reports: Mutex::new(Vec::new()),
+            known_last_op: AtomicU64::new(0),
+            report_runs: Mutex::new(ReportRunsInner::default()),
             last_report: AtomicU64::new(0),
+            report_bbox_seq: AtomicU64::new(0),
+            report_min_pa: AtomicU64::new(u64::MAX),
+            report_max_pa: AtomicU64::new(0),
+            last_unknown_report: AtomicU64::new(0),
+            unknown_report_bbox_seq: AtomicU64::new(0),
+            unknown_report_min_pa: AtomicU64::new(u64::MAX),
+            unknown_report_max_pa: AtomicU64::new(0),
+            wait_cause_unknown: AtomicU64::new(0),
+            wait_cause_report: AtomicU64::new(0),
+            wait_cause_range: AtomicU64::new(0),
         }
     }
 
-    /// Records the report `op_seq` of `len` bytes at `pa`.
-    pub fn insert_report(&self, op_seq: u64, pa: u64, len: u64, images_seq: u64) {
+    /// Diagnostic counts of wait causes (`unknown_op`, `report`, `range`).
+    #[must_use]
+    pub fn wait_cause_counts(&self) -> (u64, u64, u64) {
+        (
+            self.wait_cause_unknown.load(Ordering::Relaxed),
+            self.wait_cause_report.load(Ordering::Relaxed),
+            self.wait_cause_range.load(Ordering::Relaxed),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "updates one ReportRun list and publishes its lock-free atomic bbox under the caller's lock"
+    )]
+    fn push_report_run_unlocked(
+        runs: &mut Vec<ReportRun>,
+        last_atomic: &AtomicU64,
+        bbox_seq: &AtomicU64,
+        min_pa_atomic: &AtomicU64,
+        max_pa_atomic: &AtomicU64,
+        op_seq: u64,
+        pa: u64,
+        len: u64,
+        images_seq: u64,
+    ) {
         let end = pa.saturating_add(len);
-        let mut runs = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
-        let continued = runs.iter_mut().rev().find(|run| {
-            run.op_seq > images_seq
-                && pa <= run.end.saturating_add(REPORT_GAP)
-                && run.start <= end.saturating_add(REPORT_GAP)
-        });
-        if let Some(run) = continued {
+        if let Some(last) = runs.last_mut()
+            && last.op_seq > images_seq
+            && pa >= last.start
+            && end <= last.end
+        {
+            last.op_seq = op_seq;
+            last_atomic.store(op_seq, Ordering::Release);
+            return;
+        }
+        let cur_min = min_pa_atomic.load(Ordering::Relaxed);
+        let cur_max = max_pa_atomic.load(Ordering::Relaxed);
+        let continued = if let Some(last) = runs.last_mut()
+            && last.op_seq > images_seq
+            && pa <= last.end.saturating_add(REPORT_GAP)
+            && last.start <= end.saturating_add(REPORT_GAP)
+        {
+            Some(last)
+        } else {
+            runs.iter_mut().rev().find(|run| {
+                run.op_seq > images_seq
+                    && pa <= run.end.saturating_add(REPORT_GAP)
+                    && run.start <= end.saturating_add(REPORT_GAP)
+            })
+        };
+        let (new_min, new_max) = if let Some(run) = continued {
             run.op_seq = op_seq;
             run.start = run.start.min(pa);
             run.end = run.end.max(end);
-        } else {
+            (cur_min.min(run.start), cur_max.max(run.end))
+        } else if runs.len() >= 16 {
             runs.retain(|run| run.op_seq > images_seq);
             runs.push(ReportRun {
                 op_seq,
                 start: pa,
                 end,
             });
+            let mut mn = u64::MAX;
+            let mut mx = 0_u64;
+            for r in runs.iter() {
+                mn = mn.min(r.start);
+                mx = mx.max(r.end);
+            }
+            (mn, mx)
+        } else {
+            runs.push(ReportRun {
+                op_seq,
+                start: pa,
+                end,
+            });
+            (cur_min.min(pa), cur_max.max(end))
+        };
+        if new_min != cur_min || new_max != cur_max {
+            // Seqlock-protected bounding-box publish (portable across x86-64 and AArch64):
+            // odd sequence marks update in progress; even marks a stable snapshot of `runs`.
+            let s = bbox_seq.load(Ordering::Relaxed);
+            bbox_seq.store(s.wrapping_add(1), Ordering::Release);
+            std::sync::atomic::fence(Ordering::Release);
+            min_pa_atomic.store(new_min, Ordering::Relaxed);
+            max_pa_atomic.store(new_max, Ordering::Relaxed);
+            bbox_seq.store(s.wrapping_add(2), Ordering::Release);
         }
-        self.last_report.store(op_seq, Ordering::Release);
+        last_atomic.store(op_seq, Ordering::Release);
+    }
+
+    #[inline]
+    fn report_bbox_definitely_disjoint(
+        bbox_seq: &AtomicU64,
+        min_pa_atomic: &AtomicU64,
+        max_pa_atomic: &AtomicU64,
+        phys_ranges: &[(u64, u64)],
+    ) -> bool {
+        let s1 = bbox_seq.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            return false;
+        }
+        let mn = min_pa_atomic.load(Ordering::Relaxed);
+        let mx = max_pa_atomic.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if bbox_seq.load(Ordering::Relaxed) != s1 {
+            return false;
+        }
+        if mn >= mx {
+            return true;
+        }
+        !phys_ranges
+            .iter()
+            .any(|&(pa, len)| len > 0 && pa < mx && mn < pa.saturating_add(len))
+    }
+
+    /// Records the report `op_seq` of `len` bytes at `pa` (conservative: value treated as unknown).
+    pub fn insert_report(&self, op_seq: u64, pa: u64, len: u64, images_seq: u64) {
+        self.insert_report_with_kind(op_seq, pa, len, false, images_seq);
+    }
+
+    /// Records the report `op_seq` of `len` bytes at `pa`. When `is_known_value` is `true`, the
+    /// value word(s) are tracked via [`Self::note_known_report`] and excluded from
+    /// `unknown_reports` so neighbor coalescing cannot spuriously stall `RenderCondition`.
+    pub fn insert_report_with_kind(
+        &self,
+        op_seq: u64,
+        pa: u64,
+        len: u64,
+        is_known_value: bool,
+        images_seq: u64,
+    ) {
+        let mut guard = self
+            .report_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::push_report_run_unlocked(
+            &mut guard.all,
+            &self.last_report,
+            &self.report_bbox_seq,
+            &self.report_min_pa,
+            &self.report_max_pa,
+            op_seq,
+            pa,
+            len,
+            images_seq,
+        );
+        if !is_known_value {
+            Self::push_report_run_unlocked(
+                &mut guard.unknown,
+                &self.last_unknown_report,
+                &self.unknown_report_bbox_seq,
+                &self.unknown_report_min_pa,
+                &self.unknown_report_max_pa,
+                op_seq,
+                pa,
+                len,
+                images_seq,
+            );
+        }
     }
 
     /// The last report after `images_seq` on these ranges.
@@ -910,17 +1091,71 @@ impl SharedImageWrites {
         if self.last_report.load(Ordering::Acquire) <= images_seq {
             return None;
         }
-        let runs = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
+        if Self::report_bbox_definitely_disjoint(
+            &self.report_bbox_seq,
+            &self.report_min_pa,
+            &self.report_max_pa,
+            phys_ranges,
+        ) {
+            return None;
+        }
+        let guard = self
+            .report_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let is_on = |run: &&ReportRun| {
             run.op_seq > images_seq
                 && (phys_ranges.iter())
                     .any(|&(pa, len)| pa < run.end && run.start < pa.saturating_add(len))
         };
-        runs.iter().filter(is_on).map(|run| run.op_seq).max()
+        guard.all.iter().filter(is_on).map(|run| run.op_seq).max()
+    }
+
+    #[inline]
+    fn unknown_report_on(&self, phys_ranges: &[(u64, u64)], images_seq: u64) -> Option<u64> {
+        if self.last_unknown_report.load(Ordering::Acquire) <= images_seq {
+            return None;
+        }
+        if Self::report_bbox_definitely_disjoint(
+            &self.unknown_report_bbox_seq,
+            &self.unknown_report_min_pa,
+            &self.unknown_report_max_pa,
+            phys_ranges,
+        ) {
+            return None;
+        }
+        let guard = self
+            .report_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let is_on = |run: &&ReportRun| {
+            run.op_seq > images_seq
+                && (phys_ranges.iter())
+                    .any(|&(pa, len)| pa < run.end && run.start < pa.saturating_add(len))
+        };
+        guard
+            .unknown
+            .iter()
+            .filter(is_on)
+            .map(|run| run.op_seq)
+            .max()
     }
 
     /// Adds the value that the write `op_seq`, entered with its range, puts in the word at `pa`.
     pub fn note_known_word(&self, op_seq: u64, pa: u64, value: u32, images_seq: u64) {
+        self.note_known_report(op_seq, pa, value, false, images_seq);
+    }
+
+    /// Records a known-value semaphore/report release at `pa`. When `has_hi_zero` is `true`
+    /// (8/16-byte release), the upper 32-bit word at `pa + 4` is also known to be `0`.
+    pub fn note_known_report(
+        &self,
+        op_seq: u64,
+        pa: u64,
+        value: u32,
+        has_hi_zero: bool,
+        images_seq: u64,
+    ) {
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         while known
             .front()
@@ -928,22 +1163,62 @@ impl SharedImageWrites {
         {
             let _ = known.pop_front();
         }
-        known.push_back(KnownWrite { op_seq, pa, value });
+        known.push_back(KnownWrite {
+            op_seq,
+            pa,
+            value,
+            has_hi_zero,
+        });
+        self.known_last_op.store(op_seq, Ordering::Release);
+    }
+
+    #[inline]
+    fn overlap_op_seq_no_reports(&self, phys_ranges: &[(u64, u64)], images_seq: u64) -> Option<u64> {
+        let unk = self.unknown_op.load(Ordering::Acquire);
+        let unknown_hit = (unk > images_seq).then_some(unk);
+        if !self.may_overlap_lockfree(phys_ranges) {
+            return unknown_hit;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let res = inner.overlap_op_seq(phys_ranges, images_seq);
+        self.publish_from(&inner);
+        res
     }
 
     /// What a reader of the word at `pa` must do while writes after `images_seq` are in flight.
     #[must_use]
     pub fn word_in_flight(&self, pa: u64, images_seq: u64) -> WordInFlight {
-        let Some(last) = self.overlap_op_seq(&[(pa, 4)], images_seq) else {
+        let single = [(pa, 4)];
+        let report_seq = self.report_on(&single, images_seq);
+        let non_report_seq = self.overlap_op_seq_no_reports(&single, images_seq);
+        if report_seq.is_none() && non_report_seq.is_none() {
             return WordInFlight::InMemory;
-        };
+        }
+        if self.known_last_op.load(Ordering::Acquire) <= images_seq {
+            return WordInFlight::Unknown;
+        }
+        let latest_unknown = non_report_seq.max(self.unknown_report_on(&single, images_seq));
         let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        let write = known.iter().rev().find(|write| write.op_seq <= last);
-        write
-            .filter(|write| write.op_seq == last && write.pa == pa)
-            .map_or(WordInFlight::Unknown, |write| {
-                WordInFlight::Known(write.value)
-            })
+        for write in known.iter().rev() {
+            if write.op_seq <= images_seq {
+                break;
+            }
+            if write.pa == pa {
+                return if latest_unknown.is_none_or(|u| write.op_seq >= u) {
+                    WordInFlight::Known(write.value)
+                } else {
+                    WordInFlight::Unknown
+                };
+            }
+            if write.has_hi_zero && write.pa.saturating_add(4) == pa {
+                return if latest_unknown.is_none_or(|u| write.op_seq >= u) {
+                    WordInFlight::Known(0)
+                } else {
+                    WordInFlight::Unknown
+                };
+            }
+        }
+        WordInFlight::Unknown
     }
 
     fn publish_from(&self, inner: &ImageWritesInFlight) {
@@ -968,6 +1243,26 @@ impl SharedImageWrites {
         }
         let min_pa = self.min_pa.load(Ordering::Acquire);
         let max_pa = self.max_pa.load(Ordering::Acquire);
+        if let &[(pa, len)] = phys_ranges {
+            if len == 0 {
+                return false;
+            }
+            let end = pa.saturating_add(len);
+            if end <= min_pa || max_pa <= pa {
+                return false;
+            }
+            let c0 = pa >> CHUNK_SHIFT;
+            let c1 = end.saturating_sub(1) >> CHUNK_SHIFT;
+            if c0 == c1 {
+                let bit_idx = usize::try_from((c0 ^ (c0 >> 9)) & 255).unwrap_or(0);
+                let word = bit_idx >> 6;
+                let bit = 1_u64 << (bit_idx & 63);
+                return self
+                    .bloom
+                    .get(word)
+                    .is_some_and(|slot| (slot.load(Ordering::Acquire) & bit) != 0);
+            }
+        }
         let (q_min, q_max, q_mask) = phys_mask_for_ranges(phys_ranges);
         if q_max <= min_pa || max_pa <= q_min {
             return false;
@@ -1023,6 +1318,28 @@ impl SharedImageWrites {
         newly
     }
 
+    /// Lock-free hint returning `true` when at least one known physical range write is tracked.
+    #[inline]
+    #[must_use]
+    pub fn has_known_ranges(&self) -> bool {
+        self.active_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Lock-free fast-reject overlap check against known physical write ranges above `images_seq`
+    /// (excluding unknown-range watermarks and report words). Used by speculative SSBO window
+    /// probing so new windows stop before in-flight RT/clear targets instead of stalling Rule 2.
+    #[inline]
+    #[must_use]
+    pub fn overlaps_known_ranges_after(&self, phys_ranges: &[(u64, u64)], images_seq: u64) -> bool {
+        if !self.may_overlap_lockfree(phys_ranges) {
+            return false;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .overlaps_after(phys_ranges, images_seq)
+    }
+
     /// Lock-free fast-reject overlap check returning whether any write above `images_seq` overlaps
     /// `phys_ranges`.
     #[inline]
@@ -1051,12 +1368,35 @@ impl SharedImageWrites {
         let unknown_hit = (unk > images_seq).then_some(unk);
         let report = self.report_on(phys_ranges, images_seq);
         if !self.may_overlap_lockfree(phys_ranges) {
-            return unknown_hit.max(report);
+            let best = unknown_hit.max(report);
+            if best.is_some() {
+                if unknown_hit == best {
+                    self.wait_cause_unknown.fetch_add(1, Ordering::Relaxed);
+                    WAIT_CAUSE_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.wait_cause_report.fetch_add(1, Ordering::Relaxed);
+                    WAIT_CAUSE_REPORT.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return best;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let res = inner.overlap_op_seq(phys_ranges, images_seq);
         self.publish_from(&inner);
-        res.max(report)
+        let best = res.max(report);
+        if best.is_some() {
+            if unknown_hit == best {
+                self.wait_cause_unknown.fetch_add(1, Ordering::Relaxed);
+                WAIT_CAUSE_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+            } else if report == best {
+                self.wait_cause_report.fetch_add(1, Ordering::Relaxed);
+                WAIT_CAUSE_REPORT.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.wait_cause_range.fetch_add(1, Ordering::Relaxed);
+                WAIT_CAUSE_RANGE.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        best
     }
 }
 

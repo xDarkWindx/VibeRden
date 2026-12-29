@@ -59,6 +59,10 @@ impl MeshDrawState {
         per_primitive_generics(&self.primitive_header)
     }
 
+    pub(super) const fn primitive_header(&self) -> &[u8; MAXWELL_HEADER_BYTES] {
+        &self.primitive_header
+    }
+
     const fn program_state(&self, stage: ShaderStage) -> MeshProgramState {
         MeshProgramState {
             stage,

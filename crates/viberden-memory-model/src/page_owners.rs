@@ -237,6 +237,121 @@ impl OwnersByPage {
         count
     }
 
+    /// Collects all distinct producer owners present on `[start, end)` using chunk-wise slice
+    /// scans, writing up to 8 owners into `stack_out` (avoiding heap allocation) and spilling any
+    /// excess into `heap_out`. Returns the number of valid entries written to `stack_out`.
+    pub(crate) fn collect_distinct_owners_in_range(
+        &self,
+        start: PageIndex,
+        end: PageIndex,
+        stack_out: &mut [ProducerOwner; 8],
+        heap_out: &mut Vec<ProducerOwner>,
+    ) -> usize {
+        if self.owned_pages == 0 || start >= end {
+            return 0;
+        }
+        let Ok(mut cur) = usize::try_from(start.get()) else {
+            return 0;
+        };
+        let Ok(end_usize) = usize::try_from(end.get()) else {
+            return 0;
+        };
+        let mut stack_len = 0usize;
+        let mut last_seen: Option<&PageOwners> = None;
+        while cur < end_usize {
+            let chunk_idx = cur / PAGE_LEDGER_CHUNK_PAGES;
+            let in_chunk = cur % PAGE_LEDGER_CHUNK_PAGES;
+            let count = PAGE_LEDGER_CHUNK_PAGES
+                .saturating_sub(in_chunk)
+                .min(end_usize.saturating_sub(cur));
+            if count == 0 {
+                break;
+            }
+            if let Some(Some(chunk)) = self.chunks.get(chunk_idx)
+                && let Some(slice) = chunk.get(in_chunk..in_chunk.saturating_add(count))
+            {
+                for owners in slice {
+                    if matches!(owners, PageOwners::None) {
+                        continue;
+                    }
+                    if last_seen == Some(owners) {
+                        continue;
+                    }
+                    last_seen = Some(owners);
+                    for &o in owners.as_slice() {
+                        let used = stack_out.get(..stack_len).unwrap_or(&[]);
+                        if used.contains(&o) || heap_out.contains(&o) {
+                            continue;
+                        }
+                        if let Some(slot) = stack_out.get_mut(stack_len) {
+                            *slot = o;
+                            stack_len = stack_len.saturating_add(1);
+                        } else {
+                            heap_out.push(o);
+                        }
+                    }
+                }
+            }
+            cur = cur.saturating_add(count);
+        }
+        stack_len
+    }
+
+    /// Removes `owner` from a contiguous run starting at `start_page` within a single chunk
+    /// (capped by chunk boundary and `out.len()`), writing each page's [`RemoveOutcome`] into
+    /// `out`. Returns the number of pages processed.
+    pub(crate) fn remove_chunk_outcomes(
+        &mut self,
+        start_page: u64,
+        end_page: u64,
+        owner: ProducerOwner,
+        out: &mut [RemoveOutcome],
+    ) -> usize {
+        if start_page >= end_page || out.is_empty() {
+            return 0;
+        }
+        let Ok(page_usize) = usize::try_from(start_page) else {
+            return 0;
+        };
+        let chunk_idx = page_usize / PAGE_LEDGER_CHUNK_PAGES;
+        let in_chunk = page_usize % PAGE_LEDGER_CHUNK_PAGES;
+        let rem_in_chunk = PAGE_LEDGER_CHUNK_PAGES.saturating_sub(in_chunk);
+        let rem_in_range =
+            usize::try_from(end_page.saturating_sub(start_page)).unwrap_or(usize::MAX);
+        let count = rem_in_chunk.min(rem_in_range).min(out.len());
+        if count == 0 {
+            return 0;
+        }
+        let Some(out_slice) = out.get_mut(..count) else {
+            return 0;
+        };
+        let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) else {
+            out_slice.fill(RemoveOutcome::Empty);
+            return count;
+        };
+        let Some(slice) = chunk.get_mut(in_chunk..in_chunk.saturating_add(count)) else {
+            return 0;
+        };
+        let mut emptied = 0usize;
+        for (owners, res) in slice.iter_mut().zip(out_slice.iter_mut()) {
+            if matches!(owners, PageOwners::None) {
+                *res = RemoveOutcome::Empty;
+                continue;
+            }
+            owners.remove(owner);
+            *res = match *owners {
+                PageOwners::None => {
+                    emptied = emptied.saturating_add(1);
+                    RemoveOutcome::Empty
+                }
+                PageOwners::One(rem) => RemoveOutcome::Sole(rem),
+                PageOwners::Two(_) | PageOwners::Many(_) => RemoveOutcome::Many,
+            };
+        }
+        self.owned_pages = self.owned_pages.saturating_sub(emptied);
+        count
+    }
+
     /// Takes `owner` from `page`. Returns whether nobody is left there.
     pub(crate) fn remove(&mut self, page: PageIndex, owner: ProducerOwner) -> bool {
         matches!(

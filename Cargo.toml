@@ -85,3 +85,8 @@ print_stderr = "deny"
 disallowed_methods = "deny"
 disallowed_macros = "deny"
 disallowed_types = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+

@@ -240,7 +240,8 @@ impl ResidentSurfaceKey {
 impl PartialEq for ResidentSurfaceKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.width == other.width
+        self.phys_ranges.first() == other.phys_ranges.first()
+            && self.width == other.width
             && self.height == other.height
             && self.canonical_format == other.canonical_format
             && self.is_depth_stencil == other.is_depth_stencil
@@ -252,6 +253,7 @@ impl PartialEq for ResidentSurfaceKey {
             && self.is_3d == other.is_3d
             && self.zeta_guest_format == other.zeta_guest_format
             && (Arc::ptr_eq(&self.phys_ranges, &other.phys_ranges)
+                || (self.phys_ranges.len() == 1 && other.phys_ranges.len() == 1)
                 || *self.phys_ranges == *other.phys_ranges)
     }
 }
@@ -737,6 +739,16 @@ struct DirtySurfaceState {
     worker_count: u64,
     /// Ranges pre-marked by `GPUBack` for in-flight async ops (`(pre_mark_seq, phys_ranges)`).
     pending_pre_marks: Vec<PreMarkEntry>,
+    /// Merged sorted disjoint intervals of dirty `SurfaceOrigin::Leftover` surfaces.
+    merged_leftovers: Vec<(u64, u64)>,
+    /// Reusable scratch buffer for rebuilding `merged_leftovers`.
+    scratch_leftovers: Vec<(u64, u64)>,
+    /// Latest dirty leftover ranges published by `VulkanWorker`.
+    worker_leftover_ranges: Vec<(u64, u64)>,
+    /// Dirty leftover surface count from the latest `VulkanWorker` publication.
+    worker_leftover_count: u64,
+    /// Pre-marked leftover ranges for in-flight `HandOverAsync` ops (`plan.rest`).
+    pending_leftover_pre_marks: Vec<PreMarkEntry>,
     /// Highest `pre_mark_seq` retired by `VulkanWorker`.
     retired_seq: u64,
 }
@@ -748,11 +760,38 @@ pub(crate) struct DirtySurfaceIndex {
     min_start: AtomicU64,
     max_end: AtomicU64,
     pa_bloom: ChunkBloom,
+    leftover_count: AtomicU64,
+    leftover_min_start: AtomicU64,
+    leftover_max_end: AtomicU64,
     state: Mutex<DirtySurfaceState>,
 }
 
 impl DirtySurfaceIndex {
+    fn rebuild_and_publish_leftovers_locked(&self, st: &mut DirtySurfaceState) {
+        st.scratch_leftovers.clear();
+        st.scratch_leftovers
+            .extend_from_slice(&st.worker_leftover_ranges);
+        for (_, ranges) in &st.pending_leftover_pre_marks {
+            st.scratch_leftovers.extend_from_slice(ranges);
+        }
+        normalize_phys_ranges(&mut st.scratch_leftovers);
+        let total_leftovers = st.worker_leftover_count.saturating_add(
+            u64::try_from(st.pending_leftover_pre_marks.len()).unwrap_or(u64::MAX),
+        );
+        if st.scratch_leftovers != st.merged_leftovers {
+            std::mem::swap(&mut st.merged_leftovers, &mut st.scratch_leftovers);
+            let (min_s, max_e) = match (st.merged_leftovers.first(), st.merged_leftovers.last()) {
+                (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
+                _ => (u64::MAX, 0),
+            };
+            self.leftover_min_start.store(min_s, Ordering::Release);
+            self.leftover_max_end.store(max_e, Ordering::Release);
+        }
+        self.leftover_count.store(total_leftovers, Ordering::Release);
+    }
+
     fn rebuild_and_publish_locked(&self, st: &mut DirtySurfaceState) {
+        self.rebuild_and_publish_leftovers_locked(st);
         st.scratch_merged.clear();
         st.scratch_merged.extend_from_slice(&st.worker_ranges);
         for (_, ranges) in &st.pending_pre_marks {
@@ -828,6 +867,24 @@ impl DirtySurfaceIndex {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
+    /// Pre-marks `ranges` as dirty `Leftover` ranges for an in-flight `HandOverAsync` op tagged
+    /// with `seq` (retired/cancelled alongside [`Self::pre_mark`]).
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the caller gives its only copy away"
+    )]
+    pub(crate) fn pre_mark_leftovers(&self, seq: u64, ranges: Arc<[(u64, u64)]>) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if seq <= st.retired_seq {
+            return;
+        }
+        st.pending_leftover_pre_marks.push((seq, ranges));
+        self.rebuild_and_publish_leftovers_locked(&mut st);
+    }
+
     pub(crate) fn publish(&self, surfaces: Option<&ResidentSurfaceTable>) {
         self.publish_with_retire(surfaces, None);
     }
@@ -843,6 +900,7 @@ impl DirtySurfaceIndex {
         {
             st.retired_seq = seq;
             st.pending_pre_marks.retain(|(s, _)| *s > seq);
+            st.pending_leftover_pre_marks.retain(|(s, _)| *s > seq);
         }
         st.worker_ranges.clear();
         st.worker_ranges.extend(
@@ -851,6 +909,13 @@ impl DirtySurfaceIndex {
                 .flat_map(ResidentSurfaceTable::drawn_memory),
         );
         st.worker_count = surfaces.map_or(0, ResidentSurfaceTable::dirty_count);
+        st.worker_leftover_ranges.clear();
+        st.worker_leftover_ranges.extend(
+            surfaces
+                .into_iter()
+                .flat_map(ResidentSurfaceTable::drawn_leftover_memory),
+        );
+        st.worker_leftover_count = surfaces.map_or(0, ResidentSurfaceTable::dirty_leftover_count);
         self.rebuild_and_publish_locked(&mut st);
     }
 
@@ -863,8 +928,10 @@ impl DirtySurfaceIndex {
         }
         st.retired_seq = seq;
         let before = st.pending_pre_marks.len();
+        let before_l = st.pending_leftover_pre_marks.len();
         st.pending_pre_marks.retain(|(s, _)| *s > seq);
-        if st.pending_pre_marks.len() != before {
+        st.pending_leftover_pre_marks.retain(|(s, _)| *s > seq);
+        if st.pending_pre_marks.len() != before || st.pending_leftover_pre_marks.len() != before_l {
             self.rebuild_and_publish_locked(&mut st);
         }
     }
@@ -874,8 +941,11 @@ impl DirtySurfaceIndex {
     pub(crate) fn cancel_pre_mark(&self, seq: u64) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let before = st.pending_pre_marks.len();
+        let before_l = st.pending_leftover_pre_marks.len();
         st.pending_pre_marks.retain(|&(other, _)| other != seq);
-        if st.pending_pre_marks.len() != before {
+        st.pending_leftover_pre_marks
+            .retain(|&(other, _)| other != seq);
+        if st.pending_pre_marks.len() != before || st.pending_leftover_pre_marks.len() != before_l {
             self.rebuild_and_publish_locked(&mut st);
         }
     }
@@ -886,6 +956,48 @@ impl DirtySurfaceIndex {
 
     pub(crate) fn count(&self) -> u64 {
         self.count.load(Ordering::Acquire)
+    }
+
+    /// Lock-free conservative overlap check for a single physical bounding box `[min_pa, max_pa)`.
+    #[inline]
+    pub(crate) fn may_overlap_pa_bounds(&self, min_pa: u64, max_pa: u64) -> bool {
+        if min_pa >= max_pa || self.count() == 0 {
+            return false;
+        }
+        let min_s = self.min_start.load(Ordering::Acquire);
+        let max_e = self.max_end.load(Ordering::Acquire);
+        if min_pa >= max_e || max_pa <= min_s {
+            return false;
+        }
+        self.pa_bloom
+            .may_overlap_ranges(&[(min_pa, max_pa.saturating_sub(min_pa))])
+    }
+
+    /// Lock-free fast-reject overlap check against dirty `SurfaceOrigin::Leftover` ranges.
+    pub(crate) fn overlaps_leftovers(&self, ranges: &[(u64, u64)]) -> bool {
+        if self.leftover_count.load(Ordering::Acquire) == 0 || ranges.is_empty() {
+            return false;
+        }
+        let min_s = self.leftover_min_start.load(Ordering::Acquire);
+        let max_e = self.leftover_max_end.load(Ordering::Acquire);
+        let any_in_bbox = ranges
+            .iter()
+            .any(|&(start, len)| len > 0 && start < max_e && start.saturating_add(len) > min_s);
+        if !any_in_bbox {
+            return false;
+        }
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        ranges
+            .iter()
+            .filter(|&&(_, len)| len > 0)
+            .any(|&(start, len)| {
+                let idx = st
+                    .merged_leftovers
+                    .partition_point(|&(s, l)| s.saturating_add(l) <= start);
+                st.merged_leftovers
+                    .get(idx)
+                    .is_some_and(|&(s, _)| s < start.saturating_add(len))
+            })
     }
 
     pub(crate) fn overlaps(&self, ranges: &[(u64, u64)]) -> bool {
@@ -997,6 +1109,9 @@ pub(crate) struct ResidentSurfaceEntry {
     pub(crate) footprint_bytes: usize,
     pub(crate) last_used_seq: u64,
     pub(crate) origin: SurfaceOrigin,
+    /// When `true`, this leftover surface has no allocated `VkImage` yet (`image == null()`) and
+    /// is backed lazily by original drawn images stored in `Maxwell3dVkSession::deferred_origins`.
+    pub(crate) deferred_leftover: bool,
 }
 
 impl ResidentSurfaceEntry {
@@ -1187,6 +1302,30 @@ impl ResidentSurfaceTable {
     /// ascending order.
     pub(crate) fn drawn_memory(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.drawn.covered()
+    }
+
+    /// Physical ranges of dirty `SurfaceOrigin::Leftover` surfaces.
+    pub(crate) fn drawn_leftover_memory(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.by_image
+            .values()
+            .filter_map(|&handle| self.slots.get(handle).ok())
+            .filter(|entry| entry.content.dirty_on_gpu && entry.origin == SurfaceOrigin::Leftover)
+            .flat_map(|entry| entry.key.phys_ranges.iter().copied())
+    }
+
+    /// Count of dirty `SurfaceOrigin::Leftover` surfaces.
+    #[must_use]
+    pub(crate) fn dirty_leftover_count(&self) -> u64 {
+        let mut n = 0_u64;
+        for &handle in self.by_image.values() {
+            if let Ok(entry) = self.slots.get(handle)
+                && entry.content.dirty_on_gpu
+                && entry.origin == SurfaceOrigin::Leftover
+            {
+                n = n.saturating_add(1);
+            }
+        }
+        n
     }
 
     /// Where surfaces came, left or got another content.
@@ -1838,6 +1977,7 @@ pub(crate) mod tests {
             footprint_bytes,
             last_used_seq: 0,
             origin: SurfaceOrigin::Unknown,
+            deferred_leftover: false,
         }
     }
 

@@ -1241,9 +1241,13 @@ impl Maxwell3dVkSession {
             ubo_offset_align,
             min_ssbo_align,
             arena,
+            None,
             reusable_pool,
+            vk::DescriptorPool::null(),
+            false,
             transient,
             &mut self.resident_ssbos,
+            None,
             None,
             None,
             None,
@@ -1664,8 +1668,13 @@ impl Maxwell3dVkSession {
     }
 
     pub(super) fn reset_transient_draw_pools(&mut self) {
+        if !self.in_flight_batches.is_empty() {
+            let _ = self.wait_all_in_flight_batches();
+        }
         self.uniform_keep_cache.clear();
         self.desc_set_cache.clear();
+        self.retire_persistent_desc_pool();
+        self.reusable_desc_pool_allocs = 0;
         if let Some(ctx) = self.context.as_ref() {
             self.upload_arena.reset(ctx);
         }
@@ -2264,9 +2273,13 @@ impl Maxwell3dVkSession {
             ubo_offset_align,
             min_ssbo_align,
             arena,
+            None,
             reusable_pool,
+            vk::DescriptorPool::null(),
+            false,
             transient,
             &mut self.resident_ssbos,
+            None,
             None,
             None,
             None,

@@ -180,6 +180,8 @@ pub(super) struct LastDrawShadersCache {
     pub(super) device_caps_synced: bool,
     pub(super) vertex_input_types: [viberden_shader::VertexInputType; 32],
     pub(super) xfb_config: Option<Arc<XfbConfig>>,
+    pub(super) mesh_registers: Option<viberden_gpu_core::Maxwell3dMeshState>,
+    pub(super) mesh_primitive_header: [u8; viberden_shader::MAXWELL_HEADER_BYTES],
     pub(super) with_tables: ShadersWithTables,
     pub(super) vs: CachedStageTranslation,
     pub(super) fs: CachedStageTranslation,
@@ -698,8 +700,9 @@ impl ImageStage {
                 || (ctx.stencil_state.enable
                     && ((ctx.stencil_state.front.write_mask & 0xFF) != 0
                         || (ctx.stencil_state.back.write_mask & 0xFF) != 0)));
-        let (cur_gmmu_for_memo, cur_host_for_memo) = effective_mapping_epochs(bus);
-        let mapping_counts = MappingCounts::now(bus);
+        let bus_ep = bus.bus_epoch_snapshot(true);
+        let (cur_gmmu_for_memo, cur_host_for_memo) = (bus_ep.gmmu_eff, bus_ep.host_eff);
+        let mapping_counts = MappingCounts::from_epoch_snapshot(bus_ep);
         let cur_mirror_for_memo = if self.cached_mirror_epoch != 0 {
             self.effective_mirror_epoch()
         } else {
@@ -954,6 +957,13 @@ impl ImageStage {
         if can_preload_heap && self.worker.is_none() {
             let _ = self.ensure_worker();
         }
+        let general_feedback = self.config.residency_mode == GpuResidencyMode::Resident
+            && self.config.policies.feedback_barrier_mode() == FeedbackBarrierMode::General;
+        let direct_write_ranges: &[(u64, u64)] = if general_feedback {
+            &[]
+        } else {
+            &active_write_ranges
+        };
         let land_handle = &self.cached_land_handle;
         let surfaces = self.mirror.surfaces(&snapshots);
         let mut res_tex_ctx = ResidentTexLookupCtx {
@@ -967,7 +977,7 @@ impl ImageStage {
             surfaces,
             topology_epoch: cur_topology_for_memo,
             land_epoch: cur_land_for_memo,
-            active_write_ranges: &active_write_ranges,
+            active_write_ranges: direct_write_ranges,
             land_handle,
             phys_range_cache: &mut self.phys_range_cache,
             out_bindings: {
@@ -996,10 +1006,15 @@ impl ImageStage {
         };
         let t_tex = self.perf.start_timer();
         let root_tables = cmd.native_root_tables();
-        let cur_global_tex = bus.global_write_epoch();
-        let cur_non_inline_tex = bus.non_inline_write_epoch();
+        let tex_ep = if cached_rt_zeta_hit.is_some() && resident_storage_images.is_empty() {
+            bus_ep
+        } else {
+            bus.bus_epoch_snapshot(true)
+        };
+        let cur_global_tex = tex_ep.global;
+        let cur_non_inline_tex = tex_ep.non_inline;
         let cur_inline_seq_tex = self.image_inline_page_epochs.seq();
-        let cur_armed_tex = bus.armed_invalidation_epoch();
+        let cur_armed_tex = tex_ep.armed;
         let cur_evict_gen = self.texture_cache.eviction_gen;
         self.draw_seq = self.draw_seq.wrapping_add(1);
         let cur_draw_seq = self.draw_seq;
@@ -1103,19 +1118,19 @@ impl ImageStage {
                     since.is_some_and(|seen| !changes.any_since(seen, bounds))
                 };
                 let feedback_ok = if m.fb_copies != 0 {
-                    m.active_write_ranges == active_write_ranges
+                    m.active_write_ranges.as_slice() == direct_write_ranges
                 } else {
                     // Hundreds of surfaces may make up one texture, so all of them at once first.
                     let written = |&(start, end): &(u64, u64)| {
                         let all = [(start, end.saturating_sub(start))];
-                        ranges_overlap(&all, &active_write_ranges)
+                        ranges_overlap(&all, direct_write_ranges)
                     };
-                    active_write_ranges.is_empty()
+                    direct_write_ranges.is_empty()
                         || m.resident_bindings.iter().zip(&m.resident_bounds).all(
                             |((rb, _), bounds)| {
                                 !written(bounds)
                                     || rb.source.surfaces().all(|key| {
-                                        !ranges_overlap(&key.phys_ranges, &active_write_ranges)
+                                        !ranges_overlap(&key.phys_ranges, direct_write_ranges)
                                     })
                             },
                         )
@@ -1475,7 +1490,15 @@ impl ImageStage {
                             && m.tex_page_stamps.is_empty()
                             && m.normal_textures.iter().all(|t| t.content_id == 0))
                             || (m.tex_armed_invalidation_epoch.is_some()
-                                && cur_armed_tex == m.tex_armed_invalidation_epoch);
+                                && cur_armed_tex == m.tex_armed_invalidation_epoch)
+                            || (!m.tex_armed_region_epochs.is_empty()
+                                && m.tex_armed_region_epochs.is_valid(bus)
+                                && {
+                                    if cur_armed_tex.is_some() && m.all_static_tex_armed {
+                                        m.tex_armed_invalidation_epoch = cur_armed_tex;
+                                    }
+                                    true
+                                });
                         if same_submit
                             && m.desc_words_valid
                             && non_inline_same
@@ -2002,7 +2025,7 @@ impl ImageStage {
                     let saved_write_ranges = if resident_bindings.is_empty() {
                         Vec::new()
                     } else {
-                        active_write_ranges.clone()
+                        direct_write_ranges.to_vec()
                     };
                     let armed_invalidation_epoch = if watched_epochs.all_pages_armed {
                         pre_stage_armed
@@ -2263,8 +2286,6 @@ impl ImageStage {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.tex_fetch_ns, t_tex);
         // `snapshots` is that list. What lands from here on is for the next draw to notice.
         let listed = self.listed;
-        let general_feedback = self.config.residency_mode == GpuResidencyMode::Resident
-            && self.config.policies.feedback_barrier_mode() == FeedbackBarrierMode::General;
         let heap_fetch = if uses_bindless_heap {
             let t_heap = self.perf.start_timer();
             let heap_undo_reverts = bus.undo_reverts();

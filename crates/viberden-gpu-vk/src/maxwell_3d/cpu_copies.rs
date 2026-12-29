@@ -109,6 +109,15 @@ impl Maxwell3dVkSession {
     }
 
     fn record_copy_for_cpu(&mut self, image_id: u64, written: WorkSeq) -> Res<Option<Copy>> {
+        if !self.deferred_rests.is_empty()
+            && let Some(deferred_key) = self
+                .resident_surfaces
+                .find_by_image_id(image_id)
+                .filter(|e| e.deferred_leftover)
+                .map(|e| e.key.clone())
+        {
+            self.materialize_deferred_leftover(&deferred_key)?;
+        }
         let Some(entry) = self.resident_surfaces.find_by_image_id(image_id) else {
             return Ok(None);
         };

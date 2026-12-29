@@ -25,13 +25,13 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotStatsSnapshot, SLOT_WORDS};
 use viberden_gpu_core::maxwell::{
-    AcquireWaiters, BackOp, BackReturnItem, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT,
+    AcquireWaiters, BackDrawDelta, BackOp, BackStageProgress, DEFAULT_FRONT_BATCH_LIMIT,
     Fermi2dBlitSink, FrontRead, FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits,
-    GpuMemoryBus, GpuMemoryReader, KeplerComputeDispatchSnapshot, KeplerComputeSink,
-    Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
-    MaxwellBackExecutor, MaxwellChannelExecutor, MaxwellFrontExecutor, NativeQmdScheduler,
-    ParkedAcquire, QueuedBackOpSink, QueuedFrontDiag, SharedFrontComputeState, SubmitStats,
-    TuringMmeSharedContext,
+    GpuMemoryBus, GpuMemoryReader, InlineCbufBatch, KeplerComputeDispatchSnapshot,
+    KeplerComputeSink, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
+    Maxwell3dDrawSnapshot, Maxwell3dDrawState, MaxwellBackExecutor, MaxwellChannelExecutor,
+    MaxwellFrontExecutor, NativeQmdScheduler, ParkedAcquire, QueuedBackOpSink, QueuedFrontDiag,
+    SharedFrontComputeState, SubmitStats, TuringMmeSharedContext,
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
 use viberden_gpu_core::{
@@ -39,7 +39,7 @@ use viberden_gpu_core::{
     SurfaceMemoryLayout, SurfaceRect, VrTraceCodec, VrTraceLimits, VrTraceMetadata, encode_trace,
 };
 use viberden_gpu_vk::{
-    CPU_READ, QueuedFrame, ShaderDiskCache, VkFermi2dSink, VkFermi2dSinkConfig,
+    CPU_READ, QueuedFrame, ShaderDiskCache, UndoWriteScratch, VkFermi2dSink, VkFermi2dSinkConfig,
     VkKeplerComputeSink, VkKeplerComputeSinkConfig, VkMaxwell3dLandHandle,
     VkMaxwell3dPresentHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
     VkMaxwell3dWindowPresentConfig,
@@ -2361,6 +2361,7 @@ struct CliBusScratch {
     tlb: [CliBusTlbEntry; CLI_BUS_TLB_ENTRIES],
     span: CliBusSpanTlbState,
     exec_op_tag: &'static str,
+    undo_scratch: UndoWriteScratch,
 }
 
 impl Default for CliBusScratch {
@@ -2372,6 +2373,48 @@ impl Default for CliBusScratch {
             tlb: [CliBusTlbEntry::default(); CLI_BUS_TLB_ENTRIES],
             span: CliBusSpanTlbState::default(),
             exec_op_tag: "",
+            undo_scratch: UndoWriteScratch::default(),
+        }
+    }
+}
+
+/// Bulk recycle pool returned from `gpu-back` to `gpu-front` under a single mutex lock per
+/// `OpBatch`, replacing per-item `sync_channel<BackReturnItem>` traffic.
+#[derive(Default)]
+struct SharedBackRecycle {
+    op_batches: Vec<Vec<BackOp>>,
+    draw_states: Vec<Box<Maxwell3dDrawState>>,
+    draw_deltas: Vec<Box<BackDrawDelta>>,
+    cbuf_batches: Vec<Box<InlineCbufBatch>>,
+}
+
+impl SharedBackRecycle {
+    const MAX_OP_BATCHES: usize = 256;
+    const MAX_DRAW_STATES: usize = 512;
+    const MAX_DRAW_DELTAS: usize = 1024;
+    const MAX_CBUF_BATCHES: usize = 1024;
+
+    fn drain_from_executor(&mut self, back_exec: &mut MaxwellBackExecutor) {
+        back_exec.drain_recycled_into(
+            &mut self.draw_states,
+            &mut self.draw_deltas,
+            &mut self.cbuf_batches,
+        );
+        if self.draw_states.len() > Self::MAX_DRAW_STATES {
+            self.draw_states.truncate(Self::MAX_DRAW_STATES);
+        }
+        if self.draw_deltas.len() > Self::MAX_DRAW_DELTAS {
+            self.draw_deltas.truncate(Self::MAX_DRAW_DELTAS);
+        }
+        if self.cbuf_batches.len() > Self::MAX_CBUF_BATCHES {
+            self.cbuf_batches.truncate(Self::MAX_CBUF_BATCHES);
+        }
+    }
+
+    fn push_op_batch(&mut self, mut ops: Vec<BackOp>) {
+        if self.op_batches.len() < Self::MAX_OP_BATCHES {
+            ops.clear();
+            self.op_batches.push(ops);
         }
     }
 }
@@ -3924,6 +3967,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             tlb,
             span,
             exec_op_tag: _,
+            undo_scratch: _,
         } = &mut *scratch;
         phys_ranges.clear();
         resolve_backing_ranges_cached(
@@ -3959,6 +4003,81 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         // sibling surfaces back across `SubmitGate`). `read_gpu*` already lands exact bytes
         // when needed; `try_arm_ro_and_snapshot_physical_pages` still arms pages whose live
         // producer occupies disjoint bytes on the same 4 KiB page.
+        match primary
+            .host()
+            .try_arm_ro_and_snapshot_physical_pages(epoch_ranges)
+        {
+            Ok(Some(stamps)) if !stamps.is_empty() => Ok(Some(stamps)),
+            Ok(_) | Err(_) => Ok(None),
+        }
+    }
+
+    fn arm_ro_gpu_ranges_batch(
+        &mut self,
+        ranges: &[(GpuVAddr, ByteLen)],
+    ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+        if self.guards.is_empty() {
+            let (gpu_va, len) = ranges
+                .first()
+                .copied()
+                .unwrap_or((GpuVAddr::new(0), ByteLen::new(0)));
+            return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+        }
+        if ranges.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut scratch = self.scratch.borrow_mut();
+        let CliBusScratch {
+            phys_ranges,
+            phys_segs,
+            epoch_ranges,
+            tlb,
+            span,
+            exec_op_tag: _,
+            undo_scratch: _,
+        } = &mut *scratch;
+        phys_ranges.clear();
+        for &(gpu_va, len) in ranges {
+            if len.is_zero() {
+                continue;
+            }
+            resolve_backing_ranges_cached(
+                self.guards,
+                self.as_space,
+                gpu_va,
+                len.get(),
+                phys_segs,
+                tlb,
+                span,
+                phys_ranges,
+            )?;
+        }
+        if phys_ranges.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        epoch_ranges.clear();
+        epoch_ranges.reserve(phys_ranges.len());
+        for &(start, run_len) in phys_ranges.iter() {
+            epoch_ranges.push((GuestPAddr::new(start), ByteLen::new(run_len)));
+        }
+        let Some(primary) = self.guards.first() else {
+            let (gpu_va, len) = ranges
+                .first()
+                .copied()
+                .unwrap_or((GpuVAddr::new(0), ByteLen::new(0)));
+            return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+        };
+        if let Some(h) = self.land_handle
+            && h.may_overlap_whole_page_report_phys(phys_ranges)
+        {
+            narrow_whole_page_reports_on_guards(
+                self.guards,
+                h,
+                phys_ranges,
+                true,
+                viberden_gpu_vk::ZPassNarrowReason::Watch,
+            );
+        }
         match primary
             .host()
             .try_arm_ro_and_snapshot_physical_pages(epoch_ranges)
@@ -4037,6 +4156,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 tlb,
                 span,
                 exec_op_tag: _,
+                undo_scratch: _,
             } = &mut *scratch;
             // Zero-alloc single-span TLB fast path covering contiguous GPU buffers directly on stack.
             if let Some((phys_start, _, _, _)) =
@@ -4096,6 +4216,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             tlb,
             span,
             exec_op_tag: _,
+            undo_scratch: _,
         } = &mut *scratch;
         if let Some((phys_start, _, _, _)) =
             lookup_or_fill_span_tlb(self.guards, self.as_space, va, len.get(), span)
@@ -4304,6 +4425,100 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         work_seq: WorkSeq,
     ) -> Result<Option<(u64, u64)>, GpuExecError> {
         self.mark_gpu_image_producer_ranges_inner(image_id, phys_ranges, work_seq, false)
+    }
+
+    fn mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+        out_restamped: &mut Vec<(PageIndex, ContentEpoch)>,
+    ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
+        out_restamped.clear();
+        if phys_ranges.is_empty() {
+            return Ok(None);
+        }
+        if let Some(h) = self.land_handle
+            && h.may_overlap_whole_page_report_phys(phys_ranges)
+        {
+            narrow_whole_page_reports_on_guards(
+                self.guards,
+                h,
+                phys_ranges,
+                false,
+                viberden_gpu_vk::ZPassNarrowReason::Producer,
+            );
+        }
+        let handle = image_handle_from_id(image_id)
+            .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+        let fence_seq = GpuFenceSeq::new(work_seq.get());
+        let single_guard = self.guards.len() == 1;
+        let mut armed_triple = None;
+        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+            let epoch_ranges = &mut scratch.epoch_ranges;
+            epoch_ranges.clear();
+            epoch_ranges.extend(
+                phys_ranges
+                    .iter()
+                    .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len))),
+            );
+            for (idx, guard) in self.guards.iter().enumerate() {
+                if single_guard && idx == 0 {
+                    let triple = guard
+                        .host()
+                        .mark_image_producer_physical_ranges_preserving_beside(
+                            handle,
+                            epoch_ranges,
+                            fence_seq,
+                            work_seq,
+                            out_restamped,
+                        )
+                        .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
+                    armed_triple = Some(triple);
+                } else {
+                    let _ = guard
+                        .host()
+                        .mark_image_producer_physical_ranges_with_armed_epochs(
+                            handle,
+                            epoch_ranges,
+                            fence_seq,
+                            work_seq,
+                        )
+                        .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
+                }
+            }
+            return Ok(armed_triple);
+        }
+        let ranges: Vec<(GuestPAddr, ByteLen)> = phys_ranges
+            .iter()
+            .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len)))
+            .collect();
+        for (idx, guard) in self.guards.iter().enumerate() {
+            if single_guard && idx == 0 {
+                let triple = guard
+                    .host()
+                    .mark_image_producer_physical_ranges_preserving_beside(
+                        handle,
+                        &ranges,
+                        fence_seq,
+                        work_seq,
+                        out_restamped,
+                    )
+                    .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
+                armed_triple = Some(triple);
+            } else {
+                let _ = guard
+                    .host()
+                    .mark_image_producer_physical_ranges_with_armed_epochs(
+                        handle,
+                        &ranges,
+                        fence_seq,
+                        work_seq,
+                    )
+                    .map_err(|err| write_not_registered(&err, image_id, work_seq))?;
+            }
+        }
+        Ok(armed_triple)
     }
 
     fn advance_gpu_image_producer_work_seq(
@@ -4736,6 +4951,14 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         self.inner.begun_armed_invalidation_epoch()
     }
 
+    fn has_in_flight_image_writes(&self) -> bool {
+        self.inner.has_in_flight_image_writes()
+    }
+
+    fn overlaps_in_flight_image_write(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.inner.overlaps_in_flight_image_write(phys_ranges)
+    }
+
     fn non_inline_write_epoch(&self) -> Option<u64> {
         self.inner.non_inline_write_epoch()
     }
@@ -4787,6 +5010,13 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         len: ByteLen,
     ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
         self.inner.arm_ro_gpu_range(gpu_va, len)
+    }
+
+    fn arm_ro_gpu_ranges_batch(
+        &mut self,
+        ranges: &[(GpuVAddr, ByteLen)],
+    ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+        self.inner.arm_ro_gpu_ranges_batch(ranges)
     }
 
     fn forget_leftovers(&mut self, gpu_va: GpuVAddr, len: ByteLen) -> Result<bool, GpuExecError> {
@@ -4935,6 +5165,22 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
     ) -> Result<Option<(u64, u64)>, GpuExecError> {
         self.inner
             .mark_gpu_image_producer_ranges_with_armed_epochs(image_id, phys_ranges, work_seq)
+    }
+
+    fn mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+        out_restamped: &mut Vec<(PageIndex, ContentEpoch)>,
+    ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
+        self.inner
+            .mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
+                image_id,
+                phys_ranges,
+                work_seq,
+                out_restamped,
+            )
     }
 
     fn advance_gpu_image_producer_work_seq(
@@ -7812,9 +8058,11 @@ struct CliFrontReadBridge<'a, 'h, 'g> {
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
     scratch: &'a mut CliBusScratch,
     back_tx: &'a std::sync::mpsc::SyncSender<BackStageMsg>,
-    ret_rx: &'a std::sync::mpsc::Receiver<BackReturnItem>,
+    back_recycle: &'a Mutex<SharedBackRecycle>,
     progress: &'a BackStageProgress,
     front_land_requests: u64,
+    /// L0 1-slot 4 KiB page cache `(gmmu_inval, host_inval, gpu_page_va, phys_page_base)`.
+    last_clean_page: (u64, u64, u64, u64),
 }
 
 impl CliFrontReadBridge<'_, '_, '_> {
@@ -8066,31 +8314,128 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
         Some((id, published))
     }
 
-    fn try_recv_recycled(&mut self) -> Option<BackReturnItem> {
-        self.ret_rx.try_recv().ok()
+    fn drain_recycled_into(&mut self, pools: &mut FrontRecyclePools) {
+        if let Ok(mut guard) = self.back_recycle.try_lock() {
+            let g = &mut *guard;
+            pools.extend_from_shared(
+                &mut g.op_batches,
+                &mut g.draw_states,
+                &mut g.draw_deltas,
+                &mut g.cbuf_batches,
+            );
+        }
     }
 
     fn try_read_gpu_clean_nonblocking(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> bool {
         if dst.is_empty() {
             return true;
         }
+        let va = gpu_va.get();
         if dst.len() == 4
             && let Some(shim) = self.as_view.syncpoint_shim_va()
-            && (gpu_va.get().checked_sub(shim)).is_some_and(|off| off < 4096 && off % 4 == 0)
+            && (va.checked_sub(shim)).is_some_and(|off| off < 4096 && off % 4 == 0)
         {
             return false;
         }
         let Ok(len_u64) = u64::try_from(dst.len()) else {
             return false;
         };
-        let Some((phys_start, true, _, host_inval)) = lookup_or_fill_span_tlb(
-            self.guards,
-            self.as_view,
-            gpu_va.get(),
-            len_u64,
-            &mut self.scratch.span,
-        ) else {
+        let Some(primary) = self.guards.first() else {
             return false;
+        };
+        let page_off = va & 0xFFF;
+        let single_page = page_off.saturating_add(len_u64) <= 0x1000;
+        let (phys_start, host_inval) = if single_page {
+            let gpu_page = va & !0xFFF;
+            let gmmu_inval = self.as_view.invalidation_generation();
+            let cur_host_inval = primary.host().translator().invalidation_epoch();
+            if self.last_clean_page.2 == gpu_page
+                && self.last_clean_page.0 == gmmu_inval
+                && self.last_clean_page.1 == cur_host_inval
+                && self.last_clean_page.3 != u64::MAX
+            {
+                (
+                    self.last_clean_page.3.wrapping_add(page_off),
+                    cur_host_inval,
+                )
+            } else {
+                let Some((p, true, _, h_inval)) = lookup_or_fill_span_tlb(
+                    self.guards,
+                    self.as_view,
+                    va,
+                    len_u64,
+                    &mut self.scratch.span,
+                ) else {
+                    return false;
+                };
+                self.last_clean_page = (gmmu_inval, h_inval, gpu_page, p.wrapping_sub(page_off));
+                (p, h_inval)
+            }
+        } else {
+            if let Some((p, true, _, h_inval)) = lookup_or_fill_span_tlb(
+                self.guards,
+                self.as_view,
+                va,
+                len_u64,
+                &mut self.scratch.span,
+            ) {
+                (p, h_inval)
+            } else {
+                // Multi-page non-contiguous GPFIFO entry: resolve VA-ordered physical segments
+                // non-blockingly, verify no dirty surface/SSBO overlaps, read each segment, and
+                // revalidate both GMMU and host translation epochs.
+                let gmmu_inval = self.as_view.invalidation_generation();
+                let host_inval = primary.host().translator().invalidation_epoch();
+                self.scratch.phys_ranges.clear();
+                if resolve_backing_ranges_cached(
+                    self.guards,
+                    self.as_view,
+                    gpu_va,
+                    len_u64,
+                    &mut self.scratch.phys_segs,
+                    &mut self.scratch.tlb,
+                    &mut self.scratch.span,
+                    &mut self.scratch.phys_ranges,
+                )
+                .is_err()
+                    || self.scratch.phys_ranges.is_empty()
+                {
+                    return false;
+                }
+                if let Some(h) = self.land_handle
+                    && ((h.dirty_surface_count() > 0
+                        && h.overlaps_dirty_phys_ranges(&self.scratch.phys_ranges))
+                        || (h.dirty_ssbo_count() > 0
+                            && h.overlaps_dirty_ssbo_exact_phys_ranges(&self.scratch.phys_ranges)))
+                {
+                    return false;
+                }
+                let Some(primary) = self.guards.first() else {
+                    return false;
+                };
+                let mut written = 0usize;
+                for &(seg_pa, seg_len) in &self.scratch.phys_ranges {
+                    let Ok(seg_usize) = usize::try_from(seg_len) else {
+                        return false;
+                    };
+                    let Some(end) = written.checked_add(seg_usize) else {
+                        return false;
+                    };
+                    let Some(slice) = dst.get_mut(written..end) else {
+                        return false;
+                    };
+                    if primary
+                        .read_physical_bytes(GuestPAddr::new(seg_pa), slice)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    written = end;
+                }
+                return written == dst.len()
+                    && primary.host().translator().invalidation_epoch() == host_inval
+                    && self.as_view.invalidation_generation() == gmmu_inval;
+            }
         };
         if let Some(h) = self.land_handle {
             let single = [(phys_start, len_u64)];
@@ -8106,6 +8451,40 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                 .is_ok()
                 && primary.host().translator().invalidation_epoch() == host_inval
         })
+    }
+
+    fn try_resolve_gpu_phys_nonblocking(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: u64,
+        out: &mut Vec<(u64, u64)>,
+    ) -> bool {
+        out.clear();
+        if len == 0 {
+            return true;
+        }
+        if let Some((p, true, _, _)) = lookup_or_fill_span_tlb(
+            self.guards,
+            self.as_view,
+            gpu_va.get(),
+            len,
+            &mut self.scratch.span,
+        ) {
+            out.push((p, len));
+            return true;
+        }
+        resolve_backing_ranges_cached(
+            self.guards,
+            self.as_view,
+            gpu_va,
+            len,
+            &mut self.scratch.phys_segs,
+            &mut self.scratch.tlb,
+            &mut self.scratch.span,
+            out,
+        )
+        .is_ok()
+            && !out.is_empty()
     }
 
     fn address_space_id(&self) -> u64 {
@@ -9096,6 +9475,22 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
             .mark_gpu_image_producer_ranges_with_armed_epochs(image_id, phys_ranges, work_seq)
     }
 
+    fn mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+        out_restamped: &mut Vec<(PageIndex, ContentEpoch)>,
+    ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
+        self.inner
+            .mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
+                image_id,
+                phys_ranges,
+                work_seq,
+                out_restamped,
+            )
+    }
+
     fn advance_gpu_image_producer_work_seq(
         &mut self,
         image_id: u64,
@@ -9208,19 +9603,42 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         res
     }
 
-    fn wait_rule2_for_phys(&mut self, phys_ranges: &[(u64, u64)]) -> Result<(), GpuExecError> {
+    fn wait_rule2_for_phys(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+        caller: &'static str,
+    ) -> Result<(), GpuExecError> {
         if phys_ranges.is_empty() {
             return Ok(());
         }
         let consumed = self.images_op_progress.consumed_seq();
         let overlap = self.image_writes.overlap_op_seq(phys_ranges, consumed);
         if let Some(target_op) = overlap {
+            let raw_tag = self.inner.scratch.borrow().exec_op_tag;
+            let tag = if raw_tag == "compute" {
+                let total: u64 = phys_ranges.iter().map(|&(_, l)| l).sum();
+                if total <= 64 {
+                    "compute_s64"
+                } else if total <= 4096 {
+                    "compute_4k"
+                } else {
+                    match caller {
+                        "rd" => "compute_lg_rd",
+                        "arm" => "compute_lg_arm",
+                        "fgt" => "compute_lg_fgt",
+                        "wr" => "compute_lg_wr",
+                        _ => "compute_lg",
+                    }
+                }
+            } else {
+                raw_tag
+            };
             let t0 = Instant::now();
             self.wait_images_dropping_gate(target_op)?;
+            let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            record_d2i_iw_tag_wait(tag, elapsed_ns);
             if let Some(h) = self.inner.land_handle {
-                h.record_d2i_img_write_wait(
-                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                );
+                h.record_d2i_img_write_wait(elapsed_ns);
             }
         }
         Ok(())
@@ -9275,7 +9693,7 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         if phys_ranges.is_empty() {
             return Ok(());
         }
-        self.wait_rule2_for_phys(phys_ranges)?;
+        self.wait_rule2_for_phys(phys_ranges, "rd")?;
         let Some(h) = self.inner.land_handle else {
             return Ok(());
         };
@@ -9327,6 +9745,9 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 Ok::<(), GpuExecError>(())
             })?;
         } else if land_surf {
+            if h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges) {
+                self.flush_image_batch()?;
+            }
             land_phys_ranges_with_guards(
                 "gpu read",
                 self.inner.guards,
@@ -9336,6 +9757,10 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 false,
                 true,
             )?;
+        } else if h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges) {
+            // Page-granular overlap without exact byte overlap: flush buffered `ImageStage` ops
+            // so any `HostMemory` page-level producer landing cannot self-deadlock on pending ops.
+            self.flush_image_batch()?;
         }
         Ok(())
     }
@@ -9348,10 +9773,11 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         if phys_ranges.is_empty() || total_bytes == 0 {
             return Ok(());
         }
-        self.wait_rule2_for_phys(phys_ranges)?;
+        self.wait_rule2_for_phys(phys_ranges, "wr")?;
         if total_bytes > DATA_STAGE_UNDO_LARGE_WRITE_BYTES {
             self.wait_images_dropping_gate(self.prev_emitted_op)?;
         }
+        let mut overlaps_dirty_ssbo_after = false;
         if let Some(h) = self.inner.land_handle {
             if is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
                 forget_leftovers_on(self.inner.guards, h, phys_ranges)?;
@@ -9374,11 +9800,18 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 .guards
                 .first()
                 .is_some_and(|g| g.host().producer_cpu_write_overlay());
-            let land_ssbo = !use_overlay
-                && h.dirty_ssbo_count() > 0
-                && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges);
-            if land_ssbo {
+            let overlaps_dirty_ssbo =
+                h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges);
+            if overlaps_dirty_ssbo {
+                // Always flush buffered `ImageStage` ops before `HostMemory::write_two_phase` even
+                // when `use_overlay` is true: an overlay fallback enters `attach_land_handle` ->
+                // `wait_images_for_dirty_ssbos`, which self-deadlocks if the dirty SSBO's op is
+                // still buffered in `ImageStageBatchSender::pending`.
                 self.flush_image_batch()?;
+            }
+            let land_ssbo = !use_overlay && overlaps_dirty_ssbo;
+            overlaps_dirty_ssbo_after = overlaps_dirty_ssbo && !land_ssbo;
+            if land_ssbo {
                 let had_gate = self.take_gate();
                 let cutoff_res = h.wait_images_for_dirty_ssbos(
                     phys_ranges,
@@ -9411,18 +9844,8 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         }
         if total_bytes <= DATA_STAGE_UNDO_LARGE_WRITE_BYTES {
             let needs_undo = self.prev_emitted_op > self.images_op_progress.consumed_seq()
-                || self.inner.land_handle.is_some_and(|h| {
-                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges)
-                });
+                || overlaps_dirty_ssbo_after;
             if needs_undo {
-                let had_gate = std::cell::Cell::new(false);
-                let guards = &self.inner.guards;
-                let submit_gate = self.submit_gate;
-                let commands_run = self.commands_run;
-                let batch_tx = self.batch_tx;
-                let images_op_progress = self.images_op_progress;
-                let undo_journal = self.undo_journal;
-                let prune_target = self.current_write_op;
                 let mut stack_undo = [(0_u64, 0_usize); 64];
                 let mut heap_undo: Vec<(u64, usize)> = Vec::new();
                 let undo_ranges: &[(u64, usize)] = if phys_ranges.len() <= stack_undo.len() {
@@ -9445,57 +9868,229 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     }
                     heap_undo.as_slice()
                 };
-                self.undo_journal.record_batch_before_write(
-                    self.current_write_op,
-                    undo_ranges,
-                    |pa, dst| {
-                        let Some(primary) = guards.first() else {
-                            dst.fill(0);
-                            return Ok(());
-                        };
-                        primary
-                            .read_physical_bytes(GuestPAddr::new(pa), dst)
-                            .map_err(|_| GpuExecError::InvalidSurface("undo_read_prev_failed"))
-                    },
-                    || {
-                        had_gate.set(
-                            commands_run
-                                .try_borrow_mut()
-                                .ok()
-                                .and_then(|mut g| g.take())
-                                .is_some(),
-                        );
-                        // Ensure ImageStage can prune entries pushed at `current_write_op` even
-                        // when no ImageOp carrying that op_seq has been emitted yet.
-                        if let Ok(mut btx) = batch_tx.try_borrow_mut() {
-                            if prune_target
-                                > btx.last_sent_op.load(std::sync::atomic::Ordering::Acquire)
-                            {
-                                if prune_target > btx.max_op_seq {
-                                    btx.max_op_seq = prune_target;
-                                }
-                                btx.pending.push(BatchedImageOp::PruneFence {
-                                    op_seq: prune_target,
-                                });
-                                btx.flush_without_gate_borrow();
-                            } else if images_op_progress.consumed_seq() >= prune_target {
-                                undo_journal.prune_up_to(prune_target);
-                            } else {
-                                btx.flush_without_gate_borrow();
-                            }
-                        }
-                    },
-                    || {
-                        if had_gate.replace(false)
-                            && let Ok(mut g) = commands_run.try_borrow_mut()
-                        {
-                            *g = Some(submit_gate.run_commands());
-                        }
-                    },
-                )?;
+                self.record_undo_for_phys_slices(undo_ranges)?;
             }
         }
         Ok(())
+    }
+
+    fn record_undo_for_phys_slices(&mut self, undo_ranges: &[(u64, usize)]) -> Result<(), GpuExecError> {
+        let had_gate = std::cell::Cell::new(false);
+        let guards = &self.inner.guards;
+        let submit_gate = self.submit_gate;
+        let commands_run = self.commands_run;
+        let batch_tx = self.batch_tx;
+        let images_op_progress = self.images_op_progress;
+        let undo_journal = self.undo_journal;
+        let prune_target = self.current_write_op;
+        let mut scratch_guard = self.inner.scratch.borrow_mut();
+        self.undo_journal.record_batch_before_write_with_scratch(
+            self.current_write_op,
+            undo_ranges,
+            &mut scratch_guard.undo_scratch,
+            |pa, dst| {
+                let Some(primary) = guards.first() else {
+                    dst.fill(0);
+                    return Ok(());
+                };
+                primary
+                    .read_physical_bytes(GuestPAddr::new(pa), dst)
+                    .map_err(|_| GpuExecError::InvalidSurface("undo_read_prev_failed"))
+            },
+            || {
+                had_gate.set(
+                    commands_run
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                        .is_some(),
+                );
+                // Ensure ImageStage can prune entries pushed at `current_write_op` even
+                // when no ImageOp carrying that op_seq has been emitted yet.
+                if let Ok(mut btx) = batch_tx.try_borrow_mut() {
+                    if prune_target > btx.last_sent_op.load(std::sync::atomic::Ordering::Acquire) {
+                        if prune_target > btx.max_op_seq {
+                            btx.max_op_seq = prune_target;
+                        }
+                        btx.pending.push(BatchedImageOp::PruneFence {
+                            op_seq: prune_target,
+                        });
+                        btx.flush_without_gate_borrow();
+                    } else if images_op_progress.consumed_seq() >= prune_target {
+                        undo_journal.prune_up_to(prune_target);
+                    } else {
+                        btx.flush_without_gate_borrow();
+                    }
+                }
+            },
+            || {
+                if had_gate.replace(false)
+                    && let Ok(mut g) = commands_run.try_borrow_mut()
+                {
+                    *g = Some(submit_gate.run_commands());
+                }
+            },
+        )
+    }
+
+    /// Fused single-TLB-lookup fast path for `CONST_BUFFER_DATA` inline batches: resolves each
+    /// run's physical span once, checks Rule 2 and dirty surfaces/SSBOs once, skips equal writes
+    /// lock-free without acquiring `AdmissionGate` or recording undo, and commits only dirty runs.
+    fn write_inline_cbuf_batch_fast<'a, const MAX_BATCH: usize>(
+        &mut self,
+        writes: &[(GpuVAddr, &'a [u8])],
+        out_written_phys: &mut [(u64, &'a [u8])],
+    ) -> Result<Option<usize>, GpuExecError> {
+        let shim_va = self.inner.as_space.syncpoint_shim_va();
+        let mut phys_writes = [(GuestPAddr::new(0), &[][..]); MAX_BATCH];
+        let mut phys_ranges = [(0_u64, 0_u64); MAX_BATCH];
+        let mut n = 0_usize;
+        let mut total_bytes = 0_usize;
+        let mut common_host_inval: Option<u64> = None;
+        let mut max_seen_end = 0_u64;
+        {
+            let mut scratch = self.inner.scratch.borrow_mut();
+            for &(gpu_va, src) in writes {
+                if src.is_empty() {
+                    continue;
+                }
+                if src.len() == 4
+                    && let Some(shim) = shim_va
+                    && gpu_va.get() >= shim
+                    && gpu_va.get().wrapping_sub(shim).trailing_zeros() >= 2
+                {
+                    return Ok(None);
+                }
+                let Ok(len_u64) = u64::try_from(src.len()) else {
+                    return Ok(None);
+                };
+                total_bytes = total_bytes.saturating_add(src.len());
+                if total_bytes > DATA_STAGE_UNDO_LARGE_WRITE_BYTES {
+                    return Ok(None);
+                }
+                let Some((phys_start, _, true, host_inval)) = lookup_or_fill_span_tlb(
+                    self.inner.guards,
+                    self.inner.as_space,
+                    gpu_va.get(),
+                    len_u64,
+                    &mut scratch.span,
+                ) else {
+                    return Ok(None);
+                };
+                match common_host_inval {
+                    None => common_host_inval = Some(host_inval),
+                    Some(prev) if prev == host_inval => {}
+                    _ => return Ok(None),
+                }
+                let Some(end_pa) = phys_start.checked_add(len_u64) else {
+                    return Ok(None);
+                };
+                if phys_start < max_seen_end
+                    && let Some(prev_slice) = phys_ranges.get(..n)
+                {
+                    for &(prev_start, prev_len) in prev_slice {
+                        let prev_end = prev_start.saturating_add(prev_len);
+                        if phys_start < prev_end && prev_start < end_pa {
+                            return Ok(None);
+                        }
+                    }
+                }
+                if end_pa > max_seen_end {
+                    max_seen_end = end_pa;
+                }
+                if let (Some(pw), Some(pr)) = (phys_writes.get_mut(n), phys_ranges.get_mut(n)) {
+                    *pw = (GuestPAddr::new(phys_start), src);
+                    *pr = (phys_start, len_u64);
+                    n = n.saturating_add(1);
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+        if n == 0 {
+            return Ok(Some(0));
+        }
+        let (Some(host_inval), Some(pr_slice), Some(pw_slice)) = (
+            common_host_inval,
+            phys_ranges.get(..n),
+            phys_writes.get(..n),
+        ) else {
+            return Ok(None);
+        };
+        self.wait_rule2_for_phys(pr_slice, "wr")?;
+        if let Some(h) = self.inner.land_handle
+            && (h.may_overlap_whole_page_report_phys(pr_slice)
+                || (h.dirty_surface_count() > 0
+                    && (h.overlaps_dirty_leftovers(pr_slice)
+                        || h.overlaps_dirty_phys_ranges(pr_slice)))
+                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(pr_slice)))
+        {
+            return Ok(None);
+        }
+        let mut dirty_pw = [(GuestPAddr::new(0), &[][..]); MAX_BATCH];
+        let mut dirty_undo = [(0_u64, 0_usize); MAX_BATCH];
+        let mut dirty_n = 0_usize;
+        {
+            let Some(primary) = self.inner.guards.first() else {
+                return Ok(None);
+            };
+            for &(pa, src) in pw_slice {
+                match primary.bytes_equal_physical(pa, src) {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        if let (Some(dpw), Some(du)) =
+                            (dirty_pw.get_mut(dirty_n), dirty_undo.get_mut(dirty_n))
+                        {
+                            *dpw = (pa, src);
+                            *du = (pa.get(), src.len());
+                            dirty_n = dirty_n.saturating_add(1);
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    Err(_) => return Ok(None),
+                }
+            }
+            if dirty_n == 0 {
+                if primary.host().translator().invalidation_epoch() == host_inval {
+                    return Ok(Some(0));
+                }
+                return Ok(None);
+            }
+        }
+        let (Some(dirty_pw_slice), Some(dirty_undo_slice)) =
+            (dirty_pw.get(..dirty_n), dirty_undo.get(..dirty_n))
+        else {
+            return Ok(None);
+        };
+        if self.prev_emitted_op > self.images_op_progress.consumed_seq() {
+            self.record_undo_for_phys_slices(dirty_undo_slice)?;
+        }
+        let _data_op = viberden_gpu_vk::enter_data_op_seq(self.current_write_op);
+        let Some(primary) = self.inner.guards.first() else {
+            return Ok(None);
+        };
+        let mut dirty_indices = [0_usize; MAX_BATCH];
+        if let Ok(Some(dirty_count)) = primary
+            .try_write_physical_gpu_inline_cbuf_batch::<MAX_BATCH, _>(
+                dirty_pw_slice,
+                false,
+                &mut dirty_indices,
+                || primary.host().translator().invalidation_epoch() == host_inval,
+            )
+        {
+            let mut out_n = 0_usize;
+            for &idx in dirty_indices.get(..dirty_count).unwrap_or(&[]) {
+                if let Some(&(pa, slice)) = dirty_pw_slice.get(idx)
+                    && let Some(slot) = out_written_phys.get_mut(out_n)
+                {
+                    *slot = (pa.get(), slice);
+                    out_n = out_n.saturating_add(1);
+                }
+            }
+            return Ok(Some(out_n));
+        }
+        Ok(None)
     }
 
     fn resolve_mapped_phys_for_read(&self, gpu_va: GpuVAddr, len: usize) -> Vec<(u64, u64)> {
@@ -9591,11 +10186,10 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 self.prepare_write_phys(&single, src.len())?;
             } else {
                 let mut ranges = Vec::new();
-                if self
+                let _ = self
                     .inner
-                    .resolve_gpu_physical_ranges(gpu_va, len_bl, &mut ranges)
-                    .is_ok()
-                {
+                    .resolve_gpu_physical_ranges(gpu_va, len_bl, &mut ranges);
+                if !ranges.is_empty() {
                     self.prepare_write_phys(&ranges, src.len())?;
                 }
             }
@@ -9654,6 +10248,20 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         writes: &[(GpuVAddr, &'a [u8])],
         out_written_phys: &mut [(u64, &'a [u8])],
     ) -> Result<Option<usize>, GpuExecError> {
+        if writes.is_empty() {
+            return Ok(Some(0));
+        }
+        if self.inner.guards.len() == 1 && writes.len() <= out_written_phys.len() {
+            let fast = match writes.len() {
+                1..=4 => self.write_inline_cbuf_batch_fast::<4>(writes, out_written_phys)?,
+                5..=16 => self.write_inline_cbuf_batch_fast::<16>(writes, out_written_phys)?,
+                17..=64 => self.write_inline_cbuf_batch_fast::<64>(writes, out_written_phys)?,
+                _ => None,
+            };
+            if let Some(written) = fast {
+                return Ok(Some(written));
+            }
+        }
         if writes
             .iter()
             .any(|&(va, src)| self.syncpoint_shim_id(va, src.len()).is_some())
@@ -9824,6 +10432,16 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             .resolve_single_span_phys_mapped_prefix(gpu_va, len)
     }
 
+    fn has_in_flight_image_writes(&self) -> bool {
+        self.image_writes.has_known_ranges()
+    }
+
+    fn overlaps_in_flight_image_write(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        let consumed = self.images_op_progress.consumed_seq();
+        self.image_writes
+            .overlaps_known_ranges_after(phys_ranges, consumed)
+    }
+
     fn bytes_equal_physical(&self, phys: u64, expected: &[u8]) -> Option<bool> {
         if !expected.is_empty()
             && self.image_writes.overlaps_after(
@@ -9898,23 +10516,81 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         if !len.is_zero() {
             if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len) {
                 let single = [(pa, len.get())];
-                self.wait_rule2_for_phys(&single)?;
+                self.wait_rule2_for_phys(&single, "arm")?;
+                if self.inner.land_handle.is_some_and(|h| {
+                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single)
+                }) {
+                    self.flush_image_batch()?;
+                }
             } else {
                 let mut ranges = Vec::new();
                 self.inner
                     .resolve_gpu_physical_ranges(gpu_va, len, &mut ranges)?;
-                self.wait_rule2_for_phys(&ranges)?;
+                self.wait_rule2_for_phys(&ranges, "arm")?;
+                if self.inner.land_handle.is_some_and(|h| {
+                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&ranges)
+                }) {
+                    self.flush_image_batch()?;
+                }
             }
         }
         self.inner.arm_ro_gpu_range(gpu_va, len)
     }
 
+    fn arm_ro_gpu_ranges_batch(
+        &mut self,
+        ranges: &[(GpuVAddr, ByteLen)],
+    ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+        if !ranges.is_empty() {
+            let mut all_phys = Vec::with_capacity(ranges.len());
+            for &(gpu_va, len) in ranges {
+                if len.is_zero() {
+                    continue;
+                }
+                if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len) {
+                    all_phys.push((pa, len.get()));
+                } else {
+                    self.inner
+                        .resolve_gpu_physical_ranges(gpu_va, len, &mut all_phys)?;
+                }
+            }
+            if !all_phys.is_empty() {
+                self.wait_rule2_for_phys(&all_phys, "arm")?;
+                if self.inner.land_handle.is_some_and(|h| {
+                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&all_phys)
+                }) {
+                    self.flush_image_batch()?;
+                }
+            }
+        }
+        self.inner.arm_ro_gpu_ranges_batch(ranges)
+    }
+
     fn forget_leftovers(&mut self, gpu_va: GpuVAddr, len: ByteLen) -> Result<bool, GpuExecError> {
+        let Some(handle) = self.inner.land_handle else {
+            return Ok(false);
+        };
+        if !handle.forgets_leftovers_enabled()
+            || is_image_stage_thread()
+            || !is_buffer_access(self.inner.scratch.borrow().exec_op_tag)
+        {
+            return Ok(false);
+        }
         let mut phys_ranges = Vec::new();
         self.inner
             .resolve_gpu_physical_ranges(gpu_va, len, &mut phys_ranges)?;
-        self.wait_rule2_for_phys(&phys_ranges)?;
-        self.inner.forget_leftovers(gpu_va, len)
+        // Fast path: if a leftover is already published/pre-marked in `DirtySurfaceIndex`,
+        // forget it immediately without waiting for unrelated in-flight RTs on `ImageStage`.
+        if handle.overlaps_dirty_leftovers(&phys_ranges)
+            && forget_leftovers_on(self.inner.guards, handle, &phys_ranges)?
+        {
+            return Ok(true);
+        }
+        self.wait_rule2_for_phys(&phys_ranges, "fgt")?;
+        if !handle.overlaps_dirty_leftovers(&phys_ranges) {
+            return Ok(false);
+        }
+        forget_leftovers_on(self.inner.guards, handle, &phys_ranges)
     }
 
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
@@ -10039,6 +10715,22 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
     ) -> Result<Option<(u64, u64)>, GpuExecError> {
         self.inner
             .mark_gpu_image_producer_ranges_with_armed_epochs(image_id, phys_ranges, work_seq)
+    }
+
+    fn mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+        out_restamped: &mut Vec<(PageIndex, ContentEpoch)>,
+    ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
+        self.inner
+            .mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
+                image_id,
+                phys_ranges,
+                work_seq,
+                out_restamped,
+            )
     }
 
     fn advance_gpu_image_producer_work_seq(
@@ -10215,12 +10907,15 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
     }
 
     fn select_zpass_counter(&mut self, counter: Option<ChannelHandle>) -> Result<(), GpuExecError> {
-        let op = self
+        let maybe_op = self
             .data
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
             .prepare_select_zpass(counter);
-        self.emit_op(op)
+        if let Some(op) = maybe_op {
+            self.emit_op(op)?;
+        }
+        Ok(())
     }
 
     fn clear_zpass_counter(&mut self, counter: ChannelHandle) -> Result<(), GpuExecError> {
@@ -10516,7 +11211,6 @@ struct AsyncGpuPipelineBackend {
 impl AsyncGpuPipelineBackend {
     const DEFAULT_FRONT_QUEUE_CAP: usize = 64;
     const DEFAULT_BACK_QUEUE_CAP: usize = 256;
-    const DEFAULT_RETURN_QUEUE_CAP: usize = 2048;
 
     fn spawn(
         inner: CliMaxwellGpuBackend,
@@ -10574,8 +11268,8 @@ impl AsyncGpuPipelineBackend {
             std::sync::mpsc::sync_channel::<PullerMsg>(front_queue_capacity.max(1));
         let (back_tx, back_rx) =
             std::sync::mpsc::sync_channel::<BackStageMsg>(back_queue_capacity.max(1));
-        let (ret_tx, ret_rx) =
-            std::sync::mpsc::sync_channel::<BackReturnItem>(Self::DEFAULT_RETURN_QUEUE_CAP);
+        let back_recycle = Arc::new(Mutex::new(SharedBackRecycle::default()));
+        let back_recycle_back = Arc::clone(&back_recycle);
 
         // A full queue needs no wake: the front looks for released channels after each message.
         let waiters = AcquireWaiters::default();
@@ -10779,6 +11473,7 @@ impl AsyncGpuPipelineBackend {
                                             split_image.compute_perf_snapshot().last_vk_error,
                                         ));
                                     }
+                                    split_image.flush_return_batch();
                                 } else if op_seq != 0 {
                                     img_op_progress.advance_to(op_seq);
                                     img_undo.prune_up_to(op_seq);
@@ -11131,6 +11826,7 @@ impl AsyncGpuPipelineBackend {
                                 if pending_commit_seq != 0 {
                                     split_image.commit_progress(pending_commit_seq);
                                 }
+                                split_image.flush_return_batch();
                                 drop(as_view_opt);
                                 let _ = img_ret_tx.try_send(batch.ops);
                             }
@@ -11918,10 +12614,11 @@ impl AsyncGpuPipelineBackend {
                                                         if let Some(pa) =
                                                             bus.resolve_single_span_phys(addr, len)
                                                         {
-                                                            image_writes_arc.note_known_word(
+                                                            image_writes_arc.note_known_report(
                                                                 op_seq,
                                                                 pa,
                                                                 payload,
+                                                                len.get() >= 8,
                                                                 prog_ref.consumed_seq(),
                                                             );
                                                         }
@@ -11965,6 +12662,18 @@ impl AsyncGpuPipelineBackend {
                                                         let img_op = split_data
                                                             .prepare_zpass_report(&report, &mut bus);
                                                         let op_seq = img_op.op_seq();
+                                                        if let Some(pa) = bus.resolve_single_span_phys(
+                                                            addr,
+                                                            ByteLen::new(u64::from(byte_len)),
+                                                        ) {
+                                                            image_writes_arc.note_known_report(
+                                                                op_seq,
+                                                                pa,
+                                                                payload,
+                                                                byte_len >= 8,
+                                                                prog_ref.consumed_seq(),
+                                                            );
+                                                        }
                                                         if let Err(err) = batch_tx_cell
                                                             .borrow_mut()
                                                             .push(
@@ -12017,6 +12726,21 @@ impl AsyncGpuPipelineBackend {
                                                         let img_op = split_data
                                                             .prepare_zpass_report(&report, &mut bus);
                                                         let op_seq = img_op.op_seq();
+                                                        if let viberden_gpu_core::Maxwell3dReportValue::Known(val) =
+                                                            report.value
+                                                            && let Some(pa) = bus.resolve_single_span_phys(
+                                                                addr,
+                                                                ByteLen::new(u64::from(byte_len)),
+                                                            )
+                                                        {
+                                                            image_writes_arc.note_known_report(
+                                                                op_seq,
+                                                                pa,
+                                                                val,
+                                                                byte_len >= 8,
+                                                                prog_ref.consumed_seq(),
+                                                            );
+                                                        }
                                                         if let Err(err) = batch_tx_cell
                                                             .borrow_mut()
                                                             .push(
@@ -12179,23 +12903,8 @@ impl AsyncGpuPipelineBackend {
                                             drop(batch_tx_cell);
                                             commands_run = commands_cell.into_inner();
                                             drop(commands_run);
-                                            while let Some(s) =
-                                                back_exec.take_recycled_draw_state()
-                                            {
-                                                let _ = ret_tx
-                                                    .try_send(BackReturnItem::DrawState(s));
-                                            }
-                                            while let Some(d) =
-                                                back_exec.take_recycled_draw_delta()
-                                            {
-                                                let _ = ret_tx
-                                                    .try_send(BackReturnItem::DrawDelta(d));
-                                            }
-                                            while let Some(c) =
-                                                back_exec.take_recycled_cbuf_batch()
-                                            {
-                                                let _ = ret_tx
-                                                    .try_send(BackReturnItem::CbufBatch(c));
+                                            if let Ok(mut g) = back_recycle_back.lock() {
+                                                g.drain_from_executor(back_exec);
                                             }
                                             if let Some(t0) = t_batch {
                                                 current_back_ns = current_back_ns.saturating_add(
@@ -12232,8 +12941,9 @@ impl AsyncGpuPipelineBackend {
                                         });
                                     }
                                 }
-                                ops.clear();
-                                let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));
+                                if let Ok(mut g) = back_recycle_back.lock() {
+                                    g.push_op_batch(ops);
+                                }
                                 viberden_frame_trace::point(viberden_frame_trace::Kind::DataBatchEnd, end_seq);
                                 let _ = image_tx.send(ImageStageMsg::BatchEnd { end_seq });
                             }
@@ -12577,23 +13287,8 @@ impl AsyncGpuPipelineBackend {
                                                         break;
                                                     }
                                                 }
-                                                while let Some(s) =
-                                                    back_exec.take_recycled_draw_state()
-                                                {
-                                                    let _ = ret_tx
-                                                        .try_send(BackReturnItem::DrawState(s));
-                                                }
-                                                while let Some(d) =
-                                                    back_exec.take_recycled_draw_delta()
-                                                {
-                                                    let _ = ret_tx
-                                                        .try_send(BackReturnItem::DrawDelta(d));
-                                                }
-                                                while let Some(c) =
-                                                    back_exec.take_recycled_cbuf_batch()
-                                                {
-                                                    let _ = ret_tx
-                                                        .try_send(BackReturnItem::CbufBatch(c));
+                                                if let Ok(mut g) = back_recycle_back.lock() {
+                                                    g.drain_from_executor(back_exec);
                                                 }
                                                 (
                                                     sink_3d.sink3d_ns,
@@ -12631,8 +13326,9 @@ impl AsyncGpuPipelineBackend {
                                         ));
                                     }
                                 }
-                                ops.clear();
-                                let _ = ret_tx.try_send(BackReturnItem::OpBatch(ops));
+                                if let Ok(mut g) = back_recycle_back.lock() {
+                                    g.push_op_batch(ops);
+                                }
                                 viberden_frame_trace::point(
                                     viberden_frame_trace::Kind::BackBatchEnd,
                                     end_seq,
@@ -13089,9 +13785,10 @@ impl AsyncGpuPipelineBackend {
                                     land_handle: front_land_handle.as_ref(),
                                     scratch: bus_scratch,
                                     back_tx: &back_tx_guard.back_tx,
-                                    ret_rx: &ret_rx,
+                                    back_recycle: &back_recycle,
                                     progress: &front_progress,
                                     front_land_requests: 0,
+                                    last_clean_page: (0, 0, u64::MAX, u64::MAX),
                                 };
                                 let (front_completed, front_stats, front_diag) = {
                                     let mut sink = QueuedBackOpSink::new(
@@ -13371,9 +14068,10 @@ impl AsyncGpuPipelineBackend {
                                         land_handle: front_land_handle.as_ref(),
                                         scratch: &mut bus_scratch,
                                         back_tx: &back_tx_guard.back_tx,
-                                        ret_rx: &ret_rx,
+                                        back_recycle: &back_recycle,
                                         progress: &front_progress,
                                         front_land_requests: 0,
+                                        last_clean_page: (0, 0, u64::MAX, u64::MAX),
                                     };
                                     let (front_error, front_stats, front_diag) = {
                                         viberden_frame_trace::point(
@@ -24224,6 +24922,35 @@ fn log_run_stop_with_swapchain(
     }
 }
 
+static D2I_IW_TAG_WAITS: std::sync::LazyLock<
+    Mutex<std::collections::BTreeMap<&'static str, (u64, u64)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
+
+fn record_d2i_iw_tag_wait(tag: &'static str, ns: u64) {
+    let key = if tag.is_empty() { "untagged" } else { tag };
+    let mut map = D2I_IW_TAG_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = map.entry(key).or_insert((0, 0));
+    entry.0 = entry.0.saturating_add(1);
+    entry.1 = entry.1.saturating_add(ns);
+}
+
+fn format_d2i_iw_tag_waits() -> String {
+    let map = D2I_IW_TAG_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut items: Vec<(&'static str, u64, u64)> =
+        map.iter().map(|(&k, &(c, ns))| (k, c, ns)).collect();
+    items.sort_by(|a, b| b.2.cmp(&a.2));
+    items
+        .into_iter()
+        .take(8)
+        .map(|(k, c, ns)| format!("{k}:{c}/{:.1}ms", ns as f64 / 1e6))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `mem_diag` line: every way a guest access can be refused although its address is valid.
 fn format_host_memory_diag_line(
     counters: &viberden_host_mem::HostMemoryCounters,
@@ -24705,12 +25432,15 @@ fn finish_run_session_artifacts(
         let cd = summary.gpu_exec_diag.cbuf_diag;
         if cd != viberden_gpu_vk::CbufCacheDiag::default() {
             writer.write_config_line(&format!(
-                "[Stop] cbuf_diag: slow_hit={} unarm_eq={} unarm_eq_b={} unarm_chg={} arm_inval={} new={} dirty_ssbo={} evict={} arm_ok={} arm_decl={} eq_cf=(0:{} 1:{} 2+:{} cs16:{} blk:{})",
+                "[Stop] cbuf_diag: slow_hit={} unarm_eq={} unarm_eq_b={} unarm_chg={} arm_inval={} inv_why=(inl:{} ni:{} mp:{}) new={} dirty_ssbo={} evict={} arm_ok={} arm_decl={} eq_cf=(0:{} 1:{} 2+:{} cs16:{} blk:{} blk_pg:{})",
                 cd.slow_l1_miss_epoch_hit,
                 cd.slow_unarmed_eq,
                 cd.unarmed_eq_bytes,
                 cd.slow_unarmed_chg,
                 cd.slow_armed_inval,
+                cd.arm_inval_inline,
+                cd.arm_inval_non_inline,
+                cd.arm_inval_multipage,
                 cd.slow_new,
                 cd.slow_dirty_ssbo,
                 cd.evictions,
@@ -24721,6 +25451,7 @@ fn finish_run_session_artifacts(
                 cd.unarm_eq_cf2p,
                 cd.unarm_eq_cs16,
                 cd.unarm_eq_blocked,
+                cd.blk_page_hot,
             ))?;
         }
         if vk_perf.ssbo_ro_misses != 0 {
@@ -24821,6 +25552,126 @@ fn finish_run_session_artifacts(
                 }
             }
             writer.write_config_line(&format!("[Stop] overlay_target_diag: {parts}"))?;
+        }
+        let (iw_unk, iw_rep, iw_rng) = viberden_gpu_vk::global_image_write_wait_causes();
+        if iw_unk > 0 || iw_rep > 0 || iw_rng > 0 {
+            let tags_str = format_d2i_iw_tag_waits();
+            writer.write_config_line(&format!(
+                "[Stop] d2i_iw_causes: unknown={iw_unk} report={iw_rep} range={iw_rng} tags=[{tags_str}]"
+            ))?;
+        }
+        let (h_o1, h_owed, h_stat, h_me, h_mw, h_fpv) = viberden_gpu_vk::global_heap_diag();
+        if h_o1 > 0 || h_owed > 0 || h_stat > 0 || h_me > 0 || h_mw > 0 {
+            let hns = viberden_gpu_vk::global_heap_ns_diag();
+            writer.write_config_line(&format!(
+                "[Stop] heap_diag: fast_o1={h_o1} fast_owed={h_owed} slow_static={h_stat} match_empty={h_me} match_work={h_mw} follow_page_val={h_fpv} ms=(st_ok:{:.1} tic:{:.1} tsc:{:.1} wat:{:.1} mat:{:.1})",
+                hns[0] as f64 / 1e6,
+                hns[1] as f64 / 1e6,
+                hns[2] as f64 / 1e6,
+                hns[3] as f64 / 1e6,
+                hns[4] as f64 / 1e6,
+            ))?;
+        }
+        let (cp_tex, cp_loc, cp_prb, cp_col, cp_ret, cp_ovl, cp_n) =
+            viberden_gpu_vk::global_cp_ssbo_diag();
+        if cp_n > 0 {
+            writer.write_config_line(&format!(
+                "[Stop] cp_ssbo_diag: probes={cp_n} texels_ms={:.1} locate_ms={:.1} probe_ms={:.1} coalesce_ms={:.1} retries={cp_ret} overlap_clusters={cp_ovl}",
+                cp_tex as f64 / 1e6,
+                cp_loc as f64 / 1e6,
+                cp_prb as f64 / 1e6,
+                cp_col as f64 / 1e6,
+            ))?;
+        }
+        let sp = viberden_gpu_vk::global_ssbo_probe_diag();
+        if sp[0] > 0 || sp[1] > 0 || sp[2] > 0 || sp[3] > 0 || sp[5] > 0 || sp[6] > 0 || sp[10] > 0
+        {
+            writer.write_config_line(&format!(
+                "[Stop] ssbo_probe_diag: fast_ro={} fast_stamp={} dirty_fast={} dirty_ref={}/{:.1}ms ro_clean={}(hot:{} gmmu:{} oth:{}) hot_why=(surf:{} sub:{} inl:{} ni:{}) patch={}/{:.1}ms hot_ms={:.1} host_upg={} miss={} ev=(lru:{} inv:{} join:{}) no_stamps={}",
+                sp[0],
+                sp[1],
+                sp[2],
+                sp[3],
+                sp[4] as f64 / 1e6,
+                sp[5],
+                sp[16],
+                sp[17],
+                sp[18],
+                sp[19],
+                sp[20],
+                sp[21],
+                sp[22],
+                sp[6],
+                sp[7] as f64 / 1e6,
+                sp[8] as f64 / 1e6,
+                sp[9],
+                sp[10],
+                sp[12],
+                sp[13],
+                sp[14],
+                sp[15],
+            ))?;
+        }
+        let spd = viberden_gpu_vk::global_ssbo_patch_diag();
+        if spd[0] > 0 || spd[4] > 0 || spd[5] > 0 || spd[8] > 0 || spd[10] > 0 || spd[11] > 0 {
+            writer.write_config_line(&format!(
+                "[Stop] ssbo_patch_diag: find={:.1}ms lo={:.1}ms fgt={}/{:.1}ms empty={} inc={}(arm:{:.1}ms rd:{:.1}ms) bulk={}/{:.1}ms prom={} dref=(empty:{} arm:{:.1}ms rd:{:.1}ms) self=(ok:{} hot:{} part:{} pre:{}) dref_why=(lo:{} part:{})",
+                spd[0] as f64 / 1e6,
+                spd[1] as f64 / 1e6,
+                spd[2],
+                spd[3] as f64 / 1e6,
+                spd[4],
+                spd[5],
+                spd[6] as f64 / 1e6,
+                spd[7] as f64 / 1e6,
+                spd[8],
+                spd[9] as f64 / 1e6,
+                spd[10],
+                spd[11],
+                spd[12] as f64 / 1e6,
+                spd[13] as f64 / 1e6,
+                spd[14],
+                spd[15],
+                spd[16],
+                spd[17],
+                spd[18],
+                spd[19],
+            ))?;
+        }
+        let cd = viberden_gpu_vk::global_clear_diag();
+        if cd[5] > 0 || cd[6] > 0 || cd[7] > 0 {
+            writer.write_config_line(&format!(
+                "[Stop] clear_diag: dirty={} opt={} sync={} ms=(drop:{:.1} sland:{:.1} pland:{:.1} mark:{:.1} sync:{:.1})",
+                cd[5],
+                cd[6],
+                cd[7],
+                cd[0] as f64 / 1e6,
+                cd[1] as f64 / 1e6,
+                cd[2] as f64 / 1e6,
+                cd[3] as f64 / 1e6,
+                cd[4] as f64 / 1e6,
+            ))?;
+        }
+        let pd = viberden_host_mem::global_protect_diag();
+        if pd[0] > 0 || pd[1] > 0 || pd[2] > 0 || pd[3] > 0 {
+            writer.write_config_line(&format!(
+                "[Stop] protect_diag: noaccess={} ro={} rw={} remap={}",
+                pd[0], pd[1], pd[2], pd[3],
+            ))?;
+        }
+        let dd = viberden_gpu_vk::global_desc_diag();
+        if dd[0] > 0 || dd[1] > 0 || dd[2] > 0 || dd[3] > 0 {
+            writer.write_config_line(&format!(
+                "[Stop] desc_diag: pers=(hit:{} miss:{}) reus=(hit:{} miss:{}) not_pers=(allow:{} shape:{}(texel:{} bufs:{} imgs:{}) ubo:{} ssbo:{} simg:{} ubocopy:{})",
+                dd[0], dd[1], dd[2], dd[3], dd[4], dd[5], dd[10], dd[11], dd[12], dd[6], dd[7], dd[8], dd[9],
+            ))?;
+        }
+        let fpb = viberden_gpu_core::maxwell::global_front_pb_diag();
+        if fpb.iter().any(|&v| v > 0) {
+            writer.write_config_line(&format!(
+                "[Stop] front_pb_diag: mid={} part={} dma={} inl={} clean={} dma_k=(i2m:{} cp:{} clr:{} 2d:{})",
+                fpb[0], fpb[1], fpb[2], fpb[3], fpb[4], fpb[5], fpb[6], fpb[7], fpb[8],
+            ))?;
         }
         if vk_perf.written_ssbo_empty_early_calls > 0 {
             writer.write_config_line(&format!(

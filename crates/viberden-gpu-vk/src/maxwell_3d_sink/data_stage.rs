@@ -112,6 +112,7 @@ pub(super) struct DataStage {
     pub(super) compute_dummy_target: ActiveSessionKey,
     pub(super) scratch_cbufs: Vec<(ShaderStage, u32, CbufData)>,
     pub(super) scratch_compute_cbufs: Vec<(ShaderStage, u32, CbufData)>,
+    pub(super) scratch_compute_cbuf_ids: Vec<u64>,
     pub(super) scratch_compute_resident_ubos: Vec<(u32, u64, u64, usize, u64)>,
     pub(super) scratch_compute_ssbo_acc: StageSsboAcc,
     pub(super) mesh_programs: MeshProgramCache,
@@ -275,6 +276,7 @@ pub(super) struct PreparedComputeData {
     pub(super) work_seqs: ImageWorkSeqBudget,
     pub(super) shader: ResidentComputeShader,
     pub(super) cbufs: Vec<(ShaderStage, u32, CbufData)>,
+    pub(super) cbuf_ids: Vec<u64>,
     pub(super) resident_ubos: Vec<(u32, u64, u64, usize, u64)>,
     pub(super) fetched_ssbos: FetchedComputeSsbos,
     pub(super) resident_rw_meta: Vec<WrittenWindow>,
@@ -421,6 +423,10 @@ impl DataStage {
         if let Some(mut v) = recycled.cbufs.take() {
             v.clear();
             self.scratch_compute_cbufs = v;
+        }
+        if let Some(mut v) = recycled.cbuf_ids.take() {
+            v.clear();
+            self.scratch_compute_cbuf_ids = v;
         }
         if let Some(mut v) = recycled.resident_ubos.take() {
             v.clear();
@@ -717,6 +723,8 @@ impl DataStage {
         let t_cb = timers_enabled.then(Instant::now);
         let mut cbufs = std::mem::take(&mut self.scratch_compute_cbufs);
         cbufs.clear();
+        let mut cbuf_ids = std::mem::take(&mut self.scratch_compute_cbuf_ids);
+        cbuf_ids.clear();
         let mut cpu_read_cbuf_mask = 0u32;
         for ssbo in &tr.resources.ssbos {
             if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
@@ -752,6 +760,7 @@ impl DataStage {
             &mut self.cbuf_read_cache,
             Some(compute_sink.zero_cbuf_counter_mut()),
             &mut cbufs,
+            Some(&mut cbuf_ids),
             &mut resident_ubos,
             &mut cp_cb_read_bytes,
             &mut cp_cb_hits,
@@ -761,6 +770,8 @@ impl DataStage {
         if let Err(err) = cb_res {
             cbufs.clear();
             self.scratch_compute_cbufs = cbufs;
+            cbuf_ids.clear();
+            self.scratch_compute_cbuf_ids = cbuf_ids;
             resident_ubos.clear();
             self.scratch_compute_resident_ubos = resident_ubos;
             return Err(err);
@@ -822,6 +833,8 @@ impl DataStage {
             Err(err) => {
                 cbufs.clear();
                 self.scratch_compute_cbufs = cbufs;
+                cbuf_ids.clear();
+                self.scratch_compute_cbuf_ids = cbuf_ids;
                 resident_ubos.clear();
                 self.scratch_compute_resident_ubos = resident_ubos;
                 resident_rw_meta.clear();
@@ -954,6 +967,8 @@ impl DataStage {
         if let Err(err) = reg_res {
             cbufs.clear();
             self.scratch_compute_cbufs = cbufs;
+            cbuf_ids.clear();
+            self.scratch_compute_cbuf_ids = cbuf_ids;
             resident_ubos.clear();
             self.scratch_compute_resident_ubos = resident_ubos;
             resident_rw_meta.clear();
@@ -970,6 +985,7 @@ impl DataStage {
             work_seqs,
             shader,
             cbufs,
+            cbuf_ids,
             resident_ubos,
             fetched_ssbos,
             resident_rw_meta,

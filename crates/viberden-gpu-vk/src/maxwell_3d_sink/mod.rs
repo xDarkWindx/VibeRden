@@ -116,7 +116,13 @@ pub use handles::{
     ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };
 use image_stage::ImageStage;
-pub use image_writes::{ImageWritesInFlight, SharedImageWrites, WordInFlight};
+pub use bindless_heap::{global_heap_diag, global_heap_ns_diag};
+pub use clear::global_clear_diag;
+pub use compute_ssbos::global_cp_ssbo_diag;
+pub use ssbo_cache::{global_ssbo_patch_diag, global_ssbo_probe_diag};
+pub use image_writes::{
+    ImageWritesInFlight, SharedImageWrites, WordInFlight, global_image_write_wait_causes,
+};
 use known_pointers::KnownPointers;
 pub(crate) use landings::{BufferLandings, ImageLandings};
 use mesh_programs::MeshProgramCache;
@@ -164,7 +170,7 @@ pub(crate) use tic::{
 };
 pub use translate::ShaderDumpTarget;
 pub(crate) use translate::fnv1a64;
-pub use undo_journal::{UndoJournal, UndoJournalDiag};
+pub use undo_journal::{UndoJournal, UndoJournalDiag, UndoWriteScratch};
 pub(crate) use worker::CbufData;
 use worker::{
     ActiveSessionKey, COMPUTE_REQ_BATCH_XFER, CbufArcPool, DRAW_REQ_BATCH_XFER,
@@ -425,6 +431,7 @@ impl VkMaxwell3dSink {
             compute_dummy_target,
             scratch_cbufs: Vec::new(),
             scratch_compute_cbufs: Vec::new(),
+            scratch_compute_cbuf_ids: Vec::new(),
             scratch_compute_resident_ubos: Vec::new(),
             scratch_compute_ssbo_acc: StageSsboAcc::default(),
             mesh_programs: MeshProgramCache::default(),

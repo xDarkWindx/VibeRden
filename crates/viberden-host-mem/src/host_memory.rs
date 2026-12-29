@@ -13,9 +13,9 @@ use viberden_memory_model::{
     DisarmOutcome, DrainStats, EmulatorWriteKind, GuestAccessError, GuestMemoryAccess, GuestPod,
     GuestPtr, HostPageAccess, KernelZeroKind, PAGE_STAMP_EPOCH_MASK, PAGE_STAMP_GPU_DIRTY_BIT,
     PageLedger, PageLedgerError, PageProtectionState, PageSnapshot, PageStampMirror,
-    ProducerDiscardReason, ProducerOwner, ReadTrapMode, ReadbackError, ReadbackLandingResult,
-    ReadbackTicket, WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with,
-    decide_cpu_read, decide_cpu_write,
+    ProducerDiscardReason, ProducerOwner, ProtectionBatch, ReadTrapMode, ReadbackError,
+    ReadbackLandingResult, ReadbackTicket, WriteLogEntry, WriteLogError, WritePos,
+    complete_readback_landing_with, decide_cpu_read, decide_cpu_write,
 };
 use viberden_types::cpu::{MemoryAccessKind, is_single_copy_atomic};
 use viberden_types::{
@@ -2206,6 +2206,34 @@ impl<T, L> HostMemory<T, L> {
         &self.exclusive_monitor
     }
 
+    /// Gives the pages of `[paddr, paddr + len)` the protection that the ledger has for them now, if
+    /// `changes` says that it changed. The ledger tells of a change once: a page that is passed over
+    /// here stays closed to native code.
+    fn follow_ledger(
+        &self,
+        ledger: &mut PageLedger,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        changes: &ProtectionBatch,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        if let Some(binding) = &self.fastmem {
+            sync_page_stamp_mirror_slice(ledger, &self.page_stamp_mirror);
+            sync_shared_fastmem_for_physical_range(
+                binding,
+                &self.device_memory,
+                ledger,
+                &self.trapped_reservation_pages(),
+                paddr,
+                len,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            );
+        }
+    }
+
     fn sync_cleared_exclusive_pages(&self, ledger: &PageLedger, cleared_pages: &[PageIndex]) {
         if !self.trap_reserved_pages {
             return;
@@ -4026,22 +4054,7 @@ impl<T, L> HostMemory<T, L> {
         else {
             return Ok(None);
         };
-        if !protection_batch.is_empty()
-            && let Some(binding) = &self.fastmem
-        {
-            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
-            let reserved_pages = self.trapped_reservation_pages();
-            sync_shared_fastmem_for_physical_range(
-                binding,
-                &self.device_memory,
-                &state.ledger,
-                &reserved_pages,
-                paddr,
-                len,
-                &self.fastmem_vm_failures,
-                &self.fastmem_protection_updates,
-            );
-        }
+        self.follow_ledger(&mut state.ledger, paddr, len, &protection_batch);
         if !cleared_pages.is_empty() {
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         }
@@ -4761,6 +4774,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             )?;
             let CpuWriteOutcome::Applied {
                 latest_content_epoch,
+                protection_batch,
                 ..
             } = outcome
             else {
@@ -4768,6 +4782,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     CoherenceFaultKind::LedgerError,
                 ));
             };
+            self.follow_ledger(&mut state.ledger, paddr, len, &protection_batch);
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(&mut state.ledger, paddr, len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
@@ -4855,6 +4870,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             )?;
             let CpuWriteOutcome::Applied {
                 latest_content_epoch,
+                protection_batch,
                 ..
             } = outcome
             else {
@@ -4862,6 +4878,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     CoherenceFaultKind::LedgerError,
                 ));
             };
+            self.follow_ledger(&mut state.ledger, paddr, len, &protection_batch);
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(&mut state.ledger, paddr, len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
@@ -5732,22 +5749,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         else {
             return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
         };
-        if !protection_batch.is_empty()
-            && let Some(binding) = &self.fastmem
-        {
-            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
-            let reserved_pages = self.trapped_reservation_pages();
-            sync_shared_fastmem_for_physical_range(
-                binding,
-                &self.device_memory,
-                &state.ledger,
-                &reserved_pages,
-                seg.paddr,
-                seg.len,
-                &self.fastmem_vm_failures,
-                &self.fastmem_protection_updates,
-            );
-        }
+        self.follow_ledger(&mut state.ledger, seg.paddr, seg.len, &protection_batch);
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         self.bump_region_write_epochs(&mut state.ledger, seg.paddr, seg.len);
         self.sync_armed_invalidation_epoch(&mut state.ledger);
@@ -5872,22 +5874,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 };
                 (latest_content_epoch, protection_batch)
             };
-            if !protection_batch.is_empty()
-                && let Some(binding) = &self.fastmem
-            {
-                sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
-                let reserved_pages = self.trapped_reservation_pages();
-                sync_shared_fastmem_for_physical_range(
-                    binding,
-                    &self.device_memory,
-                    &state.ledger,
-                    &reserved_pages,
-                    seg.paddr,
-                    seg.len,
-                    &self.fastmem_vm_failures,
-                    &self.fastmem_protection_updates,
-                );
-            }
+            self.follow_ledger(&mut state.ledger, seg.paddr, seg.len, &protection_batch);
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(&mut state.ledger, seg.paddr, seg.len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
@@ -6030,22 +6017,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             else {
                 return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
             };
-            if !protection_batch.is_empty()
-                && let Some(binding) = &self.fastmem
-            {
-                sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
-                let reserved_pages = self.trapped_reservation_pages();
-                sync_shared_fastmem_for_physical_range(
-                    binding,
-                    &self.device_memory,
-                    &state.ledger,
-                    &reserved_pages,
-                    seg.paddr,
-                    seg.len,
-                    &self.fastmem_vm_failures,
-                    &self.fastmem_protection_updates,
-                );
-            }
+            self.follow_ledger(&mut state.ledger, seg.paddr, seg.len, &protection_batch);
             self.bump_region_write_epochs(&mut state.ledger, seg.paddr, seg.len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
             self.bump_all_write_epochs();

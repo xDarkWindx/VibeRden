@@ -5877,6 +5877,79 @@ fn w5d_exclusive_monitor_active_count_granule_pages_and_returning_helpers() {
     assert_eq!(mon.active_count(), 0);
 }
 
+/// Native code finds a page that it may write as open as the ledger says. One that stays closed
+/// costs a trip to the host for each access, for the rest of the session.
+#[test]
+fn a_write_by_physical_address_opens_the_watched_page_for_native_code() {
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let dram_bytes = ByteLen::new(gran.saturating_mul(2));
+    let (dev_mem, arena) =
+        DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, gran.trailing_zeros() + 3).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    let service = WriterId::HleService(0);
+    host.register_writer(service).unwrap();
+    let (va, pa, perms) = (
+        GuestVAddr::new(gran),
+        GuestPAddr::new(gran),
+        GuestPagePerms::READ_WRITE,
+    );
+    host.apply_va_backing_change(
+        &[(pa, ByteLen::new(gran))],
+        &[VaBackingUpdate {
+            va_start: va,
+            len: ByteLen::new(gran),
+            mapping: Some((pa, perms)),
+        }],
+        MappingEpoch::new(1),
+        |tr| tr.prepare_map_pages(va, pa, gran / GUEST_PAGE_SIZE, perms),
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+    let is_open = || {
+        arena
+            .query_os_protect_for_test(va.get())
+            .is_none_or(|protect| protect == VmProtect::ReadWrite)
+    };
+    let is_open_after = |write: &dyn Fn()| {
+        let _ = host
+            .arm_ro_and_snapshot_physical_pages(&[(pa, ByteLen::new(16))])
+            .unwrap();
+        assert!(!is_open());
+        write();
+        is_open()
+    };
+    assert!(is_open_after(&|| {
+        host.write_physical_bytes(pa, &[7; 16], service).unwrap();
+    }));
+    assert!(is_open_after(&|| {
+        let (page, kind) = (
+            ByteLen::new(GUEST_PAGE_SIZE),
+            KernelZeroKind::HeapGrowthZero,
+        );
+        host.kernel_zero_physical_range(pa, page, service, kind)
+            .unwrap();
+    }));
+}
+
 /// `#84 [B1]`: Exclusive reservation fastmem write-watch arms `ReadOnly` across primary and alias
 /// VAs, caps newly mapped aliases and reprotects while reserved, preserves `ReadOnly` across
 /// `Armed -> Quiet` while reserved, and restores `ReadWrite` on commit, fail, `clear_exclusive`,

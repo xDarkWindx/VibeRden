@@ -250,13 +250,24 @@ impl Maxwell3dVkSession {
         self.device_limits.check_view(req.view_type)?;
         if !self.deferred_rests.is_empty() {
             for slice in req.slices.iter() {
-                for key in slice.surfaces() {
+                if slice.converted.is_none() {
                     if self
                         .resident_surfaces
-                        .get(key)
+                        .find(&slice.surface, slice.handle)
+                        .and_then(|h| self.resident_surfaces.get_by_handle(h))
                         .is_some_and(|e| e.deferred_leftover)
                     {
-                        self.materialize_deferred_leftover(key)?;
+                        self.materialize_deferred_leftover(&slice.surface)?;
+                    }
+                } else {
+                    for key in slice.surfaces() {
+                        if self
+                            .resident_surfaces
+                            .get(key)
+                            .is_some_and(|e| e.deferred_leftover)
+                        {
+                            self.materialize_deferred_leftover(key)?;
+                        }
                     }
                 }
             }

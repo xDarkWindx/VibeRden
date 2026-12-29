@@ -37,6 +37,7 @@ pub use maxwell::{
     MmeLimits, MmeMethodAddress, MmeRegisterFile, NATIVE_QMD_DEFAULT_MAX_STATES,
     NUM_BIND_GROUP_STAGES, NUM_COMPUTE_CONST_BUFFERS, NUM_TRANSFORM_FEEDBACK_BUFFERS,
     NativeQmdDiagnosticState, NativeQmdScheduler, NativeQmdSignalOutcome, NativeRootTables,
+    FrontQmdSchedulerState,
     QMD_BYTE_SIZE, QMD_WORDS, QMD3_RELEASE_WORDS, QmdConstBuffer, QmdDecodeError, QmdDescriptor,
     QmdProgramLocation, QmdSamplerIndex, QmdVersion, RegisterBank, RenderTargetNumericClass,
     STREAM_OUT_LAYOUT_WORDS, ShadowRamControl, TURING_MME_CODE_WORDS,

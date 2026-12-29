@@ -25,13 +25,14 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotStatsSnapshot, SLOT_WORDS};
 use viberden_gpu_core::maxwell::{
-    AcquireWaiters, BackDrawDelta, BackOp, BackReturnItem, BackStageProgress, ConstantsAhead,
-    ConstantsMemory, DEFAULT_FRONT_BATCH_LIMIT, Fermi2dBlitSink, FrontRead, FrontReadBridge,
-    FrontRecyclePools, GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, InlineCbufBatch,
-    KeplerComputeDispatchSnapshot, KeplerComputeSink, Maxwell2dBlitOp, Maxwell3dClearSnapshot,
-    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dDrawState, MaxwellBackExecutor,
-    MaxwellChannelExecutor, MaxwellFrontExecutor, NativeQmdScheduler, ParkedAcquire,
-    QueuedBackOpSink, QueuedFrontDiag, SharedFrontComputeState, SubmitStats,
+    AcquireWaiters, BackDrawDelta, BackOp, BackStageProgress, ConstantsAhead, ConstantsAheadCheck,
+    ConstantsMemory, DEFAULT_FRONT_BATCH_LIMIT, Fermi2dBlitSink, FoundConstants,
+    FrontQmdSchedulerState, FrontRead,
+    FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader,
+    InlineCbufBatch, KeplerComputeDispatchSnapshot, KeplerComputeSink, Maxwell2dBlitOp,
+    Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dDrawState,
+    MaxwellBackExecutor, MaxwellChannelExecutor, MaxwellFrontExecutor, NativeQmdScheduler,
+    ParkedAcquire, QueuedBackOpSink, QueuedFrontDiag, SharedFrontComputeState, SubmitStats,
     TuringMmeSharedContext,
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
@@ -5319,6 +5320,12 @@ struct CliPerfTiming {
     front_qmd_miss_macro: u64,
     front_qmd_miss_read: u64,
     front_qmd_miss_sched: u64,
+    front_qmd_miss_sched_err: u64,
+    front_qmd_first_err: Option<&'static str>,
+    front_qmd_rd_dma: u64,
+    front_qmd_rd_inl: u64,
+    front_qmd_rd_phys: u64,
+    front_qmd_rd_mem: u64,
     front_qmd_miss_other: u64,
     front_qmd_state_invalidated: u64,
     /// Acquires passed after their value was already replaced (`SubmitStats::acquires_met_late`).
@@ -5413,7 +5420,7 @@ impl CliPerfTiming {
         if self.front_batches > 0 {
             let _ = write!(
                 line,
-                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={}/{:.1} acqw={}/{:.1}(other={}/unknown={}) acqm=(queue={}/memory={}) acqp={} qmd=(ok={}/mac={}/rd={}/sch={}/oth={}/inv={}) acql={} fland={})",
+                " p16=(f={:.1} fw={:.1} bat={} pbw={} mrdw={}/{:.1} acqw={}/{:.1}(other={}/unknown={}) acqm=(queue={}/memory={}) acqp={} qmd=(ok={}/mac={}/rd={}/sch={}/oth={}/inv={}) qerr=({}:{}/d:{}/i:{}/p:{}/m:{}) acql={} fland={})",
                 Millis(self.front_ns),
                 Millis(self.front_wait_ns),
                 self.front_batches,
@@ -5433,6 +5440,12 @@ impl CliPerfTiming {
                 self.front_qmd_miss_sched,
                 self.front_qmd_miss_other,
                 self.front_qmd_state_invalidated,
+                self.front_qmd_miss_sched_err,
+                self.front_qmd_first_err.unwrap_or("none"),
+                self.front_qmd_rd_dma,
+                self.front_qmd_rd_inl,
+                self.front_qmd_rd_phys,
+                self.front_qmd_rd_mem,
                 self.acquires_met_late,
                 self.front_land_requests,
             );
@@ -6050,6 +6063,29 @@ impl CliGpuExecDiagnostics {
             .perf_timing
             .front_qmd_miss_sched
             .saturating_add(diag.qmd_miss_sched);
+        self.perf_timing.front_qmd_miss_sched_err = self
+            .perf_timing
+            .front_qmd_miss_sched_err
+            .saturating_add(diag.qmd_miss_sched_err);
+        if self.perf_timing.front_qmd_first_err.is_none() {
+            self.perf_timing.front_qmd_first_err = diag.qmd_first_err;
+        }
+        self.perf_timing.front_qmd_rd_dma = self
+            .perf_timing
+            .front_qmd_rd_dma
+            .saturating_add(diag.qmd_rd_dma);
+        self.perf_timing.front_qmd_rd_inl = self
+            .perf_timing
+            .front_qmd_rd_inl
+            .saturating_add(diag.qmd_rd_inl);
+        self.perf_timing.front_qmd_rd_phys = self
+            .perf_timing
+            .front_qmd_rd_phys
+            .saturating_add(diag.qmd_rd_phys);
+        self.perf_timing.front_qmd_rd_mem = self
+            .perf_timing
+            .front_qmd_rd_mem
+            .saturating_add(diag.qmd_rd_mem);
         self.perf_timing.front_qmd_miss_other = self
             .perf_timing
             .front_qmd_miss_other
@@ -8107,6 +8143,7 @@ struct CliFrontReadBridge<'a, 'h, 'g> {
     back_tx: &'a std::sync::mpsc::SyncSender<BackStageMsg>,
     back_recycle: &'a Mutex<SharedBackRecycle>,
     progress: &'a BackStageProgress,
+    data_consumed: &'a std::sync::atomic::AtomicU64,
     front_land_requests: u64,
     /// L0 1-slot 4 KiB page cache `(gmmu_inval, host_inval, gpu_page_va, phys_page_base)`.
     last_clean_page: (u64, u64, u64, u64),
@@ -8181,6 +8218,16 @@ impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
                 .is_ok()
         })
     }
+
+    fn read_constants_if_changed(&mut self, phys: u64, current: &mut [u8]) -> Option<bool> {
+        let guard = self.guards.first()?;
+        let paddr = GuestPAddr::new(phys);
+        if guard.bytes_equal_physical(paddr, current).ok()? {
+            return Some(false);
+        }
+        guard.read_physical_bytes(paddr, current).ok()?;
+        Some(true)
+    }
 }
 
 impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
@@ -8202,6 +8249,10 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
 
     fn back_consumed_seq(&self) -> u64 {
         self.progress.consumed_seq()
+    }
+
+    fn data_consumed_seq(&self) -> u64 {
+        self.data_consumed.load(Ordering::Acquire)
     }
 
     fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError> {
@@ -10637,6 +10688,93 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 .overlaps_after(&[(phys, len)], self.images_op_progress.consumed_seq())
     }
 
+    fn verify_constants_ahead_batch(
+        &self,
+        found: &[Option<FoundConstants>],
+        out: &mut [ConstantsAheadCheck],
+    ) -> bool {
+        let consumed = self.images_op_progress.consumed_seq();
+        let iw_has_unknown = self.image_writes.has_unknown_after(consumed);
+        let iw_need_check = iw_has_unknown
+            || self.image_writes.has_known_ranges()
+            || self.image_writes.has_report_after(consumed);
+        let land_handle = self.inner.land_handle;
+        let surf_active = land_handle.is_some_and(|h| h.dirty_surface_count() > 0);
+        let ssbo_active = land_handle.is_some_and(|h| h.dirty_ssbo_count() > 0);
+        let primary = self.inner.guards.first();
+
+        // Batch GPU-owed overlap checks across all windows in the draw once (common case: none
+        // overlap, eliminating up to 16x per-window bbox/bloom/lock probes per draw).
+        let mut batch_ranges = [(0_u64, 0_u64); 16];
+        let mut n_ranges = 0_usize;
+        for opt_f in found.iter().take(out.len()) {
+            if let Some(f) = opt_f
+                && f.read > 0
+                && let Some(slot) = batch_ranges.get_mut(n_ranges)
+            {
+                *slot = (f.phys, u64::from(f.read));
+                n_ranges = n_ranges.saturating_add(1);
+            }
+        }
+        let batch_slice = batch_ranges.get(..n_ranges).unwrap_or(&[]);
+        let any_iw = !batch_slice.is_empty()
+            && iw_need_check
+            && (iw_has_unknown || self.image_writes.overlaps_after(batch_slice, consumed));
+        let any_surf = !batch_slice.is_empty()
+            && surf_active
+            && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(batch_slice));
+        let any_ssbo = !batch_slice.is_empty()
+            && ssbo_active
+            && land_handle.is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice));
+
+        for (opt_f, dst) in found.iter().zip(out.iter_mut()) {
+            let Some(f) = opt_f else {
+                *dst = ConstantsAheadCheck::Unchecked;
+                continue;
+            };
+            let len = u64::from(f.read);
+            if len > 0 && (any_iw || any_surf || any_ssbo) {
+                let iw_owed = any_iw
+                    && (iw_has_unknown
+                        || self
+                            .image_writes
+                            .overlaps_after(&[(f.phys, len)], consumed));
+                let surf_owed = any_surf
+                    && land_handle
+                        .is_some_and(|h| h.overlaps_dirty_phys_ranges(&[(f.phys, len)]));
+                let ssbo_owed = any_ssbo
+                    && land_handle.is_some_and(|h| {
+                        h.overlaps_dirty_ssbo_exact_phys_ranges(&[(f.phys, len)])
+                    });
+                if iw_owed || surf_owed || ssbo_owed {
+                    *dst = ConstantsAheadCheck::OwedByGpu;
+                    continue;
+                }
+            }
+            let Ok(region) = usize::try_from(f.phys >> 21) else {
+                *dst = ConstantsAheadCheck::Changed;
+                continue;
+            };
+            if primary.is_some_and(|p| {
+                p.host().physical_region_non_inline_write_epoch(region) == Some(f.writes)
+            }) {
+                *dst = ConstantsAheadCheck::Clean;
+                continue;
+            }
+            let bytes = usize::try_from(len)
+                .ok()
+                .and_then(|l| f.bytes.get(..l));
+            if let (Some(p), Some(b)) = (primary, bytes)
+                && p.bytes_equal_physical(GuestPAddr::new(f.phys), b).ok() == Some(true)
+            {
+                *dst = ConstantsAheadCheck::EqualBytes;
+            } else {
+                *dst = ConstantsAheadCheck::Changed;
+            }
+        }
+        true
+    }
+
     fn read_marked_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
         self.inner.read_marked_physical_bytes(phys, dst)
     }
@@ -11428,6 +11566,9 @@ impl AsyncGpuPipelineBackend {
         let progress = Arc::new(BackStageProgress::new());
         let back_progress = Arc::clone(&progress);
         let front_progress = Arc::clone(&progress);
+        let data_consumed_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let back_data_consumed = Arc::clone(&data_consumed_seq);
+        let front_data_consumed = Arc::clone(&data_consumed_seq);
         let back_notify = Arc::clone(&syncpoint_notify);
         let front_notify = syncpoint_notify;
         let pending_resume = Arc::new(Mutex::new(PendingResumeQueue::default()));
@@ -12624,6 +12765,8 @@ impl AsyncGpuPipelineBackend {
                                             let mut done = end_seq.saturating_sub(ops.len() as u64);
                                             for op in ops.drain(..) {
                                                 back_constants.note_done(done);
+                                                back_data_consumed
+                                                    .fetch_max(done, Ordering::Release);
                                                 done = done.saturating_add(1);
                                                 let prev_emitted_op =
                                                     split_data.last_sent_op_seq();
@@ -13124,6 +13267,7 @@ impl AsyncGpuPipelineBackend {
                                 }
                                 viberden_frame_trace::point(viberden_frame_trace::Kind::DataBatchEnd, end_seq);
                                 back_constants.note_done(end_seq);
+                                back_data_consumed.fetch_max(end_seq, Ordering::Release);
                                 let _ = image_tx.send(ImageStageMsg::BatchEnd { end_seq });
                             }
                             BackStageMsg::GpuVisibleForRange {
@@ -13452,6 +13596,8 @@ impl AsyncGpuPipelineBackend {
                                                     end_seq.saturating_sub(ops.len() as u64);
                                                 for op in ops.drain(..) {
                                                     back_constants.note_done(done);
+                                                    back_data_consumed
+                                                        .fetch_max(done, Ordering::Release);
                                                     done = done.saturating_add(1);
                                                     let _traced = viberden_frame_trace::labelled(
                                                         viberden_frame_trace::Kind::Op,
@@ -13517,6 +13663,7 @@ impl AsyncGpuPipelineBackend {
                                     end_seq,
                                 );
                                 back_constants.note_done(end_seq);
+                                back_data_consumed.fetch_max(end_seq, Ordering::Release);
                                 back_progress.advance_to(end_seq);
                                 // A full queue needs no message: the front looks after each one.
                                 if back_progress.take_told() {
@@ -13923,7 +14070,16 @@ impl AsyncGpuPipelineBackend {
                 let mut channel_tsgs: BTreeMap<i32, u32> = BTreeMap::new();
                 let mut channel_qmd_sched: BTreeMap<i32, Arc<Mutex<NativeQmdScheduler>>> =
                     BTreeMap::new();
-                let mut tsg_shared: BTreeMap<u32, SharedTsgContexts> = BTreeMap::new();
+                let mut channel_front_qmd: BTreeMap<i32, Arc<Mutex<FrontQmdSchedulerState>>> =
+                    BTreeMap::new();
+                let mut tsg_shared: BTreeMap<
+                    u32,
+                    (
+                        Arc<Mutex<TuringMmeSharedContext>>,
+                        Arc<Mutex<NativeQmdScheduler>>,
+                        Arc<Mutex<FrontQmdSchedulerState>>,
+                    ),
+                > = BTreeMap::new();
                 let mut pools = FrontRecyclePools::with_constants(front_constants);
                 // Memory of each parked channel as its last submission or request of the guest saw it.
                 let mut parked_views: BTreeMap<i32, (Arc<OwnedNvGpuAsView>, u64)> = BTreeMap::new();
@@ -13971,6 +14127,7 @@ impl AsyncGpuPipelineBackend {
                                     back_tx: &back_tx_guard.back_tx,
                                     back_recycle: &back_recycle,
                                     progress: &front_progress,
+                                    data_consumed: &front_data_consumed,
                                     front_land_requests: 0,
                                     last_clean_page: (0, 0, u64::MAX, u64::MAX),
                                 };
@@ -14127,21 +14284,25 @@ impl AsyncGpuPipelineBackend {
                                 && let Some(channel_handle) =
                                     ChannelHandle::from_raw_parts(channel_index, 1)
                             {
-                                let (turing_ctx, qmd_sched) = if let Some(&tsg_id) =
+                                let (turing_ctx, qmd_sched, front_qmd) = if let Some(&tsg_id) =
                                     channel_tsgs.get(&job.channel_fd)
                                 {
-                                    let (ctx, sched) =
+                                    let (ctx, sched, fqmd) =
                                         tsg_shared.entry(tsg_id).or_insert_with(|| {
                                             (
                                                 TuringMmeSharedContext::new_shared(),
                                                 Arc::new(Mutex::new(NativeQmdScheduler::default())),
+                                                Arc::new(Mutex::new(
+                                                    FrontQmdSchedulerState::default(),
+                                                )),
                                             )
                                         });
-                                    (Arc::clone(ctx), Arc::clone(sched))
+                                    (Arc::clone(ctx), Arc::clone(sched), Arc::clone(fqmd))
                                 } else {
                                     (
                                         TuringMmeSharedContext::new_shared(),
                                         Arc::new(Mutex::new(NativeQmdScheduler::default())),
+                                        Arc::new(Mutex::new(FrontQmdSchedulerState::default())),
                                     )
                                 };
                                 match MaxwellFrontExecutor::with_shared_turing_context(
@@ -14153,6 +14314,7 @@ impl AsyncGpuPipelineBackend {
                                         exec.set_timing_enabled(perf_timing_enabled);
                                         let waiters = waiters.in_space(job.as_view.address_space());
                                         exec.set_acquire_waiters(waiters.clone());
+                                        exec.set_front_qmd_scheduler(Arc::clone(&front_qmd));
                                         exec.set_back_qmd_scheduler(Arc::clone(&qmd_sched));
                                         let compute_state =
                                             Arc::new(SharedFrontComputeState::default());
@@ -14175,6 +14337,8 @@ impl AsyncGpuPipelineBackend {
                                                 .insert(job.channel_fd, Box::new(exec));
                                             let _ =
                                                 channel_qmd_sched.insert(job.channel_fd, qmd_sched);
+                                            let _ =
+                                                channel_front_qmd.insert(job.channel_fd, front_qmd);
                                             Ok(())
                                         } else {
                                             Err(NvResult::InvalidState)
@@ -14254,6 +14418,7 @@ impl AsyncGpuPipelineBackend {
                                         back_tx: &back_tx_guard.back_tx,
                                         back_recycle: &back_recycle,
                                         progress: &front_progress,
+                                        data_consumed: &front_data_consumed,
                                         front_land_requests: 0,
                                         last_clean_page: (0, 0, u64::MAX, u64::MAX),
                                     };
@@ -14401,19 +14566,27 @@ impl AsyncGpuPipelineBackend {
                         } => match tsg_id {
                             Some(id) => {
                                 let _ = channel_tsgs.insert(channel_fd, id);
-                                if let Some(existing_front) = front_executors.get(&channel_fd) {
+                                if let Some(existing_front) = front_executors.get_mut(&channel_fd) {
                                     let sched = channel_qmd_sched.get(&channel_fd).map_or_else(
                                         || Arc::new(Mutex::new(NativeQmdScheduler::default())),
                                         Arc::clone,
                                     );
-                                    let _ = tsg_shared.entry(id).or_insert_with(|| {
-                                        (existing_front.shared_turing_context(), sched)
+                                    let fqmd = channel_front_qmd.get(&channel_fd).map_or_else(
+                                        || Arc::new(Mutex::new(FrontQmdSchedulerState::default())),
+                                        Arc::clone,
+                                    );
+                                    let entry = tsg_shared.entry(id).or_insert_with(|| {
+                                        (existing_front.shared_turing_context(), sched, fqmd)
                                     });
+                                    existing_front.set_front_qmd_scheduler(Arc::clone(&entry.2));
+                                    let _ = channel_front_qmd
+                                        .insert(channel_fd, Arc::clone(&entry.2));
                                 } else {
                                     let _ = tsg_shared.entry(id).or_insert_with(|| {
                                         (
                                             TuringMmeSharedContext::new_shared(),
                                             Arc::new(Mutex::new(NativeQmdScheduler::default())),
+                                            Arc::new(Mutex::new(FrontQmdSchedulerState::default())),
                                         )
                                     });
                                 }
@@ -14434,6 +14607,7 @@ impl AsyncGpuPipelineBackend {
                             let _ = front_executors.remove(&channel_fd);
                             let _ = channel_tsgs.remove(&channel_fd);
                             let _ = channel_qmd_sched.remove(&channel_fd);
+                            let _ = channel_front_qmd.remove(&channel_fd);
                             let _ = parked_views.remove(&channel_fd);
                             if let Err(std::sync::mpsc::SendError(BackStageMsg::CloseChannel {
                                 reply,

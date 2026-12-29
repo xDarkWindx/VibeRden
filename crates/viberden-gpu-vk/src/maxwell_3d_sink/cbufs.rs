@@ -678,6 +678,7 @@ pub(crate) struct CbufReadCache {
     /// Pages with `>= 2` strikes pause RO-arming for 180 frames (permanent at `>= 6` strikes),
     /// unblocking load-time static pages while keeping truly dynamic pages unarmed.
     pub(super) hot_cbuf_pages: FxHashMap<u64, (u8, u64)>,
+    pub(super) ahead_counters: super::constants_ahead::LocalBackAheadCounters,
     pub(super) diag: CbufCacheDiag,
 }
 
@@ -705,6 +706,7 @@ impl Default for CbufReadCache {
             phys_index: super::image_writes::PhysChunkIndex::new(),
             inval_scratch: Vec::new(),
             hot_cbuf_pages: FxHashMap::default(),
+            ahead_counters: super::constants_ahead::LocalBackAheadCounters::default(),
             diag: CbufCacheDiag::default(),
         }
     }
@@ -3457,7 +3459,7 @@ pub(super) fn fetch_all_draw_cbufs_cached(
     let epochs = CbufEpochSnapshot::capture(bus, &cbuf_cache.dirty_ssbos);
     let mut given = ahead.map(|(ahead, shared)| {
         let mapping = (epochs.gmmu, epochs.host);
-        GivenConstants::new(ahead, shared, mapping, cbuf_cache.zero_past_range)
+        GivenConstants::new(ahead, shared, mapping, cbuf_cache.zero_past_range, &*bus)
     });
     fetch_stage_cbufs_cached(
         BIND_GROUP_STAGE_VERTEX,
@@ -3522,7 +3524,7 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         Some(zero_cbuf_counter),
     )?;
     if let Some(given) = given {
-        given.finish(|| {
+        given.finish_into(&mut cbuf_cache.ahead_counters, || {
             let mut needs = DrawConstantNeeds {
                 windows: Vec::new(),
                 is_zero_past_range: cbuf_cache.zero_past_range,

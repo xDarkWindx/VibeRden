@@ -69,6 +69,12 @@ pub struct QueuedFrontDiag {
     pub qmd_miss_macro: u64,
     pub qmd_miss_read: u64,
     pub qmd_miss_sched: u64,
+    pub qmd_miss_sched_err: u64,
+    pub qmd_first_err: Option<&'static str>,
+    pub qmd_rd_dma: u64,
+    pub qmd_rd_inl: u64,
+    pub qmd_rd_phys: u64,
+    pub qmd_rd_mem: u64,
     pub qmd_miss_other: u64,
     pub qmd_state_invalidated: u64,
 }
@@ -103,6 +109,16 @@ impl QueuedFrontDiag {
         self.qmd_miss_macro = self.qmd_miss_macro.saturating_add(other.qmd_miss_macro);
         self.qmd_miss_read = self.qmd_miss_read.saturating_add(other.qmd_miss_read);
         self.qmd_miss_sched = self.qmd_miss_sched.saturating_add(other.qmd_miss_sched);
+        self.qmd_miss_sched_err = self
+            .qmd_miss_sched_err
+            .saturating_add(other.qmd_miss_sched_err);
+        if self.qmd_first_err.is_none() {
+            self.qmd_first_err = other.qmd_first_err;
+        }
+        self.qmd_rd_dma = self.qmd_rd_dma.saturating_add(other.qmd_rd_dma);
+        self.qmd_rd_inl = self.qmd_rd_inl.saturating_add(other.qmd_rd_inl);
+        self.qmd_rd_phys = self.qmd_rd_phys.saturating_add(other.qmd_rd_phys);
+        self.qmd_rd_mem = self.qmd_rd_mem.saturating_add(other.qmd_rd_mem);
         self.qmd_miss_other = self.qmd_miss_other.saturating_add(other.qmd_miss_other);
         self.qmd_state_invalidated = self
             .qmd_state_invalidated
@@ -303,6 +319,11 @@ pub trait FrontReadBridge: ConstantsMemory {
 
     /// Returns the currently known `GPUBack` consumed sequence without blocking.
     fn back_consumed_seq(&self) -> u64;
+
+    /// Highest sequence number already executed by `GPUBack` (`DataStage`).
+    fn data_consumed_seq(&self) -> u64 {
+        self.back_consumed_seq()
+    }
 
     /// Blocks until `GPUBack` has consumed at least `target_seq` (or errors on disconnect).
     fn wait_for_back_seq(&mut self, target_seq: u64) -> Result<(), GpuExecError>;
@@ -1478,21 +1499,34 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         self.bridge.back_consumed_seq()
     }
 
+    fn data_consumed_seq(&self) -> u64 {
+        self.bridge.data_consumed_seq()
+    }
+
     fn try_read_qmd_nonblocking(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> bool {
         let consumed = self.bridge.back_consumed_seq();
+        let data_consumed = self.bridge.data_consumed_seq();
         let len_u64 = u64::try_from(dst.len()).unwrap_or(u64::MAX);
         {
             let writes = &self.pools.writes;
-            if consumed < writes.last_dma_write_seq
-                || writes.inline_overlaps_unconsumed(gpu_va.get(), len_u64, consumed)
-            {
+            if consumed < writes.last_dma_write_seq {
+                self.diag.qmd_rd_dma = self.diag.qmd_rd_dma.saturating_add(1);
+                return false;
+            }
+            if writes.inline_overlaps_unconsumed(gpu_va.get(), len_u64, data_consumed) {
+                self.diag.qmd_rd_inl = self.diag.qmd_rd_inl.saturating_add(1);
                 return false;
             }
         }
         if self.dma_phys_overlap_seq(gpu_va, len_u64, consumed, u64::MAX) > consumed {
+            self.diag.qmd_rd_phys = self.diag.qmd_rd_phys.saturating_add(1);
             return false;
         }
-        self.bridge.try_read_gpu_clean_nonblocking(gpu_va, dst)
+        let ok = self.bridge.try_read_gpu_clean_nonblocking(gpu_va, dst);
+        if !ok {
+            self.diag.qmd_rd_mem = self.diag.qmd_rd_mem.saturating_add(1);
+        }
+        ok
     }
 
     fn record_front_write_range(&mut self, addr: GpuVAddr, len: u64, op_seq: u64) {
@@ -1531,7 +1565,17 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             5 => {
                 self.diag.qmd_state_invalidated = self.diag.qmd_state_invalidated.saturating_add(1);
             }
+            6 => {
+                self.diag.qmd_miss_sched = self.diag.qmd_miss_sched.saturating_add(1);
+                self.diag.qmd_miss_sched_err = self.diag.qmd_miss_sched_err.saturating_add(1);
+            }
             _ => self.diag.qmd_miss_other = self.diag.qmd_miss_other.saturating_add(1),
+        }
+    }
+
+    fn note_qmd_sched_err(&mut self, err: &'static str) {
+        if self.diag.qmd_first_err.is_none() {
+            self.diag.qmd_first_err = Some(err);
         }
     }
 

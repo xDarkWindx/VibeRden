@@ -40,8 +40,8 @@ pub use back_op::{
     InlineCbufBatch, RootTableBankUpdate,
 };
 pub use constants_ahead::{
-    ConstBytes, ConstantWindow, ConstantsAhead, ConstantsMemory, ConstantsShared, ConstantsTracker,
-    DrawConstantNeeds, FoundConstants,
+    ConstBytes, ConstantWindow, ConstantsAhead, ConstantsAheadCheck, ConstantsMemory,
+    ConstantsShared, ConstantsTracker, DrawConstantNeeds, FoundConstants,
 };
 pub use dma::{
     BlockLinearRuns, DmaClearOp, DmaCopyKind, DmaCopyOp, DmaInterruptType, DmaOperandLayout,
@@ -82,9 +82,10 @@ pub use engine_compute::{
 };
 pub use exec::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, BusEpochSnapshot, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
-    DEFAULT_MAX_SURFACE_BYTES, FailClosedFermi2dSink, Fermi2dBlitSink, GpuExecError, GpuExecLimits,
-    GpuMemoryBus, GpuMemoryReader, MaxwellBackExecutor, MaxwellChannelExecutor,
-    MaxwellFrontExecutor, ParkedAcquire, SignedBlitRect, SignedPitchedCopy, SubmitStats,
+    DEFAULT_MAX_SURFACE_BYTES, FailClosedFermi2dSink, Fermi2dBlitSink, FrontQmdSchedulerState,
+    GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, MaxwellBackExecutor,
+    MaxwellChannelExecutor, MaxwellFrontExecutor, ParkedAcquire, SignedBlitRect, SignedPitchedCopy,
+    SubmitStats,
     block_linear_byte_offset, block_linear_byte_offset_turing,
     block_linear_byte_offset_with_gob_swap, execute_blit2d_on_bus, execute_blit2d_rect,
     execute_dma_clear_on_bus, execute_dma_copy_on_bus, execute_pitched_copy_signed,

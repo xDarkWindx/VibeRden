@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// Fast non-cryptographic hasher (`FxHash`) for internal Vulkan cache maps where keys are trusted.
 #[derive(Default)]
@@ -253,8 +253,10 @@ impl PartialEq for ResidentSurfaceKey {
             && self.is_3d == other.is_3d
             && self.zeta_guest_format == other.zeta_guest_format
             && (Arc::ptr_eq(&self.phys_ranges, &other.phys_ranges)
-                || (self.phys_ranges.len() == 1 && other.phys_ranges.len() == 1)
-                || *self.phys_ranges == *other.phys_ranges)
+                || (self.phys_ranges.len() == other.phys_ranges.len()
+                    && (self.phys_ranges.len() <= 1
+                        || (self.phys_ranges.last() == other.phys_ranges.last()
+                            && *self.phys_ranges == *other.phys_ranges))))
     }
 }
 
@@ -751,6 +753,8 @@ struct DirtySurfaceState {
     pending_leftover_pre_marks: Vec<PreMarkEntry>,
     /// Highest `pre_mark_seq` retired by `VulkanWorker`.
     retired_seq: u64,
+    /// `(table_ptr, snapshot_revision)` of the last published `ResidentSurfaceTable`.
+    worker_snapshot_rev: Option<(usize, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -763,7 +767,7 @@ pub(crate) struct DirtySurfaceIndex {
     leftover_count: AtomicU64,
     leftover_min_start: AtomicU64,
     leftover_max_end: AtomicU64,
-    state: Mutex<DirtySurfaceState>,
+    state: RwLock<DirtySurfaceState>,
 }
 
 impl DirtySurfaceIndex {
@@ -836,7 +840,7 @@ impl DirtySurfaceIndex {
         if ranges.is_empty() {
             return;
         }
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         if seq <= st.retired_seq {
             return;
         }
@@ -877,7 +881,7 @@ impl DirtySurfaceIndex {
         if ranges.is_empty() {
             return;
         }
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         if seq <= st.retired_seq {
             return;
         }
@@ -894,14 +898,28 @@ impl DirtySurfaceIndex {
         surfaces: Option<&ResidentSurfaceTable>,
         retire_seq: Option<u64>,
     ) {
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let mut pre_marks_changed = false;
         if let Some(seq) = retire_seq
             && seq > st.retired_seq
         {
             st.retired_seq = seq;
+            let before_p = st.pending_pre_marks.len();
+            let before_l = st.pending_leftover_pre_marks.len();
             st.pending_pre_marks.retain(|(s, _)| *s > seq);
             st.pending_leftover_pre_marks.retain(|(s, _)| *s > seq);
+            pre_marks_changed = st.pending_pre_marks.len() != before_p
+                || st.pending_leftover_pre_marks.len() != before_l;
         }
+        let cur_rev = surfaces.map(|s| (std::ptr::from_ref(s) as usize, s.snapshot_revision()));
+        if cur_rev == st.worker_snapshot_rev {
+            if !pre_marks_changed {
+                return;
+            }
+            self.rebuild_and_publish_locked(&mut st);
+            return;
+        }
+        st.worker_snapshot_rev = cur_rev;
         st.worker_ranges.clear();
         st.worker_ranges.extend(
             surfaces
@@ -922,7 +940,7 @@ impl DirtySurfaceIndex {
     /// Retires pre-marks up to `seq` when an async op completed without needing a table snapshot
     /// rebuild (e.g. a surface that was already dirty on the worker or failed cleanly).
     pub(crate) fn retire_pre_marks(&self, seq: u64) {
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         if seq <= st.retired_seq {
             return;
         }
@@ -939,7 +957,7 @@ impl DirtySurfaceIndex {
     /// Takes back the pre-mark of an op that never got to the worker. Those of the ops before it,
     /// which may still wait there, stay.
     pub(crate) fn cancel_pre_mark(&self, seq: u64) {
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let before = st.pending_pre_marks.len();
         let before_l = st.pending_leftover_pre_marks.len();
         st.pending_pre_marks.retain(|&(other, _)| other != seq);
@@ -986,7 +1004,7 @@ impl DirtySurfaceIndex {
         if !any_in_bbox {
             return false;
         }
-        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
         ranges
             .iter()
             .filter(|&&(_, len)| len > 0)
@@ -1015,7 +1033,7 @@ impl DirtySurfaceIndex {
         if !self.pa_bloom.may_overlap_ranges(ranges) {
             return false;
         }
-        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
         ranges
             .iter()
             .filter(|&&(_, len)| len > 0)
@@ -1042,7 +1060,7 @@ impl DirtySurfaceIndex {
         if !self.overlaps(&[(start, end.saturating_sub(start))]) {
             return Vec::new();
         }
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let is_drawn = |page: &PageIndex| {
             let (start, len) = bytes_of(*page);
             let next = state

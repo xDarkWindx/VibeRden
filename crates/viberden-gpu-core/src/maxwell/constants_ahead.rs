@@ -40,7 +40,7 @@ pub enum ConstBytes {
 
 impl ConstBytes {
     /// The most bytes that need no allocation.
-    pub const INLINE: usize = 128;
+    pub const INLINE: usize = 64;
 
     /// A copy of `slice`.
     #[must_use]
@@ -179,60 +179,83 @@ pub struct ConstantsAhead {
     pub found: Vec<Option<FoundConstants>>,
 }
 
-/// Declares counters and how the log names them.
-macro_rules! counters {
-    ($($(#[$doc:meta])* $name:ident),+ $(,)?) => {
-        /// How often the constants of a window came from the front, and why not.
-        #[derive(Debug, Default)]
-        pub struct ConstantsCounters {
-            $($(#[$doc])* pub $name: AtomicU64,)+
-        }
-
-        impl std::fmt::Display for ConstantsCounters {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                let mut space = "";
-                $(
-                    write!(f, "{space}{}={}", stringify!($name), self.$name.load(Ordering::Relaxed))?;
-                    space = " ";
-                )+
-                let _ = space;
-                Ok(())
-            }
-        }
-    };
+/// Result of verifying one front-looked-up constant window on `GPUBack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConstantsAheadCheck {
+    /// Entry was not prechecked (caller falls back to per-entry verification).
+    #[default]
+    Unchecked,
+    /// Not owed by GPU and region non-inline write epoch still matches.
+    Clean,
+    /// Not owed by GPU; region epoch moved, but DRAM bytes still match.
+    EqualBytes,
+    /// Owed by an active GPU producer or in-flight image write.
+    OwedByGpu,
+    /// Region epoch moved and DRAM bytes differ (or unreadable).
+    Changed,
 }
 
-counters! {
+/// How often the constants of a window came from the front, and why not.
+/// Front-written and back-written counters are separated by a full 64-byte cache line to avoid
+/// cross-thread false sharing between `GPUFront` and `GPUBack`.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct ConstantsCounters {
     /// Windows that the front looked for.
-    looked,
+    pub looked: AtomicU64,
     /// Those that it had as they were.
-    kept,
+    pub kept: AtomicU64,
     /// Those that it read from memory.
-    read,
+    pub read: AtomicU64,
     /// Draws whose shaders nobody had told the needs of.
-    needs_unknown,
+    pub needs_unknown: AtomicU64,
     /// Windows without a buffer, or with one that is not in one piece.
-    not_in_one_piece,
+    pub not_in_one_piece: AtomicU64,
     /// Windows with bytes that the GPU has newer ones for.
-    gpu_has_newer,
+    pub gpu_has_newer: AtomicU64,
     /// Windows that somebody wrote to right then.
-    being_written,
+    pub being_written: AtomicU64,
     /// Windows with inline constants on the way that a write of another kind may come after.
-    order_unknown,
+    pub order_unknown: AtomicU64,
+    _pad_front_back: [u64; 8],
     /// Windows that the data stage took.
-    taken,
+    pub taken: AtomicU64,
     /// Those of them that it had to compare with memory.
-    compared,
+    pub compared: AtomicU64,
     /// Those that it did not, because the shaders need something else.
-    refused_needs,
+    pub refused_needs: AtomicU64,
     /// Because the memory is mapped otherwise by now.
-    refused_mapping,
+    pub refused_mapping: AtomicU64,
     /// Because somebody wrote to that memory.
-    refused_written,
+    pub refused_written: AtomicU64,
     /// Because a program or an image of the GPU has it.
-    refused_gpu,
+    pub refused_gpu: AtomicU64,
     /// Windows that came out different in [`ConstantsAheadMode::Verify`].
-    wrong,
+    pub wrong: AtomicU64,
+}
+
+impl std::fmt::Display for ConstantsCounters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "looked={} kept={} read={} needs_unknown={} not_in_one_piece={} gpu_has_newer={} being_written={} order_unknown={} taken={} compared={} refused_needs={} refused_mapping={} refused_written={} refused_gpu={} wrong={}",
+            self.looked.load(Ordering::Relaxed),
+            self.kept.load(Ordering::Relaxed),
+            self.read.load(Ordering::Relaxed),
+            self.needs_unknown.load(Ordering::Relaxed),
+            self.not_in_one_piece.load(Ordering::Relaxed),
+            self.gpu_has_newer.load(Ordering::Relaxed),
+            self.being_written.load(Ordering::Relaxed),
+            self.order_unknown.load(Ordering::Relaxed),
+            self.taken.load(Ordering::Relaxed),
+            self.compared.load(Ordering::Relaxed),
+            self.refused_needs.load(Ordering::Relaxed),
+            self.refused_mapping.load(Ordering::Relaxed),
+            self.refused_written.load(Ordering::Relaxed),
+            self.refused_gpu.load(Ordering::Relaxed),
+            self.wrong.load(Ordering::Relaxed),
+        )
+    }
 }
 
 fn count(counter: &AtomicU64) {
@@ -380,6 +403,13 @@ pub trait ConstantsMemory {
     fn read_constants(&mut self, _phys: u64, _dst: &mut [u8]) -> bool {
         false
     }
+
+    /// Zero-copy compare-and-read: returns `Some(false)` when guest RAM at
+    /// `[phys, phys + current.len())` already matches `current`, `Some(true)` after overwriting
+    /// `current` with the updated bytes, or `None` when unsupported or unreadable.
+    fn read_constants_if_changed(&mut self, _phys: u64, _current: &mut [u8]) -> Option<bool> {
+        None
+    }
 }
 
 /// Shift of the parts of memory that [`ConstantsMemory::writes_around`] counts.
@@ -441,6 +471,8 @@ struct PendingWrites {
     bytes_from: u64,
     bytes: Vec<u8>,
     last_of_page: FastMap<u64, u64>,
+    /// 256-bit bloom filter over 4 KiB pages present in `last_of_page` for O(1) miss rejection.
+    page_bloom: [u64; 4],
     /// Until the data stage is there, nobody knows what is on the way.
     unknown_until: u64,
 }
@@ -449,6 +481,22 @@ impl PendingWrites {
     /// Bytes that are done with before the rest moves up.
     const COMPACT_AT: usize = 1 << 20;
     const MAX_BYTES: usize = 32 << 20;
+
+    #[inline]
+    fn bloom_mark(bloom: &mut [u64; 4], page: u64) {
+        let bit = usize::try_from((page ^ (page >> 8)) & 255).unwrap_or(0);
+        if let Some(word) = bloom.get_mut(bit >> 6) {
+            *word |= 1_u64 << (bit & 63);
+        }
+    }
+
+    #[inline]
+    fn bloom_may_contain(&self, page: u64) -> bool {
+        let bit = usize::try_from((page ^ (page >> 8)) & 255).unwrap_or(0);
+        self.page_bloom
+            .get(bit >> 6)
+            .is_some_and(|&word| (word & (1_u64 << (bit & 63))) != 0)
+    }
 
     fn get(&self, number: u64) -> Option<&Pending> {
         let at = number.checked_sub(self.first)?;
@@ -472,12 +520,18 @@ impl PendingWrites {
         if self.all.is_empty() {
             self.bytes.clear();
             self.last_of_page.clear();
+            self.page_bloom = [0; 4];
             self.bytes_from = end;
         } else if gone >= Self::COMPACT_AT && gone >= self.bytes.len() / 2 {
             drop(self.bytes.drain(..gone));
             self.bytes_from = keep_from;
             let first = self.first;
             self.last_of_page.retain(|_, number| *number >= first);
+            let mut bloom = [0_u64; 4];
+            for &page in self.last_of_page.keys() {
+                Self::bloom_mark(&mut bloom, page);
+            }
+            self.page_bloom = bloom;
         }
     }
 
@@ -489,7 +543,9 @@ impl PendingWrites {
         let number = self.first.wrapping_add(self.all.len() as u64);
         let at = self.bytes_from.wrapping_add(self.bytes.len() as u64);
         self.bytes.extend_from_slice(bytes);
-        let before = self.last_of_page.insert(phys >> PAGE_SHIFT, number);
+        let page = phys >> PAGE_SHIFT;
+        let before = self.last_of_page.insert(page, number);
+        Self::bloom_mark(&mut self.page_bloom, page);
         self.all.push_back(Pending {
             seq,
             phys,
@@ -507,7 +563,15 @@ impl PendingWrites {
             return;
         }
         let end = phys.saturating_add(len);
-        for page in (phys >> PAGE_SHIFT)..=(end.saturating_sub(1) >> PAGE_SHIFT) {
+        let p0 = phys >> PAGE_SHIFT;
+        let p1 = end.saturating_sub(1) >> PAGE_SHIFT;
+        if p0 == p1 && !self.bloom_may_contain(p0) {
+            return;
+        }
+        for page in p0..=p1 {
+            if !self.bloom_may_contain(page) {
+                continue;
+            }
             let mut next = self.last_of_page.get(&page).copied();
             while let Some(number) = next
                 && let Some(write) = self.get(number)
@@ -595,10 +659,43 @@ struct LastDraw {
     copies: Vec<u32>,
 }
 
-/// Keeps the constants of draws at the place of the stream where the front is.
+/// Plain thread-local front-end counters flushed to [`ConstantsCounters`] per submit and on drop.
 #[derive(Debug, Default)]
-pub struct ConstantsTracker {
-    shared: Option<Arc<ConstantsShared>>,
+struct LocalFrontCounters {
+    looked: u64,
+    kept: u64,
+    read: u64,
+    needs_unknown: u64,
+    not_in_one_piece: u64,
+    gpu_has_newer: u64,
+    being_written: u64,
+    order_unknown: u64,
+}
+
+impl LocalFrontCounters {
+    fn flush(&mut self, dst: &ConstantsCounters) {
+        let add = |dst: &AtomicU64, src: &mut u64| {
+            let n = *src;
+            if n != 0 {
+                *src = 0;
+                dst.fetch_add(n, Ordering::Relaxed);
+            }
+        };
+        add(&dst.looked, &mut self.looked);
+        add(&dst.kept, &mut self.kept);
+        add(&dst.read, &mut self.read);
+        add(&dst.needs_unknown, &mut self.needs_unknown);
+        add(&dst.not_in_one_piece, &mut self.not_in_one_piece);
+        add(&dst.gpu_has_newer, &mut self.gpu_has_newer);
+        add(&dst.being_written, &mut self.being_written);
+        add(&dst.order_unknown, &mut self.order_unknown);
+    }
+}
+
+/// Mutable front-end state split from `shared` so lookups borrow `&ConstantsShared` without
+/// cloning the `Arc` on every draw.
+#[derive(Debug, Default)]
+struct TrackerState {
     /// Address space that `copies` are of.
     space: Option<u64>,
     submit: u64,
@@ -612,6 +709,22 @@ pub struct ConstantsTracker {
     pending: PendingWrites,
     scratch: Vec<u8>,
     scratch_writes: Vec<u64>,
+    front_counters: LocalFrontCounters,
+}
+
+/// Keeps the constants of draws at the place of the stream where the front is.
+#[derive(Debug, Default)]
+pub struct ConstantsTracker {
+    shared: Option<Arc<ConstantsShared>>,
+    state: TrackerState,
+}
+
+impl Drop for ConstantsTracker {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.as_deref() {
+            self.state.front_counters.flush(&shared.counters);
+        }
+    }
 }
 
 impl ConstantsTracker {
@@ -628,8 +741,10 @@ impl ConstantsTracker {
     pub fn new(shared: Arc<ConstantsShared>) -> Self {
         Self {
             shared: (shared.mode() != ConstantsAheadMode::Off).then_some(shared),
-            next_id: Self::FIRST_ID,
-            ..Self::default()
+            state: TrackerState {
+                next_id: Self::FIRST_ID,
+                ..TrackerState::default()
+            },
         }
     }
 
@@ -641,23 +756,19 @@ impl ConstantsTracker {
 
     /// The guest may have written to memory since: a submit began, or it was waited for.
     pub fn begin_submit(&mut self, space: u64) {
-        self.submit = self.submit.wrapping_add(1);
-        if self.shared.is_some() && self.space != Some(space) {
-            self.forget_copies();
-            self.space = Some(space);
+        self.state.submit = self.state.submit.wrapping_add(1);
+        if let Some(shared) = self.shared.as_deref() {
+            self.state.front_counters.flush(&shared.counters);
+            if self.state.space != Some(space) {
+                self.state.forget_copies();
+                self.state.space = Some(space);
+            }
         }
     }
 
     /// The same without a new submit.
     pub fn note_guest_may_have_written(&mut self) {
-        self.submit = self.submit.wrapping_add(1);
-    }
-
-    fn forget_copies(&mut self) {
-        self.copies.clear();
-        self.copied_bytes = 0;
-        self.by_key.clear();
-        self.by_page.clear();
+        self.state.submit = self.state.submit.wrapping_add(1);
     }
 
     /// Inline constants pass at `seq`.
@@ -667,9 +778,69 @@ impl ConstantsTracker {
         seq: u64,
         memory: &mut impl ConstantsMemory,
     ) {
-        let Some(shared) = &self.shared else {
+        let Some(shared) = self.shared.as_deref() else {
             return;
         };
+        self.state.note_inline(batch, seq, shared, memory);
+    }
+
+    /// The constants of a draw with a state of its own.
+    pub fn for_base(&mut self, base: &mut BackDrawBase, memory: &mut impl ConstantsMemory) {
+        let Some(shared) = self.shared.as_deref() else {
+            return;
+        };
+        let programs = Programs::of(&base.state);
+        let at = self
+            .state
+            .bind(base.state_epoch >> 40, programs, &base.state.const_buffers);
+        self.state
+            .look_up(at, base.state_epoch, &mut base.ahead, shared, memory);
+    }
+
+    /// The constants of a draw that tells the difference to the last one.
+    pub fn for_delta(&mut self, delta: &mut BackDrawDelta, memory: &mut impl ConstantsMemory) {
+        let Some(shared) = self.shared.as_deref() else {
+            return;
+        };
+        let executor = delta.state_epoch >> 40;
+        let Some(at) = self
+            .state
+            .draws
+            .iter()
+            .position(|draw| draw.executor == executor)
+        else {
+            delta.ahead = None;
+            return;
+        };
+        if let Some(draw) = self.state.draws.get_mut(at) {
+            for &(stage, slot, binding) in &delta.const_buffer_updates {
+                if let Some(slot) = (draw.bound.get_mut(usize::from(stage)))
+                    .and_then(|slots| slots.get_mut(usize::from(slot)))
+                {
+                    *slot = binding;
+                }
+            }
+        }
+        self.state
+            .look_up(at, delta.state_epoch, &mut delta.ahead, shared, memory);
+    }
+}
+
+impl TrackerState {
+    fn forget_copies(&mut self) {
+        self.copies.clear();
+        self.copied_bytes = 0;
+        self.by_key.clear();
+        self.by_page.clear();
+    }
+
+    fn note_inline(
+        &mut self,
+        batch: &InlineCbufBatch,
+        seq: u64,
+        shared: &ConstantsShared,
+        memory: &mut impl ConstantsMemory,
+    ) {
         self.pending.drop_done(shared.done.load(Ordering::Acquire));
         for &(va, at, len) in &batch.runs {
             let Some(bytes) = at
@@ -710,22 +881,12 @@ impl ConstantsTracker {
         }
     }
 
-    /// The constants of a draw with a state of its own.
-    pub fn for_base(&mut self, base: &mut BackDrawBase, memory: &mut impl ConstantsMemory) {
-        if self.shared.is_none() {
-            return;
-        }
-        let programs = Programs::of(&base.state);
-        let at = self.bind(base.state_epoch >> 40, programs, &base.state.const_buffers);
-        self.look_up(at, base.state_epoch, &mut base.ahead, memory);
-    }
-
     /// Notes what a channel draws with from now on. Returns its place in `draws`.
     fn bind(&mut self, executor: u64, known: Programs, bound: &Bound) -> usize {
         let next = u32::try_from(self.programs.len()).unwrap_or(u32::MAX);
         let programs = match self.programs.get(&known) {
             Some(&number) => Some(number),
-            None if self.programs.len() < Self::MAX_PROGRAMS => {
+            None if self.programs.len() < ConstantsTracker::MAX_PROGRAMS => {
                 self.programs.insert(known, next);
                 Some(next)
             }
@@ -733,7 +894,7 @@ impl ConstantsTracker {
         };
         let at = self.draws.iter().position(|draw| draw.executor == executor);
         let at = at.unwrap_or_else(|| {
-            if self.draws.len() >= Self::MAX_CHANNELS {
+            if self.draws.len() >= ConstantsTracker::MAX_CHANNELS {
                 self.draws.clear();
             }
             self.draws.push(LastDraw {
@@ -757,38 +918,14 @@ impl ConstantsTracker {
         at
     }
 
-    /// The constants of a draw that tells the difference to the last one.
-    pub fn for_delta(&mut self, delta: &mut BackDrawDelta, memory: &mut impl ConstantsMemory) {
-        if self.shared.is_none() {
-            return;
-        }
-        let executor = delta.state_epoch >> 40;
-        let Some(at) = self.draws.iter().position(|draw| draw.executor == executor) else {
-            delta.ahead = None;
-            return;
-        };
-        if let Some(draw) = self.draws.get_mut(at) {
-            for &(stage, slot, binding) in &delta.const_buffer_updates {
-                if let Some(slot) = (draw.bound.get_mut(usize::from(stage)))
-                    .and_then(|slots| slots.get_mut(usize::from(slot)))
-                {
-                    *slot = binding;
-                }
-            }
-        }
-        self.look_up(at, delta.state_epoch, &mut delta.ahead, memory);
-    }
-
     fn look_up(
         &mut self,
         draw_at: usize,
         state_epoch: u64,
         out: &mut Option<Box<ConstantsAhead>>,
+        shared: &ConstantsShared,
         memory: &mut impl ConstantsMemory,
     ) {
-        let Some(shared) = self.shared.clone() else {
-            return;
-        };
         let Some(draw) = self.draws.get_mut(draw_at) else {
             return;
         };
@@ -807,31 +944,57 @@ impl ConstantsTracker {
         ahead.mapping = memory.constants_mapping();
         ahead.found.clear();
         ahead.needs.clone_from(&draw.needs);
-        let Some(needs) = draw.needs.clone() else {
-            count(&shared.counters.needs_unknown);
+        let Some(needs) = ahead.needs.as_deref() else {
+            self.front_counters.needs_unknown =
+                self.front_counters.needs_unknown.saturating_add(1);
             return;
         };
         let mut copies = std::mem::take(&mut draw.copies);
         copies.resize(needs.windows.len(), u32::MAX);
-        for (window, copy) in needs.windows.iter().zip(&mut copies) {
-            let bound = self
-                .draws
-                .get(draw_at)
-                .and_then(|draw| draw.bound.get(usize::from(window.group)))
-                .and_then(|slots| slots.get(usize::from(window.slot)).copied().flatten())
-                .filter(|bound| bound.address.get() != 0 && bound.size > 0);
-            count(&shared.counters.looked);
-            let found = bound.and_then(|bound| {
-                let (read, len) = window.lens(bound.size, needs.is_zero_past_range);
-                let key = WindowKey {
-                    va: bound.address.get(),
-                    read,
-                    len,
-                };
-                self.find(key, copy, ahead.mapping, &shared, memory)
+        // Hoist bound `(va, size)` pairs onto the stack for the common `<= 16` window case so the
+        // inner loop avoids repeated `self.draws` / 2D-array bounds checks.
+        let mut hoisted_bounds = [None; 16];
+        let use_hoisted = needs.windows.len() <= hoisted_bounds.len();
+        if use_hoisted {
+            for (dst, window) in hoisted_bounds.iter_mut().zip(needs.windows.iter()) {
+                *dst = draw
+                    .bound
+                    .get(usize::from(window.group))
+                    .and_then(|slots| slots.get(usize::from(window.slot)).copied().flatten())
+                    .filter(|b| b.address.get() != 0 && b.size > 0)
+                    .map(|b| (b.address.get(), b.size));
+            }
+        }
+        let mut last_region: (u64, Option<u64>) = (u64::MAX, None);
+        let mut cached_done: Option<u64> = None;
+        for (idx, (window, copy)) in needs.windows.iter().zip(&mut copies).enumerate() {
+            let bound = if use_hoisted {
+                hoisted_bounds.get(idx).copied().flatten()
+            } else {
+                self.draws
+                    .get(draw_at)
+                    .and_then(|draw| draw.bound.get(usize::from(window.group)))
+                    .and_then(|slots| slots.get(usize::from(window.slot)).copied().flatten())
+                    .filter(|bound| bound.address.get() != 0 && bound.size > 0)
+                    .map(|b| (b.address.get(), b.size))
+            };
+            self.front_counters.looked = self.front_counters.looked.saturating_add(1);
+            let found = bound.and_then(|(va, size)| {
+                let (read, len) = window.lens(size, needs.is_zero_past_range);
+                let key = WindowKey { va, read, len };
+                self.find(
+                    key,
+                    copy,
+                    ahead.mapping,
+                    &mut last_region,
+                    &mut cached_done,
+                    shared,
+                    memory,
+                )
             });
             if bound.is_none() {
-                count(&shared.counters.not_in_one_piece);
+                self.front_counters.not_in_one_piece =
+                    self.front_counters.not_in_one_piece.saturating_add(1);
             }
             ahead.found.push(found);
         }
@@ -840,11 +1003,17 @@ impl ConstantsTracker {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "per-draw region-epoch and done caches avoid repeated atomic loads across windows"
+    )]
     fn find(
         &mut self,
         key: WindowKey,
         at: &mut u32,
         mapping: (u64, u64),
+        last_region: &mut (u64, Option<u64>),
+        cached_done: &mut Option<u64>,
         shared: &ConstantsShared,
         memory: &mut impl ConstantsMemory,
     ) -> Option<FoundConstants> {
@@ -852,22 +1021,32 @@ impl ConstantsTracker {
         if !self.copies.get(*at as usize).is_some_and(is_last) {
             *at = match self.by_key.get(&key) {
                 Some(&known) => known,
-                None => self.add(key, mapping, shared, memory)?,
+                None => self.add(key, mapping, memory)?,
             };
         }
         let copy = self.copies.get(*at as usize)?;
-        let is_as_it_was = copy.submit == self.submit
-            && copy.mapping == mapping
-            && memory.writes_around(copy.phys) == Some(copy.writes);
+        let is_as_it_was = if copy.submit == self.submit && copy.mapping == mapping {
+            let reg = copy.phys >> PART_SHIFT;
+            let writes_now = if last_region.0 == reg {
+                last_region.1
+            } else {
+                let w = memory.writes_around(copy.phys);
+                *last_region = (reg, w);
+                w
+            };
+            writes_now == Some(copy.writes)
+        } else {
+            false
+        };
         if is_as_it_was {
-            count(&shared.counters.kept);
+            self.front_counters.kept = self.front_counters.kept.saturating_add(1);
         } else if copy.mapping == mapping {
-            self.read(*at, shared, memory)?;
+            self.read(*at, last_region, cached_done, shared, memory)?;
         } else {
             // It may be elsewhere by now, and so may all others.
             self.forget_copies();
-            *at = self.add(key, mapping, shared, memory)?;
-            self.read(*at, shared, memory)?;
+            *at = self.add(key, mapping, memory)?;
+            self.read(*at, last_region, cached_done, shared, memory)?;
         }
         let copy = self.copies.get_mut(*at as usize)?;
         if copy.changed || copy.handed.is_none() {
@@ -894,7 +1073,6 @@ impl ConstantsTracker {
         &mut self,
         key: WindowKey,
         mapping: (u64, u64),
-        shared: &ConstantsShared,
         memory: &mut impl ConstantsMemory,
     ) -> Option<u32> {
         let len = u64::from(key.read);
@@ -903,12 +1081,13 @@ impl ConstantsTracker {
             phys >> PART_SHIFT == phys.saturating_add(len.saturating_sub(1)) >> PART_SHIFT
         });
         let Some(phys) = phys else {
-            count(&shared.counters.not_in_one_piece);
+            self.front_counters.not_in_one_piece =
+                self.front_counters.not_in_one_piece.saturating_add(1);
             return None;
         };
         let size = usize::try_from(key.len.max(key.read)).ok()?;
-        if self.copies.len() >= Self::MAX_COPIES
-            || self.copied_bytes.saturating_add(size) > Self::MAX_COPIED_BYTES
+        if self.copies.len() >= ConstantsTracker::MAX_COPIES
+            || self.copied_bytes.saturating_add(size) > ConstantsTracker::MAX_COPIED_BYTES
         {
             self.forget_copies();
         }
@@ -936,41 +1115,73 @@ impl ConstantsTracker {
     fn read(
         &mut self,
         at: u32,
+        last_region: &mut (u64, Option<u64>),
+        cached_done: &mut Option<u64>,
         shared: &ConstantsShared,
         memory: &mut impl ConstantsMemory,
     ) -> Option<()> {
-        let counters = &shared.counters;
         let copy = self.copies.get_mut(at as usize)?;
         let (phys, len) = (copy.phys, u64::from(copy.key.read));
         // Whoever counts a write later than this look has the data stage refuse the bytes.
         let told = memory.writes_told();
         let writes = memory.writes_around(phys)?;
+        *last_region = (phys >> PART_SHIFT, Some(writes));
         if memory.writes_begun() != told {
-            count(&counters.being_written);
+            self.front_counters.being_written =
+                self.front_counters.being_written.saturating_add(1);
             return None;
         }
         if memory.gpu_has_newer(phys, len) {
-            count(&counters.gpu_has_newer);
+            self.front_counters.gpu_has_newer =
+                self.front_counters.gpu_has_newer.saturating_add(1);
             return None;
         }
-        let done = shared.done.load(Ordering::Acquire);
+        let mut done = *cached_done.get_or_insert_with(|| shared.done.load(Ordering::Acquire));
         self.pending.over(phys, len, done, &mut self.scratch_writes);
         // Another write since the front saw them came before or after them, and only the data stage
         // knows which.
-        let is_in_order = self.pending.unknown_until <= done
+        let mut is_in_order = self.pending.unknown_until <= done
             && self.scratch_writes.iter().all(|&n| {
                 self.pending
                     .get(n)
                     .is_some_and(|w| w.writes == Some(writes))
             });
         if !is_in_order {
-            count(&counters.order_unknown);
+            let fresh_done = shared.done.load(Ordering::Acquire);
+            if fresh_done != done {
+                done = fresh_done;
+                *cached_done = Some(done);
+                self.pending.over(phys, len, done, &mut self.scratch_writes);
+                is_in_order = self.pending.unknown_until <= done
+                    && self.scratch_writes.iter().all(|&n| {
+                        self.pending
+                            .get(n)
+                            .is_some_and(|w| w.writes == Some(writes))
+                    });
+            }
+        }
+        if !is_in_order {
+            self.front_counters.order_unknown =
+                self.front_counters.order_unknown.saturating_add(1);
             return None;
         }
         let read = usize::try_from(copy.key.read).ok()?.min(copy.now.len());
+        let now = copy.now.get_mut(..read)?;
+        if self.scratch_writes.is_empty()
+            && let Some(changed) = memory.read_constants_if_changed(phys, now)
+        {
+            self.front_counters.read = self.front_counters.read.saturating_add(1);
+            if changed {
+                copy.changed = true;
+            }
+            copy.submit = self.submit;
+            copy.writes = writes;
+            return Some(());
+        }
         self.scratch.resize(read, 0);
         if !memory.read_constants(phys, &mut self.scratch) {
-            count(&counters.not_in_one_piece);
+            self.front_counters.not_in_one_piece =
+                self.front_counters.not_in_one_piece.saturating_add(1);
             return None;
         }
         for &number in &self.scratch_writes {
@@ -980,8 +1191,7 @@ impl ConstantsTracker {
                 overlay(&mut self.scratch, phys, copy.key.read, write.phys, bytes);
             }
         }
-        count(&counters.read);
-        let now = copy.now.get_mut(..read)?;
+        self.front_counters.read = self.front_counters.read.saturating_add(1);
         if *now != *self.scratch {
             now.copy_from_slice(&self.scratch);
             copy.changed = true;

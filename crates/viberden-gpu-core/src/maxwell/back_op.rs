@@ -666,6 +666,12 @@ pub trait BackOpSink {
         u64::MAX
     }
 
+    /// Highest sequence number already executed by `GPUBack` (`DataStage`), which owns compute
+    /// register/QMD state and may run ahead of `ImageStage` in split mode.
+    fn data_consumed_seq(&self) -> u64 {
+        self.back_consumed_seq()
+    }
+
     /// Attempts a non-blocking read of clean (non-GPU-dirty) guest memory at `gpu_va` without
     /// draining `GPUBack`. Returns `true` when `dst` was populated cleanly.
     fn try_read_qmd_nonblocking(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> bool {
@@ -697,8 +703,12 @@ pub trait BackOpSink {
     fn finish_compute_release_tracking(&mut self, _op_seq: u64, _all_releases_noted: bool) {}
 
     /// Records a diagnostic outcome for front-side compute QMD release tracking: 0 noted, 1 a macro,
-    /// 2 a failed read, 3 a scheduler that is not known, 4 anything else.
+    /// 2 a failed read, 3 a scheduler that is not known, 4 anything else, 5 state invalidated,
+    /// 6 a scheduler error.
     fn note_qmd_diag(&mut self, _kind: u8) {}
+
+    /// Records the first scheduler error label when `signal_front_qmd` returns `Err(msg)`.
+    fn note_qmd_sched_err(&mut self, _err: &'static str) {}
 
     /// Cumulative wall-clock nanoseconds spent synchronously inside `GPUBack` on the calling
     /// thread (`0` for asynchronous queued sinks). Used so `exact` mode excludes synchronous Back

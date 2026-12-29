@@ -4,13 +4,47 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use viberden_gpu_core::maxwell::{
-    ConstantWindow, ConstantsAhead, ConstantsShared, DrawConstantNeeds, FoundConstants,
-    GpuMemoryBus, NativeRootTables,
+    ConstantWindow, ConstantsAhead, ConstantsAheadCheck, ConstantsShared, DrawConstantNeeds,
+    FoundConstants, GpuMemoryBus, NativeRootTables,
 };
 use viberden_policy::ConstantsAheadMode;
 use viberden_types::{ByteLen, GpuVAddr};
 
 use super::data_stage::DataStage;
+
+/// Batched back-end counters for [`GivenConstants`], flushed every 64 draws to avoid per-draw
+/// atomic RMWs on `ConstantsCounters`.
+#[derive(Debug, Default)]
+pub(super) struct LocalBackAheadCounters {
+    taken: u64,
+    compared: u64,
+    refused_needs: u64,
+    refused_mapping: u64,
+    refused_written: u64,
+    refused_gpu: u64,
+    draws_since_flush: u32,
+}
+
+impl LocalBackAheadCounters {
+    #[inline]
+    pub(super) fn flush(&mut self, shared: &ConstantsShared) {
+        let add = |dst: &AtomicU64, src: &mut u64| {
+            let n = *src;
+            if n != 0 {
+                *src = 0;
+                dst.fetch_add(n, Ordering::Relaxed);
+            }
+        };
+        let c = &shared.counters;
+        add(&c.taken, &mut self.taken);
+        add(&c.compared, &mut self.compared);
+        add(&c.refused_needs, &mut self.refused_needs);
+        add(&c.refused_mapping, &mut self.refused_mapping);
+        add(&c.refused_written, &mut self.refused_written);
+        add(&c.refused_gpu, &mut self.refused_gpu);
+        self.draws_since_flush = 0;
+    }
+}
 
 /// Constants from the front, on the way into one draw.
 pub(super) struct GivenConstants<'a> {
@@ -23,6 +57,8 @@ pub(super) struct GivenConstants<'a> {
     is_mapping_the_same: bool,
     /// [`ConstantWindow::lens`].
     is_zero_past_range: bool,
+    prechecked: [ConstantsAheadCheck; 16],
+    prechecked_len: usize,
     taken: u64,
     compared: u64,
     refused_mapping: u64,
@@ -36,14 +72,29 @@ impl<'a> GivenConstants<'a> {
         shared: &'a ConstantsShared,
         mapping: (Option<u64>, Option<u64>),
         is_zero_past_range: bool,
+        bus: &dyn GpuMemoryBus,
     ) -> Self {
         let told = ahead.needs.as_ref();
+        let needs_match = told.is_some_and(|needs| needs.is_zero_past_range == is_zero_past_range);
+        let is_mapping_the_same = mapping == (Some(ahead.mapping.0), Some(ahead.mapping.1));
+        let mut prechecked = [ConstantsAheadCheck::Unchecked; 16];
+        let prechecked_len = if needs_match && is_mapping_the_same && !ahead.found.is_empty() {
+            if bus.verify_constants_ahead_batch(&ahead.found, &mut prechecked) {
+                ahead.found.len().min(prechecked.len())
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         Self {
             shared,
             at: 0,
-            needs_match: told.is_some_and(|needs| needs.is_zero_past_range == is_zero_past_range),
+            needs_match,
             is_zero_past_range,
-            is_mapping_the_same: mapping == (Some(ahead.mapping.0), Some(ahead.mapping.1)),
+            is_mapping_the_same,
+            prechecked,
+            prechecked_len,
             ahead,
             taken: 0,
             compared: 0,
@@ -85,6 +136,31 @@ impl<'a> GivenConstants<'a> {
         if (found.va, found.read) != (va, read) || Ok(found.bytes.len()) != usize::try_from(len) {
             return None;
         }
+        if at < self.prechecked_len
+            && let Some(&status) = self.prechecked.get(at)
+            && status != ConstantsAheadCheck::Unchecked
+        {
+            return match status {
+                ConstantsAheadCheck::Clean => {
+                    self.taken = self.taken.saturating_add(1);
+                    Some(found)
+                }
+                ConstantsAheadCheck::EqualBytes => {
+                    self.compared = self.compared.saturating_add(1);
+                    self.taken = self.taken.saturating_add(1);
+                    Some(found)
+                }
+                ConstantsAheadCheck::OwedByGpu => {
+                    self.refused_gpu = self.refused_gpu.saturating_add(1);
+                    None
+                }
+                ConstantsAheadCheck::Changed => {
+                    self.refused_written = self.refused_written.saturating_add(1);
+                    None
+                }
+                ConstantsAheadCheck::Unchecked => None,
+            };
+        }
         let len = u64::from(read);
         // Something is mapped otherwise by now, which is hardly ever this.
         if !self.is_mapping_the_same
@@ -115,26 +191,40 @@ impl<'a> GivenConstants<'a> {
 
     /// The draw has all its constants. Tells the front what the shaders need if it did not know;
     /// `needs` finds that out.
+    #[cfg(test)]
     pub(super) fn finish(self, needs: impl FnOnce() -> DrawConstantNeeds) {
-        let add = |counter: &AtomicU64, n: u64| {
-            if n != 0 {
-                counter.fetch_add(n, Ordering::Relaxed);
-            }
-        };
-        let counters = &self.shared.counters;
-        add(&counters.taken, self.taken);
-        add(&counters.compared, self.compared);
-        add(&counters.refused_written, self.refused_written);
-        add(&counters.refused_gpu, self.refused_gpu);
-        add(&counters.refused_mapping, self.refused_mapping);
+        let mut acc = LocalBackAheadCounters::default();
+        let shared = self.shared;
+        self.finish_into(&mut acc, needs);
+        acc.flush(shared);
+    }
+
+    /// Accumulates draw counters into `acc` (flushing every 64 draws) to avoid per-draw atomic
+    /// RMWs on `ConstantsCounters`.
+    pub(super) fn finish_into(
+        self,
+        acc: &mut LocalBackAheadCounters,
+        needs: impl FnOnce() -> DrawConstantNeeds,
+    ) {
+        acc.taken = acc.taken.saturating_add(self.taken);
+        acc.compared = acc.compared.saturating_add(self.compared);
+        acc.refused_written = acc.refused_written.saturating_add(self.refused_written);
+        acc.refused_gpu = acc.refused_gpu.saturating_add(self.refused_gpu);
+        acc.refused_mapping = acc.refused_mapping.saturating_add(self.refused_mapping);
         let windows = self
             .ahead
             .needs
             .as_ref()
             .map_or(0, |needs| needs.windows.len());
+        let mut flush_now = false;
         if !self.needs_match || windows != self.at {
-            add(&counters.refused_needs, 1);
+            acc.refused_needs = acc.refused_needs.saturating_add(1);
             self.shared.tell_needs(self.ahead.programs, needs());
+            flush_now = true;
+        }
+        acc.draws_since_flush = acc.draws_since_flush.saturating_add(1);
+        if flush_now || acc.draws_since_flush >= 64 {
+            acc.flush(self.shared);
         }
     }
 }
@@ -286,7 +376,8 @@ mod tests {
         change(&mut case);
         let shared = ConstantsShared::new(ConstantsAheadMode::On);
         let is_zero = case.is_zero_past_range;
-        let mut given = GivenConstants::new(&mut case.ahead, &shared, case.mapping, is_zero);
+        let mut given =
+            GivenConstants::new(&mut case.ahead, &shared, case.mapping, is_zero, &case.bus);
         assert!(!given.verifies());
         let found = given.next(case.window, case.bound, &case.bus);
         assert!(found.as_ref().is_none_or(|found| found.id == 77));
@@ -359,7 +450,7 @@ mod tests {
         ];
         for (told, needed, is_news) in cases {
             let mut ahead = ahead(told);
-            let mut given = GivenConstants::new(&mut ahead, &shared, mapping, false);
+            let mut given = GivenConstants::new(&mut ahead, &shared, mapping, false, &BUS);
             for &window in needed {
                 let _ = given.next(window, Some((VA, 20)), &BUS);
             }

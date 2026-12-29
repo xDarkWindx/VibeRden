@@ -1839,7 +1839,16 @@ pub(super) fn prepare_descriptors(
 ) -> Res<Option<PreparedSet0>> {
     let timing_on = perf.is_some_and(Vk3dPerfAtomics::timing_enabled);
     let t_cb = timing_on.then(Instant::now);
-    let provided_cbufs = validate_cbufs_compact(cbufs)?;
+    let in_binding_order = cbufs.len() == pipe.cbuf_bindings.len()
+        && cbufs
+            .iter()
+            .zip(pipe.cbuf_bindings.iter())
+            .all(|(&(s, sl, _), spec)| s == spec.stage && sl == spec.slot);
+    let provided_cbufs = if in_binding_order {
+        None
+    } else {
+        Some(validate_cbufs_compact(cbufs)?)
+    };
     if pipe.cbuf_bindings.is_empty()
         && pipe.ssbo_bindings.is_empty()
         && pipe.tex2d_bindings.is_empty()
@@ -1897,7 +1906,8 @@ pub(super) fn prepare_descriptors(
         )
     };
     let has_resident_ubos = resident_ssbos.has_resident_ubos();
-    let mut resolve_cbuf_desc = |spec: &CbufBindingSpec,
+    let mut resolve_cbuf_desc = |binding_idx: usize,
+                                 spec: &CbufBindingSpec,
                                  transient: &mut DrawTransient,
                                  resident_ssbos: &mut ResidentSsboBuffers,
                                  ubo_gpu_copies: &mut Option<
@@ -1937,9 +1947,15 @@ pub(super) fn prepare_descriptors(
                 return Ok((dst_buf, 0, upload_u64));
             }
         }
-        let (data, cbuf_id) =
-            lookup_cbuf_compact(&provided_cbufs, cbufs, cbuf_ids, spec.stage, spec.slot)
+        let (data, cbuf_id) = if let Some(ref table) = provided_cbufs {
+            lookup_cbuf_compact(table, cbufs, cbuf_ids, spec.stage, spec.slot)
+                .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?
+        } else {
+            let &(_, _, bytes) = cbufs
+                .get(binding_idx)
                 .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+            (bytes, cbuf_ids.get(binding_idx).copied().unwrap_or(0))
+        };
         let (upload_u64, upload_usize) = validate_cbuf_upload_range(
             data.len(),
             spec.bound_bytes(data.len()),
@@ -1958,8 +1974,11 @@ pub(super) fn prepare_descriptors(
     let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 8];
     let mut buf_heap: Vec<(u32, vk::DescriptorBufferInfo)>;
     let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] = if pipe.cbuf_bindings.len() <= 8 {
-        for (slot, spec) in buf_stack.iter_mut().zip(&pipe.cbuf_bindings) {
+        for (binding_idx, (slot, spec)) in
+            buf_stack.iter_mut().zip(&pipe.cbuf_bindings).enumerate()
+        {
             let (buf, offset, upload_u64) = resolve_cbuf_desc(
+                binding_idx,
                 spec,
                 transient,
                 resident_ssbos,
@@ -1983,8 +2002,9 @@ pub(super) fn prepare_descriptors(
             .unwrap_or(&buf_stack)
     } else {
         buf_heap = Vec::with_capacity(pipe.cbuf_bindings.len());
-        for spec in &pipe.cbuf_bindings {
+        for (binding_idx, spec) in pipe.cbuf_bindings.iter().enumerate() {
             let (buf, offset, upload_u64) = resolve_cbuf_desc(
+                binding_idx,
                 spec,
                 transient,
                 resident_ssbos,

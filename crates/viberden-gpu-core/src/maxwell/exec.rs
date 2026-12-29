@@ -589,6 +589,17 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         true
     }
 
+    /// Batch-verifies front-looked-up constant windows for one draw on `GPUBack`, collapsing
+    /// per-window virtual dispatch and repeated `owes_physical_range` / `consumed_seq` loads into
+    /// one call. Returns `true` when `out[..found.len().min(out.len())]` was populated.
+    fn verify_constants_ahead_batch(
+        &self,
+        _found: &[Option<super::FoundConstants>],
+        _out: &mut [super::ConstantsAheadCheck],
+    ) -> bool {
+        false
+    }
+
     /// Like [`Self::read_physical_bytes`], for who has just marked the range as its own
     /// ([`Self::mark_gpu_image_producer_ranges`]) and starts from what guest memory has: from the
     /// mark on, the guest cannot write there.
@@ -2146,6 +2157,54 @@ struct CachedDrawSnap {
 
 static NEXT_CHANNEL_EXEC_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Front-end shadow of [`NativeQmdScheduler`] and inline/I2M QMD overlays shared across all
+/// channels in the same TSG on `GPUFront` so cross-channel PCAS dependency signals stay in sync
+/// without draining `GPUBack`.
+#[derive(Debug)]
+pub struct FrontQmdSchedulerState {
+    /// Shadow scheduler state mirrored on `GPUFront`.
+    pub sched: NativeQmdScheduler,
+    /// `true` while `sched` matches `GPUBack`'s `NativeQmdScheduler` at the front cursor.
+    pub current: bool,
+    /// Pending inline/I2M QMD overlays `(aligned_va, words, op_seq)` shared across the TSG.
+    overlays: Vec<(u64, [u32; QMD_WORDS], u64)>,
+    overlay_head: usize,
+}
+
+impl Default for FrontQmdSchedulerState {
+    fn default() -> Self {
+        Self {
+            sched: NativeQmdScheduler::default(),
+            current: true,
+            overlays: Vec::new(),
+            overlay_head: 0,
+        }
+    }
+}
+
+impl FrontQmdSchedulerState {
+    const MAX_OVERLAYS: usize = 256;
+
+    fn store_overlay(&mut self, aligned_va: u64, words: [u32; QMD_WORDS], op_seq: u64) {
+        for slot in &mut self.overlays {
+            if slot.0 == aligned_va {
+                slot.1 = words;
+                slot.2 = op_seq;
+                return;
+            }
+        }
+        if self.overlays.len() < Self::MAX_OVERLAYS {
+            self.overlays.push((aligned_va, words, op_seq));
+        } else {
+            let idx = self.overlay_head % Self::MAX_OVERLAYS;
+            if let Some(slot) = self.overlays.get_mut(idx) {
+                *slot = (aligned_va, words, op_seq);
+            }
+            self.overlay_head = self.overlay_head.wrapping_add(1);
+        }
+    }
+}
+
 /// Pure Layer 1 front-end executor for a single Maxwell/Ampere GPU channel (`GPUFront`).
 ///
 /// Owns GPFIFO fetching, [`Puller`], [`Maxwell3dEngine`], `PendingCbufWrite` batching, and
@@ -2173,12 +2232,9 @@ pub struct MaxwellFrontExecutor {
     front_compute_macro_params: Vec<u32>,
     front_compute_macro_emitted: Vec<MmeEmittedMethod>,
     front_compute_i2m: MaxwellI2mState,
-    front_qmd_overlays: Vec<(u64, [u32; QMD_WORDS], u64)>,
-    front_qmd_overlay_head: usize,
     back_qmd_sched: Option<Arc<Mutex<NativeQmdScheduler>>>,
     back_compute_state: Option<Arc<SharedFrontComputeState>>,
-    front_qmd_sched: NativeQmdScheduler,
-    front_qmd_current: bool,
+    front_qmd: Arc<Mutex<FrontQmdSchedulerState>>,
     /// `false` once front compute state (`front_compute_regs` / `front_compute_turing_mme` Data
     /// RAM) diverges from `GPUBack` (e.g. a non-blocking macro snapshot error or malformed macro
     /// stream), refusing further carried compute calls so dry-runs never read stale front state.
@@ -2255,12 +2311,9 @@ impl MaxwellFrontExecutor {
             front_compute_macro_params: Vec::new(),
             front_compute_macro_emitted: Vec::new(),
             front_compute_i2m: MaxwellI2mState::default(),
-            front_qmd_overlays: Vec::new(),
-            front_qmd_overlay_head: 0,
             back_qmd_sched: None,
             back_compute_state: None,
-            front_qmd_sched: NativeQmdScheduler::default(),
-            front_qmd_current: true,
+            front_qmd: Arc::new(Mutex::new(FrontQmdSchedulerState::default())),
             front_compute_state_valid: true,
             native_ampere_seen: false,
             last_sync_seq: 0,
@@ -2297,11 +2350,35 @@ impl MaxwellFrontExecutor {
         self.waiters = waiters;
     }
 
+    /// Attaches the TSG-shared front-end QMD shadow state so sibling channels in the same TSG
+    /// mirror PCAS dependency signals together on `GPUFront`.
+    pub fn set_front_qmd_scheduler(&mut self, front_qmd: Arc<Mutex<FrontQmdSchedulerState>>) {
+        self.front_qmd = front_qmd;
+    }
+
+    #[inline]
+    fn is_front_qmd_current(&self) -> bool {
+        self.front_qmd.lock().is_ok_and(|g| g.current)
+    }
+
+    #[inline]
+    fn mark_front_qmd_stale(&self) {
+        if let Ok(mut g) = self.front_qmd.lock() {
+            g.current = false;
+        }
+    }
+
     /// Attaches the shared back-end `NativeQmdScheduler` so `GPUFront` can resync its shadow
     /// QMD dependency table whenever `GPUBack` drains.
     pub fn set_back_qmd_scheduler(&mut self, sched: Arc<Mutex<NativeQmdScheduler>>) {
+        let back_empty = sched.lock().is_ok_and(|g| g.signal_count() == 0);
+        if let Ok(mut front) = self.front_qmd.lock() {
+            let front_empty = front.sched.signal_count() == 0;
+            if !back_empty || !front_empty {
+                front.current = false;
+            }
+        }
         self.back_qmd_sched = Some(sched);
-        self.front_qmd_current = false;
     }
 
     /// Attaches the per-channel `SharedFrontComputeState` so `GPUFront` can resync compute
@@ -3488,8 +3565,8 @@ impl MaxwellFrontExecutor {
                                 let snap = self.capture_compute_mme_snapshot()?;
                                 front_snap = Some(Arc::clone(&snap));
                                 mme_snapshot = Some(snap);
-                                if (!self.front_qmd_current || !self.front_compute_state_valid)
-                                    && sink.back_consumed_seq() >= sink.current_seq()
+                                if (!self.is_front_qmd_current() || !self.front_compute_state_valid)
+                                    && sink.data_consumed_seq() >= sink.current_seq()
                                 {
                                     self.try_retake_front_qmd_scheduler();
                                 }
@@ -3516,8 +3593,8 @@ impl MaxwellFrontExecutor {
                                     .map_err(MaxwellFrontError::from)?;
                                 front_applied_mme_upload = true;
                             }
-                            if (!self.front_qmd_current || !self.front_compute_state_valid)
-                                && sink.back_consumed_seq() >= sink.current_seq()
+                            if (!self.is_front_qmd_current() || !self.front_compute_state_valid)
+                                && sink.data_consumed_seq() >= sink.current_seq()
                             {
                                 self.try_retake_front_qmd_scheduler();
                             }
@@ -3610,7 +3687,7 @@ impl MaxwellFrontExecutor {
                         let mut last_op_seq = sink.current_seq();
                         for &tw in &emits_buf {
                             if tw.address >= maxwell_compute_reg::MACRO_REGISTERS_START {
-                                self.front_qmd_current = false;
+                                self.mark_front_qmd_stale();
                                 sink.note_qmd_diag(4);
                                 all_ok = false;
                                 break;
@@ -3699,7 +3776,7 @@ impl MaxwellFrontExecutor {
                                         sink,
                                     )
                                 } else {
-                                    self.front_qmd_current = false;
+                                    self.mark_front_qmd_stale();
                                     self.invalidate_front_compute_state(sink);
                                     sink.note_qmd_diag(1);
                                     false
@@ -3765,11 +3842,13 @@ impl MaxwellFrontExecutor {
 
     /// Only before the next operation is pushed: with it, the state of `GPUBack` may have it, too.
     fn try_retake_front_qmd_scheduler(&mut self) {
-        if let Some(back) = &self.back_qmd_sched
+        if let Ok(mut front) = self.front_qmd.lock()
+            && !front.current
+            && let Some(back) = &self.back_qmd_sched
             && let Ok(guard) = back.lock()
         {
-            self.front_qmd_sched = guard.clone();
-            self.front_qmd_current = true;
+            front.sched = guard.clone();
+            front.current = true;
         }
         if !self.front_compute_state_valid
             && let Some(back) = &self.back_compute_state
@@ -3793,22 +3872,8 @@ impl MaxwellFrontExecutor {
         words: [u32; super::engine_compute::QMD_WORDS],
         op_seq: u64,
     ) {
-        const MAX_OVERLAYS: usize = 32;
-        for slot in &mut self.front_qmd_overlays {
-            if slot.0 == aligned_va {
-                slot.1 = words;
-                slot.2 = op_seq;
-                return;
-            }
-        }
-        if self.front_qmd_overlays.len() < MAX_OVERLAYS {
-            self.front_qmd_overlays.push((aligned_va, words, op_seq));
-        } else {
-            let idx = self.front_qmd_overlay_head % MAX_OVERLAYS;
-            if let Some(slot) = self.front_qmd_overlays.get_mut(idx) {
-                *slot = (aligned_va, words, op_seq);
-            }
-            self.front_qmd_overlay_head = self.front_qmd_overlay_head.wrapping_add(1);
+        if let Ok(mut front_qmd) = self.front_qmd.lock() {
+            front_qmd.store_overlay(aligned_va, words, op_seq);
         }
     }
 
@@ -3853,7 +3918,11 @@ impl MaxwellFrontExecutor {
                 }
                 self.store_front_qmd_overlay(gran_va, words, op_seq);
             } else {
-                let queued = Self::queued_front_qmd(&self.front_qmd_overlays, gran_va, sink);
+                let queued = self
+                    .front_qmd
+                    .lock()
+                    .ok()
+                    .and_then(|g| Self::queued_front_qmd(&g.overlays, gran_va, sink));
                 let base_words = queued.or_else(|| {
                     let mut raw = [0_u8; QMD_BYTE_SIZE];
                     if !sink.try_read_qmd_nonblocking(GpuVAddr::new(gran_va), &mut raw) {
@@ -3936,7 +4005,7 @@ impl MaxwellFrontExecutor {
         if !exec_ok {
             emitted.clear();
             self.front_compute_macro_emitted = emitted;
-            self.front_qmd_current = false;
+            self.mark_front_qmd_stale();
             self.invalidate_front_compute_state(sink);
             sink.note_qmd_diag(1);
             return false;
@@ -3945,7 +4014,7 @@ impl MaxwellFrontExecutor {
         let mut all_ok = true;
         for &item in &emitted {
             if item.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
-                self.front_qmd_current = false;
+                self.mark_front_qmd_stale();
                 self.invalidate_front_compute_state(sink);
                 sink.note_qmd_diag(4);
                 all_ok = false;
@@ -4083,7 +4152,7 @@ impl MaxwellFrontExecutor {
                     true
                 }
                 Err(_) => {
-                    self.front_qmd_current = false;
+                    self.mark_front_qmd_stale();
                     sink.note_qmd_diag(4);
                     false
                 }
@@ -4096,7 +4165,7 @@ impl MaxwellFrontExecutor {
             | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER
             | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM => {
                 if from_macro {
-                    self.front_qmd_current = false;
+                    self.mark_front_qmd_stale();
                     sink.note_qmd_diag(4);
                     false
                 } else {
@@ -4167,8 +4236,12 @@ impl MaxwellFrontExecutor {
         op_seq: u64,
         sink: &mut dyn BackOpSink,
     ) -> bool {
-        const MAX_CAPTURED_RELEASES: usize = 32;
-        if !self.front_qmd_current {
+        const MAX_CAPTURED_RELEASES: usize = 64;
+        let Ok(mut front_qmd) = self.front_qmd.lock() else {
+            sink.note_qmd_diag(3);
+            return false;
+        };
+        if !front_qmd.current {
             sink.note_qmd_diag(3);
             return false;
         }
@@ -4178,8 +4251,11 @@ impl MaxwellFrontExecutor {
         let mut read_failed = false;
         let mut overflowed = false;
 
-        let overlays = &self.front_qmd_overlays;
         let sig_res = {
+            let FrontQmdSchedulerState {
+                sched, overlays, ..
+            } = &mut *front_qmd;
+            let overlays_slice: &[(u64, [u32; QMD_WORDS], u64)] = overlays.as_slice();
             let mut ctx = (
                 &mut *sink,
                 &mut captured,
@@ -4187,12 +4263,12 @@ impl MaxwellFrontExecutor {
                 &mut read_failed,
                 &mut overflowed,
             );
-            self.front_qmd_sched.signal(
+            sched.signal(
                 &mut ctx,
                 signal_va,
                 signal_arg,
                 |(sink_ref, _, _, rf, _), addr, dst_words| {
-                    if let Some(words) = Self::queued_front_qmd(overlays, addr, &**sink_ref) {
+                    if let Some(words) = Self::queued_front_qmd(overlays_slice, addr, &**sink_ref) {
                         *dst_words = words;
                         return true;
                     }
@@ -4221,11 +4297,25 @@ impl MaxwellFrontExecutor {
             )
         };
 
-        if sig_res.is_err() || overflowed {
-            self.front_qmd_current = false;
-            sink.note_qmd_diag(if read_failed { 2 } else { 3 });
+        if let Err(err) = sig_res {
+            front_qmd.current = false;
+            drop(front_qmd);
+            if read_failed {
+                sink.note_qmd_diag(2);
+            } else {
+                sink.note_qmd_diag(6);
+                sink.note_qmd_sched_err(err);
+            }
             return false;
         }
+        if overflowed {
+            front_qmd.current = false;
+            drop(front_qmd);
+            sink.note_qmd_diag(6);
+            sink.note_qmd_sched_err("captured_releases_overflow");
+            return false;
+        }
+        drop(front_qmd);
 
         for &(dest, payload, is_add) in captured.get(..captured_len).unwrap_or(&[]) {
             sink.note_dispatch_release(GpuVAddr::new(dest), payload, is_add, op_seq);
@@ -13328,7 +13418,7 @@ mod tests {
         let table = Arc::new(ListSlotTable::new());
         front.set_list_slots(Arc::clone(&table));
         // Force front QMD mirroring to miss on SEND_SIGNALING_PCAS_B.
-        front.front_qmd_current = false;
+        front.mark_front_qmd_stale();
 
         let slot = table.acquire().expect("slot");
         let snap = front.capture_compute_mme_snapshot().unwrap();

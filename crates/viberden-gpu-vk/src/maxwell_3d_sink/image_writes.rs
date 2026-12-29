@@ -869,10 +869,23 @@ pub struct SharedImageWrites {
     wait_cause_range: AtomicU64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ReportRunsInner {
     all: Vec<ReportRun>,
+    all_prune_at: usize,
     unknown: Vec<ReportRun>,
+    unknown_prune_at: usize,
+}
+
+impl Default for ReportRunsInner {
+    fn default() -> Self {
+        Self {
+            all: Vec::new(),
+            all_prune_at: 32,
+            unknown: Vec::new(),
+            unknown_prune_at: 32,
+        }
+    }
 }
 
 /// Reports that follow one another in memory, up to the last of them in the stream.
@@ -962,6 +975,7 @@ impl SharedImageWrites {
     )]
     fn push_report_run_unlocked(
         runs: &mut Vec<ReportRun>,
+        prune_at: &mut usize,
         last_atomic: &AtomicU64,
         bbox_seq: &AtomicU64,
         min_pa_atomic: &AtomicU64,
@@ -1001,20 +1015,27 @@ impl SharedImageWrites {
             run.start = run.start.min(pa);
             run.end = run.end.max(end);
             (cur_min.min(run.start), cur_max.max(run.end))
-        } else if runs.len() >= 16 {
+        } else if runs.len() >= *prune_at {
+            let before_len = runs.len();
             runs.retain(|run| run.op_seq > images_seq);
+            let pruned = runs.len() < before_len;
             runs.push(ReportRun {
                 op_seq,
                 start: pa,
                 end,
             });
-            let mut mn = u64::MAX;
-            let mut mx = 0_u64;
-            for r in runs.iter() {
-                mn = mn.min(r.start);
-                mx = mx.max(r.end);
+            *prune_at = runs.len().saturating_mul(2).max(32);
+            if pruned {
+                let mut mn = u64::MAX;
+                let mut mx = 0_u64;
+                for r in runs.iter() {
+                    mn = mn.min(r.start);
+                    mx = mx.max(r.end);
+                }
+                (mn, mx)
+            } else {
+                (cur_min.min(pa), cur_max.max(end))
             }
-            (mn, mx)
         } else {
             runs.push(ReportRun {
                 op_seq,
@@ -1081,8 +1102,10 @@ impl SharedImageWrites {
             .report_runs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let inner = &mut *guard;
         Self::push_report_run_unlocked(
-            &mut guard.all,
+            &mut inner.all,
+            &mut inner.all_prune_at,
             &self.last_report,
             &self.report_bbox_seq,
             &self.report_min_pa,
@@ -1094,7 +1117,8 @@ impl SharedImageWrites {
         );
         if !is_known_value {
             Self::push_report_run_unlocked(
-                &mut guard.unknown,
+                &mut inner.unknown,
+                &mut inner.unknown_prune_at,
                 &self.last_unknown_report,
                 &self.unknown_report_bbox_seq,
                 &self.unknown_report_min_pa,
@@ -1301,6 +1325,13 @@ impl SharedImageWrites {
     #[must_use]
     pub fn has_unknown_after(&self, images_seq: u64) -> bool {
         self.unknown_op.load(Ordering::Acquire) > images_seq
+    }
+
+    /// Lock-free check for an unconsumed report write (`op_seq > images_seq`).
+    #[inline]
+    #[must_use]
+    pub fn has_report_after(&self, images_seq: u64) -> bool {
+        self.last_report.load(Ordering::Acquire) > images_seq
     }
 
     /// Records an unknown-range write at `op_seq` and publishes the new watermark.

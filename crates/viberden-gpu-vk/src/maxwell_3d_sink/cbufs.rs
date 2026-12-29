@@ -1269,13 +1269,13 @@ impl CbufReadCache {
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
     }
 
-    /// Arms RO page tracking once a CB stays unchanged across >= 3 distinct frames (never inside
-    /// Frame 1 even under high submit rates). Before the first present (`cur_frame == 0`), falls
-    /// back to 8 unchanged submits.
+    /// Arms RO page tracking once a CB stays unchanged across >= 2 distinct cross-frame boundaries
+    /// (i.e. 3 distinct frames including creation/first-clean, never inside Frame 1 even under high
+    /// submit rates). Before the first present (`cur_frame == 0`), falls back to 8 unchanged submits.
     #[inline]
     fn should_arm_ro(clean_submits: u16, clean_frames: u8, cur_frame: u64) -> bool {
         if cur_frame > 0 {
-            clean_frames >= 3
+            clean_frames >= 2
         } else {
             clean_submits >= 8
         }

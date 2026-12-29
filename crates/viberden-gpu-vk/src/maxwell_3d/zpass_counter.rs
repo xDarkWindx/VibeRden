@@ -117,25 +117,29 @@ impl ReportPage {
     /// The written bytes as `(offset, bytes)` runs.
     fn written_runs(&self) -> Vec<(usize, Vec<u8>)> {
         let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
-        if self.written_word_mask == 0 {
+        let mut mask = self.written_word_mask;
+        if mask == 0 {
             return runs;
         }
-        let first_word = self.written_word_mask.trailing_zeros() as usize;
-        let last_word = 64usize.saturating_sub(self.written_word_mask.leading_zeros() as usize);
         let mut run_start: Option<usize> = None;
-        for word_idx in first_word..last_word {
+        let mut prev_word: usize = usize::MAX;
+        while mask != 0 {
+            let word_idx = mask.trailing_zeros() as usize;
+            mask &= mask.wrapping_sub(1);
+            if prev_word != usize::MAX
+                && word_idx > prev_word.saturating_add(1)
+                && let Some(start) = run_start.take()
+            {
+                let end = prev_word.saturating_add(1).saturating_mul(64);
+                if let Some(slice) = self.bytes.get(start..end) {
+                    runs.push((start, slice.to_vec()));
+                }
+            }
+            prev_word = word_idx;
             let Some(&word_raw) = self.written.get(word_idx) else {
                 break;
             };
             let base = word_idx.saturating_mul(64);
-            if word_raw == 0 {
-                if let Some(start) = run_start.take()
-                    && let Some(slice) = self.bytes.get(start..base)
-                {
-                    runs.push((start, slice.to_vec()));
-                }
-                continue;
-            }
             if word_raw == u64::MAX {
                 if run_start.is_none() {
                     run_start = Some(base);
@@ -169,9 +173,10 @@ impl ReportPage {
             }
         }
         if let Some(start) = run_start
+            && prev_word != usize::MAX
             && let Some(slice) = self
                 .bytes
-                .get(start..last_word.saturating_mul(64).min(PAGE_BYTES))
+                .get(start..prev_word.saturating_add(1).saturating_mul(64).min(PAGE_BYTES))
         {
             runs.push((start, slice.to_vec()));
         }
@@ -180,7 +185,14 @@ impl ReportPage {
 
     fn take_written(&mut self) -> Vec<(usize, Vec<u8>)> {
         let runs = self.written_runs();
-        self.written = [0; PAGE_MASK_WORDS];
+        let mut mask = self.written_word_mask;
+        while mask != 0 {
+            let word_idx = mask.trailing_zeros() as usize;
+            mask &= mask.wrapping_sub(1);
+            if let Some(slot) = self.written.get_mut(word_idx) {
+                *slot = 0;
+            }
+        }
         self.written_word_mask = 0;
         runs
     }

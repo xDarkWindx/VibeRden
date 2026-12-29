@@ -239,11 +239,6 @@ pub(crate) fn compute_fermi2d_blit_regions(
     {
         return Err(GpuExecError::InvalidSurface("fermi2d_invalid_surface_dims"));
     }
-    if op.du_dx < 0 || op.dv_dy < 0 {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "fermi2d_negative_step",
-        });
-    }
     if op.du_dx == 0 || op.dv_dy == 0 {
         return Err(GpuExecError::InvalidSurface("fermi2d_zero_step"));
     }
@@ -1514,9 +1509,9 @@ mod tests {
             Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"))
         );
 
-        // [B2] Fractional 32.32 src coords (for Center or scaled blits), negative step (flip),
-        // and cross-class format pairs all fail closed (no silent truncation/clamp,
-        // VUID-00229/00230/00231).
+        // [B2] Fractional 32.32 src coords (for Center or scaled blits) and cross-class format
+        // pairs fail closed (no silent truncation/clamp, VUID-00229/00230/00231). Negative steps
+        // (X/Y flips) produce reversed Vulkan `src_offsets` handled natively by `vkCmdBlitImage`.
         let mut frac = base_op(surf, surf);
         frac.origin = Fermi2dOrigin::Center;
         frac.src_x0 = 0x8000_0000; // 0.5
@@ -1527,21 +1522,23 @@ mod tests {
             })
         );
         let mut flip_x = base_op(surf, surf);
+        flip_x.origin = Fermi2dOrigin::Center;
+        flip_x.src_x0 = i64::from(surf.width - 1) << 32;
         flip_x.du_dx = -(1i64 << 32);
-        assert_eq!(
-            compute_fermi2d_blit_regions(&flip_x),
-            Err(GpuExecError::UnsupportedOp {
-                op: "fermi2d_negative_step"
-            })
-        );
+        let (fx_src, fx_dst) = compute_fermi2d_blit_regions(&flip_x).unwrap().unwrap();
+        assert_eq!(fx_src[0].x, i32::try_from(surf.width).unwrap());
+        assert_eq!(fx_src[1].x, 0);
+        assert_eq!(fx_dst[0].x, 0);
+        assert_eq!(fx_dst[1].x, i32::try_from(surf.width).unwrap());
         let mut flip_y = base_op(surf, surf);
+        flip_y.origin = Fermi2dOrigin::Center;
+        flip_y.src_y0 = i64::from(surf.height - 1) << 32;
         flip_y.dv_dy = -(1i64 << 32);
-        assert_eq!(
-            compute_fermi2d_blit_regions(&flip_y),
-            Err(GpuExecError::UnsupportedOp {
-                op: "fermi2d_negative_step"
-            })
-        );
+        let (fy_src, fy_dst) = compute_fermi2d_blit_regions(&flip_y).unwrap().unwrap();
+        assert_eq!(fy_src[0].y, i32::try_from(surf.height).unwrap());
+        assert_eq!(fy_src[1].y, 0);
+        assert_eq!(fy_dst[0].y, 0);
+        assert_eq!(fy_dst[1].y, i32::try_from(surf.height).unwrap());
         let mut corner_lin = base_op(surf, surf);
         corner_lin.origin = Fermi2dOrigin::Corner;
         corner_lin.filter = Fermi2dFilter::Bilinear;

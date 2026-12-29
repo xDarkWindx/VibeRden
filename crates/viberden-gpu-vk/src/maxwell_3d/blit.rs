@@ -92,6 +92,9 @@ impl Maxwell3dVkSession {
                 == req.dst_offsets[1].x.abs_diff(req.dst_offsets[0].x)
             && req.src_offsets[1].y.abs_diff(req.src_offsets[0].y)
                 == req.dst_offsets[1].y.abs_diff(req.dst_offsets[0].y);
+        if is_depth_copy && !forward_1to1 {
+            return Ok(None);
+        }
         let is_depth_to_r32_direct_copy =
             is_depth_to_color && forward_1to1 && dst_format == vk::Format::R32_SFLOAT;
         let is_depth_to_color_blit = is_depth_to_color && !is_depth_to_r32_direct_copy;

@@ -469,19 +469,21 @@ struct ShadowPage {
     unknown_gen: u64,
     /// Highest `seq` written to each 64-byte cache line in this 4 KiB page.
     line_max_seq: [u64; 64],
-    /// Lowest `seq` written to each 64-byte cache line in the current live epoch.
-    line_min_seq: [u64; 64],
-    /// Region non-inline write epoch shared by all live pending writes in each 64-byte cache line,
-    /// or `u64::MAX` when writes in that line mixed epochs or had `None`.
-    line_writes: [u64; 64],
-    /// Inclusive lower bound of finite `writes` epochs among live writes in each 64-byte line
-    /// (`u64::MAX` when none).
-    line_min_writes: [u64; 64],
-    /// Inclusive upper bound of finite `writes` epochs among live writes in each 64-byte line
-    /// (`0` when none).
-    line_max_writes: [u64; 64],
-    /// 4096-bit byte-validity bitmap (`valid_bits[b >> 6] & (1 << (b & 63))`).
+    /// Lowest `seq` written to each 64-byte cache line in the current `line_latest_writes` epoch.
+    line_latest_min_seq: [u64; 64],
+    /// Highest `seq` written to each 64-byte cache line with an epoch DIFFERENT from
+    /// `line_latest_writes[l]` (`0` when all writes since reset shared `line_latest_writes[l]`).
+    /// Once `line_prev_epoch_seq[l] <= done`, all older-epoch writes have drained to guest RAM
+    /// and ONLY `line_latest_valid_bits[l]` with `line_latest_writes[l]` remain live.
+    line_prev_epoch_seq: [u64; 64],
+    /// `w_tag` (`u64::MAX` for `None`) of the most recent write to each 64-byte cache line.
+    line_latest_writes: [u64; 64],
+    /// Union of all bytes written to each 64-byte cache line since page/line reset (used while
+    /// `line_prev_epoch_seq[l] > done`).
     valid_bits: [u64; 64],
+    /// Bytes written to each 64-byte cache line strictly during the current `line_latest_writes`
+    /// epoch (used once `line_prev_epoch_seq[l] <= done`, guaranteeing zero stale prior-epoch bits).
+    line_latest_valid_bits: [u64; 64],
     data: [u8; 4096],
 }
 
@@ -500,11 +502,11 @@ impl ShadowPage {
             max_seq: 0,
             unknown_gen: 0,
             line_max_seq: [0; 64],
-            line_min_seq: [0; 64],
-            line_writes: [u64::MAX; 64],
-            line_min_writes: [u64::MAX; 64],
-            line_max_writes: [0; 64],
+            line_latest_min_seq: [0; 64],
+            line_prev_epoch_seq: [0; 64],
+            line_latest_writes: [u64::MAX; 64],
             valid_bits: [0; 64],
+            line_latest_valid_bits: [0; 64],
             data: [0; 4096],
         })
     }
@@ -519,35 +521,12 @@ impl ShadowPage {
         }
     }
 
-    fn set_valid_range(&mut self, off: usize, len: usize) {
-        if len == 0 {
-            return;
-        }
-        let end = off.saturating_add(len).min(4096);
-        if off >= end {
-            return;
-        }
-        let first_w = off >> 6;
-        let last_w = (end - 1) >> 6;
-        let first_bit = off & 63;
-        let last_bit = (end - 1) & 63;
-        if first_w == last_w {
-            if let Some(w) = self.valid_bits.get_mut(first_w) {
-                *w |= Self::word_mask(first_bit, last_bit);
-            }
-            return;
-        }
-        if let Some(w) = self.valid_bits.get_mut(first_w) {
-            *w |= Self::word_mask(first_bit, 63);
-        }
-        for w_idx in (first_w + 1)..last_w {
-            if let Some(w) = self.valid_bits.get_mut(w_idx) {
-                *w = u64::MAX;
-            }
-        }
-        if let Some(w) = self.valid_bits.get_mut(last_w) {
-            *w |= Self::word_mask(0, last_bit);
-        }
+    #[inline]
+    fn line_range_mask(l: usize, off: usize, end: usize) -> u64 {
+        let l_start = l << 6;
+        let b0 = off.saturating_sub(l_start);
+        let b1 = end.min(l_start + 64).saturating_sub(1).saturating_sub(l_start);
+        Self::word_mask(b0, b1)
     }
 
     fn overlay_matching_into(&self, dst: &mut [u8], off: usize, done: u64, writes: u64) {
@@ -564,14 +543,20 @@ impl ShadowPage {
         let last_bit = (end - 1) & 63;
         for w_idx in first_w..=last_w {
             if self.line_max_seq.get(w_idx).copied().unwrap_or(0) <= done
-                || self.line_writes.get(w_idx).copied().unwrap_or(u64::MAX) != writes
+                || self.line_prev_epoch_seq.get(w_idx).copied().unwrap_or(0) > done
+                || self
+                    .line_latest_writes
+                    .get(w_idx)
+                    .copied()
+                    .unwrap_or(u64::MAX)
+                    != writes
             {
                 continue;
             }
             let b0 = if w_idx == first_w { first_bit } else { 0 };
             let b1 = if w_idx == last_w { last_bit } else { 63 };
             let mask = Self::word_mask(b0, b1);
-            let mut bits = self.valid_bits.get(w_idx).copied().unwrap_or(0) & mask;
+            let mut bits = self.line_latest_valid_bits.get(w_idx).copied().unwrap_or(0) & mask;
             if bits == 0 {
                 continue;
             }
@@ -748,54 +733,72 @@ impl PendingWrites {
                 .or_insert_with(|| recycled.unwrap_or_else(ShadowPage::new_zeroed));
             if sp.max_seq <= done || sp.unknown_gen != cur_unknown_gen {
                 sp.line_max_seq = [0; 64];
-                sp.line_min_seq = [0; 64];
-                sp.line_writes = [u64::MAX; 64];
-                sp.line_min_writes = [u64::MAX; 64];
-                sp.line_max_writes = [0; 64];
+                sp.line_latest_min_seq = [0; 64];
+                sp.line_prev_epoch_seq = [0; 64];
+                sp.line_latest_writes = [u64::MAX; 64];
                 sp.valid_bits = [0; 64];
+                sp.line_latest_valid_bits = [0; 64];
                 sp.unknown_gen = cur_unknown_gen;
             }
             let w_tag = writes.filter(|&w| w != u64::MAX).unwrap_or(u64::MAX);
+            let end = off + take;
             let l0 = off >> 6;
-            let l1 = (off + take - 1) >> 6;
-            // Reset per-line valid bits BEFORE setting the newly written range so stale bytes from
-            // drained writes in the same line never survive into the new epoch.
+            let l1 = (end - 1) >> 6;
             for l in l0..=l1 {
+                let w_mask = ShadowPage::line_range_mask(l, off, end);
                 let prev_seq = sp.line_max_seq.get(l).copied().unwrap_or(0);
                 if prev_seq <= done {
                     if let Some(vb) = sp.valid_bits.get_mut(l) {
-                        *vb = 0;
+                        *vb = w_mask;
                     }
-                    if let Some(ms) = sp.line_min_seq.get_mut(l) {
+                    if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
+                        *lvb = w_mask;
+                    }
+                    if let Some(ms) = sp.line_latest_min_seq.get_mut(l) {
                         *ms = seq;
                     }
-                    if let Some(lw) = sp.line_writes.get_mut(l) {
+                    if let Some(pe) = sp.line_prev_epoch_seq.get_mut(l) {
+                        *pe = 0;
+                    }
+                    if let Some(lw) = sp.line_latest_writes.get_mut(l) {
                         *lw = w_tag;
                     }
-                    let (min_w, max_w) = if w_tag == u64::MAX {
-                        (u64::MAX, 0)
-                    } else {
-                        (w_tag, w_tag)
-                    };
-                    if let Some(mn) = sp.line_min_writes.get_mut(l) {
-                        *mn = min_w;
+                } else if sp.line_latest_writes.get(l).copied().unwrap_or(u64::MAX) != w_tag {
+                    if let Some(pe) = sp.line_prev_epoch_seq.get_mut(l) {
+                        *pe = prev_seq;
                     }
-                    if let Some(mx) = sp.line_max_writes.get_mut(l) {
-                        *mx = max_w;
+                    if let Some(lw) = sp.line_latest_writes.get_mut(l) {
+                        *lw = w_tag;
+                    }
+                    if let Some(ms) = sp.line_latest_min_seq.get_mut(l) {
+                        *ms = seq;
+                    }
+                    if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
+                        *lvb = w_mask;
+                    }
+                    if let Some(vb) = sp.valid_bits.get_mut(l) {
+                        *vb |= w_mask;
+                    }
+                } else if sp.line_prev_epoch_seq.get(l).copied().unwrap_or(0) <= done {
+                    // Auto-heal: every write from earlier epochs has drained to guest RAM.
+                    if let Some(pe) = sp.line_prev_epoch_seq.get_mut(l) {
+                        *pe = 0;
+                    }
+                    let healed = if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
+                        *lvb |= w_mask;
+                        *lvb
+                    } else {
+                        w_mask
+                    };
+                    if let Some(vb) = sp.valid_bits.get_mut(l) {
+                        *vb = healed;
                     }
                 } else {
-                    if let Some(lw) = sp.line_writes.get_mut(l)
-                        && *lw != w_tag
-                    {
-                        *lw = u64::MAX;
+                    if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
+                        *lvb |= w_mask;
                     }
-                    if w_tag != u64::MAX {
-                        if let Some(mn) = sp.line_min_writes.get_mut(l) {
-                            *mn = (*mn).min(w_tag);
-                        }
-                        if let Some(mx) = sp.line_max_writes.get_mut(l) {
-                            *mx = (*mx).max(w_tag);
-                        }
+                    if let Some(vb) = sp.valid_bits.get_mut(l) {
+                        *vb |= w_mask;
                     }
                 }
                 if let Some(slot) = sp.line_max_seq.get_mut(l) {
@@ -803,10 +806,9 @@ impl PendingWrites {
                 }
             }
             sp.max_seq = seq;
-            if let Some(dst) = sp.data.get_mut(off..off + take) {
+            if let Some(dst) = sp.data.get_mut(off..end) {
                 dst.copy_from_slice(part);
             }
-            sp.set_valid_range(off, take);
             phys = page.wrapping_add(1) << PAGE_SHIFT;
             bytes = more;
         }
@@ -890,26 +892,31 @@ impl PendingWrites {
                 let b0 = if l == l0 { off & 63 } else { 0 };
                 let b1 = if l == l1 { (p_end - 1) & 63 } else { 63 };
                 let mask = ShadowPage::word_mask(b0, b1);
-                let bits = sp.valid_bits.get(l).copied().unwrap_or(0) & mask;
-                if bits == 0 {
-                    all_full = false;
-                    continue;
-                }
-                let lw = sp.line_writes.get(l).copied().unwrap_or(u64::MAX);
-                if lw != writes {
-                    if sp.line_min_seq.get(l).copied().unwrap_or(0) > done
-                        && (lw != u64::MAX
-                            || writes < sp.line_min_writes.get(l).copied().unwrap_or(u64::MAX)
-                            || writes > sp.line_max_writes.get(l).copied().unwrap_or(0))
-                    {
-                        return ShadowQuery::OrderUnknown;
+                if sp.line_prev_epoch_seq.get(l).copied().unwrap_or(0) <= done {
+                    let bits = sp.line_latest_valid_bits.get(l).copied().unwrap_or(0) & mask;
+                    if bits == 0 {
+                        all_full = false;
+                        continue;
+                    }
+                    let lw = sp.line_latest_writes.get(l).copied().unwrap_or(u64::MAX);
+                    if lw != writes {
+                        if sp.line_latest_min_seq.get(l).copied().unwrap_or(0) > done {
+                            return ShadowQuery::OrderUnknown;
+                        }
+                        saw_fallback = true;
+                        continue;
+                    }
+                    any_live = true;
+                    if bits != mask {
+                        all_full = false;
+                    }
+                } else {
+                    let bits = sp.valid_bits.get(l).copied().unwrap_or(0) & mask;
+                    if bits == 0 {
+                        all_full = false;
+                        continue;
                     }
                     saw_fallback = true;
-                    continue;
-                }
-                any_live = true;
-                if bits != mask {
-                    all_full = false;
                 }
             }
         }
@@ -2174,60 +2181,101 @@ mod tests {
             ShadowQuery::FullShadow
         );
 
-        // Mixed-epoch live line returns OrderUnknown outside [min, max] and Fallback inside.
+        // Self-healing after an epoch change drains: older-epoch bits must never leak into
+        // NoOverlap/PartialShadow/overlay, and new-epoch writes resolve in O(1) without fallback.
         let mut pw = PendingWrites::default();
-        pw.push(10, 0x1000, &[1u8; 16], Some(5), 0);
-        pw.push(11, 0x1010, &[2u8; 16], Some(9), 0);
+        pw.push(10, 0x1000, &[1u8; 16], Some(5), 5);
+        pw.push(12, 0x1010, &[2u8; 16], Some(6), 5);
+        // While seq=10 is still live (done=5), mixed live epochs fall back cleanly.
         assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 0, 4),
-            ShadowQuery::OrderUnknown
-        );
-        assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 0, 10),
-            ShadowQuery::OrderUnknown
-        );
-        assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 0, 7),
+            pw.try_shadow_query(0x1000, 16, 5, 6),
             ShadowQuery::Fallback
         );
-        assert!(!pw.over_if_matching(0x1000, 32, 0, 4, &mut out));
-        assert!(!pw.over_if_matching(0x1000, 32, 0, 10, &mut out));
+        assert!(!pw.over_if_matching(0x1000, 16, 5, 6, &mut out));
+        assert_eq!(
+            pw.try_shadow_query(0x1010, 16, 5, 6),
+            ShadowQuery::Fallback
+        );
+        assert!(pw.over_if_matching(0x1010, 16, 5, 6, &mut out));
 
-        // All-None line returns OrderUnknown; None mixed with finite preserves [min, max].
+        // Once seq=10 drains (done=11), only seq=12 (epoch=6, [16..32)) remains live.
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 16, 11, 6),
+            ShadowQuery::NoOverlap
+        );
+        assert_eq!(
+            pw.try_shadow_query(0x1010, 16, 11, 6),
+            ShadowQuery::FullShadow
+        );
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 32, 11, 6),
+            ShadowQuery::PartialShadow
+        );
+        let mut buf = [99u8; 32];
+        pw.overlay_partial_shadow_into(0x1000, 11, 6, &mut buf);
+        assert_eq!(&buf[..16], &[99u8; 16]);
+        assert_eq!(&buf[16..], &[2u8; 16]);
+        assert_eq!(
+            pw.try_shadow_query(0x1010, 16, 11, 7),
+            ShadowQuery::OrderUnknown
+        );
+
+        // Continuous writes on the active line auto-heal line_prev_epoch_seq to 0.
+        pw.push(14, 0x1000, &[3u8; 16], Some(6), 11);
+        assert_eq!(pw.shadow_pages[&1].line_prev_epoch_seq[0], 0);
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 32, 11, 6),
+            ShadowQuery::FullShadow
+        );
+        pw.push(16, 0x1010, &[4u8; 16], Some(6), 13);
+        assert_eq!(pw.shadow_pages[&1].line_prev_epoch_seq[0], 0);
+        assert_eq!(
+            pw.try_shadow_query(0x1010, 16, 13, 6),
+            ShadowQuery::FullShadow
+        );
+        pw.push(18, 0x1000, &[5u8; 16], Some(6), 15);
+        assert_eq!(pw.shadow_pages[&1].line_prev_epoch_seq[0], 0);
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 32, 15, 6),
+            ShadowQuery::FullShadow
+        );
+
+        // All-None live line returns OrderUnknown; None mixed with finite falls back while live
+        // and self-heals once the None write drains.
         let mut pw = PendingWrites::default();
         pw.push(10, 0x1000, &[1u8; 16], None, 0);
         assert_eq!(
             pw.try_shadow_query(0x1000, 16, 0, 5),
             ShadowQuery::OrderUnknown
         );
-        pw.push(11, 0x1010, &[2u8; 16], Some(7), 0);
-        assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 0, 6),
-            ShadowQuery::OrderUnknown
-        );
-        assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 0, 8),
-            ShadowQuery::OrderUnknown
-        );
+        pw.push(12, 0x1010, &[2u8; 16], Some(7), 0);
         assert_eq!(
             pw.try_shadow_query(0x1000, 32, 0, 7),
             ShadowQuery::Fallback
         );
+        assert_eq!(
+            pw.try_shadow_query(0x1010, 16, 11, 7),
+            ShadowQuery::FullShadow
+        );
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 16, 11, 7),
+            ShadowQuery::NoOverlap
+        );
 
-        // Partially-drained line (line_min_seq <= done < line_max_seq) returns Fallback.
+        // Partially-drained single-epoch line (line_latest_min_seq <= done < line_max_seq)
+        // returns Fallback so mismatched old writes do not falsely trigger OrderUnknown.
         let mut pw = PendingWrites::default();
         pw.push(10, 0x1000, &[1u8; 16], Some(5), 0);
-        pw.push(20, 0x1010, &[2u8; 16], Some(8), 0);
+        pw.push(20, 0x1010, &[2u8; 16], Some(5), 0);
         assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 15, 8),
+            pw.try_shadow_query(0x1000, 32, 15, 6),
             ShadowQuery::Fallback
         );
-        assert!(pw.over_if_matching(0x1000, 32, 15, 8, &mut out));
 
         // unknown_until > done returns OrderUnknown immediately.
         pw.mark_unknown(30);
         assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 20, 8),
+            pw.try_shadow_query(0x1000, 32, 20, 5),
             ShadowQuery::OrderUnknown
         );
     }

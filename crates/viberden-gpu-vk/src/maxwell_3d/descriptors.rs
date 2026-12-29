@@ -73,7 +73,7 @@ impl UniformKeepCache {
         usize::try_from((h >> 52) & (UNIFORM_KEEP_MASK as u64)).unwrap_or(0)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn get(
         &mut self,
         cbuf_id: u64,
@@ -92,7 +92,7 @@ impl UniformKeepCache {
         None
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn insert(
         &mut self,
         cbuf_id: u64,
@@ -2071,34 +2071,75 @@ pub(super) fn prepare_descriptors(
     };
     let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 8];
     let mut buf_heap: Vec<(u32, vk::DescriptorBufferInfo)>;
-    let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] = if pipe.cbuf_bindings.len() <= 8 {
-        for (binding_idx, (slot, spec)) in
-            buf_stack.iter_mut().zip(&pipe.cbuf_bindings).enumerate()
-        {
-            let (buf, offset, upload_u64) = resolve_cbuf_desc(
-                binding_idx,
-                spec,
-                transient,
-                resident_ssbos,
-                &mut ubo_gpu_copies,
-                &mut all_ubos_persistent,
-            )?;
-            let desc_offset = if use_dynamic_ubos {
-                push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
-                0
-            } else {
-                offset
-            };
-            let info = vk::DescriptorBufferInfo::default()
-                .buffer(buf)
-                .offset(desc_offset)
-                .range(upload_u64);
-            *slot = (spec.descriptor_binding, info);
-        }
-        buf_stack
-            .get(..pipe.cbuf_bindings.len())
-            .unwrap_or(&buf_stack)
-    } else {
+    let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] =
+        if in_binding_order && !has_resident_ubos && pipe.cbuf_bindings.len() <= 8 {
+            // Inline fast path for the common case (no resident UBOs, already in binding order),
+            // avoiding the multi-argument closure call per cbuf binding.
+            for (binding_idx, (slot, spec)) in
+                buf_stack.iter_mut().zip(&pipe.cbuf_bindings).enumerate()
+            {
+                let &(_, _, data) = cbufs
+                    .get(binding_idx)
+                    .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+                let cbuf_id = cbuf_ids.get(binding_idx).copied().unwrap_or(0);
+                let (upload_u64, upload_usize) = validate_cbuf_upload_range(
+                    data.len(),
+                    spec.bound_bytes(data.len()),
+                    max_uniform_buffer_range,
+                )?;
+                let (buf, offset) = alloc_or_keep_cbuf(
+                    data,
+                    cbuf_id,
+                    upload_u64,
+                    upload_usize,
+                    transient,
+                    &mut all_ubos_persistent,
+                )?;
+                let desc_offset = if use_dynamic_ubos {
+                    push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
+                    0
+                } else {
+                    offset
+                };
+                *slot = (
+                    spec.descriptor_binding,
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(buf)
+                        .offset(desc_offset)
+                        .range(upload_u64),
+                );
+            }
+            buf_stack
+                .get(..pipe.cbuf_bindings.len())
+                .unwrap_or(&buf_stack)
+        } else if pipe.cbuf_bindings.len() <= 8 {
+            for (binding_idx, (slot, spec)) in
+                buf_stack.iter_mut().zip(&pipe.cbuf_bindings).enumerate()
+            {
+                let (buf, offset, upload_u64) = resolve_cbuf_desc(
+                    binding_idx,
+                    spec,
+                    transient,
+                    resident_ssbos,
+                    &mut ubo_gpu_copies,
+                    &mut all_ubos_persistent,
+                )?;
+                let desc_offset = if use_dynamic_ubos {
+                    push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
+                    0
+                } else {
+                    offset
+                };
+                let info = vk::DescriptorBufferInfo::default()
+                    .buffer(buf)
+                    .offset(desc_offset)
+                    .range(upload_u64);
+                *slot = (spec.descriptor_binding, info);
+            }
+            buf_stack
+                .get(..pipe.cbuf_bindings.len())
+                .unwrap_or(&buf_stack)
+        } else {
         buf_heap = Vec::with_capacity(pipe.cbuf_bindings.len());
         for (binding_idx, spec) in pipe.cbuf_bindings.iter().enumerate() {
             let (buf, offset, upload_u64) = resolve_cbuf_desc(

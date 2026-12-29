@@ -302,62 +302,64 @@ impl Maxwell3dVkSession {
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_tex_ns, t_tex);
 
-        // Protect all RTs, ZETA, and bound resident textures from LRU eviction during this draw (`[D3]`).
-        let protected_handles = &mut scratch.protected_handles;
-        for rt in req.rts.iter().flatten() {
-            if let Some(h) = rt
-                .handle
-                .or_else(|| self.resident_surfaces.handle_for_key(&rt.key))
-            {
-                protected_handles.push(h);
-            }
-        }
-        if let Some(z) = req.zeta
-            && let Some(h) = z
-                .handle
-                .or_else(|| self.resident_surfaces.handle_for_key(&z.key))
-        {
-            protected_handles.push(h);
-        }
-        // Only to make an image may others have to go, and a texture may be read from hundreds.
+        // Only to make an image may others have to go, so skip all protection lookups otherwise.
         let surfaces = &self.resident_surfaces;
         let is_missing = |handle, key| surfaces.find(key, handle).is_none();
         let makes_images = (req.rts.iter().flatten()).any(|rt| is_missing(rt.handle, &rt.key))
             || req.zeta.is_some_and(|z| is_missing(z.handle, &z.key))
             || (req.resident_storage_images.iter()).any(|rsi| is_missing(rsi.handle, &rsi.key));
-        for rtex in req.resident_textures.iter().filter(|_| makes_images) {
-            match &rtex.source {
-                ResidentTexSource::Direct {
-                    handle,
-                    surface_key,
-                    ..
-                }
-                | ResidentTexSource::FeedbackCopy {
-                    handle,
-                    surface_key,
-                    ..
-                } => {
-                    if let Some(h) =
-                        (*handle).or_else(|| self.resident_surfaces.handle_for_key(surface_key))
-                    {
-                        protected_handles.push(h);
-                    }
-                }
-                ResidentTexSource::MipChainAssemble { mips, .. } => {
-                    for slice in mips.iter() {
-                        protected_handles.extend(slice.images_in(&self.resident_surfaces));
-                    }
+        if makes_images {
+            let protected_handles = &mut scratch.protected_handles;
+            for rt in req.rts.iter().flatten() {
+                if let Some(h) = rt
+                    .handle
+                    .or_else(|| self.resident_surfaces.handle_for_key(&rt.key))
+                {
+                    protected_handles.push(h);
                 }
             }
-        }
-        for rsi in req.resident_storage_images {
-            if let Some(h) = rsi
-                .handle
-                .or_else(|| self.resident_surfaces.handle_for_key(&rsi.key))
+            if let Some(z) = req.zeta
+                && let Some(h) = z
+                    .handle
+                    .or_else(|| self.resident_surfaces.handle_for_key(&z.key))
             {
                 protected_handles.push(h);
             }
+            for rtex in req.resident_textures {
+                match &rtex.source {
+                    ResidentTexSource::Direct {
+                        handle,
+                        surface_key,
+                        ..
+                    }
+                    | ResidentTexSource::FeedbackCopy {
+                        handle,
+                        surface_key,
+                        ..
+                    } => {
+                        if let Some(h) =
+                            (*handle).or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                        {
+                            protected_handles.push(h);
+                        }
+                    }
+                    ResidentTexSource::MipChainAssemble { mips, .. } => {
+                        for slice in mips.iter() {
+                            protected_handles.extend(slice.images_in(&self.resident_surfaces));
+                        }
+                    }
+                }
+            }
+            for rsi in req.resident_storage_images {
+                if let Some(h) = rsi
+                    .handle
+                    .or_else(|| self.resident_surfaces.handle_for_key(&rsi.key))
+                {
+                    protected_handles.push(h);
+                }
+            }
         }
+        let protected_handles = &mut scratch.protected_handles;
         if let Some(heap) = &req.heap {
             self.hold_heap_surfaces(heap);
         }
@@ -373,12 +375,10 @@ impl Maxwell3dVkSession {
             };
             let h = if rt.initial_pixels.is_none()
                 && let Some(cand_h) = rt.handle
-                && let Some(entry) = self.resident_surfaces.get_mut_by_handle(cand_h)
+                && self
+                    .resident_surfaces
+                    .touch_and_sync_packing_meta(cand_h, &rt.packing_meta)
             {
-                if entry.packing_meta != rt.packing_meta {
-                    entry.packing_meta = rt.packing_meta.clone();
-                }
-                self.resident_surfaces.touch_handle(cand_h);
                 cand_h
             } else {
                 let h_opt = self.ensure_resident_color_entry(
@@ -413,12 +413,10 @@ impl Maxwell3dVkSession {
             let h = if z.initial_depth.is_none()
                 && z.initial_stencil.is_none()
                 && let Some(cand_h) = z.handle
-                && let Some(entry) = self.resident_surfaces.get_mut_by_handle(cand_h)
+                && self
+                    .resident_surfaces
+                    .touch_and_sync_packing_meta(cand_h, &z.packing_meta)
             {
-                if entry.packing_meta != z.packing_meta {
-                    entry.packing_meta = z.packing_meta.clone();
-                }
-                self.resident_surfaces.touch_handle(cand_h);
                 cand_h
             } else {
                 let h_opt = self.ensure_resident_zeta_entry(
@@ -470,7 +468,6 @@ impl Maxwell3dVkSession {
         }
 
         // Prepare resident RT-as-texture and feedback-copy bindings before descriptor creation.
-        let t_fb = self.perf.start_timer();
         let feedback_copies = &mut scratch.feedback_copies;
         let mip_chain_copies = &mut scratch.mip_chain_copies;
         let direct_tex_transitions = &mut scratch.direct_tex_transitions;
@@ -479,12 +476,14 @@ impl Maxwell3dVkSession {
             .heap
             .as_ref()
             .map_or(&[][..], |h| &h.resident_bindings[..]);
-        let resident_items = req
-            .resident_textures
-            .iter()
-            .map(|r| ((r.stage.as_u8(), r.slot), r))
-            .chain(heap_resident.iter().map(|r| ((HEAP_BIND_STAGE, r.slot), r)));
-        for (map_key, rtex) in resident_items {
+        if !req.resident_textures.is_empty() || !heap_resident.is_empty() {
+            let t_fb = self.perf.start_timer();
+            let resident_items = req
+                .resident_textures
+                .iter()
+                .map(|r| ((r.stage.as_u8(), r.slot), r))
+                .chain(heap_resident.iter().map(|r| ((HEAP_BIND_STAGE, r.slot), r)));
+            for (map_key, rtex) in resident_items {
             self.device_limits.check_view(rtex.view_type)?;
             let (rtex_vk_format, rtex_aspect) = match &rtex.source {
                 ResidentTexSource::Direct {
@@ -731,8 +730,9 @@ impl Maxwell3dVkSession {
                     );
                 }
             }
+            }
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_fb_ns, t_fb);
         }
-        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_fb_ns, t_fb);
 
         // A pass has as many layers as the target with the fewest.
         let targets = req.rts.iter().flatten().map(|rt| &rt.key);

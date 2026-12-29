@@ -1536,6 +1536,31 @@ impl ResidentSurfaceTable {
         }
     }
 
+    /// Touches `handle` and syncs `packing_meta` in a single `SlotMap` lookup, skipping `clean_lru`
+    /// maintenance for dirty targets (the common case in draw hot paths).
+    #[inline]
+    pub(crate) fn touch_and_sync_packing_meta(
+        &mut self,
+        handle: ImageHandle,
+        packing_meta: &ResidentSurfacePackingMeta,
+    ) -> bool {
+        let Ok(entry) = self.slots.get_mut(handle) else {
+            return false;
+        };
+        if entry.packing_meta != *packing_meta {
+            entry.packing_meta = packing_meta.clone();
+        }
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        let old_seq = entry.last_used_seq;
+        entry.last_used_seq = seq;
+        if !entry.content.dirty_on_gpu {
+            self.clean_lru.remove(&(old_seq, handle));
+            self.clean_lru.insert((seq, handle));
+        }
+        true
+    }
+
     #[must_use]
     pub(crate) fn get(&self, key: &ResidentSurfaceKey) -> Option<&ResidentSurfaceEntry> {
         let &handle = self.key_to_handle.get(key)?;

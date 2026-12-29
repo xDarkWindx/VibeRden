@@ -1828,7 +1828,6 @@ impl WorkerState {
         req: &mut WorkerResidentDrawReq,
         force_flush: bool,
     ) -> Result<ResidentDrawOutput, VkBackendError> {
-        let session = self.ensure_session_resident(&req.target)?;
         let total_norm_tex = req
             .normal_tex_banks
             .iter()
@@ -1836,12 +1835,26 @@ impl WorkerState {
             .map(|b| b.len())
             .sum::<usize>()
             .saturating_add(req.normal_textures.len());
-        let mut tex_iter = req
-            .normal_tex_banks
+        if total_norm_tex == 0 {
+            return self.handle_resident_draw_inner(req, &[], force_flush);
+        }
+        self.handle_resident_draw_with_norm_textures(req, total_norm_tex, force_flush)
+    }
+
+    #[inline(never)]
+    fn handle_resident_draw_with_norm_textures(
+        &mut self,
+        req: &mut WorkerResidentDrawReq,
+        total_norm_tex: usize,
+        force_flush: bool,
+    ) -> Result<ResidentDrawOutput, VkBackendError> {
+        let banks = std::mem::take(&mut req.normal_tex_banks);
+        let norm = std::mem::take(&mut req.normal_textures);
+        let mut tex_iter = banks
             .iter()
             .flatten()
             .flat_map(|b| b.iter())
-            .chain(req.normal_textures.iter());
+            .chain(norm.iter());
         let tex_1: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 1];
         let tex_2: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 2];
         let tex_3: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 3];
@@ -1996,18 +2009,35 @@ impl WorkerState {
             }
             _ => {
                 let mut v = Vec::with_capacity(total_norm_tex);
-                for bank in req.normal_tex_banks.iter().flatten() {
+                for bank in banks.iter().flatten() {
                     for t in bank.iter() {
                         v.push(make_tex(t));
                     }
                 }
-                for t in &req.normal_textures {
+                for t in &norm {
                     v.push(make_tex(t));
                 }
                 tex_heap = v;
                 &tex_heap
             }
         };
+        let res = self.handle_resident_draw_inner(req, textures, force_flush);
+        req.normal_tex_banks = banks;
+        req.normal_textures = norm;
+        res
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds the session request from one draw message"
+    )]
+    fn handle_resident_draw_inner(
+        &mut self,
+        req: &mut WorkerResidentDrawReq,
+        textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
+        force_flush: bool,
+    ) -> Result<ResidentDrawOutput, VkBackendError> {
+        let session = self.ensure_session_resident(&req.target)?;
         let mut cbuf_stack: [(ShaderStage, u32, &[u8]); 16] = [(ShaderStage::Vertex, 0, &[]); 16];
         let cbuf_heap: Vec<(ShaderStage, u32, &[u8])>;
         let cbuf_refs: &[(ShaderStage, u32, &[u8])] = if req.cbufs.len() <= 16 {

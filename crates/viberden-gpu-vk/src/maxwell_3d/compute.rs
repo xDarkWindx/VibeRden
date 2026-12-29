@@ -561,17 +561,14 @@ impl Maxwell3dVkSession {
                     array_layers: tex.view_layers,
                     swizzle: tex.swizzle,
                 };
-                if self.resident_textures.contains_key(&res_key) {
+                if let Some(entry) = self.resident_textures.get_mut(&res_key) {
                     self.resident_texture_seq = self.resident_texture_seq.saturating_add(1);
-                    let seq = self.resident_texture_seq;
+                    entry.last_used = self.resident_texture_seq;
                     let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                     let (_, dev) = dev_handles(ctx)?;
-                    if let Some(entry) = self.resident_textures.get_mut(&res_key) {
-                        entry.last_used = seq;
-                        let view = entry.image.get_or_create_view(dev, view_key)?;
-                        resident_static_sampled_views.push((tex.binding, view, sampler));
-                        continue;
-                    }
+                    let view = entry.image.get_or_create_view(dev, view_key)?;
+                    resident_static_sampled_views.push((tex.binding, view, sampler));
+                    continue;
                 }
                 let data_len = u64::try_from(tex.pixels.len())
                     .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;

@@ -802,28 +802,27 @@ impl Maxwell3dVkSession {
                 .sampler
                 .for_view_format_and_aspect(upload.vk_format, upload.aspect),
         )?;
-        if content_id != 0 && self.resident_textures.contains_key(&res_key) {
+        if content_id != 0
+            && let Some(entry) = self.resident_textures.get_mut(&res_key)
+        {
             self.resident_texture_seq = self.resident_texture_seq.saturating_add(1);
-            let seq = self.resident_texture_seq;
+            entry.last_used = self.resident_texture_seq;
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
-            if let Some(entry) = self.resident_textures.get_mut(&res_key) {
-                entry.last_used = seq;
-                let view = entry.image.get_or_create_view(dev, view_key)?;
-                let image = entry.image.image;
-                self.bound_textures.insert(
-                    map_key,
-                    crate::maxwell_3d_state::BoundTextureSlot {
-                        image,
-                        view,
-                        buffer_view: vk::BufferView::null(),
-                        sampler,
-                        layout: Lay::SHADER_READ_ONLY_OPTIMAL,
-                        fast_hit: None,
-                    },
-                );
-                return Ok(());
-            }
+            let view = entry.image.get_or_create_view(dev, view_key)?;
+            let image = entry.image.image;
+            self.bound_textures.insert(
+                map_key,
+                crate::maxwell_3d_state::BoundTextureSlot {
+                    image,
+                    view,
+                    buffer_view: vk::BufferView::null(),
+                    sampler,
+                    layout: Lay::SHADER_READ_ONLY_OPTIMAL,
+                    fast_hit: None,
+                },
+            );
+            return Ok(());
         }
 
         if upload.data.is_empty() != upload.mip_regions.is_empty() {

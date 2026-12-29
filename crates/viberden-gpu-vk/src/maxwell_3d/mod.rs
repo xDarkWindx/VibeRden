@@ -281,6 +281,36 @@ pub struct Maxwell3dDrawDesc<'a> {
     pub rasterizer_state: RasterizerState,
 }
 
+const RESIDENT_TEX_L1_SLOTS: usize = 512;
+const RESIDENT_TEX_L1_MASK: usize = RESIDENT_TEX_L1_SLOTS - 1;
+
+#[derive(Clone, Copy)]
+pub(super) struct ResidentTexL1Entry {
+    pub(super) res_key: ResidentTextureKey,
+    pub(super) view_key: crate::maxwell_3d_state::ResidentImageViewKey,
+    pub(super) evict_gen: u64,
+    pub(super) image: vk::Image,
+    pub(super) view: vk::ImageView,
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "only the low bits select a direct-mapped L1 slot"
+)]
+pub(super) fn resident_tex_l1_idx(
+    res_key: &ResidentTextureKey,
+    view_key: &crate::maxwell_3d_state::ResidentImageViewKey,
+) -> usize {
+    let h = res_key
+        .content_id
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(view_key.vk_format.as_raw().cast_unsigned())
+            .wrapping_mul(0x517C_C1B7_2722_0A95)
+        ^ u64::from(view_key.view_type.as_raw().cast_unsigned());
+    ((h >> 55) as usize) & RESIDENT_TEX_L1_MASK
+}
+
 /// Configuration for creating a [`Maxwell3dVkSession`].
 #[derive(Debug, Clone)]
 pub struct Maxwell3dSessionConfig {
@@ -456,6 +486,7 @@ pub struct Maxwell3dVkSession {
     resident_texture_bytes: usize,
     resident_texture_seq: u64,
     resident_texture_evict_gen: u64,
+    resident_tex_l1: Box<[Option<ResidentTexL1Entry>]>,
     texel_buffers: ResidentTexelBuffers,
     resident_surfaces: ResidentSurfaceTable,
     format_blend_cache: FxHashMap<vk::Format, bool>,
@@ -710,6 +741,7 @@ impl Maxwell3dVkSession {
             resident_texture_bytes: 0,
             resident_texture_seq: 0,
             resident_texture_evict_gen: 0,
+            resident_tex_l1: vec![None; RESIDENT_TEX_L1_SLOTS].into_boxed_slice(),
             texel_buffers: ResidentTexelBuffers::default(),
             resident_surfaces: ResidentSurfaceTable::from_device_local(device_local_bytes),
             format_blend_cache,

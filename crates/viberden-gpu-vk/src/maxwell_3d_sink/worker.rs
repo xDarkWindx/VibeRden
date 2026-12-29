@@ -397,6 +397,7 @@ pub(super) fn empty_phys_ranges() -> Arc<[(u64, u64)]> {
     Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
 }
 
+#[cfg(test)]
 pub(super) fn empty_guest_ranges() -> Arc<[viberden_gpu_core::GpuVAddrRange]> {
     static EMPTY: std::sync::OnceLock<Arc<[viberden_gpu_core::GpuVAddrRange]>> =
         std::sync::OnceLock::new();

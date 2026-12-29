@@ -304,7 +304,10 @@ impl Maxwell3dVkSession {
 
         // Only to make an image may others have to go, so skip all protection lookups otherwise.
         let surfaces = &self.resident_surfaces;
-        let is_missing = |handle, key| surfaces.find(key, handle).is_none();
+        let is_missing = |handle: Option<ImageHandle>, key: &ResidentSurfaceKey| {
+            !handle.is_some_and(|h| surfaces.get_by_handle(h).is_some_and(|e| !e.is_partial()))
+                && surfaces.handle_for_key(key).is_none()
+        };
         let makes_images = (req.rts.iter().flatten()).any(|rt| is_missing(rt.handle, &rt.key))
             || req.zeta.is_some_and(|z| is_missing(z.handle, &z.key))
             || (req.resident_storage_images.iter()).any(|rsi| is_missing(rsi.handle, &rsi.key));
@@ -512,7 +515,7 @@ impl Maxwell3dVkSession {
                         .filter(|&h| {
                             self.resident_surfaces
                                 .get_by_handle(h)
-                                .is_some_and(|e| !e.is_partial() && e.key == *surface_key)
+                                .is_some_and(|e| !e.is_partial())
                         })
                         .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
                         .ok_or_else(finished_err)?;
@@ -574,7 +577,7 @@ impl Maxwell3dVkSession {
                         .filter(|&h| {
                             self.resident_surfaces
                                 .get_by_handle(h)
-                                .is_some_and(|e| !e.is_partial() && e.key == *surface_key)
+                                .is_some_and(|e| !e.is_partial())
                         })
                         .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
                         .ok_or_else(finished_err)?;

@@ -1939,6 +1939,26 @@ impl Maxwell3dVkSession {
             }
             Self::validate_texture_upload(stage, slot, upload, &self.device_limits)?;
             let sampler = self.get_or_create_sampler(upload.sampler)?;
+            let l1_idx = super::resident_tex_l1_idx(&res_key, &view_key);
+            if content_id != 0
+                && let Some(Some(l1)) = self.resident_tex_l1.get(l1_idx)
+                && l1.evict_gen == self.resident_texture_evict_gen
+                && l1.res_key == res_key
+                && l1.view_key == view_key
+            {
+                self.bound_textures.insert(
+                    map_key,
+                    crate::maxwell_3d_state::BoundTextureSlot {
+                        image: l1.image,
+                        view: l1.view,
+                        buffer_view: vk::BufferView::null(),
+                        sampler,
+                        layout: Lay::SHADER_READ_ONLY_OPTIMAL,
+                        fast_hit: Some(want_fast),
+                    },
+                );
+                continue;
+            }
             if content_id != 0
                 && let Some(entry) = self.resident_textures.get_mut(&res_key)
             {
@@ -1948,6 +1968,15 @@ impl Maxwell3dVkSession {
                 let (_, dev) = dev_handles(ctx)?;
                 let view = entry.image.get_or_create_view(dev, view_key)?;
                 let image = entry.image.image;
+                if let Some(l1_slot) = self.resident_tex_l1.get_mut(l1_idx) {
+                    *l1_slot = Some(super::ResidentTexL1Entry {
+                        res_key,
+                        view_key,
+                        evict_gen: self.resident_texture_evict_gen,
+                        image,
+                        view,
+                    });
+                }
                 self.bound_textures.insert(
                     map_key,
                     crate::maxwell_3d_state::BoundTextureSlot {

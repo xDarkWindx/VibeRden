@@ -123,7 +123,8 @@ pub use compute_ssbos::global_cp_ssbo_diag;
 pub use draw::global_rt_miss_diag;
 pub use ssbo_cache::{global_ssbo_patch_diag, global_ssbo_probe_diag};
 pub use image_writes::{
-    ImageWritesInFlight, SharedImageWrites, WordInFlight, global_image_write_wait_causes,
+    ImageWritesInFlight, SharedImageWrites, UnknownWriteSrc, WordInFlight,
+    global_image_write_wait_causes, global_unknown_write_src_counts,
 };
 use known_pointers::KnownPointers;
 pub(crate) use landings::{BufferLandings, ImageLandings};

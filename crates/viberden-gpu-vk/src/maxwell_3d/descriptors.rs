@@ -1538,6 +1538,8 @@ static DESC_REUS_MISS: AtomicU64 = AtomicU64::new(0);
 static DESC_NP_ALLOW: AtomicU64 = AtomicU64::new(0);
 static DESC_NP_SHAPE: AtomicU64 = AtomicU64::new(0);
 static DESC_NP_UBO: AtomicU64 = AtomicU64::new(0);
+static DESC_NP_UBO_NONDYN: AtomicU64 = AtomicU64::new(0);
+static DESC_NP_UBO_RING: AtomicU64 = AtomicU64::new(0);
 static DESC_NP_SSBO: AtomicU64 = AtomicU64::new(0);
 static DESC_NP_SIMG: AtomicU64 = AtomicU64::new(0);
 static DESC_NP_UBOCOPY: AtomicU64 = AtomicU64::new(0);
@@ -1563,6 +1565,15 @@ pub fn global_desc_diag() -> [u64; 13] {
         DESC_NP_SHAPE_BUFS.load(Ordering::Relaxed),
         DESC_NP_SHAPE_IMGS.load(Ordering::Relaxed),
     ]
+}
+
+/// Returns `(non_dynamic_ubo_pipeline, ubo_ring_fallback)` breakdown of `DESC_NP_UBO`.
+#[must_use]
+pub fn global_desc_ubo_np_split() -> (u64, u64) {
+    (
+        DESC_NP_UBO_NONDYN.load(Ordering::Relaxed),
+        DESC_NP_UBO_RING.load(Ordering::Relaxed),
+    )
 }
 
 struct DescSetSlabEntry {
@@ -2365,6 +2376,11 @@ pub(super) fn prepare_descriptors(
         }
     } else if !all_ubos_persistent {
         DESC_NP_UBO.fetch_add(1, Ordering::Relaxed);
+        if !pipe.use_dynamic_ubos {
+            DESC_NP_UBO_NONDYN.fetch_add(1, Ordering::Relaxed);
+        } else {
+            DESC_NP_UBO_RING.fetch_add(1, Ordering::Relaxed);
+        }
     } else if !all_ssbos_persistent {
         DESC_NP_SSBO.fetch_add(1, Ordering::Relaxed);
     } else if !storage_img_infos.is_empty() {

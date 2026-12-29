@@ -830,6 +830,53 @@ static WAIT_CAUSE_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 static WAIT_CAUSE_REPORT: AtomicU64 = AtomicU64::new(0);
 static WAIT_CAUSE_RANGE: AtomicU64 = AtomicU64::new(0);
 
+const UNK_SRC_COUNT: usize = 10;
+static UNK_SRC_COUNTS: [AtomicU64; UNK_SRC_COUNT] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Source category for Rule 2 unknown-range image-write fallbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UnknownWriteSrc {
+    DrawTarget = 0,
+    DrawStorageImg = 1,
+    ExactDraw = 2,
+    Clear = 3,
+    ComputeImg = 4,
+    Blit2d = 5,
+    Report = 6,
+    BroughtBack = 7,
+    Dma = 8,
+    Other = 9,
+}
+
+/// Returns cumulative unknown-range image-write fallback counts indexed by [`UnknownWriteSrc`].
+#[must_use]
+pub fn global_unknown_write_src_counts() -> [u64; UNK_SRC_COUNT] {
+    [
+        UNK_SRC_COUNTS[0].load(Ordering::Relaxed),
+        UNK_SRC_COUNTS[1].load(Ordering::Relaxed),
+        UNK_SRC_COUNTS[2].load(Ordering::Relaxed),
+        UNK_SRC_COUNTS[3].load(Ordering::Relaxed),
+        UNK_SRC_COUNTS[4].load(Ordering::Relaxed),
+        UNK_SRC_COUNTS[5].load(Ordering::Relaxed),
+        UNK_SRC_COUNTS[6].load(Ordering::Relaxed),
+        UNK_SRC_COUNTS[7].load(Ordering::Relaxed),
+        UNK_SRC_COUNTS[8].load(Ordering::Relaxed),
+        UNK_SRC_COUNTS[9].load(Ordering::Relaxed),
+    ]
+}
+
 /// Returns cumulative `SharedImageWrites::overlap_op_seq` hit counts `(unknown, report, range)`.
 #[must_use]
 pub fn global_image_write_wait_causes() -> (u64, u64, u64) {
@@ -850,6 +897,8 @@ pub struct SharedImageWrites {
     max_pa: AtomicU64,
     bloom: [AtomicU64; PHYS_MASK_WORDS],
     inner: Mutex<ImageWritesInFlight>,
+    /// Watermark of the latest `note_known` (8-byte report) write.
+    known_value_last_op: AtomicU64,
     /// The writes among them whose bytes are known, in the order of the stream.
     known: Mutex<VecDeque<KnownWrite>>,
     known_last_op: AtomicU64,
@@ -942,6 +991,7 @@ impl SharedImageWrites {
                 AtomicU64::new(0),
             ],
             inner: Mutex::new(ImageWritesInFlight::new()),
+            known_value_last_op: AtomicU64::new(0),
             known: Mutex::new(VecDeque::new()),
             known_last_op: AtomicU64::new(0),
             report_runs: Mutex::new(ReportRunsInner::default()),
@@ -1226,8 +1276,11 @@ impl SharedImageWrites {
             return unknown_hit;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = (inner.entries.len(), inner.unknown_write_op_seq);
         let res = inner.overlap_op_seq(phys_ranges, images_seq);
-        self.publish_from(&inner);
+        if (inner.entries.len(), inner.unknown_write_op_seq) != before {
+            self.publish_from(&inner);
+        }
         res
     }
 
@@ -1334,29 +1387,59 @@ impl SharedImageWrites {
         self.last_report.load(Ordering::Acquire) > images_seq
     }
 
-    /// Records an unknown-range write at `op_seq` and publishes the new watermark.
-    pub fn insert_unknown(&self, op_seq: u64) {
+    /// Lock-free check for an unconsumed 8-byte `note_known` report write (`op_seq > images_seq`).
+    #[inline]
+    #[must_use]
+    pub fn has_known_value_after(&self, images_seq: u64) -> bool {
+        self.known_value_last_op.load(Ordering::Acquire) > images_seq
+    }
+
+    /// Lock-free check for an unconsumed known-word release write (`op_seq > images_seq`).
+    #[inline]
+    #[must_use]
+    pub fn has_known_word_after(&self, images_seq: u64) -> bool {
+        self.known_last_op.load(Ordering::Acquire) > images_seq
+    }
+
+    /// Records an unknown-range write at `op_seq`, increments `src`, and publishes the watermark.
+    pub fn insert_unknown_tagged(&self, op_seq: u64, src: UnknownWriteSrc) {
+        if let Some(slot) = UNK_SRC_COUNTS.get(src as usize) {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.insert_unknown(op_seq);
         self.unknown_op
             .store(inner.unknown_write_op_seq, Ordering::Release);
     }
 
+    /// Records an unknown-range write at `op_seq` and publishes the new watermark.
+    pub fn insert_unknown(&self, op_seq: u64) {
+        self.insert_unknown_tagged(op_seq, UnknownWriteSrc::Other);
+    }
+
     /// See [`ImageWritesInFlight::note_known`].
     pub fn note_known(&self, op_seq: u64, at: u64, value: u64, images_seq: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.note_known(op_seq, at, value, images_seq);
+        self.known_value_last_op
+            .fetch_max(op_seq, Ordering::Release);
     }
 
     /// See [`ImageWritesInFlight::known_value`].
     #[must_use]
     pub fn known_value(&self, at: u64, images_seq: u64) -> Option<(u64, u64)> {
+        if self.known_value_last_op.load(Ordering::Acquire) <= images_seq {
+            return None;
+        }
         if !self.may_overlap_lockfree(&[(at, 8)]) {
             return None;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = (inner.entries.len(), inner.unknown_write_op_seq);
         let value = inner.known_value(at, images_seq);
-        self.publish_from(&inner);
+        if (inner.entries.len(), inner.unknown_write_op_seq) != before {
+            self.publish_from(&inner);
+        }
         value
     }
 
@@ -1452,8 +1535,11 @@ impl SharedImageWrites {
             return best;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = (inner.entries.len(), inner.unknown_write_op_seq);
         let res = inner.overlap_op_seq(phys_ranges, images_seq);
-        self.publish_from(&inner);
+        if (inner.entries.len(), inner.unknown_write_op_seq) != before {
+            self.publish_from(&inner);
+        }
         let best = res.max(report);
         if best.is_some() {
             if unknown_hit == best {

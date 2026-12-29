@@ -631,6 +631,11 @@ pub struct CbufCacheDiag {
     pub unarm_eq_cf0: u64,
     pub unarm_eq_cf1: u64,
     pub unarm_eq_cf2p: u64,
+    pub unarm_eq_cf2p_zeroed: u64,
+    pub unarm_eq_cf2p_same_sub: u64,
+    pub unarm_eq_cf2p_cf2: u64,
+    pub unarm_eq_cf2p_small: u64,
+    pub unarm_eq_cf2p_other: u64,
     pub unarm_eq_cs16: u64,
     pub unarm_eq_blocked: u64,
     pub arm_inval_inline: u64,
@@ -2270,6 +2275,23 @@ impl CbufReadCache {
                                 self.diag.blk_page_hot =
                                     self.diag.blk_page_hot.saturating_add(1);
                             }
+                        } else if cf >= 2 {
+                            if entry.zeroed_any {
+                                self.diag.unarm_eq_cf2p_zeroed =
+                                    self.diag.unarm_eq_cf2p_zeroed.saturating_add(1);
+                            } else if same_submit {
+                                self.diag.unarm_eq_cf2p_same_sub =
+                                    self.diag.unarm_eq_cf2p_same_sub.saturating_add(1);
+                            } else if cf == 2 {
+                                self.diag.unarm_eq_cf2p_cf2 =
+                                    self.diag.unarm_eq_cf2p_cf2.saturating_add(1);
+                            } else if read_usize < 16 {
+                                self.diag.unarm_eq_cf2p_small =
+                                    self.diag.unarm_eq_cf2p_small.saturating_add(1);
+                            } else {
+                                self.diag.unarm_eq_cf2p_other =
+                                    self.diag.unarm_eq_cf2p_other.saturating_add(1);
+                            }
                         }
                     }
                     entry.global_write_epoch = global_ep;
@@ -2453,6 +2475,23 @@ impl CbufReadCache {
                             if page_hot_blocked {
                                 self.diag.blk_page_hot =
                                     self.diag.blk_page_hot.saturating_add(1);
+                            }
+                        } else if cf >= 2 {
+                            if entry.zeroed_any {
+                                self.diag.unarm_eq_cf2p_zeroed =
+                                    self.diag.unarm_eq_cf2p_zeroed.saturating_add(1);
+                            } else if same_submit {
+                                self.diag.unarm_eq_cf2p_same_sub =
+                                    self.diag.unarm_eq_cf2p_same_sub.saturating_add(1);
+                            } else if cf == 2 {
+                                self.diag.unarm_eq_cf2p_cf2 =
+                                    self.diag.unarm_eq_cf2p_cf2.saturating_add(1);
+                            } else if read_usize < 16 {
+                                self.diag.unarm_eq_cf2p_small =
+                                    self.diag.unarm_eq_cf2p_small.saturating_add(1);
+                            } else {
+                                self.diag.unarm_eq_cf2p_other =
+                                    self.diag.unarm_eq_cf2p_other.saturating_add(1);
                             }
                         }
                     }

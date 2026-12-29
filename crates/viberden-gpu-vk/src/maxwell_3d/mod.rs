@@ -84,7 +84,7 @@ use compute::ResidentComputeState;
 use copy_cache::CopyCache;
 use copy_images::CopyImageKind;
 pub(crate) use copy_images::TexelsBeside;
-pub use descriptors::{Maxwell3dStorageImageInput, global_desc_diag};
+pub use descriptors::{Maxwell3dStorageImageInput, global_desc_diag, global_desc_ubo_np_split};
 use descriptors::{
     DescSetCache, PreparedSet0, UniformKeepCache, create_persistent_descriptor_pool,
     create_reusable_descriptor_pool,

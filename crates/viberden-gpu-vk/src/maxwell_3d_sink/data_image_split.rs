@@ -551,7 +551,10 @@ impl SplitDataStage {
             if let Ok(phys) = self.data.phys_range_cache.resolve_slice(at, len, bus) {
                 phys_ranges.extend_from_slice(phys);
             } else {
-                self.image_writes.insert_unknown(op_seq);
+                self.image_writes.insert_unknown_tagged(
+                    op_seq,
+                    super::image_writes::UnknownWriteSrc::BroughtBack,
+                );
             }
         }
         if !phys_ranges.is_empty() {
@@ -622,8 +625,19 @@ impl SplitDataStage {
 
     /// Rule 2 fail-safe fallback when a writable destination physical range cannot be resolved
     /// ahead of time (e.g. an undecoded graphics/compute storage image TIC).
+    pub fn note_unknown_image_write_tagged(
+        &mut self,
+        op_seq: u64,
+        src: super::image_writes::UnknownWriteSrc,
+    ) {
+        self.image_writes.insert_unknown_tagged(op_seq, src);
+    }
+
+    /// Rule 2 fail-safe fallback when a writable destination physical range cannot be resolved
+    /// ahead of time (e.g. an undecoded graphics/compute storage image TIC).
     pub fn note_unknown_image_write(&mut self, op_seq: u64) {
-        self.image_writes.insert_unknown(op_seq);
+        self.image_writes
+            .insert_unknown_tagged(op_seq, super::image_writes::UnknownWriteSrc::Other);
     }
 
     /// Returns a snapshot of cumulative 3D perf counters.
@@ -1042,7 +1056,10 @@ impl SplitDataStage {
                     (self.last_draw_target_sig, unknown)
                 };
                 if unknown_target {
-                    self.image_writes.insert_unknown(op_seq);
+                    self.image_writes.insert_unknown_tagged(
+                        op_seq,
+                        super::image_writes::UnknownWriteSrc::DrawTarget,
+                    );
                 }
                 // Check if any graphics shader binds a writable storage image.
                 let has_writable_si = match &op.inputs {
@@ -1080,7 +1097,10 @@ impl SplitDataStage {
                     }
                 };
                 if has_writable_si {
-                    self.image_writes.insert_unknown(op_seq);
+                    self.image_writes.insert_unknown_tagged(
+                        op_seq,
+                        super::image_writes::UnknownWriteSrc::DrawStorageImg,
+                    );
                 }
                 if !self.last_draw_target_phys.is_empty() {
                     let phys = std::mem::take(&mut self.last_draw_target_phys);
@@ -1098,7 +1118,10 @@ impl SplitDataStage {
                     self.draw_slot_pool.push(slot);
                 }
                 let op_seq = self.allocate_op_seq();
-                self.image_writes.insert_unknown(op_seq);
+                self.image_writes.insert_unknown_tagged(
+                    op_seq,
+                    super::image_writes::UnknownWriteSrc::ExactDraw,
+                );
                 Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
                 Ok(ImageOp(ImageOpInner::ExactDraw { op_seq, op }))
             }
@@ -1139,7 +1162,8 @@ impl SplitDataStage {
             {
                 ranges.extend_from_slice(&phys);
             } else {
-                self.image_writes.insert_unknown(op_seq);
+                self.image_writes
+                    .insert_unknown_tagged(op_seq, super::image_writes::UnknownWriteSrc::Clear);
             }
         }
         if (cmd.clear_z || cmd.clear_s)
@@ -1152,7 +1176,8 @@ impl SplitDataStage {
             {
                 ranges.extend_from_slice(&phys);
             } else {
-                self.image_writes.insert_unknown(op_seq);
+                self.image_writes
+                    .insert_unknown_tagged(op_seq, super::image_writes::UnknownWriteSrc::Clear);
             }
         }
         if !ranges.is_empty() {
@@ -1409,7 +1434,8 @@ impl SplitDataStage {
             bus,
         );
         let Some(written) = written else {
-            self.image_writes.insert_unknown(op_seq);
+            self.image_writes
+                .insert_unknown_tagged(op_seq, super::image_writes::UnknownWriteSrc::ComputeImg);
             return;
         };
         let mut ranges = std::mem::take(&mut self.scratch_img_write_ranges);
@@ -1419,7 +1445,10 @@ impl SplitDataStage {
             if let Ok(memory) = cache.resolve_slice(image.gpu_va(), image.len(), bus) {
                 ranges.extend_from_slice(memory);
             } else {
-                self.image_writes.insert_unknown(op_seq);
+                self.image_writes.insert_unknown_tagged(
+                    op_seq,
+                    super::image_writes::UnknownWriteSrc::ComputeImg,
+                );
             }
         }
         if !ranges.is_empty() {
@@ -1460,10 +1489,12 @@ impl SplitDataStage {
             ) {
                 ranges.extend_from_slice(&dst_key.phys_ranges);
             } else {
-                self.image_writes.insert_unknown(op_seq);
+                self.image_writes
+                    .insert_unknown_tagged(op_seq, super::image_writes::UnknownWriteSrc::Blit2d);
             }
         } else {
-            self.image_writes.insert_unknown(op_seq);
+            self.image_writes
+                .insert_unknown_tagged(op_seq, super::image_writes::UnknownWriteSrc::Blit2d);
         }
         if !ranges.is_empty() {
             self.note_image_writes_with_bus(op_seq, &ranges, bus);
@@ -1518,7 +1549,8 @@ impl SplitDataStage {
         {
             self.note_image_writes_with_bus(op_seq, &phys, bus);
         } else {
-            self.image_writes.insert_unknown(op_seq);
+            self.image_writes
+                .insert_unknown_tagged(op_seq, super::image_writes::UnknownWriteSrc::Report);
         }
         Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
         ImageOp(ImageOpInner::Report {

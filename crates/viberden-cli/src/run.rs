@@ -10239,6 +10239,9 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
     /// the draws before it. `false`, with nothing read, when only `ImageStage` can tell.
     fn read_condition_words(&mut self, pa: u64, dst: &mut [u8]) -> Result<bool, GpuExecError> {
         let consumed = self.images_op_progress.consumed_seq();
+        if !self.image_writes.has_known_word_after(consumed) {
+            return Ok(false);
+        }
         let (words, rest) = dst.as_chunks_mut::<4>();
         if !rest.is_empty() {
             return Ok(false);
@@ -10750,11 +10753,14 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
     /// Games release a semaphore over a report and ask for it right after that. The release writes
     /// memory only when `Imagens` gets there, but says here already what that will be.
     fn read_reports(&mut self, gpu_va: GpuVAddr, reports: &mut [u8]) -> Result<(), GpuExecError> {
+        let done = self.images_op_progress.consumed_seq();
+        if !self.image_writes.has_known_value_after(done) {
+            return self.read_gpu(gpu_va, reports);
+        }
         let len = ByteLen::new(reports.len() as u64);
         let Some(start) = self.inner.resolve_single_span_phys(gpu_va, len) else {
             return self.read_gpu(gpu_va, reports);
         };
-        let done = self.images_op_progress.consumed_seq();
         let known = |at: u64| {
             let handle = self.inner.land_handle?;
             handle.known_value(self.image_writes, start.saturating_add(at), done)
@@ -11941,7 +11947,10 @@ impl KeplerComputeSink for DataComputeSink<'_, '_, '_, '_> {
             {
                 data.note_image_writes_with_bus(seq, &phys, bus);
             } else {
-                data.note_unknown_image_write(seq);
+                data.note_unknown_image_write_tagged(
+                    seq,
+                    viberden_gpu_vk::UnknownWriteSrc::Report,
+                );
             }
             seq
         };
@@ -12029,7 +12038,7 @@ fn note_dma_dst_write(
     {
         data.note_image_writes_with_bus(op_seq, &phys, bus);
     } else {
-        data.note_unknown_image_write(op_seq);
+        data.note_unknown_image_write_tagged(op_seq, viberden_gpu_vk::UnknownWriteSrc::Dma);
     }
 }
 
@@ -13352,7 +13361,10 @@ impl AsyncGpuPipelineBackend {
                                                             } if pitch < 0
                                                         ) {
                                                             split_data
-                                                                .note_unknown_image_write(op_seq);
+                                                                .note_unknown_image_write_tagged(
+                                                                    op_seq,
+                                                                    viberden_gpu_vk::UnknownWriteSrc::Dma,
+                                                                );
                                                         } else {
                                                             note_dma_dst_write(
                                                                 &mut split_data,
@@ -13402,7 +13414,10 @@ impl AsyncGpuPipelineBackend {
                                                             } if pitch < 0
                                                         ) {
                                                             split_data
-                                                                .note_unknown_image_write(op_seq);
+                                                                .note_unknown_image_write_tagged(
+                                                                    op_seq,
+                                                                    viberden_gpu_vk::UnknownWriteSrc::Dma,
+                                                                );
                                                         } else {
                                                             note_dma_dst_write(
                                                                 &mut split_data,
@@ -26389,7 +26404,7 @@ fn finish_run_session_artifacts(
         let cd = summary.gpu_exec_diag.cbuf_diag;
         if cd != viberden_gpu_vk::CbufCacheDiag::default() {
             writer.write_config_line(&format!(
-                "[Stop] cbuf_diag: slow_hit={} unarm_eq={} unarm_eq_b={} unarm_chg={} arm_inval={} inv_why=(inl:{} ni:{} mp:{}) new={} dirty_ssbo={} evict={} arm_ok={} arm_decl={} eq_cf=(0:{} 1:{} 2+:{} cs16:{} blk:{} blk_pg:{})",
+                "[Stop] cbuf_diag: slow_hit={} unarm_eq={} unarm_eq_b={} unarm_chg={} arm_inval={} inv_why=(inl:{} ni:{} mp:{}) new={} dirty_ssbo={} evict={} arm_ok={} arm_decl={} eq_cf=(0:{} 1:{} 2+:{} cs16:{} blk:{} blk_pg:{}) cf2p_why=(z:{} ss:{} c2:{} sm:{} oth:{})",
                 cd.slow_l1_miss_epoch_hit,
                 cd.slow_unarmed_eq,
                 cd.unarmed_eq_bytes,
@@ -26409,6 +26424,11 @@ fn finish_run_session_artifacts(
                 cd.unarm_eq_cs16,
                 cd.unarm_eq_blocked,
                 cd.blk_page_hot,
+                cd.unarm_eq_cf2p_zeroed,
+                cd.unarm_eq_cf2p_same_sub,
+                cd.unarm_eq_cf2p_cf2,
+                cd.unarm_eq_cf2p_small,
+                cd.unarm_eq_cf2p_other,
             ))?;
         }
         if vk_perf.ssbo_ro_misses != 0 {
@@ -26513,8 +26533,21 @@ fn finish_run_session_artifacts(
         let (iw_unk, iw_rep, iw_rng) = viberden_gpu_vk::global_image_write_wait_causes();
         if iw_unk > 0 || iw_rep > 0 || iw_rng > 0 {
             let tags_str = format_d2i_iw_tag_waits();
+            let unk_src = viberden_gpu_vk::global_unknown_write_src_counts();
+            const UNK_NAMES: [&str; 10] = [
+                "dt", "dsi", "ex", "clr", "cp", "b2d", "rep", "bb", "dma", "oth",
+            ];
+            let mut unk_parts = String::new();
+            for (name, &val) in UNK_NAMES.iter().zip(unk_src.iter()) {
+                if val > 0 {
+                    if !unk_parts.is_empty() {
+                        unk_parts.push(' ');
+                    }
+                    let _ = write!(unk_parts, "{name}:{val}");
+                }
+            }
             writer.write_config_line(&format!(
-                "[Stop] d2i_iw_causes: unknown={iw_unk} report={iw_rep} range={iw_rng} tags=[{tags_str}]"
+                "[Stop] d2i_iw_causes: unknown={iw_unk} report={iw_rep} range={iw_rng} tags=[{tags_str}] unk_src=({unk_parts})"
             ))?;
         }
         let (h_o1, h_owed, h_stat, h_me, h_mw, h_fpv) = viberden_gpu_vk::global_heap_diag();
@@ -26625,9 +26658,10 @@ fn finish_run_session_artifacts(
         }
         let dd = viberden_gpu_vk::global_desc_diag();
         if dd[0] > 0 || dd[1] > 0 || dd[2] > 0 || dd[3] > 0 {
+            let (ubo_nd, ubo_rg) = viberden_gpu_vk::global_desc_ubo_np_split();
             writer.write_config_line(&format!(
-                "[Stop] desc_diag: pers=(hit:{} miss:{}) reus=(hit:{} miss:{}) not_pers=(allow:{} shape:{}(texel:{} bufs:{} imgs:{}) ubo:{} ssbo:{} simg:{} ubocopy:{})",
-                dd[0], dd[1], dd[2], dd[3], dd[4], dd[5], dd[10], dd[11], dd[12], dd[6], dd[7], dd[8], dd[9],
+                "[Stop] desc_diag: pers=(hit:{} miss:{}) reus=(hit:{} miss:{}) not_pers=(allow:{} shape:{}(texel:{} bufs:{} imgs:{}) ubo:{}(nd:{} rg:{}) ssbo:{} simg:{} ubocopy:{})",
+                dd[0], dd[1], dd[2], dd[3], dd[4], dd[5], dd[10], dd[11], dd[12], dd[6], ubo_nd, ubo_rg, dd[7], dd[8], dd[9],
             ))?;
         }
         let fpb = viberden_gpu_core::maxwell::global_front_pb_diag();

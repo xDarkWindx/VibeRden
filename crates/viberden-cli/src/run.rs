@@ -8538,12 +8538,9 @@ impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
 
     fn read_constants_if_changed(&mut self, phys: u64, current: &mut [u8]) -> Option<bool> {
         let guard = self.guards.first()?;
-        let paddr = GuestPAddr::new(phys);
-        if guard.bytes_equal_physical(paddr, current).ok()? {
-            return Some(false);
-        }
-        guard.read_physical_bytes(paddr, current).ok()?;
-        Some(true)
+        guard
+            .read_physical_bytes_if_changed(GuestPAddr::new(phys), current)
+            .ok()
     }
 }
 

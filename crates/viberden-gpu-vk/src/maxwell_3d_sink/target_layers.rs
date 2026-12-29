@@ -260,14 +260,17 @@ pub(super) fn read_zeta_layers(
 type LayerBytes<'a> = (Cow<'a, [u8]>, Cow<'a, [(u64, u64)]>);
 
 /// A surface as guest memory has it.
-pub(super) struct PackedSurface<'a>(Vec<LayerBytes<'a>>);
+pub(super) struct PackedSurface<'a> {
+    layers: Vec<LayerBytes<'a>>,
+    owned_rows: Option<std::sync::Arc<[(u64, u64)]>>,
+}
 
 impl<'a> PackedSurface<'a> {
     pub(super) fn new(
         readback: &'a DirtySurfaceReadback,
         turing_gob_swap: bool,
     ) -> Result<Self, GpuExecError> {
-        Ok(Self(match pack_layers(readback, turing_gob_swap)? {
+        let layers = match pack_layers(readback, turing_gob_swap)? {
             Some((layers, places)) => layers
                 .into_iter()
                 .map(Cow::Owned)
@@ -279,13 +282,17 @@ impl<'a> PackedSurface<'a> {
                 pack_dirty_surface_for_guest(readback, turing_gob_swap)?,
                 Cow::Owned(readback.key.rows().to_vec()),
             )],
-        }))
+        };
+        Ok(Self {
+            layers,
+            owned_rows: readback.owned_rows.clone(),
+        })
     }
 
-    /// The bytes for each run of physical memory.
+    /// The bytes for each run of physical memory (clipped to `owned_rows` for partial surfaces).
     pub(super) fn writes(&self) -> Vec<(u64, &[u8])> {
         let mut writes = Vec::new();
-        for (bytes, runs) in &self.0 {
+        for (bytes, runs) in &self.layers {
             let mut left: &[u8] = bytes.as_ref();
             for &(start, len) in runs.iter() {
                 let len = usize::try_from(len).unwrap_or(usize::MAX).min(left.len());
@@ -293,7 +300,32 @@ impl<'a> PackedSurface<'a> {
                 if run.is_empty() {
                     break;
                 }
-                writes.push((start, run));
+                match &self.owned_rows {
+                    None => writes.push((start, run)),
+                    Some(owned) => {
+                        let run_end =
+                            start.saturating_add(u64::try_from(run.len()).unwrap_or(u64::MAX));
+                        for &(o_start, o_len) in owned.iter() {
+                            let o_end = o_start.saturating_add(o_len);
+                            if o_end <= start {
+                                continue;
+                            }
+                            if o_start >= run_end {
+                                break;
+                            }
+                            let ov_s = start.max(o_start);
+                            let ov_e = run_end.min(o_end);
+                            let lo = usize::try_from(ov_s.saturating_sub(start)).unwrap_or(0);
+                            let hi =
+                                usize::try_from(ov_e.saturating_sub(start)).unwrap_or(run.len());
+                            if let Some(sub) = run.get(lo..hi)
+                                && !sub.is_empty()
+                            {
+                                writes.push((ov_s, sub));
+                            }
+                        }
+                    }
+                }
                 left = rest;
             }
         }
@@ -331,6 +363,7 @@ fn pack_layers(
             for layer in 0..layers {
                 let one = DirtySurfaceReadback {
                     key: readback.key.clone(),
+                    owned_rows: None,
                     image_id: readback.image_id,
                     producer_gen: readback.producer_gen,
                     packing_meta: ResidentSurfacePackingMeta::DepthStencil {
@@ -349,5 +382,51 @@ fn pack_layers(
             Ok(Some((packed, layer_phys_ranges)))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn packed_surface_writes_clips_to_owned_rows() {
+        let bytes: Cow<'_, [u8]> = Cow::Owned((0u8..16).collect::<Vec<u8>>());
+        let runs: &[(u64, u64)] = &[(100, 10), (200, 6)];
+
+        let whole = PackedSurface {
+            layers: vec![(bytes.clone(), Cow::Borrowed(runs))],
+            owned_rows: None,
+        };
+        assert_eq!(
+            whole.writes(),
+            vec![(100, &bytes[0..10]), (200, &bytes[10..16])]
+        );
+
+        let partial = PackedSurface {
+            layers: vec![(bytes.clone(), Cow::Borrowed(runs))],
+            owned_rows: Some(Arc::from([
+                (50, 10),  // disjoint before [100..110)
+                (90, 10),  // touching before (o_end == 100)
+                (98, 4),   // left overlap -> [100..102)
+                (104, 0),  // zero-length inside run -> skipped
+                (105, 3),  // middle overlap -> [105..108)
+                (110, 5),  // touching after (o_start == 110)
+                (198, 5),  // left overlap on second run -> [200..203)
+                (205, 10), // right overlap on second run -> [205..206)
+                (300, 10), // disjoint after
+            ])),
+        };
+        assert_eq!(
+            partial.writes(),
+            vec![
+                (100, &bytes[0..2]),
+                (105, &bytes[5..8]),
+                (200, &bytes[10..13]),
+                (205, &bytes[15..16]),
+            ]
+        );
     }
 }

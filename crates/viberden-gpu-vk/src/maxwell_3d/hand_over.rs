@@ -201,6 +201,9 @@ pub(crate) enum TargetFormat {
 #[derive(Debug)]
 pub(crate) struct HandOverReq {
     pub(crate) plan: HandOver,
+    /// `image_id`s of [`HandOver::sources`] in matching order (works for both whole and detached
+    /// partial surfaces).
+    pub(crate) source_image_ids: Vec<u64>,
     pub(crate) format: TargetFormat,
     pub(crate) packing: ResidentSurfacePackingMeta,
     pub(crate) image_id: u64,
@@ -214,11 +217,29 @@ pub(crate) struct HandOverReq {
     pub(crate) skip_target_fill: bool,
 }
 
+/// Zero-copy ownership handoff for a `full_overwrite` target that partially overlaps existing
+/// dirty surfaces: fully covered sources are retired and partially covered sources shrink their
+/// `owned_rows` in place with zero GPU compute/copy work.
+#[derive(Debug)]
+pub(crate) struct TrimAndCreateSurfaceReq {
+    pub(crate) target_key: ResidentSurfaceKey,
+    pub(crate) format: TargetFormat,
+    pub(crate) packing: ResidentSurfacePackingMeta,
+    pub(crate) image_id: u64,
+    /// Fully covered dirty sources to retire without GPU copy.
+    pub(crate) removed_source_ids: Vec<u64>,
+    /// Partially covered dirty sources to trim in place: `(image_id, new_owned_rows)`.
+    pub(crate) trimmed_sources: Vec<crate::resident_surfaces::TrimmedSurface>,
+}
+
 /// A level of a texture that surfaces hold with another layout or format.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ConvertedLevel {
     /// From the surfaces to the level. They keep their bytes.
     pub(crate) plan: HandOver,
+    /// `image_id`s of [`HandOver::sources`] in matching order (works for both whole and detached
+    /// partial surfaces).
+    pub(crate) source_image_ids: Vec<u64>,
     /// The bytes of [`HandOver::from_memory`], one after the other.
     pub(crate) from_memory: Arc<[u8]>,
     pub(crate) texels: LevelTexels,
@@ -696,129 +717,218 @@ impl Maxwell3dVkSession {
         }
     }
 
-    /// Materializes a deferred leftover surface into a real `VkImage` by unpacking its exact
-    /// physical byte slice from its backing `deferred_origins` via `surface_bytes.spv`.
+    /// Trims a deferred leftover's backing origin slices to `new_owned` (called whenever
+    /// `resident_surfaces.trim_owned_rows` shrinks a surface in place), incrementing refcounts on
+    /// kept origins BEFORE decrementing the old slice refs so shared origins never hit zero
+    /// transiently.
+    pub(super) fn trim_deferred_rest(
+        &mut self,
+        rest_image_id: u64,
+        new_owned: &[(u64, u64)],
+    ) -> Res<()> {
+        let Some(old_slices) = self.deferred_rests.remove(&rest_image_id) else {
+            return Ok(());
+        };
+        let kept_slices = if new_owned.is_empty() {
+            Vec::new()
+        } else {
+            group_origin_ranges(&old_slices, new_owned)
+        };
+        for (oid, _) in &kept_slices {
+            if let Some(slot) = self.deferred_origins.get_mut(oid) {
+                slot.refcount = slot.refcount.saturating_add(1);
+            }
+        }
+        let mut dead_origins = Vec::new();
+        for (oid, _) in old_slices {
+            let became_dead = if let Some(slot) = self.deferred_origins.get_mut(&oid) {
+                slot.refcount = slot.refcount.saturating_sub(1);
+                slot.refcount == 0
+            } else {
+                false
+            };
+            if became_dead && let Some(slot) = self.deferred_origins.remove(&oid) {
+                self.deferred_origin_bytes = self
+                    .deferred_origin_bytes
+                    .saturating_sub(slot.entry.footprint_bytes);
+                dead_origins.push(slot.entry);
+            }
+        }
+        if !kept_slices.is_empty() {
+            self.deferred_rests.insert(rest_image_id, kept_slices);
+        } else if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(rest_image_id) {
+            entry.deferred_leftover = false;
+        }
+        if !dead_origins.is_empty() {
+            self.retire_resident_surfaces(dead_origins)?;
+        }
+        Ok(())
+    }
+
+    /// Materializes a deferred leftover surface into a real `VkImage` by key.
+    pub(super) fn materialize_deferred_leftover(&mut self, key: &ResidentSurfaceKey) -> Res<()> {
+        let Some(image_id) = self
+            .resident_surfaces
+            .get(key)
+            .filter(|e| e.deferred_leftover)
+            .map(|e| e.image_id)
+        else {
+            return Ok(());
+        };
+        self.materialize_deferred_leftover_by_id(image_id)
+    }
+
+    /// Materializes a deferred leftover surface (whole or detached partial) into a real `VkImage`
+    /// by unpacking its exact physical byte slice from its backing `deferred_origins` via
+    /// `surface_bytes.spv`.
     #[expect(
         clippy::too_many_lines,
         reason = "allocates real leftover VkImage, runs clipped unpack from origins, and releases refs"
     )]
-    pub(super) fn materialize_deferred_leftover(&mut self, key: &ResidentSurfaceKey) -> Res<()> {
-        let Some((image_id, base_format, supports_storage)) = self
+    pub(super) fn materialize_deferred_leftover_by_id(&mut self, image_id: u64) -> Res<()> {
+        let Some((key, base_format, supports_storage, owned_rows)) = self
             .resident_surfaces
-            .get(key)
+            .find_by_image_id(image_id)
             .filter(|e| e.deferred_leftover)
-            .map(|e| (e.image_id, e.base_format, e.supports_storage))
+            .map(|e| {
+                (
+                    e.key.clone(),
+                    e.base_format,
+                    e.supports_storage,
+                    e.owned_rows.clone(),
+                )
+            })
         else {
             return Ok(());
         };
-        let slices = self
+        let raw_slices = self
             .deferred_rests
             .remove(&image_id)
             .ok_or(E::RecorderStateViolation("deferred_rest_missing"))?;
-        let mut clipped_keys: Vec<(ResidentSurfaceKey, &[(u64, u64)])> =
-            Vec::with_capacity(slices.len());
-        for (oid, ranges) in &slices {
-            let slot = self
-                .deferred_origins
-                .get(oid)
-                .ok_or(E::RecorderStateViolation("deferred_origin_missing"))?;
-            clipped_keys.push((slot.entry.key.clone(), ranges.as_slice()));
-        }
-        let clipped_refs: Vec<(&ResidentSurfaceKey, &[(u64, u64)])> = clipped_keys
-            .iter()
-            .map(|(k, r)| (k, *r))
-            .collect();
-        let plan = HandOver::plan_clipped(key, &clipped_refs)
-            .map_err(|_| E::RecorderStateViolation("deferred_materialize_plan_failed"))?;
+        let slices = match &owned_rows {
+            Some(owned) => group_origin_ranges(&raw_slices, owned),
+            None => raw_slices.clone(),
+        };
         let (image, memory, views) =
-            self.take_color_surface_image(key, base_format, supports_storage)?;
-        let mut transient = DrawTransient::empty();
-        let cb = self.acquire_batched_command_buffer()?;
-        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let dev = dev_handles(ctx)?.1.clone();
-        self.end_active_render_pass(&dev, cb);
-        self.flush_pending_cp_barriers_all(&dev, cb);
-        let run = self.bytes_run(plan.buffer_bytes, &mut transient)?;
-        let mut src_images = Vec::with_capacity(slices.len());
-        for (oid, _) in &slices {
-            let slot = self
-                .deferred_origins
-                .get_mut(oid)
-                .ok_or(E::RecorderStateViolation("deferred_origin_missing"))?;
-            let to = Lay::TRANSFER_SRC_OPTIMAL;
-            let (src_img, aspects) = (slot.entry.image, slot.entry.aspects());
-            cmd_resident_surface_barrier(&dev, cb, src_img, aspects, slot.entry.current_layout, to);
-            slot.entry.current_layout = to;
-            src_images.push(SourceImage {
-                image: src_img,
-                layout: to,
-                format: slot.entry.base_format,
-            });
-        }
-        let record_res = run.record_inner(
-            &dev,
-            cb,
-            &plan,
-            None,
-            &src_images,
-            Conventions {
-                turing_gob_swap: false,
-                host_depth_is_24_bits: false,
-            },
-            true,
-        );
-        if let Err(err) = record_res {
-            self.pending_transient.merge_from(&mut transient);
-            // Put image into a temporary entry so it gets destroyed safely.
-            let dummy = ResidentSurfaceEntry {
-                handle: None,
-                key: key.clone(),
-                image,
-                memory,
-                base_format,
-                supports_storage,
-                current_layout: Lay::UNDEFINED,
-                views,
-                content: SurfaceContent::default(),
-                image_id: 0,
-                region_write_epoch: None,
-                page_stamps: Arc::from([]),
-                packing_meta: ResidentSurfacePackingMeta::Fermi2d {
-                    surface: viberden_gpu_core::maxwell::Fermi2dSurface {
-                        address: viberden_types::GpuVAddr::new(0),
-                        format: 0xE4,
-                        width: key.width,
-                        height: key.height,
-                        depth: 1,
-                        layer: 0,
-                        layout: viberden_gpu_core::maxwell::Fermi2dSurfaceLayout::Linear {
-                            pitch: key.width.saturating_mul(key.bpp_bytes),
-                        },
-                    },
-                    bpp_bytes: key.bpp_bytes,
+            self.take_color_surface_image(&key, base_format, supports_storage)?;
+        if slices.is_empty() {
+            if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id) {
+                entry.image = image;
+                entry.memory = memory;
+                entry.views = views;
+                entry.current_layout = Lay::UNDEFINED;
+                entry.deferred_leftover = false;
+            }
+        } else {
+            let mut clipped_keys: Vec<(ResidentSurfaceKey, &[(u64, u64)])> =
+                Vec::with_capacity(slices.len());
+            for (oid, ranges) in &slices {
+                let slot = self
+                    .deferred_origins
+                    .get(oid)
+                    .ok_or(E::RecorderStateViolation("deferred_origin_missing"))?;
+                clipped_keys.push((slot.entry.key.clone(), ranges.as_slice()));
+            }
+            let clipped_refs: Vec<(&ResidentSurfaceKey, &[(u64, u64)])> =
+                clipped_keys.iter().map(|(k, r)| (k, *r)).collect();
+            let plan = HandOver::plan_clipped(&key, &clipped_refs)
+                .map_err(|_| E::RecorderStateViolation("deferred_materialize_plan_failed"))?;
+            let mut transient = DrawTransient::empty();
+            let cb = self.acquire_batched_command_buffer()?;
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let dev = dev_handles(ctx)?.1.clone();
+            self.end_active_render_pass(&dev, cb);
+            self.flush_pending_cp_barriers_all(&dev, cb);
+            let run = self.bytes_run(plan.buffer_bytes, &mut transient)?;
+            let mut src_images = Vec::with_capacity(slices.len());
+            for (oid, _) in &slices {
+                let slot = self
+                    .deferred_origins
+                    .get_mut(oid)
+                    .ok_or(E::RecorderStateViolation("deferred_origin_missing"))?;
+                let to = Lay::TRANSFER_SRC_OPTIMAL;
+                let (src_img, aspects) = (slot.entry.image, slot.entry.aspects());
+                cmd_resident_surface_barrier(
+                    &dev,
+                    cb,
+                    src_img,
+                    aspects,
+                    slot.entry.current_layout,
+                    to,
+                );
+                slot.entry.current_layout = to;
+                src_images.push(SourceImage {
+                    image: src_img,
+                    layout: to,
+                    format: slot.entry.base_format,
+                });
+            }
+            let record_res = run.record_inner(
+                &dev,
+                cb,
+                &plan,
+                None,
+                &src_images,
+                Conventions {
+                    turing_gob_swap: false,
+                    host_depth_is_24_bits: false,
                 },
-                footprint_bytes: 0,
-                last_used_seq: 0,
-                origin: SurfaceOrigin::Leftover,
-                deferred_leftover: false,
-            };
-            let _ = self.retire_resident_surfaces(vec![dummy]);
-            return Err(err);
+                true,
+            );
+            if let Err(err) = record_res {
+                self.pending_transient.merge_from(&mut transient);
+                // Put image into a temporary entry so it gets destroyed safely.
+                let dummy = ResidentSurfaceEntry {
+                    handle: None,
+                    key: key.clone(),
+                    owned_rows: None,
+                    image,
+                    memory,
+                    base_format,
+                    supports_storage,
+                    current_layout: Lay::UNDEFINED,
+                    views,
+                    content: SurfaceContent::default(),
+                    image_id: 0,
+                    region_write_epoch: None,
+                    page_stamps: Arc::from([]),
+                    packing_meta: ResidentSurfacePackingMeta::Fermi2d {
+                        surface: viberden_gpu_core::maxwell::Fermi2dSurface {
+                            address: viberden_types::GpuVAddr::new(0),
+                            format: 0xE4,
+                            width: key.width,
+                            height: key.height,
+                            depth: 1,
+                            layer: 0,
+                            layout: viberden_gpu_core::maxwell::Fermi2dSurfaceLayout::Linear {
+                                pitch: key.width.saturating_mul(key.bpp_bytes),
+                            },
+                        },
+                        bpp_bytes: key.bpp_bytes,
+                    },
+                    footprint_bytes: 0,
+                    last_used_seq: 0,
+                    origin: SurfaceOrigin::Leftover,
+                    deferred_leftover: false,
+                };
+                let _ = self.retire_resident_surfaces(vec![dummy]);
+                return Err(err);
+            }
+            if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id) {
+                entry.image = image;
+                entry.memory = memory;
+                entry.views = views;
+                entry.current_layout = Lay::UNDEFINED;
+                entry.deferred_leftover = false;
+            }
+            let copies = copies_of(&plan.target);
+            self.fill_hand_over_image_by_id(&dev, cb, run.buffer, image_id, &copies)?;
+            self.pending_transient.merge_from(&mut transient);
+            self.pending_ops = self.pending_ops.saturating_add(1);
         }
-        if let Some(entry) = self.resident_surfaces.get_mut(key) {
-            entry.image = image;
-            entry.memory = memory;
-            entry.views = views;
-            entry.current_layout = Lay::UNDEFINED;
-            entry.deferred_leftover = false;
-        }
-        let copies = copies_of(&plan.target);
-        self.fill_hand_over_image(&dev, cb, run.buffer, key, &copies)?;
-        self.pending_transient.merge_from(&mut transient);
-        self.pending_ops = self.pending_ops.saturating_add(1);
 
         let mut dead_origins = Vec::new();
-        for (oid, _) in slices {
+        for (oid, _) in raw_slices {
             let became_dead = if let Some(slot) = self.deferred_origins.get_mut(&oid) {
                 slot.refcount = slot.refcount.saturating_sub(1);
                 slot.refcount == 0
@@ -856,13 +966,7 @@ impl Maxwell3dVkSession {
                 })
                 .collect();
             for rest_id in rest_ids {
-                if let Some(key) = self
-                    .resident_surfaces
-                    .find_by_image_id(rest_id)
-                    .map(|e| e.key.clone())
-                {
-                    self.materialize_deferred_leftover(&key)?;
-                }
+                self.materialize_deferred_leftover_by_id(rest_id)?;
             }
             if let Some(slot) = self.deferred_origins.remove(&oid) {
                 self.deferred_origin_bytes = self
@@ -871,6 +975,64 @@ impl Maxwell3dVkSession {
                 self.retire_resident_surfaces(vec![slot.entry])?;
             }
         }
+        Ok(())
+    }
+
+    /// Trims partially overwritten dirty surfaces in place, retires fully covered dirty sources,
+    /// and creates the new `full_overwrite` target without recording any GPU copy/compute work.
+    pub(crate) fn resident_trim_and_create_surface(
+        &mut self,
+        req: &TrimAndCreateSurfaceReq,
+    ) -> Res<()> {
+        let mut retired = Vec::with_capacity(req.removed_source_ids.len());
+        for &source_id in &req.removed_source_ids {
+            let Some(entry) = self.resident_surfaces.take_out_by_image_id(source_id) else {
+                self.retire_resident_surfaces(retired)?;
+                return Err(E::RecorderStateViolation("trim_source_is_gone"));
+            };
+            retired.push(entry);
+        }
+        if !retired.is_empty() {
+            self.retire_resident_surfaces(retired)?;
+        }
+        for (source_id, new_owned) in &req.trimmed_sources {
+            if !self
+                .resident_surfaces
+                .trim_owned_rows(*source_id, Arc::clone(new_owned))
+            {
+                return Err(E::RecorderStateViolation("trim_source_is_gone"));
+            }
+            self.trim_deferred_rest(*source_id, new_owned)?;
+        }
+        let target = &req.target_key;
+        let id = Some(req.image_id);
+        let packing = req.packing.clone();
+        let handle = match req.format {
+            TargetFormat::Color(format) => self.ensure_resident_color_entry_with_id(
+                None,
+                target,
+                format,
+                packing,
+                false,
+                false,
+                &[],
+                id,
+                crate::resident_surfaces::SurfaceOrigin::HandOver,
+            )?,
+            TargetFormat::Depth(format) => self.ensure_resident_zeta_entry_with_id(
+                None,
+                target,
+                format,
+                packing,
+                false,
+                false,
+                &[],
+                id,
+            )?,
+        };
+        handle
+            .and_then(|h| self.resident_surfaces.note_drawn(h))
+            .ok_or(E::RecorderStateViolation("trim_target_is_gone"))?;
         Ok(())
     }
 
@@ -888,10 +1050,86 @@ impl Maxwell3dVkSession {
     pub(crate) fn resident_hand_over(&mut self, req: &HandOverReq) -> Res<()> {
         self.hand_over_seq = self.hand_over_seq.saturating_add(1);
         let mut transient = DrawTransient::empty();
+        // Validate any deferred-leftover source expansion up front; if `plan_clipped` rejects
+        // (e.g. `too_many_bytes`/`pieces` over huge deferred origins), materialize those sources
+        // first and execute the already-validated `&req.plan` directly on real images.
+        let mut prebuilt_clipped_plan: Option<(HandOver, Vec<(u64, Vec<(u64, u64)>)>)> = None;
+        if !req.skip_target_fill {
+            let target_key = &req.plan.target.key;
+            let deferred_ids: Vec<u64> = req
+                .source_image_ids
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    self.resident_surfaces
+                        .find_by_image_id(id)
+                        .is_some_and(|e| e.deferred_leftover)
+                })
+                .collect();
+            if !deferred_ids.is_empty() {
+                let mut preview_origin_ranges: Vec<(u64, Vec<(u64, u64)>)> =
+                    Vec::with_capacity(req.source_image_ids.len());
+                let mut preview_ok = true;
+                for &src_id in &req.source_image_ids {
+                    let Some(src) = self.resident_surfaces.find_by_image_id(src_id) else {
+                        preview_ok = false;
+                        break;
+                    };
+                    if src.deferred_leftover {
+                        let Some(raw_slices) = self.deferred_rests.get(&src_id) else {
+                            preview_ok = false;
+                            break;
+                        };
+                        let clipped = match &src.owned_rows {
+                            Some(owned) => group_origin_ranges(raw_slices, owned),
+                            None => raw_slices.clone(),
+                        };
+                        preview_origin_ranges.extend(clipped);
+                    } else {
+                        preview_origin_ranges.push((src_id, src.owned_rows().to_vec()));
+                    }
+                }
+                if preview_ok {
+                    let target_rows = target_key.rows();
+                    let preview_slices = group_origin_ranges(&preview_origin_ranges, &target_rows);
+                    let mut preview_keys: Vec<(ResidentSurfaceKey, &[(u64, u64)])> =
+                        Vec::with_capacity(preview_slices.len());
+                    for (oid, ranges) in &preview_slices {
+                        let key_opt = self
+                            .deferred_origins
+                            .get(oid)
+                            .map(|s| s.entry.key.clone())
+                            .or_else(|| {
+                                self.resident_surfaces
+                                    .find_by_image_id(*oid)
+                                    .map(|e| e.key.clone())
+                            });
+                        let Some(key) = key_opt else {
+                            preview_ok = false;
+                            break;
+                        };
+                        preview_keys.push((key, ranges.as_slice()));
+                    }
+                    if preview_ok {
+                        let refs: Vec<(&ResidentSurfaceKey, &[(u64, u64)])> =
+                            preview_keys.iter().map(|(k, r)| (k, *r)).collect();
+                        if let Ok(plan) = HandOver::plan_clipped(target_key, &refs) {
+                            prebuilt_clipped_plan = Some((plan, preview_slices));
+                        }
+                    }
+                }
+                if prebuilt_clipped_plan.is_none() {
+                    for src_id in deferred_ids {
+                        self.materialize_deferred_leftover_by_id(src_id)?;
+                    }
+                }
+            }
+        }
+
         // The table lets go of the old images first, so that making room cannot take one of them.
-        let mut sources = Vec::with_capacity(req.plan.sources.len());
-        for part in &req.plan.sources {
-            let Some(entry) = self.resident_surfaces.take_out(&part.key) else {
+        let mut sources = Vec::with_capacity(req.source_image_ids.len());
+        for &source_id in &req.source_image_ids {
+            let Some(entry) = self.resident_surfaces.take_out_by_image_id(source_id) else {
                 self.retire_resident_surfaces(sources)?;
                 return Err(E::RecorderStateViolation("hand_over_source_is_gone"));
             };
@@ -904,17 +1142,26 @@ impl Maxwell3dVkSession {
             Vec::with_capacity(sources.len());
         for src in sources {
             if src.deferred_leftover {
-                let slices = self
+                let raw_slices = self
                     .deferred_rests
                     .remove(&src.image_id)
                     .ok_or(E::RecorderStateViolation("deferred_rest_missing"))?;
-                for (oid, ranges) in slices {
-                    old_origin_refs.push(oid);
+                for (oid, _) in &raw_slices {
+                    old_origin_refs.push(*oid);
+                }
+                let clipped_slices = match &src.owned_rows {
+                    Some(owned) => group_origin_ranges(&raw_slices, owned),
+                    None => raw_slices,
+                };
+                for (oid, ranges) in clipped_slices {
                     source_origin_ranges.push((oid, ranges));
                 }
             } else {
                 let oid = src.image_id;
-                let rows = src.key.rows().to_vec();
+                let rows = src
+                    .owned_rows
+                    .as_ref()
+                    .map_or_else(|| src.key.rows().to_vec(), |r| r.to_vec());
                 let bytes = src.footprint_bytes;
                 let prev = self.deferred_origins.insert(
                     oid,
@@ -973,9 +1220,10 @@ impl Maxwell3dVkSession {
                 .get(target_key)
                 .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?
                 .base_format;
-            // Fast path: single size-compatible color image with identical layout and footprint.
+            // Fast path: single size-compatible color image covering 100% of `target_rows`.
             let direct_oid = if req.from_memory.is_empty()
-                && let &[(oid, _)] = target_slices.as_slice()
+                && let &[(oid, ref ranges)] = target_slices.as_slice()
+                && ranges.as_slice() == target_rows.as_ref()
                 && self
                     .deferred_origins
                     .get(&oid)
@@ -1081,19 +1329,10 @@ impl Maxwell3dVkSession {
                 }
                 recorded_gpu_work = true;
             } else {
-                let mut clipped_keys: Vec<(ResidentSurfaceKey, &[(u64, u64)])> =
-                    Vec::with_capacity(target_slices.len());
-                for (oid, ranges) in &target_slices {
-                    let slot = self
-                        .deferred_origins
-                        .get(oid)
-                        .ok_or(E::RecorderStateViolation("deferred_origin_missing"))?;
-                    clipped_keys.push((slot.entry.key.clone(), ranges.as_slice()));
-                }
-                let clipped_refs: Vec<(&ResidentSurfaceKey, &[(u64, u64)])> =
-                    clipped_keys.iter().map(|(k, r)| (k, *r)).collect();
-                let plan = HandOver::plan_clipped(target_key, &clipped_refs)
-                    .map_err(|_| E::RecorderStateViolation("hand_over_clipped_plan_failed"))?;
+                let (use_plan, origin_ids): (&HandOver, Vec<u64>) = match &prebuilt_clipped_plan {
+                    Some((plan, slices)) => (plan, slices.iter().map(|(oid, _)| *oid).collect()),
+                    None => (&req.plan, req.source_image_ids.clone()),
+                };
                 let cb = self.acquire_batched_command_buffer()?;
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let dev = dev_handles(ctx)?.1.clone();
@@ -1115,12 +1354,12 @@ impl Maxwell3dVkSession {
                     written?;
                     Some(handle)
                 };
-                let run = self.bytes_run(plan.buffer_bytes, &mut transient)?;
-                let mut images = Vec::with_capacity(target_slices.len());
-                for (oid, _) in &target_slices {
+                let run = self.bytes_run(use_plan.buffer_bytes, &mut transient)?;
+                let mut images = Vec::with_capacity(origin_ids.len());
+                for oid in origin_ids {
                     let slot = self
                         .deferred_origins
-                        .get_mut(oid)
+                        .get_mut(&oid)
                         .ok_or(E::RecorderStateViolation("deferred_origin_missing"))?;
                     let to = Lay::TRANSFER_SRC_OPTIMAL;
                     let (image, aspects) = (slot.entry.image, slot.entry.aspects());
@@ -1142,7 +1381,7 @@ impl Maxwell3dVkSession {
                 run.record_inner(
                     &dev,
                     cb,
-                    &plan,
+                    use_plan,
                     from_memory,
                     &images,
                     Conventions {
@@ -1151,13 +1390,13 @@ impl Maxwell3dVkSession {
                     },
                     true,
                 )?;
-                let copies = copies_of(&plan.target);
+                let copies = copies_of(&use_plan.target);
                 self.fill_hand_over_image(&dev, cb, run.buffer, target_key, &copies)?;
                 if let Some((submit, span)) = prof_span {
                     self.gpu_profiler.end(&dev, cb, span);
                     let label = format!(
                         "HO bytes={} target={}x{} fill=true sources={} rest=0 staged=0",
-                        plan.buffer_bytes,
+                        use_plan.buffer_bytes,
                         target_key.width,
                         target_key.height,
                         images.len(),
@@ -1169,7 +1408,7 @@ impl Maxwell3dVkSession {
         }
 
         // Insert deferred leftovers (zero GPU work, zero VkImage allocation until actually read).
-        let mut eager_rest_keys: Vec<ResidentSurfaceKey> = Vec::new();
+        let mut eager_rest_ids: Vec<u64> = Vec::new();
         for (rest_key, (rest_packing, rest_id)) in req.plan.rest.iter().zip(&req.rest) {
             let rest_rows = rest_key.rows();
             let rest_slices = group_origin_ranges(&source_origin_ranges, &rest_rows);
@@ -1184,6 +1423,7 @@ impl Maxwell3dVkSession {
             let entry = ResidentSurfaceEntry {
                 handle: None,
                 key: rest_key.clone(),
+                owned_rows: None,
                 image: vk::Image::null(),
                 memory: vk::DeviceMemory::null(),
                 base_format: rest_key.canonical_format,
@@ -1225,7 +1465,7 @@ impl Maxwell3dVkSession {
             )
             .is_some()
             {
-                eager_rest_keys.push(rest_key.clone());
+                eager_rest_ids.push(*rest_id);
             }
         }
 
@@ -1259,8 +1499,8 @@ impl Maxwell3dVkSession {
                 .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?;
         }
 
-        for rest_key in eager_rest_keys {
-            self.materialize_deferred_leftover(&rest_key)?;
+        for rest_id in eager_rest_ids {
+            self.materialize_deferred_leftover_by_id(rest_id)?;
         }
         self.evict_excess_deferred_origins()?;
 
@@ -1291,18 +1531,18 @@ impl Maxwell3dVkSession {
         })
     }
 
-    fn fill_hand_over_image(
+    fn fill_hand_over_image_by_id(
         &mut self,
         dev: &ash::Device,
         cb: vk::CommandBuffer,
         buffer: vk::Buffer,
-        key: &ResidentSurfaceKey,
+        image_id: u64,
         copies: &[vk::BufferImageCopy],
     ) -> Res<()> {
         let general = self.use_general_resident_layout;
         let entry = self
             .resident_surfaces
-            .get_mut(key)
+            .find_by_image_id_mut(image_id)
             .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?;
         let (image, aspects) = (entry.image, entry.aspects());
         let to = Lay::TRANSFER_DST_OPTIMAL;
@@ -1317,6 +1557,22 @@ impl Maxwell3dVkSession {
             entry.current_layout = Lay::GENERAL;
         }
         Ok(())
+    }
+
+    fn fill_hand_over_image(
+        &mut self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        buffer: vk::Buffer,
+        key: &ResidentSurfaceKey,
+        copies: &[vk::BufferImageCopy],
+    ) -> Res<()> {
+        let image_id = self
+            .resident_surfaces
+            .get(key)
+            .ok_or(E::RecorderStateViolation("hand_over_target_is_gone"))?
+            .image_id;
+        self.fill_hand_over_image_by_id(dev, cb, buffer, image_id, copies)
     }
 }
 

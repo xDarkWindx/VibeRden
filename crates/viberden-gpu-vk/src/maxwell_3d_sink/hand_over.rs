@@ -12,12 +12,13 @@ use super::image_stage::ImageStage;
 use super::residency::TargetSurface;
 use super::worker::{ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg};
 use crate::maxwell_3d::{
-    HandOverReq, ResidentSurfaceSnapshot, SurfaceList, TargetFormat, surface_bytes,
+    HandOverReq, ResidentSurfaceSnapshot, SurfaceList, TargetFormat, TrimAndCreateSurfaceReq,
+    surface_bytes,
 };
 use crate::resident_surfaces::{
     ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
 };
-use crate::surface_bytes::HandOver;
+use crate::surface_bytes::{HandOver, sorted_apart, subtract_ranges};
 
 /// Guest format of the surfaces of plain bytes: `R32_UINT`.
 const PLAIN_BYTES_FORMAT: u32 = 0xE4;
@@ -80,6 +81,7 @@ pub(super) fn drawn_snapshot(
     ResidentSurfaceSnapshot {
         handle: None,
         key: key.clone(),
+        owned_rows: None,
         image_id,
         base_format,
         supports_storage,
@@ -136,15 +138,37 @@ impl ImageStage {
             .surfaces(snapshots)
             .on(&next.key.rows())
             .into_iter()
-            .map(|snap| (snap.image_id, &snap.key, snap.dirty_on_gpu))
+            .map(|snap| {
+                (
+                    snap.image_id,
+                    &snap.key,
+                    snap.owned_rows(),
+                    snap.is_partial(),
+                    snap.dirty_on_gpu,
+                )
+            })
             .partition(|&(.., drawn)| drawn);
-        if drawn.iter().chain(&clean).any(|&(image_id, key, _)| {
-            superseded.contains(&image_id) || kept.iter().any(|other| other.key == key)
-        }) {
+        if drawn
+            .iter()
+            .chain(&clean)
+            .any(|&(image_id, key, _, is_partial, _)| {
+                superseded.contains(&image_id)
+                    || (!is_partial && kept.iter().any(|other| other.key == key))
+            })
+        {
             return Ok(HandedOver::Refused("in_use"));
         }
-        let sources: Vec<&ResidentSurfaceKey> = drawn.iter().map(|&(_, key, _)| key).collect();
-        let mut plan = match HandOver::plan(next.key, &sources) {
+        if next.full_overwrite {
+            return self.try_trim_in_place(
+                next, format, packing, &drawn, target, snapshots, work_seqs, bus,
+            );
+        }
+        let sources: Vec<(&ResidentSurfaceKey, &[(u64, u64)])> = drawn
+            .iter()
+            .map(|(_, key, owned, _, _)| (*key, owned.as_ref()))
+            .collect();
+        let source_image_ids: Vec<u64> = drawn.iter().map(|&(image_id, ..)| image_id).collect();
+        let mut plan = match HandOver::plan_owned(next.key, &sources) {
             Ok(plan) => plan,
             Err(why) => return Ok(HandedOver::Refused(why)),
         };
@@ -249,6 +273,7 @@ impl ImageStage {
             target: *target,
             req: Box::new(HandOverReq {
                 plan,
+                source_image_ids,
                 format,
                 packing: packing.clone(),
                 image_id,
@@ -298,7 +323,161 @@ impl ImageStage {
         Ok(HandedOver::Done)
     }
 
-    /// Leaves the old images owing what they did. The error that led here goes to the caller.
+    /// Zero-copy ownership handoff when `next.full_overwrite` holds: shrinks overlapping dirty
+    /// surfaces' `owned_rows` in place (or retires fully covered ones) and creates only `next`
+    /// under one atomic coherence gate call, with zero GPU copy/compute work and zero leftovers.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separate parts of the state that try_hand_over has already validated and split"
+    )]
+    fn try_trim_in_place(
+        &mut self,
+        next: &NextSurface<'_>,
+        format: TargetFormat,
+        packing: &ResidentSurfacePackingMeta,
+        drawn: &[(
+            u64,
+            &ResidentSurfaceKey,
+            crate::resident_surfaces::OwnedRows,
+            bool,
+            bool,
+        )],
+        target: &ActiveSessionKey,
+        snapshots: &SurfaceList,
+        work_seqs: &mut super::data_stage::ImageWorkSeqBudget,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<HandedOver, GpuExecError> {
+        if drawn.is_empty() {
+            return Ok(HandedOver::Refused("nothing_to_take"));
+        }
+        let Some(next_rows) = sorted_apart(next.key.rows().to_vec()) else {
+            return Ok(HandedOver::Refused("a_byte_twice"));
+        };
+        let Some(old_owned) = sorted_apart(
+            drawn
+                .iter()
+                .flat_map(|(_, _, owned, _, _)| owned.iter().copied())
+                .collect(),
+        ) else {
+            return Ok(HandedOver::Refused("a_byte_of_two"));
+        };
+        if !self.has_room_for([next.key]) {
+            return Ok(HandedOver::Refused("too_many_surfaces"));
+        }
+        let uncovered = subtract_ranges(&next_rows, &old_owned);
+        let owed = |&(start, len): &(u64, u64)| bus.owes_physical_range(start, len);
+        if uncovered.iter().any(owed) {
+            return Ok(HandedOver::Refused("memory_is_owed"));
+        }
+
+        let mut removed_drawn: Vec<u64> = Vec::new();
+        let mut trimmed_sources: Vec<crate::resident_surfaces::TrimmedSurface> = Vec::new();
+        let mut trim_cuts: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
+        for &(src_id, _, ref src_owned, _, _) in drawn {
+            let rem = subtract_ranges(src_owned, &next_rows);
+            if rem.is_empty() {
+                removed_drawn.push(src_id);
+            } else {
+                let cut = subtract_ranges(src_owned, &rem);
+                trimmed_sources.push((src_id, Arc::from(rem)));
+                trim_cuts.push((src_id, cut));
+            }
+        }
+
+        self.check_async_error()?;
+        let mut unknown_storage = false;
+        let image_id = self.alloc_image_id();
+        let next_snap = match format {
+            TargetFormat::Color(vk_format) => {
+                let storage = self
+                    .lookup_color_supports_storage(vk_format)
+                    .unwrap_or_else(|| {
+                        unknown_storage = true;
+                        false
+                    });
+                drawn_snapshot(next.key, image_id, vk_format, storage)
+            }
+            TargetFormat::Depth(depth_format) => {
+                let vk_format = self.host_depth_format(depth_format);
+                drawn_snapshot(next.key, image_id, vk_format, false)
+            }
+        };
+
+        let mut removed = removed_drawn.clone();
+        removed.extend(self.mirror.surfaces(snapshots).replaced_by(next.key));
+
+        let work_seq = work_seqs.next()?;
+        let pre_mark_seq = self.next_pre_mark_seq();
+        self.dirty_surfaces
+            .pre_mark(pre_mark_seq, Arc::from(next_rows.as_slice()));
+        if !trimmed_sources.is_empty() {
+            let trimmed_owed: Vec<(u64, u64)> = trimmed_sources
+                .iter()
+                .flat_map(|(_, rows)| rows.iter().copied())
+                .collect();
+            self.dirty_surfaces
+                .pre_mark_leftovers(pre_mark_seq, Arc::from(trimmed_owed.as_slice()));
+        }
+
+        let marks = [(image_id, next_rows.as_slice(), !uncovered.is_empty())];
+        let trim_refs: Vec<(u64, &[(u64, u64)])> = trim_cuts
+            .iter()
+            .map(|(id, cut)| (*id, cut.as_slice()))
+            .collect();
+        if let Err(err) = bus.mark_and_trim_gpu_image_producers_batch(
+            &marks,
+            &trim_refs,
+            &removed_drawn,
+            work_seq,
+        ) {
+            self.give_up_hand_over(&[image_id], pre_mark_seq, bus);
+            return Err(err);
+        }
+        self.note_written(image_id, &next_rows, work_seq);
+
+        let (expected_surface_count, expected_dirty_count) = self
+            .apply_optimistic_surface_updates_with_trims(
+                vec![next_snap],
+                &removed,
+                &trimmed_sources,
+                unknown_storage,
+            );
+        let sent = self.send_async_worker_msg(WorkerMsg::TrimAndCreateSurfaceAsync {
+            target: *target,
+            req: Box::new(TrimAndCreateSurfaceReq {
+                target_key: next.key.clone(),
+                format,
+                packing: packing.clone(),
+                image_id,
+                removed_source_ids: removed_drawn,
+                trimmed_sources,
+            }),
+            optimistic_sync: OptimisticSurfaceSync {
+                pre_mark_seq,
+                expected_surface_count,
+                expected_dirty_count,
+            },
+        });
+        if let Err(err) = sent {
+            self.give_up_hand_over(&[image_id], pre_mark_seq, bus);
+            return Err(err);
+        }
+        for &(src_id, ..) in drawn {
+            self.clear_only_surface_ids.remove(&src_id);
+        }
+        self.clear_only_surface_ids.remove(&image_id);
+        self.perf.hand_overs.fetch_add(1, Ordering::Relaxed);
+        self.perf.in_place_trims.fetch_add(1, Ordering::Relaxed);
+        self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+        if let Some(heap) = &mut self.cached_bindless_heap {
+            heap.mark_crop_dirty_for_ranges(&next_rows);
+        }
+        Ok(HandedOver::Done)
+    }
+
+    /// Discards the new image producer marks and cancels the pending pre-mark when a hand-over
+    /// fails. On an in-place trim failure after the atomic ledger batch (dead worker), old
+    /// producers were already trimmed in the ledger; the caller surfaces the worker error.
     fn give_up_hand_over(
         &mut self,
         new_ids: &[u64],

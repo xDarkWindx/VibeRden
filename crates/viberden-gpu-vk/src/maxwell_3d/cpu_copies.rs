@@ -110,13 +110,12 @@ impl Maxwell3dVkSession {
 
     fn record_copy_for_cpu(&mut self, image_id: u64, written: WorkSeq) -> Res<Option<Copy>> {
         if !self.deferred_rests.is_empty()
-            && let Some(deferred_key) = self
+            && self
                 .resident_surfaces
                 .find_by_image_id(image_id)
-                .filter(|e| e.deferred_leftover)
-                .map(|e| e.key.clone())
+                .is_some_and(|e| e.deferred_leftover)
         {
-            self.materialize_deferred_leftover(&deferred_key)?;
+            self.materialize_deferred_leftover_by_id(image_id)?;
         }
         let Some(entry) = self.resident_surfaces.find_by_image_id(image_id) else {
             return Ok(None);
@@ -245,6 +244,7 @@ impl Maxwell3dVkSession {
                 self.cpu_copies.recycle(ctx, copy.buffer);
                 let readback = DirtySurfaceReadback {
                     key: copy.key,
+                    owned_rows: None,
                     image_id: copy.image_id,
                     producer_gen: copy.producer_gen,
                     packing_meta: copy.packing_meta,

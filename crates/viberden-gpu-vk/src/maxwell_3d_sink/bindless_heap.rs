@@ -1540,7 +1540,7 @@ pub(super) fn match_candidate_against_surface(
     c: &CachedHeapCandidateSlot,
     surface: &ResidentSurfaceSnapshot,
 ) -> Option<CachedHeapResidentSlot> {
-    if !starts_with(&surface.key, &c.phys_ranges) {
+    if surface.is_partial() || !starts_with(&surface.key, &c.phys_ranges) {
         return None;
     }
     let view =
@@ -5414,5 +5414,239 @@ mod tests {
             }
             _ => panic!("expected IncrementalPatch after write to unarmed page 1"),
         }
+    }
+
+    #[test]
+    fn match_candidate_against_surface_rejects_partial_surface() {
+        let mut words = [0u32; 8];
+        words[0] = 0x08
+            | (2 << 7)
+            | (2 << 10)
+            | (2 << 13)
+            | (2 << 16)
+            | (2 << 19)
+            | (3 << 22)
+            | (4 << 25)
+            | (5 << 28);
+        words[1] = 0x0020_0000;
+        words[2] = 2 << 21; // Pitch
+        words[3] = 256 >> 5;
+        words[4] = 63; // 64 px wide
+        words[5] = 63; // 64 px tall
+        let tic = TicDescriptor::decode(words).unwrap();
+        let phys: PhysRangeList = Arc::from([(0x20_0000, 0x4000)]);
+        let cand = CachedHeapCandidateSlot {
+            slot: 3,
+            tic,
+            footprint: 0x4000,
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            view_type: vk::ImageViewType::TYPE_2D,
+            phys_ranges: Arc::clone(&phys),
+        };
+        let mut whole = surface(1, &[(0x20_0000, 0x4000)], true);
+        whole.key.width = 64;
+        whole.key.height = 64;
+        whole.key.layout = ResidentSurfaceLayout::Linear { pitch_bytes: 256 };
+        assert!(match_candidate_against_surface(&cand, &whole).is_some());
+
+        let mut wrong_addr = whole.clone();
+        wrong_addr.key.phys_ranges = Arc::from([(0x30_0000, 0x4000)]);
+        assert!(match_candidate_against_surface(&cand, &wrong_addr).is_none());
+
+        let partial = ResidentSurfaceSnapshot {
+            owned_rows: Some(Arc::from([(0x20_2000, 0x2000)])),
+            ..whole
+        };
+        assert!(match_candidate_against_surface(&cand, &partial).is_none());
+    }
+
+    struct CleanEpochBus;
+    impl viberden_gpu_core::maxwell::GpuMemoryReader for CleanEpochBus {
+        fn read_gpu(&mut self, _at: GpuVAddr, _to: &mut [u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+    }
+    impl GpuMemoryBus for CleanEpochBus {
+        fn write_gpu(&mut self, _at: GpuVAddr, _from: &[u8]) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn gpu_ticks(&self) -> u64 {
+            0
+        }
+        fn validate_gpu_page_epochs(&self, _stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn match_surfaces_and_refresh_followed_clean_keys_skip_partial_and_converted_mip_slices() {
+        use crate::maxwell_3d::{ConvertedLevel, LevelTexels};
+        use crate::surface_bytes::HandOver;
+        use viberden_types::{ContentEpoch, PageIndex};
+
+        let make_key = |start: u64, len: u64| ResidentSurfaceKey {
+            phys_ranges: Arc::from([(start, len)]),
+            width: 64,
+            height: 16,
+            depth: 1,
+            is_3d: false,
+            array_layers: 1,
+            bpp_bytes: 4,
+            layout: ResidentSurfaceLayout::Linear { pitch_bytes: 256 },
+            sample_count: Maxwell3dSampleCount::S1,
+            is_depth_stencil: false,
+            canonical_format: vk::Format::R8G8B8A8_UNORM,
+            zeta_guest_format: None,
+        };
+        let make_snap =
+            |id: u64, key: &ResidentSurfaceKey, dirty: bool, owned: Option<Arc<[(u64, u64)]>>| {
+                ResidentSurfaceSnapshot {
+                    handle: None,
+                    key: key.clone(),
+                    owned_rows: owned,
+                    image_id: id,
+                    base_format: vk::Format::R8G8B8A8_UNORM,
+                    supports_storage: true,
+                    dirty_on_gpu: dirty,
+                    region_write_epoch: None,
+                    page_stamps: Arc::from([(PageIndex::new(1), ContentEpoch::new(1))]),
+                    footprint_bytes: 0x1000,
+                    last_used_seq: 0,
+                }
+            };
+
+        let key_plain = make_key(0x10_0000, 0x1000);
+        let key_conv_src = make_key(0x20_0000, 0x1000);
+        let key_conv_dst = make_key(0x20_0000, 0x1000);
+        let key_other = make_key(0x30_0000, 0x1000);
+
+        let plan = HandOver::plan(&key_conv_dst, &[&key_conv_src]).unwrap();
+        let converted = Arc::new(ConvertedLevel {
+            plan,
+            source_image_ids: vec![2],
+            from_memory: Arc::from([]),
+            texels: LevelTexels::All,
+            turing_gob_swap: false,
+        });
+        let plain_chain = CachedHeapMipChainSlot {
+            slot: 1,
+            mips: Arc::from([MipChainSlice {
+                surface: key_plain.clone(),
+                handle: None,
+                layer: 0,
+                mip: 0,
+                width: 64,
+                height: 16,
+                converted: None,
+            }]),
+            mip_levels: 1,
+            array_layers: 1,
+            cube_compatible: false,
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            view_type: vk::ImageViewType::TYPE_2D,
+            sampler: Maxwell3dSamplerConfig::default(),
+            dirty: false,
+        };
+        let conv_chain = CachedHeapMipChainSlot {
+            slot: 2,
+            mips: Arc::from([MipChainSlice {
+                surface: key_conv_dst.clone(),
+                handle: None,
+                layer: 0,
+                mip: 0,
+                width: 64,
+                height: 16,
+                converted: Some(converted),
+            }]),
+            mip_levels: 1,
+            array_layers: 1,
+            cube_compatible: false,
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            view_type: vk::ImageViewType::TYPE_2D,
+            sampler: Maxwell3dSamplerConfig::default(),
+            dirty: false,
+        };
+
+        let mut heap = make_test_heap(Vec::new(), vec![plain_chain, conv_chain]);
+        let bus = CleanEpochBus;
+        let mut changed_tics = Vec::new();
+
+        // Prime SeenSurfaces with whole `key_plain` (id 1) and whole `key_conv_src` (id 2).
+        let init_list: SurfaceList = [
+            make_snap(1, &key_plain, true, None),
+            make_snap(2, &key_conv_src, true, None),
+        ]
+        .into_iter()
+        .collect();
+        heap.seen_surfaces = SeenSurfaces::of(&init_list, &bus);
+
+        // 1) Unrelated surface `key_other` appears: neither chain's surface is touched.
+        let list_unrelated: SurfaceList = [
+            make_snap(1, &key_plain, true, None),
+            make_snap(2, &key_conv_src, true, None),
+            make_snap(3, &key_other, true, None),
+        ]
+        .into_iter()
+        .collect();
+        let rematched = heap
+            .match_surfaces(&list_unrelated, false, &mut changed_tics, &bus)
+            .unwrap();
+        assert_eq!(rematched.chains, [] as [usize; 0]);
+        assert_eq!(changed_tics, [] as [(u32, [u32; 8]); 0]);
+        assert_eq!(heap.mip_chain_slots.len(), 2);
+
+        // 2) `key_plain` gets a new whole surface (id 10) AND a trailing partial surface (id 11)
+        //    with the SAME key; `key_conv_src` is replaced by id 20 (converted slot 2 evicted).
+        let list_changed: SurfaceList = [
+            make_snap(10, &key_plain, true, None),
+            make_snap(11, &key_plain, true, Some(Arc::from([(0x10_0800, 0x800)]))),
+            make_snap(20, &key_conv_src, true, None),
+            make_snap(3, &key_other, true, None),
+        ]
+        .into_iter()
+        .collect();
+        let rematched = heap
+            .match_surfaces(&list_changed, false, &mut changed_tics, &bus)
+            .unwrap();
+        assert_eq!(rematched.chains, vec![0]);
+        assert_eq!(heap.mip_chain_slots.len(), 1);
+        assert_eq!(heap.mip_chain_slots[0].slot, 1);
+        assert_eq!(changed_tics.len(), 1);
+        assert_eq!(changed_tics[0].0, 2);
+
+        // 3) `refresh_followed_clean_keys`: dirty whole, clean partial, then clean whole.
+        let dirty_only: SurfaceList = [make_snap(10, &key_plain, true, None)]
+            .into_iter()
+            .collect();
+        heap.refresh_followed_clean_keys(&dirty_only);
+        assert!(!heap.follows_mirror);
+        assert_eq!(heap.followed_clean_keys, [] as [ResidentSurfaceKey; 0]);
+
+        let clean_partial: SurfaceList = [make_snap(
+            11,
+            &key_plain,
+            false,
+            Some(Arc::from([(0x10_0800, 0x800)])),
+        )]
+        .into_iter()
+        .collect();
+        heap.refresh_followed_clean_keys(&clean_partial);
+        assert!(!heap.follows_mirror);
+        assert_eq!(heap.followed_clean_keys, [] as [ResidentSurfaceKey; 0]);
+
+        let clean_whole: SurfaceList = [make_snap(10, &key_plain, false, None)]
+            .into_iter()
+            .collect();
+        heap.refresh_followed_clean_keys(&clean_whole);
+        assert!(heap.follows_mirror);
+        assert_eq!(heap.followed_clean_keys, vec![key_plain]);
     }
 }

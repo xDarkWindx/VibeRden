@@ -118,12 +118,12 @@ impl ImageStage {
             let superseded_by_others = superseded_image_ids.len();
             let rows = key.rows();
             for snap in surfaces.drawn_on(&rows) {
-                if snap.key == *key {
+                if !snap.is_partial() && snap.key == *key {
                     continue;
                 }
                 if full_overwrite
                     && !is_verify
-                    && crate::resident_surfaces::ranges_cover(&rows, &snap.key.rows())
+                    && crate::resident_surfaces::ranges_cover(&rows, &snap.owned_rows())
                 {
                     // The upcoming GPU op unconditionally overwrites 100% of `snap`'s physical
                     // pages; the worker discards `snap` without a CPU readback + swizzle.
@@ -192,18 +192,18 @@ impl ImageStage {
         if rem_count >= high_count || rem_bytes >= budget.expected {
             let mut candidates: Vec<&ResidentSurfaceSnapshot> = snapshots
                 .iter()
-                .filter(|s| !target_keys.iter().any(|next| next.key == &s.key))
+                .filter(|s| s.is_partial() || !target_keys.iter().any(|next| next.key == &s.key))
                 .collect();
             candidates.sort_by_key(|s| s.last_used_seq);
-            let mut victim_keys = Vec::new();
+            let mut victim_ids = Vec::new();
             let mut dirty_victim_phys = Vec::new();
             for s in candidates {
                 if rem_count <= low_count && rem_bytes <= budget.minimum {
                     break;
                 }
-                victim_keys.push(s.key.clone());
+                victim_ids.push(s.image_id);
                 if s.dirty_on_gpu {
-                    dirty_victim_phys.extend_from_slice(&s.key.phys_ranges);
+                    dirty_victim_phys.extend_from_slice(&s.owned_rows());
                 }
                 rem_count = rem_count.saturating_sub(1);
                 rem_bytes =
@@ -215,16 +215,16 @@ impl ImageStage {
                     landed_any = true;
                 }
             }
-            if !victim_keys.is_empty() {
+            if !victim_ids.is_empty() {
                 self.perf.pre_land_evicts.fetch_add(
-                    u64::try_from(victim_keys.len()).unwrap_or(u64::MAX),
+                    u64::try_from(victim_ids.len()).unwrap_or(u64::MAX),
                     Ordering::Relaxed,
                 );
                 let (evict_tx, evict_rx) = mpsc::sync_channel(1);
                 let send_res =
                     self.ensure_worker_flushed()?
                         .send(WorkerMsg::EvictResidentSurfaces {
-                            keys: victim_keys,
+                            image_ids: victim_ids,
                             reply: evict_tx,
                         });
                 if send_res.is_err() {
@@ -348,9 +348,27 @@ impl ImageStage {
         removed_ids: &[u64],
         added_new_color_surface: bool,
     ) -> (usize, u64) {
-        let topology_changed =
-            !removed_ids.is_empty() || added.iter().any(|s| self.mirror.get(&s.key).is_none());
-        self.mirror.update(added, removed_ids);
+        self.apply_optimistic_surface_updates_with_trims(
+            added,
+            removed_ids,
+            &[],
+            added_new_color_surface,
+        )
+    }
+
+    /// Applies an optimistic sink-side resident surface table update including in-place range
+    /// trims on existing surfaces, returning `(expected_surface_count, expected_dirty_count)`.
+    pub(super) fn apply_optimistic_surface_updates_with_trims(
+        &mut self,
+        added: Vec<ResidentSurfaceSnapshot>,
+        removed_ids: &[u64],
+        trimmed: &[crate::resident_surfaces::TrimmedSurface],
+        added_new_color_surface: bool,
+    ) -> (usize, u64) {
+        let topology_changed = !removed_ids.is_empty()
+            || !trimmed.is_empty()
+            || added.iter().any(|s| self.mirror.get(&s.key).is_none());
+        self.mirror.update_with_trims(added, removed_ids, trimmed);
         self.local_mirror_bumps = self.local_mirror_bumps.wrapping_add(1);
         self.listed.mirror = self.listed.mirror.wrapping_add(1);
         self.last_pre_land_mirror_epoch = 0;

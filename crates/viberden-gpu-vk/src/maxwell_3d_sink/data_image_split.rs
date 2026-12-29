@@ -1965,8 +1965,8 @@ impl SplitImageStage {
         for snap in self.image.mirror.list().iter() {
             if crate::resident_surfaces::ranges_overlap(&snap.key.phys_ranges, &phys_ranges) {
                 self.image.clear_only_surface_ids.remove(&snap.image_id);
-                if !discard_surfaces.contains(&snap.key) {
-                    discard_surfaces.push(snap.key.clone());
+                if !discard_surfaces.contains(&snap.image_id) {
+                    discard_surfaces.push(snap.image_id);
                 }
             }
         }

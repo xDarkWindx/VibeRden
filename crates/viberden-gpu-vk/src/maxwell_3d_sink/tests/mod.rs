@@ -837,6 +837,23 @@ impl GpuMemoryBus for ResidentTestBus {
         Ok(())
     }
 
+    fn trim_gpu_image_producers_batch(
+        &mut self,
+        trims: &[(u64, &[(u64, u64)])],
+    ) -> Result<(), GpuExecError> {
+        for &(image_id, cut_ranges) in trims {
+            if let Some((held, _)) = self.producer_ranges.get_mut(&image_id) {
+                let next = crate::surface_bytes::subtract_ranges(held, cut_ranges);
+                if next.is_empty() {
+                    self.producer_ranges.remove(&image_id);
+                } else {
+                    *held = next;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Fails on bytes that an image still owes, like the real one.
     fn read_physical_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
         !self.owes_physical_range(phys, dst.len() as u64)

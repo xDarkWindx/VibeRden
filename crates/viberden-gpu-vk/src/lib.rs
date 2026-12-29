@@ -61,14 +61,15 @@ pub use kepler_compute_sink::{
     VkKeplerComputeSinkConfig,
 };
 pub use maxwell_3d::{
-    AsyncPipelineCompileMode, Maxwell3dClearColor, Maxwell3dDeviceLimits, Maxwell3dDrawDesc,
-    Maxwell3dIndexType, Maxwell3dPipelineKey, Maxwell3dScissor, Maxwell3dSessionConfig,
-    Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput, Maxwell3dTessellationStages,
-    Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
-    Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkPipeline,
-    Maxwell3dVkSession, PipelineCacheIdentity, PipelineCompileRequest, Vk3dPerfSnapshot,
-    color_output_type_for_rt, decode_pipeline_cache_blob, encode_pipeline_cache_blob,
-    global_desc_diag, load_pipeline_cache_from_disk, map_rt_format_to_vk, pixel_format_to_maxwell_rt,
+    AsyncPipelineCompileMode, ForgottenLeftovers, Maxwell3dClearColor, Maxwell3dDeviceLimits,
+    Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dPipelineKey, Maxwell3dScissor,
+    Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput,
+    Maxwell3dTessellationStages, Maxwell3dTopology, Maxwell3dVertexAttribute,
+    Maxwell3dVertexFormat, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
+    Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkPipeline, Maxwell3dVkSession,
+    PipelineCacheIdentity, PipelineCompileRequest, Vk3dPerfSnapshot, color_output_type_for_rt,
+    decode_pipeline_cache_blob, encode_pipeline_cache_blob, global_desc_diag,
+    load_pipeline_cache_from_disk, map_rt_format_to_vk, pixel_format_to_maxwell_rt,
     save_pipeline_cache_to_disk,
 };
 pub use maxwell_3d_pool::{

@@ -26,6 +26,7 @@ pub(super) struct SurfaceMirror {
 fn is_same_surface(old: &ResidentSurfaceSnapshot, new: &ResidentSurfaceSnapshot) -> bool {
     old.image_id == new.image_id
         && old.handle == new.handle
+        && old.owned_rows == new.owned_rows
         && old.base_format == new.base_format
         && old.supports_storage == new.supports_storage
         && old.dirty_on_gpu == new.dirty_on_gpu
@@ -119,6 +120,33 @@ impl SurfaceMirror {
         self.change(&gone, added);
     }
 
+    /// Trims existing surfaces in place by `image_id` (detaching them from `by_key` and
+    /// `by_first_phys`), then applies `added` and `removed`.
+    pub(super) fn update_with_trims(
+        &mut self,
+        added: Vec<ResidentSurfaceSnapshot>,
+        removed: &[u64],
+        trimmed: &[crate::resident_surfaces::TrimmedSurface],
+    ) {
+        for (image_id, new_owned) in trimmed {
+            let Some(&at) = self.by_image.get(image_id) else {
+                continue;
+            };
+            let Some(old) = self.list.get(at).cloned() else {
+                continue;
+            };
+            self.forget(at, &old);
+            let mut next = old.clone();
+            next.owned_rows = Some(std::sync::Arc::clone(new_owned));
+            self.remember(at, &next);
+            self.changes.note(&old.key.phys_ranges);
+            if let Some(slot) = self.list.get_mut(at) {
+                *slot = next;
+            }
+        }
+        self.update(added, removed);
+    }
+
     /// `gone` in ascending order.
     fn change(&mut self, gone: &[usize], added: Vec<ResidentSurfaceSnapshot>) {
         for &at in gone.iter().rev() {
@@ -136,7 +164,9 @@ impl SurfaceMirror {
             }
         }
         for surface in added {
-            if let Some(&at) = self.by_key.get(&surface.key) {
+            if !surface.is_partial()
+                && let Some(&at) = self.by_key.get(&surface.key)
+            {
                 self.put(at, surface);
                 continue;
             }
@@ -150,38 +180,47 @@ impl SurfaceMirror {
 
     /// Puts `new` over the surface at `at`, which has the same key.
     fn put(&mut self, at: usize, new: ResidentSurfaceSnapshot) {
-        let Some(place) = self.list.get_mut(at) else {
+        let Some(old) = self.list.get(at).cloned() else {
             return;
         };
-        if !is_same_surface(place, &new) {
+        if !is_same_surface(&old, &new) {
             self.changes.note(&new.key.phys_ranges);
         }
-        if place.image_id != new.image_id {
-            self.by_image.remove(&place.image_id);
+        if old.owned_rows != new.owned_rows {
+            self.forget(at, &old);
+            self.remember(at, &new);
+        } else if old.image_id != new.image_id {
+            self.by_image.remove(&old.image_id);
             self.by_image.insert(new.image_id, at);
         }
-        let flags = [place.dirty_on_gpu, new.dirty_on_gpu].map(u64::from);
+        let flags = [old.dirty_on_gpu, new.dirty_on_gpu].map(u64::from);
         self.drawn = self.drawn.saturating_sub(flags[0]).saturating_add(flags[1]);
         self.total_bytes = self
             .total_bytes
-            .saturating_sub(bytes_of(place))
+            .saturating_sub(bytes_of(&old))
             .saturating_add(bytes_of(&new));
-        *place = new;
+        if let Some(place) = self.list.get_mut(at) {
+            *place = new;
+        }
     }
 
     fn remember(&mut self, at: usize, surface: &ResidentSurfaceSnapshot) {
-        self.by_key.insert(surface.key.clone(), at);
         self.by_image.insert(surface.image_id, at);
-        self.on_memory.add(at, &surface.key.rows());
-        if let Some(&(first, _)) = surface.key.phys_ranges.first() {
-            self.by_first_phys.entry(first).or_default().push(at);
+        self.on_memory.add(at, &surface.owned_rows());
+        if !surface.is_partial() {
+            self.by_key.insert(surface.key.clone(), at);
+            if let Some(&(first, _)) = surface.key.phys_ranges.first() {
+                self.by_first_phys.entry(first).or_default().push(at);
+            }
         }
     }
 
     fn forget(&mut self, at: usize, surface: &ResidentSurfaceSnapshot) {
-        self.by_key.remove(&surface.key);
+        if self.by_key.get(&surface.key) == Some(&at) {
+            self.by_key.remove(&surface.key);
+        }
         self.by_image.remove(&surface.image_id);
-        self.on_memory.remove(at, &surface.key.rows());
+        self.on_memory.remove(at, &surface.owned_rows());
         if let Some(&(first, _)) = surface.key.phys_ranges.first()
             && let Some(places) = self.by_first_phys.get_mut(&first)
         {
@@ -224,7 +263,10 @@ impl<'l, 'm> Surfaces<'l, 'm> {
     pub(super) fn get(self, key: &ResidentSurfaceKey) -> Option<&'l ResidentSurfaceSnapshot> {
         match self.mirror {
             Some(mirror) => self.list.get(*mirror.by_key.get(key)?),
-            None => self.list.iter().find(|surface| surface.key == *key),
+            None => self
+                .list
+                .iter()
+                .find(|surface| !surface.is_partial() && surface.key == *key),
         }
     }
 
@@ -245,8 +287,12 @@ impl<'l, 'm> Surfaces<'l, 'm> {
         indexed
             .filter_map(|&at| list.get(at))
             .chain(searched.into_iter().flatten().filter(move |surface| {
-                let ranges = &surface.key.phys_ranges;
-                ranges.first().is_some_and(|&(start, _)| start == first)
+                !surface.is_partial()
+                    && surface
+                        .key
+                        .phys_ranges
+                        .first()
+                        .is_some_and(|&(start, _)| start == first)
             }))
     }
 
@@ -262,7 +308,7 @@ impl<'l, 'm> Surfaces<'l, 'm> {
             None => self
                 .list
                 .iter()
-                .filter(|surface| ranges_overlap(&surface.key.rows(), ranges))
+                .filter(|surface| ranges_overlap(&surface.owned_rows(), ranges))
                 .collect(),
         }
     }
@@ -281,7 +327,9 @@ impl<'l, 'm> Surfaces<'l, 'm> {
     pub(super) fn replaced_by(self, key: &ResidentSurfaceKey) -> Vec<u64> {
         self.on(&key.rows())
             .into_iter()
-            .filter(|surface| !surface.dirty_on_gpu && surface.key != *key)
+            .filter(|surface| {
+                !surface.dirty_on_gpu && (surface.is_partial() || surface.key != *key)
+            })
             .map(|surface| surface.image_id)
             .collect()
     }
@@ -324,6 +372,7 @@ pub(super) mod tests {
                 canonical_format: vk::Format::R8G8B8A8_UNORM,
                 zeta_guest_format: None,
             },
+            owned_rows: None,
             image_id,
             base_format: vk::Format::R8G8B8A8_UNORM,
             supports_storage: true,
@@ -503,5 +552,70 @@ pub(super) mod tests {
                 .collect(),
             );
         });
+    }
+
+    #[test]
+    fn partial_surface_mirror_lookups_updates_and_unindexed_fallback() {
+        let mut mirror = SurfaceMirror::default();
+        let whole_a = surface(1, &[(0x10, 0x20)], true);
+        mirror.update(vec![whole_a.clone()], &[]);
+
+        // Trim A in place via `update_with_trims`: owned_rows shrinks to [0x20..0x30).
+        mirror.update_with_trims(Vec::new(), &[], &[(1, Arc::from([(0x20, 0x10)]))]);
+
+        let list = mirror.list();
+        let copy: SurfaceList = list.iter().cloned().collect();
+        for surfaces in [mirror.surfaces(&list), mirror.surfaces(&copy)] {
+            assert!(surfaces.get(&whole_a.key).is_none());
+            assert_eq!(surfaces.starting_at(0x10).count(), 0);
+            assert!(surfaces.on(&[(0x10, 0x10)]).is_empty());
+            let on_tail = surfaces.on(&[(0x20, 0x10)]);
+            assert_eq!(on_tail.len(), 1);
+            assert_eq!(on_tail[0].image_id, 1);
+        }
+
+        // Also verify `replace` -> `put` when `owned_rows` shrinks further on the same `image_id`.
+        let partial_a_smaller = ResidentSurfaceSnapshot {
+            owned_rows: Some(Arc::from([(0x28, 0x08)])),
+            ..whole_a.clone()
+        };
+        mirror.replace(&[partial_a_smaller].into_iter().collect());
+        assert!(
+            mirror
+                .surfaces(&mirror.list())
+                .on(&[(0x20, 0x08)])
+                .is_empty()
+        );
+        assert_eq!(mirror.surfaces(&mirror.list()).on(&[(0x28, 0x08)]).len(), 1);
+
+        // Insert a new whole surface B with the exact same key as partial A.
+        let whole_b = ResidentSurfaceSnapshot {
+            image_id: 2,
+            ..whole_a.clone()
+        };
+        mirror.update(vec![whole_b.clone()], &[]);
+        let list = mirror.list();
+        let copy: SurfaceList = list.iter().cloned().collect();
+        for surfaces in [mirror.surfaces(&list), mirror.surfaces(&copy)] {
+            assert_eq!(surfaces.get(&whole_a.key).unwrap().image_id, 2);
+            let starts: Vec<u64> = surfaces.starting_at(0x10).map(|s| s.image_id).collect();
+            assert_eq!(starts, vec![2]);
+        }
+
+        // Removing partial A must NOT remove whole B from `by_key`.
+        mirror.update(Vec::new(), &[1]);
+        assert_eq!(mirror.get(&whole_a.key).unwrap().image_id, 2);
+
+        // A clean partial surface with the same key is still `replaced_by(&key)`.
+        let clean_partial = ResidentSurfaceSnapshot {
+            owned_rows: Some(Arc::from([(0x20, 0x10)])),
+            ..surface(3, &[(0x10, 0x20)], false)
+        };
+        mirror.replace(&[clean_partial.clone()].into_iter().collect());
+        let list = mirror.list();
+        let copy: SurfaceList = list.iter().cloned().collect();
+        for surfaces in [mirror.surfaces(&list), mirror.surfaces(&copy)] {
+            assert_eq!(surfaces.replaced_by(&clean_partial.key), vec![3]);
+        }
     }
 }

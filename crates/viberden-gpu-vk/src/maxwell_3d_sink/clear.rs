@@ -430,7 +430,7 @@ impl VkMaxwell3dSink {
                 .resolve(rt.address, ByteLen::new(footprint), bus)?;
         let mut partial_phys: Vec<(u64, u64)> = Vec::new();
         for snap in self.image.mirror.surfaces(snapshots).drawn_on(&phys_ranges) {
-            let rows = snap.key.rows();
+            let rows = snap.owned_rows();
             if !ranges_cover(&phys_ranges, &rows) {
                 partial_phys.extend_from_slice(&rows);
             }
@@ -478,12 +478,11 @@ impl VkMaxwell3dSink {
         // `get_or_probe_for_access` so `arm_ro_gpu_range` never triggers a `watch` landing on bytes
         // that this full-rect fill is about to overwrite completely.
         let mut discard_ids: Vec<u64> = Vec::new();
-        let mut discard_surfaces: Vec<ResidentSurfaceKey> = Vec::new();
         for snap in self.image.mirror.surfaces(snapshots).drawn_on(&phys_ranges) {
-            if ranges_cover(&phys_ranges, &snap.key.rows()) && !discard_surfaces.contains(&snap.key)
+            if ranges_cover(&phys_ranges, &snap.owned_rows())
+                && !discard_ids.contains(&snap.image_id)
             {
                 discard_ids.push(snap.image_id);
-                discard_surfaces.push(snap.key.clone());
             }
         }
         if let Some(existing) = self.image.mirror.surfaces(snapshots).get(color_key)
@@ -491,16 +490,15 @@ impl VkMaxwell3dSink {
                 .image
                 .clear_only_surface_ids
                 .contains(&existing.image_id)
-            && !discard_surfaces.contains(&existing.key)
+            && !discard_ids.contains(&existing.image_id)
         {
             discard_ids.push(existing.image_id);
-            discard_surfaces.push(existing.key.clone());
         }
         for img_id in &discard_ids {
             bus.discard_gpu_image_producer(*img_id)?;
             self.image.clear_only_surface_ids.remove(img_id);
         }
-        if !discard_surfaces.is_empty() {
+        if !discard_ids.is_empty() {
             self.image.cached_mirror_epoch = 0;
         }
         self.data.ssbo_content_cache.sync_landed_ssbos(bus);
@@ -580,7 +578,7 @@ impl VkMaxwell3dSink {
                 data: fill_word,
                 ssbo_updates,
                 early_copies,
-                discard_surfaces,
+                discard_surfaces: discard_ids,
             })?;
         self.image.resident_write_seq = self.image.resident_write_seq.wrapping_add(1);
         if self.image.ssbo_filled_ranges.len() >= 64 {
@@ -1042,6 +1040,7 @@ impl ImageStage {
                         ResidentSurfaceSnapshot {
                             handle: None,
                             key: c.key.clone(),
+                            owned_rows: None,
                             image_id: new_id,
                             base_format: c.vk_format,
                             supports_storage,
@@ -1092,6 +1091,7 @@ impl ImageStage {
                         ResidentSurfaceSnapshot {
                             handle: None,
                             key: z.key.clone(),
+                            owned_rows: None,
                             image_id: new_id,
                             base_format,
                             supports_storage: false,

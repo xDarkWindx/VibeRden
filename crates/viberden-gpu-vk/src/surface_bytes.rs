@@ -395,6 +395,69 @@ fn without(ranges: &[(u64, u64)], taken: &[(u64, u64)]) -> Vec<(u64, u64)> {
     left
 }
 
+/// Returns the parts of `ranges` not covered by `taken`, sorted in ascending physical address
+/// order with no overlaps or zero-length spans.
+pub(crate) fn subtract_ranges(ranges: &[(u64, u64)], taken: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut sorted_ranges: Vec<(u64, u64)> = ranges
+        .iter()
+        .copied()
+        .filter(|&(_, len)| len != 0)
+        .collect();
+    if sorted_ranges.is_empty() {
+        return Vec::new();
+    }
+    normalize_phys_ranges(&mut sorted_ranges);
+    let mut sorted_taken: Vec<(u64, u64)> =
+        taken.iter().copied().filter(|&(_, len)| len != 0).collect();
+    if sorted_taken.is_empty() {
+        return sorted_ranges;
+    }
+    normalize_phys_ranges(&mut sorted_taken);
+    without(&sorted_ranges, &sorted_taken)
+}
+
+/// Intersects `pieces` with sorted, non-overlapping `owned` physical ranges, preserving each
+/// piece's byte offset within its layer and enforcing 4-byte word alignment.
+fn clip_pieces_to_ranges(
+    pieces: &[Piece],
+    owned: &[(u64, u64)],
+    total_count: &mut usize,
+) -> Option<Vec<Piece>> {
+    let mut clipped = Vec::new();
+    for &piece in pieces {
+        let p_start = piece.physical;
+        let p_end = p_start.saturating_add(piece.len);
+        for &(o_start, o_len) in owned {
+            let o_end = o_start.saturating_add(o_len);
+            if o_end <= p_start {
+                continue;
+            }
+            if o_start >= p_end {
+                break;
+            }
+            let ov_s = p_start.max(o_start);
+            let ov_e = p_end.min(o_end);
+            let len = ov_e.saturating_sub(ov_s);
+            if len != 0 {
+                if !ov_s.is_multiple_of(4) || !len.is_multiple_of(4) {
+                    return None;
+                }
+                *total_count = total_count.checked_add(1)?;
+                if *total_count > MAX_PIECES {
+                    return None;
+                }
+                let delta = ov_s.saturating_sub(p_start);
+                clipped.push(Piece {
+                    offset: piece.offset.checked_add(delta)?,
+                    physical: ov_s,
+                    len,
+                });
+            }
+        }
+    }
+    Some(clipped)
+}
+
 /// Bytes in a row of a surface that holds guest memory as it is.
 const PLAIN_ROW_BYTES: u64 = 16 << 10;
 /// Most rows of such a surface: any device has images this high.
@@ -463,12 +526,31 @@ pub(crate) struct HandOver {
 
 impl HandOver {
     /// `Err` says why the bytes have to go through guest memory.
+    #[cfg(test)]
     pub(crate) fn plan(
         target: &ResidentSurfaceKey,
         sources: &[&ResidentSurfaceKey],
     ) -> Result<Self, &'static str> {
+        let rows: Vec<Arc<[(u64, u64)]>> = sources.iter().map(|key| key.rows()).collect();
+        let pairs: Vec<(&ResidentSurfaceKey, &[(u64, u64)])> = sources
+            .iter()
+            .zip(rows.iter())
+            .map(|(&key, owned)| (key, owned.as_ref()))
+            .collect();
+        Self::plan_owned(target, &pairs)
+    }
+
+    /// Plans a GPU hand-over from `sources`, where each source owns only the physical byte ranges
+    /// paired with it (which may be a strict subset of `key.rows()` for an in-place trimmed
+    /// surface). `Err` says why the bytes have to go through guest memory.
+    pub(crate) fn plan_owned(
+        target: &ResidentSurfaceKey,
+        sources: &[(&ResidentSurfaceKey, &[(u64, u64)])],
+    ) -> Result<Self, &'static str> {
         let rows = target.rows();
-        let all_reach_the_target = sources.iter().all(|key| ranges_overlap(&key.rows(), &rows));
+        let all_reach_the_target = sources
+            .iter()
+            .all(|&(_, owned)| ranges_overlap(owned, &rows));
         if sources.is_empty() || !all_reach_the_target {
             return Err("nothing_to_take");
         }
@@ -476,8 +558,13 @@ impl HandOver {
         // is neither taken by the new surface nor left to one of plain bytes.
         let new = sorted_apart(rows.to_vec()).ok_or("a_byte_twice")?;
         // One byte has one surface that owes it.
-        let old = sorted_apart(sources.iter().flat_map(|key| key.rows().to_vec()).collect())
-            .ok_or("a_byte_of_two")?;
+        let old = sorted_apart(
+            sources
+                .iter()
+                .flat_map(|&(_, owned)| owned.iter().copied())
+                .collect(),
+        )
+        .ok_or("a_byte_of_two")?;
         let from_memory = without(&new, &old);
         let rest = without(&old, &new)
             .into_iter()
@@ -501,10 +588,21 @@ impl HandOver {
             rest,
             buffer_bytes: len,
         };
-        for key in sources {
+        for &(key, owned) in sources {
+            let owned_sorted = sorted_apart(owned.to_vec()).ok_or("a_byte_twice")?;
             let mut source = Part::new(key)?;
+            let mut clipped_count = 0usize;
             for layer in &mut source.layers {
-                if let &[only] = &*layer.pieces {
+                layer.pieces =
+                    clip_pieces_to_ranges(&layer.pieces, &owned_sorted, &mut clipped_count)
+                        .ok_or("pieces")?;
+            }
+            source.layers.retain(|layer| !layer.pieces.is_empty());
+            for layer in &mut source.layers {
+                if let &[only] = &*layer.pieces
+                    && only.offset == 0
+                    && only.len == source.bytes.len
+                {
                     layer.guest_at = Some(plan.at(only.physical));
                 }
                 plan.place(&source.bytes, layer);
@@ -718,7 +816,7 @@ impl Part {
 }
 
 /// `ranges` in the order of their addresses, `None` when two of them share a byte.
-fn sorted_apart(mut ranges: Vec<(u64, u64)>) -> Option<Vec<(u64, u64)>> {
+pub(crate) fn sorted_apart(mut ranges: Vec<(u64, u64)>) -> Option<Vec<(u64, u64)>> {
     ranges.sort_unstable();
     ranges
         .windows(2)
@@ -997,5 +1095,105 @@ mod tests {
         };
         assert!(HandOver::plan(&huge(0), &[&huge(4096)]).is_ok());
         assert!(HandOver::plan(&huge(0), &[&huge(64 << 20)]).is_err());
+    }
+
+    #[test]
+    fn plan_owned_clips_partial_source_pieces_without_touching_overwritten_bytes() {
+        // Original plain surface A occupies [0x1000, 0x3000) (8 KiB), but [0x1000, 0x2000) was
+        // overwritten by B, so A only owns [0x2000, 0x3000).
+        let surf_a = linear(0x1000, 0x100, 0x20);
+        let surf_b = linear(0x1000, 0x100, 0x10);
+        // New target reads across both B ([0x1000, 0x2000)) and the first half of A's remaining
+        // bytes ([0x2000, 0x2800)).
+        let target = linear(0x1000, 0x100, 0x18);
+        let owned_a = [(0x2000, 0x1000)];
+        let owned_b = [(0x1000, 0x1000)];
+
+        let plan = HandOver::plan_owned(&target, &[(&surf_a, &owned_a), (&surf_b, &owned_b)])
+            .expect("partial source plan should succeed");
+        assert_eq!(plan.memory, [(0x1000, 0x2000)]);
+        assert_eq!(plan.from_memory, []);
+        assert_eq!(ranges(&plan.rest), [(0x2800, 0x800)]);
+
+        // Partial source A must NOT use direct `guest_at` (which would copy the whole image over B);
+        // it must unpack through `texels` and emit only the clipped piece starting at offset 0x1000.
+        let part_a = &plan.sources[0];
+        assert_eq!(part_a.layers.len(), 1);
+        assert_eq!(part_a.layers[0].guest_at, None);
+        assert!(part_a.layers[0].texels.is_some());
+        assert_eq!(
+            part_a.layers[0].pieces,
+            [Piece {
+                offset: 0x1000,
+                physical: 0x2000,
+                len: 0x1000,
+            }]
+        );
+
+        // Whole plain source B keeps direct `guest_at` with no scratch `texels`.
+        let part_b = &plan.sources[1];
+        assert_eq!(part_b.layers.len(), 1);
+        assert_eq!(part_b.layers[0].guest_at, Some(plan.at(0x1000)));
+        assert_eq!(part_b.layers[0].texels, None);
+    }
+
+    #[test]
+    fn subtract_ranges_handles_zero_len_overlaps_and_splits() {
+        assert_eq!(subtract_ranges(&[(0x100, 0)], &[(0x100, 0x10)]), []);
+        assert_eq!(
+            subtract_ranges(&[(0x100, 0x40)], &[(0x100, 0)]),
+            [(0x100, 0x40)]
+        );
+        assert_eq!(
+            subtract_ranges(
+                &[(0x280, 0x80), (0x100, 0), (0x200, 0x80)],
+                &[(0x300, 0), (0x240, 0x40)],
+            ),
+            [(0x200, 0x40), (0x280, 0x80)]
+        );
+    }
+
+    #[test]
+    fn clip_pieces_to_ranges_enforces_alignment_bounds_and_piece_cap() {
+        let piece = [Piece {
+            offset: 0x10,
+            physical: 0x1000,
+            len: 0x40,
+        }];
+        // Zero-length owned span produces no piece; aligned overlap preserves offset delta.
+        let mut count = 0usize;
+        let clipped =
+            clip_pieces_to_ranges(&piece, &[(0x1000, 0), (0x1010, 0x20)], &mut count).unwrap();
+        assert_eq!(
+            clipped,
+            [Piece {
+                offset: 0x20,
+                physical: 0x1010,
+                len: 0x20,
+            }]
+        );
+        assert_eq!(count, 1);
+
+        // Misaligned start with aligned len -> None.
+        let mut count = 0usize;
+        assert_eq!(
+            clip_pieces_to_ranges(&piece, &[(0x1002, 4)], &mut count),
+            None
+        );
+        // Aligned start with misaligned len -> None.
+        let mut count = 0usize;
+        assert_eq!(
+            clip_pieces_to_ranges(&piece, &[(0x1004, 2)], &mut count),
+            None
+        );
+        // Exact piece cap boundary: MAX_PIECES allowed, MAX_PIECES + 1 rejected.
+        let mut at_limit = MAX_PIECES.saturating_sub(1);
+        assert!(clip_pieces_to_ranges(&piece, &[(0x1000, 0x10)], &mut at_limit).is_some());
+        assert_eq!(at_limit, MAX_PIECES);
+        let mut over_limit = MAX_PIECES;
+        assert_eq!(
+            clip_pieces_to_ranges(&piece, &[(0x1000, 0x10)], &mut over_limit),
+            None
+        );
     }
 }

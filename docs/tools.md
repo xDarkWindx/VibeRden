@@ -682,6 +682,8 @@ Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File "<caminho>\parsec_vdd_keepalive.ps1" -DurationSeconds 14400
   ```
+- **Sem acender o monitor real:** basta `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`. Pedir também
+  `ES_DISPLAY_REQUIRED` ou mexer no mouse acorda o monitor do quarto e não é preciso (conferido com o monitor em repouso).
 - **Boas práticas:** verifique na saída inicial `ParsecVDD display added: index=0` antes de disparar
   os testes Vulkan, e encerre o daemon quando finalizar a rodada de testes.
 - **Não serve para medir com VSync:** o Windows compõe essa tela a cerca de 13 Hz, embora ela diga 60. Com

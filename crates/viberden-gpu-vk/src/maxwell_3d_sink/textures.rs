@@ -116,7 +116,7 @@ impl ResidentTexLookupCtx<'_> {
         ranges: &[(u64, u64)],
     ) -> bool {
         let covered = (self.surfaces.drawn_on(ranges))
-            .any(|surface| surface.key.phys_ranges.as_ref() != ranges);
+            .any(|surface| surface.is_partial() || surface.key.phys_ranges.as_ref() != ranges);
         if covered {
             let texture = CoveredTexture {
                 address: tic.address,
@@ -1275,6 +1275,10 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                     let mut mip_image_ids = Vec::with_capacity(mips.len());
                                     let mut all_present = true;
                                     for slice in mips.iter() {
+                                        if slice.converted.is_some() {
+                                            all_present = false;
+                                            break;
+                                        }
                                         let Some(snap) = rctx.surfaces.get(&slice.surface) else {
                                             all_present = false;
                                             break;
@@ -2063,13 +2067,15 @@ fn revalidate_fast_resident(
             } => {
                 mips.len() == mip_image_ids.len()
                     && mips.iter().zip(mip_image_ids.iter()).all(|(slice, &id)| {
-                        surfaces.get(&slice.surface).is_some_and(|snap| {
-                            snap.image_id == id
-                                && snap.dirty_on_gpu
-                                && (slice.handle.is_none() || snap.handle == slice.handle)
-                        }) && !surfaces
-                            .drawn_on(&slice.surface.rows())
-                            .any(|other| other.image_id != id)
+                        slice.converted.is_none()
+                            && surfaces.get(&slice.surface).is_some_and(|snap| {
+                                snap.image_id == id
+                                    && snap.dirty_on_gpu
+                                    && (slice.handle.is_none() || snap.handle == slice.handle)
+                            })
+                            && !surfaces
+                                .drawn_on(&slice.surface.rows())
+                                .any(|other| other.image_id != id)
                     })
             }
         }
@@ -2129,6 +2135,7 @@ mod fast_resident_tests {
                 sample_count: Maxwell3dSampleCount::S1,
                 zeta_guest_format: None,
             },
+            owned_rows: None,
             image_id: id,
             base_format: vk::Format::R8G8B8A8_UNORM,
             supports_storage: true,
@@ -2240,6 +2247,21 @@ mod fast_resident_tests {
             guest_ranges: Arc::from([]),
         };
 
+        // Valid mip-chain with `slice.handle: None` revalidates through the `MipChain` check
+        // when `seen_changes` is `None`, `topology_epoch` matches, and `land_epoch` bumps.
+        let list_ok = mirror.list();
+        fr_mip.seen_changes = None;
+        assert!(revalidate_fast_resident(
+            &mut fr_mip,
+            TexTarget::Color2D,
+            5,
+            2,
+            mirror.surfaces(&list_ok),
+            &DummyBus,
+        ));
+        fr_mip.land_epoch = 1;
+        fr_mip.seen_changes = Some(mirror.changes().now());
+
         // An overlapping surface becoming dirty inside `phys_bounds` invalidates even when
         // `topology_epoch` and the cached slice's own `image_id` are unchanged.
         overlap.dirty_on_gpu = true;
@@ -2270,6 +2292,200 @@ mod fast_resident_tests {
             mirror2.surfaces(&list_replaced),
             &DummyBus,
         ));
+    }
+
+    #[test]
+    fn fast_resident_mipchain_handle_match_and_converted_slice() {
+        let mip0 = make_snap(10, 0x20_000, true);
+        let h1 = viberden_types::ImageHandle::from_raw_parts(1, 1).unwrap();
+        let h2 = viberden_types::ImageHandle::from_raw_parts(2, 1).unwrap();
+        let mut mip0_h = mip0.clone();
+        mip0_h.handle = Some(h1);
+        let mut mirror_h = SurfaceMirror::default();
+        mirror_h.update(vec![mip0_h], &[]);
+        let list_h = mirror_h.list();
+        let mut fr_h = CachedResidentTexFast {
+            target: TexTarget::Color2D,
+            topology_epoch: 1,
+            land_epoch: 1,
+            seen_changes: None,
+            phys_bounds: phys_ranges_bounds(&mip0.key.phys_ranges),
+            dirty_on_gpu: true,
+            armed_invalidation_epoch: None,
+            region_epochs: RegionEpochs::None,
+            page_stamps: Arc::from([]),
+            source: CachedResidentTexFastSource::MipChain {
+                mips: Arc::from([MipChainSlice {
+                    surface: mip0.key.clone(),
+                    handle: Some(h1),
+                    layer: 0,
+                    mip: 0,
+                    width: 16,
+                    height: 16,
+                    converted: None,
+                }]),
+                mip_image_ids: Arc::from([10]),
+                mip_levels: 1,
+                array_layers: 1,
+                cube_compatible: false,
+            },
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            view_type: vk::ImageViewType::TYPE_2D,
+            sample_grid: None,
+            normalized_coords: true,
+            guest_ranges: Arc::from([]),
+        };
+        assert!(revalidate_fast_resident(
+            &mut fr_h,
+            TexTarget::Color2D,
+            1,
+            2,
+            mirror_h.surfaces(&list_h),
+            &DummyBus,
+        ));
+        fr_h.seen_changes = None;
+        fr_h.source = CachedResidentTexFastSource::MipChain {
+            mips: Arc::from([MipChainSlice {
+                surface: mip0.key.clone(),
+                handle: Some(h2),
+                layer: 0,
+                mip: 0,
+                width: 16,
+                height: 16,
+                converted: None,
+            }]),
+            mip_image_ids: Arc::from([10]),
+            mip_levels: 1,
+            array_layers: 1,
+            cube_compatible: false,
+        };
+        assert!(!revalidate_fast_resident(
+            &mut fr_h,
+            TexTarget::Color2D,
+            1,
+            3,
+            mirror_h.surfaces(&list_h),
+            &DummyBus,
+        ));
+
+        // A converted mip-chain slice must never validate via `revalidate_fast_resident`.
+        let mut mirror3 = SurfaceMirror::default();
+        mirror3.update(vec![mip0.clone()], &[]);
+        let mut plan_key = mip0.key.clone();
+        plan_key.width = 64;
+        plan_key.layout = ResidentSurfaceLayout::Linear { pitch_bytes: 256 };
+        let plan = crate::surface_bytes::HandOver::plan(&plan_key, &[&plan_key]).unwrap();
+        let converted = Arc::new(crate::maxwell_3d::ConvertedLevel {
+            plan,
+            source_image_ids: vec![10],
+            from_memory: Arc::from([]),
+            texels: crate::maxwell_3d::LevelTexels::All,
+            turing_gob_swap: false,
+        });
+        let mut fr_conv = CachedResidentTexFast {
+            source: CachedResidentTexFastSource::MipChain {
+                mips: Arc::from([MipChainSlice {
+                    surface: mip0.key,
+                    handle: None,
+                    layer: 0,
+                    mip: 0,
+                    width: 16,
+                    height: 16,
+                    converted: Some(converted),
+                }]),
+                mip_image_ids: Arc::from([10]),
+                mip_levels: 1,
+                array_layers: 1,
+                cube_compatible: false,
+            },
+            topology_epoch: 1,
+            land_epoch: 1,
+            seen_changes: None,
+            ..fr_h
+        };
+        let list3 = mirror3.list();
+        assert!(!revalidate_fast_resident(
+            &mut fr_conv,
+            TexTarget::Color2D,
+            1,
+            2,
+            mirror3.surfaces(&list3),
+            &DummyBus,
+        ));
+    }
+
+    #[test]
+    fn is_covered_flags_partial_and_mismatched_drawn_surfaces() {
+        let mut words = [0u32; 8];
+        words[0] = 0x08
+            | (2 << 7)
+            | (2 << 10)
+            | (2 << 13)
+            | (2 << 16)
+            | (2 << 19)
+            | (3 << 22)
+            | (4 << 25)
+            | (5 << 28);
+        words[1] = 0x0002_0000;
+        words[2] = 2 << 21; // Pitch
+        words[3] = 64 >> 5;
+        words[4] = 15; // 16 px wide
+        words[5] = 15; // 16 px tall
+        let tic = TicDescriptor::decode(words).unwrap();
+        let ranges = [(0x20_000_u64, 0x1000_u64)];
+
+        let sink = crate::VkMaxwell3dSink::new(crate::VkMaxwell3dSinkConfig::default());
+        let land_handle = sink.land_handle();
+        let zero_a = AtomicU64::new(0);
+        let zero_b = AtomicU64::new(0);
+        let run_case = |snap: ResidentSurfaceSnapshot| -> (bool, usize) {
+            let mut mirror = SurfaceMirror::default();
+            mirror.update(vec![snap], &[]);
+            let list = mirror.list();
+            let mut phys_cache = PhysRangeCache::default();
+            let mut ctx = ResidentTexLookupCtx {
+                written: None,
+                surfaces: mirror.surfaces(&list),
+                topology_epoch: 0,
+                land_epoch: 0,
+                active_write_ranges: &[],
+                land_handle: &land_handle,
+                phys_range_cache: &mut phys_cache,
+                out_bindings: Vec::new(),
+                out_guest_ranges: Vec::new(),
+                as_tex_hits: &zero_a,
+                feedback_copies: &zero_b,
+                skipped_stale_resident: false,
+                any_clean_resident_hit: false,
+                converts_with_gob_swap: None,
+                completes_from_memory: false,
+                through_memory: "",
+                out_heap_candidates: Vec::new(),
+                out_heap_mip_candidates: Vec::new(),
+                out_covered: Vec::new(),
+                perf: None,
+            };
+            let covered = ctx.is_covered(7, &tic, &ranges);
+            (covered, ctx.out_covered.len())
+        };
+
+        // 1) Matching whole drawn surface -> NOT covered.
+        let whole = make_snap(1, 0x20_000, true);
+        assert_eq!(run_case(whole.clone()), (false, 0));
+
+        // 2) Mismatched-range whole drawn surface overlapping `ranges` -> covered.
+        let mut bigger = whole.clone();
+        bigger.key.phys_ranges = Arc::from([(0x20_000, 0x2000)]);
+        assert_eq!(run_case(bigger), (true, 1));
+
+        // 3) Matching-range PARTIAL drawn surface -> covered.
+        let partial = ResidentSurfaceSnapshot {
+            owned_rows: Some(Arc::from([(0x20_800, 0x800)])),
+            ..whole
+        };
+        assert_eq!(run_case(partial), (true, 1));
     }
 
     #[test]

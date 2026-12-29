@@ -1147,12 +1147,16 @@ impl VkMaxwell3dLandHandle {
         self.dirty_surfaces.overlaps_leftovers(phys_ranges)
     }
 
-    /// With `image_to_buffer=forget`, ends what the leftovers of old images on `phys_ranges` owe,
-    /// without waiting for the GPU, and tells which images those are. Guest memory keeps the bytes from
-    /// before they were drawn, and the caller has to end what the page ledger says that they owe.
-    pub fn forget_leftovers(&self, phys_ranges: &[(u64, u64)]) -> Result<Vec<u64>, GpuExecError> {
-        if !self.forgets_leftovers || !self.dirty_surfaces.overlaps_leftovers(phys_ranges) {
-            return Ok(Vec::new());
+    /// With `image_to_buffer=forget`, ends what the leftovers (and trimmed partial surfaces) on
+    /// `phys_ranges` owe, without waiting for the GPU, and tells which images were discarded or
+    /// trimmed. Guest memory keeps the bytes from before they were drawn, and the caller has to
+    /// update the page ledger accordingly.
+    pub fn forget_leftovers(
+        &self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Result<crate::maxwell_3d::ForgottenLeftovers, GpuExecError> {
+        if !self.forgets_leftovers || !self.dirty_surfaces.overlaps(phys_ranges) {
+            return Ok(crate::maxwell_3d::ForgottenLeftovers::default());
         }
         self.pending_async.flush_with_shared_tx(&self.worker_tx)?;
         let tx = self
@@ -1166,15 +1170,14 @@ impl VkMaxwell3dLandHandle {
             tx.send(WorkerMsg::ForgetLeftovers { phys_ranges, reply })
                 .is_err()
         }) {
-            return Ok(Vec::new());
+            return Ok(crate::maxwell_3d::ForgottenLeftovers::default());
         }
         let forgotten = forgotten
             .recv()
             .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
-        self.perf.forgotten_leftovers.fetch_add(
-            u64::try_from(forgotten.len()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        self.perf
+            .forgotten_leftovers
+            .fetch_add(forgotten.total_count(), Ordering::Relaxed);
         Ok(forgotten)
     }
 
@@ -1370,13 +1373,14 @@ impl VkMaxwell3dLandHandle {
             };
             let committed = commit(rb.image_id, &writes, still_current)?;
             if committed && still_current {
-                let (fresh_page_stamps, fresh_region_write_epoch) =
-                    if let Some(rearm_fn) = rearm.as_deref_mut() {
-                        let (stamps, epoch) = rearm_fn(&rb.key.phys_ranges);
-                        (Arc::from(stamps), epoch)
-                    } else {
-                        (Arc::from([]), None)
-                    };
+                let (fresh_page_stamps, fresh_region_write_epoch) = if rb.owned_rows.is_none()
+                    && let Some(rearm_fn) = rearm.as_deref_mut()
+                {
+                    let (stamps, epoch) = rearm_fn(&rb.key.phys_ranges);
+                    (Arc::from(stamps), epoch)
+                } else {
+                    (Arc::from([]), None)
+                };
                 let (clean_tx, clean_rx) = mpsc::sync_channel(1);
                 if tx
                     .send(WorkerMsg::MarkSurfaceClean {

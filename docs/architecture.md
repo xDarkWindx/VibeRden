@@ -641,7 +641,9 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
 1. **Espera só para jusante.** `Front` espera `Dados` ou `Imagens`; `Dados` espera `Imagens`;
    `Imagens` espera o `VulkanWorker`. Nunca o contrário, senão há ciclo. Toda espera nomeia a posição
    (`data_seq` ou `images_seq`, ambos em `op_seq`) e publica antes o lote parcial, como já faz
-   `QueuedBackOpSink`.
+   `QueuedBackOpSink`. Isso vale também para quem espera **por dentro de uma escrita**: o pouso pedido
+   pela thread de `Dados` no meio de um lote (`attach_land_handle`) envia o que ela ainda segura
+   (`send_unsent_image_ops`), ou os dois estágios dormem para sempre, um pela operação e o outro pelo lote.
 2. **`Dados` lê ou escreve (`InlineCbufBatch`, `I2mUpload`) memória que uma imagem em voo escreve:**
    se a faixa cruza `ImageWritesInFlight`, espera `images_seq` chegar ao `op_seq` do escritor e só
    então consulta `DirtySurfaceIndex` e pousa antes de ler ou escrever (evitando que o pouso de uma
@@ -650,7 +652,10 @@ Dividir por draw também não serve: são `~9 µs` por draw sobre caches compart
    `ImageWritesInFlight`, `Dados` invalida os acertos de cache daquelas páginas em `CbufReadCache`,
    `SsboContentCache`, `GeomBufferCache` e `ShaderBytecodeCache` (só quando a faixa é nova na
    tabela, evitando invalidar a cada draw repetido no mesmo alvo), impedindo que um acerto devolva
-   bytes velhos antes de `Imagens` marcar a página como produtora.
+   bytes velhos antes de `Imagens` marcar a página como produtora. **Exceção exata:** a condição de desenho
+   (`BackOp::RenderCondition`) não espera por uma liberação de 16 bytes em voo, porque quem a emitiu já
+   sabe o valor (`note_known`). O valor só serve se essa liberação for a última escrita da faixa, entre
+   imagens e shaders (`VkMaxwell3dLandHandle::known_value`).
 3. **`Dados` está adiantado, então uma escrita dele não pode mudar o que `Imagens` ainda vai ler.**
    - **Dono e estrutura do diário de desfazimento:** um único `UndoJournal` limitado
      (`Arc<Mutex<UndoJournal>>`) é compartilhado entre `Dados`, `Imagens`, falhas de página da CPU e
@@ -1172,6 +1177,11 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
      um dono libera a metade da página que outro dono escreveu e ainda não pousou;
   5. transições de proteção são agrupadas por faixa contígua e puladas quando o estado não muda
      (evidência: `b2db1cfa`, `NtProtectVirtualMemory` em 4,0% da thread de GPU no Ocarina).
+  6. **a página que perde o último produtor fica fechada** (`left_closed`) e só abre quando a CPU a
+     quer: quase tudo que a GPU deixa ali é reescrito por ela antes de a CPU olhar, e cada troca é
+     uma chamada ao sistema com a trava na mão. Os bytes já estão na RAM: a leitura ou escrita que
+     falha só abre a página, sem esperar a GPU. O log conta as deixadas fechadas (`left_closed`) e as
+     abertas pela CPU (`opened_by_reads`).
 - **Dois mapeamentos da RAM do guest:** a visão fastmem leva as proteções; a visão de serviço do
   emulador é sempre leitura/escrita e **só é usada através dos dois pontos únicos abaixo**.
 - **Ponto único de leitura e ponto único de escrita fora do fastmem.** Toda leitura do emulador
@@ -1470,6 +1480,10 @@ jogos abaixo de 10 FPS.
     (`maxwell_3d_sink/hand_over.rs`): marcar as novas, ler da RAM o que elas não recebem das antigas, mandar o
     trabalho e só então liberar as antigas. Assim uma escrita da CPU no meio ou já está na RAM lida ou espera, e um
     erro deixa tudo com as antigas.
+  - *Imagem nova coberta inteira pelo que a cria* (limpeza ou cópia total): nada é copiado. Cada antiga fica onde está e
+    perde só as linhas que a nova cobriu (`owned_rows`, `try_trim_in_place`); a que perde todas sai. Marcar a nova e
+    cortar as antigas é uma chamada só, com a trava na mão uma vez. Uma imagem cortada (`is_partial`) não serve mais como
+    alvo nem como textura inteira: só responde pelas linhas que ainda tem. O resumo conta os cortes (`in_place_trims`).
   - *Textura lida:* recebe uma cópia convertida (`ConvertedLevel`), e a dona continua a mesma.
 - **Contadores do resumo.** `[Stop] image_landings:` diz quem pediu os bytes, que imagens estavam lá e, entre
   parênteses, por que não deu para ficar na placa;

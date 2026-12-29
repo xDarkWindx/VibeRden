@@ -174,6 +174,9 @@ pub(crate) struct ResidentTexBinding {
 pub(crate) struct ResidentSurfaceSnapshot {
     pub(crate) handle: Option<ImageHandle>,
     pub(crate) key: ResidentSurfaceKey,
+    /// When `Some`, this surface was trimmed in place and owns only these sorted, non-overlapping
+    /// physical byte ranges (a strict subset of `key.rows()`).
+    pub(crate) owned_rows: Option<Arc<[(u64, u64)]>>,
     pub(crate) image_id: u64,
     pub(crate) base_format: vk::Format,
     pub(crate) supports_storage: bool,
@@ -182,6 +185,24 @@ pub(crate) struct ResidentSurfaceSnapshot {
     pub(crate) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     pub(crate) footprint_bytes: usize,
     pub(crate) last_used_seq: u64,
+}
+
+impl ResidentSurfaceSnapshot {
+    /// Whether this snapshot represents a partially overwritten surface detached from `by_key`.
+    #[must_use]
+    pub(crate) const fn is_partial(&self) -> bool {
+        self.owned_rows.is_some()
+    }
+
+    /// Physical byte ranges currently owned by this surface (`owned_rows` if trimmed, else
+    /// `key.rows()`).
+    #[must_use]
+    pub(crate) fn owned_rows(&self) -> Arc<[(u64, u64)]> {
+        match &self.owned_rows {
+            Some(rows) => Arc::clone(rows),
+            None => self.key.rows(),
+        }
+    }
 }
 
 pub(crate) type SurfaceList = SharedList<ResidentSurfaceSnapshot>;
@@ -394,6 +415,8 @@ impl ResidentDrawOutput {
 /// Readback payload for a dirty resident surface being landed to guest RAM.
 pub(crate) struct DirtySurfaceReadback {
     pub(crate) key: ResidentSurfaceKey,
+    /// When `Some`, only these owned physical byte ranges should be written back to guest RAM.
+    pub(crate) owned_rows: Option<Arc<[(u64, u64)]>>,
     pub(crate) image_id: u64,
     pub(crate) producer_gen: u64,
     pub(crate) packing_meta: ResidentSurfacePackingMeta,

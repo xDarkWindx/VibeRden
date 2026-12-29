@@ -585,6 +585,8 @@ pub struct PageSnapshot {
     pub query_producer: ProducerSlotSnapshot,
     /// Guest RAM has the bytes of the producers too, until one of them writes again.
     pub producers_in_ram: bool,
+    /// The last producer has gone, and the page stays closed until the CPU wants it.
+    pub left_closed: bool,
 }
 
 impl PageSnapshot {
@@ -613,6 +615,8 @@ impl PageSnapshot {
     pub const fn cpu_access(&self) -> HostPageAccess {
         if self.producers_in_ram && matches!(self.protection_state, PageProtectionState::Producer) {
             HostPageAccess::ReadOnly
+        } else if self.left_closed {
+            HostPageAccess::NoAccess
         } else {
             self.protection_state.required_host_access()
         }
@@ -762,6 +766,8 @@ pub struct PageLedgerCounters {
     pub recovery_producer_discards: u64,
     /// Cumulative unlanded GPU producer bytes discarded in recovery.
     pub recovery_discarded_bytes: u64,
+    /// Pages that stayed closed when their last producer went.
+    pub pages_left_closed: u64,
 }
 
 /// Structured error returned by [`PageLedger`] operations.
@@ -962,6 +968,7 @@ struct PageRecord {
     image_producer: ProducerSlotSnapshot,
     query_producer: ProducerSlotSnapshot,
     producers_in_ram: bool,
+    left_closed: bool,
     volatile_write_streak: u32,
     volatile_clean_streak: u32,
     last_written_frame: Option<FrameId>,
@@ -983,6 +990,7 @@ impl Default for PageRecord {
             image_producer: ProducerSlotSnapshot::default(),
             query_producer: ProducerSlotSnapshot::default(),
             producers_in_ram: false,
+            left_closed: false,
             volatile_write_streak: 0,
             volatile_clean_streak: 0,
             last_written_frame: None,
@@ -1005,6 +1013,7 @@ impl PageRecord {
             image_producer: self.image_producer,
             query_producer: self.query_producer,
             producers_in_ram: self.producers_in_ram,
+            left_closed: self.left_closed,
         }
     }
 
@@ -1033,6 +1042,7 @@ impl PageRecord {
             stamp |= PAGE_STAMP_GPU_DIRTY_BIT;
         }
         if is_gpu_dirty
+            || self.left_closed
             || matches!(
                 self.protection_state,
                 PageProtectionState::Armed | PageProtectionState::Volatile
@@ -1062,6 +1072,11 @@ impl PageRecord {
         self.volatile_write_streak = 0;
         self.volatile_clean_streak = 0;
         self.last_written_frame = None;
+    }
+
+    /// Whether the page, whose producers go now, was closed to the CPU by them.
+    const fn is_closed_by_producer(self) -> bool {
+        self.protection_state.is_producer_or_landing() && !self.producers_in_ram
     }
 
     const fn settled_non_producer_state(self) -> PageProtectionState {
@@ -1164,9 +1179,6 @@ pub struct PageLedger {
     /// Region indices whose `region_armed_invalidation_epochs` entry advanced since the last
     /// [`Self::drain_dirty_armed_regions`] mirror sync.
     dirty_armed_regions: Vec<usize>,
-    /// Extents whose pages are already `Producer` + `NoAccess` + `DeviceDirty` with
-    /// `producers_in_ram == false` and `owner` registered in `page_producers` (O(1) re-mark skip).
-    owner_dirty_fast: BTreeMap<ProducerOwner, Vec<(GuestPAddr, ByteLen)>>,
     /// Monotonic high-water mark of every `ProducerExtent::write_pos` inserted into `producer_extents`.
     max_producer_write_pos: WritePos,
     /// Monotonic high-water mark of every `WritePos` inserted into `landed_work_seq`.
@@ -1244,7 +1256,6 @@ impl PageLedger {
             armed_invalidation_epoch: 0,
             region_armed_invalidation_epochs: vec![0u64; region_count].into_boxed_slice(),
             dirty_armed_regions: Vec::new(),
-            owner_dirty_fast: BTreeMap::new(),
             max_producer_write_pos: WritePos::ZERO,
             max_landed_write_pos: WritePos::ZERO,
         })
@@ -1544,46 +1555,14 @@ impl PageLedger {
         Ok(max_epoch)
     }
 
-    /// Refreshes a cold [`PageSnapshot`]'s producer slot maxima from [`Self::producer_extents`]
-    /// so O(1) extent-only re-marks in `mark_gpu_producer_batch_only` remain 100% exact on faults.
-    fn refresh_snapshot_from_extents(&self, page: PageIndex, snap: &mut PageSnapshot) {
-        if !snap.has_any_producer() {
-            return;
-        }
-        let (page_start, page_end) = page_byte_bounds(page);
-        for &owner in self.page_producers.of(page) {
-            let Some(extents) = self.producer_extents.get(&owner) else {
-                continue;
-            };
-            let slot = match owner.domain() {
-                ProducerDomain::BufferProducer => &mut snap.buffer_producer,
-                ProducerDomain::ImageProducer => &mut snap.image_producer,
-                ProducerDomain::QueryProducer => &mut snap.query_producer,
-            };
-            for ext in extents {
-                if ext.paddr.get() < page_end && ext.end_paddr() > page_start {
-                    slot.arm_gen = slot.arm_gen.max(ext.arm_gen);
-                    slot.latest_work_seq = WorkSeq::new(
-                        slot.latest_work_seq.get().max(ext.write_pos.work_seq.get()),
-                    );
-                    slot.latest_fence_seq = GpuFenceSeq::new(
-                        slot.latest_fence_seq.get().max(ext.fence_seq.get()),
-                    );
-                }
-            }
-        }
-    }
-
     /// Returns a read-only snapshot of `page` without allocating an untouched chunk.
     pub fn page_snapshot(&self, page: PageIndex) -> Result<PageSnapshot, PageLedgerError> {
         self.validate_page(page)?;
-        let mut snap = self
+        Ok(self
             .read_record_ref(page)
             .copied()
             .unwrap_or_default()
-            .to_snapshot();
-        self.refresh_snapshot_from_extents(page, &mut snap);
-        Ok(snap)
+            .to_snapshot())
     }
 
     /// Returns `true` iff every `(page, expected_epoch)` in `stamps` is in bounds, still holds
@@ -1751,9 +1730,7 @@ impl PageLedger {
                             let hit_page = PageIndex::new(
                                 page.saturating_add(u64::try_from(offset).unwrap_or(0)),
                             );
-                            let mut snap = rec.to_snapshot();
-                            self.refresh_snapshot_from_extents(hit_page, &mut snap);
-                            return Ok(Some((hit_page, snap)));
+                            return Ok(Some((hit_page, rec.to_snapshot())));
                         }
                     }
                 }
@@ -2462,7 +2439,6 @@ impl PageLedger {
         let Some(extents) = self.producer_extents.get_mut(&owner) else {
             return Ok(false);
         };
-        let _ = self.owner_dirty_fast.remove(&owner);
         let Some(covering) = extents_on(extents, page_start, page_end)
             .iter()
             .find(|ext| ext.paddr.get() <= page_start && ext.end_paddr() >= page_end)
@@ -2685,21 +2661,6 @@ impl PageLedger {
                 .range(start_page..end_page)
                 .next()
                 .is_none();
-        if self.host_page_size.get() == GUEST_PAGE_SIZE
-            && range_no_landings
-            && self
-                .owner_dirty_fast
-                .get(&owner)
-                .is_some_and(|ranges| ranges.contains(&(paddr, len)))
-        {
-            let skipped = end_page.get().saturating_sub(start_page.get());
-            self.counters.noop_protection_skips =
-                self.counters.noop_protection_skips.saturating_add(skipped);
-            return Ok(ProtectionBatch {
-                transitions: Vec::new(),
-                skipped_noop_host_pages: skipped,
-            });
-        }
         let mut slots = None;
         let mut any_prot_change = self.host_page_size.get() != GUEST_PAGE_SIZE;
         let domain = owner.domain();
@@ -2745,6 +2706,7 @@ impl PageLedger {
                             ProducerDomain::QueryProducer => rec.query_producer = fast_slot,
                         }
                         rec.producers_in_ram = false;
+                        rec.left_closed = false;
                         rec.protection_state = PageProtectionState::Producer;
                         rec.visibility = VisibilityState::DeviceDirty;
                         if !was_producer {
@@ -2757,24 +2719,36 @@ impl PageLedger {
                             armed_to_bump.push(PageIndex::new(cur_idx.saturating_add(rel as u64)));
                         }
                     } else if rec.protection_state == PageProtectionState::Producer {
-                        if rec.host_access != HostPageAccess::NoAccess {
-                            any_prot_change = true;
-                        }
-                        rec.reset_volatile_streaks();
                         let slot = match domain {
                             ProducerDomain::BufferProducer => &mut rec.buffer_producer,
                             ProducerDomain::ImageProducer => &mut rec.image_producer,
                             ProducerDomain::QueryProducer => &mut rec.query_producer,
                         };
-                        if added_new {
+                        let can_fast_update = if added_new {
                             slot.active_count = slot.active_count.saturating_add(1);
+                            true
+                        } else {
+                            slot.active_count > 0
+                                && fast_slot.arm_gen >= slot.arm_gen
+                                && fast_slot.latest_work_seq >= slot.latest_work_seq
+                                && fast_slot.latest_fence_seq >= slot.latest_fence_seq
+                        };
+                        if can_fast_update {
+                            if rec.host_access != HostPageAccess::NoAccess {
+                                any_prot_change = true;
+                            }
+                            slot.arm_gen = slot.arm_gen.max(fast_slot.arm_gen);
+                            slot.latest_work_seq =
+                                slot.latest_work_seq.max(fast_slot.latest_work_seq);
+                            slot.latest_fence_seq =
+                                slot.latest_fence_seq.max(fast_slot.latest_fence_seq);
+                            rec.reset_volatile_streaks();
+                            rec.producers_in_ram = false;
+                            rec.left_closed = false;
+                            rec.visibility = VisibilityState::DeviceDirty;
+                        } else {
+                            fallback_pages.push(PageIndex::new(cur_idx.saturating_add(rel as u64)));
                         }
-                        slot.arm_gen = slot.arm_gen.max(fast_slot.arm_gen);
-                        slot.latest_work_seq = slot.latest_work_seq.max(fast_slot.latest_work_seq);
-                        slot.latest_fence_seq =
-                            slot.latest_fence_seq.max(fast_slot.latest_fence_seq);
-                        rec.producers_in_ram = false;
-                        rec.visibility = VisibilityState::DeviceDirty;
                     } else {
                         fallback_pages.push(PageIndex::new(cur_idx.saturating_add(rel as u64)));
                     }
@@ -2816,13 +2790,6 @@ impl PageLedger {
                 }
             }
             cur_idx = cur_idx.saturating_add(n as u64);
-        }
-
-        if self.host_page_size.get() == GUEST_PAGE_SIZE && range_no_landings {
-            let entry = self.owner_dirty_fast.entry(owner).or_default();
-            if !entry.contains(&(paddr, len)) {
-                entry.push((paddr, len));
-            }
         }
 
         if !any_prot_change {
@@ -2938,7 +2905,6 @@ impl PageLedger {
             }
         }
 
-        self.owner_dirty_fast.clear();
         for &page in pages {
             let landings = self.page_landings.entry(page).or_default();
             let merged = landings.get(&owner).map_or(fence_seq, |prev| {
@@ -3074,7 +3040,6 @@ impl PageLedger {
             });
         }
 
-        let _ = self.owner_dirty_fast.remove(&token.owner);
         let owner_still_on_page = if let Some(extents) = self.producer_extents.get_mut(&token.owner)
         {
             for &(cut_start, cut_end) in &clipped {
@@ -3182,7 +3147,6 @@ impl PageLedger {
             });
         }
 
-        let _ = self.owner_dirty_fast.remove(&owner);
         let owner_removed = if let Some(extents) = self.producer_extents.get_mut(&owner) {
             subtract_extent_range(extents, cut_start, cut_end, |ext| {
                 extent_disarmable_by_token(
@@ -3297,7 +3261,6 @@ impl PageLedger {
         owner: ProducerOwner,
         reason: ProducerDiscardReason,
     ) -> ProducerDiscardOutcome {
-        let _ = self.owner_dirty_fast.remove(&owner);
         let Some(extents) = self.producer_extents.remove(&owner) else {
             return ProducerDiscardOutcome::default();
         };
@@ -3422,6 +3385,7 @@ impl PageLedger {
                     let has_beside = !self.stamped_beside_producer.is_empty();
                     if let Some(rec_slice) = self.ensure_chunk_slice_mut(cur_idx, n) {
                         let mut any_mirror_dirty = false;
+                        let mut left_closed_count = 0_u64;
                         volatile_to_remove.clear();
                         armed_to_bump.clear();
                         empty_beside_pages.clear();
@@ -3429,17 +3393,23 @@ impl PageLedger {
                         for (rel, (rec, &rem)) in rec_slice.iter_mut().zip(out_slice.iter()).enumerate() {
                             match rem {
                                 RemoveOutcome::Empty => {
-                                    any_prot_change = true;
                                     any_mirror_dirty = true;
                                     let was_armed =
                                         rec.protection_state == PageProtectionState::Armed;
                                     let was_volatile =
                                         rec.protection_state == PageProtectionState::Volatile;
+                                    let was_closed = rec.is_closed_by_producer();
+                                    rec.left_closed |= was_closed;
+                                    left_closed_count =
+                                        left_closed_count.saturating_add(u64::from(was_closed));
                                     rec.buffer_producer = ProducerSlotSnapshot::default();
                                     rec.image_producer = ProducerSlotSnapshot::default();
                                     rec.query_producer = ProducerSlotSnapshot::default();
                                     rec.visibility = VisibilityState::GuestAuthoritative;
                                     rec.protection_state = rec.settled_non_producer_state();
+                                    if rec.host_access != rec.cpu_access() {
+                                        any_prot_change = true;
+                                    }
                                     if has_beside {
                                         empty_beside_pages.push(PageIndex::new(
                                             cur_idx.saturating_add(rel as u64),
@@ -3482,6 +3452,7 @@ impl PageLedger {
                                                 }
                                             }
                                             rec.producers_in_ram = false;
+                                            rec.left_closed = false;
                                             rec.visibility = VisibilityState::DeviceDirty;
                                         } else {
                                             let was_producer = rec.protection_state
@@ -3508,6 +3479,7 @@ impl PageLedger {
                                                 }
                                             }
                                             rec.producers_in_ram = false;
+                                            rec.left_closed = false;
                                             rec.protection_state = PageProtectionState::Producer;
                                             rec.visibility = VisibilityState::DeviceDirty;
                                             if !was_producer {
@@ -3537,6 +3509,10 @@ impl PageLedger {
                                 }
                             }
                         }
+                        self.counters.pages_left_closed = self
+                            .counters
+                            .pages_left_closed
+                            .saturating_add(left_closed_count);
                         if any_mirror_dirty {
                             self.mark_stamp_mirror_dirty_range(
                                 cur_idx,
@@ -3629,6 +3605,75 @@ impl PageLedger {
                 skipped_noop_host_pages: total_pages,
             }
         };
+        ProducerDiscardOutcome {
+            discarded_bytes: ByteLen::new(discarded_bytes),
+            protection_batch,
+        }
+    }
+
+    /// Subtracts `cut_ranges` from `owner`'s live unlanded GPU producer extents without disturbing
+    /// `owner`'s remaining extents (`write_pos`, `fence_seq`, `arm_gen`).
+    ///
+    /// `owner` is removed from `page_producers` only on guest 4 KiB pages where no remaining
+    /// extent of `owner` intersects the page; boundary pages where `owner` still holds bytes stay
+    /// intact. When all extents of `owner` are trimmed away, `owner` is removed cleanly.
+    pub fn trim_producer_owner_ranges(
+        &mut self,
+        owner: ProducerOwner,
+        cut_ranges: &[(GuestPAddr, ByteLen)],
+    ) -> ProducerDiscardOutcome {
+        let mut cuts: Vec<(u64, u64)> = Vec::with_capacity(cut_ranges.len());
+        for &(paddr, len) in cut_ranges {
+            if len.is_zero() {
+                continue;
+            }
+            let start = paddr.get();
+            cuts.push((start, start.saturating_add(len.get())));
+        }
+        if cuts.is_empty() {
+            return ProducerDiscardOutcome::default();
+        }
+        merge_u64_intervals(&mut cuts);
+
+        let Some(extents) = self.producer_extents.remove(&owner) else {
+            return ProducerDiscardOutcome::default();
+        };
+
+        let (updated, removed_page_intervals, discarded_bytes) =
+            trim_extents_by_cuts(extents, &cuts);
+        if discarded_bytes == 0 {
+            if !updated.is_empty() {
+                self.producer_extents.insert(owner, updated);
+            }
+            return ProducerDiscardOutcome::default();
+        }
+        if !updated.is_empty() {
+            self.producer_extents.insert(owner, updated);
+        }
+
+        if removed_page_intervals.is_empty() {
+            return ProducerDiscardOutcome {
+                discarded_bytes: ByteLen::new(discarded_bytes),
+                protection_batch: ProtectionBatch::default(),
+            };
+        }
+
+        let mut slots = None;
+        for &(start, end) in &removed_page_intervals {
+            for idx in start..end {
+                let page = PageIndex::new(idx);
+                let _ = self.page_producers.remove_with_remaining(page, owner);
+                let _ = self.clear_page_landing_for_owner(page, owner, None);
+                self.sync_page_after(page, &mut slots);
+            }
+        }
+
+        let page_ranges: Vec<(PageIndex, PageIndex)> = removed_page_intervals
+            .iter()
+            .map(|&(s, e)| (PageIndex::new(s), PageIndex::new(e)))
+            .collect();
+        let protection_batch = self.recompute_host_page_ranges(&page_ranges);
+
         ProducerDiscardOutcome {
             discarded_bytes: ByteLen::new(discarded_bytes),
             protection_batch,
@@ -3983,7 +4028,6 @@ impl PageLedger {
                 superseded_tokens = superseded_tokens.saturating_add(1);
                 continue;
             }
-            let _ = self.owner_dirty_fast.remove(&owner);
             if let Some(extents) = self.producer_extents.get_mut(&owner) {
                 for &(cut_start, cut_end) in slices {
                     subtract_extent_range(extents, cut_start, cut_end, |ext| {
@@ -4066,11 +4110,43 @@ impl PageLedger {
         page: PageIndex,
     ) -> Result<ProtectionBatch, PageLedgerError> {
         self.validate_page(page)?;
-        self.owner_dirty_fast.clear();
         if let Some(rec) = self.ensure_record_mut(page) {
             rec.producers_in_ram = rec.protection_state == PageProtectionState::Producer;
         }
         Ok(self.recompute_host_pages_slice(&[page]))
+    }
+
+    /// The CPU wants the pages of `[start_page, end_page)`: opens those that a producer left closed,
+    /// with their neighbours in the same host page, and tells which those are. Whoever asks gives
+    /// them their new protection, all of them: nobody hears of them again.
+    pub fn open_left_closed(
+        &mut self,
+        start_page: PageIndex,
+        end_page: PageIndex,
+    ) -> Vec<PageIndex> {
+        let per_host_page = self.host_page_size.guest_pages_per_host_page().max(1);
+        let start =
+            (self.host_page_size.host_page_of(start_page).get()).saturating_mul(per_host_page);
+        let end = end_page
+            .get()
+            .next_multiple_of(per_host_page)
+            .min(self.total_guest_pages);
+        let mut opened = Vec::new();
+        for page in (start..end).map(PageIndex::new) {
+            if self
+                .read_record_ref(page)
+                .is_some_and(|rec| rec.left_closed)
+                && let Some(rec) = self.ensure_record_mut(page)
+            {
+                rec.left_closed = false;
+                opened.push(page);
+                self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
+            }
+        }
+        if !opened.is_empty() {
+            let _ = self.recompute_host_page_range(start_page, end_page);
+        }
+        opened
     }
 
     /// Returns `true` if any GPU producer owner other than `owner` holds an active extent
@@ -4762,6 +4838,7 @@ impl PageLedger {
                 ProducerDomain::QueryProducer => rec.query_producer = slot,
             }
             rec.producers_in_ram = false;
+            rec.left_closed = false;
             rec.protection_state = PageProtectionState::Producer;
             rec.visibility = VisibilityState::DeviceDirty;
             if was_armed {
@@ -4854,9 +4931,12 @@ impl PageLedger {
         self.remove_stamped_beside(page);
         let mut invalidated_armed = false;
         let mut left_volatile = false;
+        let mut left_closed = false;
         if let Some(rec) = self.ensure_record_mut(page) {
             let was_armed = rec.protection_state == PageProtectionState::Armed;
             let was_volatile = rec.protection_state == PageProtectionState::Volatile;
+            left_closed = rec.is_closed_by_producer();
+            rec.left_closed |= left_closed;
             rec.buffer_producer = ProducerSlotSnapshot::default();
             rec.image_producer = ProducerSlotSnapshot::default();
             rec.query_producer = ProducerSlotSnapshot::default();
@@ -4869,6 +4949,8 @@ impl PageLedger {
                 left_volatile = true;
             }
         }
+        self.counters.pages_left_closed =
+            (self.counters.pages_left_closed).saturating_add(u64::from(left_closed));
         if left_volatile {
             let _ = self.volatile_pages.remove(&page);
         }
@@ -5008,6 +5090,7 @@ impl PageLedger {
         let mut clear_landings = false;
         let mut invalidated_armed = false;
         let mut left_volatile = false;
+        let mut left_closed = false;
         let mut stayed_noaccess = false;
         if let Some(rec) = self.ensure_record_mut(page) {
             if reset_volatile {
@@ -5016,11 +5099,13 @@ impl PageLedger {
             let was_armed = rec.protection_state == PageProtectionState::Armed;
             let was_volatile = rec.protection_state == PageProtectionState::Volatile;
             let was_noaccess = rec.host_access == HostPageAccess::NoAccess;
+            let was_closed = rec.is_closed_by_producer();
             rec.buffer_producer = buf;
             rec.image_producer = img;
             rec.query_producer = qry;
             rec.producers_in_ram = false;
             if rec.has_any_producer() {
+                rec.left_closed = false;
                 stayed_noaccess = was_noaccess;
                 if let Some(fence_seq) = landing_fence {
                     rec.protection_state = PageProtectionState::Landing(fence_seq);
@@ -5031,6 +5116,8 @@ impl PageLedger {
                 }
             } else {
                 clear_landings = true;
+                left_closed = was_closed;
+                rec.left_closed |= was_closed;
                 rec.visibility = VisibilityState::GuestAuthoritative;
                 rec.protection_state = rec.settled_non_producer_state();
             }
@@ -5041,6 +5128,8 @@ impl PageLedger {
                 left_volatile = true;
             }
         }
+        self.counters.pages_left_closed =
+            (self.counters.pages_left_closed).saturating_add(u64::from(left_closed));
         if left_volatile {
             let _ = self.volatile_pages.remove(&page);
         }
@@ -5144,6 +5233,101 @@ fn subtract_extent_range(
         }
     }
     *extents = updated;
+}
+
+/// Subtracts sorted, disjoint `cuts` from sorted, disjoint `extents` in O(E + C), returning the
+/// remaining extents, the coalesced guest 4 KiB page intervals where the owner no longer holds any
+/// byte, and the total discarded byte count.
+fn trim_extents_by_cuts(
+    extents: Vec<ProducerExtent>,
+    cuts: &[(u64, u64)],
+) -> (Vec<ProducerExtent>, Vec<(u64, u64)>, u64) {
+    let mut updated: Vec<ProducerExtent> = Vec::with_capacity(extents.len());
+    let mut candidate_pages: Vec<(u64, u64)> = Vec::new();
+    let mut discarded_bytes = 0_u64;
+    let mut ci = 0usize;
+
+    for ext in extents {
+        let ext_start = ext.paddr.get();
+        let ext_end = ext.end_paddr();
+        while let Some(&(_, ce)) = cuts.get(ci) {
+            if ce <= ext_start {
+                ci = ci.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let mut cur = ext_start;
+        while let Some(&(cs, ce)) = cuts.get(ci) {
+            if cs >= ext_end {
+                break;
+            }
+            if cur < cs {
+                updated.push(ProducerExtent {
+                    paddr: GuestPAddr::new(cur),
+                    len: ByteLen::new(cs.saturating_sub(cur)),
+                    ..ext
+                });
+            }
+            let ov_start = cur.max(cs);
+            let ov_end = ext_end.min(ce);
+            let cut_len = ov_end.saturating_sub(ov_start);
+            if cut_len != 0 {
+                discarded_bytes = discarded_bytes.saturating_add(cut_len);
+                let p_start = PageIndex::from_paddr(GuestPAddr::new(ov_start)).get();
+                let p_end = ov_end.div_ceil(GUEST_PAGE_SIZE);
+                candidate_pages.push((p_start, p_end));
+            }
+            cur = ov_end;
+            if ce <= ext_end {
+                ci = ci.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if cur < ext_end {
+            updated.push(ProducerExtent {
+                paddr: GuestPAddr::new(cur),
+                len: ByteLen::new(ext_end.saturating_sub(cur)),
+                ..ext
+            });
+        }
+    }
+
+    if discarded_bytes == 0 {
+        return (updated, Vec::new(), 0);
+    }
+
+    merge_u64_intervals(&mut candidate_pages);
+    let mut removed_page_intervals: Vec<(u64, u64)> = Vec::with_capacity(candidate_pages.len());
+    let mut rem_idx = 0usize;
+    for &(start, end) in &candidate_pages {
+        for idx in start..end {
+            let p_start = idx.saturating_mul(GUEST_PAGE_SIZE);
+            let p_end = p_start.saturating_add(GUEST_PAGE_SIZE);
+            while let Some(rem_ext) = updated.get(rem_idx) {
+                if rem_ext.end_paddr() <= p_start {
+                    rem_idx = rem_idx.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            let still_has_extent = updated
+                .get(rem_idx)
+                .is_some_and(|rem_ext| rem_ext.paddr.get() < p_end);
+            if still_has_extent {
+                continue;
+            }
+            if let Some(last) = removed_page_intervals.last_mut()
+                && last.1 == idx
+            {
+                last.1 = idx.saturating_add(1);
+            } else {
+                removed_page_intervals.push((idx, idx.saturating_add(1)));
+            }
+        }
+    }
+    (updated, removed_page_intervals, discarded_bytes)
 }
 
 /// The watch that keeps a stamped page trapped after nothing else watches it.
@@ -5321,6 +5505,20 @@ fn normalize_page_ranges(mut ranges: Vec<(PageIndex, PageIndex)>) -> Vec<(PageIn
         }
     }
     merged
+}
+
+#[cfg(test)]
+impl PageLedger {
+    /// Checks that the last producer of `page` left it closed, and that the CPU finds it as `access`.
+    pub(crate) fn assert_opens_as(&mut self, page: PageIndex, access: HostPageAccess) {
+        let host_page = HostPageIndex::new(page.get());
+        assert!(self.page_snapshot(page).unwrap().left_closed);
+        assert_eq!(self.host_page_access(host_page), HostPageAccess::NoAccess);
+        let next = PageIndex::new(page.get().saturating_add(1));
+        assert!(self.open_left_closed(page, next).contains(&page));
+        assert_eq!(self.host_page_access(host_page), access);
+        assert!(!self.page_snapshot(page).unwrap().left_closed);
+    }
 }
 
 #[cfg(test)]
@@ -6063,6 +6261,74 @@ mod tests {
     }
 
     #[test]
+    fn the_cpu_opens_all_that_was_left_closed_in_its_host_page_and_no_more() {
+        let host_size = HostPageSize::new(0x4000).unwrap();
+        let mut ledger = PageLedger::new(12, host_size, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(0);
+        let mark = |ledger: &mut PageLedger, seq| {
+            let (all, work, fence) = (
+                ByteLen::new(12 * PAGE),
+                WorkSeq::new(seq),
+                GpuFenceSeq::new(seq),
+            );
+            let _ = ledger
+                .mark_gpu_producer(owner, GuestPAddr::ZERO, all, work, fence)
+                .unwrap();
+        };
+        let discard = |ledger: &mut PageLedger| {
+            ledger
+                .discard_producer_owner_for_recovery(owner, ProducerDiscardReason::SessionShutdown)
+        };
+        let closed = |ledger: &PageLedger| {
+            (0..12)
+                .filter(|&page| {
+                    ledger
+                        .page_snapshot(PageIndex::new(page))
+                        .unwrap()
+                        .left_closed
+                })
+                .collect::<Vec<u64>>()
+        };
+        mark(&mut ledger, 1);
+        assert_eq!(closed(&ledger), []);
+        assert!(discard(&mut ledger).protection_batch.is_empty());
+        assert_eq!(closed(&ledger), (0..12).collect::<Vec<_>>());
+        assert_eq!(ledger.counters().pages_left_closed, 12);
+
+        let opened = ledger.open_left_closed(PageIndex::new(6), PageIndex::new(7));
+        assert_eq!(opened, [4, 5, 6, 7].map(PageIndex::new));
+        assert_eq!(closed(&ledger), [0, 1, 2, 3, 8, 9, 10, 11]);
+        let access = |ledger: &PageLedger, page| ledger.host_page_access(HostPageIndex::new(page));
+        assert_eq!(access(&ledger, 0), HostPageAccess::NoAccess);
+        assert_eq!(access(&ledger, 1), HostPageAccess::ReadWrite);
+        assert_eq!(access(&ledger, 2), HostPageAccess::NoAccess);
+        assert_eq!(
+            ledger.open_left_closed(PageIndex::new(4), PageIndex::new(8)),
+            []
+        );
+
+        // A producer that comes back takes the page over: what it writes is not in RAM.
+        mark(&mut ledger, 2);
+        assert_eq!(closed(&ledger), []);
+        assert_eq!(
+            ledger.open_left_closed(PageIndex::ZERO, PageIndex::new(12)),
+            []
+        );
+        assert_eq!(access(&ledger, 0), HostPageAccess::NoAccess);
+        let _ = discard(&mut ledger);
+        assert_eq!(ledger.counters().pages_left_closed, 24);
+
+        // The CPU could read the first host page while the producer was there, and still can.
+        mark(&mut ledger, 3);
+        for page in 0..4 {
+            let _ = ledger.note_producers_in_ram(PageIndex::new(page)).unwrap();
+        }
+        let _ = discard(&mut ledger);
+        assert_eq!(closed(&ledger), (4..12).collect::<Vec<_>>());
+        assert_eq!(access(&ledger, 0), HostPageAccess::ReadWrite);
+    }
+
+    #[test]
     fn disarm_keeps_protection_until_last_producer_domain_clears() {
         let mut ledger = PageLedger::new(
             8,
@@ -6121,12 +6387,8 @@ mod tests {
             DisarmOutcome::Disarmed {
                 page_still_producer: false,
                 protection_batch: ProtectionBatch {
-                    transitions: vec![ProtectionTransition {
-                        start_host_page: HostPageIndex::new(1),
-                        host_page_count: 1,
-                        access: HostPageAccess::ReadOnly,
-                    }],
-                    skipped_noop_host_pages: 0,
+                    transitions: Vec::new(),
+                    skipped_noop_host_pages: 1,
                 },
             }
         );
@@ -6137,6 +6399,7 @@ mod tests {
                 .protection_state,
             PageProtectionState::Armed
         );
+        ledger.assert_opens_as(PageIndex::new(1), HostPageAccess::ReadOnly);
     }
 
     #[test]
@@ -6193,10 +6456,8 @@ mod tests {
         let cleared = ledger
             .discard_producer_owner_for_recovery(qry_b, ProducerDiscardReason::SessionShutdown);
         assert_eq!(cleared.discarded_bytes, ByteLen::new(PAGE));
-        assert_eq!(
-            cleared.protection_batch.transitions()[0].access,
-            HostPageAccess::ReadWrite
-        );
+        assert!(cleared.protection_batch.is_empty());
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadWrite);
         assert_eq!(
             ledger
                 .page_snapshot(PageIndex::ZERO)
@@ -7076,10 +7337,8 @@ mod tests {
         let cleared = ledger
             .discard_producer_owner_for_recovery(buf_a, ProducerDiscardReason::DeviceLostRecovery);
         assert_eq!(cleared.discarded_bytes, ByteLen::new(0x800));
-        assert_eq!(
-            cleared.protection_batch.transitions()[0].access,
-            HostPageAccess::ReadWrite
-        );
+        assert!(cleared.protection_batch.is_empty());
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadWrite);
         assert_eq!(
             ledger
                 .page_snapshot(PageIndex::ZERO)
@@ -8267,6 +8526,7 @@ mod tests {
             image_producer: ProducerSlotSnapshot::default(),
             query_producer: ProducerSlotSnapshot::default(),
             producers_in_ram: false,
+            left_closed: false,
         };
         assert_eq!(
             synthetic.effective_wait_fence_seq(),
@@ -9206,11 +9466,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!((d1, s1), (2, 0));
-        assert_eq!(b1.transitions.len(), 1);
-        assert_eq!(
-            ledger.host_page_access(HostPageIndex::ZERO),
-            HostPageAccess::ReadWrite
-        );
+        assert!(b1.is_empty());
+        assert_eq!(b1.skipped_noop_host_pages, 1);
+        ledger.assert_opens_as(PageIndex::ZERO, HostPageAccess::ReadWrite);
     }
 
     #[test]
@@ -10736,5 +10994,492 @@ mod tests {
             let expected = ledger.packed_page_stamp(PageIndex::new(pg));
             assert_eq!(stamp_of(pg), expected, "mirror mismatch at page {pg}");
         }
+    }
+
+    #[test]
+    fn trim_producer_owner_ranges_keeps_shared_boundary_page_and_releases_cut_pages() {
+        let hp = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let mut ledger = PageLedger::new(16, hp, PageRewatchConfig::Always).unwrap();
+        let owner_a = ProducerOwner::Image(ImageHandle::from_raw_parts(1, 1).unwrap());
+        let owner_b = ProducerOwner::Image(ImageHandle::from_raw_parts(2, 1).unwrap());
+        let half_page = GUEST_PAGE_SIZE.wrapping_shr(1);
+        let one_and_half = GUEST_PAGE_SIZE.saturating_add(half_page);
+
+        // Owner A covers pages 0..3 ([0, 12 KiB)).
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                GuestPAddr::new(0),
+                ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(3)),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+
+        // Owner B overwrites [0, 6 KiB) (all of page 0 + first half of page 1).
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_b,
+                GuestPAddr::new(0),
+                ByteLen::new(one_and_half),
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        // Trim [0, 6 KiB) from owner A.
+        let outcome = ledger.trim_producer_owner_ranges(
+            owner_a,
+            &[(GuestPAddr::new(0), ByteLen::new(one_and_half))],
+        );
+        assert_eq!(outcome.discarded_bytes, ByteLen::new(one_and_half));
+        // Page 0 still has owner_b, so no host protection transition occurs.
+        assert_eq!(outcome.protection_batch.transitions(), []);
+
+        // Owner A remains only on [6 KiB, 12 KiB).
+        let a_exts = ledger.producer_extents.get(&owner_a).unwrap();
+        assert_eq!(a_exts.len(), 1);
+        assert_eq!(a_exts[0].paddr, GuestPAddr::new(one_and_half));
+        assert_eq!(a_exts[0].len, ByteLen::new(one_and_half));
+        assert_eq!(a_exts[0].write_pos, WritePos::new(WorkSeq::new(1), 0));
+
+        // Page 0 has only owner_b; page 1 still has both owner_a and owner_b; page 2 has only owner_a.
+        assert!(
+            !ledger
+                .page_producers
+                .of(PageIndex::new(0))
+                .contains(&owner_a)
+        );
+        assert!(
+            ledger
+                .page_producers
+                .of(PageIndex::new(0))
+                .contains(&owner_b)
+        );
+        assert!(
+            ledger
+                .page_producers
+                .of(PageIndex::new(1))
+                .contains(&owner_a)
+        );
+        assert!(
+            ledger
+                .page_producers
+                .of(PageIndex::new(1))
+                .contains(&owner_b)
+        );
+        assert!(
+            ledger
+                .page_producers
+                .of(PageIndex::new(2))
+                .contains(&owner_a)
+        );
+
+        // Trimming page 2 (which has no other producer) releases page 2 back to Untracked.
+        let release_outcome = ledger.trim_producer_owner_ranges(
+            owner_a,
+            &[(
+                GuestPAddr::new(GUEST_PAGE_SIZE.saturating_mul(2)),
+                ByteLen::new(GUEST_PAGE_SIZE),
+            )],
+        );
+        assert_eq!(
+            release_outcome.discarded_bytes,
+            ByteLen::new(GUEST_PAGE_SIZE)
+        );
+        assert_eq!(release_outcome.protection_batch.transitions(), []);
+        assert!(
+            !ledger
+                .page_producers
+                .of(PageIndex::new(2))
+                .contains(&owner_a)
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(2))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Untracked
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Producer
+        );
+        ledger.assert_opens_as(PageIndex::new(2), HostPageAccess::ReadWrite);
+    }
+
+    #[test]
+    fn trim_producer_owner_ranges_to_empty_removes_owner_cleanly() {
+        let hp = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let mut ledger = PageLedger::new(8, hp, PageRewatchConfig::Always).unwrap();
+        let owner_a = ProducerOwner::Image(ImageHandle::from_raw_parts(3, 1).unwrap());
+
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                GuestPAddr::new(GUEST_PAGE_SIZE),
+                ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2)),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+
+        let outcome = ledger.trim_producer_owner_ranges(
+            owner_a,
+            &[(
+                GuestPAddr::new(0),
+                ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(4)),
+            )],
+        );
+        assert_eq!(
+            outcome.discarded_bytes,
+            ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2))
+        );
+        assert!(!ledger.producer_extents.contains_key(&owner_a));
+        assert!(
+            !ledger
+                .page_producers
+                .of(PageIndex::new(1))
+                .contains(&owner_a)
+        );
+        assert!(
+            !ledger
+                .page_producers
+                .of(PageIndex::new(2))
+                .contains(&owner_a)
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Untracked
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(2))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Untracked
+        );
+    }
+
+    #[test]
+    fn trim_producer_owner_ranges_edges_middle_split_and_two_sole_owners() {
+        let hp = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let mut ledger = PageLedger::new(8, hp, PageRewatchConfig::Always).unwrap();
+        let owner_a = ProducerOwner::Image(ImageHandle::from_raw_parts(10, 1).unwrap());
+        let owner_b = ProducerOwner::Image(ImageHandle::from_raw_parts(11, 1).unwrap());
+        let owner_c = ProducerOwner::Image(ImageHandle::from_raw_parts(12, 1).unwrap());
+        let absent = ProducerOwner::Image(ImageHandle::from_raw_parts(99, 1).unwrap());
+        let p = |n: u64| GuestPAddr::new(GUEST_PAGE_SIZE.saturating_mul(n));
+        let len_p = |n: u64| ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(n));
+
+        // Mark owner_a on [0, 12 KiB) and [16 KiB, 20 KiB).
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                p(0),
+                len_p(3),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                p(4),
+                len_p(1),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+
+        // Empty cut, absent owner, saturated overflow span, and disjoint cut all no-op cleanly.
+        assert_eq!(
+            ledger
+                .trim_producer_owner_ranges(owner_a, &[])
+                .discarded_bytes,
+            ByteLen::ZERO
+        );
+        assert_eq!(
+            ledger
+                .trim_producer_owner_ranges(absent, &[(p(0), len_p(1))])
+                .discarded_bytes,
+            ByteLen::ZERO
+        );
+        assert_eq!(
+            ledger
+                .trim_producer_owner_ranges(
+                    owner_a,
+                    &[(GuestPAddr::new(u64::MAX), ByteLen::new(1))]
+                )
+                .discarded_bytes,
+            ByteLen::ZERO
+        );
+        assert_eq!(
+            ledger
+                .trim_producer_owner_ranges(owner_a, &[(p(3), len_p(1))])
+                .discarded_bytes,
+            ByteLen::ZERO
+        );
+        assert!(ledger.producer_extents.contains_key(&owner_a));
+
+        // Middle split of [0, 12 KiB) by [4 KiB, 8 KiB) produces [0, 4 KiB), [8, 12 KiB), [16, 20 KiB).
+        let mid_cut = ledger.trim_producer_owner_ranges(owner_a, &[(p(1), len_p(1))]);
+        assert_eq!(mid_cut.discarded_bytes, len_p(1));
+        let exts = ledger.producer_extents.get(&owner_a).unwrap();
+        assert_eq!(exts.len(), 3);
+        assert_eq!((exts[0].paddr, exts[0].len), (p(0), len_p(1)));
+        assert_eq!((exts[1].paddr, exts[1].len), (p(2), len_p(1)));
+        assert_eq!((exts[2].paddr, exts[2].len), (p(4), len_p(1)));
+        // Adjacent non-overlapping cuts before/after remaining extent [8 KiB, 12 KiB) leave it intact.
+        let adj = ledger.trim_producer_owner_ranges(owner_a, &[(p(1), len_p(1)), (p(3), len_p(1))]);
+        assert_eq!(adj.discarded_bytes, ByteLen::ZERO);
+        assert_eq!(ledger.producer_extents.get(&owner_a).unwrap().len(), 3);
+
+        // Two distinct sole remaining owners across two trimmed pages verify last_sole cache key.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_b,
+                p(0),
+                len_p(1),
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_c,
+                p(2),
+                len_p(1),
+                WorkSeq::new(3),
+                GpuFenceSeq::new(3),
+            )
+            .unwrap();
+        let _ = ledger.trim_producer_owner_ranges(owner_a, &[(p(0), len_p(1)), (p(2), len_p(1))]);
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(0))
+                .unwrap()
+                .image_producer
+                .latest_work_seq,
+            WorkSeq::new(2)
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(2))
+                .unwrap()
+                .image_producer
+                .latest_work_seq,
+            WorkSeq::new(3)
+        );
+
+        // Left-aligned cut of [5, 7) by [5, 6) leaves only [6, 7) with no zero-length prefix.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                p(5),
+                len_p(2),
+                WorkSeq::new(4),
+                GpuFenceSeq::new(4),
+            )
+            .unwrap();
+        let left_cut = ledger.trim_producer_owner_ranges(owner_a, &[(p(5), len_p(1))]);
+        assert_eq!(left_cut.discarded_bytes, len_p(1));
+        let rem_exts = ledger.producer_extents.get(&owner_a).unwrap();
+        assert_eq!(rem_exts.len(), 2);
+        assert_eq!((rem_exts[1].paddr, rem_exts[1].len), (p(6), len_p(1)));
+    }
+
+    #[test]
+    fn trim_producer_owner_ranges_handles_active_landings() {
+        let hp = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let mut ledger = PageLedger::new(24, hp, PageRewatchConfig::Always).unwrap();
+        let owner_a = ProducerOwner::Image(ImageHandle::from_raw_parts(10, 1).unwrap());
+        let owner_b = ProducerOwner::Image(ImageHandle::from_raw_parts(11, 1).unwrap());
+        let p = |n: u64| GuestPAddr::new(GUEST_PAGE_SIZE.saturating_mul(n));
+        let len_p = |n: u64| ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(n));
+
+        // Active landing on owner_a is cleared when owner_a is trimmed on that page.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                p(4),
+                len_p(1),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .begin_landing(owner_a, &[PageIndex::new(4)], GpuFenceSeq::new(1))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(4))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(1))
+        );
+        let land_trim = ledger.trim_producer_owner_ranges(owner_a, &[(p(4), len_p(1))]);
+        assert_eq!(land_trim.discarded_bytes, len_p(1));
+        assert!(!ledger.page_landings.contains_key(&PageIndex::new(4)));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(4))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Untracked
+        );
+
+        // Active landing with another remaining owner transitions Landing -> Producer cleanly.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_b,
+                p(0),
+                len_p(1),
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                p(0),
+                len_p(1),
+                WorkSeq::new(4),
+                GpuFenceSeq::new(4),
+            )
+            .unwrap();
+        let _ = ledger
+            .begin_landing(owner_a, &[PageIndex::new(0)], GpuFenceSeq::new(4))
+            .unwrap();
+        let _ = ledger.trim_producer_owner_ranges(
+            owner_a,
+            &[(GuestPAddr::new(0), ByteLen::new(GUEST_PAGE_SIZE))],
+        );
+        assert!(!ledger.page_landings.contains_key(&PageIndex::new(0)));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(0))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Producer
+        );
+
+        // Trimming owner_a when sibling owner_b has an active landing preserves owner_b's Landing.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                p(1),
+                len_p(1),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(5),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_b,
+                p(1),
+                len_p(1),
+                WorkSeq::new(6),
+                GpuFenceSeq::new(6),
+            )
+            .unwrap();
+        let _ = ledger
+            .begin_landing(owner_b, &[PageIndex::new(1)], GpuFenceSeq::new(6))
+            .unwrap();
+        let _ = ledger.trim_producer_owner_ranges(owner_a, &[(p(1), len_p(1))]);
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(6))
+        );
+    }
+
+    #[test]
+    fn trim_producer_owner_ranges_heap_fallback_and_16k_host_pages() {
+        let hp = HostPageSize::new(GUEST_PAGE_SIZE).unwrap();
+        let mut ledger = PageLedger::new(24, hp, PageRewatchConfig::Always).unwrap();
+        let owner_a = ProducerOwner::Image(ImageHandle::from_raw_parts(10, 1).unwrap());
+        let owner_b = ProducerOwner::Image(ImageHandle::from_raw_parts(11, 1).unwrap());
+
+        // Heap-ranges fallback (> 8 disjoint intervals): trim 9 even pages out of 18.
+        let _ = ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                GuestPAddr::new(GUEST_PAGE_SIZE.saturating_mul(5)),
+                ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(18)),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(5),
+            )
+            .unwrap();
+        let nine_cuts: Vec<(GuestPAddr, ByteLen)> = (0_u64..9)
+            .map(|i| {
+                let p = 5_u64.saturating_add(i.saturating_mul(2));
+                (
+                    GuestPAddr::new(GUEST_PAGE_SIZE.saturating_mul(p)),
+                    ByteLen::new(GUEST_PAGE_SIZE),
+                )
+            })
+            .collect();
+        let heap_out = ledger.trim_producer_owner_ranges(owner_a, &nine_cuts);
+        assert_eq!(heap_out.protection_batch.transitions(), []);
+        for i in 0_u64..9 {
+            let even = 5_u64.saturating_add(i.saturating_mul(2));
+            let odd = even.saturating_add(1);
+            assert_eq!(
+                ledger
+                    .page_snapshot(PageIndex::new(even))
+                    .unwrap()
+                    .protection_state,
+                PageProtectionState::Untracked
+            );
+            assert_eq!(
+                ledger
+                    .page_snapshot(PageIndex::new(odd))
+                    .unwrap()
+                    .protection_state,
+                PageProtectionState::Producer
+            );
+            ledger.assert_opens_as(PageIndex::new(even), HostPageAccess::ReadWrite);
+        }
+
+        // Larger host page size (16 KiB) always recomputes host page ranges even when another owner
+        // remains on the trimmed guest pages: 2 guest pages in 1 host page yield 1 skipped host
+        // page (not `total_pages == 2` from the 4 KiB-only noop shortcut).
+        let big_hp = HostPageSize::new(GUEST_PAGE_SIZE.saturating_mul(4)).unwrap();
+        let mut big_ledger = PageLedger::new(8, big_hp, PageRewatchConfig::Always).unwrap();
+        let _ = big_ledger
+            .mark_gpu_producer_batch_only(
+                owner_a,
+                GuestPAddr::new(0),
+                ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2)),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = big_ledger
+            .mark_gpu_producer_batch_only(
+                owner_b,
+                GuestPAddr::new(0),
+                ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2)),
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let big_out = big_ledger.trim_producer_owner_ranges(
+            owner_a,
+            &[(
+                GuestPAddr::new(0),
+                ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2)),
+            )],
+        );
+        assert_eq!(big_out.protection_batch.skipped_noop_host_pages(), 1);
     }
 }

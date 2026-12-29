@@ -509,7 +509,11 @@ impl Maxwell3dVkSession {
                     swizzle,
                 } => {
                     let resolved_h = (*handle)
-                        .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
+                        .filter(|&h| {
+                            self.resident_surfaces
+                                .get_by_handle(h)
+                                .is_some_and(|e| !e.is_partial() && e.key == *surface_key)
+                        })
                         .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
                         .ok_or_else(finished_err)?;
                     if !self.deferred_rests.is_empty()
@@ -567,7 +571,11 @@ impl Maxwell3dVkSession {
                     copy_extent,
                 } => {
                     let resolved_h = (*handle)
-                        .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
+                        .filter(|&h| {
+                            self.resident_surfaces
+                                .get_by_handle(h)
+                                .is_some_and(|e| !e.is_partial() && e.key == *surface_key)
+                        })
                         .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
                         .ok_or_else(finished_err)?;
                     if !self.deferred_rests.is_empty()

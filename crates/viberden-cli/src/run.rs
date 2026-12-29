@@ -10266,7 +10266,7 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 *word = value.to_le_bytes();
                 continue;
             }
-            self.ensure_read_ready_for_phys(&[(at, 4)])?;
+            self.ensure_read_ready_for_phys(&[(at, 4)], false)?;
             let Some(primary) = self.inner.guards.first() else {
                 return Ok(false);
             };
@@ -10280,9 +10280,23 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         Ok(true)
     }
 
+    fn flush_image_batch_on_page_ssbo_overlap(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Result<(), GpuExecError> {
+        if let Some(h) = self.inner.land_handle
+            && h.dirty_ssbo_count() > 0
+            && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges)
+        {
+            self.flush_image_batch()?;
+        }
+        Ok(())
+    }
+
     fn ensure_read_ready_for_phys(
         &mut self,
         phys_ranges: &[(u64, u64)],
+        flush_on_page_ssbo_overlap: bool,
     ) -> Result<(), GpuExecError> {
         if phys_ranges.is_empty() {
             return Ok(());
@@ -10351,9 +10365,12 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 false,
                 true,
             )?;
-        } else if h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges) {
+        } else if flush_on_page_ssbo_overlap
+            && h.dirty_ssbo_count() > 0
+            && h.overlaps_dirty_ssbo_phys_ranges(phys_ranges)
+        {
             // Page-granular overlap without exact byte overlap: flush buffered `ImageStage` ops
-            // so any `HostMemory` page-level producer landing cannot self-deadlock on pending ops.
+            // before entering `HostMemory` page-level producer landing so it cannot self-deadlock.
             self.flush_image_batch()?;
         }
         Ok(())
@@ -10737,7 +10754,7 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     return Ok(());
                 }
                 let single = [(pa, len_bl.get())];
-                self.ensure_read_ready_for_phys(&single)?;
+                self.ensure_read_ready_for_phys(&single, false)?;
                 if let Some(primary) = self.inner.guards.first()
                     && primary
                         .read_physical_bytes(GuestPAddr::new(pa), dst)
@@ -10746,6 +10763,7 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 {
                     return Ok(());
                 }
+                self.flush_image_batch_on_page_ssbo_overlap(&single)?;
             } else {
                 let mut ranges = Vec::new();
                 if self
@@ -10753,7 +10771,7 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     .resolve_gpu_physical_ranges(gpu_va, len_bl, &mut ranges)
                     .is_ok()
                 {
-                    self.ensure_read_ready_for_phys(&ranges)?;
+                    self.ensure_read_ready_for_phys(&ranges, true)?;
                 }
             }
         }
@@ -10998,7 +11016,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 .map(|p| p.host().translator().invalidation_epoch());
             if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len_bl) {
                 let single = [(pa, len_bl.get())];
-                self.ensure_read_ready_for_phys(&single)?;
+                self.ensure_read_ready_for_phys(&single, false)?;
                 if let Some(primary) = self.inner.guards.first()
                     && primary
                         .read_physical_bytes(GuestPAddr::new(pa), dst)
@@ -11007,6 +11025,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 {
                     return Ok(0);
                 }
+                self.flush_image_batch_on_page_ssbo_overlap(&single)?;
             } else if let Some((pa, mapped_len)) = self
                 .inner
                 .resolve_single_span_phys_mapped_prefix(gpu_va, len_bl)
@@ -11016,7 +11035,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     return Ok(dst.len() as u64);
                 }
                 let single = [(pa, mapped_len as u64)];
-                self.ensure_read_ready_for_phys(&single)?;
+                self.ensure_read_ready_for_phys(&single, false)?;
                 if let Some(primary) = self.inner.guards.first()
                     && let Some((head, tail)) = dst.split_at_mut_checked(mapped_len)
                     && primary
@@ -11027,9 +11046,10 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     tail.fill(0);
                     return Ok(tail.len() as u64);
                 }
+                self.flush_image_batch_on_page_ssbo_overlap(&single)?;
             } else {
                 let ranges = self.resolve_mapped_phys_for_read(gpu_va, dst.len());
-                self.ensure_read_ready_for_phys(&ranges)?;
+                self.ensure_read_ready_for_phys(&ranges, true)?;
             }
         }
         self.inner.read_gpu_zero_unmapped(gpu_va, dst)

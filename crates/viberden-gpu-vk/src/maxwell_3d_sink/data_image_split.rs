@@ -24,7 +24,7 @@ use viberden_gpu_core::maxwell::{
 use viberden_gpu_core::{KeplerComputeDispatchSnapshot, Maxwell3dReportWrite};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::GpuResidencyMode;
-use viberden_shader::{DeviceCaps as ShaderDeviceCaps, ShaderStage, XfbConfig};
+use viberden_shader::DeviceCaps as ShaderDeviceCaps;
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use super::VkMaxwell3dSink;
@@ -35,12 +35,9 @@ use super::clear::{
     clear_color_mask, clear_without_missing_aspects, slice_rt_for_clear_layer,
     slice_zeta_for_clear_layer,
 };
-use super::data_stage::{
-    DataStage, ImageWorkSeqBudget, PreparedComputeData, PreparedDrawGeometry, PreparedDrawImageCmd,
-};
+use super::data_stage::{DataStage, ImageWorkSeqBudget, PreparedComputeData};
 use super::exact_draw::{
     DataDrawEnv, PreparedDrawOutcome, PreparedExactDraw, PreparedResidentDraw,
-    ValidatedDrawContext,
 };
 use super::handles::VkMaxwell3dPresentHandle;
 use super::image_stage::{ImageStage, RecycledComputeScratch, RecycledDrawScratch};
@@ -48,7 +45,7 @@ use super::image_writes::{SharedImageWrites, coalesce_pa_len_ranges, phys_mask_f
 use super::residency::{
     build_fermi2d_resident_key, build_rt_resident_key, is_scattered_rt, is_scattered_zeta,
 };
-use super::ssbos::{FetchedDrawSsbos, SsboWritebackEntry};
+use super::ssbos::SsboWritebackEntry;
 use super::state::{validate_zeta_capabilities, validate_zeta_matches};
 use super::surface_io::{
     decode_supported_zeta_format, is_full_target_rect, map_zeta_host_depth, resolve_clear_rect,
@@ -57,7 +54,7 @@ use super::surface_io::{
 use super::target_layers::DrawnLayers;
 use super::texel_windows::written_images;
 use super::undo_journal::UndoJournal;
-use super::worker::{ActiveSessionKey, CbufData, ResidentDrawInputs, WorkerMsg, ZPassMsg};
+use super::worker::{ActiveSessionKey, ResidentDrawInputs, WorkerMsg, ZPassMsg};
 use super::written_ssbos::WrittenRange;
 use crate::fermi_2d_sink::{
     compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, validate_fermi2d_format_class_pair,
@@ -65,11 +62,8 @@ use crate::fermi_2d_sink::{
 use crate::kepler_compute_sink::{
     ComputeDeviceLimits, ComputeImageContext, ComputeImageContextPerf, VkKeplerComputeSink,
 };
-use crate::maxwell_3d::{
-    EarlyCopy, ListSnapshotSrc, Maxwell3dScissor, Maxwell3dTopology, Maxwell3dViewport,
-    Vk3dPerfAtomics, Vk3dPerfSnapshot,
-};
-use crate::maxwell_3d_state::{DepthState, ListRestart, Maxwell3dSampleCount};
+use crate::maxwell_3d::{EarlyCopy, ListSnapshotSrc, Vk3dPerfAtomics, Vk3dPerfSnapshot};
+use crate::maxwell_3d_state::{ListRestart, Maxwell3dSampleCount};
 use crate::{ValidationReport, VkBackendError};
 
 /// Shared read-only atomic capabilities written by `VulkanWorker` and polled by `SplitDataStage`.

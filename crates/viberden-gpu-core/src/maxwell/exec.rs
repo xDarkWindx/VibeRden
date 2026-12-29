@@ -3903,6 +3903,7 @@ impl MaxwellFrontExecutor {
 
     /// The description of a dispatch that an upload in the queue leaves at `aligned_va`. Once
     /// `GPUBack` ran the upload, memory has it, and the guest may write another one there.
+    #[cfg(test)]
     pub(super) fn queued_front_qmd(
         overlays: &[(u64, [u32; QMD_WORDS], u64)],
         aligned_va: u64,

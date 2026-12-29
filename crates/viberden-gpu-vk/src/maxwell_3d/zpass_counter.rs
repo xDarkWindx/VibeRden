@@ -241,6 +241,13 @@ impl ZPassLedger {
         }
     }
 
+    #[inline]
+    fn has_submitted_up_to(&self, completed: u64) -> bool {
+        self.submitted
+            .front()
+            .is_some_and(|&(fence, _)| fence <= completed)
+    }
+
     /// The queries of everything finished at `completed`.
     fn finished_queries(&self, completed: u64) -> impl Iterator<Item = QuerySlot> {
         (self.submitted.iter())
@@ -458,7 +465,14 @@ impl ZPassCounters {
     }
 
     pub(super) fn settle(&mut self, dev: &ash::Device, completed: u64) -> Res<()> {
+        if !self.ledger.has_submitted_up_to(completed) {
+            return Ok(());
+        }
         let mut slots: Vec<_> = self.ledger.finished_queries(completed).collect();
+        if slots.is_empty() {
+            self.ledger.settle(completed, |_| 0);
+            return Ok(());
+        }
         slots.sort_unstable();
         let mut samples = vec![[0_u64; 2]; slots.len()];
         let mut outcome = Ok(());

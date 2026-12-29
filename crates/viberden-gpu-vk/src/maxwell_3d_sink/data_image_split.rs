@@ -39,7 +39,8 @@ use super::data_stage::{
     DataStage, ImageWorkSeqBudget, PreparedComputeData, PreparedDrawGeometry, PreparedDrawImageCmd,
 };
 use super::exact_draw::{
-    DataDrawEnv, PreparedDrawOutcome, PreparedExactDraw, ValidatedDrawContext,
+    DataDrawEnv, PreparedDrawOutcome, PreparedExactDraw, PreparedResidentDraw,
+    ValidatedDrawContext,
 };
 use super::handles::VkMaxwell3dPresentHandle;
 use super::image_stage::{ImageStage, RecycledComputeScratch, RecycledDrawScratch};
@@ -83,28 +84,6 @@ pub(super) struct DataImageCaps {
     pub(super) list_restart: Arc<AtomicU8>,
 }
 
-/// Prepared resident 3D draw sent from [`SplitDataStage`] to [`SplitImageStage`].
-pub(super) struct ImageDrawOp {
-    pub(super) op_seq: u64,
-    pub(super) cmd: PreparedDrawImageCmd,
-    pub(super) ctx: Arc<ValidatedDrawContext>,
-    pub(super) topology: Maxwell3dTopology,
-    pub(super) viewport: Maxwell3dViewport,
-    pub(super) scissor: Maxwell3dScissor,
-    pub(super) depth_state: DepthState,
-    pub(super) inputs: ResidentDrawInputs,
-    pub(super) lower_left_frag_coord_height_bits: Option<u32>,
-    pub(super) fixed_point_size_bits: Option<u32>,
-    pub(super) invert_point_coord_y: bool,
-    pub(super) alpha_test: Option<viberden_shader::AlphaTestConfig>,
-    pub(super) cbufs: Vec<(ShaderStage, u32, CbufData)>,
-    pub(super) fetched_ssbos: FetchedDrawSsbos,
-    pub(super) geom: PreparedDrawGeometry,
-    pub(super) ext_si_formats: bool,
-    pub(super) xfb_config: Option<Arc<XfbConfig>>,
-    pub(super) xfb_targets: Vec<CaptureTarget>,
-}
-
 /// Prepared resident compute dispatch sent from [`SplitDataStage`] to [`SplitImageStage`].
 pub(super) struct ImageComputeOp {
     pub(super) op_seq: u64,
@@ -135,9 +114,9 @@ impl std::fmt::Debug for ImageOp {
     }
 }
 
-/// Reusable heap slot for [`ImageDrawOp`] so resident draws do not allocate/free a `Box` per draw.
+/// Reusable heap slot for [`PreparedResidentDraw`] so resident draws do not allocate/free a `Box` per draw.
 #[derive(Default)]
-pub(super) struct ImageDrawSlot(Option<ImageDrawOp>);
+pub(super) struct ImageDrawSlot(Option<PreparedResidentDraw>);
 
 const MAX_RECYCLED_DRAW_SLOTS: usize = 128;
 
@@ -219,7 +198,7 @@ impl ImageOp {
     pub const fn op_seq(&self) -> u64 {
         match &self.0 {
             ImageOpInner::ResidentDraw(slot) => match slot.0.as_ref() {
-                Some(op) => op.op_seq,
+                Some(op) => op.geom.op_seq,
                 None => 0,
             },
             ImageOpInner::ExactDraw { op_seq, .. }
@@ -976,9 +955,26 @@ impl SplitDataStage {
             sync_caps: &mut sync_caps_fn,
             read_list_slots: &mut read_list_slots_fn,
         };
-        let outcome = self
-            .data
-            .prepare_draw_with_state_epoch(cmd, state_epoch, &mut env, bus)?;
+        let mut slot = self
+            .draw_slot_pool
+            .pop()
+            .unwrap_or_else(|| Box::new(ImageDrawSlot::default()));
+        let outcome = match self.data.prepare_draw_with_state_epoch(
+            cmd,
+            state_epoch,
+            &mut env,
+            &mut slot.0,
+            bus,
+        ) {
+            Ok(o) => o,
+            Err(err) => {
+                slot.0 = None;
+                if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
+                    self.draw_slot_pool.push(slot);
+                }
+                return Err(err);
+            }
+        };
         if cached_cl.is_none()
             && let Some(cl) = *synced_cl_arc.lock().unwrap_or_else(PoisonError::into_inner)
         {
@@ -986,7 +982,13 @@ impl SplitDataStage {
         }
 
         match outcome {
-            PreparedDrawOutcome::Resident(op) => {
+            PreparedDrawOutcome::Resident => {
+                let Some(op) = slot.0.as_ref() else {
+                    if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
+                        self.draw_slot_pool.push(slot);
+                    }
+                    return Err(GpuExecError::InvalidSurface("missing_prepared_resident_draw"));
+                };
                 let op_seq = op.geom.op_seq;
                 // Rule 2: memoize resolved RT + writable ZETA physical ranges across draws
                 // targeting the same attachments under the same mapping epoch.
@@ -1093,34 +1095,14 @@ impl SplitDataStage {
                 }
                 let buffers = &op.fetched_ssbos.writebacks;
                 self.note_brought_back(op_seq, buffers, &op.xfb_targets, bus);
-                let mut slot = self
-                    .draw_slot_pool
-                    .pop()
-                    .unwrap_or_else(|| Box::new(ImageDrawSlot::default()));
-                slot.0 = Some(ImageDrawOp {
-                    op_seq,
-                    cmd: op.cmd,
-                    ctx: op.ctx,
-                    topology: op.topology,
-                    viewport: op.viewport,
-                    scissor: op.scissor,
-                    depth_state: op.depth_state,
-                    inputs: op.inputs,
-                    lower_left_frag_coord_height_bits: op.lower_left_frag_coord_height_bits,
-                    fixed_point_size_bits: op.fixed_point_size_bits,
-                    invert_point_coord_y: op.invert_point_coord_y,
-                    alpha_test: op.alpha_test,
-                    cbufs: op.cbufs,
-                    fetched_ssbos: op.fetched_ssbos,
-                    geom: op.geom,
-                    ext_si_formats: op.ext_si_formats,
-                    xfb_config: op.xfb_config,
-                    xfb_targets: op.xfb_targets,
-                });
                 Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
                 Ok(ImageOp(ImageOpInner::ResidentDraw(slot)))
             }
             PreparedDrawOutcome::Exact(op) => {
+                slot.0 = None;
+                if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
+                    self.draw_slot_pool.push(slot);
+                }
                 let op_seq = self.allocate_op_seq();
                 self.image_writes.insert_unknown(op_seq);
                 Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);

@@ -688,6 +688,11 @@ pub trait BackOpSink {
         0
     }
 
+    /// Returns `true` when any queued write newer than `seq` may overlap `[addr, addr + len)`.
+    fn has_write_after_seq(&mut self, addr: GpuVAddr, len: u64, seq: u64) -> bool {
+        self.latest_inline_overlap_seq(addr, len) > seq
+    }
+
     /// Notes that the dispatch at `op_seq` writes `payload` to the word at `addr`, or adds it.
     fn note_dispatch_release(
         &mut self,

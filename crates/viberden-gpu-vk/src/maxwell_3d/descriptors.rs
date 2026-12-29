@@ -1380,6 +1380,7 @@ impl DescSetCacheKey {
         self.img_slots.get(..len).unwrap_or(&self.img_slots)
     }
 
+    #[cfg(test)]
     #[inline]
     fn matches_infos(
         &self,
@@ -1491,6 +1492,7 @@ impl DescSetCacheKey {
         h.finish()
     }
 
+    #[cfg(test)]
     fn from_infos(
         set_layout: vk::DescriptorSetLayout,
         buffer_infos: &[(u32, vk::DescriptorBufferInfo)],

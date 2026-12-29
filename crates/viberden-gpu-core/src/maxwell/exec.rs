@@ -2168,6 +2168,12 @@ pub struct FrontQmdSchedulerState {
     pub current: bool,
     /// Pending inline/I2M QMD overlays `(aligned_va, words, op_seq)` shared across the TSG.
     overlays: Vec<(u64, [u32; QMD_WORDS], u64)>,
+    /// O(1) index mapping `aligned_va -> index` in `overlays`.
+    overlay_index: std::collections::HashMap<
+        u64,
+        usize,
+        std::hash::BuildHasherDefault<super::pipeline_queue::PieceHasher>,
+    >,
     overlay_head: usize,
 }
 
@@ -2177,6 +2183,7 @@ impl Default for FrontQmdSchedulerState {
             sched: NativeQmdScheduler::default(),
             current: true,
             overlays: Vec::new(),
+            overlay_index: std::collections::HashMap::default(),
             overlay_head: 0,
         }
     }
@@ -2192,25 +2199,31 @@ impl FrontQmdSchedulerState {
         op_seq: u64,
         data_consumed: u64,
     ) {
-        for slot in &mut self.overlays {
-            if slot.0 == aligned_va {
-                slot.1 = words;
-                slot.2 = op_seq;
-                return;
-            }
+        if let Some(&idx) = self.overlay_index.get(&aligned_va)
+            && let Some(slot) = self.overlays.get_mut(idx)
+        {
+            slot.1 = words;
+            slot.2 = op_seq;
+            return;
         }
         if self.overlays.len() < Self::MAX_OVERLAYS {
+            let idx = self.overlays.len();
             self.overlays.push((aligned_va, words, op_seq));
+            self.overlay_index.insert(aligned_va, idx);
         } else {
-            if let Some(slot) = self.overlays.iter_mut().find(|s| s.2 <= data_consumed) {
-                *slot = (aligned_va, words, op_seq);
-                return;
-            }
-            let idx = self.overlay_head % Self::MAX_OVERLAYS;
+            let idx = if let Some(pos) = self.overlays.iter().position(|s| s.2 <= data_consumed) {
+                pos
+            } else {
+                let i = self.overlay_head % Self::MAX_OVERLAYS;
+                self.overlay_head = self.overlay_head.wrapping_add(1);
+                i
+            };
             if let Some(slot) = self.overlays.get_mut(idx) {
+                let old_va = slot.0;
+                self.overlay_index.remove(&old_va);
                 *slot = (aligned_va, words, op_seq);
+                self.overlay_index.insert(aligned_va, idx);
             }
-            self.overlay_head = self.overlay_head.wrapping_add(1);
         }
     }
 }
@@ -3896,9 +3909,27 @@ impl MaxwellFrontExecutor {
         sink: &mut dyn BackOpSink,
     ) -> Option<[u32; QMD_WORDS]> {
         let &(_, words, seq) = overlays.iter().find(|&&(va, _, _)| va == aligned_va)?;
-        let last_write =
-            sink.latest_inline_overlap_seq(GpuVAddr::new(aligned_va), QMD_BYTE_SIZE as u64);
-        (seq > sink.data_consumed_seq() && seq >= last_write).then_some(words)
+        (seq > sink.data_consumed_seq()
+            && !sink.has_write_after_seq(GpuVAddr::new(aligned_va), QMD_BYTE_SIZE as u64, seq))
+        .then_some(words)
+    }
+
+    #[inline]
+    fn queued_front_qmd_indexed(
+        overlays: &[(u64, [u32; QMD_WORDS], u64)],
+        overlay_index: &std::collections::HashMap<
+            u64,
+            usize,
+            std::hash::BuildHasherDefault<super::pipeline_queue::PieceHasher>,
+        >,
+        aligned_va: u64,
+        sink: &mut dyn BackOpSink,
+    ) -> Option<[u32; QMD_WORDS]> {
+        let &idx = overlay_index.get(&aligned_va)?;
+        let &(_, words, seq) = overlays.get(idx)?;
+        (seq > sink.data_consumed_seq()
+            && !sink.has_write_after_seq(GpuVAddr::new(aligned_va), QMD_BYTE_SIZE as u64, seq))
+        .then_some(words)
     }
 
     fn patch_front_qmd_overlay_bytes(
@@ -3929,11 +3960,9 @@ impl MaxwellFrontExecutor {
                 }
                 self.store_front_qmd_overlay(gran_va, words, op_seq, sink.data_consumed_seq());
             } else {
-                let queued = self
-                    .front_qmd
-                    .lock()
-                    .ok()
-                    .and_then(|g| Self::queued_front_qmd(&g.overlays, gran_va, sink));
+                let queued = self.front_qmd.lock().ok().and_then(|g| {
+                    Self::queued_front_qmd_indexed(&g.overlays, &g.overlay_index, gran_va, sink)
+                });
                 let base_words = queued.or_else(|| {
                     let mut raw = [0_u8; QMD_BYTE_SIZE];
                     if !sink.try_read_qmd_nonblocking(GpuVAddr::new(gran_va), &mut raw) {
@@ -4264,9 +4293,13 @@ impl MaxwellFrontExecutor {
 
         let sig_res = {
             let FrontQmdSchedulerState {
-                sched, overlays, ..
+                sched,
+                overlays,
+                overlay_index,
+                ..
             } = &mut *front_qmd;
             let overlays_slice: &[(u64, [u32; QMD_WORDS], u64)] = overlays.as_slice();
+            let overlay_index_ref = &*overlay_index;
             let mut ctx = (
                 &mut *sink,
                 &mut captured,
@@ -4279,7 +4312,12 @@ impl MaxwellFrontExecutor {
                 signal_va,
                 signal_arg,
                 |(sink_ref, _, _, rf, _), addr, dst_words| {
-                    if let Some(words) = Self::queued_front_qmd(overlays_slice, addr, &mut **sink_ref) {
+                    if let Some(words) = Self::queued_front_qmd_indexed(
+                        overlays_slice,
+                        overlay_index_ref,
+                        addr,
+                        &mut **sink_ref,
+                    ) {
                         *dst_words = words;
                         return true;
                     }

@@ -3491,6 +3491,10 @@ impl ImageStage {
         )> = None;
         let mut verify_pre_depth: Option<Vec<u8>> = None;
         let mut verify_pre_stencil: Option<Vec<u8>> = None;
+        let mut rt_misses_this_draw = 0_u32;
+        let mut zeta_miss_this_draw = false;
+        let mut rt_miss_read_ms = 0_u64;
+        let mut zeta_miss_read_ms = 0_u64;
         let (cached_rt_zeta, resident_zeta, memo_hit_all_dirty) =
             if let Some((cached_reqs, hit_count, _)) = cached_rt_zeta_hit {
                 self.resident_rt_hits
@@ -3564,6 +3568,8 @@ impl ImageStage {
                         None
                     } else {
                         self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
+                        rt_misses_this_draw = rt_misses_this_draw.saturating_add(1);
+                        let t_miss = t_rt_prep.is_some().then(std::time::Instant::now);
                         (region_write_epoch, page_stamps) =
                             watch_before_read(&[(rt.address, ByteLen::new(*footprint))], bus);
                         let px = read_rt_layers(
@@ -3572,6 +3578,11 @@ impl ImageStage {
                             self.config.turing_gob_swap,
                             bus,
                         )?;
+                        if let Some(tm) = t_miss {
+                            rt_miss_read_ms = rt_miss_read_ms.saturating_add(
+                                u64::try_from(tm.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            );
+                        }
                         if is_verify {
                             verify_pre_rt_pixels.push(px.clone());
                         }
@@ -3634,6 +3645,8 @@ impl ImageStage {
                         (None, None)
                     } else {
                         self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
+                        zeta_miss_this_draw = true;
+                        let t_miss = t_rt_prep.is_some().then(std::time::Instant::now);
                         (region_write_epoch, page_stamps) =
                             watch_before_read(&[(zeta.address, ByteLen::new(footprint))], bus);
                         let (d, s) = read_zeta_layers(
@@ -3643,6 +3656,11 @@ impl ImageStage {
                             &mut self.scratch_buffers,
                             bus,
                         )?;
+                        if let Some(tm) = t_miss {
+                            zeta_miss_read_ms = zeta_miss_read_ms.saturating_add(
+                                u64::try_from(tm.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            );
+                        }
                         if is_verify {
                             verify_pre_depth.clone_from(&d);
                             verify_pre_stencil.clone_from(&s);
@@ -4242,6 +4260,25 @@ impl ImageStage {
             heap.mark_crop_dirty_for_ranges(&self.scratch_active_write_ranges);
             for phys in &writable_rsi_phys {
                 heap.mark_crop_dirty_for_ranges(phys);
+            }
+        }
+        if let Some(t0) = t_rt_prep {
+            let ms = t0.elapsed().as_millis();
+            if ms >= 250 {
+                let z_desc = zeta_key_info.as_ref().map(|(z, _)| {
+                    (z.key.width, z.key.height, z.key.target_layers(), z.footprint)
+                });
+                let rt0_desc = rt_keys.first().and_then(Option::as_ref).map(|t| {
+                    (
+                        t.surface.key.width,
+                        t.surface.key.height,
+                        t.surface.key.target_layers(),
+                        t.surface.footprint,
+                    )
+                });
+                eprintln!(
+                    "[Diag][rt_spike] ms={ms} rt_miss={rt_misses_this_draw}({rt_miss_read_ms}ms) zeta_miss={zeta_miss_this_draw}({zeta_miss_read_ms}ms) rt0={rt0_desc:?} zeta={z_desc:?}"
+                );
             }
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_rt_ns, t_rt_prep);

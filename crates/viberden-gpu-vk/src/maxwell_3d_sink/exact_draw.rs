@@ -136,7 +136,7 @@ pub(super) struct PreparedExactDraw {
 
 /// Result of [`super::data_stage::DataStage::prepare_draw_with_state_epoch`].
 pub(super) enum PreparedDrawOutcome {
-    Resident(Box<PreparedResidentDraw>),
+    Resident,
     Exact(Box<PreparedExactDraw>),
 }
 
@@ -807,6 +807,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             .storage_image_extended_formats_supported
             .load(Ordering::Acquire);
         let host_list_restart = self.host_list_restart();
+        let mut resident_slot: Option<PreparedResidentDraw> = None;
         let outcome = {
             let mut result = None;
             for attempt in 0..2 {
@@ -894,10 +895,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     sync_caps: &mut sync_caps,
                     read_list_slots: &mut read_list_slots,
                 };
-                match self
-                    .data
-                    .prepare_draw_with_state_epoch(cmd, state_epoch, &mut env, bus)
-                {
+                match self.data.prepare_draw_with_state_epoch(
+                    cmd,
+                    state_epoch,
+                    &mut env,
+                    &mut resident_slot,
+                    bus,
+                ) {
                     Ok(o) => {
                         result = Some(o);
                         break;
@@ -922,7 +926,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
         let t_img_ph = self.image.perf.start_timer();
         let res = match outcome {
-            PreparedDrawOutcome::Resident(op) => {
+            PreparedDrawOutcome::Resident => {
+                let Some(op) = resident_slot else {
+                    return Err(GpuExecError::InvalidSurface("missing_prepared_resident_draw"));
+                };
                 let mut recycled = RecycledDrawScratch::default();
                 let res = self.image.resident_draw(
                     &op.cmd,
@@ -978,6 +985,7 @@ impl super::data_stage::DataStage {
         cmd: &Maxwell3dDrawSnapshot,
         state_epoch: u64,
         env: &mut DataDrawEnv<'_>,
+        out_resident: &mut Option<PreparedResidentDraw>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<PreparedDrawOutcome, GpuExecError> {
         let t_draw_entry = self.perf.start_timer();
@@ -1435,32 +1443,31 @@ impl super::data_stage::DataStage {
                     let inv_pc_c = cached.invert_point_coord_y;
                     let alpha_c = cached.alpha_test;
                     self.keep_draw_preamble(cached);
-                    return Ok(PreparedDrawOutcome::Resident(Box::new(
-                        PreparedResidentDraw {
-                            cmd: img_cmd,
-                            ctx: ctx_arc,
-                            topology,
-                            viewport: viewport_c,
-                            scissor: scissor_c,
-                            depth_state: depth_state_c,
-                            inputs: ResidentDrawInputs::Cached {
-                                payload: payload_arc,
-                                blend_override,
-                                base_rasterizer_state: base_rs_c,
-                                depth_bias: depth_bias_c,
-                            },
-                            lower_left_frag_coord_height_bits: ll_h_c,
-                            fixed_point_size_bits: fp_c,
-                            invert_point_coord_y: inv_pc_c,
-                            alpha_test: alpha_c,
-                            cbufs,
-                            fetched_ssbos,
-                            geom,
-                            ext_si_formats,
-                            xfb_config: None,
-                            xfb_targets: Vec::new(),
+                    *out_resident = Some(PreparedResidentDraw {
+                        cmd: img_cmd,
+                        ctx: ctx_arc,
+                        topology,
+                        viewport: viewport_c,
+                        scissor: scissor_c,
+                        depth_state: depth_state_c,
+                        inputs: ResidentDrawInputs::Cached {
+                            payload: payload_arc,
+                            blend_override,
+                            base_rasterizer_state: base_rs_c,
+                            depth_bias: depth_bias_c,
                         },
-                    )));
+                        lower_left_frag_coord_height_bits: ll_h_c,
+                        fixed_point_size_bits: fp_c,
+                        invert_point_coord_y: inv_pc_c,
+                        alpha_test: alpha_c,
+                        cbufs,
+                        fetched_ssbos,
+                        geom,
+                        ext_si_formats,
+                        xfb_config: None,
+                        xfb_targets: Vec::new(),
+                    });
+                    return Ok(PreparedDrawOutcome::Resident);
                 }
             }
             self.recycle_missed_preamble(cached);
@@ -2211,32 +2218,31 @@ impl super::data_stage::DataStage {
                 let inv_pc_c = cached.invert_point_coord_y;
                 let alpha_c = cached.alpha_test;
                 self.keep_draw_preamble(cached);
-                return Ok(PreparedDrawOutcome::Resident(Box::new(
-                    PreparedResidentDraw {
-                        cmd: img_cmd,
-                        ctx: ctx_arc,
-                        topology,
-                        viewport: viewport_c,
-                        scissor: scissor_c,
-                        depth_state: depth_state_c,
-                        inputs: ResidentDrawInputs::Cached {
-                            payload: payload_for_draw,
-                            blend_override: None,
-                            base_rasterizer_state: base_rs_c,
-                            depth_bias: depth_bias_c,
-                        },
-                        lower_left_frag_coord_height_bits: ll_h_c,
-                        fixed_point_size_bits: fp_c,
-                        invert_point_coord_y: inv_pc_c,
-                        alpha_test: alpha_c,
-                        cbufs,
-                        fetched_ssbos,
-                        geom,
-                        ext_si_formats,
-                        xfb_config: None,
-                        xfb_targets: Vec::new(),
+                *out_resident = Some(PreparedResidentDraw {
+                    cmd: img_cmd,
+                    ctx: ctx_arc,
+                    topology,
+                    viewport: viewport_c,
+                    scissor: scissor_c,
+                    depth_state: depth_state_c,
+                    inputs: ResidentDrawInputs::Cached {
+                        payload: payload_for_draw,
+                        blend_override: None,
+                        base_rasterizer_state: base_rs_c,
+                        depth_bias: depth_bias_c,
                     },
-                )));
+                    lower_left_frag_coord_height_bits: ll_h_c,
+                    fixed_point_size_bits: fp_c,
+                    invert_point_coord_y: inv_pc_c,
+                    alpha_test: alpha_c,
+                    cbufs,
+                    fetched_ssbos,
+                    geom,
+                    ext_si_formats,
+                    xfb_config: None,
+                    xfb_targets: Vec::new(),
+                });
+                return Ok(PreparedDrawOutcome::Resident);
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
             let mut geom = match self.prepare_resident_draw_geometry(
@@ -2328,35 +2334,34 @@ impl super::data_stage::DataStage {
                     || !vs_tr.resources.storage_images.is_empty()
                     || !fs_tr.resources.storage_images.is_empty(),
             );
-            return Ok(PreparedDrawOutcome::Resident(Box::new(
-                PreparedResidentDraw {
-                    cmd: img_cmd,
-                    ctx: Arc::new(ctx),
-                    topology,
-                    viewport,
-                    scissor,
-                    depth_state,
-                    inputs: ResidentDrawInputs::Owned {
-                        blend_states,
-                        vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
-                        fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
-                        opt_stages,
-                        vertex_layout,
-                        base_rasterizer_state,
-                        depth_bias,
-                    },
-                    lower_left_frag_coord_height_bits,
-                    fixed_point_size_bits,
-                    invert_point_coord_y,
-                    alpha_test,
-                    cbufs,
-                    fetched_ssbos,
-                    geom,
-                    ext_si_formats,
-                    xfb_config,
-                    xfb_targets,
+            *out_resident = Some(PreparedResidentDraw {
+                cmd: img_cmd,
+                ctx: Arc::new(ctx),
+                topology,
+                viewport,
+                scissor,
+                depth_state,
+                inputs: ResidentDrawInputs::Owned {
+                    blend_states,
+                    vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
+                    fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
+                    opt_stages,
+                    vertex_layout,
+                    base_rasterizer_state,
+                    depth_bias,
                 },
-            )));
+                lower_left_frag_coord_height_bits,
+                fixed_point_size_bits,
+                invert_point_coord_y,
+                alpha_test,
+                cbufs,
+                fetched_ssbos,
+                geom,
+                ext_si_formats,
+                xfb_config,
+                xfb_targets,
+            });
+            return Ok(PreparedDrawOutcome::Resident);
         }
         Ok(PreparedDrawOutcome::Exact(Box::new(PreparedExactDraw {
             cmd: Box::new(cmd.clone()),

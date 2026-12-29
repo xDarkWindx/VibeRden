@@ -1008,13 +1008,10 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
     }
 
     /// Records a DMA/I2M write to `[dst_va, dst_va + byte_len)` by physical 4 KiB pages when
-    /// non-blocking physical translation succeeds, falling back to `last_dma_write_seq` otherwise.
+    /// non-blocking physical translation succeeds, falling back to `last_dma_write_seq` and
+    /// `last_unknown_sem_write_seq` only when physical tracking fails or overflows.
     fn note_dma_ranged_write(&mut self, dst_va: GpuVAddr, byte_len: u64, op_seq: u64, kind: u8) {
-        {
-            let writes = &mut self.pools.writes;
-            writes.last_unknown_mem_write_seq = op_seq;
-            writes.last_unknown_sem_write_seq = op_seq;
-        }
+        self.pools.writes.last_unknown_mem_write_seq = op_seq;
         self.note_write(dst_va, byte_len, op_seq);
         if byte_len == 0 {
             return;
@@ -1033,6 +1030,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
         if !recorded {
             self.pools.writes.last_dma_write_seq = op_seq;
             self.pools.writes.last_dma_write_kind = kind;
+            self.pools.writes.last_unknown_sem_write_seq = op_seq;
         }
     }
 
@@ -1101,8 +1099,13 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
     /// What the word at `addr` holds when the queue is over, if that is known without a wait.
     fn word_after_queue(&mut self, addr: GpuVAddr) -> Option<u32> {
         let consumed = self.bridge.back_consumed_seq();
+        let data_consumed = self.bridge.data_consumed_seq();
         let word = (self.space, addr.get());
-        let unknown_until = self.pools.writes.last_unknown_sem_write_seq;
+        let unknown_until = self
+            .pools
+            .writes
+            .last_unknown_sem_write_seq
+            .max(self.dma_phys_overlap_seq(addr, 4, consumed, u64::MAX));
         match self.pools.releases.at(word, consumed) {
             InQueue::Value(value) => {
                 let is_last = self.pools.releases.last_write(word) > Some(unknown_until);
@@ -1111,7 +1114,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
             InQueue::Unknown => None,
             InQueue::Nothing => {
                 if consumed < unknown_until
-                    || (self.pools.writes).inline_overlaps_unconsumed(addr.get(), 4, consumed)
+                    || (self.pools.writes).inline_overlaps_unconsumed(addr.get(), 4, data_consumed)
                 {
                     return None;
                 }
@@ -1568,6 +1571,26 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             .latest_inline_only_overlap_seq(addr.get(), len, data_consumed);
         let dma_seq = self.dma_phys_overlap_seq(addr, len, consumed, u64::MAX);
         inl_seq.max(dma_seq)
+    }
+
+    fn has_write_after_seq(&mut self, addr: GpuVAddr, len: u64, seq: u64) -> bool {
+        let consumed = self.bridge.back_consumed_seq();
+        let data_consumed = self.bridge.data_consumed_seq();
+        if consumed < self.pools.writes.last_dma_write_seq {
+            return true;
+        }
+        if self
+            .pools
+            .writes
+            .latest_inline_only_overlap_seq(addr.get(), len, data_consumed)
+            > seq
+        {
+            return true;
+        }
+        if seq >= self.pools.writes.dma_phys_max_seq {
+            return false;
+        }
+        self.dma_phys_overlap_seq(addr, len, consumed, u64::MAX) > seq
     }
 
     fn note_dispatch_release(&mut self, addr: GpuVAddr, payload: u32, is_added: bool, op_seq: u64) {

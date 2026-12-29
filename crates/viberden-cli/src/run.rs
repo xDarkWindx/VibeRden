@@ -10298,6 +10298,43 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         phys_ranges: &[(u64, u64)],
         flush_on_page_ssbo_overlap: bool,
     ) -> Result<(), GpuExecError> {
+        self.ensure_read_ready_for_phys_inner(phys_ranges, flush_on_page_ssbo_overlap, true)
+    }
+
+    fn read_report_phys_slice(
+        &mut self,
+        gpu_va: GpuVAddr,
+        pa: u64,
+        dst: &mut [u8],
+        done: u64,
+        host_inval: Option<u64>,
+    ) -> Result<(), GpuExecError> {
+        if !dst.is_empty()
+            && self.image_writes.has_known_word_after(done)
+            && self.read_condition_words(pa, dst)?
+        {
+            return Ok(());
+        }
+        let single = [(pa, dst.len() as u64)];
+        self.ensure_read_ready_for_phys_inner(&single, false, false)?;
+        if let Some(primary) = self.inner.guards.first()
+            && primary
+                .read_physical_bytes(GuestPAddr::new(pa), dst)
+                .is_ok()
+            && Some(primary.host().translator().invalidation_epoch()) == host_inval
+        {
+            return Ok(());
+        }
+        self.flush_image_batch_on_page_ssbo_overlap(&single)?;
+        self.inner.read_gpu(gpu_va, dst)
+    }
+
+    fn ensure_read_ready_for_phys_inner(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+        flush_on_page_ssbo_overlap: bool,
+        check_forget_leftovers: bool,
+    ) -> Result<(), GpuExecError> {
         if phys_ranges.is_empty() {
             return Ok(());
         }
@@ -10305,7 +10342,7 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let Some(h) = self.inner.land_handle else {
             return Ok(());
         };
-        if is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
+        if check_forget_leftovers && is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
             forget_leftovers_on(self.inner.guards, h, phys_ranges)?;
         }
         let land_surf = h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(phys_ranges);
@@ -10781,32 +10818,48 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
     /// Games release a semaphore over a report and ask for it right after that. The release writes
     /// memory only when `Imagens` gets there, but says here already what that will be.
     fn read_reports(&mut self, gpu_va: GpuVAddr, reports: &mut [u8]) -> Result<(), GpuExecError> {
-        let done = self.images_op_progress.consumed_seq();
-        if !self.image_writes.has_known_value_after(done) {
+        if reports.is_empty() {
+            return Ok(());
+        }
+        if self.syncpoint_shim_id(gpu_va, reports.len()).is_some() {
             return self.read_gpu(gpu_va, reports);
         }
         let len = ByteLen::new(reports.len() as u64);
         let Some(start) = self.inner.resolve_single_span_phys(gpu_va, len) else {
             return self.read_gpu(gpu_va, reports);
         };
-        let known = |at: u64| {
-            let handle = self.inner.land_handle?;
-            handle.known_value(self.image_writes, start.saturating_add(at), done)
-        };
-        let values = [known(0), (reports.len() > 16).then(|| known(16)).flatten()];
-        if values == [None, None] {
-            return self.read_gpu(gpu_va, reports);
-        }
-        for ((report, at), value) in reports.chunks_mut(16).zip([0, 16]).zip(values) {
-            let Some(bytes) = report.get_mut(..8) else {
-                return Err(GpuExecError::InvalidSurface("short_render_report"));
+        let done = self.images_op_progress.consumed_seq();
+        let host_inval = self
+            .inner
+            .guards
+            .first()
+            .map(|p| p.host().translator().invalidation_epoch());
+        if self.image_writes.has_known_value_after(done) {
+            let known = |at: u64| {
+                let handle = self.inner.land_handle?;
+                handle.known_value(self.image_writes, start.saturating_add(at), done)
             };
-            match value {
-                Some(value) => bytes.copy_from_slice(&value.to_le_bytes()),
-                None => self.read_gpu(GpuVAddr::new(gpu_va.get().wrapping_add(at)), bytes)?,
+            let values = [known(0), (reports.len() > 16).then(|| known(16)).flatten()];
+            if values != [None, None] {
+                for ((report, at), value) in reports.chunks_mut(16).zip([0, 16]).zip(values) {
+                    let Some(bytes) = report.get_mut(..8) else {
+                        return Err(GpuExecError::InvalidSurface("short_render_report"));
+                    };
+                    match value {
+                        Some(value) => bytes.copy_from_slice(&value.to_le_bytes()),
+                        None => self.read_report_phys_slice(
+                            GpuVAddr::new(gpu_va.get().wrapping_add(at)),
+                            start.saturating_add(at),
+                            bytes,
+                            done,
+                            host_inval,
+                        )?,
+                    }
+                }
+                return Ok(());
             }
         }
-        Ok(())
+        self.read_report_phys_slice(gpu_va, start, reports, done, host_inval)
     }
 
     fn defers_render_conditions(&self) -> bool {
@@ -11336,21 +11389,11 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len) {
                 let single = [(pa, len.get())];
                 self.wait_rule2_for_phys(&single, "arm")?;
-                if self.inner.land_handle.is_some_and(|h| {
-                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single)
-                }) {
-                    self.flush_image_batch()?;
-                }
             } else {
                 let mut ranges = Vec::new();
                 self.inner
                     .resolve_gpu_physical_ranges(gpu_va, len, &mut ranges)?;
                 self.wait_rule2_for_phys(&ranges, "arm")?;
-                if self.inner.land_handle.is_some_and(|h| {
-                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&ranges)
-                }) {
-                    self.flush_image_batch()?;
-                }
             }
         }
         self.inner.arm_ro_gpu_range(gpu_va, len)
@@ -11366,21 +11409,11 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             if let Some(pa) = self.inner.resolve_single_span_phys(gpu_va, len) {
                 let single = [(pa, len.get())];
                 self.wait_rule2_for_phys(&single, "arm")?;
-                if self.inner.land_handle.is_some_and(|h| {
-                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single)
-                }) {
-                    self.flush_image_batch()?;
-                }
             } else {
                 let mut ranges = Vec::new();
                 self.inner
                     .resolve_gpu_physical_ranges(gpu_va, len, &mut ranges)?;
                 self.wait_rule2_for_phys(&ranges, "arm")?;
-                if self.inner.land_handle.is_some_and(|h| {
-                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&ranges)
-                }) {
-                    self.flush_image_batch()?;
-                }
             }
         }
         self.inner
@@ -11406,11 +11439,6 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             }
             if !all_phys.is_empty() {
                 self.wait_rule2_for_phys(&all_phys, "arm")?;
-                if self.inner.land_handle.is_some_and(|h| {
-                    h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&all_phys)
-                }) {
-                    self.flush_image_batch()?;
-                }
             }
         }
         self.inner.arm_ro_gpu_ranges_batch(ranges)

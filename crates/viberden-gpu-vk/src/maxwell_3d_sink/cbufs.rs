@@ -544,8 +544,101 @@ fn resolve_cbuf_phys_span(
                 ridx,
             )
         }
-        // Keep `Unresolved` on `None` since `try_borrow_mut().ok()?` may transiently return `None`.
-        _ => (CbufPhysMapping::Unresolved, 0, 0, 0, 0, None),
+        _ => {
+            // Walk DMA segments to see if the mapped portion is a single contiguous prefix
+            // `[0..mapped_prefix)` followed strictly by an unmapped zero tail (no mid-buffer hole).
+            let mut va = address.get();
+            let mut rem = read_usize;
+            let mut mapped_prefix = 0_usize;
+            let mut seen_unmapped = false;
+            while rem > 0 {
+                let Some((chunk, mapped)) = bus.dma_segment(GpuVAddr::new(va), rem) else {
+                    return (CbufPhysMapping::Unresolved, 0, 0, 0, 0, None);
+                };
+                if chunk == 0 {
+                    return (CbufPhysMapping::Unresolved, 0, 0, 0, 0, None);
+                }
+                let take = chunk.min(rem);
+                if mapped {
+                    if seen_unmapped {
+                        // Sparse hole followed by mapped bytes: cannot represent as prefix + zero tail.
+                        return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
+                    }
+                    mapped_prefix = mapped_prefix.saturating_add(take);
+                } else {
+                    seen_unmapped = true;
+                }
+                va = va.wrapping_add(take as u64);
+                rem = rem.saturating_sub(take);
+            }
+            if mapped_prefix == 0 {
+                return (CbufPhysMapping::ZeroUnmapped, 0, 0, 0, 0, None);
+            }
+            let mut raw_spans: Vec<(u64, u64)> = Vec::new();
+            if bus
+                .resolve_gpu_physical_ranges(
+                    address,
+                    ByteLen::new(mapped_prefix as u64),
+                    &mut raw_spans,
+                )
+                .is_ok()
+                && !raw_spans.is_empty()
+            {
+                if raw_spans.len() > MAX_CBUF_MULTI_PHYS_SPANS {
+                    return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
+                }
+                if let &[(pa, len_u64)] = raw_spans.as_slice()
+                    && usize::try_from(len_u64) == Ok(mapped_prefix)
+                {
+                    let (spg, pcnt, sln, lcnt, ridx) = phys_span_meta(Some(pa), mapped_prefix);
+                    return (
+                        CbufPhysMapping::Single {
+                            phys: pa,
+                            len: mapped_prefix,
+                        },
+                        spg,
+                        pcnt,
+                        sln,
+                        lcnt,
+                        ridx,
+                    );
+                }
+                let mut spans: Vec<(u64, usize)> = Vec::with_capacity(raw_spans.len());
+                let mut total = 0_usize;
+                let mut ok = true;
+                for (pa, len_u64) in raw_spans {
+                    let Ok(slen) = usize::try_from(len_u64) else {
+                        ok = false;
+                        break;
+                    };
+                    if slen == 0 {
+                        ok = false;
+                        break;
+                    }
+                    let Some(next_total) = total.checked_add(slen) else {
+                        ok = false;
+                        break;
+                    };
+                    spans.push((pa, slen));
+                    total = next_total;
+                }
+                if ok && total == mapped_prefix {
+                    return (
+                        CbufPhysMapping::Multi {
+                            spans: spans.into_boxed_slice(),
+                            total_len: total,
+                        },
+                        0,
+                        0,
+                        0,
+                        0,
+                        None,
+                    );
+                }
+                return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
+            }
+            (CbufPhysMapping::Unresolved, 0, 0, 0, 0, None)
+        }
     }
 }
 
@@ -1760,10 +1853,7 @@ impl CbufReadCache {
                     || cur_frame.saturating_sub(entry.last_arm_inval_frame)
                         >= hot_cbuf_cooldown_frames(entry.arm_strikes));
             let arm_len = if entry.zeroed_any {
-                match entry.phys_map {
-                    CbufPhysMapping::Single { len, .. } => len,
-                    _ => 0,
-                }
+                entry.phys_map.mapped_len()
             } else {
                 read_usize
             };
@@ -2376,11 +2466,7 @@ impl CbufReadCache {
                 {
                     Self::record_clean_observation(entry, same_submit, cur_frame);
                     if let Some((stamps, pre_arm_armed, pre_arm_reg_armed)) = newly_armed
-                        && (!zeroed_any
-                            || matches!(
-                                entry.phys_map,
-                                CbufPhysMapping::Single { len, .. } if len == arm_len
-                            ))
+                        && (!zeroed_any || entry.phys_map.mapped_len() == arm_len)
                     {
                         let reindex = matches!(
                             entry.phys_map,

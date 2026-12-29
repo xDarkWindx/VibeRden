@@ -217,6 +217,22 @@ pub struct ConstantsCounters {
     pub being_written: AtomicU64,
     /// Windows with inline constants on the way that a write of another kind may come after.
     pub order_unknown: AtomicU64,
+    /// `try_shadow_query` returned `NoOverlap`.
+    pub shadow_no_ovl: AtomicU64,
+    /// `try_shadow_query` returned `FullShadow`.
+    pub shadow_full: AtomicU64,
+    /// `try_shadow_query` returned `PartialShadow`.
+    pub shadow_part: AtomicU64,
+    /// `try_shadow_query` returned `OrderUnknown`.
+    pub shadow_ord_unk: AtomicU64,
+    /// `try_shadow_query` fell back due to mixed live epochs on a line.
+    pub shadow_fb_prev_ep: AtomicU64,
+    /// `try_shadow_query` fell back due to partially drained single-epoch line.
+    pub shadow_fb_min_seq: AtomicU64,
+    /// `try_shadow_query` fell back due to other reason (`u64::MAX` / `unknown_gen`).
+    pub shadow_fb_other: AtomicU64,
+    /// Linked-list nodes visited in `PendingWrites::over_if_matching_counted`.
+    pub over_walk_steps: AtomicU64,
     _pad_front_back: [u64; 8],
     /// Windows that the data stage took.
     pub taken: AtomicU64,
@@ -238,7 +254,7 @@ impl std::fmt::Display for ConstantsCounters {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "looked={} kept={} read={} needs_unknown={} not_in_one_piece={} gpu_has_newer={} being_written={} order_unknown={} taken={} compared={} refused_needs={} refused_mapping={} refused_written={} refused_gpu={} wrong={}",
+            "looked={} kept={} read={} needs_unknown={} not_in_one_piece={} gpu_has_newer={} being_written={} order_unknown={} taken={} compared={} refused_needs={} refused_mapping={} refused_written={} refused_gpu={} wrong={} shadow=(no:{} full:{} part:{} ord:{} fb_pe:{} fb_ms:{} fb_oth:{} steps:{})",
             self.looked.load(Ordering::Relaxed),
             self.kept.load(Ordering::Relaxed),
             self.read.load(Ordering::Relaxed),
@@ -254,6 +270,14 @@ impl std::fmt::Display for ConstantsCounters {
             self.refused_written.load(Ordering::Relaxed),
             self.refused_gpu.load(Ordering::Relaxed),
             self.wrong.load(Ordering::Relaxed),
+            self.shadow_no_ovl.load(Ordering::Relaxed),
+            self.shadow_full.load(Ordering::Relaxed),
+            self.shadow_part.load(Ordering::Relaxed),
+            self.shadow_ord_unk.load(Ordering::Relaxed),
+            self.shadow_fb_prev_ep.load(Ordering::Relaxed),
+            self.shadow_fb_min_seq.load(Ordering::Relaxed),
+            self.shadow_fb_other.load(Ordering::Relaxed),
+            self.over_walk_steps.load(Ordering::Relaxed),
         )
     }
 }
@@ -488,12 +512,19 @@ struct ShadowPage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackReason {
+    PrevEpoch,
+    MinSeq,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShadowQuery {
     NoOverlap,
     FullShadow,
     PartialShadow,
     OrderUnknown,
-    Fallback,
+    Fallback(FallbackReason),
 }
 
 impl ShadowPage {
@@ -784,18 +815,30 @@ impl PendingWrites {
                     if let Some(pe) = sp.line_prev_epoch_seq.get_mut(l) {
                         *pe = 0;
                     }
+                    let prev_lvb = sp.line_latest_valid_bits.get(l).copied().unwrap_or(0);
                     let healed = if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
-                        *lvb |= w_mask;
+                        *lvb = prev_lvb | w_mask;
                         *lvb
                     } else {
                         w_mask
                     };
+                    if (prev_lvb & !w_mask) == 0
+                        && let Some(ms) = sp.line_latest_min_seq.get_mut(l)
+                    {
+                        *ms = seq;
+                    }
                     if let Some(vb) = sp.valid_bits.get_mut(l) {
                         *vb = healed;
                     }
                 } else {
+                    let prev_lvb = sp.line_latest_valid_bits.get(l).copied().unwrap_or(0);
                     if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
-                        *lvb |= w_mask;
+                        *lvb = prev_lvb | w_mask;
+                    }
+                    if (prev_lvb & !w_mask) == 0
+                        && let Some(ms) = sp.line_latest_min_seq.get_mut(l)
+                    {
+                        *ms = seq;
                     }
                     if let Some(vb) = sp.valid_bits.get_mut(l) {
                         *vb |= w_mask;
@@ -844,7 +887,7 @@ impl PendingWrites {
             return ShadowQuery::NoOverlap;
         }
         if writes == u64::MAX {
-            return ShadowQuery::Fallback;
+            return ShadowQuery::Fallback(FallbackReason::Other);
         }
         let end = phys.saturating_add(len);
         let p0 = phys >> PAGE_SHIFT;
@@ -854,7 +897,7 @@ impl PendingWrites {
         }
         let mut any_live = false;
         let mut all_full = true;
-        let mut saw_fallback = false;
+        let mut fallback_reason: Option<FallbackReason> = None;
         for page in p0..=p1 {
             if !self.bloom_may_contain(page) {
                 all_full = false;
@@ -869,7 +912,7 @@ impl PendingWrites {
                 continue;
             }
             if sp.unknown_gen != self.unknown_gen {
-                return ShadowQuery::Fallback;
+                return ShadowQuery::Fallback(FallbackReason::Other);
             }
             let page_base = page << PAGE_SHIFT;
             let off = usize::try_from(phys.max(page_base).wrapping_sub(page_base)).unwrap_or(0);
@@ -893,17 +936,20 @@ impl PendingWrites {
                 let b1 = if l == l1 { (p_end - 1) & 63 } else { 63 };
                 let mask = ShadowPage::word_mask(b0, b1);
                 if sp.line_prev_epoch_seq.get(l).copied().unwrap_or(0) <= done {
-                    let bits = sp.line_latest_valid_bits.get(l).copied().unwrap_or(0) & mask;
+                    let lvb = sp.line_latest_valid_bits.get(l).copied().unwrap_or(0);
+                    let bits = lvb & mask;
                     if bits == 0 {
                         all_full = false;
                         continue;
                     }
                     let lw = sp.line_latest_writes.get(l).copied().unwrap_or(u64::MAX);
                     if lw != writes {
-                        if sp.line_latest_min_seq.get(l).copied().unwrap_or(0) > done {
+                        if sp.line_latest_min_seq.get(l).copied().unwrap_or(0) > done
+                            || (lvb & !mask) == 0
+                        {
                             return ShadowQuery::OrderUnknown;
                         }
-                        saw_fallback = true;
+                        fallback_reason.get_or_insert(FallbackReason::MinSeq);
                         continue;
                     }
                     any_live = true;
@@ -911,17 +957,30 @@ impl PendingWrites {
                         all_full = false;
                     }
                 } else {
-                    let bits = sp.valid_bits.get(l).copied().unwrap_or(0) & mask;
+                    let vb = sp.valid_bits.get(l).copied().unwrap_or(0);
+                    let bits = vb & mask;
                     if bits == 0 {
                         all_full = false;
                         continue;
                     }
-                    saw_fallback = true;
+                    // When all recorded writes on this line lie within `mask`, both the
+                    // `line_prev_epoch_seq > done` write and the `line_max_seq` write strictly
+                    // overlap `mask` with distinct epochs, so at least one differs from `writes`.
+                    if (vb & !mask) == 0 {
+                        return ShadowQuery::OrderUnknown;
+                    }
+                    if sp.line_latest_writes.get(l).copied().unwrap_or(u64::MAX) != writes
+                        && (sp.line_latest_valid_bits.get(l).copied().unwrap_or(0) & mask) != 0
+                        && sp.line_latest_min_seq.get(l).copied().unwrap_or(0) > done
+                    {
+                        return ShadowQuery::OrderUnknown;
+                    }
+                    fallback_reason.get_or_insert(FallbackReason::PrevEpoch);
                 }
             }
         }
-        if saw_fallback {
-            ShadowQuery::Fallback
+        if let Some(reason) = fallback_reason {
+            ShadowQuery::Fallback(reason)
         } else if !any_live {
             ShadowQuery::NoOverlap
         } else if all_full {
@@ -994,6 +1053,7 @@ impl PendingWrites {
     /// Collects pending writes later than `done` overlapping `[phys, phys + len)` in order,
     /// aborting immediately on unknown state or any overlapping write whose epoch differs from
     /// `expected_writes`.
+    #[cfg(test)]
     fn over_if_matching(
         &self,
         phys: u64,
@@ -1001,6 +1061,19 @@ impl PendingWrites {
         done: u64,
         expected_writes: u64,
         out: &mut Vec<u64>,
+    ) -> bool {
+        let mut steps = 0_u64;
+        self.over_if_matching_counted(phys, len, done, expected_writes, out, &mut steps)
+    }
+
+    fn over_if_matching_counted(
+        &self,
+        phys: u64,
+        len: u64,
+        done: u64,
+        expected_writes: u64,
+        out: &mut Vec<u64>,
+        walk_steps: &mut u64,
     ) -> bool {
         out.clear();
         if self.unknown_until > done {
@@ -1019,18 +1092,53 @@ impl PendingWrites {
             if !self.bloom_may_contain(page) {
                 continue;
             }
-            if self
-                .shadow_pages
-                .get(&page)
-                .is_some_and(|sp| sp.max_seq <= done)
-            {
-                continue;
+            if let Some(sp) = self.shadow_pages.get(&page) {
+                if sp.max_seq <= done {
+                    continue;
+                }
+                if sp.unknown_gen == self.unknown_gen {
+                    let page_base = page << PAGE_SHIFT;
+                    let off =
+                        usize::try_from(phys.max(page_base).wrapping_sub(page_base)).unwrap_or(0);
+                    let p_end = usize::try_from(
+                        end.min(page_base.wrapping_add(4096))
+                            .wrapping_sub(page_base),
+                    )
+                    .unwrap_or(4096);
+                    if off >= p_end {
+                        continue;
+                    }
+                    let l0 = off >> 6;
+                    let l1 = (p_end - 1) >> 6;
+                    let mut may_overlap = false;
+                    for l in l0..=l1 {
+                        if sp.line_max_seq.get(l).copied().unwrap_or(0) <= done {
+                            continue;
+                        }
+                        let b0 = if l == l0 { off & 63 } else { 0 };
+                        let b1 = if l == l1 { (p_end - 1) & 63 } else { 63 };
+                        let mask = ShadowPage::word_mask(b0, b1);
+                        let bits = if sp.line_prev_epoch_seq.get(l).copied().unwrap_or(0) <= done {
+                            sp.line_latest_valid_bits.get(l).copied().unwrap_or(0)
+                        } else {
+                            sp.valid_bits.get(l).copied().unwrap_or(0)
+                        };
+                        if (bits & mask) != 0 {
+                            may_overlap = true;
+                            break;
+                        }
+                    }
+                    if !may_overlap {
+                        continue;
+                    }
+                }
             }
             let mut next = self.last_of_page.get(&page).copied();
             while let Some(number) = next
                 && let Some(write) = self.get(number)
                 && write.seq > done
             {
+                *walk_steps = walk_steps.saturating_add(1);
                 if write.phys < end && phys < write.phys.saturating_add(u64::from(write.len)) {
                     if write.writes != Some(expected_writes) {
                         return false;
@@ -1172,6 +1280,14 @@ struct LocalFrontCounters {
     gpu_has_newer: u64,
     being_written: u64,
     order_unknown: u64,
+    shadow_no_ovl: u64,
+    shadow_full: u64,
+    shadow_part: u64,
+    shadow_ord_unk: u64,
+    shadow_fb_prev_ep: u64,
+    shadow_fb_min_seq: u64,
+    shadow_fb_other: u64,
+    over_walk_steps: u64,
 }
 
 impl LocalFrontCounters {
@@ -1191,6 +1307,14 @@ impl LocalFrontCounters {
         add(&dst.gpu_has_newer, &mut self.gpu_has_newer);
         add(&dst.being_written, &mut self.being_written);
         add(&dst.order_unknown, &mut self.order_unknown);
+        add(&dst.shadow_no_ovl, &mut self.shadow_no_ovl);
+        add(&dst.shadow_full, &mut self.shadow_full);
+        add(&dst.shadow_part, &mut self.shadow_part);
+        add(&dst.shadow_ord_unk, &mut self.shadow_ord_unk);
+        add(&dst.shadow_fb_prev_ep, &mut self.shadow_fb_prev_ep);
+        add(&dst.shadow_fb_min_seq, &mut self.shadow_fb_min_seq);
+        add(&dst.shadow_fb_other, &mut self.shadow_fb_other);
+        add(&dst.over_walk_steps, &mut self.over_walk_steps);
     }
 }
 
@@ -1641,7 +1765,7 @@ impl TrackerState {
         }
         let mut done = *cached_done.get_or_insert_with(|| shared.done.load(Ordering::Acquire));
         let mut q = self.pending.try_shadow_query(phys, len, done, writes);
-        if matches!(q, ShadowQuery::Fallback | ShadowQuery::OrderUnknown) {
+        if matches!(q, ShadowQuery::Fallback(_) | ShadowQuery::OrderUnknown) {
             let fresh_done = shared.done.load(Ordering::Acquire);
             if fresh_done != done {
                 done = fresh_done;
@@ -1653,6 +1777,8 @@ impl TrackerState {
         let now = copy.now.get_mut(..read)?;
         match q {
             ShadowQuery::NoOverlap => {
+                self.front_counters.shadow_no_ovl =
+                    self.front_counters.shadow_no_ovl.saturating_add(1);
                 if let Some(changed) = memory.read_constants_if_changed(phys, now) {
                     self.front_counters.read = self.front_counters.read.saturating_add(1);
                     if changed {
@@ -1678,6 +1804,8 @@ impl TrackerState {
                 return Some(());
             }
             ShadowQuery::FullShadow => {
+                self.front_counters.shadow_full =
+                    self.front_counters.shadow_full.saturating_add(1);
                 self.front_counters.read = self.front_counters.read.saturating_add(1);
                 if self.pending.copy_full_shadow_into(phys, now) {
                     copy.changed = true;
@@ -1687,6 +1815,8 @@ impl TrackerState {
                 return Some(());
             }
             ShadowQuery::PartialShadow => {
+                self.front_counters.shadow_part =
+                    self.front_counters.shadow_part.saturating_add(1);
                 self.scratch.resize(read, 0);
                 if !memory.read_constants(phys, &mut self.scratch) {
                     self.front_counters.not_in_one_piece =
@@ -1705,18 +1835,37 @@ impl TrackerState {
                 return Some(());
             }
             ShadowQuery::OrderUnknown => {
+                self.front_counters.shadow_ord_unk =
+                    self.front_counters.shadow_ord_unk.saturating_add(1);
                 self.front_counters.order_unknown =
                     self.front_counters.order_unknown.saturating_add(1);
                 return None;
             }
-            ShadowQuery::Fallback => {}
+            ShadowQuery::Fallback(reason) => match reason {
+                FallbackReason::PrevEpoch => {
+                    self.front_counters.shadow_fb_prev_ep =
+                        self.front_counters.shadow_fb_prev_ep.saturating_add(1);
+                }
+                FallbackReason::MinSeq => {
+                    self.front_counters.shadow_fb_min_seq =
+                        self.front_counters.shadow_fb_min_seq.saturating_add(1);
+                }
+                FallbackReason::Other => {
+                    self.front_counters.shadow_fb_other =
+                        self.front_counters.shadow_fb_other.saturating_add(1);
+                }
+            },
         }
         // Another write since the front saw them came before or after them, and only the data stage
         // knows which.
-        if !self
-            .pending
-            .over_if_matching(phys, len, done, writes, &mut self.scratch_writes)
-        {
+        if !self.pending.over_if_matching_counted(
+            phys,
+            len,
+            done,
+            writes,
+            &mut self.scratch_writes,
+            &mut self.front_counters.over_walk_steps,
+        ) {
             self.front_counters.order_unknown =
                 self.front_counters.order_unknown.saturating_add(1);
             return None;
@@ -2189,12 +2338,12 @@ mod tests {
         // While seq=10 is still live (done=5), mixed live epochs fall back cleanly.
         assert_eq!(
             pw.try_shadow_query(0x1000, 16, 5, 6),
-            ShadowQuery::Fallback
+            ShadowQuery::Fallback(FallbackReason::PrevEpoch)
         );
         assert!(!pw.over_if_matching(0x1000, 16, 5, 6, &mut out));
         assert_eq!(
             pw.try_shadow_query(0x1010, 16, 5, 6),
-            ShadowQuery::Fallback
+            ShadowQuery::Fallback(FallbackReason::PrevEpoch)
         );
         assert!(pw.over_if_matching(0x1010, 16, 5, 6, &mut out));
 
@@ -2240,8 +2389,9 @@ mod tests {
             ShadowQuery::FullShadow
         );
 
-        // All-None live line returns OrderUnknown; None mixed with finite falls back while live
-        // and self-heals once the None write drains.
+        // All-None live line returns OrderUnknown; None mixed with finite short-circuits to
+        // OrderUnknown when the query covers all valid bits on the line, and self-heals once the
+        // None write drains.
         let mut pw = PendingWrites::default();
         pw.push(10, 0x1000, &[1u8; 16], None, 0);
         assert_eq!(
@@ -2251,7 +2401,7 @@ mod tests {
         pw.push(12, 0x1010, &[2u8; 16], Some(7), 0);
         assert_eq!(
             pw.try_shadow_query(0x1000, 32, 0, 7),
-            ShadowQuery::Fallback
+            ShadowQuery::OrderUnknown
         );
         assert_eq!(
             pw.try_shadow_query(0x1010, 16, 11, 7),
@@ -2263,13 +2413,17 @@ mod tests {
         );
 
         // Partially-drained single-epoch line (line_latest_min_seq <= done < line_max_seq)
-        // returns Fallback so mismatched old writes do not falsely trigger OrderUnknown.
+        // short-circuits when the query covers all valid bits and falls back on partial overlap.
         let mut pw = PendingWrites::default();
         pw.push(10, 0x1000, &[1u8; 16], Some(5), 0);
         pw.push(20, 0x1010, &[2u8; 16], Some(5), 0);
         assert_eq!(
             pw.try_shadow_query(0x1000, 32, 15, 6),
-            ShadowQuery::Fallback
+            ShadowQuery::OrderUnknown
+        );
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 16, 15, 6),
+            ShadowQuery::Fallback(FallbackReason::MinSeq)
         );
 
         // unknown_until > done returns OrderUnknown immediately.

@@ -302,46 +302,73 @@ impl Maxwell3dVkSession {
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_tex_ns, t_tex);
 
-        // Only to make an image may others have to go, so skip all protection lookups otherwise.
-        let surfaces = &self.resident_surfaces;
-        let is_missing = |handle: Option<ImageHandle>, key: &ResidentSurfaceKey| {
-            !handle.is_some_and(|h| surfaces.get_by_handle(h).is_some_and(|e| !e.is_partial()))
-                && surfaces.handle_for_key(key).is_none()
-        };
-        let makes_images = (req.rts.iter().flatten()).any(|rt| is_missing(rt.handle, &rt.key))
-            || req.zeta.is_some_and(|z| is_missing(z.handle, &z.key))
-            || (req.resident_storage_images.iter()).any(|rsi| is_missing(rsi.handle, &rsi.key));
+        // Single-pass O(1) resolution of RT, ZETA, and storage-image handles via `find_with_id`.
+        // Only when any target is missing (`makes_images == true`, < 0.05% of draws) do we build
+        // `protected_handles` and take the creation/eviction path.
+        let mut resolved_rts: [Option<ImageHandle>; MAX_COLOR_ATTACHMENTS] =
+            [None; MAX_COLOR_ATTACHMENTS];
+        let mut makes_images = false;
+        for (idx, opt_rt) in req.rts.iter().enumerate() {
+            if let Some(rt) = opt_rt {
+                let found = self
+                    .resident_surfaces
+                    .find_with_id(&rt.key, rt.handle, rt.image_id);
+                if let Some(slot) = resolved_rts.get_mut(idx) {
+                    *slot = found;
+                }
+                if found.is_none() {
+                    makes_images = true;
+                }
+            }
+        }
+        let resolved_zeta = req.zeta.and_then(|z| {
+            let found = self
+                .resident_surfaces
+                .find_with_id(&z.key, z.handle, z.image_id);
+            if found.is_none() {
+                makes_images = true;
+            }
+            found
+        });
+        if !makes_images && !req.resident_storage_images.is_empty() {
+            makes_images = req.resident_storage_images.iter().any(|rsi| {
+                self.resident_surfaces
+                    .find_with_id(&rsi.key, rsi.handle, None)
+                    .is_none()
+            });
+        }
         if makes_images {
             let protected_handles = &mut scratch.protected_handles;
-            for rt in req.rts.iter().flatten() {
-                if let Some(h) = rt
-                    .handle
-                    .or_else(|| self.resident_surfaces.handle_for_key(&rt.key))
+            for (idx, opt_rt) in req.rts.iter().enumerate() {
+                if let Some(rt) = opt_rt
+                    && let Some(h) = resolved_rts.get(idx).copied().flatten().or_else(|| {
+                        self.resident_surfaces
+                            .find_with_id(&rt.key, rt.handle, rt.image_id)
+                    })
                 {
                     protected_handles.push(h);
                 }
             }
-            if let Some(z) = req.zeta
-                && let Some(h) = z
-                    .handle
-                    .or_else(|| self.resident_surfaces.handle_for_key(&z.key))
-            {
+            if let Some(h) = resolved_zeta {
                 protected_handles.push(h);
             }
             for rtex in req.resident_textures {
                 match &rtex.source {
                     ResidentTexSource::Direct {
                         handle,
+                        image_id,
                         surface_key,
                         ..
                     }
                     | ResidentTexSource::FeedbackCopy {
                         handle,
+                        image_id,
                         surface_key,
                         ..
                     } => {
-                        if let Some(h) =
-                            (*handle).or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                        if let Some(h) = self
+                            .resident_surfaces
+                            .find_with_id(surface_key, *handle, *image_id)
                         {
                             protected_handles.push(h);
                         }
@@ -354,9 +381,9 @@ impl Maxwell3dVkSession {
                 }
             }
             for rsi in req.resident_storage_images {
-                if let Some(h) = rsi
-                    .handle
-                    .or_else(|| self.resident_surfaces.handle_for_key(&rsi.key))
+                if let Some(h) = self
+                    .resident_surfaces
+                    .find_with_id(&rsi.key, rsi.handle, None)
                 {
                     protected_handles.push(h);
                 }
@@ -370,14 +397,21 @@ impl Maxwell3dVkSession {
         // Ensure all RT and ZETA resident entries exist and upload initial data for misses.
         let rt_handles = &mut scratch.rt_handles;
         let rt_upload_bufs = &mut scratch.rt_upload_bufs;
-        for opt_rt in req.rts {
+        for (idx, opt_rt) in req.rts.iter().enumerate() {
             let Some(rt) = opt_rt else {
                 rt_handles.push(None);
                 rt_upload_bufs.push(None);
                 continue;
             };
-            let h = if rt.initial_pixels.is_none()
-                && let Some(cand_h) = rt.handle
+            let resolved_h = resolved_rts.get(idx).copied().flatten();
+            let h = if !makes_images
+                && rt.initial_pixels.is_none()
+                && let Some(cand_h) = resolved_h
+                && (self.deferred_rests.is_empty()
+                    || !self
+                        .resident_surfaces
+                        .get_by_handle(cand_h)
+                        .is_some_and(|e| e.deferred_leftover))
                 && self
                     .resident_surfaces
                     .touch_and_sync_packing_meta(cand_h, &rt.packing_meta)
@@ -385,7 +419,7 @@ impl Maxwell3dVkSession {
                 cand_h
             } else {
                 let h_opt = self.ensure_resident_color_entry(
-                    rt.handle,
+                    resolved_h.or(rt.handle),
                     &rt.key,
                     rt.vk_format,
                     rt.packing_meta.clone(),
@@ -413,9 +447,15 @@ impl Maxwell3dVkSession {
         let mut zeta_handle: Option<ImageHandle> = None;
         let mut zeta_upload_bufs: Option<ZetaUpload> = None;
         if let Some(z) = req.zeta {
-            let h = if z.initial_depth.is_none()
+            let h = if !makes_images
+                && z.initial_depth.is_none()
                 && z.initial_stencil.is_none()
-                && let Some(cand_h) = z.handle
+                && let Some(cand_h) = resolved_zeta
+                && (self.deferred_rests.is_empty()
+                    || !self
+                        .resident_surfaces
+                        .get_by_handle(cand_h)
+                        .is_some_and(|e| e.deferred_leftover))
                 && self
                     .resident_surfaces
                     .touch_and_sync_packing_meta(cand_h, &z.packing_meta)
@@ -423,7 +463,7 @@ impl Maxwell3dVkSession {
                 cand_h
             } else {
                 let h_opt = self.ensure_resident_zeta_entry(
-                    z.handle,
+                    resolved_zeta.or(z.handle),
                     &z.key,
                     z.depth_format,
                     z.packing_meta.clone(),
@@ -506,18 +546,15 @@ impl Maxwell3dVkSession {
             match &rtex.source {
                 ResidentTexSource::Direct {
                     handle,
+                    image_id,
                     surface_key,
                     vk_format,
                     aspect,
                     swizzle,
                 } => {
-                    let resolved_h = (*handle)
-                        .filter(|&h| {
-                            self.resident_surfaces
-                                .get_by_handle(h)
-                                .is_some_and(|e| !e.is_partial())
-                        })
-                        .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                    let resolved_h = self
+                        .resident_surfaces
+                        .find_with_id(surface_key, *handle, *image_id)
                         .ok_or_else(finished_err)?;
                     if !self.deferred_rests.is_empty()
                         && self
@@ -567,19 +604,16 @@ impl Maxwell3dVkSession {
                 }
                 ResidentTexSource::FeedbackCopy {
                     handle,
+                    image_id,
                     surface_key,
                     vk_format,
                     aspect,
                     swizzle,
                     copy_extent,
                 } => {
-                    let resolved_h = (*handle)
-                        .filter(|&h| {
-                            self.resident_surfaces
-                                .get_by_handle(h)
-                                .is_some_and(|e| !e.is_partial())
-                        })
-                        .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                    let resolved_h = self
+                        .resident_surfaces
+                        .find_with_id(surface_key, *handle, *image_id)
                         .ok_or_else(finished_err)?;
                     if !self.deferred_rests.is_empty()
                         && self

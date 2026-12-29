@@ -482,6 +482,7 @@ impl<'a> SampledTexture<'a> {
         let source = if view.copied || is_written {
             ResidentTexSource::FeedbackCopy {
                 handle: surface.handle,
+                image_id: Some(surface.image_id),
                 surface_key: surface.key,
                 vk_format: view.vk_format,
                 aspect: view.aspect,
@@ -491,6 +492,7 @@ impl<'a> SampledTexture<'a> {
         } else {
             ResidentTexSource::Direct {
                 handle: surface.handle,
+                image_id: Some(surface.image_id),
                 surface_key: surface.key,
                 vk_format: view.vk_format,
                 aspect: view.aspect,
@@ -732,6 +734,7 @@ impl<'a> SampledTexture<'a> {
         Ok(MipChainSlice {
             surface: surface.key.clone(),
             handle: surface.handle,
+            image_id: None,
             layer: 0,
             mip: 0,
             width: self.tic.width,
@@ -1009,6 +1012,7 @@ impl Chain {
         self.slices.push(MipChainSlice {
             surface: found.surface.key,
             handle: found.surface.handle,
+            image_id: Some(found.surface.image_id),
             layer,
             mip,
             width: level.width,

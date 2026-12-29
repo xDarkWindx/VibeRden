@@ -914,6 +914,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                             let source = match &fr.source {
                                 CachedResidentTexFastSource::Single {
                                     handle,
+                                    image_id,
                                     surface_key,
                                     copy_extent,
                                     ..
@@ -926,6 +927,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                         rctx.feedback_copies.fetch_add(1, Ordering::Relaxed);
                                         ResidentTexSource::FeedbackCopy {
                                             handle: *handle,
+                                            image_id: Some(*image_id),
                                             surface_key: surface_key.clone(),
                                             vk_format: fr.vk_format,
                                             aspect: fr.aspect,
@@ -936,6 +938,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                         rctx.as_tex_hits.fetch_add(1, Ordering::Relaxed);
                                         ResidentTexSource::Direct {
                                             handle: *handle,
+                                            image_id: Some(*image_id),
                                             surface_key: surface_key.clone(),
                                             vk_format: fr.vk_format,
                                             aspect: fr.aspect,
@@ -1155,6 +1158,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                 vk_format,
                                 aspect,
                                 swizzle,
+                                ..
                             } => {
                                 if let Some(snap) = rctx.surfaces.get(surface_key) {
                                     let region_epochs = if snap.dirty_on_gpu {
@@ -1214,6 +1218,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                 aspect,
                                 swizzle,
                                 copy_extent,
+                                ..
                             } => {
                                 if let Some(snap) = rctx.surfaces.get(surface_key) {
                                     let region_epochs = if snap.dirty_on_gpu {

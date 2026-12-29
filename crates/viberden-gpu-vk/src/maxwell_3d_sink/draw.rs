@@ -272,12 +272,13 @@ pub(super) struct DrawnTarget {
     format: MaxwellRtFormat,
 }
 
-/// Key, packing, format and handle of a color target that the GPU already owns.
+/// Key, packing, format, handle and image_id of a color target that the GPU already owns.
 type DirtyRt = (
     ResidentSurfaceKey,
     ResidentSurfacePackingMeta,
     MaxwellRtFormat,
-    ImageHandle,
+    Option<ImageHandle>,
+    u64,
 );
 
 /// Shader keys, translations and vertex layout of a draw, owned or cached.
@@ -1420,16 +1421,19 @@ impl ImageStage {
                     {
                         ResidentTexSource::Direct {
                             handle,
+                            image_id,
                             surface_key,
                             ..
                         }
                         | ResidentTexSource::FeedbackCopy {
                             handle,
+                            image_id,
                             surface_key,
                             ..
                         } => surfaces.get(surface_key).is_some_and(|s| {
                             if s.dirty_on_gpu {
                                 *handle = s.handle;
+                                *image_id = Some(s.image_id);
                                 return true;
                             }
                             all_dirty_now = false;
@@ -1448,6 +1452,7 @@ impl ImageStage {
                                     overflow_ids.push((s.image_id, &s.page_stamps));
                                 }
                                 *handle = s.handle;
+                                *image_id = Some(s.image_id);
                                 true
                             }
                         }),
@@ -2913,67 +2918,79 @@ impl ImageStage {
                         cached.resident_slots.retain(|r| !slot_was_changed(r.slot));
                         cached.mip_chain_slots.retain(|r| !slot_was_changed(r.slot));
                         for r in &newly_bound_res {
-                            let (handle, surface_key, vk_format, aspect, swizzle, copy_extent) =
-                                match &r.source {
-                                    ResidentTexSource::Direct {
-                                        handle,
-                                        surface_key,
-                                        vk_format,
-                                        aspect,
-                                        swizzle,
-                                    } => (
-                                        *handle,
-                                        surface_key.clone(),
-                                        *vk_format,
-                                        *aspect,
-                                        *swizzle,
-                                        None,
-                                    ),
-                                    ResidentTexSource::FeedbackCopy {
-                                        handle,
-                                        surface_key,
-                                        vk_format,
-                                        aspect,
-                                        swizzle,
-                                        copy_extent,
-                                    } => (
-                                        *handle,
-                                        surface_key.clone(),
-                                        *vk_format,
-                                        *aspect,
-                                        *swizzle,
-                                        *copy_extent,
-                                    ),
-                                    // Textures of the heap are drawn in full or not bound.
-                                    ResidentTexSource::MipChainAssemble {
-                                        mips,
-                                        guest_levels: _,
-                                        mip_levels,
-                                        array_layers,
-                                        cube_compatible,
-                                        vk_format,
-                                        aspect,
-                                        swizzle,
-                                    } => {
-                                        cached.mip_chain_slots.push(CachedHeapMipChainSlot {
-                                            slot: r.slot,
-                                            mips: mips.clone(),
-                                            mip_levels: *mip_levels,
-                                            array_layers: *array_layers,
-                                            cube_compatible: *cube_compatible,
-                                            vk_format: *vk_format,
-                                            aspect: *aspect,
-                                            swizzle: *swizzle,
-                                            view_type: r.view_type,
-                                            sampler: r.sampler,
-                                            dirty: false,
-                                        });
-                                        continue;
-                                    }
-                                };
+                            let (
+                                handle,
+                                image_id,
+                                surface_key,
+                                vk_format,
+                                aspect,
+                                swizzle,
+                                copy_extent,
+                            ) = match &r.source {
+                                ResidentTexSource::Direct {
+                                    handle,
+                                    image_id,
+                                    surface_key,
+                                    vk_format,
+                                    aspect,
+                                    swizzle,
+                                } => (
+                                    *handle,
+                                    *image_id,
+                                    surface_key.clone(),
+                                    *vk_format,
+                                    *aspect,
+                                    *swizzle,
+                                    None,
+                                ),
+                                ResidentTexSource::FeedbackCopy {
+                                    handle,
+                                    image_id,
+                                    surface_key,
+                                    vk_format,
+                                    aspect,
+                                    swizzle,
+                                    copy_extent,
+                                } => (
+                                    *handle,
+                                    *image_id,
+                                    surface_key.clone(),
+                                    *vk_format,
+                                    *aspect,
+                                    *swizzle,
+                                    *copy_extent,
+                                ),
+                                // Textures of the heap are drawn in full or not bound.
+                                ResidentTexSource::MipChainAssemble {
+                                    mips,
+                                    guest_levels: _,
+                                    mip_levels,
+                                    array_layers,
+                                    cube_compatible,
+                                    vk_format,
+                                    aspect,
+                                    swizzle,
+                                } => {
+                                    cached.mip_chain_slots.push(CachedHeapMipChainSlot {
+                                        slot: r.slot,
+                                        mips: mips.clone(),
+                                        mip_levels: *mip_levels,
+                                        array_layers: *array_layers,
+                                        cube_compatible: *cube_compatible,
+                                        vk_format: *vk_format,
+                                        aspect: *aspect,
+                                        swizzle: *swizzle,
+                                        view_type: r.view_type,
+                                        sampler: r.sampler,
+                                        dirty: false,
+                                    });
+                                    continue;
+                                }
+                            };
                             cached.resident_slots.push(CachedHeapResidentSlot {
                                 slot: r.slot,
                                 handle,
+                                image_id,
                                 surface_key,
                                 vk_format,
                                 aspect,
@@ -3243,6 +3260,7 @@ impl ImageStage {
                                 match &r.source {
                                     ResidentTexSource::Direct {
                                         handle,
+                                        image_id,
                                         surface_key,
                                         vk_format,
                                         aspect,
@@ -3251,6 +3269,7 @@ impl ImageStage {
                                         resident_slots.push(CachedHeapResidentSlot {
                                             slot: r.slot,
                                             handle: *handle,
+                                            image_id: *image_id,
                                             surface_key: surface_key.clone(),
                                             vk_format: *vk_format,
                                             aspect: *aspect,
@@ -3263,6 +3282,7 @@ impl ImageStage {
                                     }
                                     ResidentTexSource::FeedbackCopy {
                                         handle,
+                                        image_id,
                                         surface_key,
                                         vk_format,
                                         aspect,
@@ -3272,6 +3292,7 @@ impl ImageStage {
                                         resident_slots.push(CachedHeapResidentSlot {
                                             slot: r.slot,
                                             handle: *handle,
+                                            image_id: *image_id,
                                             surface_key: surface_key.clone(),
                                             vk_format: *vk_format,
                                             aspect: *aspect,
@@ -3689,7 +3710,8 @@ impl ImageStage {
         let mut memo_zeta_entry: Option<(
             ResidentSurfaceKey,
             ResidentSurfacePackingMeta,
-            ImageHandle,
+            Option<ImageHandle>,
+            u64,
         )> = None;
         let mut verify_pre_depth: Option<Vec<u8>> = None;
         let mut verify_pre_stencil: Option<Vec<u8>> = None;
@@ -3762,9 +3784,9 @@ impl ImageStage {
                     {
                         is_hit = self.try_hit_partial_clean_watch(key, img_id, bus);
                     }
-                    if is_dirty && let Some(h) = snap_handle {
+                    if is_dirty && let Some(img_id) = snap_image_id {
                         if let Some(ref mut v) = all_rt_dirty_handles {
-                            v.push(Some((key.clone(), packing.clone(), *fmt, h)));
+                            v.push(Some((key.clone(), packing.clone(), *fmt, snap_handle, img_id)));
                         }
                     } else {
                         all_rt_dirty_handles = None;
@@ -3831,6 +3853,7 @@ impl ImageStage {
                     let vk_format = map_rt_format_to_vk(*fmt);
                     resident_rts.push(Some(ResidentRtAttachmentReq {
                         handle: snap_handle,
+                        image_id: snap_image_id,
                         key: key.clone(),
                         rt_format: *fmt,
                         vk_format,
@@ -3879,8 +3902,8 @@ impl ImageStage {
                     {
                         is_hit = self.try_hit_partial_clean_watch(key, img_id, bus);
                     }
-                    if is_dirty && let Some(h) = snap_handle {
-                        memo_zeta_entry = Some((key.clone(), packing.clone(), h));
+                    if is_dirty && let Some(img_id) = snap_image_id {
+                        memo_zeta_entry = Some((key.clone(), packing.clone(), snap_handle, img_id));
                     } else {
                         all_rt_dirty_handles = None;
                     }
@@ -3947,6 +3970,7 @@ impl ImageStage {
                     };
                     Some(ResidentZetaAttachmentReq {
                         handle: snap_handle,
+                        image_id: snap_image_id,
                         key: key.clone(),
                         depth_format,
                         initial_depth,
@@ -3977,10 +4001,11 @@ impl ImageStage {
                     let mut memo_rts = Vec::with_capacity(rt_entries.len());
                     let mut rt_hit_count = 0u64;
                     for opt_entry in &rt_entries {
-                        if let Some((key, packing, fmt, h)) = opt_entry {
+                        if let Some((key, packing, fmt, h, img_id)) = opt_entry {
                             rt_hit_count = rt_hit_count.saturating_add(1);
                             memo_rts.push(Some(ResidentRtAttachmentReq {
-                                handle: Some(*h),
+                                handle: *h,
+                                image_id: Some(*img_id),
                                 key: key.clone(),
                                 rt_format: *fmt,
                                 vk_format: map_rt_format_to_vk(*fmt),
@@ -3993,9 +4018,10 @@ impl ImageStage {
                             memo_rts.push(None);
                         }
                     }
-                    let memo_zeta = memo_zeta_entry.as_ref().map(|(key, packing, h)| {
+                    let memo_zeta = memo_zeta_entry.as_ref().map(|(key, packing, h, img_id)| {
                         ResidentZetaAttachmentReq {
-                            handle: Some(*h),
+                            handle: *h,
+                            image_id: Some(*img_id),
                             key: key.clone(),
                             depth_format,
                             initial_depth: None,

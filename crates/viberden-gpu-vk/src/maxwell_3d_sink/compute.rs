@@ -171,6 +171,7 @@ fn drawn_texture(binding: ResidentTexBinding, ranges: Vec<GpuVAddrRange>) -> Opt
         ),
         ResidentTexSource::FeedbackCopy {
             handle,
+            image_id,
             surface_key,
             vk_format,
             aspect,
@@ -186,6 +187,7 @@ fn drawn_texture(binding: ResidentTexBinding, ranges: Vec<GpuVAddrRange>) -> Opt
                 slices: Arc::from([MipChainSlice {
                     surface: surface_key,
                     handle,
+                    image_id,
                     layer: 0,
                     mip: 0,
                     width,

@@ -1035,15 +1035,18 @@ impl Maxwell3dVkSession {
             let surfaces = match &binding.source {
                 ResidentTexSource::Direct {
                     handle,
+                    image_id,
                     surface_key,
                     ..
                 }
                 | ResidentTexSource::FeedbackCopy {
                     handle,
+                    image_id,
                     surface_key,
                     ..
-                } => (*handle)
-                    .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                } => self
+                    .resident_surfaces
+                    .find_with_id(surface_key, *handle, *image_id)
                     .into_iter()
                     .collect(),
                 ResidentTexSource::MipChainAssemble { mips, .. } => mips

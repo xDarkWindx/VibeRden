@@ -184,6 +184,8 @@ pub(crate) struct MipChainSlice {
     pub(crate) surface: ResidentSurfaceKey,
     /// Where the surface was when it was looked up: spares the search for `surface`.
     pub(crate) handle: Option<ImageHandle>,
+    /// Globally unique `image_id` when looked up from a whole, key-matched snapshot.
+    pub(crate) image_id: Option<u64>,
     pub(crate) layer: u32,
     pub(crate) mip: u32,
     pub(crate) width: u32,
@@ -212,7 +214,10 @@ impl MipChainSlice {
                 .filter_map(|&id| table.find_by_image_id(id).and_then(|entry| entry.handle))
                 .collect();
         }
-        table.find(&self.surface, self.handle).into_iter().collect()
+        table
+            .find_with_id(&self.surface, self.handle, self.image_id)
+            .into_iter()
+            .collect()
     }
 }
 

@@ -262,7 +262,7 @@ impl Maxwell3dVkSession {
                     }
                 } else if let Some(id) = self
                     .resident_surfaces
-                    .find(&slice.surface, slice.handle)
+                    .find_with_id(&slice.surface, slice.handle, slice.image_id)
                     .and_then(|h| self.resident_surfaces.get_by_handle(h))
                     .filter(|e| e.deferred_leftover)
                     .map(|e| e.image_id)
@@ -305,7 +305,7 @@ impl Maxwell3dVkSession {
             } else {
                 let entry = self
                     .resident_surfaces
-                    .find(&first.surface, first.handle)
+                    .find_with_id(&first.surface, first.handle, first.image_id)
                     .and_then(|handle| self.resident_surfaces.get_by_handle(handle))
                     .ok_or_else(finished_err)?;
                 (
@@ -370,8 +370,9 @@ impl Maxwell3dVkSession {
             .get_or_create_view(dev, (req.vk_format, req.aspect, req.swizzle, req.view_type))?;
         let image = cached.fb.image;
         let surfaces = &self.resident_surfaces;
-        let version_of = |key: &ResidentSurfaceKey, handle| {
-            let entry = (surfaces.find(key, handle)).and_then(|at| surfaces.get_by_handle(at));
+        let version_of = |key: &ResidentSurfaceKey, handle, image_id| {
+            let entry = (surfaces.find_with_id(key, handle, image_id))
+                .and_then(|at| surfaces.get_by_handle(at));
             let entry = entry.ok_or_else(finished_err)?;
             Ok((entry.image_id, entry.content.producer_gen()))
         };
@@ -393,7 +394,8 @@ impl Maxwell3dVkSession {
                     zeta_guest_format: key.zeta_guest_format,
                 }
             } else {
-                let (image_id, producer_gen) = version_of(&slice.surface, slice.handle)?;
+                let (image_id, producer_gen) =
+                    version_of(&slice.surface, slice.handle, slice.image_id)?;
                 LevelContent::Surface {
                     image_id,
                     producer_gen,

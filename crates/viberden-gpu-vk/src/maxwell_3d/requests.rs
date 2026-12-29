@@ -106,6 +106,7 @@ pub(crate) enum ResidentTexSource {
     /// Sample directly from the resident `VkImage` (not an active write target of this draw).
     Direct {
         handle: Option<ImageHandle>,
+        image_id: Option<u64>,
         surface_key: ResidentSurfaceKey,
         vk_format: vk::Format,
         aspect: vk::ImageAspectFlags,
@@ -115,6 +116,7 @@ pub(crate) enum ResidentTexSource {
     /// copy GPU-to-GPU via `vkCmdCopyImage` first.
     FeedbackCopy {
         handle: Option<ImageHandle>,
+        image_id: Option<u64>,
         surface_key: ResidentSurfaceKey,
         vk_format: vk::Format,
         aspect: vk::ImageAspectFlags,
@@ -271,6 +273,7 @@ pub(crate) type ResidentBlit2dResult = (u64, u64, bool, u64);
 /// Per-RT attachment descriptor for [`Maxwell3dVkSession::execute_resident_draw`].
 pub(crate) struct ResidentRtAttachmentReq {
     pub(crate) handle: Option<ImageHandle>,
+    pub(crate) image_id: Option<u64>,
     pub(crate) key: ResidentSurfaceKey,
     pub(crate) rt_format: MaxwellRtFormat,
     pub(crate) vk_format: vk::Format,
@@ -283,6 +286,7 @@ pub(crate) struct ResidentRtAttachmentReq {
 /// Depth/stencil ZETA attachment descriptor for [`Maxwell3dVkSession::execute_resident_draw`].
 pub(crate) struct ResidentZetaAttachmentReq {
     pub(crate) handle: Option<ImageHandle>,
+    pub(crate) image_id: Option<u64>,
     pub(crate) key: ResidentSurfaceKey,
     pub(crate) depth_format: MaxwellDepthFormat,
     pub(crate) initial_depth: Option<Vec<u8>>,

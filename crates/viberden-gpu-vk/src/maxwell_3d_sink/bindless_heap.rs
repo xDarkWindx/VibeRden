@@ -1250,6 +1250,7 @@ pub(super) fn fetch_bindless_heap(
 pub(super) struct CachedHeapResidentSlot {
     pub(super) slot: u32,
     pub(super) handle: Option<ImageHandle>,
+    pub(super) image_id: Option<u64>,
     pub(super) surface_key: ResidentSurfaceKey,
     pub(super) vk_format: vk::Format,
     pub(super) aspect: vk::ImageAspectFlags,
@@ -1268,6 +1269,7 @@ impl CachedHeapResidentSlot {
         let source = if copy {
             ResidentTexSource::FeedbackCopy {
                 handle: self.handle,
+                image_id: self.image_id,
                 surface_key: self.surface_key.clone(),
                 vk_format: self.vk_format,
                 aspect: self.aspect,
@@ -1277,6 +1279,7 @@ impl CachedHeapResidentSlot {
         } else {
             ResidentTexSource::Direct {
                 handle: self.handle,
+                image_id: self.image_id,
                 surface_key: self.surface_key.clone(),
                 vk_format: self.vk_format,
                 aspect: self.aspect,
@@ -1545,6 +1548,7 @@ pub(super) fn match_candidate_against_surface(
     Some(CachedHeapResidentSlot {
         slot: c.slot,
         handle: surface.handle,
+        image_id: Some(surface.image_id),
         surface_key: surface.key.clone(),
         vk_format: view.vk_format,
         aspect: view.aspect,

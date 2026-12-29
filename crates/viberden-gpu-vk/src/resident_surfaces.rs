@@ -1649,6 +1649,37 @@ impl ResidentSurfaceTable {
             .or_else(|| self.handle_for_key(key))
     }
 
+    /// O(1) lookup by `(last_seen, image_id)` when `image_id` came from a whole, key-matched
+    /// snapshot (`SurfaceMirror::get(key)`), avoiding `ResidentSurfaceKey` hashing and
+    /// `phys_ranges` slice comparisons even when `last_seen` is `None` (optimistic surfaces).
+    #[inline]
+    pub(crate) fn find_with_id(
+        &self,
+        key: &ResidentSurfaceKey,
+        last_seen: Option<ImageHandle>,
+        image_id: Option<u64>,
+    ) -> Option<ImageHandle> {
+        if let Some(id) = image_id {
+            if let Some(h) = last_seen
+                && self
+                    .slots
+                    .get(h)
+                    .is_ok_and(|e| !e.is_partial() && e.image_id == id)
+            {
+                return Some(h);
+            }
+            if let Some(&h) = self.by_image.get(&id)
+                && self
+                    .slots
+                    .get(h)
+                    .is_ok_and(|e| !e.is_partial() && e.image_id == id)
+            {
+                return Some(h);
+            }
+        }
+        self.find(key, last_seen)
+    }
+
     #[must_use]
     pub(crate) fn get_by_handle(&self, handle: ImageHandle) -> Option<&ResidentSurfaceEntry> {
         self.slots.get(handle).ok()

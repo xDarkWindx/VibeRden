@@ -469,9 +469,17 @@ struct ShadowPage {
     unknown_gen: u64,
     /// Highest `seq` written to each 64-byte cache line in this 4 KiB page.
     line_max_seq: [u64; 64],
+    /// Lowest `seq` written to each 64-byte cache line in the current live epoch.
+    line_min_seq: [u64; 64],
     /// Region non-inline write epoch shared by all live pending writes in each 64-byte cache line,
     /// or `u64::MAX` when writes in that line mixed epochs or had `None`.
     line_writes: [u64; 64],
+    /// Inclusive lower bound of finite `writes` epochs among live writes in each 64-byte line
+    /// (`u64::MAX` when none).
+    line_min_writes: [u64; 64],
+    /// Inclusive upper bound of finite `writes` epochs among live writes in each 64-byte line
+    /// (`0` when none).
+    line_max_writes: [u64; 64],
     /// 4096-bit byte-validity bitmap (`valid_bits[b >> 6] & (1 << (b & 63))`).
     valid_bits: [u64; 64],
     data: [u8; 4096],
@@ -482,6 +490,7 @@ enum ShadowQuery {
     NoOverlap,
     FullShadow,
     PartialShadow,
+    OrderUnknown,
     Fallback,
 }
 
@@ -491,7 +500,10 @@ impl ShadowPage {
             max_seq: 0,
             unknown_gen: 0,
             line_max_seq: [0; 64],
+            line_min_seq: [0; 64],
             line_writes: [u64::MAX; 64],
+            line_min_writes: [u64::MAX; 64],
+            line_max_writes: [0; 64],
             valid_bits: [0; 64],
             data: [0; 4096],
         })
@@ -736,7 +748,10 @@ impl PendingWrites {
                 .or_insert_with(|| recycled.unwrap_or_else(ShadowPage::new_zeroed));
             if sp.max_seq <= done || sp.unknown_gen != cur_unknown_gen {
                 sp.line_max_seq = [0; 64];
+                sp.line_min_seq = [0; 64];
                 sp.line_writes = [u64::MAX; 64];
+                sp.line_min_writes = [u64::MAX; 64];
+                sp.line_max_writes = [0; 64];
                 sp.valid_bits = [0; 64];
                 sp.unknown_gen = cur_unknown_gen;
             }
@@ -751,13 +766,37 @@ impl PendingWrites {
                     if let Some(vb) = sp.valid_bits.get_mut(l) {
                         *vb = 0;
                     }
+                    if let Some(ms) = sp.line_min_seq.get_mut(l) {
+                        *ms = seq;
+                    }
                     if let Some(lw) = sp.line_writes.get_mut(l) {
                         *lw = w_tag;
                     }
-                } else if let Some(lw) = sp.line_writes.get_mut(l)
-                    && *lw != w_tag
-                {
-                    *lw = u64::MAX;
+                    let (min_w, max_w) = if w_tag == u64::MAX {
+                        (u64::MAX, 0)
+                    } else {
+                        (w_tag, w_tag)
+                    };
+                    if let Some(mn) = sp.line_min_writes.get_mut(l) {
+                        *mn = min_w;
+                    }
+                    if let Some(mx) = sp.line_max_writes.get_mut(l) {
+                        *mx = max_w;
+                    }
+                } else {
+                    if let Some(lw) = sp.line_writes.get_mut(l)
+                        && *lw != w_tag
+                    {
+                        *lw = u64::MAX;
+                    }
+                    if w_tag != u64::MAX {
+                        if let Some(mn) = sp.line_min_writes.get_mut(l) {
+                            *mn = (*mn).min(w_tag);
+                        }
+                        if let Some(mx) = sp.line_max_writes.get_mut(l) {
+                            *mx = (*mx).max(w_tag);
+                        }
+                    }
                 }
                 if let Some(slot) = sp.line_max_seq.get_mut(l) {
                     *slot = seq;
@@ -796,10 +835,13 @@ impl PendingWrites {
     }
 
     fn try_shadow_query(&self, phys: u64, len: u64, done: u64, writes: u64) -> ShadowQuery {
+        if self.unknown_until > done {
+            return ShadowQuery::OrderUnknown;
+        }
         if self.all.is_empty() || len == 0 {
             return ShadowQuery::NoOverlap;
         }
-        if self.unknown_until > done || writes == u64::MAX {
+        if writes == u64::MAX {
             return ShadowQuery::Fallback;
         }
         let end = phys.saturating_add(len);
@@ -810,6 +852,7 @@ impl PendingWrites {
         }
         let mut any_live = false;
         let mut all_full = true;
+        let mut saw_fallback = false;
         for page in p0..=p1 {
             if !self.bloom_may_contain(page) {
                 all_full = false;
@@ -852,8 +895,17 @@ impl PendingWrites {
                     all_full = false;
                     continue;
                 }
-                if sp.line_writes.get(l).copied().unwrap_or(u64::MAX) != writes {
-                    return ShadowQuery::Fallback;
+                let lw = sp.line_writes.get(l).copied().unwrap_or(u64::MAX);
+                if lw != writes {
+                    if sp.line_min_seq.get(l).copied().unwrap_or(0) > done
+                        && (lw != u64::MAX
+                            || writes < sp.line_min_writes.get(l).copied().unwrap_or(u64::MAX)
+                            || writes > sp.line_max_writes.get(l).copied().unwrap_or(0))
+                    {
+                        return ShadowQuery::OrderUnknown;
+                    }
+                    saw_fallback = true;
+                    continue;
                 }
                 any_live = true;
                 if bits != mask {
@@ -861,7 +913,9 @@ impl PendingWrites {
                 }
             }
         }
-        if !any_live {
+        if saw_fallback {
+            ShadowQuery::Fallback
+        } else if !any_live {
             ShadowQuery::NoOverlap
         } else if all_full {
             ShadowQuery::FullShadow
@@ -958,6 +1012,13 @@ impl PendingWrites {
             if !self.bloom_may_contain(page) {
                 continue;
             }
+            if self
+                .shadow_pages
+                .get(&page)
+                .is_some_and(|sp| sp.max_seq <= done)
+            {
+                continue;
+            }
             let mut next = self.last_of_page.get(&page).copied();
             while let Some(number) = next
                 && let Some(write) = self.get(number)
@@ -997,6 +1058,13 @@ impl PendingWrites {
         }
         for page in p0..=p1 {
             if !self.bloom_may_contain(page) {
+                continue;
+            }
+            if self
+                .shadow_pages
+                .get(&page)
+                .is_some_and(|sp| sp.max_seq <= done)
+            {
                 continue;
             }
             let mut next = self.last_of_page.get(&page).copied();
@@ -1566,7 +1634,7 @@ impl TrackerState {
         }
         let mut done = *cached_done.get_or_insert_with(|| shared.done.load(Ordering::Acquire));
         let mut q = self.pending.try_shadow_query(phys, len, done, writes);
-        if q == ShadowQuery::Fallback {
+        if matches!(q, ShadowQuery::Fallback | ShadowQuery::OrderUnknown) {
             let fresh_done = shared.done.load(Ordering::Acquire);
             if fresh_done != done {
                 done = fresh_done;
@@ -1628,6 +1696,11 @@ impl TrackerState {
                 copy.submit = self.submit;
                 copy.writes = writes;
                 return Some(());
+            }
+            ShadowQuery::OrderUnknown => {
+                self.front_counters.order_unknown =
+                    self.front_counters.order_unknown.saturating_add(1);
+                return None;
             }
             ShadowQuery::Fallback => {}
         }
@@ -1771,7 +1844,7 @@ mod tests {
             let shared = Arc::new(ConstantsShared::new(ConstantsAheadMode::On));
             let mut tracker = ConstantsTracker::new(Arc::clone(&shared));
             tracker.begin_submit(1);
-            let draw = tracker.bind(7, programs(1), &bound(VA, 0x100));
+            let draw = tracker.state.bind(7, programs(1), &bound(VA, 0x100));
             let mut front = Self {
                 tracker,
                 shared,
@@ -1801,7 +1874,8 @@ mod tests {
         fn look(&mut self) -> Option<Box<ConstantsAhead>> {
             let mut out = None;
             self.tracker
-                .look_up(self.draw, EPOCH, &mut out, &mut self.memory);
+                .state
+                .look_up(self.draw, EPOCH, &mut out, &self.shared, &mut self.memory);
             out
         }
 
@@ -1821,7 +1895,8 @@ mod tests {
             self.seq
         }
 
-        fn count(&self, of: impl Fn(&ConstantsCounters) -> &AtomicU64) -> u64 {
+        fn count(&mut self, of: impl Fn(&ConstantsCounters) -> &AtomicU64) -> u64 {
+            self.tracker.state.front_counters.flush(&self.shared.counters);
             of(&self.shared.counters).load(Ordering::Relaxed)
         }
     }
@@ -1988,12 +2063,14 @@ mod tests {
     fn a_window_over_two_parts_of_memory_has_no_count_of_its_own() {
         let mut front = Front::new(16);
         let part = 1 << PART_SHIFT;
-        front.draw = front.tracker.bind(7, programs(1), &bound(part - 8, 0x100));
+        front.draw = front.tracker.state.bind(7, programs(1), &bound(part - 8, 0x100));
         assert!(front.window().is_none());
-        front.draw = front.tracker.bind(7, programs(1), &bound(part - 16, 0x100));
+        front.draw = front.tracker.state.bind(7, programs(1), &bound(part - 16, 0x100));
         assert!(front.window().is_some());
         // Over two pages it gets the writes to both.
-        front.draw = (front.tracker).bind(7, programs(1), &bound(VA + 0xff8, 0x100));
+        front.draw = (front.tracker)
+            .state
+            .bind(7, programs(1), &bound(VA + 0xff8, 0x100));
         front.inline(VA + 0xff0, &[3; 0x20]);
         assert_eq!(front.window().unwrap().bytes[..], [3; 16]);
         front.inline(VA + 0xff0, &[4; 0x20]);
@@ -2004,7 +2081,7 @@ mod tests {
     fn bytes_past_the_buffer_are_zero() {
         let mut front = Front::new(32);
         front.memory.write(VA, &[1; 32]);
-        front.draw = front.tracker.bind(7, programs(1), &bound(VA, 20));
+        front.draw = front.tracker.state.bind(7, programs(1), &bound(VA, 20));
         front.inline(VA + 16, &[2; 16]);
         let found = front.window().unwrap();
         assert_eq!(found.read, 20);
@@ -2019,15 +2096,17 @@ mod tests {
         assert_eq!(front.window().unwrap().bytes.len(), 16);
         front.need(32);
         assert_eq!(front.window().unwrap().bytes.len(), 32);
-        front.draw = front.tracker.bind(7, programs(2), &bound(VA, 0x100));
+        front.draw = front.tracker.state.bind(7, programs(2), &bound(VA, 0x100));
         let ahead = front.look().unwrap();
         assert_eq!(ahead.programs, 1);
         assert!(ahead.needs.is_none() && ahead.found.is_empty());
-        front.draw = front.tracker.bind(7, programs(1), &bound(VA, 0x100));
+        front.draw = front.tracker.state.bind(7, programs(1), &bound(VA, 0x100));
         assert_eq!(front.window().unwrap().bytes.len(), 32);
         // A draw without a number cannot be told what the next one differs in.
         let mut out = front.look();
-        (front.tracker).look_up(front.draw, 0, &mut out, &mut front.memory);
+        (front.tracker)
+            .state
+            .look_up(front.draw, 0, &mut out, &front.shared, &mut front.memory);
         assert!(out.is_none());
     }
 
@@ -2042,7 +2121,7 @@ mod tests {
             bytes: vec![1; 4],
         };
         tracker.note_inline(&batch, 1, &mut memory);
-        assert!(tracker.pending.all.is_empty());
+        assert!(tracker.state.pending.all.is_empty());
         let mut delta = BackDrawDelta::empty();
         delta.state_epoch = EPOCH;
         tracker.for_delta(&mut delta, &mut memory);
@@ -2076,5 +2155,80 @@ mod tests {
         writes.push(last + 2, 0, &many, None, 0);
         writes.push(last + 3, 0, &[1], None, 0);
         assert_eq!(writes.unknown_until, last + 3);
+    }
+
+    #[test]
+    fn shadow_query_short_circuits_mismatched_line_epochs() {
+        let mut out = Vec::new();
+
+        // Single-epoch live mismatch returns OrderUnknown matching over_if_matching == false.
+        let mut pw = PendingWrites::default();
+        pw.push(10, 0x1000, &[1u8; 16], Some(5), 0);
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 16, 0, 6),
+            ShadowQuery::OrderUnknown
+        );
+        assert!(!pw.over_if_matching(0x1000, 16, 0, 6, &mut out));
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 16, 0, 5),
+            ShadowQuery::FullShadow
+        );
+
+        // Mixed-epoch live line returns OrderUnknown outside [min, max] and Fallback inside.
+        let mut pw = PendingWrites::default();
+        pw.push(10, 0x1000, &[1u8; 16], Some(5), 0);
+        pw.push(11, 0x1010, &[2u8; 16], Some(9), 0);
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 32, 0, 4),
+            ShadowQuery::OrderUnknown
+        );
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 32, 0, 10),
+            ShadowQuery::OrderUnknown
+        );
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 32, 0, 7),
+            ShadowQuery::Fallback
+        );
+        assert!(!pw.over_if_matching(0x1000, 32, 0, 4, &mut out));
+        assert!(!pw.over_if_matching(0x1000, 32, 0, 10, &mut out));
+
+        // All-None line returns OrderUnknown; None mixed with finite preserves [min, max].
+        let mut pw = PendingWrites::default();
+        pw.push(10, 0x1000, &[1u8; 16], None, 0);
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 16, 0, 5),
+            ShadowQuery::OrderUnknown
+        );
+        pw.push(11, 0x1010, &[2u8; 16], Some(7), 0);
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 32, 0, 6),
+            ShadowQuery::OrderUnknown
+        );
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 32, 0, 8),
+            ShadowQuery::OrderUnknown
+        );
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 32, 0, 7),
+            ShadowQuery::Fallback
+        );
+
+        // Partially-drained line (line_min_seq <= done < line_max_seq) returns Fallback.
+        let mut pw = PendingWrites::default();
+        pw.push(10, 0x1000, &[1u8; 16], Some(5), 0);
+        pw.push(20, 0x1010, &[2u8; 16], Some(8), 0);
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 32, 15, 8),
+            ShadowQuery::Fallback
+        );
+        assert!(pw.over_if_matching(0x1000, 32, 15, 8, &mut out));
+
+        // unknown_until > done returns OrderUnknown immediately.
+        pw.mark_unknown(30);
+        assert_eq!(
+            pw.try_shadow_query(0x1000, 32, 20, 8),
+            ShadowQuery::OrderUnknown
+        );
     }
 }

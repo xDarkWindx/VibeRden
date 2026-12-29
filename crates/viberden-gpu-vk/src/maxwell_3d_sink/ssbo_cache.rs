@@ -71,6 +71,36 @@ static SSBO_SELF_MARK_FAIL_PART: AtomicU64 = AtomicU64::new(0);
 static SSBO_SELF_MARK_FAIL_PRE: AtomicU64 = AtomicU64::new(0);
 static SSBO_DREF_WHY_LO: AtomicU64 = AtomicU64::new(0);
 static SSBO_DREF_PARTIAL_N: AtomicU64 = AtomicU64::new(0);
+static CURRENT_SSBO_ARM_SITE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+const SSBO_ARM_SITE_NEW_WIN: u8 = 1;
+const SSBO_ARM_SITE_DREF: u8 = 2;
+const SSBO_ARM_SITE_PATCH_INC: u8 = 3;
+const SSBO_ARM_SITE_BULK: u8 = 4;
+const SSBO_ARM_SITE_HOT_COOL: u8 = 5;
+
+struct SsboArmSiteGuard(u8);
+
+impl SsboArmSiteGuard {
+    #[inline]
+    fn enter(site: u8) -> Self {
+        let prev = CURRENT_SSBO_ARM_SITE.swap(site, Ordering::Relaxed);
+        Self(prev)
+    }
+}
+
+impl Drop for SsboArmSiteGuard {
+    #[inline]
+    fn drop(&mut self) {
+        CURRENT_SSBO_ARM_SITE.store(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Returns the active SSBO RO-arming call site tag (`0=other, 1=new_win, 2=dref, 3=patch_inc, 4=bulk, 5=hot_cool`).
+#[must_use]
+pub fn current_ssbo_arm_site() -> u8 {
+    CURRENT_SSBO_ARM_SITE.load(Ordering::Relaxed)
+}
 
 /// Returns SSBO patch & dirty-ref sub-phase breakdown counters.
 #[must_use]
@@ -259,6 +289,7 @@ impl NewWindowWatch {
             (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
         };
         let armed = bus.armed_invalidation_epoch();
+        let _arm_site = SsboArmSiteGuard::enter(SSBO_ARM_SITE_NEW_WIN);
         let stamps = match bus.arm_ro_gpu_range(base, len) {
             Ok(stamps) => stamps,
             Err(GpuExecError::UnmappedGpuVa { .. }) => None,
@@ -1944,6 +1975,7 @@ impl SsboContentCache {
                 for &(start, end) in &parts {
                     let va = GpuVAddr::new(entry_base.saturating_add(start));
                     let len = ByteLen::new(end.saturating_sub(start));
+                    let _arm_site = SsboArmSiteGuard::enter(SSBO_ARM_SITE_HOT_COOL);
                     match bus.arm_ro_gpu_range(va, len) {
                         Ok(Some(armed)) => stamps.extend(armed),
                         Ok(None) | Err(_) => is_tracked = false,
@@ -2924,6 +2956,7 @@ impl SsboContentCache {
         let mut ok = true;
         {
             let _t_darm = NsTimer::start(timing_on, &SSBO_DREF_ARM_NS);
+            let _arm_site = SsboArmSiteGuard::enter(SSBO_ARM_SITE_DREF);
             if let &[(cs, ce)] = spans.as_slice() {
                 let span_va = GpuVAddr::new(entry_base.saturating_add(cs as u64));
                 let span_len = ByteLen::new(ce.saturating_sub(cs) as u64);
@@ -4249,6 +4282,7 @@ impl SsboContentCache {
                                 new_stamps.clear();
                                 {
                                     let _t_arm = NsTimer::start(timing_on, &SSBO_PATCH_INC_ARM_NS);
+                                    let _arm_site = SsboArmSiteGuard::enter(SSBO_ARM_SITE_PATCH_INC);
                                     if let &[(s, e)] = spans.as_slice() {
                                         let span_va =
                                             GpuVAddr::new(entry_base.saturating_add(s as u64));
@@ -4444,6 +4478,7 @@ impl SsboContentCache {
                     } else {
                         SSBO_PATCH_BULK_N.fetch_add(1, Ordering::Relaxed);
                         let _t_bulk = NsTimer::start(timing_on, &SSBO_PATCH_BULK_NS);
+                        let _arm_site = SsboArmSiteGuard::enter(SSBO_ARM_SITE_BULK);
                         if let Some(pre_bulk_armed) = Some(bus.armed_invalidation_epoch())
                             && let Ok(Some(new_stamps)) = bus.arm_ro_gpu_range(base, len)
                         {

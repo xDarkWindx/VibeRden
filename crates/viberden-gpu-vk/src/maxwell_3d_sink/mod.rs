@@ -121,7 +121,7 @@ pub use bindless_heap::{global_heap_diag, global_heap_ns_diag};
 pub use clear::global_clear_diag;
 pub use compute_ssbos::global_cp_ssbo_diag;
 pub use draw::global_rt_miss_diag;
-pub use ssbo_cache::{global_ssbo_patch_diag, global_ssbo_probe_diag};
+pub use ssbo_cache::{current_ssbo_arm_site, global_ssbo_patch_diag, global_ssbo_probe_diag};
 pub use image_writes::{
     ImageWritesInFlight, SharedImageWrites, UnknownWriteSrc, WordInFlight,
     global_image_write_wait_causes, global_unknown_write_src_counts,

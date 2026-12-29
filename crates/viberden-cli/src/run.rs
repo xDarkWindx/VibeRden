@@ -10254,11 +10254,15 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let overlap = self.image_writes.overlap_op_seq(phys_ranges, consumed);
         if let Some(target_op) = overlap {
             let raw_tag = self.inner.scratch.borrow().exec_op_tag;
+            let total_bytes: u64 = if raw_tag == "compute" {
+                phys_ranges.iter().map(|&(_, l)| l).sum()
+            } else {
+                0
+            };
             let tag = if raw_tag == "compute" {
-                let total: u64 = phys_ranges.iter().map(|&(_, l)| l).sum();
-                if total <= 64 {
+                if total_bytes <= 64 {
                     "compute_s64"
-                } else if total <= 4096 {
+                } else if total_bytes <= 4096 {
                     "compute_4k"
                 } else {
                     match caller {
@@ -10276,6 +10280,14 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             self.wait_images_dropping_gate(target_op)?;
             let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             record_d2i_iw_tag_wait(tag, elapsed_ns);
+            if tag == "compute_lg_arm" {
+                record_compute_lg_arm_wait(
+                    viberden_gpu_vk::current_ssbo_arm_site(),
+                    total_bytes,
+                    target_op.saturating_sub(consumed),
+                    elapsed_ns,
+                );
+            }
             if let Some(h) = self.inner.land_handle {
                 h.record_d2i_img_write_wait(elapsed_ns);
             }
@@ -26041,6 +26053,78 @@ fn record_d2i_iw_tag_wait(tag: &'static str, ns: u64) {
     entry.1 = entry.1.saturating_add(ns);
 }
 
+#[derive(Default)]
+struct ComputeLgArmStats {
+    first_at: Option<Instant>,
+    by_site: [(u64, u64); 6],
+    gt_1m: (u64, u64),
+    le_1m: (u64, u64),
+    early: (u64, u64),
+    late: (u64, u64),
+    op_lag_sum: u64,
+}
+
+static COMPUTE_LG_ARM_STATS: std::sync::LazyLock<Mutex<ComputeLgArmStats>> =
+    std::sync::LazyLock::new(|| Mutex::new(ComputeLgArmStats::default()));
+
+fn record_compute_lg_arm_wait(site: u8, total_bytes: u64, op_lag: u64, ns: u64) {
+    let mut st = COMPUTE_LG_ARM_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    let first = *st.first_at.get_or_insert(now);
+    let idx = usize::from(site).min(5);
+    st.by_site[idx].0 = st.by_site[idx].0.saturating_add(1);
+    st.by_site[idx].1 = st.by_site[idx].1.saturating_add(ns);
+    if total_bytes > 1024 * 1024 {
+        st.gt_1m.0 = st.gt_1m.0.saturating_add(1);
+        st.gt_1m.1 = st.gt_1m.1.saturating_add(ns);
+    } else {
+        st.le_1m.0 = st.le_1m.0.saturating_add(1);
+        st.le_1m.1 = st.le_1m.1.saturating_add(ns);
+    }
+    if now.saturating_duration_since(first).as_secs() >= 15 {
+        st.late.0 = st.late.0.saturating_add(1);
+        st.late.1 = st.late.1.saturating_add(ns);
+    } else {
+        st.early.0 = st.early.0.saturating_add(1);
+        st.early.1 = st.early.1.saturating_add(ns);
+    }
+    st.op_lag_sum = st.op_lag_sum.saturating_add(op_lag);
+}
+
+fn format_compute_lg_arm_stats() -> Option<String> {
+    let st = COMPUTE_LG_ARM_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let total_n: u64 = st.by_site.iter().map(|&(c, _)| c).sum();
+    if total_n == 0 {
+        return None;
+    }
+    let names = ["other", "new_win", "dref", "patch_inc", "bulk", "hot_cool"];
+    let mut sites = String::new();
+    for (i, &(c, ns)) in st.by_site.iter().enumerate() {
+        if c > 0 {
+            if !sites.is_empty() {
+                sites.push(' ');
+            }
+            sites.push_str(&format!("{}:{}/{:.1}ms", names[i], c, ns as f64 / 1e6));
+        }
+    }
+    Some(format!(
+        "sites=[{sites}] sz=(>1M:{}/{:.1}ms <=1M:{}/{:.1}ms) phase=(early15s:{}/{:.1}ms late:{}/{:.1}ms) avg_lag={:.1}",
+        st.gt_1m.0,
+        st.gt_1m.1 as f64 / 1e6,
+        st.le_1m.0,
+        st.le_1m.1 as f64 / 1e6,
+        st.early.0,
+        st.early.1 as f64 / 1e6,
+        st.late.0,
+        st.late.1 as f64 / 1e6,
+        st.op_lag_sum as f64 / total_n as f64,
+    ))
+}
+
 fn format_d2i_iw_tag_waits() -> String {
     let map = D2I_IW_TAG_WAITS
         .lock()
@@ -26687,6 +26771,9 @@ fn finish_run_session_artifacts(
             writer.write_config_line(&format!(
                 "[Stop] d2i_iw_causes: unknown={iw_unk} report={iw_rep} range={iw_rng} tags=[{tags_str}] unk_src=({unk_parts})"
             ))?;
+            if let Some(lg_arm) = format_compute_lg_arm_stats() {
+                writer.write_config_line(&format!("[Stop] compute_lg_arm_diag: {lg_arm}"))?;
+            }
         }
         let (h_o1, h_owed, h_stat, h_me, h_mw, h_fpv) = viberden_gpu_vk::global_heap_diag();
         if h_o1 > 0 || h_owed > 0 || h_stat > 0 || h_me > 0 || h_mw > 0 {

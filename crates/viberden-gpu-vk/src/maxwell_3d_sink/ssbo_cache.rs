@@ -550,6 +550,8 @@ pub(crate) struct SsboContentCache {
     pub(super) inval_set_aside_scratch: Vec<u64>,
     pub(super) inval_dirty_hits_scratch: Vec<u64>,
     pub(super) local_ro_hits: u64,
+    /// Thread-local batch accumulator for `SSBO_P_FAST_RO` (flushed every 256 hits and on `Drop`).
+    pub(super) local_fast_ro_hits: LocalFastRoHits,
     /// Monotonic generation bumped whenever any entry is inserted, re-probed, patched, or
     /// re-armed so repeated `invalidate_phys_ranges_with_sig` calls for the same draw target
     /// signature short-circuit in O(1).
@@ -1119,9 +1121,32 @@ impl Default for SsboContentCache {
             inval_set_aside_scratch: Vec::new(),
             inval_dirty_hits_scratch: Vec::new(),
             local_ro_hits: 0,
+            local_fast_ro_hits: LocalFastRoHits::default(),
             refresh_gen: 1,
             inval_sig_cache: Box::new([(0, 0); 64]),
             unmapped_va_cache: Box::new([(u64::MAX, 0, None); 64]),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LocalFastRoHits(u64);
+
+impl LocalFastRoHits {
+    #[inline]
+    fn bump(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+        if self.0 & 255 == 0 {
+            SSBO_P_FAST_RO.fetch_add(256, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for LocalFastRoHits {
+    fn drop(&mut self) {
+        let rem = self.0 & 255;
+        if rem != 0 {
+            SSBO_P_FAST_RO.fetch_add(rem, Ordering::Relaxed);
         }
     }
 }
@@ -3610,7 +3635,7 @@ impl SsboContentCache {
                 entry.armed_invalidation_epoch = cur_armed_fast;
                 entry.last_used = seq;
                 self.hits = self.hits.saturating_add(1);
-                SSBO_P_FAST_RO.fetch_add(1, Ordering::Relaxed);
+                self.local_fast_ro_hits.bump();
                 if let Some(p) = perf {
                     bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                 }

@@ -18,6 +18,21 @@ const IDLE_BATCHES: u32 = 256;
 
 /// Size of the single persistent circular UBO ring buffer (`64 MiB`).
 const UBO_RING_BYTES: u64 = 64 * 1024 * 1024;
+
+#[inline(always)]
+const fn align_up_u64(val: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        Some(val)
+    } else if align.is_power_of_two() {
+        let mask = align - 1;
+        match val.checked_add(mask) {
+            Some(sum) => Some(sum & !mask),
+            None => None,
+        }
+    } else {
+        val.checked_next_multiple_of(align)
+    }
+}
 /// Maximum byte distance behind `head_abs` for reusing a cached static UBO in [`UboRingBuffer`].
 /// Keeping this at `1/4` of the ring guarantees at least `48 MiB` of safe headroom ahead of any
 /// reused static UBO across in-flight batches.
@@ -112,9 +127,12 @@ impl UboRingBuffer {
             self.buffer = VkBufferEntry::create(ctx, self.size_bytes, usage, memory, false).ok();
         }
         let buf = self.buffer.as_ref()?;
-        let align_eff = align.max(1);
-        let mut aligned_abs = self.head_abs.checked_next_multiple_of(align_eff)?;
-        let mut phys_off = aligned_abs % self.size_bytes;
+        let mut aligned_abs = align_up_u64(self.head_abs, align)?;
+        let mut phys_off = if self.size_bytes.is_power_of_two() {
+            aligned_abs & (self.size_bytes - 1)
+        } else {
+            aligned_abs % self.size_bytes
+        };
         if phys_off.checked_add(len)? > self.size_bytes {
             aligned_abs = aligned_abs
                 .checked_sub(phys_off)?
@@ -147,7 +165,7 @@ struct Piece {
 
 impl Piece {
     fn place(&self, len: u64, align: u64) -> Option<u64> {
-        let at = self.used.checked_next_multiple_of(align.max(1))?;
+        let at = align_up_u64(self.used, align)?;
         (at.checked_add(len)? <= self.buffer.size_bytes).then_some(at)
     }
 

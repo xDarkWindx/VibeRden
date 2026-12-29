@@ -43,11 +43,11 @@ const UNIFORM_KEEP_MASK: usize = UNIFORM_KEEP_SETS - 1;
 type UniformKeepDirectSlot = (u64, u64, vk::Buffer, u64, u64, u32);
 
 /// Persistent cross-frame 2-way set-associative cache (`8,192` slots, zero heap churn) of
-/// `UboRingBuffer`-staged constant buffers keyed by `(cbuf_id, size)`, fronted by a 4-slot L1 MRU
-/// array for repeated scene/camera/material cbufs across consecutive draws.
+/// `UboRingBuffer`-staged constant buffers keyed by `(cbuf_id, size)`, fronted by an 8-slot L1
+/// MRU array for repeated scene/camera/material cbufs across consecutive draws.
 /// Entries stay valid while `ring_head_abs - pos_abs <= UBO_RING_REUSE_WINDOW`.
 pub(super) struct UniformKeepCache {
-    recent: [UniformKeepDirectSlot; 4],
+    recent: [UniformKeepDirectSlot; 8],
     recent_cursor: u8,
     sets: Box<[[UniformKeepDirectSlot; 2]]>,
     clear_gen: u32,
@@ -63,7 +63,7 @@ impl UniformKeepCache {
     pub(super) fn new() -> Self {
         let empty = (0, 0, vk::Buffer::null(), 0, 0, 0);
         Self {
-            recent: [empty; 4],
+            recent: [empty; 8],
             recent_cursor: 0,
             sets: vec![[empty; 2]; UNIFORM_KEEP_SETS].into_boxed_slice(),
             clear_gen: 1,
@@ -97,7 +97,7 @@ impl UniformKeepCache {
         for &(id, len, buf, off, pos_abs, slot_gen) in pair {
             if slot_gen == cur_gen && id == cbuf_id && len == upload_u64 {
                 if ring_head_abs.saturating_sub(pos_abs) <= UBO_RING_REUSE_WINDOW {
-                    let r_idx = usize::from(self.recent_cursor & 3);
+                    let r_idx = usize::from(self.recent_cursor & 7);
                     self.recent_cursor = self.recent_cursor.wrapping_add(1);
                     if let Some(slot) = self.recent.get_mut(r_idx) {
                         *slot = (id, len, buf, off, pos_abs, cur_gen);
@@ -135,7 +135,7 @@ impl UniformKeepCache {
             }
         }
         if !updated_recent {
-            let r_idx = usize::from(self.recent_cursor & 3);
+            let r_idx = usize::from(self.recent_cursor & 7);
             self.recent_cursor = self.recent_cursor.wrapping_add(1);
             if let Some(slot) = self.recent.get_mut(r_idx) {
                 *slot = entry;
@@ -169,7 +169,7 @@ impl UniformKeepCache {
         self.clear_gen = self.clear_gen.wrapping_add(1);
         if self.clear_gen == 0 {
             let empty = (0, 0, vk::Buffer::null(), 0, 0, 0);
-            self.recent = [empty; 4];
+            self.recent = [empty; 8];
             self.sets.fill([empty; 2]);
             self.clear_gen = 1;
         }
@@ -1720,6 +1720,28 @@ struct DescSetSlabEntry {
     next: Option<u32>,
 }
 
+#[derive(Default)]
+struct LocalDescPersHits(u64);
+
+impl LocalDescPersHits {
+    #[inline]
+    fn bump(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+        if self.0 & 63 == 0 {
+            DESC_PERS_HIT.fetch_add(64, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for LocalDescPersHits {
+    fn drop(&mut self) {
+        let rem = self.0 & 63;
+        if rem != 0 {
+            DESC_PERS_HIT.fetch_add(rem, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Zero-copy set 0 descriptor-set cache: hashes and validates directly against raw descriptor
 /// info slices on hits, storing only the active buffer/image descriptor keys in flat arenas so
 /// each slab entry is 40 bytes instead of 1.6 KiB.
@@ -1729,7 +1751,10 @@ pub(super) struct DescSetCache {
     buf_pool: Vec<BufferKey>,
     img_pool: Vec<ImageKey>,
     buckets: FxHashMap<u64, u32>,
-    last_idx: Option<usize>,
+    /// 4-slot L0 MRU of recently matched slab indices stored as `idx + 1` (`0` = empty).
+    recent_idx_plus1: [u32; 4],
+    recent_cursor: u8,
+    local_pers_hits: LocalDescPersHits,
     /// Raw Vulkan handles (`VkBuffer`, `VkImageView`, `VkSampler`) referenced by cached sets so
     /// persistent cross-frame caches only retire when a referenced handle is actually destroyed.
     referenced_handles: FxHashSet<u64>,
@@ -1747,10 +1772,31 @@ impl DescSetCache {
         self.buf_pool.clear();
         self.img_pool.clear();
         self.buckets.clear();
-        self.last_idx = None;
+        self.recent_idx_plus1 = [0; 4];
+        self.recent_cursor = 0;
         self.referenced_handles.clear();
         self.handle_to_entries.clear();
         self.last_by_layout.clear();
+    }
+
+    #[inline]
+    fn push_recent(&mut self, idx: usize) {
+        let Some(tag) = u32::try_from(idx).ok().and_then(|v| v.checked_add(1)) else {
+            return;
+        };
+        if self.recent_idx_plus1.contains(&tag) {
+            return;
+        }
+        let slot_idx = usize::from(self.recent_cursor & 3);
+        self.recent_cursor = self.recent_cursor.wrapping_add(1);
+        if let Some(slot) = self.recent_idx_plus1.get_mut(slot_idx) {
+            *slot = tag;
+        }
+    }
+
+    #[inline]
+    pub(super) fn bump_pers_hit(&mut self) {
+        self.local_pers_hits.bump();
     }
 
     #[inline]
@@ -1777,8 +1823,11 @@ impl DescSetCache {
                     {
                         entry.set = vk::DescriptorSet::null();
                         removed = removed.saturating_add(1);
-                        if self.last_idx == Some(idx) {
-                            self.last_idx = None;
+                        let tag = idx_u32.saturating_add(1);
+                        for slot in &mut self.recent_idx_plus1 {
+                            if *slot == tag {
+                                *slot = 0;
+                            }
                         }
                     }
                 }
@@ -1855,7 +1904,7 @@ impl DescSetCache {
         true
     }
 
-    /// Checks the L0 `last_idx` slot before computing a hash; on miss returns `Err(hash)` so
+    /// Checks the 4-slot L0 MRU before computing a hash; on miss returns `Err(hash)` so
     /// [`Self::insert_from_infos`] can reuse the computed hash directly.
     #[inline]
     pub(super) fn get_hit_or_compute_hash(
@@ -1867,21 +1916,26 @@ impl DescSetCache {
         storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
     ) -> Result<vk::DescriptorSet, u64> {
         let set_layout_raw = vk::Handle::as_raw(set_layout);
-        if let Some(idx) = self.last_idx
-            && let Some(entry) = self.slab.get(idx)
-            && entry.set != vk::DescriptorSet::null()
-            && Self::matches_entry(
-                &self.buf_pool,
-                &self.img_pool,
-                entry,
-                set_layout_raw,
-                buffer_infos,
-                ssbo_infos,
-                image_infos,
-                storage_img_infos,
-            )
-        {
-            return Ok(entry.set);
+        for &tag in &self.recent_idx_plus1 {
+            if tag == 0 {
+                continue;
+            }
+            let idx = (tag - 1) as usize;
+            if let Some(entry) = self.slab.get(idx)
+                && entry.set != vk::DescriptorSet::null()
+                && Self::matches_entry(
+                    &self.buf_pool,
+                    &self.img_pool,
+                    entry,
+                    set_layout_raw,
+                    buffer_infos,
+                    ssbo_infos,
+                    image_infos,
+                    storage_img_infos,
+                )
+            {
+                return Ok(entry.set);
+            }
         }
         let hash = DescSetCacheKey::hash_infos(
             set_layout,
@@ -1909,8 +1963,9 @@ impl DescSetCache {
                     storage_img_infos,
                 )
             {
-                self.last_idx = Some(idx);
-                return Ok(entry.set);
+                let set = entry.set;
+                self.push_recent(idx);
+                return Ok(set);
             }
             cur = entry.next;
         }
@@ -1987,7 +2042,7 @@ impl DescSetCache {
         });
         self.last_by_layout
             .insert(vk::Handle::as_raw(set_layout), idx_u32);
-        self.last_idx = Some(idx);
+        self.push_recent(idx);
     }
 
     /// Attributes a persistent cache miss against the last inserted entry with the same layout.
@@ -2492,7 +2547,7 @@ pub(super) fn prepare_descriptors(
             &storage_img_infos,
         ) {
             Ok(cached_set) => {
-                DESC_PERS_HIT.fetch_add(1, Ordering::Relaxed);
+                cache.bump_pers_hit();
                 if let (Some(p), Some(t)) = (perf, t_dset) {
                     Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
                 }

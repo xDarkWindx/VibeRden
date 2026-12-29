@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use viberden_types::ContentEpoch;
 
-use crate::page_ledger::{PAGE_STAMP_CLOSED_BIT, PAGE_STAMP_EPOCH_MASK, PAGE_STAMP_GPU_DIRTY_BIT};
+use crate::page_ledger::{
+    PAGE_STAMP_CLOSED_BIT, PAGE_STAMP_EPOCH_MASK, PAGE_STAMP_GPU_DIRTY_BIT,
+    PAGE_STAMP_LEFT_CLOSED_BIT,
+};
 
 /// Looks at the count of writes this often before it lets another thread run.
 const SPINS_BEFORE_YIELD: u32 = 256;
@@ -47,23 +50,28 @@ impl PageStampMirror {
     #[must_use]
     pub fn stamp(&self, page: u64) -> Option<u64> {
         let slot = self.stamps.get(usize::try_from(page).ok()?)?;
-        Some(slot.load(Ordering::Acquire) & !PAGE_STAMP_CLOSED_BIT)
+        Some(slot.load(Ordering::Acquire) & !(PAGE_STAMP_CLOSED_BIT | PAGE_STAMP_LEFT_CLOSED_BIT))
     }
 
-    /// Whether RAM has all there is to know of `page` now: no producer holds a byte of it, and no
-    /// cache asks to be told of what is done there.
+    /// Whether GPU inline writes may update `page` directly in backing DRAM without the coherence
+    /// gate: no producer holds a byte of it and no cache has an active `Armed` watch on it.
+    /// (`Volatile` and non-armed `left_closed` pages are open for ungated GPU inline writes.)
     #[inline]
     #[must_use]
     pub fn is_open(&self, page: u64) -> bool {
-        self.open_stamp(page).is_some()
+        let closed = PAGE_STAMP_CLOSED_BIT | PAGE_STAMP_GPU_DIRTY_BIT;
+        self.stamps
+            .get(usize::try_from(page).ok().unwrap_or(usize::MAX))
+            .is_some_and(|slot| (slot.load(Ordering::Acquire) & closed) == 0)
     }
 
-    /// The stamp of `page` while it is open. Whoever finds the same one after a read knows that
-    /// nobody closed the page meanwhile, not even for a moment, as when a producer lands.
+    /// The stamp of `page` while it is open for CPU software reads (including host fastmem PTE
+    /// open). Whoever finds the same one after a read knows that nobody closed the page meanwhile,
+    /// not even for a moment, as when a producer lands.
     #[inline]
     #[must_use]
     pub fn open_stamp(&self, page: u64) -> Option<u64> {
-        let closed = PAGE_STAMP_CLOSED_BIT | PAGE_STAMP_GPU_DIRTY_BIT;
+        let closed = PAGE_STAMP_CLOSED_BIT | PAGE_STAMP_GPU_DIRTY_BIT | PAGE_STAMP_LEFT_CLOSED_BIT;
         let slot = self.stamps.get(usize::try_from(page).ok()?)?;
         Some(slot.load(Ordering::Acquire)).filter(|stamp| stamp & closed == 0)
     }
@@ -257,7 +265,8 @@ mod tests {
         ledger.flush_dirty_page_stamps_into_mirror(&mirror);
         assert!(!is_open(&mirror, 1));
 
-        // Written in every frame. The writes are counted, which takes the gate.
+        // Written in every frame: promoted to `Volatile`, which is open for ungated GPU inline
+        // writes and stays `Volatile` as long as `mirror` advances before `advance_frame`.
         let kind = EmulatorWriteKind::CpuTrapWrite;
         let _ = ledger
             .record_guest_ram_write(paddr, len, kind, Some(FrameId::new(1)))
@@ -265,6 +274,24 @@ mod tests {
         ledger.flush_dirty_page_stamps_into_mirror(&mirror);
         let page = ledger.page_snapshot(PageIndex::new(1)).unwrap();
         assert_eq!(page.protection_state, PageProtectionState::Volatile);
+        assert!(is_open(&mirror, 1));
+
+        // An ungated write keeps the `Volatile` page from demoting on the next frame.
+        let newer = ContentEpoch::new(page.content_epoch.get().saturating_add(1));
+        mirror.begin_write().publish(1, 2, newer);
+        ledger.sync_volatile_pages_from_mirror(&mirror, FrameId::new(2));
+        let (demoted, _) = ledger.advance_frame(FrameId::new(2));
+        assert!(demoted.is_empty());
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::new(1)).unwrap().protection_state,
+            PageProtectionState::Volatile
+        );
+
+        // A quiet frame demotes the `Volatile` page back to `Armed` and closes it in `mirror`.
+        ledger.sync_volatile_pages_from_mirror(&mirror, FrameId::new(3));
+        let (demoted, _) = ledger.advance_frame(FrameId::new(3));
+        assert_eq!(demoted, vec![PageIndex::new(1)]);
+        ledger.flush_dirty_page_stamps_into_mirror(&mirror);
         assert!(!is_open(&mirror, 1));
 
         let _ = ledger.unwatch_write(cache);

@@ -49,12 +49,18 @@ const CHUNK_PAGES_U64: u64 = PAGE_LEDGER_CHUNK_PAGES as u64;
 pub const PAGE_STAMP_GPU_DIRTY_BIT: u64 = 1_u64 << 63;
 
 /// Bit of [`PageLedger::packed_page_stamp`] of a page that only the holder of the coherence gate
-/// may write: a cache watches it, or a producer holds any byte of it, those too that the page was
-/// stamped beside.
+/// may write: a cache watches it (`Armed`), or a producer holds any byte of it, those too that the
+/// page was stamped beside.
 pub const PAGE_STAMP_CLOSED_BIT: u64 = 1_u64 << 62;
 
+/// Bit of [`PageLedger::packed_page_stamp`] indicating the host fastmem PTE was left closed after
+/// a producer disarmed (`left_closed`). CPU software reads still fall through to reopen the PTE,
+/// while ungated GPU inline writes directly to backing DRAM can proceed without the coherence gate.
+pub const PAGE_STAMP_LEFT_CLOSED_BIT: u64 = 1_u64 << 61;
+
 /// Mask extracting the monotonic [`ContentEpoch`] from [`PageLedger::packed_page_stamp`].
-pub const PAGE_STAMP_EPOCH_MASK: u64 = !(PAGE_STAMP_GPU_DIRTY_BIT | PAGE_STAMP_CLOSED_BIT);
+pub const PAGE_STAMP_EPOCH_MASK: u64 =
+    !(PAGE_STAMP_GPU_DIRTY_BIT | PAGE_STAMP_CLOSED_BIT | PAGE_STAMP_LEFT_CLOSED_BIT);
 
 /// Shared monotonic session clock generating strictly increasing [`ContentEpoch`] values.
 #[derive(Debug, Clone)]
@@ -1068,14 +1074,11 @@ impl PageRecord {
         if is_gpu_dirty && !is_beside {
             stamp |= PAGE_STAMP_GPU_DIRTY_BIT;
         }
-        if is_gpu_dirty
-            || self.left_closed
-            || matches!(
-                self.protection_state,
-                PageProtectionState::Armed | PageProtectionState::Volatile
-            )
-        {
+        if is_gpu_dirty || matches!(self.protection_state, PageProtectionState::Armed) {
             stamp |= PAGE_STAMP_CLOSED_BIT;
+        }
+        if self.left_closed {
+            stamp |= PAGE_STAMP_LEFT_CLOSED_BIT;
         }
         stamp
     }
@@ -4583,6 +4586,35 @@ impl PageLedger {
         Ok(())
     }
 
+    /// Syncs `Volatile` pages that received ungated GPU inline writes in `mirror` so frame aging
+    /// sees their latest epoch and resets `volatile_clean_streak` before [`Self::advance_frame`].
+    pub fn sync_volatile_pages_from_mirror(
+        &mut self,
+        mirror: &PageStampMirror,
+        frame_id: FrameId,
+    ) {
+        if self.volatile_pages.is_empty()
+            || !matches!(self.rewatch, PageRewatchConfig::Learned { .. })
+        {
+            return;
+        }
+        let tracked: Vec<PageIndex> = self.volatile_pages.iter().copied().collect();
+        for page in tracked {
+            let Some(stamp) = mirror.stamp(page.get()) else {
+                continue;
+            };
+            let mirror_ep = stamp & PAGE_STAMP_EPOCH_MASK;
+            if let Some(rec) = self.ensure_record_mut(page)
+                && rec.protection_state == PageProtectionState::Volatile
+                && mirror_ep > rec.content_epoch.get()
+            {
+                rec.content_epoch = ContentEpoch::new(mirror_ep);
+                rec.last_written_frame = Some(frame_id);
+                rec.volatile_clean_streak = 0;
+            }
+        }
+    }
+
     /// Ages all tracked `Volatile` pages at the end of `frame_id`, demoting pages untouched for
     /// `demote_after_quiet_frames` frames and returning the demoted guest pages plus coalesced
     /// host protection transitions.
@@ -4648,6 +4680,7 @@ impl PageLedger {
                 let _ = self.volatile_pages.remove(&page);
                 self.counters.volatile_demotions =
                     self.counters.volatile_demotions.saturating_add(1);
+                self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
                 demoted_pages.push(page);
             }
         }

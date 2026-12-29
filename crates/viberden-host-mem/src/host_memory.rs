@@ -1811,7 +1811,13 @@ impl<T, L> HostMemory<T, L> {
         };
         let mut state = self.lock_gate()?;
         state.current_frame_id = Some(frame_id);
+        state
+            .ledger
+            .sync_volatile_pages_from_mirror(&self.page_stamp_mirror, frame_id);
         let (demoted_pages, batch) = state.ledger.advance_frame(frame_id);
+        if !demoted_pages.is_empty() {
+            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
+        }
         if !batch.is_empty()
             && !demoted_pages.is_empty()
             && let Some(binding) = &self.fastmem

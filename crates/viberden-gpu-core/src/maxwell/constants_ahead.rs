@@ -1542,18 +1542,22 @@ impl TrackerState {
         ahead.found.reserve(needs.windows.len());
         let mut copies = std::mem::take(&mut draw.copies);
         copies.resize(needs.windows.len(), u32::MAX);
-        // Hoist bound `(va, size)` pairs onto the stack for the common `<= 16` window case so the
-        // inner loop avoids repeated `self.draws` / 2D-array bounds checks.
-        let mut hoisted_bounds = [None; 16];
+        // Hoist bound `(va, size)` pairs onto the stack for the common `<= 16` window case
+        // (`va == 0` encodes unbound) so the inner loop avoids repeated `self.draws` / 2D-array
+        // bounds checks and shrinks stack init from 384B to 256B.
+        let mut hoisted_bounds = [(0_u64, 0_u32); 16];
         let use_hoisted = needs.windows.len() <= hoisted_bounds.len();
         if use_hoisted {
             for (dst, window) in hoisted_bounds.iter_mut().zip(needs.windows.iter()) {
-                *dst = draw
+                if let Some(b) = draw
                     .bound
                     .get(usize::from(window.group))
                     .and_then(|slots| slots.get(usize::from(window.slot)).copied().flatten())
-                    .filter(|b| b.address.get() != 0 && b.size > 0)
-                    .map(|b| (b.address.get(), b.size));
+                    && b.address.get() != 0
+                    && b.size > 0
+                {
+                    *dst = (b.address.get(), b.size);
+                }
             }
         }
         if self.copies_mapping != ahead.mapping {
@@ -1564,19 +1568,22 @@ impl TrackerState {
         }
         let mut last_region: (u64, Option<u64>, Option<u64>) = (u64::MAX, None, None);
         let mut cached_done: Option<u64> = None;
+        self.front_counters.looked = self
+            .front_counters
+            .looked
+            .saturating_add(needs.windows.len() as u64);
         for (idx, (window, copy)) in needs.windows.iter().zip(&mut copies).enumerate() {
-            let bound = if use_hoisted {
-                hoisted_bounds.get(idx).copied().flatten()
+            let (va, size) = if use_hoisted {
+                hoisted_bounds.get(idx).copied().unwrap_or((0, 0))
             } else {
                 self.draws
                     .get(draw_at)
                     .and_then(|draw| draw.bound.get(usize::from(window.group)))
                     .and_then(|slots| slots.get(usize::from(window.slot)).copied().flatten())
                     .filter(|bound| bound.address.get() != 0 && bound.size > 0)
-                    .map(|b| (b.address.get(), b.size))
+                    .map_or((0, 0), |b| (b.address.get(), b.size))
             };
-            self.front_counters.looked = self.front_counters.looked.saturating_add(1);
-            let found = bound.and_then(|(va, size)| {
+            let found = if va != 0 {
                 let (read, len) = window.lens(size, needs.is_zero_past_range);
                 let key = WindowKey { va, read, len };
                 self.find(
@@ -1587,11 +1594,11 @@ impl TrackerState {
                     shared,
                     memory,
                 )
-            });
-            if bound.is_none() {
+            } else {
                 self.front_counters.not_in_one_piece =
                     self.front_counters.not_in_one_piece.saturating_add(1);
-            }
+                None
+            };
             ahead.found.push(found);
         }
         if let Some(draw) = self.draws.get_mut(draw_at) {

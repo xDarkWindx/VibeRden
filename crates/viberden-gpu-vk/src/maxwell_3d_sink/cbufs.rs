@@ -3394,6 +3394,22 @@ fn fetch_stage_cbufs_cached(
         if let Some(given) = given.as_deref_mut() {
             let bound = bound.map(|bound| (bound.address.get(), bound.size));
             if let Some(found) = given.next(window, bound, &*bus) {
+                if found.request_arm_ro
+                    && found.read > 0
+                    && (!bus.has_in_flight_image_writes()
+                        || !bus.overlaps_in_flight_image_write(&[(
+                            found.phys,
+                            u64::from(found.read),
+                        )]))
+                {
+                    let _arm_site = super::ssbo_cache::SsboArmSiteGuard::enter(
+                        super::ssbo_cache::ARM_RO_SITE_CBUF,
+                    );
+                    let _ = bus.arm_ro_gpu_range(
+                        GpuVAddr::new(found.va),
+                        ByteLen::new(u64::from(found.read)),
+                    );
+                }
                 if given.verifies() {
                     expected = Some(found);
                 } else {

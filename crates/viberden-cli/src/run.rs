@@ -4770,6 +4770,20 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .find_dirty_physical_pages(stamps, out_dirty_pages)
     }
 
+    fn filter_still_armed_at_epochs(
+        &self,
+        checks: &[(PageIndex, ContentEpoch)],
+        out_still_clean: &mut Vec<PageIndex>,
+    ) -> bool {
+        let Some(primary) = self.guards.first() else {
+            return false;
+        };
+        primary
+            .host()
+            .filter_still_armed_at_epochs(checks, out_still_clean);
+        true
+    }
+
     fn find_dirty_gpu_pages_in_regions(
         &self,
         stamps: &[(PageIndex, ContentEpoch)],
@@ -5702,6 +5716,15 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         out_dirty_pages: &mut Vec<PageIndex>,
     ) -> bool {
         self.inner.find_dirty_gpu_pages(stamps, out_dirty_pages)
+    }
+
+    fn filter_still_armed_at_epochs(
+        &self,
+        checks: &[(PageIndex, ContentEpoch)],
+        out_still_clean: &mut Vec<PageIndex>,
+    ) -> bool {
+        self.inner
+            .filter_still_armed_at_epochs(checks, out_still_clean)
     }
 
     fn find_dirty_gpu_pages_in_regions(
@@ -8859,6 +8882,23 @@ impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
             .first()
             .is_some_and(|guard| guard.host().all_pages_gpu_clean(phys, len))
     }
+
+    fn armed_around(&self, phys: u64) -> Option<u64> {
+        let region = usize::try_from(phys >> 21).ok()?;
+        (self.guards.first()?.host()).physical_region_armed_invalidation_epoch(region)
+    }
+
+    fn all_pages_armed_ro(&self, phys: u64, len: u64) -> bool {
+        self.guards
+            .first()
+            .is_some_and(|guard| guard.host().all_pages_armed_ro(phys, len))
+    }
+
+    fn pages_stamp_state(&self, phys: u64, len: u64) -> u8 {
+        self.guards
+            .first()
+            .map_or(0, |guard| guard.host().pages_stamp_state(phys, len))
+    }
 }
 
 impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
@@ -10365,6 +10405,15 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
         out_dirty_pages: &mut Vec<PageIndex>,
     ) -> bool {
         self.inner.find_dirty_gpu_pages(stamps, out_dirty_pages)
+    }
+
+    fn filter_still_armed_at_epochs(
+        &self,
+        checks: &[(PageIndex, ContentEpoch)],
+        out_still_clean: &mut Vec<PageIndex>,
+    ) -> bool {
+        self.inner
+            .filter_still_armed_at_epochs(checks, out_still_clean)
     }
 
     fn find_dirty_gpu_pages_in_regions(
@@ -12257,6 +12306,15 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         out_dirty_pages: &mut Vec<PageIndex>,
     ) -> bool {
         self.inner.find_dirty_gpu_pages(stamps, out_dirty_pages)
+    }
+
+    fn filter_still_armed_at_epochs(
+        &self,
+        checks: &[(PageIndex, ContentEpoch)],
+        out_still_clean: &mut Vec<PageIndex>,
+    ) -> bool {
+        self.inner
+            .filter_still_armed_at_epochs(checks, out_still_clean)
     }
 
     fn find_dirty_gpu_pages_in_regions(

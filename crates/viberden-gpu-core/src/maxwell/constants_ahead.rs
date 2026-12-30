@@ -177,6 +177,9 @@ pub struct FoundConstants {
     pub ni_page_fines: [u32; 16],
     /// Number of valid entries in `ni_page_fines` (`0..=16`); `0` disables the per-page fast path.
     pub ni_page_count: u8,
+    /// One-shot hint to `gpu-back` to RO-arm `[va, va + read)` after repeated unchanged cross-submit
+    /// reads so subsequent submits skip `read_constants_if_changed` via `armed_reg_epoch`.
+    pub request_arm_ro: bool,
 }
 
 /// What the front has for one draw.
@@ -469,6 +472,29 @@ pub trait ConstantsMemory {
     fn all_pages_gpu_clean(&self, _phys: u64, _len: u64) -> bool {
         false
     }
+
+    /// Armed-invalidation epoch of the 2 MiB region containing `phys` (`region_armed_invalidation_epochs`).
+    fn armed_around(&self, _phys: u64) -> Option<u64> {
+        None
+    }
+
+    /// Returns `true` iff every 4 KiB page covering `[phys, phys + len)` (up to 16 pages) currently
+    /// has `PAGE_STAMP_CLOSED_BIT == 1` and `PAGE_STAMP_GPU_DIRTY_BIT == 0` (`Armed`, RO/NoAccess).
+    fn all_pages_armed_ro(&self, _phys: u64, _len: u64) -> bool {
+        false
+    }
+
+    /// Single-pass `PageStampMirror` state for `[phys, phys + len)` (`1..=16` pages):
+    /// `0` = GPU-dirty/out-of-range, `1` = GPU-clean (unarmed), `2` = GPU-clean & RO-armed.
+    fn pages_stamp_state(&self, phys: u64, len: u64) -> u8 {
+        if self.all_pages_armed_ro(phys, len) {
+            2
+        } else if self.all_pages_gpu_clean(phys, len) {
+            1
+        } else {
+            0
+        }
+    }
 }
 
 /// Shift of the parts of memory that [`ConstantsMemory::writes_around`] counts.
@@ -483,9 +509,19 @@ struct KeptWindow {
     /// When it was read: the submit and the count of writes.
     submit: u64,
     writes: u64,
+    /// If every page of this window was `Armed` (`PAGE_READONLY`) across `read()`, the 2 MiB
+    /// region armed-invalidation epoch captured before reading. While unchanged (and pages still
+    /// report `all_pages_armed_ro`), no CPU fastmem write could have occurred across submits.
+    armed_reg_epoch: Option<u64>,
+    unknown_inline_gen: u64,
     ni_wide_epoch: u32,
     ni_page_fines: [u32; 16],
     ni_page_count: u8,
+    /// Consecutive cross-submit unarmed reads whose bytes were unchanged (`>= 8` triggers one-shot
+    /// RO-arm hint to `gpu-back`).
+    clean_rereads: u8,
+    arm_requested: bool,
+    pending_arm_ro: bool,
     /// The bytes at this place of the stream, and zeros past those that are from memory.
     now: Vec<u8>,
     /// What the last draw got, with its number.
@@ -1223,6 +1259,8 @@ struct TrackerState {
     /// Mapping generation `(gmmu, host)` that `copies` and negative `by_key` entries belong to.
     copies_mapping: (u64, u64),
     submit: u64,
+    /// Bumped only when `note_inline` cannot resolve a batch run's single physical address.
+    unknown_inline_gen: u64,
     next_id: u64,
     programs: HashMap<Programs, u32>,
     draws: Vec<LastDraw>,
@@ -1230,6 +1268,9 @@ struct TrackerState {
     copied_bytes: usize,
     by_key: FastMap<WindowKey, u32>,
     by_page: FastMap<u64, Vec<u32>>,
+    /// 4 KiB physical pages for which `ConstantsTracker` already emitted a one-shot RO-arm hint
+    /// to `gpu-back` (persists across `forget_copies()` so dynamic/shared pages never thrash).
+    armed_pages_requested: FastMap<u64, ()>,
     pending: PendingWrites,
     scratch: Vec<u8>,
     front_counters: LocalFrontCounters,
@@ -1378,6 +1419,7 @@ impl TrackerState {
                 // It lands in several places, or nowhere.
                 self.pending.mark_unknown(seq);
                 self.submit = self.submit.wrapping_add(1);
+                self.unknown_inline_gen = self.unknown_inline_gen.wrapping_add(1);
                 continue;
             };
             let mut phys = phys;
@@ -1394,6 +1436,7 @@ impl TrackerState {
                             && overlay(&mut copy.now, copy.phys, copy.key.read, phys, part)
                         {
                             copy.changed = true;
+                            copy.clean_rereads = 0;
                             copy.handed_found = None;
                         }
                     }
@@ -1502,7 +1545,7 @@ impl TrackerState {
             }
             self.copies_mapping = ahead.mapping;
         }
-        let mut last_region: (u64, Option<u64>) = (u64::MAX, None);
+        let mut last_region: (u64, Option<u64>, Option<u64>) = (u64::MAX, None, None);
         let mut cached_done: Option<u64> = None;
         for (idx, (window, copy)) in needs.windows.iter().zip(&mut copies).enumerate() {
             let bound = if use_hoisted {
@@ -1549,7 +1592,7 @@ impl TrackerState {
         &mut self,
         key: WindowKey,
         at: &mut u32,
-        last_region: &mut (u64, Option<u64>),
+        last_region: &mut (u64, Option<u64>, Option<u64>),
         cached_done: &mut Option<u64>,
         shared: &ConstantsShared,
         memory: &mut impl ConstantsMemory,
@@ -1567,16 +1610,42 @@ impl TrackerState {
             };
         }
         let copy = self.copies.get_mut(*at as usize)?;
-        let is_as_it_was = if copy.submit == self.submit {
+        let same_submit = copy.submit == self.submit;
+        let can_reuse_across_submit = if same_submit {
+            true
+        } else if let Some(saved_armed) = copy.armed_reg_epoch
+            && copy.unknown_inline_gen == self.unknown_inline_gen
+        {
+            let reg = copy.phys >> PART_SHIFT;
+            let armed_now = if last_region.0 == reg {
+                if last_region.2.is_none() {
+                    last_region.2 = memory.armed_around(copy.phys);
+                }
+                last_region.2
+            } else {
+                let w = memory.writes_around(copy.phys);
+                let a = memory.armed_around(copy.phys);
+                *last_region = (reg, w, a);
+                a
+            };
+            armed_now == Some(saved_armed)
+                && memory.all_pages_armed_ro(copy.phys, u64::from(copy.key.read))
+        } else {
+            false
+        };
+        let is_as_it_was = if can_reuse_across_submit {
             let reg = copy.phys >> PART_SHIFT;
             let writes_now = if last_region.0 == reg {
                 last_region.1
             } else {
                 let w = memory.writes_around(copy.phys);
-                *last_region = (reg, w);
+                *last_region = (reg, w, None);
                 w
             };
             if writes_now == Some(copy.writes) {
+                if !same_submit {
+                    copy.submit = self.submit;
+                }
                 if !copy.changed
                     && let Some(ref arc) = copy.handed_found
                 {
@@ -1599,6 +1668,9 @@ impl TrackerState {
                     // refreshing `copy.writes` turns subsequent draws on both `gpu-front` and
                     // `gpu-back` into O(1) region-epoch hits.
                     copy.writes = w;
+                    if !same_submit {
+                        copy.submit = self.submit;
+                    }
                     copy.handed_found = None;
                 }
                 matched
@@ -1626,6 +1698,22 @@ impl TrackerState {
         let ni_wide = copy.ni_wide_epoch;
         let ni_fines = copy.ni_page_fines;
         let ni_count = copy.ni_page_count;
+        if copy.pending_arm_ro {
+            copy.pending_arm_ro = false;
+            let (bytes, id) = copy.handed.as_ref()?;
+            return Some(Arc::new(FoundConstants {
+                bytes: bytes.clone(),
+                id: *id,
+                va: key.va,
+                read: key.read,
+                phys: copy.phys,
+                writes: copy.writes,
+                ni_wide_epoch: ni_wide,
+                ni_page_fines: ni_fines,
+                ni_page_count: ni_count,
+                request_arm_ro: true,
+            }));
+        }
         if !bytes_rebuilt
             && let Some(ref arc) = copy.handed_found
             && arc.writes == copy.writes
@@ -1659,6 +1747,7 @@ impl TrackerState {
             ni_wide_epoch: ni_wide,
             ni_page_fines: ni_fines,
             ni_page_count: ni_count,
+            request_arm_ro: false,
         });
         copy.handed_found = Some(Arc::clone(&arc));
         Some(arc)
@@ -1692,9 +1781,14 @@ impl TrackerState {
             phys,
             submit: self.submit.wrapping_sub(1),
             writes: 0,
+            armed_reg_epoch: None,
+            unknown_inline_gen: 0,
             ni_wide_epoch: 0,
             ni_page_fines: [0; 16],
             ni_page_count: 0,
+            clean_rereads: 0,
+            arm_requested: false,
+            pending_arm_ro: false,
             now: vec![0; usize::try_from(key.len).ok()?],
             handed: None,
             handed_found: None,
@@ -1712,17 +1806,25 @@ impl TrackerState {
     fn read(
         &mut self,
         at: u32,
-        last_region: &mut (u64, Option<u64>),
+        last_region: &mut (u64, Option<u64>, Option<u64>),
         cached_done: &mut Option<u64>,
         shared: &ConstantsShared,
         memory: &mut impl ConstantsMemory,
     ) -> Option<()> {
         let copy = self.copies.get_mut(at as usize)?;
         let (phys, len) = (copy.phys, u64::from(copy.key.read));
+        let was_diff_submit = copy.submit != self.submit && copy.handed.is_some();
+        let stamp_state = memory.pages_stamp_state(phys, len);
+        let armed_before = stamp_state == 2;
+        let armed_reg_before = if armed_before {
+            memory.armed_around(phys)
+        } else {
+            None
+        };
         // Whoever counts a write later than this look has the data stage refuse the bytes.
         let told = memory.writes_told();
         let writes = memory.writes_around(phys)?;
-        *last_region = (phys >> PART_SHIFT, Some(writes));
+        *last_region = (phys >> PART_SHIFT, Some(writes), armed_reg_before);
         let mut ni_page_fines = [0_u32; 16];
         let (ni_wide_epoch, ni_page_count) =
             memory.page_non_inline_epochs_for(phys, len, &mut ni_page_fines);
@@ -1731,9 +1833,9 @@ impl TrackerState {
                 self.front_counters.being_written.saturating_add(1);
             return None;
         }
-        // `all_pages_gpu_clean` checks `PAGE_STAMP_GPU_DIRTY_BIT == 0` across 1..=16 pages so
+        // `stamp_state >= 1` proves `PAGE_STAMP_GPU_DIRTY_BIT == 0` across 1..=16 pages so
         // clean windows skip `gpu_has_newer`; `gpu-back` still verifies authoritatively.
-        if !memory.all_pages_gpu_clean(phys, len) && memory.gpu_has_newer(phys, len) {
+        if stamp_state == 0 && memory.gpu_has_newer(phys, len) {
             self.front_counters.gpu_has_newer =
                 self.front_counters.gpu_has_newer.saturating_add(1);
             return None;
@@ -1776,9 +1878,31 @@ impl TrackerState {
                     self.front_counters.read = self.front_counters.read.saturating_add(1);
                     if changed {
                         copy.changed = true;
+                        copy.clean_rereads = 0;
+                    } else if was_diff_submit && stamp_state == 1 && !copy.arm_requested && len > 0
+                    {
+                        copy.clean_rereads = copy.clean_rereads.saturating_add(1);
+                        if copy.clean_rereads >= 64 {
+                            copy.arm_requested = true;
+                            let p0 = phys >> PAGE_SHIFT;
+                            let p1 = phys.saturating_add(len.saturating_sub(1)) >> PAGE_SHIFT;
+                            if self.armed_pages_requested.len() < 8192
+                                && (p0..=p1).any(|pg| !self.armed_pages_requested.contains_key(&pg))
+                            {
+                                for pg in p0..=p1 {
+                                    self.armed_pages_requested.insert(pg, ());
+                                }
+                                copy.pending_arm_ro = true;
+                            }
+                        }
                     }
                     copy.submit = self.submit;
                     copy.writes = writes;
+                    copy.armed_reg_epoch = armed_reg_before.filter(|_| {
+                        memory.armed_around(phys) == armed_reg_before
+                            && memory.all_pages_armed_ro(phys, len)
+                    });
+                    copy.unknown_inline_gen = self.unknown_inline_gen;
                     copy.ni_wide_epoch = ni_wide_epoch;
                     copy.ni_page_fines = ni_page_fines;
                     copy.ni_page_count = ni_page_count;
@@ -1794,9 +1918,30 @@ impl TrackerState {
                 if *now != *self.scratch {
                     now.copy_from_slice(&self.scratch);
                     copy.changed = true;
+                    copy.clean_rereads = 0;
+                } else if was_diff_submit && stamp_state == 1 && !copy.arm_requested && len > 0 {
+                    copy.clean_rereads = copy.clean_rereads.saturating_add(1);
+                    if copy.clean_rereads >= 64 {
+                        copy.arm_requested = true;
+                        let p0 = phys >> PAGE_SHIFT;
+                        let p1 = phys.saturating_add(len.saturating_sub(1)) >> PAGE_SHIFT;
+                        if self.armed_pages_requested.len() < 8192
+                            && (p0..=p1).any(|pg| !self.armed_pages_requested.contains_key(&pg))
+                        {
+                            for pg in p0..=p1 {
+                                self.armed_pages_requested.insert(pg, ());
+                            }
+                            copy.pending_arm_ro = true;
+                        }
+                    }
                 }
                 copy.submit = self.submit;
                 copy.writes = writes;
+                copy.armed_reg_epoch = armed_reg_before.filter(|_| {
+                    memory.armed_around(phys) == armed_reg_before
+                        && memory.all_pages_armed_ro(phys, len)
+                });
+                copy.unknown_inline_gen = self.unknown_inline_gen;
                 copy.ni_wide_epoch = ni_wide_epoch;
                 copy.ni_page_fines = ni_page_fines;
                 copy.ni_page_count = ni_page_count;
@@ -1809,8 +1954,14 @@ impl TrackerState {
                 if self.pending.copy_full_shadow_into(phys, now) {
                     copy.changed = true;
                 }
+                copy.clean_rereads = 0;
                 copy.submit = self.submit;
                 copy.writes = writes;
+                copy.armed_reg_epoch = armed_reg_before.filter(|_| {
+                    memory.armed_around(phys) == armed_reg_before
+                        && memory.all_pages_armed_ro(phys, len)
+                });
+                copy.unknown_inline_gen = self.unknown_inline_gen;
                 copy.ni_wide_epoch = ni_wide_epoch;
                 copy.ni_page_fines = ni_page_fines;
                 copy.ni_page_count = ni_page_count;
@@ -1841,6 +1992,11 @@ impl TrackerState {
                 }
                 copy.submit = self.submit;
                 copy.writes = writes;
+                copy.armed_reg_epoch = armed_reg_before.filter(|_| {
+                    memory.armed_around(phys) == armed_reg_before
+                        && memory.all_pages_armed_ro(phys, len)
+                });
+                copy.unknown_inline_gen = self.unknown_inline_gen;
                 copy.ni_wide_epoch = ni_wide_epoch;
                 copy.ni_page_fines = ni_page_fines;
                 copy.ni_page_count = ni_page_count;

@@ -357,6 +357,7 @@ mod tests {
             ni_wide_epoch: 0,
             ni_page_fines: [0; 16],
             ni_page_count: 0,
+            request_arm_ro: false,
         };
         let needs = DrawConstantNeeds {
             windows: windows.to_vec(),

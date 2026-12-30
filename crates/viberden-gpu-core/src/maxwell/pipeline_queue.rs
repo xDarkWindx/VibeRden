@@ -1296,7 +1296,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
 }
 
 impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
-    fn push_op(&mut self, op: BackOp) -> Result<u64, GpuExecError> {
+    fn push_op(&mut self, mut op: BackOp) -> Result<u64, GpuExecError> {
         if matches!(op, BackOp::CpuMemorySync) {
             self.pools.constants.note_guest_may_have_written();
             if self.cpu_sync_pending {
@@ -1305,21 +1305,23 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             self.cpu_sync_pending = true;
         } else {
             self.cpu_sync_pending = false;
-        }
-        let may_write = matches!(&op, BackOp::ComputeMethod { dispatch, .. }
-            if MaxwellComputeEngine::method_may_write_memory(*dispatch));
-        let mut op = match self.pending_ops.last_mut() {
-            Some(last) => match last.join(op) {
-                Ok(()) => {
-                    if may_write {
-                        self.pools.writes.last_unknown_mem_write_seq = *self.seq;
+            // Only `ComputeMethod` can coalesce into the previous op: gating before `join` avoids
+            // moving ~160-byte `BackOp` values into and back out of `join` on 30M+ non-compute ops.
+            if let BackOp::ComputeMethod { dispatch, .. } = &op {
+                let may_write = MaxwellComputeEngine::method_may_write_memory(*dispatch);
+                if let Some(last) = self.pending_ops.last_mut() {
+                    match last.join(op) {
+                        Ok(()) => {
+                            if may_write {
+                                self.pools.writes.last_unknown_mem_write_seq = *self.seq;
+                            }
+                            return Ok(*self.seq);
+                        }
+                        Err(returned) => op = returned,
                     }
-                    return Ok(*self.seq);
                 }
-                Err(op) => op,
-            },
-            None => op,
-        };
+            }
+        }
         *self.seq = self.seq.saturating_add(1);
         let op_seq = *self.seq;
         self.track_pushed_op(&op, op_seq);

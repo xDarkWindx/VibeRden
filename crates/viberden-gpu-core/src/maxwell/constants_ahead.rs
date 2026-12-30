@@ -1263,7 +1263,9 @@ struct TrackerState {
     /// Bumped only when `note_inline` cannot resolve a batch run's single physical address.
     unknown_inline_gen: u64,
     next_id: u64,
-    programs: HashMap<Programs, u32>,
+    programs: FastMap<Programs, u32>,
+    last_program: Option<(Programs, u32)>,
+    last_draw: Option<(u64, usize)>,
     draws: Vec<LastDraw>,
     copies: Vec<KeptWindow>,
     copied_bytes: usize,
@@ -1371,12 +1373,27 @@ impl ConstantsTracker {
             return;
         };
         let executor = delta.state_epoch >> 40;
-        let Some(at) = self
-            .state
-            .draws
-            .iter()
-            .position(|draw| draw.executor == executor)
-        else {
+        let at = if let Some((cached_ex, idx)) = self.state.last_draw
+            && cached_ex == executor
+            && self
+                .state
+                .draws
+                .get(idx)
+                .is_some_and(|draw| draw.executor == executor)
+        {
+            Some(idx)
+        } else {
+            let found = self
+                .state
+                .draws
+                .iter()
+                .position(|draw| draw.executor == executor);
+            if let Some(idx) = found {
+                self.state.last_draw = Some((executor, idx));
+            }
+            found
+        };
+        let Some(at) = at else {
             delta.ahead = None;
             return;
         };
@@ -1464,19 +1481,37 @@ impl TrackerState {
         bound: &Bound,
         const_buffers_gen: u64,
     ) -> usize {
-        let next = u32::try_from(self.programs.len()).unwrap_or(u32::MAX);
-        let programs = match self.programs.get(&known) {
-            Some(&number) => Some(number),
-            None if self.programs.len() < ConstantsTracker::MAX_PROGRAMS => {
-                self.programs.insert(known, next);
-                Some(next)
+        let programs = if let Some((last_known, last_id)) = self.last_program
+            && last_known == known
+        {
+            Some(last_id)
+        } else {
+            let next = u32::try_from(self.programs.len()).unwrap_or(u32::MAX);
+            let id = match self.programs.get(&known) {
+                Some(&number) => Some(number),
+                None if self.programs.len() < ConstantsTracker::MAX_PROGRAMS => {
+                    self.programs.insert(known, next);
+                    Some(next)
+                }
+                None => None,
+            };
+            if let Some(num) = id {
+                self.last_program = Some((known, num));
             }
-            None => None,
+            id
         };
-        let at = self.draws.iter().position(|draw| draw.executor == executor);
+        let at = if let Some((cached_ex, idx)) = self.last_draw
+            && cached_ex == executor
+            && self.draws.get(idx).is_some_and(|d| d.executor == executor)
+        {
+            Some(idx)
+        } else {
+            self.draws.iter().position(|draw| draw.executor == executor)
+        };
         let at = at.unwrap_or_else(|| {
             if self.draws.len() >= ConstantsTracker::MAX_CHANNELS {
                 self.draws.clear();
+                self.last_draw = None;
             }
             self.draws.push(LastDraw {
                 executor,
@@ -1489,6 +1524,7 @@ impl TrackerState {
             });
             self.draws.len().saturating_sub(1)
         });
+        self.last_draw = Some((executor, at));
         if let Some(draw) = self.draws.get_mut(at) {
             if const_buffers_gen == 0 || draw.bound_gen != const_buffers_gen {
                 *draw.bound = *bound;

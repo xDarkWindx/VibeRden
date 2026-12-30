@@ -376,13 +376,25 @@ pub const STREAM_OUT_LAYOUT_WORDS: usize = 32;
 /// mapped to constant buffer banks `24..=31` (8 tables × 256 bytes = 64 `u32` words each).
 ///
 /// Reference: `Vibeden/src/video_core/native_root_table.h`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct NativeRootTables {
     tables: [[u32; Self::WORDS_PER_TABLE]; Self::COUNT],
     generations: [u64; Self::COUNT],
+    overall_gen: u64,
     selected: usize,
     offset: usize,
 }
+
+impl PartialEq for NativeRootTables {
+    fn eq(&self, other: &Self) -> bool {
+        self.tables == other.tables
+            && self.generations == other.generations
+            && self.selected == other.selected
+            && self.offset == other.offset
+    }
+}
+
+impl Eq for NativeRootTables {}
 
 impl Default for NativeRootTables {
     fn default() -> Self {
@@ -411,6 +423,7 @@ impl NativeRootTables {
         Self {
             tables: [[0_u32; Self::WORDS_PER_TABLE]; Self::COUNT],
             generations: [0_u64; Self::COUNT],
+            overall_gen: 0,
             selected: 0,
             offset: 0,
         }
@@ -462,6 +475,7 @@ impl NativeRootTables {
             }
             if changed && let Some(gen_slot) = self.generations.get_mut(self.selected) {
                 *gen_slot = gen_slot.wrapping_add(1);
+                self.overall_gen = self.overall_gen.wrapping_add(1);
             }
             self.offset = self.offset.saturating_add(byte_len);
             return true;
@@ -490,6 +504,7 @@ impl NativeRootTables {
                 *dst = value;
                 if let Some(gen_slot) = self.generations.get_mut(self.selected) {
                     *gen_slot = gen_slot.wrapping_add(1);
+                    self.overall_gen = self.overall_gen.wrapping_add(1);
                 }
             }
             self.offset = self.offset.saturating_add(4);
@@ -514,6 +529,9 @@ impl NativeRootTables {
                 *gen_slot = prev_gen;
             }
         }
+        if !undo.is_empty() {
+            self.overall_gen = self.overall_gen.wrapping_add(1);
+        }
         self.selected = prev_selected;
         self.offset = prev_offset;
     }
@@ -528,6 +546,7 @@ impl NativeRootTables {
                 *generation = *src_generation;
             }
         }
+        self.overall_gen = src.overall_gen;
         self.selected = src.selected;
         self.offset = src.offset;
     }
@@ -537,6 +556,7 @@ impl NativeRootTables {
     pub(crate) fn copy_from(&mut self, src: &Self) {
         self.tables = src.tables;
         self.generations = src.generations;
+        self.overall_gen = src.overall_gen;
         self.selected = src.selected;
         self.offset = src.offset;
     }
@@ -573,6 +593,12 @@ impl NativeRootTables {
         &self.generations
     }
 
+    /// Returns a monotonic counter incremented on every mutation of any root table bank.
+    #[must_use]
+    pub const fn overall_gen(&self) -> u64 {
+        self.overall_gen
+    }
+
     /// Replaces the table contents and generation counter for `bank` (`24..=31`).
     pub fn set_bank(&mut self, bank: u32, data: [u32; Self::WORDS_PER_TABLE], generation: u64) {
         if !Self::is_bank(bank) {
@@ -585,6 +611,7 @@ impl NativeRootTables {
         if let Some(gen_slot) = self.generations.get_mut(idx) {
             *gen_slot = generation;
         }
+        self.overall_gen = self.overall_gen.wrapping_add(1);
     }
 
     /// Reads one aligned 32-bit word from `bank` (`24..=31`) at `byte_offset`, returning `0` if
@@ -1857,6 +1884,7 @@ struct LastFrontDrawState {
     const_buffers:
         [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
     root_table_gens: [u64; NativeRootTables::COUNT],
+    root_table_overall_gen: u64,
 }
 
 /// Fast non-cryptographic hasher for 128-bit Zobrist-hashed draw state keys.
@@ -6481,22 +6509,26 @@ impl Maxwell3dEngine {
                 }
                 delta.root_table_updates.clear();
                 if self.ampere_mode {
-                    let cur_gens = self.native_root_tables.generations();
-                    let cur_tables = self.native_root_tables.tables();
-                    for (bank_idx, ((&cur_gen, last_gen), words)) in cur_gens
-                        .iter()
-                        .zip(last.root_table_gens.iter_mut())
-                        .zip(cur_tables.iter())
-                        .enumerate()
-                    {
-                        if cur_gen != *last_gen {
-                            *last_gen = cur_gen;
-                            let bank_u8 = u8::try_from(bank_idx).unwrap_or(0);
-                            delta.root_table_updates.push(RootTableBankUpdate {
-                                bank_idx: bank_u8,
-                                generation: cur_gen,
-                                words: *words,
-                            });
+                    let cur_overall = self.native_root_tables.overall_gen();
+                    if cur_overall != last.root_table_overall_gen {
+                        last.root_table_overall_gen = cur_overall;
+                        let cur_gens = self.native_root_tables.generations();
+                        let cur_tables = self.native_root_tables.tables();
+                        for (bank_idx, ((&cur_gen, last_gen), words)) in cur_gens
+                            .iter()
+                            .zip(last.root_table_gens.iter_mut())
+                            .zip(cur_tables.iter())
+                            .enumerate()
+                        {
+                            if cur_gen != *last_gen {
+                                *last_gen = cur_gen;
+                                let bank_u8 = u8::try_from(bank_idx).unwrap_or(0);
+                                delta.root_table_updates.push(RootTableBankUpdate {
+                                    bank_idx: bank_u8,
+                                    generation: cur_gen,
+                                    words: *words,
+                                });
+                            }
                         }
                     }
                 }
@@ -6563,10 +6595,13 @@ impl Maxwell3dEngine {
         let content = cur_draw_hash ^ hash_of_layout(layout, self.ampere_mode);
         let number = self.draw_state_numbers.of(content);
         let state_epoch = self.state_epoch_for(number);
-        let root_table_gens = if self.ampere_mode {
-            *self.native_root_tables.generations()
+        let (root_table_gens, root_table_overall_gen) = if self.ampere_mode {
+            (
+                *self.native_root_tables.generations(),
+                self.native_root_tables.overall_gen(),
+            )
         } else {
-            [0_u64; NativeRootTables::COUNT]
+            ([0_u64; NativeRootTables::COUNT], 0)
         };
         self.const_buffers_dirty_mask = 0;
         self.last_front_draw = Some(LastFrontDrawState {
@@ -6584,6 +6619,7 @@ impl Maxwell3dEngine {
             vs_meta,
             const_buffers: self.const_buffers,
             root_table_gens,
+            root_table_overall_gen,
         });
 
         base.gens = gens;

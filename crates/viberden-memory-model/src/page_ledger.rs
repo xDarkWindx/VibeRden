@@ -1159,6 +1159,16 @@ impl PageRecord {
     }
 }
 
+/// Tracks a recent sequential CPU write disarm streak on contiguous `Armed` host pages.
+#[derive(Debug, Clone, Copy, Default)]
+struct ArmedWriteStreak {
+    next_page: u64,
+    prev_start_page: u64,
+    last_epoch: u64,
+    last_arm_seq: u64,
+    streak: u8,
+}
+
 /// Session-owned logical & host-protection ledger (`docs/architecture.md` §7.2, §15).
 ///
 /// Allocates logical 4 KiB page chunks on demand (never eagerly allocating gigabytes of metadata)
@@ -1213,6 +1223,12 @@ pub struct PageLedger {
     max_producer_write_pos: WritePos,
     /// Monotonic high-water mark of every `WritePos` inserted into `landed_work_seq`.
     max_landed_write_pos: WritePos,
+    /// Recent sequential `Armed -> Quiet` write-disarm streaks (4 slots for concurrent guest cores).
+    armed_write_streaks: [ArmedWriteStreak; 4],
+    armed_write_streak_cursor: usize,
+    /// Monotonic counter bumped whenever any RO write-watch arm runs, resetting sequential write
+    /// disarm streaks across GPU frame/re-arm boundaries so ring-buffer writes never overshoot.
+    ro_arm_seq: u64,
 }
 
 impl PageLedger {
@@ -1288,6 +1304,9 @@ impl PageLedger {
             dirty_armed_regions: Vec::new(),
             max_producer_write_pos: WritePos::ZERO,
             max_landed_write_pos: WritePos::ZERO,
+            armed_write_streaks: [ArmedWriteStreak::default(); 4],
+            armed_write_streak_cursor: 0,
+            ro_arm_seq: 0,
         })
     }
 
@@ -2142,6 +2161,7 @@ impl PageLedger {
             self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
         }
         if !changed_pages.is_empty() {
+            self.ro_arm_seq = self.ro_arm_seq.wrapping_add(1);
             let _ = self.recompute_host_pages_slice(&changed_pages);
         }
         Ok(ArmRoPagesOutcome::Armed {
@@ -2285,6 +2305,7 @@ impl PageLedger {
             self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
         }
         if !changed_pages.is_empty() {
+            self.ro_arm_seq = self.ro_arm_seq.wrapping_add(1);
             let _ = self.recompute_host_pages_slice(&changed_pages);
         }
         Ok(ArmRoPartialOutcome::Armed {
@@ -4528,10 +4549,222 @@ impl PageLedger {
         Ok(self.apply_guest_ram_write_pages(start_page, end_page, kind, frame_id, next_epoch))
     }
 
+    /// Like [`Self::record_guest_ram_write`], but detects sequential streaming CPU writes across
+    /// contiguous `Armed` (`ReadOnly`) host pages and adaptively disarms an exponentially growing
+    /// run (1 -> 4 -> 8 -> 16 -> 32 -> 64 guest pages, stopping at any non-`Armed`, `left_closed`,
+    /// producer-beside, or exclusively-reserved page) so large guest `memcpy`/`memset` uploads take
+    /// O(log N + N/64) fastmem write faults and `VirtualProtect` syscalls instead of one per page.
+    ///
+    /// Random single-page writes disarm strictly `[start_page, end_page)` with zero neighbor
+    /// overshoot. Returns `(outcome, disarmed_paddr, disarmed_len)`.
+    pub fn record_guest_ram_write_coalesced(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        kind: EmulatorWriteKind,
+        frame_id: Option<FrameId>,
+        reserved_pages: &[PageIndex],
+    ) -> Result<(CpuWriteOutcome, GuestPAddr, ByteLen), PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+
+        if kind != EmulatorWriteKind::ReadbackLanding
+            && (!self.page_producers.is_empty() || !self.page_landings.is_empty())
+            && let Some((page, snap)) =
+                self.first_producer_or_landing_in_range(start_page, end_page)?
+        {
+            self.counters.producer_quiet_rejections =
+                self.counters.producer_quiet_rejections.saturating_add(1);
+            return Ok((
+                CpuWriteOutcome::BlockedByProducer {
+                    page,
+                    fence_seq: snap.effective_wait_fence_seq().unwrap_or(GpuFenceSeq::ZERO),
+                    work_seq: snap.max_producer_work_seq().unwrap_or(WorkSeq::ZERO),
+                },
+                paddr,
+                len,
+            ));
+        }
+
+        let mut disarm_start = start_page.get();
+        let mut disarm_end = end_page.get();
+        let cur_epoch = self.content_epoch_clock.current().get();
+        let cur_arm_seq = self.ro_arm_seq;
+        let any_armed = (start_page.get()..end_page.get()).any(|idx| {
+            self.read_record_ref(PageIndex::new(idx))
+                .is_some_and(|rec| rec.protection_state == PageProtectionState::Armed)
+        });
+        if any_armed {
+            let per_host_page = self.host_page_size.guest_pages_per_host_page().max(1);
+            let h_start = self
+                .host_page_size
+                .host_page_of(start_page)
+                .get()
+                .saturating_mul(per_host_page);
+            let h_end = end_page
+                .get()
+                .next_multiple_of(per_host_page)
+                .min(self.total_guest_pages);
+            let mut matched_fwd: Option<usize> = None;
+            let mut matched_bwd: Option<usize> = None;
+            for (idx, slot) in self.armed_write_streaks.iter().enumerate() {
+                if slot.streak == 0
+                    || slot.last_arm_seq != cur_arm_seq
+                    || cur_epoch.saturating_sub(slot.last_epoch) > 8
+                {
+                    continue;
+                }
+                if slot.next_page == h_start {
+                    matched_fwd = Some(idx);
+                    break;
+                }
+                if matched_bwd.is_none() && slot.prev_start_page == h_end {
+                    matched_bwd = Some(idx);
+                }
+            }
+            let host_page_is_pure_armed = |ledger: &Self, hp_start: u64| -> bool {
+                let hp_end = hp_start
+                    .saturating_add(per_host_page)
+                    .min(ledger.total_guest_pages);
+                if hp_start >= hp_end {
+                    return false;
+                }
+                (hp_start..hp_end).all(|p| {
+                    let pg = PageIndex::new(p);
+                    ledger.read_record_ref(pg).is_some_and(|rec| {
+                        rec.protection_state == PageProtectionState::Armed && !rec.left_closed
+                    }) && !reserved_pages.contains(&pg)
+                        && !ledger.is_stamped_beside(pg)
+                })
+            };
+            // Ramp: fault 1 -> 1 pg, fault 2 -> 1 pg (zero overshoot on 1-2 page writes),
+            // fault 3 -> 2 pgs, fault 4 -> 4, fault 5 -> 8, fault 6 -> 16, fault 7 -> 32, fault 8+ -> 64.
+            let extra_budget_for_streak = |next_streak: u8| -> u64 {
+                if next_streak <= 2 {
+                    0
+                } else {
+                    let shift = u32::from(next_streak.saturating_sub(2)).min(6);
+                    ((1_u64 << shift).saturating_sub(1))
+                        .saturating_mul(per_host_page)
+                        .min(64)
+                }
+            };
+            let next_epoch_est = cur_epoch.saturating_add(1);
+            if let Some(slot_idx) = matched_fwd {
+                let prev_streak = self
+                    .armed_write_streaks
+                    .get(slot_idx)
+                    .map_or(1, |s| s.streak);
+                let next_streak = prev_streak.saturating_add(1).min(8);
+                let budget_guest_pages = extra_budget_for_streak(next_streak);
+                let mut cur = h_end;
+                while cur.saturating_sub(h_end) < budget_guest_pages && cur < self.total_guest_pages
+                {
+                    if !host_page_is_pure_armed(self, cur) {
+                        break;
+                    }
+                    cur = cur.saturating_add(per_host_page).min(self.total_guest_pages);
+                }
+                disarm_end = cur.max(end_page.get());
+                if let Some(slot) = self.armed_write_streaks.get_mut(slot_idx) {
+                    slot.next_page = cur;
+                    slot.prev_start_page = h_start;
+                    slot.last_epoch = next_epoch_est;
+                    slot.last_arm_seq = cur_arm_seq;
+                    slot.streak = next_streak;
+                }
+            } else if let Some(slot_idx) = matched_bwd {
+                let prev_streak = self
+                    .armed_write_streaks
+                    .get(slot_idx)
+                    .map_or(1, |s| s.streak);
+                let next_streak = prev_streak.saturating_add(1).min(8);
+                let budget_guest_pages = extra_budget_for_streak(next_streak);
+                let mut cur = h_start;
+                while h_start.saturating_sub(cur) < budget_guest_pages && cur >= per_host_page {
+                    let prev = cur.saturating_sub(per_host_page);
+                    if !host_page_is_pure_armed(self, prev) {
+                        break;
+                    }
+                    cur = prev;
+                }
+                disarm_start = cur.min(start_page.get());
+                if let Some(slot) = self.armed_write_streaks.get_mut(slot_idx) {
+                    slot.next_page = h_end;
+                    slot.prev_start_page = cur;
+                    slot.last_epoch = next_epoch_est;
+                    slot.last_arm_seq = cur_arm_seq;
+                    slot.streak = next_streak;
+                }
+            } else {
+                let cur_idx = self.armed_write_streak_cursor & 3;
+                if let Some(slot) = self.armed_write_streaks.get_mut(cur_idx) {
+                    *slot = ArmedWriteStreak {
+                        next_page: h_end,
+                        prev_start_page: h_start,
+                        last_epoch: next_epoch_est,
+                        last_arm_seq: cur_arm_seq,
+                        streak: 1,
+                    };
+                }
+                self.armed_write_streak_cursor = cur_idx.wrapping_add(1) & 3;
+            }
+        }
+
+        let next_epoch = self.content_epoch_clock.advance()?;
+        let outcome = self.apply_guest_ram_write_pages_with_actual(
+            PageIndex::new(disarm_start),
+            PageIndex::new(disarm_end),
+            start_page,
+            end_page,
+            kind,
+            frame_id,
+            next_epoch,
+        );
+        let (out_paddr, out_len) =
+            if disarm_start == start_page.get() && disarm_end == end_page.get() {
+                (paddr, len)
+            } else {
+                (
+                    GuestPAddr::new(disarm_start.saturating_mul(GUEST_PAGE_SIZE)),
+                    ByteLen::new(
+                        disarm_end
+                            .saturating_sub(disarm_start)
+                            .saturating_mul(GUEST_PAGE_SIZE),
+                    ),
+                )
+            };
+        Ok((outcome, out_paddr, out_len))
+    }
+
     fn apply_guest_ram_write_pages(
         &mut self,
         start_page: PageIndex,
         end_page: PageIndex,
+        kind: EmulatorWriteKind,
+        frame_id: Option<FrameId>,
+        next_epoch: ContentEpoch,
+    ) -> CpuWriteOutcome {
+        self.apply_guest_ram_write_pages_with_actual(
+            start_page,
+            end_page,
+            start_page,
+            end_page,
+            kind,
+            frame_id,
+            next_epoch,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper distinguishes actually written span from speculatively disarmed Armed neighbors"
+    )]
+    fn apply_guest_ram_write_pages_with_actual(
+        &mut self,
+        start_page: PageIndex,
+        end_page: PageIndex,
+        actual_start: PageIndex,
+        actual_end: PageIndex,
         kind: EmulatorWriteKind,
         frame_id: Option<FrameId>,
         next_epoch: ContentEpoch,
@@ -4559,7 +4792,11 @@ impl PageLedger {
                 affected_images |= rec.watch_images > 0;
 
                 if kind != EmulatorWriteKind::ReadbackLanding {
-                    promoted = rec.record_cpu_write(rewatch, frame_id);
+                    if idx >= actual_start.get() && idx < actual_end.get() {
+                        promoted = rec.record_cpu_write(rewatch, frame_id);
+                    } else if rec.protection_state == PageProtectionState::Armed {
+                        rec.protection_state = PageProtectionState::Quiet;
+                    }
                 }
                 if rec.protection_state != prev_state {
                     any_prot_changed = true;

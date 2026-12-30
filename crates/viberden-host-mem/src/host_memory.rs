@@ -1174,6 +1174,24 @@ fn sync_shared_fastmem_for_physical_range(
     let Some((start_pa_page, end_pa_page)) = page_span_for_range(paddr, len) else {
         return;
     };
+    let count = usize::try_from(end_pa_page.saturating_sub(start_pa_page)).unwrap_or(usize::MAX);
+    if count <= 64 {
+        let mut stack_pages = [PageIndex::new(0); 64];
+        for (i, slot) in stack_pages.iter_mut().take(count).enumerate() {
+            *slot = PageIndex::new(start_pa_page.saturating_add(i as u64));
+        }
+        let _ = sync_shared_fastmem_for_physical_pages(
+            binding,
+            device_memory,
+            ledger,
+            reserved_pages,
+            stack_pages.get(..count).unwrap_or(&[]),
+            vm_failures,
+            protection_updates,
+            site,
+        );
+        return;
+    }
     let pages: Vec<PageIndex> = (start_pa_page..end_pa_page).map(PageIndex::new).collect();
     let _ = sync_shared_fastmem_for_physical_pages(
         binding,
@@ -6598,11 +6616,36 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             } else {
                 Vec::new()
             };
-            let (latest_content_epoch, protection_batch) = if overlaid {
-                state
+            let (latest_content_epoch, protection_batch, disarm_paddr, disarm_len) = if overlaid {
+                let (ep, batch) = state
                     .ledger
                     .record_producer_overlay_write(seg.paddr, seg.len, frame_id)
-                    .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?
+                    .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+                (ep, batch, seg.paddr, seg.len)
+            } else if write_kind == EmulatorWriteKind::CpuTrapWrite
+                && self.write_log_discard.load(Ordering::Relaxed)
+                && state.read_trap_mode != ReadTrapMode::Verify
+            {
+                let reserved = self.trapped_reservation_pages();
+                let (outcome, dp, dl) = state
+                    .ledger
+                    .record_guest_ram_write_coalesced(
+                        seg.paddr,
+                        seg.len,
+                        write_kind,
+                        frame_id,
+                        &reserved,
+                    )
+                    .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+                let CpuWriteOutcome::Applied {
+                    latest_content_epoch,
+                    protection_batch,
+                    ..
+                } = outcome
+                else {
+                    return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
+                };
+                (latest_content_epoch, protection_batch, dp, dl)
             } else {
                 let outcome = state
                     .ledger
@@ -6616,13 +6659,13 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 else {
                     return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
                 };
-                (latest_content_epoch, protection_batch)
+                (latest_content_epoch, protection_batch, seg.paddr, seg.len)
             };
             if opened.is_empty() {
                 self.follow_ledger(
                     &mut state.ledger,
-                    seg.paddr,
-                    seg.len,
+                    disarm_paddr,
+                    disarm_len,
                     &protection_batch,
                     ProtectSite::WriteSeg,
                 );
@@ -6630,7 +6673,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 // Fuse `left_closed` reopen and `Armed -> Quiet` transition into ONE VirtualProtect
                 // syscall (`NoAccess -> ReadWrite`) instead of `NoAccess -> ReadOnly -> ReadWrite`.
                 if !protection_batch.is_empty()
-                    && let Some((s, e)) = page_span_for_range(seg.paddr, seg.len)
+                    && let Some((s, e)) = page_span_for_range(disarm_paddr, disarm_len)
                     && !(opened.first().is_some_and(|p| p.get() <= s)
                         && opened.last().is_some_and(|p| p.get().saturating_add(1) >= e))
                 {
@@ -6651,7 +6694,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 );
             }
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
-            self.bump_region_write_epochs(&mut state.ledger, seg.paddr, seg.len);
+            self.bump_region_write_epochs(&mut state.ledger, disarm_paddr, disarm_len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
             self.bump_all_write_epochs();
             if !self.write_log_discard.load(Ordering::Relaxed) {

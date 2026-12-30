@@ -27264,7 +27264,7 @@ fn finish_run_session_artifacts(
         let spd = viberden_gpu_vk::global_ssbo_patch_diag();
         if spd[0] > 0 || spd[4] > 0 || spd[5] > 0 || spd[8] > 0 || spd[10] > 0 || spd[11] > 0 {
             writer.write_config_line(&format!(
-                "[Stop] ssbo_patch_diag: find={:.1}ms lo={:.1}ms fgt={}/{:.1}ms empty={} inc={}(arm:{:.1}ms rd:{:.1}ms) bulk={}/{:.1}ms prom={} dref=(empty:{} arm:{:.1}ms rd:{:.1}ms) self=(ok:{} hot:{} part:{} pre:{}) dref_why=(lo:{} part:{})",
+                "[Stop] ssbo_patch_diag: find={:.1}ms lo={:.1}ms fgt={}/{:.1}ms empty={} inc={}(arm:{:.1}ms rd:{:.1}ms) bulk={}/{:.1}ms prom={} dref=(empty:{} arm:{:.1}ms rd:{:.1}ms) self=(ok:{} hot:{} part:{} pre:{}) dref_why=(lo:{} part:{}) noprom=(gt64:{} ginv:{} rland:{} s1:{} cap:{} oth:{})",
                 spd[0] as f64 / 1e6,
                 spd[1] as f64 / 1e6,
                 spd[2],
@@ -27285,6 +27285,12 @@ fn finish_run_session_artifacts(
                 spd[17],
                 spd[18],
                 spd[19],
+                spd[20],
+                spd[21],
+                spd[22],
+                spd[23],
+                spd[24],
+                spd[25],
             ))?;
         }
         let cd = viberden_gpu_vk::global_clear_diag();

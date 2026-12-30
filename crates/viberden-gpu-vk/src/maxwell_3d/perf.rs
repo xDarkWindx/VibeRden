@@ -12,13 +12,6 @@ use crate::resident_surfaces::FxHashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum SubmitCause {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained for submit-cause telemetry slot alignment"
-        )
-    )]
     EagerPhase = 0,
     EagerEnd = 1,
     IdleEager = 2,

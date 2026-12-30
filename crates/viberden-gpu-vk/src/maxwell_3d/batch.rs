@@ -28,7 +28,7 @@ use crate::resident_surfaces::{ResidentSurfaceEntry, ResidentSurfaceKey};
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::upload_arena::UploadArena;
 
-pub(super) const SOFT_BATCHED_RESIDENT_OPS: u32 = 128;
+pub(super) const SOFT_BATCHED_RESIDENT_OPS: u32 = 256;
 pub(super) const MAX_BATCHED_RESIDENT_OPS: u32 = 4096;
 const MAX_IN_FLIGHT_BATCHES: usize = 64;
 pub(super) const MAX_EAGER_STAGING_POOL: usize = 8;
@@ -1084,6 +1084,7 @@ impl Maxwell3dVkSession {
         unsafe { dev.queue_submit(queue, &[sub], vk::Fence::null()) }
             .map_err(|e| vk_err("vkQueueSubmit", e))?;
         self.fence_seq = next_fence;
+        self.last_submit_at = Some(std::time::Instant::now());
         self.seal_zpass_of_submission(cb, next_fence);
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
         if let Some(counter) = self.perf.vk_submits_by_cause.get(cause as usize) {

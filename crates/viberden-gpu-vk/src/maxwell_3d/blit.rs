@@ -789,7 +789,7 @@ impl Maxwell3dVkSession {
             if force_flush {
                 self.flush_pending_batch()?;
             } else {
-                self.submit_pending_batch_async()?;
+                self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::BatchCap)?;
             }
         }
 

@@ -404,6 +404,7 @@ impl ZPassGpuEvaluator {
 const QUERIES_PER_POOL: u32 = 4096;
 const PAGE_BYTES: usize = 0x1000;
 const PAGE_MASK_WORDS: usize = PAGE_BYTES / 64;
+const MAX_RECYCLED_REPORT_PAGES: usize = 32;
 
 /// First id of the guest pages that hold reports. They share the index of bytes the GPU wrote with
 /// the storage buffers, whose ids count up from 1.
@@ -469,8 +470,12 @@ struct ReportPage {
 
 impl ReportPage {
     fn new() -> Self {
+        Self::from_bytes(Box::new([0; PAGE_BYTES]))
+    }
+
+    fn from_bytes(bytes: Box<[u8; PAGE_BYTES]>) -> Self {
         Self {
-            bytes: Box::new([0; PAGE_BYTES]),
+            bytes,
             written: [0; PAGE_MASK_WORDS],
             written_word_mask: 0,
             waiting: 0,
@@ -635,6 +640,8 @@ pub(crate) struct ZPassLedger {
     pages: FxHashMap<u64, ReportPage>,
     /// Page IDs whose `is_news` became `true` since the last `land_known_pages` call.
     news_pages: Vec<u64>,
+    /// Reusable cleared 4 KiB report-page buffers recycled across landings.
+    recycled_page_bytes: Vec<Box<[u8; PAGE_BYTES]>>,
     /// Reports of all pages whose value is not known yet.
     waiting: u64,
     /// Whether a page has news.
@@ -656,13 +663,23 @@ impl ZPassLedger {
         self.recording.push(CounterEvent::Clear(counter));
     }
 
+    fn recycle_page_bytes(&mut self, mut bytes: Box<[u8; PAGE_BYTES]>) {
+        if self.recycled_page_bytes.len() < MAX_RECYCLED_REPORT_PAGES {
+            bytes.fill(0);
+            self.recycled_page_bytes.push(bytes);
+        }
+    }
+
     pub(crate) fn report(&mut self, value: Maxwell3dReportValue, target: ZPassReportTarget) {
-        let page = self
-            .pages
-            .entry(target.page)
-            .or_insert_with(ReportPage::new);
+        let recycled = &mut self.recycled_page_bytes;
+        let page = self.pages.entry(target.page).or_insert_with(|| {
+            recycled
+                .pop()
+                .map_or_else(ReportPage::new, ReportPage::from_bytes)
+        });
         page.waiting = page.waiting.saturating_add(1);
         page.write_seq = target.write_seq;
+        page.is_news = false;
         self.waiting = self.waiting.saturating_add(1);
         self.recording.push(CounterEvent::Report(value, target));
     }
@@ -799,8 +816,8 @@ impl ZPassLedger {
                     out.push((id, page.write_seq, runs));
                 }
             }
-            if empty_remove {
-                let _ = self.pages.remove(&id);
+            if empty_remove && let Some(page) = self.pages.remove(&id) {
+                self.recycle_page_bytes(page.bytes);
             }
         }
         self.news_pages = news;
@@ -835,6 +852,7 @@ impl ZPassLedger {
             if ok && let Some(page) = self.pages.remove(&id) {
                 let slots = page.collect_written_u64_slots();
                 self.record_last_landed(id, page.write_seq, slots);
+                self.recycle_page_bytes(page.bytes);
                 removed.push(id);
             }
         }
@@ -874,25 +892,40 @@ impl ZPassLedger {
         let mut out = Vec::new();
         let mut landed_snapshots = Vec::new();
         let mut removed = Vec::new();
-        self.pages.retain(|&id, page| {
-            if ids.is_some_and(|ids| !ids.contains(&id)) {
-                return true;
-            }
-            let slots = page.collect_written_u64_slots();
-            if !slots.is_empty() {
-                landed_snapshots.push((id, page.write_seq, slots));
-            }
-            let runs = page.take_written();
-            if !runs.is_empty() {
-                out.push((id, runs));
-            }
-            if page.waiting > 0 {
-                true
+        let mut removed_bytes: Vec<Box<[u8; PAGE_BYTES]>> = Vec::new();
+        let target_ids: Vec<u64> = self
+            .pages
+            .keys()
+            .copied()
+            .filter(|id| ids.is_none_or(|wanted| wanted.contains(id)))
+            .collect();
+        for id in target_ids {
+            let remove_page = if let Some(page) = self.pages.get_mut(&id) {
+                let slots = page.collect_written_u64_slots();
+                if !slots.is_empty() {
+                    landed_snapshots.push((id, page.write_seq, slots));
+                }
+                let runs = page.take_written();
+                if !runs.is_empty() {
+                    out.push((id, runs));
+                }
+                page.is_news = false;
+                page.waiting == 0
             } else {
-                removed.push(id);
                 false
+            };
+            if remove_page && let Some(page) = self.pages.remove(&id) {
+                removed.push(id);
+                removed_bytes.push(page.bytes);
             }
-        });
+        }
+        for bytes in removed_bytes {
+            self.recycle_page_bytes(bytes);
+        }
+        if self.pages.is_empty() {
+            self.news_pages.clear();
+            self.has_news = false;
+        }
         for (id, write_seq, slots) in landed_snapshots {
             self.record_last_landed(id, write_seq, slots);
         }

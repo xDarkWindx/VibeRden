@@ -12,8 +12,8 @@ use crate::frontend::ampere::lower::{AmpereLowerCtx, CbufOrigin};
 use crate::frontend::ampere::lower_ptr_array::GlobalAddress;
 use crate::ir::pass::static_word_index;
 use crate::ir::{
-    AtomicOp, BarrierScope, CmpOp, Inst, IrType, PointerArray, ValueId, low_word_location,
-    pack_table_entry, split_table_entry,
+    AtomicOp, BarrierScope, CmpOp, Inst, IrType, PointerArray, PointerTable, ValueId,
+    low_word_location, pack_table_entry, split_table_entry,
 };
 
 fn sign_extend_24(raw: u32) -> i32 {
@@ -292,6 +292,51 @@ impl AmpereLowerCtx<'_> {
         Ok(())
     }
 
+    /// If `address_lo` is `(offset + LoadCbuf(bank, location))` (modulo `+ 0`), returns `offset`
+    /// directly so callers avoid a redundant `ISub` and preserve index scaling for `PointerTable`.
+    pub(super) fn strip_cbuf_base(
+        &self,
+        address_lo: ValueId,
+        bank: u32,
+        location: u32,
+    ) -> Option<ValueId> {
+        let mut cur = address_lo;
+        for _ in 0..4 {
+            let Inst::IAdd(a, b) = self.program.get_inst(cur)?.inst else {
+                return None;
+            };
+            let is_base = |id| {
+                matches!(
+                    self.program.get_inst(id).map(|n| &n.inst),
+                    Some(&Inst::LoadCbuf {
+                        binding,
+                        byte_offset,
+                    }) if binding == bank && byte_offset == location
+                )
+            };
+            let is_zero = |id| {
+                matches!(
+                    self.program.get_inst(id).map(|n| &n.inst),
+                    Some(Inst::ConstU32(0))
+                )
+            };
+            if is_base(b) {
+                return Some(a);
+            }
+            if is_base(a) {
+                return Some(b);
+            }
+            if is_zero(b) {
+                cur = a;
+            } else if is_zero(a) {
+                cur = b;
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
     /// Bytes from the start of the storage buffer `origin` names to the address with low word
     /// `address_lo`.
     ///
@@ -308,6 +353,9 @@ impl AmpereLowerCtx<'_> {
         let (holder, Some(entry)) = split_table_entry(location) else {
             if exact {
                 return Ok(self.const_u32(0));
+            }
+            if let Some(offset) = self.strip_cbuf_base(address_lo, bank, location) {
+                return Ok(offset);
             }
             let base_lo = self.read_cbuf_u32(bank, location, insn_offset)?;
             return Ok(self.emit(Some(IrType::U32), Inst::ISub(address_lo, base_lo)));
@@ -346,8 +394,10 @@ impl AmpereLowerCtx<'_> {
             return Ok(element.address_lo);
         }
         let byte_offset = self.buffer_offset(target, 0);
-        if split_table_entry(target.location).1.is_some() {
-            // Measured from an aligned start already (`ssbo_byte_offset`).
+        if split_table_entry(target.location).1.is_some()
+            || PointerTable::unpack(target.location).is_some()
+        {
+            // Measured from an aligned start already (`ssbo_byte_offset` / `table_address`).
             return Ok(byte_offset);
         }
         let base_lo = self.read_cbuf_u32(target.bank, target.location, insn_offset)?;
@@ -389,6 +439,8 @@ impl AmpereLowerCtx<'_> {
         uniform_reg: u8,
         uniform_pair: bool,
         offset24: u32,
+        access_bytes: u32,
+        guard: Option<ValueId>,
         insn_offset: u32,
     ) -> Result<GlobalAddress, ShaderError> {
         let signed_off = sign_extend_24(offset24).cast_unsigned();
@@ -568,6 +620,28 @@ impl AmpereLowerCtx<'_> {
             }
         }
 
+        // 4. Pointer loaded from a sized driver-bank table in memory (`PointerTable`).
+        if reg < REG_RZ && reg_pair && reg.is_multiple_of(2) && reg < 254 {
+            let lo = self.read_u32(reg);
+            let hi = self.read_u32(reg.saturating_add(1));
+            let extra = (use_uniform && uniform_reg < UREG_URZ).then(|| self.read_ur(uniform_reg));
+            if let Some(target) =
+                self.table_address((lo, hi), (signed_off, extra, access_bytes), guard)
+            {
+                return Ok(target);
+            }
+        }
+        if use_uniform && uniform_pair && uniform_reg.is_multiple_of(2) && uniform_reg < 62 {
+            let lo = self.read_ur(uniform_reg);
+            let hi = self.read_ur(uniform_reg.saturating_add(1));
+            let extra = (reg < REG_RZ).then(|| self.read_u32(reg));
+            if let Some(target) =
+                self.table_address((lo, hi), (signed_off, extra, access_bytes), guard)
+            {
+                return Ok(target);
+            }
+        }
+
         self.origin_missing = true;
         if self.probing_origins {
             let zero = self.const_u32(0);
@@ -621,6 +695,13 @@ impl AmpereLowerCtx<'_> {
                 detail: "Ampere LDG unsupported memory type",
             });
         }
+        let access_bytes = match mem_type {
+            0..=1 => 1,
+            2..=3 => 2,
+            4 => 4,
+            5 => 8,
+            _ => 16,
+        };
         let target = self.resolve_global_ssbo_addr(
             reg,
             reg_pair,
@@ -628,6 +709,8 @@ impl AmpereLowerCtx<'_> {
             uniform_reg,
             uniform_pair,
             offset24,
+            access_bytes,
+            guard,
             insn.offset,
         )?;
 
@@ -791,6 +874,13 @@ impl AmpereLowerCtx<'_> {
                 detail: "Ampere STG unsupported memory type",
             });
         }
+        let access_bytes = match mem_type {
+            0..=1 => 1,
+            2..=3 => 2,
+            4 => 4,
+            5 => 8,
+            _ => 16,
+        };
         let target = self.resolve_global_ssbo_addr(
             reg,
             reg_pair,
@@ -798,6 +888,8 @@ impl AmpereLowerCtx<'_> {
             uniform_reg,
             uniform_pair,
             offset24,
+            access_bytes,
+            guard,
             insn.offset,
         )?;
 
@@ -938,6 +1030,8 @@ impl AmpereLowerCtx<'_> {
             uniform_reg,
             uniform_pair,
             offset24,
+            4,
+            guard,
             insn.offset,
         )?;
         let val = self.read_u32(data);
@@ -1640,6 +1734,8 @@ impl AmpereLowerCtx<'_> {
                 UREG_URZ,
                 false,
                 off24,
+                u32::from(words).saturating_mul(4),
+                guard,
                 insn.offset,
             )?)
         };

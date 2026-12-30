@@ -13,6 +13,7 @@ mod lower_io;
 mod lower_mem;
 mod lower_ptr_array;
 mod lower_ptr_select;
+mod lower_ptr_table;
 mod lower_tex;
 mod passthrough;
 mod structurize;

@@ -253,7 +253,136 @@ const SSBO_LOOKUP_CACHE_SLOTS: usize = 256;
 const SSBO_LOOKUP_CACHE_MASK: usize = SSBO_LOOKUP_CACHE_SLOTS - 1;
 
 /// Covers no binding.
-const NO_WINDOW: (u64, u64, WindowEnd) = (0, 0, WindowEnd::Unmapped);
+const NO_WINDOW: (u64, u64, WindowEnd, usize) = (0, 0, WindowEnd::Unmapped, usize::MAX);
+
+/// Slab-backed store of [`SsboContentEntry`] keyed by aligned VA base: keeps `BTreeMap` nodes
+/// compact (`(u64, usize)` = 16B per entry instead of ~750B inline) and lets L0/L1 lookup cache
+/// hits index the entry directly in O(1) without walking the BTree.
+pub(super) struct SsboEntryStore {
+    by_base: BTreeMap<u64, usize>,
+    slab: Vec<Option<SsboContentEntry>>,
+    free: Vec<usize>,
+}
+
+impl SsboEntryStore {
+    fn new() -> Self {
+        Self {
+            by_base: BTreeMap::new(),
+            slab: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_base.is_empty()
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
+    pub(super) fn len(&self) -> usize {
+        self.by_base.len()
+    }
+
+    #[inline]
+    pub(super) fn slot_of(&self, base: &u64) -> Option<usize> {
+        self.by_base.get(base).copied()
+    }
+
+    #[inline]
+    pub(super) fn get(&self, base: &u64) -> Option<&SsboContentEntry> {
+        let slot = *self.by_base.get(base)?;
+        self.slab.get(slot)?.as_ref()
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self, base: &u64) -> Option<&mut SsboContentEntry> {
+        let slot = *self.by_base.get(base)?;
+        self.slab.get_mut(slot)?.as_mut()
+    }
+
+    #[inline]
+    pub(super) fn get_slot_mut(&mut self, slot: usize) -> Option<&mut SsboContentEntry> {
+        self.slab.get_mut(slot)?.as_mut()
+    }
+
+    pub(super) fn insert_returning_slot(
+        &mut self,
+        base: u64,
+        entry: SsboContentEntry,
+    ) -> usize {
+        if let Some(&slot) = self.by_base.get(&base) {
+            if let Some(cell) = self.slab.get_mut(slot) {
+                *cell = Some(entry);
+            }
+            return slot;
+        }
+        let slot = if let Some(slot) = self.free.pop() {
+            if let Some(cell) = self.slab.get_mut(slot) {
+                *cell = Some(entry);
+            }
+            slot
+        } else {
+            let slot = self.slab.len();
+            self.slab.push(Some(entry));
+            slot
+        };
+        self.by_base.insert(base, slot);
+        slot
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
+    pub(super) fn insert(
+        &mut self,
+        base: u64,
+        entry: SsboContentEntry,
+    ) -> Option<SsboContentEntry> {
+        if let Some(&slot) = self.by_base.get(&base) {
+            return self.slab.get_mut(slot).and_then(|cell| cell.replace(entry));
+        }
+        let _ = self.insert_returning_slot(base, entry);
+        None
+    }
+
+    pub(super) fn remove(&mut self, base: &u64) -> Option<SsboContentEntry> {
+        let slot = self.by_base.remove(base)?;
+        let prev = self.slab.get_mut(slot)?.take();
+        self.free.push(slot);
+        prev
+    }
+
+    #[inline]
+    pub(super) fn values(&self) -> impl Iterator<Item = &SsboContentEntry> {
+        self.slab.iter().filter_map(Option::as_ref)
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&u64, &SsboContentEntry)> {
+        self.by_base
+            .iter()
+            .filter_map(|(k, &slot)| self.slab.get(slot)?.as_ref().map(|e| (k, e)))
+    }
+
+    #[inline]
+    pub(super) fn range<R: std::ops::RangeBounds<u64>>(
+        &self,
+        range: R,
+    ) -> impl DoubleEndedIterator<Item = (&u64, &SsboContentEntry)> {
+        self.by_base
+            .range(range)
+            .filter_map(|(k, &slot)| self.slab.get(slot)?.as_ref().map(|e| (k, e)))
+    }
+
+    #[inline]
+    pub(super) fn range_with_slots<R: std::ops::RangeBounds<u64>>(
+        &self,
+        range: R,
+    ) -> impl DoubleEndedIterator<Item = (&u64, usize, &SsboContentEntry)> {
+        self.by_base
+            .range(range)
+            .filter_map(|(k, &slot)| self.slab.get(slot)?.as_ref().map(|e| (k, slot, e)))
+    }
+}
 
 #[inline]
 fn lookup_cache_idx(aligned_base: u64) -> usize {
@@ -588,7 +717,7 @@ fn not_written(bytes: &Range<usize>, written: &[(u64, u64)]) -> Vec<(usize, usiz
 }
 
 pub(crate) struct SsboContentCache {
-    pub(super) entries: BTreeMap<u64, SsboContentEntry>,
+    pub(super) entries: SsboEntryStore,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     /// When `false` (`GpuResidencyMode::Resident`), host RAM copies are dropped immediately after
     /// queuing `ResidentSsboUpdate::Upload` to the Vulkan worker, cutting commit charge by ~2 GiB.
@@ -617,10 +746,10 @@ pub(crate) struct SsboContentCache {
     pub(super) scratch_hot_dirty: Vec<usize>,
     pub(super) scratch_hot_sub_dirty: Vec<usize>,
     pub(super) scratch_written: Vec<(u64, u64)>,
-    /// L0 last-hit window `(entry_base, entry_len, end)` and O(1) direct-mapped lookup cache
-    /// `(entry_base, entry_len, end, clear_gen)` checked before `BTreeMap::range`.
-    pub(super) last_entry: (u64, u64, WindowEnd),
-    pub(super) lookup_cache: Box<[(u64, u64, WindowEnd, u32)]>,
+    /// L0 last-hit window `(entry_base, entry_len, end, slab_slot)` and O(1) direct-mapped lookup
+    /// cache `(entry_base, entry_len, end, slab_slot, clear_gen)` checked before `BTreeMap::range`.
+    pub(super) last_entry: (u64, u64, WindowEnd, usize),
+    pub(super) lookup_cache: Box<[(u64, u64, WindowEnd, usize, u32)]>,
     pub(super) lookup_clear_gen: u32,
     /// 2 KiB (16,384-bit, 2-hash) L1-resident bloom filter of physical 4 KiB pages currently in
     /// `hot_pages` across all entries, used to ignore unrelated `InlineCbufBatch` writes in O(1).
@@ -1185,7 +1314,7 @@ impl SsboContentEntry {
 impl Default for SsboContentCache {
     fn default() -> Self {
         Self {
-            entries: BTreeMap::new(),
+            entries: SsboEntryStore::new(),
             known_pointers: None,
             dirty_ssbos: Arc::new(DirtySsboIndex::default()),
             retain_host_bytes: true,
@@ -1209,7 +1338,7 @@ impl Default for SsboContentCache {
             scratch_hot_sub_dirty: Vec::new(),
             scratch_written: Vec::new(),
             last_entry: NO_WINDOW,
-            lookup_cache: vec![(0, 0, WindowEnd::Unmapped, 0); SSBO_LOOKUP_CACHE_SLOTS]
+            lookup_cache: vec![(0, 0, WindowEnd::Unmapped, usize::MAX, 0); SSBO_LOOKUP_CACHE_SLOTS]
                 .into_boxed_slice(),
             lookup_clear_gen: 1,
             hot_pages_bloom: Box::new([0; SSBO_HOT_BLOOM_WORDS]),
@@ -1653,12 +1782,23 @@ impl SsboContentCache {
     }
 
     #[inline]
-    fn record_lookup(&mut self, aligned_base: u64, (base, byte_len, end): (u64, u64, WindowEnd)) {
-        self.last_entry = (base, byte_len, end);
+    fn record_lookup_slot(
+        &mut self,
+        aligned_base: u64,
+        (base, byte_len, end, slab_slot): (u64, u64, WindowEnd, usize),
+    ) {
+        self.last_entry = (base, byte_len, end, slab_slot);
         let idx = lookup_cache_idx(aligned_base);
         if let Some(slot) = self.lookup_cache.get_mut(idx) {
-            *slot = (base, byte_len, end, self.lookup_clear_gen);
+            *slot = (base, byte_len, end, slab_slot, self.lookup_clear_gen);
         }
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
+    fn record_lookup(&mut self, aligned_base: u64, (base, byte_len, end): (u64, u64, WindowEnd)) {
+        let slab_slot = self.entries.slot_of(&base).unwrap_or(usize::MAX);
+        self.record_lookup_slot(aligned_base, (base, byte_len, end, slab_slot));
     }
 
     #[inline]
@@ -1667,7 +1807,8 @@ impl SsboContentCache {
         self.lookup_clear_gen = self.lookup_clear_gen.wrapping_add(1);
         if self.lookup_clear_gen == 0 {
             self.lookup_clear_gen = 1;
-            self.lookup_cache.fill((0, 0, WindowEnd::Unmapped, 0));
+            self.lookup_cache
+                .fill((0, 0, WindowEnd::Unmapped, usize::MAX, 0));
         }
     }
 
@@ -3925,7 +4066,49 @@ impl SsboContentCache {
     }
 
     /// Finds an existing cached window `[entry_base .. entry_base + entry_len)` that covers
-    /// `[aligned_base .. aligned_base + min_aligned)` with a valid `min_offset_align` sub-offset.
+    /// `[aligned_base .. aligned_base + min_aligned)` with a valid `min_offset_align` sub-offset,
+    /// returning `(entry_base, slab_slot)` for O(1) direct slab indexing.
+    fn find_covering_entry(
+        &mut self,
+        aligned_base: u64,
+        min_aligned: u64,
+        wanted: u64,
+        min_offset_align: u64,
+    ) -> Option<(u64, usize)> {
+        let align = min_offset_align.max(16);
+        let matches =
+            |window| covering_entry_matches(window, aligned_base, min_aligned, wanted, align);
+        let (lb, ll, lend, lslot) = self.last_entry;
+        if matches((lb, ll, lend)) {
+            return Some((lb, lslot));
+        }
+        let idx = lookup_cache_idx(aligned_base);
+        if let Some(&(cb, cl, cend, cslot, cgen)) = self.lookup_cache.get(idx)
+            && cgen == self.lookup_clear_gen
+            && matches((cb, cl, cend))
+        {
+            self.last_entry = (cb, cl, cend, cslot);
+            return Some((cb, cslot));
+        }
+        let mut found: Option<(u64, u64, WindowEnd, usize)> = None;
+        for (&entry_base, slot, entry) in self
+            .entries
+            .range_with_slots(..=aligned_base)
+            .rev()
+            .take(16)
+        {
+            let entry_len = u64::try_from(entry.byte_len).unwrap_or(0);
+            if matches((entry_base, entry_len, entry.end)) {
+                found = Some((entry_base, entry_len, entry.end, slot));
+                break;
+            }
+        }
+        let window = found?;
+        self.record_lookup_slot(aligned_base, window);
+        Some((window.0, window.3))
+    }
+
+    #[cfg(test)]
     fn find_covering_entry_base(
         &mut self,
         aligned_base: u64,
@@ -3933,32 +4116,8 @@ impl SsboContentCache {
         wanted: u64,
         min_offset_align: u64,
     ) -> Option<u64> {
-        let align = min_offset_align.max(16);
-        let matches =
-            |window| covering_entry_matches(window, aligned_base, min_aligned, wanted, align);
-        if matches(self.last_entry) {
-            return Some(self.last_entry.0);
-        }
-        let idx = lookup_cache_idx(aligned_base);
-        if let Some(&(cb, cl, cend, cgen)) = self.lookup_cache.get(idx)
-            && cgen == self.lookup_clear_gen
-            && matches((cb, cl, cend))
-        {
-            self.last_entry = (cb, cl, cend);
-            return Some(cb);
-        }
-        let mut found: Option<(u64, u64, WindowEnd)> = None;
-        for (&entry_base, entry) in self.entries.range(..=aligned_base).rev().take(16) {
-            let entry_len = u64::try_from(entry.byte_len).unwrap_or(0);
-            let window = (entry_base, entry_len, entry.end);
-            if matches(window) {
-                found = Some(window);
-                break;
-            }
-        }
-        let window = found?;
-        self.record_lookup(aligned_base, window);
-        Some(window.0)
+        self.find_covering_entry(aligned_base, min_aligned, wanted, min_offset_align)
+            .map(|(base, _)| base)
     }
 
     /// Looks up a live GPU-dirty resident SSBO covering `[gpu_va, gpu_va + len)` so a pure-UBO
@@ -3975,8 +4134,9 @@ impl SsboContentCache {
             return None;
         }
         let min_aligned = (len.saturating_add(3)) & !3;
-        let entry_base = self.find_covering_entry_base(gpu_va, min_aligned, min_aligned, 4)?;
-        let entry = self.entries.get_mut(&entry_base)?;
+        let (entry_base, entry_slot) =
+            self.find_covering_entry(gpu_va, min_aligned, min_aligned, 4)?;
+        let entry = self.entries.get_slot_mut(entry_slot)?;
         if !entry.gpu_dirty {
             return None;
         }
@@ -4144,9 +4304,9 @@ impl SsboContentCache {
         let mut miss_reason: u8 = 0;
         let wanted = reach.wanted();
         let covering =
-            self.find_covering_entry_base(aligned_base, min_aligned, wanted, min_offset_align);
-        if let Some(entry_base) = covering
-            && let Some(entry) = self.entries.get_mut(&entry_base)
+            self.find_covering_entry(aligned_base, min_aligned, wanted, min_offset_align);
+        if let Some((entry_base, entry_slot)) = covering
+            && let Some(entry) = self.entries.get_slot_mut(entry_slot)
         {
             let rel_off = usize::try_from(aligned_base.saturating_sub(entry_base)).unwrap_or(0);
             let avail_len = entry.byte_len.saturating_sub(rel_off);
@@ -5346,7 +5506,7 @@ impl SsboContentCache {
         }
         // Who writes there has its writes read back from the next window too.
         let need_host_cached =
-            covering.is_some_and(|base| self.set_aside(base)) || need_host_cached;
+            covering.is_some_and(|(base, _)| self.set_aside(base)) || need_host_cached;
         let to_usize = |bytes: u64| {
             usize::try_from(bytes)
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))
@@ -5538,7 +5698,7 @@ impl SsboContentCache {
             .phys_index
             .insert_ranges(probe_base, &phys_ranges_cached);
         self.bump_refresh_gen();
-        self.entries.insert(
+        let inserted_slot = self.entries.insert_returning_slot(
             probe_base,
             SsboContentEntry {
                 byte_len,
@@ -5568,8 +5728,8 @@ impl SsboContentCache {
                 hot_checked_submit_seq: 0,
                 hot_regions_submit_seq: 0,
                 hot_surfaces_checked_gen: u64::MAX,
-    hot_same_sub_misses: 0,
-    hot_batch_cooldown: 0,
+                hot_same_sub_misses: 0,
+                hot_batch_cooldown: 0,
                 hot_written_covered_land_gen: None,
                 hot_va_min: usize::MAX,
                 hot_va_max: 0,
@@ -5588,7 +5748,7 @@ impl SsboContentCache {
                 last_used: seq,
             },
         );
-        self.record_lookup(aligned_base, (probe_base, len_u64, window_end));
+        self.record_lookup_slot(aligned_base, (probe_base, len_u64, window_end, inserted_slot));
         Ok((out_sb, cap_hit))
     }
 }
@@ -9055,7 +9215,7 @@ mod hot_page_tests {
         cache.invalidate_lookup();
         assert_eq!(cache.lookup_clear_gen, 1);
         assert_eq!(cache.find_covering_entry_base(base, 16, 16, 16), None);
-        assert!(cache.lookup_cache.iter().all(|&(_, _, _, g)| g == 0));
+        assert!(cache.lookup_cache.iter().all(|&(_, _, _, _, g)| g == 0));
     }
 
     #[test]

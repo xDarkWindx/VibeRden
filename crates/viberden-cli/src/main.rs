@@ -142,7 +142,9 @@ pub(crate) fn run_cli_with_config(
 }
 
 fn main() -> ExitCode {
-    let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
+    // Not locked: this thread lives as long as the session, and any other thread that writes to a
+    // stream that it holds, a panic included, would wait until the game is closed.
+    let (mut stdout, mut stderr) = (io::stdout(), io::stderr());
     let mut cli_args = Vec::new();
     for raw in env::args_os().skip(1) {
         match raw.into_string() {

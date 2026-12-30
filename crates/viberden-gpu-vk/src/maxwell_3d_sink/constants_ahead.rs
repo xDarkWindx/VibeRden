@@ -58,7 +58,7 @@ pub(super) struct GivenConstants<'a> {
     is_mapping_the_same: bool,
     /// [`ConstantWindow::lens`].
     is_zero_past_range: bool,
-    prechecked: [ConstantsAheadCheck; 16],
+    prechecked: [ConstantsAheadCheck; 32],
     prechecked_len: usize,
     taken: u64,
     compared: u64,
@@ -78,7 +78,7 @@ impl<'a> GivenConstants<'a> {
         let told = ahead.needs.as_ref();
         let needs_match = told.is_some_and(|needs| needs.is_zero_past_range == is_zero_past_range);
         let is_mapping_the_same = mapping == (Some(ahead.mapping.0), Some(ahead.mapping.1));
-        let mut prechecked = [ConstantsAheadCheck::Unchecked; 16];
+        let mut prechecked = [ConstantsAheadCheck::Unchecked; 32];
         let prechecked_len = if needs_match && is_mapping_the_same && !ahead.found.is_empty() {
             if bus.verify_constants_ahead_batch(&ahead.found, &mut prechecked) {
                 ahead.found.len().min(prechecked.len())
@@ -111,6 +111,7 @@ impl<'a> GivenConstants<'a> {
 
     /// The bytes of the next window, of which the guest bound `size` bytes at `va`, if they are
     /// right.
+    #[inline]
     pub(super) fn next(
         &mut self,
         window: ConstantWindow,

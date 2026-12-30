@@ -164,12 +164,23 @@ pub struct FoundConstants {
     pub phys: u64,
     /// Writes to that part of the memory before the bytes were read.
     pub writes: u64,
-    /// Up to 4 clean (non-GPU-dirty) 4 KiB `PageStampMirror` stamps covering `[phys, phys + read)`
-    /// captured right before reading guest DRAM on `NoOverlap`, so `gpu-back` can skip
-    /// `bytes_equal_physical` when an unrelated page in the same 2 MiB region bumped `writes`.
+    /// Up to 4 clean 4 KiB stamps covering `[phys, phys + read)`:
+    /// - when `page_stamp_count & Self::PAGE_STAMP_NON_INLINE_FLAG == 0`: `PageStampMirror`
+    ///   stamps captured on `NoOverlap`;
+    /// - when `page_stamp_count & Self::PAGE_STAMP_NON_INLINE_FLAG != 0`: per-4 KiB-page
+    ///   non-inline write epochs (`FullShadow`/`PartialShadow` or post-`note_inline`), allowing
+    ///   `gpu-back` to skip `bytes_equal_physical` on 2 MiB region collisions even when inline
+    ///   writes are active on the page.
     pub page_stamps: [u64; 4],
-    /// Number of valid entries in `page_stamps` (`0..=4`); `0` disables the per-page fast path.
+    /// Lower bits (`& !PAGE_STAMP_NON_INLINE_FLAG`) give valid entry count (`0..=4`); `0`
+    /// disables the per-page fast path.
     pub page_stamp_count: u8,
+}
+
+impl FoundConstants {
+    /// Flag bit in `page_stamp_count` indicating `page_stamps` holds per-4 KiB-page non-inline
+    /// write epochs rather than `PageStampMirror` stamps.
+    pub const PAGE_STAMP_NON_INLINE_FLAG: u8 = 0x80;
 }
 
 /// What the front has for one draw.
@@ -410,6 +421,23 @@ pub trait ConstantsMemory {
         None
     }
 
+    /// Non-inline writes to the 4 KiB page containing `phys` so far (defaults to 2 MiB region).
+    fn page_writes_around(&self, phys: u64) -> Option<u64> {
+        self.writes_around(phys)
+    }
+
+    /// Captures up to 4 per-4 KiB-page non-inline write epochs covering `[phys, phys + len)`.
+    /// Returns the page count (`1..=4`) on success or `0` if empty, `> 4` pages, or unsupported.
+    fn page_non_inline_epochs_for(&self, _phys: u64, _len: u64, _out: &mut [u64; 4]) -> u8 {
+        0
+    }
+
+    /// Returns `true` iff all `epochs.len()` 4 KiB pages starting at `phys >> 12` still have the
+    /// exact saved per-page non-inline write epochs.
+    fn page_non_inline_epochs_match(&self, _phys: u64, _epochs: &[u64]) -> bool {
+        false
+    }
+
     /// Writes to memory that all counts tell of.
     fn writes_told(&self) -> u64 {
         0
@@ -461,12 +489,13 @@ const PAGE_SHIFT: u32 = 12;
 struct KeptWindow {
     key: WindowKey,
     phys: u64,
-    /// When it was read: the submit, the mapping and the count of writes.
+    /// When it was read: the submit and the count of writes.
     submit: u64,
-    mapping: (u64, u64),
     writes: u64,
     page_stamps: [u64; 4],
     page_stamp_count: u8,
+    ni_page_epochs: [u64; 4],
+    ni_page_count: u8,
     /// The bytes at this place of the stream, and zeros past those that are from memory.
     now: Vec<u8>,
     /// What the last draw got, with its number.
@@ -861,7 +890,16 @@ impl PendingWrites {
         self.update_shadow(seq, phys, bytes, writes, done);
     }
 
-    fn try_shadow_query(&self, phys: u64, len: u64, done: u64, writes: u64) -> ShadowQuery {
+    fn try_shadow_query(
+        &self,
+        phys: u64,
+        len: u64,
+        done: u64,
+        writes: u64,
+        ni_page_epochs: &[u64; 4],
+        ni_page_count: u8,
+        memory: &impl ConstantsMemory,
+    ) -> ShadowQuery {
         if self.unknown_until > done {
             return ShadowQuery::OrderUnknown;
         }
@@ -896,6 +934,18 @@ impl PendingWrites {
             if sp.unknown_gen != self.unknown_gen {
                 return ShadowQuery::Fallback(FallbackReason::Other);
             }
+            let page_writes = if ni_page_count > 0
+                && let Ok(idx) = usize::try_from(page.wrapping_sub(p0))
+                && idx < usize::from(ni_page_count)
+                && let Some(&ep) = ni_page_epochs.get(idx)
+            {
+                ep
+            } else {
+                match memory.page_writes_around(page << PAGE_SHIFT) {
+                    Some(ep) if ep != u64::MAX => ep,
+                    _ => return ShadowQuery::Fallback(FallbackReason::Other),
+                }
+            };
             let page_base = page << PAGE_SHIFT;
             let off = usize::try_from(phys.max(page_base).wrapping_sub(page_base)).unwrap_or(0);
             let p_end = usize::try_from(
@@ -925,7 +975,7 @@ impl PendingWrites {
                         continue;
                     }
                     let lw = sp.line_latest_writes.get(l).copied().unwrap_or(u64::MAX);
-                    if lw != writes {
+                    if lw != page_writes {
                         if sp.line_latest_min_seq.get(l).copied().unwrap_or(0) > done
                             || (lvb & !mask) == 0
                         {
@@ -947,11 +997,11 @@ impl PendingWrites {
                     }
                     // When all recorded writes on this line lie within `mask`, both the
                     // `line_prev_epoch_seq > done` write and the `line_max_seq` write strictly
-                    // overlap `mask` with distinct epochs, so at least one differs from `writes`.
+                    // overlap `mask` with distinct epochs, so at least one differs from `page_writes`.
                     if (vb & !mask) == 0 {
                         return ShadowQuery::OrderUnknown;
                     }
-                    if sp.line_latest_writes.get(l).copied().unwrap_or(u64::MAX) != writes
+                    if sp.line_latest_writes.get(l).copied().unwrap_or(u64::MAX) != page_writes
                         && (sp.line_latest_valid_bits.get(l).copied().unwrap_or(0) & mask) != 0
                         && sp.line_latest_min_seq.get(l).copied().unwrap_or(0) > done
                     {
@@ -1004,7 +1054,15 @@ impl PendingWrites {
         changed
     }
 
-    fn overlay_partial_shadow_into(&self, phys: u64, done: u64, writes: u64, dst: &mut [u8]) {
+    fn overlay_partial_shadow_into(
+        &self,
+        phys: u64,
+        done: u64,
+        ni_page_epochs: &[u64; 4],
+        ni_page_count: u8,
+        memory: &impl ConstantsMemory,
+        dst: &mut [u8],
+    ) {
         let len = dst.len() as u64;
         if len == 0 {
             return;
@@ -1026,7 +1084,20 @@ impl PendingWrites {
                 && sp.max_seq > done
                 && let Some(slice) = dst.get_mut(cursor..cursor + take)
             {
-                sp.overlay_matching_into(slice, off, done, writes);
+                let page_writes = if ni_page_count > 0
+                    && let Ok(idx) = usize::try_from(page.wrapping_sub(p0))
+                    && idx < usize::from(ni_page_count)
+                    && let Some(&ep) = ni_page_epochs.get(idx)
+                {
+                    ep
+                } else {
+                    memory
+                        .page_writes_around(page << PAGE_SHIFT)
+                        .unwrap_or(u64::MAX)
+                };
+                if page_writes != u64::MAX {
+                    sp.overlay_matching_into(slice, off, done, page_writes);
+                }
             }
             cursor = cursor.saturating_add(take);
         }
@@ -1158,6 +1229,8 @@ impl LocalFrontCounters {
 struct TrackerState {
     /// Address space that `copies` are of.
     space: Option<u64>,
+    /// Mapping generation `(gmmu, host)` that `copies` and negative `by_key` entries belong to.
+    copies_mapping: (u64, u64),
     submit: u64,
     next_id: u64,
     programs: HashMap<Programs, u32>,
@@ -1335,7 +1408,7 @@ impl TrackerState {
                     }
                 }
                 self.pending
-                    .push(seq, phys, part, memory.writes_around(phys), done);
+                    .push(seq, phys, part, memory.page_writes_around(phys), done);
                 phys = page_end;
                 rest = more;
             }
@@ -1403,8 +1476,13 @@ impl TrackerState {
         let ahead = out.get_or_insert_default();
         ahead.programs = programs;
         ahead.mapping = memory.constants_mapping();
-        ahead.found.clear();
-        ahead.needs.clone_from(&draw.needs);
+        if !ahead.found.is_empty() {
+            ahead.found.clear();
+        }
+        match (&mut ahead.needs, &draw.needs) {
+            (Some(cur), Some(want)) if Arc::ptr_eq(cur, want) => {}
+            (dst, src) => dst.clone_from(src),
+        }
         let Some(needs) = ahead.needs.as_deref() else {
             self.front_counters.needs_unknown =
                 self.front_counters.needs_unknown.saturating_add(1);
@@ -1427,6 +1505,12 @@ impl TrackerState {
                     .map(|b| (b.address.get(), b.size));
             }
         }
+        if self.copies_mapping != ahead.mapping {
+            if !self.copies.is_empty() || !self.by_key.is_empty() {
+                self.forget_copies();
+            }
+            self.copies_mapping = ahead.mapping;
+        }
         let mut last_region: (u64, Option<u64>) = (u64::MAX, None);
         let mut cached_done: Option<u64> = None;
         for (idx, (window, copy)) in needs.windows.iter().zip(&mut copies).enumerate() {
@@ -1447,7 +1531,6 @@ impl TrackerState {
                 self.find(
                     key,
                     copy,
-                    ahead.mapping,
                     &mut last_region,
                     &mut cached_done,
                     shared,
@@ -1465,6 +1548,8 @@ impl TrackerState {
         }
     }
 
+    const NOT_IN_ONE_PIECE: u32 = u32::MAX - 1;
+
     #[expect(
         clippy::too_many_arguments,
         reason = "per-draw region-epoch and done caches avoid repeated atomic loads across windows"
@@ -1473,7 +1558,6 @@ impl TrackerState {
         &mut self,
         key: WindowKey,
         at: &mut u32,
-        mapping: (u64, u64),
         last_region: &mut (u64, Option<u64>),
         cached_done: &mut Option<u64>,
         shared: &ConstantsShared,
@@ -1482,12 +1566,17 @@ impl TrackerState {
         let is_last = |copy: &KeptWindow| copy.key == key;
         if !self.copies.get(*at as usize).is_some_and(is_last) {
             *at = match self.by_key.get(&key) {
+                Some(&Self::NOT_IN_ONE_PIECE) => {
+                    self.front_counters.not_in_one_piece =
+                        self.front_counters.not_in_one_piece.saturating_add(1);
+                    return None;
+                }
                 Some(&known) => known,
-                None => self.add(key, mapping, memory)?,
+                None => self.add(key, memory)?,
             };
         }
         let copy = self.copies.get_mut(*at as usize)?;
-        let is_as_it_was = if copy.submit == self.submit && copy.mapping == mapping {
+        let is_as_it_was = if copy.submit == self.submit {
             let reg = copy.phys >> PART_SHIFT;
             let writes_now = if last_region.0 == reg {
                 last_region.1
@@ -1498,34 +1587,35 @@ impl TrackerState {
             };
             if writes_now == Some(copy.writes) {
                 true
-            } else if copy.page_stamp_count > 0 {
-                let count = usize::from(copy.page_stamp_count).min(copy.page_stamps.len());
-                let matched = copy
-                    .page_stamps
-                    .get(..count)
-                    .is_some_and(|stamps| memory.page_stamps_match(copy.phys, stamps));
+            } else {
+                let matched = if copy.page_stamp_count > 0 {
+                    let count = usize::from(copy.page_stamp_count).min(copy.page_stamps.len());
+                    copy.page_stamps
+                        .get(..count)
+                        .is_some_and(|stamps| memory.page_stamps_match(copy.phys, stamps))
+                } else if copy.ni_page_count > 0 {
+                    let count = usize::from(copy.ni_page_count).min(copy.ni_page_epochs.len());
+                    copy.ni_page_epochs.get(..count).is_some_and(|epochs| {
+                        memory.page_non_inline_epochs_match(copy.phys, epochs)
+                    })
+                } else {
+                    false
+                };
                 if matched && let Some(w) = writes_now {
-                    // `writes_now` was loaded before `page_stamps_match`, and `HostMemory` updates
-                    // `page_stamp_mirror` before `non_inline_region_write_epochs`: refreshing
-                    // `copy.writes` turns subsequent draws on both `gpu-front` and `gpu-back`
-                    // into O(1) region-epoch hits.
+                    // `writes_now` was loaded before the per-page check, and `HostMemory` updates
+                    // both `page_stamp_mirror` and `non_inline_page_buckets`/`wide` before
+                    // `non_inline_region_write_epochs`: refreshing `copy.writes` turns subsequent
+                    // draws on both `gpu-front` and `gpu-back` into O(1) region-epoch hits.
                     copy.writes = w;
                 }
                 matched
-            } else {
-                false
             }
         } else {
             false
         };
         if is_as_it_was {
             self.front_counters.kept = self.front_counters.kept.saturating_add(1);
-        } else if copy.mapping == mapping {
-            self.read(*at, last_region, cached_done, shared, memory)?;
         } else {
-            // It may be elsewhere by now, and so may all others.
-            self.forget_copies();
-            *at = self.add(key, mapping, memory)?;
             self.read(*at, last_region, cached_done, shared, memory)?;
         }
         let copy = self.copies.get_mut(*at as usize)?;
@@ -1538,6 +1628,16 @@ impl TrackerState {
             }
         }
         let (bytes, id) = copy.handed.as_ref()?;
+        let (page_stamps, page_stamp_count) = if copy.page_stamp_count > 0 {
+            (copy.page_stamps, copy.page_stamp_count)
+        } else if copy.ni_page_count > 0 {
+            (
+                copy.ni_page_epochs,
+                FoundConstants::PAGE_STAMP_NON_INLINE_FLAG | copy.ni_page_count,
+            )
+        } else {
+            ([0; 4], 0)
+        };
         Some(FoundConstants {
             bytes: bytes.clone(),
             id: *id,
@@ -1545,18 +1645,13 @@ impl TrackerState {
             read: key.read,
             phys: copy.phys,
             writes: copy.writes,
-            page_stamps: copy.page_stamps,
-            page_stamp_count: copy.page_stamp_count,
+            page_stamps,
+            page_stamp_count,
         })
     }
 
     /// A copy that is yet to be read.
-    fn add(
-        &mut self,
-        key: WindowKey,
-        mapping: (u64, u64),
-        memory: &mut impl ConstantsMemory,
-    ) -> Option<u32> {
+    fn add(&mut self, key: WindowKey, memory: &mut impl ConstantsMemory) -> Option<u32> {
         let len = u64::from(key.read);
         let phys = memory.constants_at(key.va, len).filter(|&phys| {
             // The writes around it have one count only.
@@ -1565,6 +1660,9 @@ impl TrackerState {
         let Some(phys) = phys else {
             self.front_counters.not_in_one_piece =
                 self.front_counters.not_in_one_piece.saturating_add(1);
+            if self.by_key.len() < ConstantsTracker::MAX_COPIES * 2 {
+                self.by_key.insert(key, Self::NOT_IN_ONE_PIECE);
+            }
             return None;
         };
         let size = usize::try_from(key.len.max(key.read)).ok()?;
@@ -1579,10 +1677,11 @@ impl TrackerState {
             key,
             phys,
             submit: self.submit.wrapping_sub(1),
-            mapping,
             writes: 0,
             page_stamps: [0; 4],
             page_stamp_count: 0,
+            ni_page_epochs: [0; 4],
+            ni_page_count: 0,
             now: vec![0; usize::try_from(key.len).ok()?],
             handed: None,
             changed: true,
@@ -1609,6 +1708,8 @@ impl TrackerState {
         // Whoever counts a write later than this look has the data stage refuse the bytes.
         let told = memory.writes_told();
         let writes = memory.writes_around(phys)?;
+        let mut ni_page_epochs = [0_u64; 4];
+        let ni_page_count = memory.page_non_inline_epochs_for(phys, len, &mut ni_page_epochs);
         *last_region = (phys >> PART_SHIFT, Some(writes));
         if memory.writes_begun() != told {
             self.front_counters.being_written =
@@ -1621,13 +1722,29 @@ impl TrackerState {
             return None;
         }
         let mut done = *cached_done.get_or_insert_with(|| shared.done.load(Ordering::Acquire));
-        let mut q = self.pending.try_shadow_query(phys, len, done, writes);
+        let mut q = self.pending.try_shadow_query(
+            phys,
+            len,
+            done,
+            writes,
+            &ni_page_epochs,
+            ni_page_count,
+            memory,
+        );
         if matches!(q, ShadowQuery::Fallback(_) | ShadowQuery::OrderUnknown) {
             let fresh_done = shared.done.load(Ordering::Acquire);
             if fresh_done != done {
                 done = fresh_done;
                 *cached_done = Some(done);
-                q = self.pending.try_shadow_query(phys, len, done, writes);
+                q = self.pending.try_shadow_query(
+                    phys,
+                    len,
+                    done,
+                    writes,
+                    &ni_page_epochs,
+                    ni_page_count,
+                    memory,
+                );
             }
         }
         let read = usize::try_from(copy.key.read).ok()?.min(copy.now.len());
@@ -1647,6 +1764,8 @@ impl TrackerState {
                     copy.writes = writes;
                     copy.page_stamps = page_stamps;
                     copy.page_stamp_count = page_stamp_count;
+                    copy.ni_page_epochs = ni_page_epochs;
+                    copy.ni_page_count = ni_page_count;
                     return Some(());
                 }
                 self.scratch.resize(read, 0);
@@ -1664,6 +1783,8 @@ impl TrackerState {
                 copy.writes = writes;
                 copy.page_stamps = page_stamps;
                 copy.page_stamp_count = page_stamp_count;
+                copy.ni_page_epochs = ni_page_epochs;
+                copy.ni_page_count = ni_page_count;
                 return Some(());
             }
             ShadowQuery::FullShadow => {
@@ -1676,6 +1797,8 @@ impl TrackerState {
                 copy.submit = self.submit;
                 copy.writes = writes;
                 copy.page_stamp_count = 0;
+                copy.ni_page_epochs = ni_page_epochs;
+                copy.ni_page_count = ni_page_count;
                 return Some(());
             }
             ShadowQuery::PartialShadow => {
@@ -1687,8 +1810,14 @@ impl TrackerState {
                         self.front_counters.not_in_one_piece.saturating_add(1);
                     return None;
                 }
-                self.pending
-                    .overlay_partial_shadow_into(phys, done, writes, &mut self.scratch);
+                self.pending.overlay_partial_shadow_into(
+                    phys,
+                    done,
+                    &ni_page_epochs,
+                    ni_page_count,
+                    memory,
+                    &mut self.scratch,
+                );
                 self.front_counters.read = self.front_counters.read.saturating_add(1);
                 if *now != *self.scratch {
                     now.copy_from_slice(&self.scratch);
@@ -1697,6 +1826,8 @@ impl TrackerState {
                 copy.submit = self.submit;
                 copy.writes = writes;
                 copy.page_stamp_count = 0;
+                copy.ni_page_epochs = ni_page_epochs;
+                copy.ni_page_count = ni_page_count;
                 return Some(());
             }
             ShadowQuery::OrderUnknown => {
@@ -2108,6 +2239,25 @@ mod tests {
         assert!(delta.ahead.is_none());
     }
 
+    struct FixedWritesMemory(u64);
+
+    impl ConstantsMemory for FixedWritesMemory {
+        fn writes_around(&self, _phys: u64) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+
+    fn shadow_query_at(
+        pw: &PendingWrites,
+        phys: u64,
+        len: u64,
+        done: u64,
+        writes: u64,
+    ) -> ShadowQuery {
+        let mem = FixedWritesMemory(writes);
+        pw.try_shadow_query(phys, len, done, writes, &[0; 4], 0, &mem)
+    }
+
     #[test]
     fn writes_that_are_done_make_room_for_others() {
         let mut writes = PendingWrites::default();
@@ -2118,12 +2268,12 @@ mod tests {
         }
         writes.drop_done(last - 1);
         assert_eq!(
-            writes.try_shadow_query(last << PAGE_SHIFT, 16, last - 1, 1),
+            shadow_query_at(&writes, last << PAGE_SHIFT, 16, last - 1, 1),
             ShadowQuery::FullShadow
         );
         writes.push(last + 1, last << PAGE_SHIFT, &[2; 4], Some(1), last - 1);
         assert_eq!(
-            writes.try_shadow_query(last << PAGE_SHIFT, 4, last - 1, 1),
+            shadow_query_at(&writes, last << PAGE_SHIFT, 4, last - 1, 1),
             ShadowQuery::FullShadow
         );
         writes.drop_done(last + 1);
@@ -2145,11 +2295,11 @@ mod tests {
         let mut pw = PendingWrites::default();
         pw.push(10, 0x1000, &[1u8; 16], Some(5), 0);
         assert_eq!(
-            pw.try_shadow_query(0x1000, 16, 0, 6),
+            shadow_query_at(&pw, 0x1000, 16, 0, 6),
             ShadowQuery::OrderUnknown
         );
         assert_eq!(
-            pw.try_shadow_query(0x1000, 16, 0, 5),
+            shadow_query_at(&pw, 0x1000, 16, 0, 5),
             ShadowQuery::FullShadow
         );
 
@@ -2160,33 +2310,34 @@ mod tests {
         pw.push(12, 0x1010, &[2u8; 16], Some(6), 5);
         // While seq=10 is still live (done=5), mixed live epochs fall back cleanly.
         assert_eq!(
-            pw.try_shadow_query(0x1000, 16, 5, 6),
+            shadow_query_at(&pw, 0x1000, 16, 5, 6),
             ShadowQuery::Fallback(FallbackReason::PrevEpoch)
         );
         assert_eq!(
-            pw.try_shadow_query(0x1010, 16, 5, 6),
+            shadow_query_at(&pw, 0x1010, 16, 5, 6),
             ShadowQuery::Fallback(FallbackReason::PrevEpoch)
         );
 
         // Once seq=10 drains (done=11), only seq=12 (epoch=6, [16..32)) remains live.
         assert_eq!(
-            pw.try_shadow_query(0x1000, 16, 11, 6),
+            shadow_query_at(&pw, 0x1000, 16, 11, 6),
             ShadowQuery::NoOverlap
         );
         assert_eq!(
-            pw.try_shadow_query(0x1010, 16, 11, 6),
+            shadow_query_at(&pw, 0x1010, 16, 11, 6),
             ShadowQuery::FullShadow
         );
         assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 11, 6),
+            shadow_query_at(&pw, 0x1000, 32, 11, 6),
             ShadowQuery::PartialShadow
         );
         let mut buf = [99u8; 32];
-        pw.overlay_partial_shadow_into(0x1000, 11, 6, &mut buf);
+        let mem6 = FixedWritesMemory(6);
+        pw.overlay_partial_shadow_into(0x1000, 11, &[0; 4], 0, &mem6, &mut buf);
         assert_eq!(&buf[..16], &[99u8; 16]);
         assert_eq!(&buf[16..], &[2u8; 16]);
         assert_eq!(
-            pw.try_shadow_query(0x1010, 16, 11, 7),
+            shadow_query_at(&pw, 0x1010, 16, 11, 7),
             ShadowQuery::OrderUnknown
         );
 
@@ -2194,19 +2345,19 @@ mod tests {
         pw.push(14, 0x1000, &[3u8; 16], Some(6), 11);
         assert_eq!(pw.shadow_pages[&1].line_prev_epoch_seq[0], 0);
         assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 11, 6),
+            shadow_query_at(&pw, 0x1000, 32, 11, 6),
             ShadowQuery::FullShadow
         );
         pw.push(16, 0x1010, &[4u8; 16], Some(6), 13);
         assert_eq!(pw.shadow_pages[&1].line_prev_epoch_seq[0], 0);
         assert_eq!(
-            pw.try_shadow_query(0x1010, 16, 13, 6),
+            shadow_query_at(&pw, 0x1010, 16, 13, 6),
             ShadowQuery::FullShadow
         );
         pw.push(18, 0x1000, &[5u8; 16], Some(6), 15);
         assert_eq!(pw.shadow_pages[&1].line_prev_epoch_seq[0], 0);
         assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 15, 6),
+            shadow_query_at(&pw, 0x1000, 32, 15, 6),
             ShadowQuery::FullShadow
         );
 
@@ -2216,20 +2367,20 @@ mod tests {
         let mut pw = PendingWrites::default();
         pw.push(10, 0x1000, &[1u8; 16], None, 0);
         assert_eq!(
-            pw.try_shadow_query(0x1000, 16, 0, 5),
+            shadow_query_at(&pw, 0x1000, 16, 0, 5),
             ShadowQuery::OrderUnknown
         );
         pw.push(12, 0x1010, &[2u8; 16], Some(7), 0);
         assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 0, 7),
+            shadow_query_at(&pw, 0x1000, 32, 0, 7),
             ShadowQuery::OrderUnknown
         );
         assert_eq!(
-            pw.try_shadow_query(0x1010, 16, 11, 7),
+            shadow_query_at(&pw, 0x1010, 16, 11, 7),
             ShadowQuery::FullShadow
         );
         assert_eq!(
-            pw.try_shadow_query(0x1000, 16, 11, 7),
+            shadow_query_at(&pw, 0x1000, 16, 11, 7),
             ShadowQuery::NoOverlap
         );
 
@@ -2239,18 +2390,18 @@ mod tests {
         pw.push(10, 0x1000, &[1u8; 16], Some(5), 0);
         pw.push(20, 0x1010, &[2u8; 16], Some(5), 0);
         assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 15, 6),
+            shadow_query_at(&pw, 0x1000, 32, 15, 6),
             ShadowQuery::OrderUnknown
         );
         assert_eq!(
-            pw.try_shadow_query(0x1000, 16, 15, 6),
+            shadow_query_at(&pw, 0x1000, 16, 15, 6),
             ShadowQuery::Fallback(FallbackReason::MinSeq)
         );
 
         // unknown_until > done returns OrderUnknown immediately.
         pw.mark_unknown(30);
         assert_eq!(
-            pw.try_shadow_query(0x1000, 32, 20, 5),
+            shadow_query_at(&pw, 0x1000, 32, 20, 5),
             ShadowQuery::OrderUnknown
         );
     }

@@ -736,8 +736,9 @@ impl FrontRecyclePools {
             }
             BackReturnItem::ConstantsAhead(mut ahead) => {
                 if self.constants_ahead.len() < Self::MAX_CONSTANTS_AHEAD {
-                    ahead.found.clear();
-                    ahead.needs = None;
+                    if !ahead.found.is_empty() {
+                        ahead.found.clear();
+                    }
                     self.constants_ahead.push(ahead);
                 }
             }
@@ -782,8 +783,9 @@ impl FrontRecyclePools {
         }
         for mut ahead in constants_ahead.drain(..) {
             if self.constants_ahead.len() < Self::MAX_CONSTANTS_AHEAD {
-                ahead.found.clear();
-                ahead.needs = None;
+                if !ahead.found.is_empty() {
+                    ahead.found.clear();
+                }
                 self.constants_ahead.push(ahead);
             }
         }

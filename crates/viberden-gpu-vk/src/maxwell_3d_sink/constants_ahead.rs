@@ -222,6 +222,9 @@ impl<'a> GivenConstants<'a> {
             self.shared.tell_needs(self.ahead.programs, needs());
             flush_now = true;
         }
+        // Clear `ahead.found` while hot in L1d (entries are already mostly `None` from `.take()`)
+        // so `gpu-front`'s `clear_for_recycle` skips touching the buffer cold.
+        self.ahead.found.clear();
         acc.draws_since_flush = acc.draws_since_flush.saturating_add(1);
         if flush_now || acc.draws_since_flush >= 64 {
             acc.flush(self.shared);

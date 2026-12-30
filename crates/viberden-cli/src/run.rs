@@ -8597,6 +8597,58 @@ impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
         (self.guards.first()?.host()).physical_region_non_inline_write_epoch(region)
     }
 
+    fn page_writes_around(&self, phys: u64) -> Option<u64> {
+        self.guards
+            .first()?
+            .host()
+            .physical_page_non_inline_write_epoch(phys >> 12)
+    }
+
+    fn page_non_inline_epochs_for(&self, phys: u64, len: u64, out: &mut [u64; 4]) -> u8 {
+        if len == 0 {
+            return 0;
+        }
+        let Some(guard) = self.guards.first() else {
+            return 0;
+        };
+        let p0 = phys >> 12;
+        let p1 = phys.saturating_add(len.saturating_sub(1)) >> 12;
+        let host = guard.host();
+        if p0 == p1 {
+            let Some(ep) = host.physical_page_non_inline_write_epoch(p0) else {
+                return 0;
+            };
+            out[0] = ep;
+            return 1;
+        }
+        if p1 > p0.saturating_add(3) {
+            return 0;
+        }
+        let count = usize::try_from(p1.saturating_sub(p0).saturating_add(1)).unwrap_or(0);
+        for (i, dst) in out.iter_mut().take(count).enumerate() {
+            let Some(ep) = host.physical_page_non_inline_write_epoch(p0.saturating_add(i as u64))
+            else {
+                return 0;
+            };
+            *dst = ep;
+        }
+        u8::try_from(count).unwrap_or(0)
+    }
+
+    fn page_non_inline_epochs_match(&self, phys: u64, epochs: &[u64]) -> bool {
+        let Some(guard) = self.guards.first() else {
+            return false;
+        };
+        let host = guard.host();
+        let p0 = phys >> 12;
+        if let &[exp] = epochs {
+            return host.physical_page_non_inline_write_epoch(p0) == Some(exp);
+        }
+        epochs.iter().enumerate().all(|(i, &exp)| {
+            host.physical_page_non_inline_write_epoch(p0.saturating_add(i as u64)) == Some(exp)
+        })
+    }
+
     fn writes_told(&self) -> u64 {
         (self.guards.first()).map_or(0, |guard| guard.host().settled_write_epoch())
     }
@@ -11645,12 +11697,24 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             {
                 let p0 = f.phys >> 12;
                 let host = p.host();
-                let count = usize::from(f.page_stamp_count).min(f.page_stamps.len());
-                if f.page_stamps.get(..count).is_some_and(|stamps| {
-                    stamps.iter().enumerate().all(|(i, &exp)| {
-                        host.physical_page_stamp(p0.saturating_add(i as u64)) == Some(exp)
-                    })
-                }) {
+                let is_ni = (f.page_stamp_count & FoundConstants::PAGE_STAMP_NON_INLINE_FLAG) != 0;
+                let count = usize::from(
+                    f.page_stamp_count & !FoundConstants::PAGE_STAMP_NON_INLINE_FLAG,
+                )
+                .min(f.page_stamps.len());
+                let matched = f.page_stamps.get(..count).is_some_and(|stamps| {
+                    if is_ni {
+                        stamps.iter().enumerate().all(|(i, &exp)| {
+                            host.physical_page_non_inline_write_epoch(p0.saturating_add(i as u64))
+                                == Some(exp)
+                        })
+                    } else {
+                        stamps.iter().enumerate().all(|(i, &exp)| {
+                            host.physical_page_stamp(p0.saturating_add(i as u64)) == Some(exp)
+                        })
+                    }
+                });
+                if matched {
                     *dst = ConstantsAheadCheck::Clean;
                     continue;
                 }

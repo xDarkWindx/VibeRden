@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 static PROTECT_TO_NOACCESS: AtomicU64 = AtomicU64::new(0);
 static PROTECT_TO_RO: AtomicU64 = AtomicU64::new(0);
@@ -120,6 +120,10 @@ use viberden_types::{
     GuestVAddr, HostPageIndex, ImageHandle, MappingEpoch, PageIndex, REGION_WRITE_EPOCH_BYTES,
     REGION_WRITE_EPOCH_SHIFT, WorkSeq, WriterId,
 };
+
+const NON_INLINE_PAGE_BUCKETS: usize = 8192;
+const NON_INLINE_PAGE_BUCKET_MASK: usize = NON_INLINE_PAGE_BUCKETS - 1;
+const NON_INLINE_FINE_MAX_PAGES: u64 = 16;
 
 use crate::admission::{AdmissionGate, AdmissionState};
 use crate::coherence::{
@@ -1409,6 +1413,13 @@ pub struct HostMemory<T, L> {
     /// Per-2 MiB physical DRAM region write-epoch table bumped only by non-inline writes
     /// (CPU/HLE/DMA/overlay/landing/zero, or inline writes with `bump_non_inline = true`).
     non_inline_region_write_epochs: Box<[AtomicU64]>,
+    /// Per-2 MiB physical DRAM region wide non-inline write counter, bumped only by non-inline
+    /// writes spanning `> NON_INLINE_FINE_MAX_PAGES` (`> 64 KiB`), paired with
+    /// `non_inline_page_buckets` so 4 KiB-page checks avoid 2 MiB false sharing and wide loops.
+    non_inline_region_wide_epochs: Box<[AtomicU32]>,
+    /// Direct-mapped 8192-bucket (`32 KiB`, collision-free across 32 MiB) per-4 KiB-page
+    /// non-inline write counter, bumped for non-inline writes spanning `<= 16` pages (`<= 64 KiB`).
+    non_inline_page_buckets: Box<[AtomicU32]>,
     /// Per-2 MiB physical DRAM region armed-invalidation mirror of
     /// [`PageLedger::region_armed_invalidation_epoch`].
     region_armed_invalidation_epochs: Box<[AtomicU64]>,
@@ -1607,6 +1618,14 @@ impl<T, L> HostMemory<T, L> {
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let non_inline_region_wide_epochs = (0..region_count)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let non_inline_page_buckets = (0..NON_INLINE_PAGE_BUCKETS)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let region_armed_invalidation_epochs = (0..region_count)
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
@@ -1677,6 +1696,8 @@ impl<T, L> HostMemory<T, L> {
             armed_invalidation_epoch: AtomicU64::new(0),
             region_write_epochs,
             non_inline_region_write_epochs,
+            non_inline_region_wide_epochs,
+            non_inline_page_buckets,
             region_armed_invalidation_epochs,
             page_stamp_mirror,
             content_epochs,
@@ -2035,6 +2056,55 @@ impl<T, L> HostMemory<T, L> {
             .map(|slot| slot.load(Ordering::Acquire))
     }
 
+    /// Lock-free per-4 KiB-page non-inline write epoch combining the 2 MiB wide-write counter
+    /// (upper 32 bits) and the 8192-bucket fine page counter (lower 32 bits).
+    ///
+    /// Changes on every non-inline write touching `page`, while ignoring inline writes and
+    /// `<= 64 KiB` non-inline writes to unrelated pages in the same 2 MiB region.
+    #[inline]
+    #[must_use]
+    pub fn physical_page_non_inline_write_epoch(&self, page: u64) -> Option<u64> {
+        let region = usize::try_from(page >> 9).ok()?;
+        let wide = self
+            .non_inline_region_wide_epochs
+            .get(region)?
+            .load(Ordering::Acquire);
+        let bucket = usize::try_from(page).ok()? & NON_INLINE_PAGE_BUCKET_MASK;
+        let fine = self
+            .non_inline_page_buckets
+            .get(bucket)?
+            .load(Ordering::Acquire);
+        Some((u64::from(wide) << 32) | u64::from(fine))
+    }
+
+    #[inline]
+    fn bump_non_inline_fine_or_wide(&self, start: u64, end_incl: u64) {
+        let start_page = start >> 12;
+        let end_page = end_incl >> 12;
+        if end_page.saturating_sub(start_page) < NON_INLINE_FINE_MAX_PAGES {
+            for pg in start_page..=end_page {
+                let bucket = usize::try_from(pg).unwrap_or(0) & NON_INLINE_PAGE_BUCKET_MASK;
+                if let Some(slot) = self.non_inline_page_buckets.get(bucket) {
+                    slot.fetch_add(1, Ordering::Release);
+                }
+            }
+        } else if !self.non_inline_region_wide_epochs.is_empty() {
+            let max_idx = self.non_inline_region_wide_epochs.len().saturating_sub(1);
+            let start_region =
+                usize::try_from(start >> REGION_WRITE_EPOCH_SHIFT).unwrap_or(usize::MAX);
+            if start_region <= max_idx {
+                let end_region = usize::try_from(end_incl >> REGION_WRITE_EPOCH_SHIFT)
+                    .unwrap_or(max_idx)
+                    .min(max_idx);
+                for idx in start_region..=end_region {
+                    if let Some(slot) = self.non_inline_region_wide_epochs.get(idx) {
+                        slot.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+
     /// Returns the monotonic armed-invalidation counter for 2 MiB physical region `region_idx`
     /// (`phys_page >> 9`), bumped only when an RO-armed page in that exact region is written,
     /// unwatched, or claimed by a GPU producer.
@@ -2202,6 +2272,11 @@ impl<T, L> HostMemory<T, L> {
             .unwrap_or(max_idx)
             .min(max_idx);
         begun.fetch_add(1, Ordering::Release);
+        // Must precede `non_inline_region_write_epochs` (Release-Acquire order) so any reader
+        // observing the new 2 MiB region epoch is guaranteed to also see the fine/wide bump.
+        if is_non_inline {
+            self.bump_non_inline_fine_or_wide(start, end);
+        }
         for idx in start_region..=end_region {
             if is_non_inline && let Some(slot) = self.non_inline_region_write_epochs.get(idx) {
                 slot.fetch_add(1, Ordering::Release);
@@ -4522,6 +4597,7 @@ impl<T, L> HostMemory<T, L> {
         let mut touched_regions = [usize::MAX; 8];
         let mut touched_region_len = 0_usize;
         let mut prev_pub: (u64, u64) = (u64::MAX, u64::MAX);
+        let mut prev_ni_pages: (u64, u64) = (u64::MAX, u64::MAX);
         for &(paddr, src, start_page, end_page) in writes {
             let written = self.device_memory.write_physical(paddr, src);
             if (start_page, end_page) != prev_pub {
@@ -4531,6 +4607,10 @@ impl<T, L> HostMemory<T, L> {
             if region_count > 0 && !src.is_empty() {
                 let start = paddr.get();
                 let end = start.saturating_add(src.len() as u64).saturating_sub(1);
+                if bump_non_inline && (start_page, end_page) != prev_ni_pages {
+                    self.bump_non_inline_fine_or_wide(start, end);
+                    prev_ni_pages = (start_page, end_page);
+                }
                 let start_region =
                     usize::try_from(start >> REGION_WRITE_EPOCH_SHIFT).unwrap_or(usize::MAX);
                 if start_region <= max_region_idx {
@@ -4934,6 +5014,21 @@ impl<T, L> HostMemory<T, L> {
             };
             if !regs.is_empty() {
                 self.begun_write_epoch.fetch_add(1, Ordering::Release);
+                if bump_non_inline {
+                    let mut prev_ni_pages: (u64, u64) = (u64::MAX, u64::MAX);
+                    for &(paddr, len, ..) in dirty_slice {
+                        if len.get() == 0 {
+                            continue;
+                        }
+                        let start = paddr.get();
+                        let end = start.saturating_add(len.get()).saturating_sub(1);
+                        let pspan = (start >> 12, end >> 12);
+                        if pspan != prev_ni_pages {
+                            self.bump_non_inline_fine_or_wide(start, end);
+                            prev_ni_pages = pspan;
+                        }
+                    }
+                }
                 for &idx in regs {
                     if bump_non_inline
                         && let Some(slot) = self.non_inline_region_write_epochs.get(idx)

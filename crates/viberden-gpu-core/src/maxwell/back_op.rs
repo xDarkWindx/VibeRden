@@ -181,9 +181,10 @@ impl BackDrawDelta {
         self.blend_changed = false;
         self.const_buffer_updates.clear();
         self.root_table_updates.clear();
-        if let Some(ahead) = &mut self.ahead {
+        if let Some(ahead) = &mut self.ahead
+            && !ahead.found.is_empty()
+        {
             ahead.found.clear();
-            ahead.needs = None;
         }
     }
 }

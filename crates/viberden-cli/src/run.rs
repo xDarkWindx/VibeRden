@@ -30,7 +30,7 @@ use viberden_gpu_core::maxwell::{
     FrontQmdSchedulerState, FrontRead,
     FrontReadBridge, FrontRecyclePools, GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader,
     InlineCbufBatch, KeplerComputeDispatchSnapshot, KeplerComputeSink, Maxwell2dBlitOp,
-    Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dDrawState,
+    Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
     MaxwellBackExecutor, MaxwellChannelExecutor, MaxwellFrontExecutor, NativeQmdScheduler,
     ParkedAcquire, QueuedBackOpSink, QueuedFrontDiag, SharedFrontComputeState, SubmitStats,
     TuringMmeSharedContext,
@@ -14205,9 +14205,29 @@ impl AsyncGpuPipelineBackend {
                                             );
                                             let mut done = end_seq.saturating_sub(ops.len() as u64);
                                             for op in ops.drain(..) {
-                                                back_constants.note_done(done);
-                                                back_data_consumed
-                                                    .fetch_max(done, Ordering::Release);
+                                                // Publish `done` before any op that can signal the
+                                                // guest (or periodically every 32 ops) so single-writer
+                                                // stores don't bounce cache lines on every draw op.
+                                                if (done & 31) == 0
+                                                    || matches!(
+                                                        op,
+                                                        BackOp::SyncpointIncrement { .. }
+                                                            | BackOp::SemaphoreRelease { .. }
+                                                            | BackOp::SemaphoreReportRelease { .. }
+                                                            | BackOp::CounterReport { .. }
+                                                            | BackOp::DmaQueryReport(_)
+                                                            | BackOp::SemaphoreReportAcquire { .. }
+                                                            | BackOp::ComputeMethod { .. }
+                                                            | BackOp::ComputeMethods(_)
+                                                            | BackOp::DmaCopy { .. }
+                                                            | BackOp::DmaClear { .. }
+                                                            | BackOp::CpuMemorySync
+                                                    )
+                                                {
+                                                    back_constants.note_done(done);
+                                                    back_data_consumed
+                                                        .store(done, Ordering::Release);
+                                                }
                                                 done = done.saturating_add(1);
                                                 let prev_emitted_op =
                                                     split_data.last_sent_op_seq();
@@ -14716,7 +14736,7 @@ impl AsyncGpuPipelineBackend {
                                 }
                                 viberden_frame_trace::point(viberden_frame_trace::Kind::DataBatchEnd, end_seq);
                                 back_constants.note_done(end_seq);
-                                back_data_consumed.fetch_max(end_seq, Ordering::Release);
+                                back_data_consumed.store(end_seq, Ordering::Release);
                                 let _ = image_tx.send(ImageStageMsg::BatchEnd { end_seq });
                             }
                             BackStageMsg::GpuVisibleForRange {
@@ -15060,9 +15080,30 @@ impl AsyncGpuPipelineBackend {
                                                 let mut done =
                                                     end_seq.saturating_sub(ops.len() as u64);
                                                 for op in ops.drain(..) {
-                                                    back_constants.note_done(done);
-                                                    back_data_consumed
-                                                        .fetch_max(done, Ordering::Release);
+                                                    if (done & 31) == 0
+                                                        || matches!(
+                                                            op,
+                                                            BackOp::SyncpointIncrement { .. }
+                                                                | BackOp::SemaphoreRelease { .. }
+                                                                | BackOp::SemaphoreReportRelease {
+                                                                    ..
+                                                                }
+                                                                | BackOp::CounterReport { .. }
+                                                                | BackOp::DmaQueryReport(_)
+                                                                | BackOp::SemaphoreReportAcquire {
+                                                                    ..
+                                                                }
+                                                                | BackOp::ComputeMethod { .. }
+                                                                | BackOp::ComputeMethods(_)
+                                                                | BackOp::DmaCopy { .. }
+                                                                | BackOp::DmaClear { .. }
+                                                                | BackOp::CpuMemorySync
+                                                        )
+                                                    {
+                                                        back_constants.note_done(done);
+                                                        back_data_consumed
+                                                            .store(done, Ordering::Release);
+                                                    }
                                                     done = done.saturating_add(1);
                                                     let _traced = viberden_frame_trace::labelled(
                                                         viberden_frame_trace::Kind::Op,
@@ -15128,7 +15169,7 @@ impl AsyncGpuPipelineBackend {
                                     end_seq,
                                 );
                                 back_constants.note_done(end_seq);
-                                back_data_consumed.fetch_max(end_seq, Ordering::Release);
+                                back_data_consumed.store(end_seq, Ordering::Release);
                                 back_progress.advance_to(end_seq);
                                 // A full queue needs no message: the front looks after each one.
                                 if back_progress.take_told() {

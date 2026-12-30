@@ -86,7 +86,33 @@ impl LeftOutPages {
         runs: &PhysRuns,
         in_flight_bus: Option<&dyn GpuMemoryBus>,
     ) -> bool {
-        let mut drawn = surfaces.map_or_else(Vec::new, |surfaces| surfaces.drawn_pages(changed));
+        if changed.is_empty() {
+            if self.pages.is_empty() {
+                return false;
+            }
+            let was_searched = |page: PageIndex| {
+                let region = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT);
+                searched.is_none_or(|searched| region.is_ok_and(|region| searched.contains(&region)))
+            };
+            if !self.pages.iter().any(|&page| was_searched(page)) {
+                return false;
+            }
+            let pages: Vec<_> = self
+                .pages
+                .iter()
+                .copied()
+                .filter(|&page| !was_searched(page))
+                .collect();
+            self.set_pages(pages, runs);
+            return false;
+        }
+        let mut drawn = surfaces.map_or_else(Vec::new, |surfaces| {
+            if surfaces.count() == 0 {
+                Vec::new()
+            } else {
+                surfaces.drawn_pages(changed)
+            }
+        });
         let pre_drawn_len = drawn.len();
         drawn.retain(|&page| !is_asked(page, asked, runs));
         let mut any_asked_surface_or_inflight = drawn.len() < pre_drawn_len;

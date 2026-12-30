@@ -1721,6 +1721,9 @@ pub(crate) struct ResidentSurfaceTable {
     pub(crate) held: HeldSurfaces,
     key_to_handle: FxHashMap<ResidentSurfaceKey, ImageHandle>,
     by_image: FxHashMap<u64, ImageHandle>,
+    /// 64-entry direct-mapped cache `(image_id, handle)` fronting `by_image` for O(1) lookups in
+    /// `find_with_id` when `ImageStage` passes optimistic `image_id` without a `SlotMap` handle.
+    id_cache: [Option<(u64, ImageHandle)>; 64],
     on_memory: ByAddress<ImageHandle>,
     /// Those that hold bytes guest memory lacks.
     drawn: ByAddress<ImageHandle>,
@@ -1772,6 +1775,7 @@ impl ResidentSurfaceTable {
             held: HeldSurfaces::default(),
             key_to_handle: FxHashMap::default(),
             by_image: FxHashMap::default(),
+            id_cache: [None; 64],
             on_memory: ByAddress::default(),
             drawn: ByAddress::default(),
             drawn_non_leftovers: ByAddress::default(),
@@ -2048,6 +2052,15 @@ impl ResidentSurfaceTable {
             {
                 return Some(h);
             }
+            if let Some((cached_id, h)) = self.id_cache[(id as usize) & 63]
+                && cached_id == id
+                && self
+                    .slots
+                    .get(h)
+                    .is_ok_and(|e| !e.is_partial() && e.image_id == id)
+            {
+                return Some(h);
+            }
             if let Some(&h) = self.by_image.get(&id)
                 && self
                     .slots
@@ -2221,6 +2234,10 @@ impl ResidentSurfaceTable {
             self.key_to_handle.remove(&entry.key);
         }
         self.by_image.remove(&entry.image_id);
+        let cache_slot = &mut self.id_cache[(entry.image_id as usize) & 63];
+        if cache_slot.is_some_and(|(cid, _)| cid == entry.image_id) {
+            *cache_slot = None;
+        }
         self.on_memory.remove(handle, &rows);
         if entry.content.dirty_on_gpu {
             self.drawn.remove(handle, &rows);
@@ -2507,6 +2524,7 @@ impl ResidentSurfaceTable {
         }
         self.total_bytes = self.total_bytes.saturating_add(footprint);
         self.by_image.insert(image_id, handle);
+        self.id_cache[(image_id as usize) & 63] = Some((image_id, handle));
         let rows = key.rows();
         self.on_memory.add(handle, &rows);
         if is_drawn {
@@ -2549,6 +2567,7 @@ impl ResidentSurfaceTable {
     pub(crate) fn destroy(&mut self, dev: &ash::Device) {
         let had_entries = !self.by_image.is_empty();
         let handles: Vec<ImageHandle> = self.by_image.drain().map(|(_, h)| h).collect();
+        self.id_cache = [None; 64];
         for h in handles {
             if let Ok(entry) = self.slots.remove(h) {
                 entry.destroy(dev);

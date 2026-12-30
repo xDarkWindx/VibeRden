@@ -1763,9 +1763,9 @@ pub(super) struct DescSetCache {
     /// 512-slot (`8 KiB`) direct-mapped L1 hash table `(hash, slab_idx + 1)` fronting `buckets`
     /// to avoid hashbrown double-hashing and control-byte probing on hot hits.
     fast_l1: Box<[(u64, u32)]>,
-    /// 4-slot L0 MRU of recently matched slab indices stored as `idx + 1` (`0` = empty).
-    recent_idx_plus1: [u32; 4],
-    recent_cursor: u8,
+    /// 1-slot L0 last-hit slab index stored as `idx + 1` (`0` = empty); avoids 3 wasted
+    /// `matches_entry` scans before `fast_l1` when consecutive draws switch materials.
+    last_idx_plus1: u32,
     local_pers_hits: LocalDescPersHits,
     /// Raw Vulkan handles (`VkBuffer`, `VkImageView`, `VkSampler`) referenced by cached sets so
     /// persistent cross-frame caches only retire when a referenced handle is actually destroyed.
@@ -1786,8 +1786,7 @@ impl Default for DescSetCache {
             img_pool: Vec::new(),
             buckets: FxHashMap::default(),
             fast_l1: vec![(0, 0); DESC_FAST_L1_SLOTS].into_boxed_slice(),
-            recent_idx_plus1: [0; 4],
-            recent_cursor: 0,
+            last_idx_plus1: 0,
             local_pers_hits: LocalDescPersHits::default(),
             referenced_handles: FxHashSet::default(),
             handle_to_entries: FxHashMap::default(),
@@ -1803,8 +1802,7 @@ impl DescSetCache {
         self.img_pool.clear();
         self.buckets.clear();
         self.fast_l1.fill((0, 0));
-        self.recent_idx_plus1 = [0; 4];
-        self.recent_cursor = 0;
+        self.last_idx_plus1 = 0;
         self.referenced_handles.clear();
         self.handle_to_entries.clear();
         self.last_by_layout.clear();
@@ -1812,16 +1810,8 @@ impl DescSetCache {
 
     #[inline]
     fn push_recent(&mut self, idx: usize) {
-        let Some(tag) = u32::try_from(idx).ok().and_then(|v| v.checked_add(1)) else {
-            return;
-        };
-        if self.recent_idx_plus1.contains(&tag) {
-            return;
-        }
-        let slot_idx = usize::from(self.recent_cursor & 3);
-        self.recent_cursor = self.recent_cursor.wrapping_add(1);
-        if let Some(slot) = self.recent_idx_plus1.get_mut(slot_idx) {
-            *slot = tag;
+        if let Some(tag) = u32::try_from(idx).ok().and_then(|v| v.checked_add(1)) {
+            self.last_idx_plus1 = tag;
         }
     }
 
@@ -1855,10 +1845,8 @@ impl DescSetCache {
                         entry.set = vk::DescriptorSet::null();
                         removed = removed.saturating_add(1);
                         let tag = idx_u32.saturating_add(1);
-                        for slot in &mut self.recent_idx_plus1 {
-                            if *slot == tag {
-                                *slot = 0;
-                            }
+                        if self.last_idx_plus1 == tag {
+                            self.last_idx_plus1 = 0;
                         }
                     }
                 }
@@ -1935,7 +1923,7 @@ impl DescSetCache {
         true
     }
 
-    /// Checks the 4-slot L0 MRU before computing a hash; on miss returns `Err(hash)` so
+    /// Checks the 1-slot L0 last-hit before computing a hash; on miss returns `Err(hash)` so
     /// [`Self::insert_from_infos`] can reuse the computed hash directly.
     #[inline]
     pub(super) fn get_hit_or_compute_hash(
@@ -1947,11 +1935,8 @@ impl DescSetCache {
         storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
     ) -> Result<vk::DescriptorSet, u64> {
         let set_layout_raw = vk::Handle::as_raw(set_layout);
-        for &tag in &self.recent_idx_plus1 {
-            if tag == 0 {
-                continue;
-            }
-            let idx = (tag - 1) as usize;
+        if self.last_idx_plus1 != 0 {
+            let idx = (self.last_idx_plus1 - 1) as usize;
             if let Some(entry) = self.slab.get(idx)
                 && entry.set != vk::DescriptorSet::null()
                 && Self::matches_entry(

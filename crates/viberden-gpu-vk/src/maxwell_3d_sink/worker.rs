@@ -1183,6 +1183,17 @@ fn flush_recycled_draw_reqs(pool: &DrawReqPool, local: &mut Vec<Box<WorkerReside
     local.clear();
 }
 
+/// Reusable scratch buffers for [`WorkerState::land_ready_early_copies_batched`], avoiding
+/// hundreds of thousands of per-batch and per-report heap allocations on `vk-worker`.
+#[derive(Default)]
+pub(super) struct EarlyLandScratch {
+    report_written_flat: Vec<(u64, u64)>,
+    report_written_ranges: Vec<(usize, usize)>,
+    ssbo_ok: Vec<bool>,
+    report_ok: Vec<bool>,
+    finalized_reports: Vec<(u64, bool)>,
+}
+
 pub(super) struct WorkerState {
     /// The capture `RenderDoc` is recording, so the end of the session still closes it.
     pub(super) recording: Option<Arc<RdcCapture>>,
@@ -1230,6 +1241,10 @@ pub(super) struct WorkerState {
     pub(super) undo_journal: Arc<Mutex<Option<Arc<super::undo_journal::UndoJournal>>>>,
     pub(super) images_op_progress:
         Arc<Mutex<Option<Arc<viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress>>>>,
+    pub(super) cached_undo_journal: Option<Arc<super::undo_journal::UndoJournal>>,
+    pub(super) cached_images_op_progress:
+        Option<Arc<viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress>>,
+    pub(super) early_land_scratch: EarlyLandScratch,
     pub(super) cpu_copies: Arc<CpuCopies>,
     pub(super) swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     pub(super) queued_frames: Arc<QueuedFrames>,
@@ -3034,34 +3049,34 @@ impl WorkerState {
             kind: BegunKind,
             content_id: u64,
             write_seq: u64,
-            part: Vec<(u64, u64)>,
             phys_segments: Arc<[(u64, u64, u64)]>,
             masked_runs: Option<Vec<(usize, usize, usize)>>,
             keep_producer: bool,
         }
         let report_page_span: [(u64, u64); 1] = [(0, REPORT_PAGE_BYTES)];
-        let report_written: Vec<Vec<(u64, u64)>> = ready_reports
-            .iter()
-            .map(|(_, _, runs)| {
-                runs.iter()
-                    .map(|(at, bytes)| (*at as u64, at.saturating_add(bytes.len()) as u64))
-                    .collect()
-            })
-            .collect();
+        let scratch = &mut self.early_land_scratch;
+        scratch.report_written_flat.clear();
+        scratch.report_written_ranges.clear();
+        scratch.report_written_ranges.reserve(ready_reports.len());
+        for (_, _, runs) in &ready_reports {
+            let start = scratch.report_written_flat.len();
+            for (at, bytes) in runs {
+                scratch
+                    .report_written_flat
+                    .push((*at as u64, at.saturating_add(bytes.len()) as u64));
+            }
+            scratch
+                .report_written_ranges
+                .push((start, scratch.report_written_flat.len()));
+        }
         let cutoff_op_seq = self
-            .images_op_progress
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
+            .cached_images_op_progress
+            .as_deref()
             .map(|p| p.consumed_seq());
-        let undo_journal = cutoff_op_seq.and_then(|_| {
-            self.undo_journal
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-        });
-        let mut begin_reqs: Vec<EarlyLandRequest<'_>> =
-            Vec::with_capacity(ready_ssbos.len().saturating_add(ready_reports.len()));
+        let undo_journal = cutoff_op_seq
+            .and_then(|_| self.cached_undo_journal.as_deref());
+        let total_ready = ready_ssbos.len().saturating_add(ready_reports.len());
+        let mut begin_reqs: Vec<EarlyLandRequest<'_>> = Vec::with_capacity(total_ready);
         for copy in &ready_ssbos {
             begin_reqs.push(EarlyLandRequest {
                 content_id: copy.content_id,
@@ -3072,12 +3087,19 @@ impl WorkerState {
                 cutoff_op_seq,
             });
         }
-        for ((id, write_seq, _), written) in ready_reports.iter().zip(report_written.iter()) {
+        for ((id, write_seq, _), &(w_start, w_end)) in ready_reports
+            .iter()
+            .zip(scratch.report_written_ranges.iter())
+        {
+            let written = scratch
+                .report_written_flat
+                .get(w_start..w_end)
+                .unwrap_or(&[]);
             begin_reqs.push(EarlyLandRequest {
                 content_id: *id,
                 expected_write_seq: *write_seq,
                 part: &report_page_span,
-                copied: written.as_slice(),
+                copied: written,
                 applied_overlay_patch_seq: 0,
                 cutoff_op_seq: None,
             });
@@ -3085,10 +3107,11 @@ impl WorkerState {
         let begin_targets = dirty_ssbos.begin_early_land_batch(&begin_reqs);
         let mut target_iter = begin_targets.into_iter();
 
-        let mut ssbo_ok = vec![false; ready_ssbos.len()];
-        let mut report_ok = vec![false; ready_reports.len()];
-        let mut begun: Vec<BegunEntry> =
-            Vec::with_capacity(ready_ssbos.len().saturating_add(ready_reports.len()));
+        scratch.ssbo_ok.clear();
+        scratch.ssbo_ok.resize(ready_ssbos.len(), false);
+        scratch.report_ok.clear();
+        scratch.report_ok.resize(ready_reports.len(), false);
+        let mut begun: Vec<BegunEntry> = Vec::with_capacity(total_ready);
 
         for (idx, copy) in ready_ssbos.iter().enumerate() {
             if let Some(EarlyLandTarget {
@@ -3099,73 +3122,77 @@ impl WorkerState {
                 ..
             }) = target_iter.next().flatten()
             {
-                let mut masked_runs = if masked_overlays.is_empty() {
-                    copy.changes.runs.clone()
-                } else {
-                    subtract_overlay_spans_from_runs(&copy.changes.runs, &masked_overlays)
-                };
                 let has_mask = !masked_overlays.is_empty() || !gt_overlays.is_empty();
-                if !gt_overlays.is_empty()
-                    && let (Some(cutoff), Some(journal)) = (cutoff_op_seq, undo_journal.as_deref())
-                {
-                    let data = copy.changes.data.as_slice();
-                    let segs = phys_segments.as_ref();
-                    let kept = subtract_overlay_spans_from_runs(&masked_runs, &gt_overlays);
-                    // Route GPU bytes covered by `gt_overlays` (`start_op > cutoff`) to
-                    // `UndoJournal::patch_first_after(cutoff, pa, sub)`.
-                    let mut g_idx = 0_usize;
-                    for &(abs_off, data_off, len) in &masked_runs {
-                        if len == 0 {
-                            continue;
-                        }
-                        let cur = abs_off as u64;
-                        let end = cur.saturating_add(len as u64);
-                        while let Some(&(_, oe)) = gt_overlays.get(g_idx) {
-                            if oe <= cur {
-                                g_idx = g_idx.saturating_add(1);
-                            } else {
-                                break;
+                let masked_runs = if has_mask {
+                    let mut runs = if masked_overlays.is_empty() {
+                        copy.changes.runs.clone()
+                    } else {
+                        subtract_overlay_spans_from_runs(&copy.changes.runs, &masked_overlays)
+                    };
+                    if !gt_overlays.is_empty()
+                        && let (Some(cutoff), Some(journal)) = (cutoff_op_seq, undo_journal)
+                    {
+                        let data = copy.changes.data.as_slice();
+                        let segs = phys_segments.as_ref();
+                        let kept = subtract_overlay_spans_from_runs(&runs, &gt_overlays);
+                        // Route GPU bytes covered by `gt_overlays` (`start_op > cutoff`) to
+                        // `UndoJournal::patch_first_after(cutoff, pa, sub)`.
+                        let mut g_idx = 0_usize;
+                        for &(abs_off, data_off, len) in &runs {
+                            if len == 0 {
+                                continue;
+                            }
+                            let cur = abs_off as u64;
+                            let end = cur.saturating_add(len as u64);
+                            while let Some(&(_, oe)) = gt_overlays.get(g_idx) {
+                                if oe <= cur {
+                                    g_idx = g_idx.saturating_add(1);
+                                } else {
+                                    break;
+                                }
+                            }
+                            let mut scan = g_idx;
+                            while let Some(&(os, oe)) = gt_overlays.get(scan) {
+                                if os >= end {
+                                    break;
+                                }
+                                let ov_s = cur.max(os);
+                                let ov_e = end.min(oe);
+                                if ov_s < ov_e
+                                    && let (Ok(d_s), Ok(d_e)) = (
+                                        usize::try_from(ov_s.saturating_sub(cur))
+                                            .map(|r| data_off.saturating_add(r)),
+                                        usize::try_from(ov_e.saturating_sub(cur))
+                                            .map(|r| data_off.saturating_add(r)),
+                                    )
+                                    && let Some(slice) = data.get(d_s..d_e)
+                                {
+                                    super::dirty_ssbo::for_each_segment_slice(
+                                        segs,
+                                        ov_s,
+                                        slice,
+                                        |pa, sub| journal.patch_first_after(cutoff, pa, sub),
+                                    );
+                                }
+                                if oe <= end {
+                                    scan = scan.saturating_add(1);
+                                } else {
+                                    break;
+                                }
                             }
                         }
-                        let mut scan = g_idx;
-                        while let Some(&(os, oe)) = gt_overlays.get(scan) {
-                            if os >= end {
-                                break;
-                            }
-                            let ov_s = cur.max(os);
-                            let ov_e = end.min(oe);
-                            if ov_s < ov_e
-                                && let (Ok(d_s), Ok(d_e)) = (
-                                    usize::try_from(ov_s.saturating_sub(cur))
-                                        .map(|r| data_off.saturating_add(r)),
-                                    usize::try_from(ov_e.saturating_sub(cur))
-                                        .map(|r| data_off.saturating_add(r)),
-                                )
-                                && let Some(slice) = data.get(d_s..d_e)
-                            {
-                                super::dirty_ssbo::for_each_segment_slice(
-                                    segs,
-                                    ov_s,
-                                    slice,
-                                    |pa, sub| journal.patch_first_after(cutoff, pa, sub),
-                                );
-                            }
-                            if oe <= end {
-                                scan = scan.saturating_add(1);
-                            } else {
-                                break;
-                            }
-                        }
+                        runs = kept;
                     }
-                    masked_runs = kept;
-                }
+                    Some(runs)
+                } else {
+                    None
+                };
                 begun.push(BegunEntry {
                     kind: BegunKind::Ssbo { idx },
                     content_id: copy.content_id,
                     write_seq: copy.write_seq,
-                    part: copy.part.clone(),
                     phys_segments,
-                    masked_runs: has_mask.then_some(masked_runs),
+                    masked_runs,
                     keep_producer,
                 });
             }
@@ -3176,7 +3203,6 @@ impl WorkerState {
                     kind: BegunKind::Report { idx },
                     content_id: *id,
                     write_seq: *write_seq,
-                    part: report_page_span.to_vec(),
                     phys_segments,
                     masked_runs: None,
                     keep_producer: false,
@@ -3245,7 +3271,13 @@ impl WorkerState {
                 .enumerate()
                 .map(|(pos, b)| {
                     let ok = outcomes.get(pos).copied().unwrap_or(false) && !b.keep_producer;
-                    (b.content_id, b.write_seq, b.part.as_slice(), ok)
+                    let part: &[(u64, u64)] = match b.kind {
+                        BegunKind::Ssbo { idx } => ready_ssbos
+                            .get(idx)
+                            .map_or(&[], |c| c.part.as_slice()),
+                        BegunKind::Report { .. } => &report_page_span,
+                    };
+                    (b.content_id, b.write_seq, part, ok)
                 })
                 .collect();
             dirty_ssbos.finish_early_land_batch(&finish_items);
@@ -3253,12 +3285,12 @@ impl WorkerState {
                 let ok = outcomes.get(pos).copied().unwrap_or(false);
                 match b.kind {
                     BegunKind::Ssbo { idx } => {
-                        if let Some(slot) = ssbo_ok.get_mut(idx) {
+                        if let Some(slot) = scratch.ssbo_ok.get_mut(idx) {
                             *slot = ok;
                         }
                     }
                     BegunKind::Report { idx } => {
-                        if let Some(slot) = report_ok.get_mut(idx) {
+                        if let Some(slot) = scratch.report_ok.get_mut(idx) {
                             *slot = ok;
                         }
                     }
@@ -3266,13 +3298,22 @@ impl WorkerState {
             }
         }
 
-        for &ok in &report_ok {
-            let count = if ok {
-                &perf.report_pages_landed_early
+        let mut report_landed = 0_u64;
+        let mut report_left = 0_u64;
+        for &ok in &scratch.report_ok {
+            if ok {
+                report_landed = report_landed.saturating_add(1);
             } else {
-                &perf.report_pages_left
-            };
-            count.fetch_add(1, Ordering::Relaxed);
+                report_left = report_left.saturating_add(1);
+            }
+        }
+        if report_landed > 0 {
+            perf.report_pages_landed_early
+                .fetch_add(report_landed, Ordering::Relaxed);
+        }
+        if report_left > 0 {
+            perf.report_pages_left
+                .fetch_add(report_left, Ordering::Relaxed);
         }
 
         if let Some(session) = self.session.as_mut() {
@@ -3281,22 +3322,20 @@ impl WorkerState {
                     .into_iter()
                     .enumerate()
                     .map(|(idx, item)| {
-                        let ok = ssbo_ok.get(idx).copied().unwrap_or(false);
+                        let ok = scratch.ssbo_ok.get(idx).copied().unwrap_or(false);
                         (item, ok)
                     })
                     .collect();
                 session.finalize_completed_eager_ssbo_readbacks(finalized);
             }
             if !ready_reports.is_empty() {
-                let finalized: Vec<(u64, bool)> = ready_reports
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, (id, _, _))| {
-                        let ok = report_ok.get(idx).copied().unwrap_or(false);
-                        (id, ok)
-                    })
-                    .collect();
-                session.finalize_known_reports(&finalized);
+                scratch.finalized_reports.clear();
+                scratch.finalized_reports.reserve(ready_reports.len());
+                for (idx, (id, _, _)) in ready_reports.into_iter().enumerate() {
+                    let ok = scratch.report_ok.get(idx).copied().unwrap_or(false);
+                    scratch.finalized_reports.push((id, ok));
+                }
+                session.finalize_known_reports(&scratch.finalized_reports);
             }
             if !session.has_pending_eager_readbacks() {
                 self.eager_land_armed = false;
@@ -4001,6 +4040,8 @@ impl WorkerState {
                 undo_journal,
                 images_op_progress,
             } => {
+                self.cached_undo_journal = Some(Arc::clone(&undo_journal));
+                self.cached_images_op_progress = Some(Arc::clone(&images_op_progress));
                 *self
                     .undo_journal
                     .lock()

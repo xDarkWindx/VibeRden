@@ -2234,6 +2234,75 @@ impl<T, L> HostMemory<T, L> {
         true
     }
 
+    /// Returns `true` iff `[phys, phys + len)` spans `1..=16` valid 4 KiB pages and every page
+    /// currently has `PAGE_STAMP_CLOSED_BIT` set and `PAGE_STAMP_GPU_DIRTY_BIT` clear in
+    /// `PageStampMirror` (i.e. host PTE is `PAGE_READONLY` or `NoAccess`, so no fastmem CPU write
+    /// can succeed without faulting and advancing `region_armed_invalidation_epochs`).
+    #[inline]
+    #[must_use]
+    pub fn all_pages_armed_ro(&self, phys: u64, len: u64) -> bool {
+        self.pages_stamp_state(phys, len) == 2
+    }
+
+    /// Single-pass lock-free inspection of `PageStampMirror` across `[phys, phys + len)` (`1..=16`
+    /// 4 KiB pages):
+    /// - `0`: empty/out-of-range/`>16` pages or at least one page has `PAGE_STAMP_GPU_DIRTY_BIT`.
+    /// - `1`: every page is GPU-clean (`GPU_DIRTY_BIT == 0`), at least one is unarmed (`CLOSED_BIT == 0`).
+    /// - `2`: every page is GPU-clean AND armed (`CLOSED_BIT == 1`, host PTE `RO` or `NoAccess`).
+    #[inline]
+    #[must_use]
+    pub fn pages_stamp_state(&self, phys: u64, len: u64) -> u8 {
+        if len == 0 {
+            return 1;
+        }
+        let p0 = phys >> 12;
+        let p1 = phys.saturating_add(len.saturating_sub(1)) >> 12;
+        if p1.saturating_sub(p0) >= 16 {
+            return 0;
+        }
+        let dirty_bit = viberden_memory_model::PAGE_STAMP_GPU_DIRTY_BIT;
+        let closed_bit = viberden_memory_model::PAGE_STAMP_CLOSED_BIT;
+        let mut all_closed = true;
+        let mut pg = p0;
+        while pg <= p1 {
+            let Some(raw) = self.page_stamp_mirror.raw_stamp(pg) else {
+                return 0;
+            };
+            if (raw & dirty_bit) != 0 {
+                return 0;
+            }
+            if (raw & closed_bit) == 0 {
+                all_closed = false;
+            }
+            pg = pg.saturating_add(1);
+        }
+        if all_closed { 2 } else { 1 }
+    }
+
+    /// Lock-free filter over `(page, expected_epoch)` pairs: appends `page` to `out_still_clean`
+    /// iff its `PageStampMirror` raw stamp currently proves `GPU_DIRTY_BIT == 0`,
+    /// `CLOSED_BIT == 1` (`PageProtectionState::Armed`, zero active producers), and
+    /// `content_epoch == expected_epoch`.
+    pub fn filter_still_armed_at_epochs(
+        &self,
+        checks: &[(PageIndex, ContentEpoch)],
+        out_still_clean: &mut Vec<PageIndex>,
+    ) {
+        let ep_mask = viberden_memory_model::PAGE_STAMP_EPOCH_MASK;
+        let mask = viberden_memory_model::PAGE_STAMP_GPU_DIRTY_BIT
+            | viberden_memory_model::PAGE_STAMP_CLOSED_BIT
+            | ep_mask;
+        let closed = viberden_memory_model::PAGE_STAMP_CLOSED_BIT;
+        for &(pg, ep) in checks {
+            let Some(raw) = self.page_stamp_mirror.raw_stamp(pg.get()) else {
+                continue;
+            };
+            if (raw & mask) == (closed | (ep.get() & ep_mask)) {
+                out_still_clean.push(pg);
+            }
+        }
+    }
+
     #[inline]
     fn bump_non_inline_fine_or_wide(&self, start: u64, end_incl: u64) {
         let start_page = start >> 12;
@@ -3560,10 +3629,13 @@ impl<T, L> HostMemory<T, L> {
             }
         }
         let mut sync_err: Option<HostMemoryError> = None;
+        // Always publish dirty `PageStampMirror` entries even when `changed_pages` is empty
+        // (e.g. `forget_leftovers` trims/discards leaving host PTEs `NoAccess` via `left_closed`
+        // while clearing `GPU_DIRTY_BIT` and restoring `PageProtectionState::Armed`).
+        sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
         if !changed_pages.is_empty()
             && let Some(binding) = &self.fastmem
         {
-            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             changed_pages.sort_unstable();
             changed_pages.dedup();
             let reserved_pages = self.trapped_reservation_pages();
@@ -3813,12 +3885,12 @@ impl<T, L> HostMemory<T, L> {
                 }
             }
         }
+        sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
         if !affected_pages.is_empty()
             && let Some(binding) = &self.fastmem
         {
             affected_pages.sort_unstable();
             affected_pages.dedup();
-            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             let reserved_pages = self.trapped_reservation_pages();
             sync_shared_fastmem_for_physical_pages(
                 binding,

@@ -53,6 +53,15 @@ impl PageStampMirror {
         Some(slot.load(Ordering::Acquire) & !(PAGE_STAMP_CLOSED_BIT | PAGE_STAMP_LEFT_CLOSED_BIT))
     }
 
+    /// Raw packed stamp of `page` including `PAGE_STAMP_CLOSED_BIT`, `PAGE_STAMP_LEFT_CLOSED_BIT`,
+    /// and `PAGE_STAMP_GPU_DIRTY_BIT`.
+    #[inline]
+    #[must_use]
+    pub fn raw_stamp(&self, page: u64) -> Option<u64> {
+        let slot = self.stamps.get(usize::try_from(page).ok()?)?;
+        Some(slot.load(Ordering::Acquire))
+    }
+
     /// Whether GPU inline writes may update `page` directly in backing DRAM without the coherence
     /// gate: no producer holds a byte of it and no cache has an active `Armed` watch on it.
     /// (`Volatile` and non-armed `left_closed` pages are open for ungated GPU inline writes.)

@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use viberden_gpu_core::maxwell::GpuMemoryBus;
-use viberden_types::{PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
+use viberden_types::{ContentEpoch, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT};
 
 use crate::resident_surfaces::DirtySurfaceIndex;
 
@@ -19,11 +19,44 @@ pub(super) struct LeftOutPages {
     pages: Vec<PageIndex>,
     /// Their bytes in the buffer, in order.
     spans: Vec<Range<usize>>,
+    /// Saved pre-invalidation `ContentEpoch`s (sorted by `PageIndex`) for pages whose
+    /// `page_stamps` were zeroed by overlapping transient RT invalidations. If the RT is later
+    /// forgotten without modifying guest RAM (`image_to_buffer=forget`) and `PageStampMirror`
+    /// proves the page returned to `Armed` at the exact same `ContentEpoch`, `SsboContentCache`
+    /// can restore the stamp in O(1) with zero `VirtualProtect`, `read_gpu`, or `vkCmdCopyBuffer`.
+    saved_epochs: Vec<(PageIndex, ContentEpoch)>,
 }
 
 impl LeftOutPages {
     pub(super) const fn is_empty(&self) -> bool {
         self.pages.is_empty()
+    }
+
+    pub(super) const fn has_saved_epochs(&self) -> bool {
+        !self.saved_epochs.is_empty()
+    }
+
+    pub(super) fn saved_epoch_of(&self, page: PageIndex) -> Option<ContentEpoch> {
+        let idx = self
+            .saved_epochs
+            .binary_search_by_key(&page, |&(p, _)| p)
+            .ok()?;
+        self.saved_epochs.get(idx).map(|&(_, ep)| ep)
+    }
+
+    /// Removes any saved pre-invalidation epochs overlapping `phys_ranges` (called whenever the
+    /// owning SSBO window itself becomes a GPU writer on those pages).
+    pub(super) fn drop_saved_epochs_in_phys(&mut self, phys_ranges: &[(u64, u64)]) {
+        if self.saved_epochs.is_empty() || phys_ranges.is_empty() {
+            return;
+        }
+        self.saved_epochs.retain(|&(pg, _)| {
+            let pa0 = pg.get() << 12;
+            let pa1 = pa0.saturating_add(0x1000);
+            !phys_ranges.iter().any(|&(start, len)| {
+                len > 0 && start < pa1 && start.saturating_add(len) > pa0
+            })
+        });
     }
 
     pub(super) fn overlaps(&self, asked: &Range<usize>) -> bool {
@@ -163,8 +196,48 @@ impl LeftOutPages {
         self.set_pages(all, runs);
     }
 
+    /// Like [`Self::add`], also preserving the first non-zero pre-invalidation `ContentEpoch` for
+    /// each newly left-out page (never overwriting an already saved epoch when multiple transient
+    /// surfaces overlap the same page back-to-back).
+    pub(super) fn add_with_epochs(
+        &mut self,
+        pages: &[PageIndex],
+        saved: &[(PageIndex, ContentEpoch)],
+        runs: &PhysRuns,
+    ) {
+        self.add(pages, runs);
+        if saved.is_empty() {
+            return;
+        }
+        if self.saved_epochs.is_empty() {
+            self.saved_epochs.extend_from_slice(saved);
+            self.saved_epochs.sort_unstable_by_key(|&(p, _)| p);
+            self.saved_epochs.dedup_by_key(|(p, _)| *p);
+        } else {
+            let mut added = false;
+            for &(pg, ep) in saved {
+                if self
+                    .saved_epochs
+                    .binary_search_by_key(&pg, |&(p, _)| p)
+                    .is_err()
+                {
+                    self.saved_epochs.push((pg, ep));
+                    added = true;
+                }
+            }
+            if added {
+                self.saved_epochs.sort_unstable_by_key(|&(p, _)| p);
+                self.saved_epochs.dedup_by_key(|(p, _)| *p);
+            }
+        }
+    }
+
     /// `updated`, which are in order, are up to date again.
     pub(super) fn forget(&mut self, updated: &[PageIndex], runs: &PhysRuns) {
+        if !self.saved_epochs.is_empty() && !updated.is_empty() {
+            self.saved_epochs
+                .retain(|&(pg, _)| updated.binary_search(&pg).is_err());
+        }
         if !self.is_empty() {
             let is_old = |page: &PageIndex| updated.binary_search(page).is_err();
             let pages = self.pages.iter().copied().filter(is_old).collect();
@@ -182,6 +255,11 @@ impl LeftOutPages {
             .collect();
         join_spans(&mut self.spans);
         self.pages = pages;
+        if !self.saved_epochs.is_empty() {
+            let cur = &self.pages;
+            self.saved_epochs
+                .retain(|&(pg, _)| cur.binary_search(&pg).is_ok());
+        }
     }
 }
 

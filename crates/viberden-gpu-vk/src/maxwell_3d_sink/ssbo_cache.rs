@@ -806,6 +806,7 @@ pub(crate) struct SsboContentCache {
     pub(super) phys_index: super::image_writes::PhysChunkIndex<u64>,
     pub(super) inval_scratch: Vec<u64>,
     pub(super) inval_pages_scratch: Vec<PageIndex>,
+    pub(super) inval_saved_scratch: Vec<(PageIndex, ContentEpoch)>,
     pub(super) inval_set_aside_scratch: Vec<u64>,
     pub(super) inval_dirty_hits_scratch: Vec<u64>,
     pub(super) local_ro_hits: u64,
@@ -1396,6 +1397,7 @@ impl Default for SsboContentCache {
             phys_index: super::image_writes::PhysChunkIndex::new(),
             inval_scratch: Vec::new(),
             inval_pages_scratch: Vec::new(),
+            inval_saved_scratch: Vec::new(),
             inval_set_aside_scratch: Vec::new(),
             inval_dirty_hits_scratch: Vec::new(),
             local_ro_hits: 0,
@@ -1578,6 +1580,7 @@ impl SsboContentCache {
         let mut dirty_hits = std::mem::take(&mut self.inval_dirty_hits_scratch);
         dirty_hits.clear();
         let mut overlapping_pages = std::mem::take(&mut self.inval_pages_scratch);
+        let mut inval_saved = std::mem::take(&mut self.inval_saved_scratch);
         let mut touched = false;
         let mut removed_any_hot = false;
         for &base in &candidates {
@@ -1603,6 +1606,8 @@ impl SsboContentCache {
                     continue;
                 }
                 overlapping_pages.clear();
+                inval_saved.clear();
+                let track_gpu_written = !entry.gpu_written_pages.is_empty();
                 for &(pa, len) in sorted_pa_len {
                     let end_pa = pa.saturating_add(len);
                     if len == 0 || end_pa <= first_pa || pa >= last_end {
@@ -1619,6 +1624,11 @@ impl SsboContentCache {
                                 break;
                             }
                             overlapping_pages.push(stamp.0);
+                            if stamp.1 != ContentEpoch::ZERO
+                                && (!track_gpu_written || !entry.gpu_written_pages.contains(&stamp.0))
+                            {
+                                inval_saved.push((stamp.0, stamp.1));
+                            }
                             stamp.1 = ContentEpoch::ZERO;
                         }
                     }
@@ -1672,9 +1682,11 @@ impl SsboContentCache {
                         entry.gpu_invalidated_pages.insert(pg);
                     }
                 }
-                entry
-                    .left_out
-                    .add(&overlapping_pages, &entry.phys_runs_by_pa);
+                entry.left_out.add_with_epochs(
+                    &overlapping_pages,
+                    &inval_saved,
+                    &entry.phys_runs_by_pa,
+                );
                 if !entry.hot_pages.is_empty() {
                     let prev_hot = entry.hot_pages.len();
                     let stays_hot = |pg: &PageIndex| overlapping_pages.binary_search(pg).is_err();
@@ -1742,6 +1754,8 @@ impl SsboContentCache {
         self.inval_scratch = candidates;
         overlapping_pages.clear();
         self.inval_pages_scratch = overlapping_pages;
+        inval_saved.clear();
+        self.inval_saved_scratch = inval_saved;
         if removed_any_hot {
             self.rebuild_hot_pages_bloom();
         }
@@ -3283,6 +3297,9 @@ impl SsboContentCache {
             let Some(entry) = self.window_of(entry_base, content_id) else {
                 return false;
             };
+            if entry.left_out.has_saved_epochs() {
+                entry.left_out.drop_saved_epochs_in_phys(new_phys);
+            }
             let mut total_pages = 0_usize;
             let mut partial_boundary_pages: Vec<PageIndex> = Vec::new();
             for &(pa, len) in new_phys {
@@ -3695,6 +3712,58 @@ impl SsboContentCache {
                 runs,
                 Some(&*bus),
             );
+            // Lock-free restore for transient RT pages forgotten without modifying RAM: if
+            // `PageStampMirror` proves `GPU_DIRTY_BIT == 0 && CLOSED_BIT == 1 && epoch == expected_ep`,
+            // restore `page_stamps` directly without `VirtualProtect`, `read_gpu`, or `Patch`.
+            if !dirty_pages.is_empty() && !entry.left_out.is_empty() {
+                let mut checks = std::mem::take(&mut self.scratch_new_stamps);
+                let mut still_clean = std::mem::take(&mut self.scratch_hot_pages_buf);
+                checks.clear();
+                still_clean.clear();
+                let track_gpu_written = !entry.gpu_written_pages.is_empty();
+                for &pg in &dirty_pages {
+                    let expected_ep = entry.left_out.saved_epoch_of(pg).or_else(|| {
+                        if track_gpu_written && entry.gpu_written_pages.contains(&pg) {
+                            return None;
+                        }
+                        entry
+                            .page_stamps
+                            .binary_search_by_key(&pg, |&(q, _)| q)
+                            .ok()
+                            .and_then(|idx| entry.page_stamps.get(idx))
+                            .map(|&(_, ep)| ep)
+                            .filter(|&ep| ep != ContentEpoch::ZERO)
+                    });
+                    if let Some(ep) = expected_ep {
+                        checks.push((pg, ep));
+                    }
+                }
+                if !checks.is_empty()
+                    && bus.filter_still_armed_at_epochs(&checks, &mut still_clean)
+                    && !still_clean.is_empty()
+                {
+                    let mut ci = 0usize;
+                    for &pg in &still_clean {
+                        while checks.get(ci).is_some_and(|&(p, _)| p < pg) {
+                            ci = ci.saturating_add(1);
+                        }
+                        if let Some(&(p, ep)) = checks.get(ci)
+                            && p == pg
+                            && let Ok(idx) = entry.page_stamps.binary_search_by_key(&pg, |&(q, _)| q)
+                            && let Some(slot) = entry.page_stamps.get_mut(idx)
+                        {
+                            slot.1 = ep;
+                            entry.gpu_invalidated_pages.remove(&pg);
+                        }
+                    }
+                    dirty_pages.retain(|p| still_clean.binary_search(p).is_err());
+                    entry.left_out.forget(&still_clean, &entry.phys_runs_by_pa);
+                    entry.bump_meta_rev();
+                    self.refresh_gen = self.refresh_gen.wrapping_add(1).max(1);
+                }
+                self.scratch_new_stamps = checks;
+                self.scratch_hot_pages_buf = still_clean;
+            }
         }
         if dirty_pages.is_empty() {
             SSBO_DREF_EMPTY_N.fetch_add(1, Ordering::Relaxed);
@@ -5174,6 +5243,59 @@ impl SsboContentCache {
                                 );
                             }
                         }
+                    }
+                    // Lock-free restore for transient RT pages forgotten without modifying RAM: if
+                    // `PageStampMirror` proves `GPU_DIRTY_BIT == 0 && CLOSED_BIT == 1 && epoch == expected_ep`,
+                    // restore `page_stamps` directly without `VirtualProtect`, `read_gpu`, or `Patch`.
+                    if !dirty_pages.is_empty() && !entry.left_out.is_empty() {
+                        let mut checks = std::mem::take(&mut self.scratch_new_stamps);
+                        let mut still_clean = std::mem::take(&mut self.scratch_hot_pages_buf);
+                        checks.clear();
+                        still_clean.clear();
+                        let track_gpu_written = !entry.gpu_written_pages.is_empty();
+                        for &pg in &dirty_pages {
+                            let expected_ep = entry.left_out.saved_epoch_of(pg).or_else(|| {
+                                if track_gpu_written && entry.gpu_written_pages.contains(&pg) {
+                                    return None;
+                                }
+                                entry
+                                    .page_stamps
+                                    .binary_search_by_key(&pg, |&(q, _)| q)
+                                    .ok()
+                                    .and_then(|idx| entry.page_stamps.get(idx))
+                                    .map(|&(_, ep)| ep)
+                                    .filter(|&ep| ep != ContentEpoch::ZERO)
+                            });
+                            if let Some(ep) = expected_ep {
+                                checks.push((pg, ep));
+                            }
+                        }
+                        if !checks.is_empty()
+                            && bus.filter_still_armed_at_epochs(&checks, &mut still_clean)
+                            && !still_clean.is_empty()
+                        {
+                            let mut ci = 0usize;
+                            for &pg in &still_clean {
+                                while checks.get(ci).is_some_and(|&(p, _)| p < pg) {
+                                    ci = ci.saturating_add(1);
+                                }
+                                if let Some(&(p, ep)) = checks.get(ci)
+                                    && p == pg
+                                    && let Ok(idx) =
+                                        entry.page_stamps.binary_search_by_key(&pg, |&(q, _)| q)
+                                    && let Some(slot) = entry.page_stamps.get_mut(idx)
+                                {
+                                    slot.1 = ep;
+                                    entry.gpu_invalidated_pages.remove(&pg);
+                                }
+                            }
+                            dirty_pages.retain(|p| still_clean.binary_search(p).is_err());
+                            entry.left_out.forget(&still_clean, &entry.phys_runs_by_pa);
+                            entry.bump_meta_rev();
+                            self.refresh_gen = self.refresh_gen.wrapping_add(1).max(1);
+                        }
+                        self.scratch_new_stamps = checks;
+                        self.scratch_hot_pages_buf = still_clean;
                     }
                     if dirty_pages.is_empty() {
                         SSBO_PATCH_EMPTY_N.fetch_add(1, Ordering::Relaxed);

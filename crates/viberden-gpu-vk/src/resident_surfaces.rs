@@ -458,25 +458,52 @@ impl ResidentSurfaceKey {
 
 /// Sorts and coalesces non-empty physical `(start, len)` intervals into canonical order.
 pub(crate) fn normalize_phys_ranges(ranges: &mut Vec<(u64, u64)>) {
+    if ranges.len() <= 1 {
+        if ranges.first().is_some_and(|&(_, len)| len == 0) {
+            ranges.clear();
+        }
+        return;
+    }
+    // Fast path: already non-empty, strictly sorted, and disjoint (common for resolved runs).
+    let mut prev_end = 0u64;
+    let mut already_normalized = true;
+    for &(start, len) in ranges.iter() {
+        if len == 0 || (prev_end != 0 && start <= prev_end) {
+            already_normalized = false;
+            break;
+        }
+        prev_end = start.saturating_add(len);
+    }
+    if already_normalized {
+        return;
+    }
     ranges.retain(|&(_, len)| len > 0);
     if ranges.len() <= 1 {
         return;
     }
-    ranges.sort_unstable_by_key(|&(start, len)| (start, len));
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for &(cur_start, cur_len) in ranges.iter() {
-        if let Some((prev_start, prev_len)) = merged.last_mut() {
+    if !ranges.is_sorted_by_key(|&(start, len)| (start, len)) {
+        ranges.sort_unstable_by_key(|&(start, len)| (start, len));
+    }
+    let mut write_idx = 0usize;
+    for read_idx in 1..ranges.len() {
+        let Some(&(cur_start, cur_len)) = ranges.get(read_idx) else {
+            break;
+        };
+        if let Some((prev_start, prev_len)) = ranges.get_mut(write_idx) {
             let prev_end = prev_start.saturating_add(*prev_len);
             if cur_start <= prev_end {
                 let cur_end = cur_start.saturating_add(cur_len);
                 let merged_end = prev_end.max(cur_end);
                 *prev_len = merged_end.saturating_sub(*prev_start);
-                continue;
+            } else {
+                write_idx = write_idx.saturating_add(1);
+                if let Some(slot) = ranges.get_mut(write_idx) {
+                    *slot = (cur_start, cur_len);
+                }
             }
         }
-        merged.push((cur_start, cur_len));
     }
-    *ranges = merged;
+    ranges.truncate(write_idx.saturating_add(1));
 }
 
 /// Joins the pieces that go on where the one before them ends. The pieces of a surface stay in the

@@ -851,6 +851,17 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         false
     }
 
+    /// Lock-free filter over `(page, saved_epoch)` pairs: appends `page` to `out_still_clean` iff
+    /// `PageStampMirror` proves `GPU_DIRTY_BIT == 0`, `CLOSED_BIT == 1` (`Armed`), and
+    /// `content_epoch == saved_epoch`. Returns `false` when unsupported.
+    fn filter_still_armed_at_epochs(
+        &self,
+        _checks: &[(PageIndex, ContentEpoch)],
+        _out_still_clean: &mut Vec<PageIndex>,
+    ) -> bool {
+        false
+    }
+
     /// Scans all `(page, expected_epoch)` sub-slices of `stamps` within `regions` (preferably
     /// under a single coherence lock). Returns `false` when unsupported.
     fn find_dirty_gpu_pages_in_regions(

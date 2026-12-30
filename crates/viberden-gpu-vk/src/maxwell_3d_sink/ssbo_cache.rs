@@ -4953,7 +4953,6 @@ impl SsboContentCache {
                 hot_checked_submit_seq: 0,
                 hot_regions_submit_seq: 0,
                 hot_surfaces_checked_gen: u64::MAX,
-            hot_written_covered_land_gen: None,
                 hot_written_covered_land_gen: None,
                 hot_va_min: usize::MAX,
                 hot_va_max: 0,

@@ -11,7 +11,11 @@ type Ranges = [(u64, u64)];
 
 /// What is on each stretch of memory, without empty stretches and without two on one byte.
 #[derive(Debug)]
-pub(crate) struct ByAddress<T>(BTreeMap<u64, Stretch<T>>);
+pub(crate) struct ByAddress<T> {
+    map: BTreeMap<u64, Stretch<T>>,
+    min_start: u64,
+    max_end: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stretch<T> {
@@ -22,7 +26,11 @@ struct Stretch<T> {
 
 impl<T> Default for ByAddress<T> {
     fn default() -> Self {
-        Self(BTreeMap::new())
+        Self {
+            map: BTreeMap::new(),
+            min_start: u64::MAX,
+            max_end: 0,
+        }
     }
 }
 
@@ -30,6 +38,8 @@ impl<T: Copy + Ord> ByAddress<T> {
     /// Puts `id`, which was not there, on `ranges`.
     pub(crate) fn add(&mut self, id: T, ranges: &Ranges) {
         for (start, end) in stretches(ranges) {
+            self.min_start = self.min_start.min(start);
+            self.max_end = self.max_end.max(end);
             if self.add_to_gap(id, start, end) {
                 continue;
             }
@@ -37,7 +47,7 @@ impl<T: Copy + Ord> ByAddress<T> {
             self.split_at(end);
             let mut uncovered = Vec::new();
             let mut at = start;
-            for (&from, stretch) in self.0.range_mut(start..end) {
+            for (&from, stretch) in self.map.range_mut(start..end) {
                 if at < from {
                     uncovered.push((at, from));
                 }
@@ -51,7 +61,7 @@ impl<T: Copy + Ord> ByAddress<T> {
             }
             for (from, end) in uncovered {
                 let there = vec![id];
-                self.0.insert(from, Stretch { end, there });
+                self.map.insert(from, Stretch { end, there });
             }
             self.join_at(start);
             self.join_at(end);
@@ -60,13 +70,13 @@ impl<T: Copy + Ord> ByAddress<T> {
 
     /// Puts `id` on `[start, end)` where nothing is yet. Returns `false` when something is there.
     fn add_to_gap(&mut self, id: T, start: u64, end: u64) -> bool {
-        match self.0.range_mut(..end).next_back() {
+        match self.map.range_mut(..end).next_back() {
             Some((_, before)) if before.end > start => return false,
             // Small writes one after the other are one stretch.
             Some((_, before)) if before.end == start && before.there == [id] => before.end = end,
             _ => {
                 let there = vec![id];
-                self.0.insert(start, Stretch { end, there });
+                self.map.insert(start, Stretch { end, there });
             }
         }
         self.join_at(end);
@@ -75,20 +85,24 @@ impl<T: Copy + Ord> ByAddress<T> {
 
     /// Takes `id`, which was on `ranges`, away.
     pub(crate) fn remove(&mut self, id: T, ranges: &Ranges) {
+        let mut bounds_touched = false;
         for (start, end) in stretches(ranges) {
+            if start <= self.min_start || end >= self.max_end {
+                bounds_touched = true;
+            }
             // Fast path when a single sole-owner stretch matches `[start, end)` exactly.
             if self
-                .0
+                .map
                 .get(&start)
                 .is_some_and(|s| s.end == end && s.there.as_slice() == [id])
             {
-                self.0.remove(&start);
+                self.map.remove(&start);
                 continue;
             }
             self.split_at(start);
             self.split_at(end);
             let mut left = Vec::new();
-            for (&from, stretch) in self.0.range_mut(start..end) {
+            for (&from, stretch) in self.map.range_mut(start..end) {
                 if let Ok(place) = stretch.there.binary_search(&id) {
                     stretch.there.remove(place);
                 }
@@ -97,20 +111,38 @@ impl<T: Copy + Ord> ByAddress<T> {
                 }
             }
             for from in left {
-                self.0.remove(&from);
+                self.map.remove(&from);
             }
             self.join_at(start);
             self.join_at(end);
         }
+        if bounds_touched {
+            self.refresh_bounds();
+        }
+    }
+
+    fn refresh_bounds(&mut self) {
+        let (min_start, max_end) = match (self.map.first_key_value(), self.map.last_key_value()) {
+            (Some((&start, _)), Some((_, last))) => (start, last.end),
+            _ => (u64::MAX, 0),
+        };
+        self.min_start = min_start;
+        self.max_end = max_end;
     }
 
     pub(crate) fn clear(&mut self) {
-        self.0.clear();
+        self.map.clear();
+        self.min_start = u64::MAX;
+        self.max_end = 0;
     }
 
     /// Those that have a byte of `ranges`, in ascending order.
     pub(crate) fn on(&self, ranges: &Ranges) -> Vec<T> {
+        if self.min_start >= self.max_end {
+            return Vec::new();
+        }
         let mut found: Vec<T> = stretches(ranges)
+            .filter(|&(start, end)| end > self.min_start && start < self.max_end)
             .flat_map(|(start, end)| self.between(start, end))
             .flat_map(|stretch| stretch.there.iter().copied())
             .collect();
@@ -119,28 +151,54 @@ impl<T: Copy + Ord> ByAddress<T> {
         found
     }
 
+    #[inline]
     pub(crate) fn any_on(&self, ranges: &Ranges) -> bool {
-        stretches(ranges).any(|(start, end)| self.between(start, end).next().is_some())
+        if self.min_start >= self.max_end {
+            return false;
+        }
+        stretches(ranges).any(|(start, end)| {
+            end > self.min_start
+                && start < self.max_end
+                && self
+                    .map
+                    .range(..end)
+                    .next_back()
+                    .is_some_and(|(_, stretch)| stretch.end > start)
+        })
     }
 
     /// Whether any id other than `exclude` occupies a byte of `ranges` (zero allocation).
+    #[inline]
     pub(crate) fn any_other_on(&self, ranges: &Ranges, exclude: T) -> bool {
+        if self.min_start >= self.max_end {
+            return false;
+        }
         stretches(ranges).any(|(start, end)| {
-            self.between(start, end)
-                .any(|stretch| stretch.there.iter().any(|&id| id != exclude))
+            end > self.min_start
+                && start < self.max_end
+                && self
+                    .between(start, end)
+                    .any(|stretch| stretch.there.iter().any(|&id| id != exclude))
         })
     }
 
     /// Whether any id occupying a byte of `ranges` satisfies `pred` (zero allocation).
+    #[inline]
     pub(crate) fn any_id_on(&self, ranges: &Ranges, mut pred: impl FnMut(T) -> bool) -> bool {
+        if self.min_start >= self.max_end {
+            return false;
+        }
         stretches(ranges).any(|(start, end)| {
-            self.between(start, end)
-                .any(|stretch| stretch.there.iter().any(|&id| pred(id)))
+            end > self.min_start
+                && start < self.max_end
+                && self
+                    .between(start, end)
+                    .any(|stretch| stretch.there.iter().any(|&id| pred(id)))
         })
     }
 
     fn between(&self, start: u64, end: u64) -> impl Iterator<Item = &Stretch<T>> {
-        self.0
+        self.map
             .range(..end)
             .rev()
             .map(|(_, stretch)| stretch)
@@ -149,7 +207,7 @@ impl<T: Copy + Ord> ByAddress<T> {
 
     /// The memory with anything on it, as few ranges as possible in ascending order.
     pub(crate) fn covered(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        let mut stretches = self.0.iter().peekable();
+        let mut stretches = self.map.iter().peekable();
         std::iter::from_fn(move || {
             let (&start, stretch) = stretches.next()?;
             let mut end = stretch.end;
@@ -161,39 +219,37 @@ impl<T: Copy + Ord> ByAddress<T> {
     }
 
     /// The first covered byte and the one past the last.
-    pub(crate) fn bounds(&self) -> (u64, u64) {
-        match (self.0.first_key_value(), self.0.last_key_value()) {
-            (Some((&start, _)), Some((_, last))) => (start, last.end),
-            _ => (u64::MAX, 0),
-        }
+    #[inline]
+    pub(crate) const fn bounds(&self) -> (u64, u64) {
+        (self.min_start, self.max_end)
     }
 
     fn split_at(&mut self, at: u64) {
-        if let Some((_, stretch)) = self.0.range_mut(..at).next_back()
+        if let Some((_, stretch)) = self.map.range_mut(..at).next_back()
             && stretch.end > at
         {
             let rest = stretch.clone();
             stretch.end = at;
-            self.0.insert(at, rest);
+            self.map.insert(at, rest);
         }
     }
 
     /// Undoes a split that no longer tells two stretches apart.
     fn join_at(&mut self, at: u64) {
-        let Some(after) = self.0.get(&at) else {
+        let Some(after) = self.map.get(&at) else {
             return;
         };
         let same = |before: &Stretch<T>| before.end == at && before.there == after.there;
         let Some((&from, _)) = self
-            .0
+            .map
             .range(..at)
             .next_back()
             .filter(|(_, before)| same(before))
         else {
             return;
         };
-        if let Some(after) = self.0.remove(&at)
-            && let Some(before) = self.0.get_mut(&from)
+        if let Some(after) = self.map.remove(&at)
+            && let Some(before) = self.map.get_mut(&from)
         {
             before.end = after.end;
         }

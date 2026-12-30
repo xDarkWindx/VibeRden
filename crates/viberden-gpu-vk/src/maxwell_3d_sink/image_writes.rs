@@ -1174,17 +1174,19 @@ impl SharedImageWrites {
         };
         if !last_hit {
             // Single reverse pass over earlier runs, preferring exact containment over gap
-            // extension.
+            // extension. Promote hit runs toward the tail so alternating active report buffers
+            // stay in the last few slots and never scan stale runs on every report write.
             let skip_tail = usize::from(runs.last().is_some_and(|r| r.op_seq > images_seq));
             let scan_len = runs.len().saturating_sub(skip_tail);
+            let mut exact_hit_idx: Option<usize> = None;
             for (idx, run) in runs[..scan_len].iter_mut().enumerate().rev() {
                 if run.op_seq <= images_seq {
                     continue;
                 }
                 if pa >= run.start && end <= run.end {
                     run.op_seq = op_seq;
-                    last_atomic.store(op_seq, Ordering::Release);
-                    return;
+                    exact_hit_idx = Some(idx);
+                    break;
                 }
                 if extend_idx.is_none()
                     && pa <= run.end.saturating_add(REPORT_GAP)
@@ -1192,6 +1194,18 @@ impl SharedImageWrites {
                 {
                     extend_idx = Some(idx);
                 }
+            }
+            if let Some(idx) = exact_hit_idx {
+                let len = runs.len();
+                if idx + 1 < len {
+                    if len - idx <= 8 {
+                        runs[idx..].rotate_left(1);
+                    } else {
+                        runs.swap(idx, len - 1);
+                    }
+                }
+                last_atomic.store(op_seq, Ordering::Release);
+                return;
             }
         }
         if let Some(idx) = extend_idx
@@ -1202,6 +1216,14 @@ impl SharedImageWrites {
             run.op_seq = op_seq;
             run.start = run.start.min(pa);
             run.end = run.end.max(end);
+            let len = runs.len();
+            if idx + 1 < len {
+                if len - idx <= 8 {
+                    runs[idx..].rotate_left(1);
+                } else {
+                    runs.swap(idx, len - 1);
+                }
+            }
             if pa_pg_start >= old_pg_start && pa_pg_end <= old_pg_end {
                 last_atomic.store(op_seq, Ordering::Release);
                 return;

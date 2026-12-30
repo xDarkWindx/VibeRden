@@ -423,6 +423,7 @@ impl CachedBindlessHeapState {
                     self.followed_clean_keys.push(surface.key.clone());
                 } else {
                     overflow_keys = true;
+                    break;
                 }
             }
         }

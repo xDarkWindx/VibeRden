@@ -1816,6 +1816,9 @@ impl CachedBindlessHeapState {
 
     /// Whether any texture put together from surfaces reads `ranges`.
     pub(super) fn is_under_a_chain(&self, ranges: &[(u64, u64)]) -> bool {
+        if self.mip_chain_slots.is_empty() {
+            return false;
+        }
         let mut under = false;
         for &range in ranges {
             each_interval_over(&self.crop_mip_intervals, range, |interval| {

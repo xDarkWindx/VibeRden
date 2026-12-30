@@ -661,17 +661,29 @@ pub(crate) fn build_draw_indexed_snapshot_into(
 /// allocations with `state` to avoid building and moving a full [`Maxwell3dDrawSnapshot`] on stack.
 pub(crate) fn update_draw_arrays_snapshot_in_place(
     dst: &mut Maxwell3dDrawSnapshot,
+    prev_gens: super::DrawStateGens,
+    new_gens: super::DrawStateGens,
     first_vertex: u32,
     vertex_count: u32,
     state: &mut Maxwell3dDrawState,
 ) -> Result<(), GpuExecError> {
-    update_draw_snapshot_common_in_place(dst, state, None, first_vertex, vertex_count)
+    update_draw_snapshot_common_in_place(
+        dst,
+        prev_gens,
+        new_gens,
+        state,
+        None,
+        first_vertex,
+        vertex_count,
+    )
 }
 
 /// Updates `dst` in place for a `DrawIndexed` invocation, swapping reusable heap allocations with
 /// `state` to avoid building and moving a full [`Maxwell3dDrawSnapshot`] on stack.
 pub(crate) fn update_draw_indexed_snapshot_in_place(
     dst: &mut Maxwell3dDrawSnapshot,
+    prev_gens: super::DrawStateGens,
+    new_gens: super::DrawStateGens,
     first_index: u32,
     index_count: u32,
     index_format_bytes: u8,
@@ -687,11 +699,13 @@ pub(crate) fn update_draw_indexed_snapshot_in_place(
         count: index_count,
         range: index_buffer,
     };
-    update_draw_snapshot_common_in_place(dst, state, Some(ib), 0, 0)
+    update_draw_snapshot_common_in_place(dst, prev_gens, new_gens, state, Some(ib), 0, 0)
 }
 
 fn update_draw_snapshot_common_in_place(
     dst: &mut Maxwell3dDrawSnapshot,
+    prev_gens: super::DrawStateGens,
+    new_gens: super::DrawStateGens,
     state: &mut Maxwell3dDrawState,
     index_buffer: Option<Maxwell3dIndexBufferSnapshot>,
     vertex_first: u32,
@@ -774,15 +788,21 @@ fn update_draw_snapshot_common_in_place(
         }
     };
     dst.alpha_test = state.alpha_test;
-    dst.blend_state = state.blend_state;
-    dst.blend_states = state.blend_states;
-    dst.blend_color_bits = state.blend_color_bits;
+    if prev_gens.blend_state_gen != new_gens.blend_state_gen || new_gens.blend_state_gen == 0 {
+        dst.blend_state = state.blend_state;
+        dst.blend_states = state.blend_states;
+        dst.blend_color_bits = state.blend_color_bits;
+        dst.color_mask_common = state.color_mask_common;
+    }
     dst.vertex_program = vertex_program;
     dst.tcs_program = tcs_program;
     dst.tes_program = eval_program;
     dst.gs_program = gs_program;
     dst.fragment_program = fragment_program;
-    dst.const_buffers = state.const_buffers;
+    if prev_gens.const_buffers_gen != new_gens.const_buffers_gen || new_gens.const_buffers_gen == 0
+    {
+        dst.const_buffers = state.const_buffers;
+    }
     dst.tic_pool = state.tic_pool;
     dst.tsc_pool = state.tsc_pool;
     std::mem::swap(&mut dst.vertex_streams, &mut state.vertex_streams);
@@ -800,7 +820,6 @@ fn update_draw_snapshot_common_in_place(
     dst.cull_face = state.cull_face;
     dst.stencil_enable = state.stencil_enable && state.zeta.is_some();
     dst.stencil_state = state.stencil_state;
-    dst.color_mask_common = state.color_mask_common;
     dst.bindless_texture_cb_slot = state.bindless_texture_cb_slot;
     dst.sampler_binding = state.sampler_binding;
     dst.window_origin = state.window_origin;

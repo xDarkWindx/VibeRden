@@ -32,22 +32,25 @@ const fn page_bucket(pg: u64) -> usize {
 }
 
 #[inline]
-fn set_bucket_bit(atomics: &[AtomicU64; BUCKET_WORDS], bucket: usize, set: bool) {
-    let word = bucket >> 6;
-    let bit = 1_u64 << (bucket & 63);
-    if let Some(w) = atomics.get(word) {
-        if set {
-            w.fetch_or(bit, Ordering::Release);
-        } else {
-            w.fetch_and(!bit, Ordering::Release);
+fn flush_dirty_bucket_words(
+    atomics: &[AtomicU64; BUCKET_WORDS],
+    bits: &[u64; BUCKET_WORDS],
+    mut dirty_mask: u64,
+) {
+    while dirty_mask != 0 {
+        let word = dirty_mask.trailing_zeros() as usize;
+        if let (Some(dst), Some(&val)) = (atomics.get(word), bits.get(word)) {
+            dst.store(val, Ordering::Release);
         }
+        dirty_mask &= dirty_mask - 1;
     }
 }
 
 #[inline]
-fn add_entry_buckets(
+fn add_entry_buckets_deferred(
     counts: &mut [u32; BUCKET_COUNT],
-    atomics: &[AtomicU64; BUCKET_WORDS],
+    bits: &mut [u64; BUCKET_WORDS],
+    dirty_mask: &mut u64,
     wide_entries: &mut usize,
     has_wide: &AtomicBool,
     pa: u64,
@@ -59,8 +62,11 @@ fn add_entry_buckets(
     let p0 = pa >> 12;
     let p1 = pa.saturating_add(len as u64).saturating_sub(1) >> 12;
     if p1.saturating_sub(p0).saturating_add(1) > MAX_BUCKET_PAGES_PER_ENTRY {
+        let was_zero = *wide_entries == 0;
         *wide_entries = wide_entries.saturating_add(1);
-        has_wide.store(true, Ordering::Release);
+        if was_zero {
+            has_wide.store(true, Ordering::Release);
+        }
         return;
     }
     let mut pg = p0;
@@ -68,7 +74,12 @@ fn add_entry_buckets(
         let b = page_bucket(pg);
         if let Some(cnt) = counts.get_mut(b) {
             if *cnt == 0 {
-                set_bucket_bit(atomics, b, true);
+                let word = b >> 6;
+                let bit = 1_u64 << (b & 63);
+                if let Some(w) = bits.get_mut(word) {
+                    *w |= bit;
+                    *dirty_mask |= 1_u64 << word;
+                }
             }
             *cnt = cnt.saturating_add(1);
         }
@@ -77,9 +88,10 @@ fn add_entry_buckets(
 }
 
 #[inline]
-fn remove_entry_buckets(
+fn remove_entry_buckets_deferred(
     counts: &mut [u32; BUCKET_COUNT],
-    atomics: &[AtomicU64; BUCKET_WORDS],
+    bits: &mut [u64; BUCKET_WORDS],
+    dirty_mask: &mut u64,
     wide_entries: &mut usize,
     has_wide: &AtomicBool,
     pa: u64,
@@ -103,7 +115,12 @@ fn remove_entry_buckets(
         if let Some(cnt) = counts.get_mut(b) {
             *cnt = cnt.saturating_sub(1);
             if *cnt == 0 {
-                set_bucket_bit(atomics, b, false);
+                let word = b >> 6;
+                let bit = 1_u64 << (b & 63);
+                if let Some(w) = bits.get_mut(word) {
+                    *w &= !bit;
+                    *dirty_mask |= 1_u64 << word;
+                }
             }
         }
         pg = pg.saturating_add(1);
@@ -125,6 +142,7 @@ struct UndoJournalInner {
     arena_head: usize,
     live_bytes: usize,
     bucket_counts: Box<[u32; BUCKET_COUNT]>,
+    bucket_bits: Box<[u64; BUCKET_WORDS]>,
     wide_entries: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -254,6 +272,7 @@ impl UndoJournal {
                 arena_head: 0,
                 live_bytes: 0,
                 bucket_counts: Box::new([0_u32; BUCKET_COUNT]),
+                bucket_bits: Box::new([0_u64; BUCKET_WORDS]),
                 wide_entries: 0,
                 max_entries,
                 max_bytes,
@@ -595,10 +614,12 @@ impl UndoJournal {
         };
         let _ = waited_once;
         Self::maybe_compact(&mut guard);
+        let was_empty = guard.entries.is_empty();
         let base_off = guard.arena.len();
         guard
             .arena
             .extend_from_slice(scratch.bytes.get(..needed_bytes).unwrap_or(&[]));
+        let mut dirty_words = 0_u64;
         for &(pa, len, rel) in &scratch.meta {
             let entry = UndoEntry {
                 op_seq,
@@ -610,24 +631,31 @@ impl UndoJournal {
             guard.live_bytes = guard.live_bytes.saturating_add(len);
             let UndoJournalInner {
                 bucket_counts,
+                bucket_bits,
                 wide_entries,
                 ..
             } = &mut *guard;
-            add_entry_buckets(
+            add_entry_buckets_deferred(
                 bucket_counts,
-                &self.active_buckets,
+                bucket_bits,
+                &mut dirty_words,
                 wide_entries,
                 &self.has_wide,
                 pa,
                 len,
             );
         }
+        if dirty_words != 0 {
+            flush_dirty_bucket_words(&self.active_buckets, &guard.bucket_bits, dirty_words);
+        }
         self.live_bytes_atomic
             .store(guard.live_bytes, Ordering::Release);
-        self.front_op_seq.store(
-            guard.entries.front().map_or(u64::MAX, |e| e.op_seq),
-            Ordering::Release,
-        );
+        if was_empty {
+            self.front_op_seq.store(
+                guard.entries.front().map_or(u64::MAX, |e| e.op_seq),
+                Ordering::Release,
+            );
+        }
         self.active_count
             .store(guard.entries.len(), Ordering::Release);
         self.records_pushed
@@ -816,6 +844,7 @@ impl UndoJournal {
         }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut popped = 0_usize;
+        let mut dirty_words = 0_u64;
         while let Some(front) = guard.entries.front().copied() {
             if front.op_seq <= images_seq {
                 let _ = guard.entries.pop_front();
@@ -823,12 +852,14 @@ impl UndoJournal {
                 guard.arena_head = front.arena_off.saturating_add(front.len);
                 let UndoJournalInner {
                     bucket_counts,
+                    bucket_bits,
                     wide_entries,
                     ..
                 } = &mut *guard;
-                remove_entry_buckets(
+                remove_entry_buckets_deferred(
                     bucket_counts,
-                    &self.active_buckets,
+                    bucket_bits,
+                    &mut dirty_words,
                     wide_entries,
                     &self.has_wide,
                     front.pa,
@@ -841,6 +872,9 @@ impl UndoJournal {
         }
         if popped == 0 {
             return;
+        }
+        if dirty_words != 0 {
+            flush_dirty_bucket_words(&self.active_buckets, &guard.bucket_bits, dirty_words);
         }
         self.live_bytes_atomic
             .store(guard.live_bytes, Ordering::Release);

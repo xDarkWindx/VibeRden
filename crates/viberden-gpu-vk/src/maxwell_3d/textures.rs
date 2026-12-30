@@ -533,22 +533,40 @@ impl Maxwell3dVkSession {
         // previous frame's dynamic texture before the new draw rebinds the slot): move the image
         // into `retired` (alive until GPU fence completion), clear stale `bound_textures` entries,
         // and invalidate cached descriptor sets referencing retired views.
-        let mut retired_images: FxHashSet<vk::Image> =
-            FxHashSet::with_capacity_and_hasher(keys.len(), Default::default());
+        let retired_start = retired.len();
+        let mut small_images = [vk::Image::null(); 4];
+        let mut small_len = 0usize;
+        let mut large_images: Option<FxHashSet<vk::Image>> = None;
         for key in keys {
             if let Some(removed) = self.resident_textures.remove(key) {
                 self.resident_texture_bytes = self
                     .resident_texture_bytes
                     .saturating_sub(removed.image.byte_size);
                 self.resident_texture_evict_gen = self.resident_texture_evict_gen.wrapping_add(1);
-                retired_images.insert(removed.image.image);
+                let img = removed.image.image;
+                if let Some(ref mut set) = large_images {
+                    set.insert(img);
+                } else if small_len < small_images.len() {
+                    small_images[small_len] = img;
+                    small_len += 1;
+                } else {
+                    let mut set = FxHashSet::with_capacity_and_hasher(
+                        keys.len().max(8),
+                        Default::default(),
+                    );
+                    for &s in &small_images {
+                        set.insert(s);
+                    }
+                    set.insert(img);
+                    large_images = Some(set);
+                }
                 retired.push(removed.image);
             }
         }
-        if !retired_images.is_empty() {
-            let retired_view_raws: Vec<u64> = retired
+        if retired.len() > retired_start {
+            let newly_retired = &retired[retired_start..];
+            let retired_view_raws: Vec<u64> = newly_retired
                 .iter()
-                .filter(|t| retired_images.contains(&t.image))
                 .flat_map(|t| t.all_view_raws())
                 .collect();
             if !self.persistent_desc_cache.is_empty() {
@@ -558,8 +576,12 @@ impl Maxwell3dVkSession {
                 super::descriptors::record_pers_inv_tex(n);
             }
             let prev_bound_len = self.bound_textures.len();
-            self.bound_textures
-                .retain(|_, b| !retired_images.contains(&b.image));
+            if let Some(ref set) = large_images {
+                self.bound_textures.retain(|_, b| !set.contains(&b.image));
+            } else {
+                let slice = &small_images[..small_len];
+                self.bound_textures.retain(|_, b| !slice.contains(&b.image));
+            }
             if self.bound_textures.len() != prev_bound_len {
                 self.desc_set_cache
                     .invalidate_handles(retired_view_raws.iter().copied());

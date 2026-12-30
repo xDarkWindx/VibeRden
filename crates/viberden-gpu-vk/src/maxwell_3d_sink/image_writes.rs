@@ -1150,6 +1150,56 @@ impl SharedImageWrites {
         let page_end = |e: u64| e.checked_add(0xFFF).map_or(u64::MAX, |v| v & !0xFFF_u64);
         let pa_pg_start = page_start(pa);
         let pa_pg_end = page_end(end);
+        // O(1) fast path when the image stage has already retired every earlier report run:
+        // drop all stale runs in place and publish only the new run's page metadata so we never
+        // scan up to 64 dead runs or let retired report pages pollute the bloom/exact filter.
+        if last_atomic.load(Ordering::Relaxed) <= images_seq {
+            runs.clear();
+            runs.push(ReportRun {
+                op_seq,
+                start: pa,
+                end,
+            });
+            *prune_at = 32;
+            let new_bloom = Self::report_page_mask(pa, end);
+            let mut new_exact_count = 0_usize;
+            let mut new_exact = [0_u64; REPORT_EXACT_PAGES];
+            Self::add_exact_report_pages(&mut new_exact, &mut new_exact_count, pa, end);
+            let exact_changed = new_exact_count != meta.exact_count
+                || new_exact[..new_exact_count.min(REPORT_EXACT_PAGES)]
+                    != meta.exact_pages[..meta.exact_count.min(REPORT_EXACT_PAGES)];
+            if pa_pg_start != meta.min_pa
+                || pa_pg_end != meta.max_pa
+                || new_bloom != meta.bloom
+                || exact_changed
+            {
+                meta.min_pa = pa_pg_start;
+                meta.max_pa = pa_pg_end;
+                meta.bloom = new_bloom;
+                meta.exact_count = new_exact_count;
+                meta.exact_pages = new_exact;
+                let s = bbox_seq.load(Ordering::Relaxed);
+                bbox_seq.store(s.wrapping_add(1), Ordering::Release);
+                std::sync::atomic::fence(Ordering::Release);
+                min_pa_atomic.store(pa_pg_start, Ordering::Relaxed);
+                max_pa_atomic.store(pa_pg_end, Ordering::Relaxed);
+                page_bloom[0].store(new_bloom[0], Ordering::Relaxed);
+                page_bloom[1].store(new_bloom[1], Ordering::Relaxed);
+                page_bloom[2].store(new_bloom[2], Ordering::Relaxed);
+                page_bloom[3].store(new_bloom[3], Ordering::Relaxed);
+                exact_count_atomic.store(new_exact_count as u64, Ordering::Relaxed);
+                for (dst, &val) in exact_pages_atomic
+                    .iter()
+                    .zip(new_exact.iter())
+                    .take(new_exact_count.min(REPORT_EXACT_PAGES))
+                {
+                    dst.store(val, Ordering::Relaxed);
+                }
+                bbox_seq.store(s.wrapping_add(2), Ordering::Release);
+            }
+            last_atomic.store(op_seq, Ordering::Release);
+            return;
+        }
         let end_gap = end.saturating_add(REPORT_GAP);
         // Fast path: check `runs.last_mut()` FIRST for both exact containment and adjacent
         // extension. Sequential monotonic reports almost always hit the newest run, avoiding a

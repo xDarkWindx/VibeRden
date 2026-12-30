@@ -1033,6 +1033,17 @@ impl Maxwell3dVkSession {
         copies.any(|early| !early.refused)
     }
 
+    /// Returns the lowest timeline fence among active eager SSBO readbacks, if any.
+    #[must_use]
+    pub(crate) fn min_pending_eager_readback_fence(&self) -> Option<u64> {
+        self.resident_ssbos
+            .eager_readbacks
+            .values()
+            .filter(|early| !early.refused)
+            .map(|early| early.fence)
+            .min()
+    }
+
     /// Completed eager SSBO readback prepared for batched landing into `HostMemory`.
     pub(crate) fn collect_completed_eager_ssbo_readbacks(
         &mut self,
@@ -1040,14 +1051,23 @@ impl Maxwell3dVkSession {
         if !self.has_pending_eager_readbacks() {
             return Ok(Vec::new());
         }
-        let completed = {
-            let Some(ctx) = self.context.as_ref() else {
-                return Ok(Vec::new());
-            };
-            let (h, dev) = dev_handles(ctx)?;
-            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
-            unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0)
-        };
+        let completed = self.query_completed_timeline().unwrap_or(0);
+        self.collect_completed_eager_ssbo_readbacks_at(completed)
+    }
+
+    /// Completed eager SSBO readbacks at an already-queried `completed` timeline counter.
+    pub(crate) fn collect_completed_eager_ssbo_readbacks_at(
+        &mut self,
+        completed: u64,
+    ) -> Res<Vec<PreparedEarlySsboCopy>> {
+        if !self
+            .resident_ssbos
+            .eager_readbacks
+            .values()
+            .any(|eager| eager.fence <= completed && !eager.refused)
+        {
+            return Ok(Vec::new());
+        }
         let ready_cids: Vec<u64> = self
             .resident_ssbos
             .eager_readbacks

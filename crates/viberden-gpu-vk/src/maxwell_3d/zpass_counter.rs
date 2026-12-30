@@ -1784,26 +1784,44 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
-    /// Settles completed timeline fences and returns all known report pages ready to land.
-    pub(crate) fn collect_known_reports(&mut self) -> Res<Vec<(u64, u64, Vec<ReportRun>)>> {
-        let min_fence = self
-            .zpass
+    pub(crate) const fn has_zpass_news(&self) -> bool {
+        self.zpass.ledger.has_news
+    }
+
+    pub(crate) fn min_pending_zpass_fence(&self) -> Option<u64> {
+        self.zpass
             .ledger
             .submitted
             .front()
             .map(|&(f, _)| f)
             .into_iter()
             .chain(self.zpass.pinned_submitted.front().map(|&(f, _)| f))
-            .min();
-        if let Some(fence) = min_fence {
+            .min()
+    }
+
+    /// Settles completed timeline fences and returns all known report pages ready to land.
+    pub(crate) fn collect_known_reports(&mut self) -> Res<Vec<(u64, u64, Vec<ReportRun>)>> {
+        let completed = if self.min_pending_zpass_fence().is_some() {
+            self.query_completed_timeline()?
+        } else {
+            self.last_completed_timeline()
+        };
+        self.collect_known_reports_at(completed)
+    }
+
+    /// Settles completed timeline fences using an already-queried `completed` counter and returns
+    /// all known report pages ready to land.
+    pub(crate) fn collect_known_reports_at(
+        &mut self,
+        completed: u64,
+    ) -> Res<Vec<(u64, u64, Vec<ReportRun>)>> {
+        if self
+            .min_pending_zpass_fence()
+            .is_some_and(|fence| fence <= completed)
+        {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (h, dev) = dev_handles(ctx)?;
-            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
-            let completed = unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
-                .map_err(|e| vk_err("vkGetSemaphoreCounterValue", e))?;
-            if fence <= completed {
-                self.zpass.settle(dev, completed)?;
-            }
+            let (_, dev) = dev_handles(ctx)?;
+            self.zpass.settle(dev, completed)?;
         }
         Ok(self.zpass.ledger.collect_known_pages())
     }
@@ -1828,7 +1846,9 @@ impl Maxwell3dVkSession {
                 .map_err(|e| vk_err("vkWaitSemaphores", e))?;
             Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
         }
-        self.zpass.settle(dev, completed.max(fence))
+        let settled = completed.max(fence);
+        self.last_completed_timeline = self.last_completed_timeline.max(settled);
+        self.zpass.settle(dev, settled)
     }
 
     /// Takes the report bytes of these pages (all of them without `ids`), waiting for the draws they

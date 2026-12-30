@@ -2885,31 +2885,66 @@ impl WorkerState {
     )]
     fn land_ready_early_copies_batched(&mut self) {
         self.ack_applied_overlay_patches();
-        let want_ssbos = self.has_unlanded_eager_ssbos();
-        let want_reports = self.has_early_ssbo_lander.load(Ordering::Relaxed)
-            && self
-                .session
-                .as_ref()
-                .is_some_and(Maxwell3dVkSession::has_zpass_work_to_land);
-        if !want_ssbos && !want_reports {
+        if !self.has_early_ssbo_lander.load(Ordering::Relaxed) {
             return;
         }
-        let cb = self
-            .early_ssbo_lander
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let Some(cb) = cb else {
-            return;
+        let (want_ssbos, want_reports, has_news, min_fence) = {
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            let ssbo_fence = if self.eager_land_armed {
+                session.min_pending_eager_readback_fence()
+            } else {
+                None
+            };
+            let has_news = session.has_zpass_news();
+            let zpass_fence = session.min_pending_zpass_fence();
+            let want_ssbos = ssbo_fence.is_some();
+            let want_reports = has_news || zpass_fence.is_some();
+            if !want_ssbos && !want_reports {
+                if self.eager_land_armed {
+                    self.eager_land_armed = false;
+                }
+                return;
+            }
+            let min_fence = match (ssbo_fence, zpass_fence) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            (want_ssbos, want_reports, has_news, min_fence)
         };
-        let dirty_ssbos = Arc::clone(&self.dirty_ssbos);
-        let perf = Arc::clone(&self.perf);
+
+        let completed = if min_fence.is_some() {
+            self.last_early_land_poll = Some(Instant::now());
+            match self
+                .session
+                .as_mut()
+                .map(Maxwell3dVkSession::query_completed_timeline)
+            {
+                Some(Ok(v)) => v,
+                Some(Err(err)) => {
+                    self.note_async_error(Err(err));
+                    self.session
+                        .as_ref()
+                        .map_or(0, Maxwell3dVkSession::last_completed_timeline)
+                }
+                None => return,
+            }
+        } else {
+            self.session
+                .as_ref()
+                .map_or(0, Maxwell3dVkSession::last_completed_timeline)
+        };
+
+        if min_fence.is_none_or(|f| f > completed) && !has_news {
+            return;
+        }
 
         let ready_ssbos = if want_ssbos {
             match self
                 .session
                 .as_mut()
-                .map(Maxwell3dVkSession::collect_completed_eager_ssbo_readbacks)
+                .map(|s| s.collect_completed_eager_ssbo_readbacks_at(completed))
             {
                 Some(Ok(v)) => v,
                 Some(Err(err)) => {
@@ -2925,7 +2960,7 @@ impl WorkerState {
             match self
                 .session
                 .as_mut()
-                .map(Maxwell3dVkSession::collect_known_reports)
+                .map(|s| s.collect_known_reports_at(completed))
             {
                 Some(Ok(v)) => v,
                 Some(Err(err)) => {
@@ -2937,6 +2972,26 @@ impl WorkerState {
         } else {
             Vec::new()
         };
+
+        if ready_ssbos.is_empty() && ready_reports.is_empty() {
+            if let Some(session) = self.session.as_ref()
+                && !session.has_pending_eager_readbacks()
+            {
+                self.eager_land_armed = false;
+            }
+            return;
+        }
+
+        let cb = self
+            .early_ssbo_lander
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(cb) = cb else {
+            return;
+        };
+        let dirty_ssbos = Arc::clone(&self.dirty_ssbos);
+        let perf = Arc::clone(&self.perf);
 
         #[expect(
             clippy::items_after_statements,
@@ -3241,6 +3296,7 @@ impl WorkerState {
     }
 
     fn flush_idle_before_sleep(&mut self) {
+        const MIN_IDLE_POLL: Duration = Duration::from_micros(250);
         flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);
         flush_recycled_compute_reqs(
             &self.compute_req_pool,
@@ -3260,7 +3316,23 @@ impl WorkerState {
             }
             self.sync_resident_batch_flushes();
         }
-        self.finish_copies();
+        let poll_early_now = self
+            .last_early_land_poll
+            .is_none_or(|at| at.elapsed() >= MIN_IDLE_POLL)
+            || self.session.as_ref().is_some_and(|s| {
+                let last = s.last_completed_timeline();
+                s.has_zpass_news()
+                    || (self.eager_land_armed
+                        && s.min_pending_eager_readback_fence()
+                            .is_some_and(|f| f <= last))
+                    || s.min_pending_zpass_fence().is_some_and(|f| f <= last)
+            });
+        if poll_early_now {
+            self.land_ready_early_copies_batched();
+        } else {
+            self.ack_applied_overlay_patches();
+        }
+        self.finish_cpu_copies();
         self.save_new_pipelines();
     }
 

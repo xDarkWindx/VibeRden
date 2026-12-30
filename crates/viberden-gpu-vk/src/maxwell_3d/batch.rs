@@ -330,6 +330,7 @@ impl Maxwell3dVkSession {
             Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
             completed = front.fence.get();
         }
+        self.last_completed_timeline = self.last_completed_timeline.max(completed);
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(completed);
         }
@@ -547,6 +548,7 @@ impl Maxwell3dVkSession {
         wait_timeline_semaphore_raw(dev, h.timeline_semaphore, target_fence)
             .map_err(|e| vk_err("vkWaitSemaphores", e))?;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
+        self.last_completed_timeline = self.last_completed_timeline.max(target_fence.get());
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(u64::MAX);
         }
@@ -597,6 +599,25 @@ impl Maxwell3dVkSession {
             let submit = self.perf.vk_submits.load(Ordering::Relaxed);
             self.gpu_profiler.label(submit, span, label);
         }
+    }
+
+    /// Returns the highest timeline semaphore value observed as completed so far.
+    #[must_use]
+    pub(crate) const fn last_completed_timeline(&self) -> u64 {
+        self.last_completed_timeline
+    }
+
+    /// Queries the Vulkan timeline semaphore counter once and updates `last_completed_timeline`.
+    pub(crate) fn query_completed_timeline(&mut self) -> Res<u64> {
+        let Some(ctx) = self.context.as_ref() else {
+            return Ok(self.last_completed_timeline);
+        };
+        let (h, dev) = dev_handles(ctx)?;
+        // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+        let completed = unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
+            .map_err(|e| vk_err("vkGetSemaphoreCounterValue", e))?;
+        self.last_completed_timeline = self.last_completed_timeline.max(completed);
+        Ok(self.last_completed_timeline)
     }
 
     /// Returns the number of operations recorded into the currently open command-buffer batch.

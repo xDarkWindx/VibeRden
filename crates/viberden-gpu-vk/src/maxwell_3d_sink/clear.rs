@@ -1088,7 +1088,11 @@ impl ImageStage {
             bus,
         )?;
         Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_MARK_NS, t_mw);
-        if !force_flush && color_already_dirty && zeta_already_dirty {
+        if !force_flush
+            && color_already_dirty
+            && zeta_already_dirty
+            && superseded_image_ids.is_empty()
+        {
             CLEAR_DIAG_ALREADY_DIRTY.fetch_add(1, Ordering::Relaxed);
             self.check_async_error()?;
             self.send_async_worker_msg(WorkerMsg::ResidentClearAsync {

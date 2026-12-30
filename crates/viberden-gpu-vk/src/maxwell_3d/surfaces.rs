@@ -270,6 +270,15 @@ impl Maxwell3dVkSession {
     ) -> Res<Option<ImageHandle>> {
         let existing_h = self.resident_surfaces.find(key, handle);
         if let Some(h) = existing_h {
+            if discard_covered_dirty {
+                let covered = self.resident_surfaces.remove_covered_dirty_overlapping(key);
+                if !covered.is_empty() {
+                    self.perf
+                        .wk_overlap_evicts
+                        .fetch_add(covered.len() as u64, Ordering::Relaxed);
+                    self.retire_resident_surfaces(covered)?;
+                }
+            }
             if !self.deferred_rests.is_empty()
                 && self
                     .resident_surfaces
@@ -452,6 +461,15 @@ impl Maxwell3dVkSession {
     ) -> Res<Option<ImageHandle>> {
         let existing_h = self.resident_surfaces.find(key, handle);
         if let Some(h) = existing_h {
+            if discard_covered_dirty {
+                let covered = self.resident_surfaces.remove_covered_dirty_overlapping(key);
+                if !covered.is_empty() {
+                    self.perf
+                        .wk_overlap_evicts
+                        .fetch_add(covered.len() as u64, Ordering::Relaxed);
+                    self.retire_resident_surfaces(covered)?;
+                }
+            }
             if !self.deferred_rests.is_empty()
                 && self
                     .resident_surfaces
@@ -610,9 +628,14 @@ impl Maxwell3dVkSession {
             if let Some(d) = z.clear_depth {
                 let _ = validate_clear_depth(d)?;
             }
+            let guest_has_stencil = z
+                .key
+                .zeta_guest_format
+                .and_then(MaxwellZetaFormat::from_raw)
+                .is_none_or(MaxwellZetaFormat::has_stencil);
             let full_zeta_clear = z.clear_rect.is_none()
                 && z.clear_depth.is_some()
-                && (z.key.zeta_guest_format == Some(0x0A) || z.clear_stencil.is_some());
+                && (!guest_has_stencil || z.clear_stencil.is_some());
             self.ensure_resident_zeta_entry_with_id(
                 None,
                 &z.key,

@@ -2520,6 +2520,7 @@ pub(crate) struct ComputeSharedSsboGroup {
 }
 
 #[derive(Debug, PartialEq)]
+#[derive(Default)]
 pub(crate) struct FetchedComputeSsbos {
     pub(crate) ssbos: Vec<(u32, SsboBytes, bool)>,
     pub(crate) shared_groups: Vec<ComputeSharedSsboGroup>,

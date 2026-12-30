@@ -83,7 +83,7 @@ pub(super) struct DataImageCaps {
 pub(super) struct ImageComputeOp {
     pub(super) op_seq: u64,
     pub(super) prepared: PreparedComputeData,
-    pub(super) snapshot: Box<KeplerComputeDispatchSnapshot>,
+    pub(super) snapshot: Option<Box<KeplerComputeDispatchSnapshot>>,
 }
 
 /// Reusable heap slot for [`ImageComputeOp`] + [`KeplerComputeDispatchSnapshot`] so resident
@@ -94,7 +94,7 @@ pub(super) struct ImageComputeSlot {
     recycled_snapshot: Option<Box<KeplerComputeDispatchSnapshot>>,
 }
 
-const MAX_RECYCLED_COMPUTE_SLOTS: usize = 64;
+const MAX_RECYCLED_COMPUTE_SLOTS: usize = 256;
 
 /// Opaque stream-ordered operation sent from [`SplitDataStage`] (`viberden-gpu-back`) to
 /// [`SplitImageStage`] (`viberden-gpu-image`).
@@ -1339,8 +1339,8 @@ impl SplitDataStage {
                     );
                 }
                 // Check if any graphics shader binds a writable storage image.
-                let has_writable_si = match &op.inputs {
-                    ResidentDrawInputs::Owned(owned) => {
+                let has_writable_si = match op.inputs.as_ref() {
+                    Some(ResidentDrawInputs::Owned(owned)) => {
                         let (_, vs_tr, _, _) = &owned.vs;
                         let (_, fs_tr, _, _) = &owned.fs;
                         let opt_stages = &owned.opt_stages;
@@ -1356,7 +1356,7 @@ impl SplitDataStage {
                                 })
                             })
                     }
-                    ResidentDrawInputs::Cached { payload, .. } => {
+                    Some(ResidentDrawInputs::Cached { payload, .. }) => {
                         payload
                             .vs_tr
                             .resources
@@ -1370,12 +1370,13 @@ impl SplitDataStage {
                                 .iter()
                                 .any(|si| si.writable)
                     }
+                    None => false,
                 };
                 if has_writable_si {
                     let mut si_phys = std::mem::take(&mut self.scratch_img_write_ranges);
                     si_phys.clear();
-                    let resolved = match &op.inputs {
-                        ResidentDrawInputs::Owned(owned) => {
+                    let resolved = match op.inputs.as_ref() {
+                        Some(ResidentDrawInputs::Owned(owned)) => {
                             super::storage_images::resolve_graphics_written_storage_images_phys(
                                 &owned.vs.1.resources.storage_images,
                                 &owned.fs.1.resources.storage_images,
@@ -1387,7 +1388,7 @@ impl SplitDataStage {
                                 &mut si_phys,
                             )
                         }
-                        ResidentDrawInputs::Cached { payload, .. } => {
+                        Some(ResidentDrawInputs::Cached { payload, .. }) => {
                             super::storage_images::resolve_graphics_written_storage_images_phys(
                                 &payload.vs_tr.resources.storage_images,
                                 &payload.fs_tr.resources.storage_images,
@@ -1399,6 +1400,7 @@ impl SplitDataStage {
                                 &mut si_phys,
                             )
                         }
+                        None => true,
                     };
                     if resolved {
                         if !si_phys.is_empty() {
@@ -1712,11 +1714,8 @@ impl SplitDataStage {
         let op_seq = prepared.op_seq;
         if prepared
             .shader
-            .3
-            .resources
-            .storage_images
-            .iter()
-            .any(|si| si.writable)
+            .as_ref()
+            .is_some_and(|sh| sh.3.resources.storage_images.iter().any(|si| si.writable))
         {
             self.note_written_images(&prepared, snapshot, bus);
         }
@@ -1735,7 +1734,7 @@ impl SplitDataStage {
         slot.op = Some(ImageComputeOp {
             op_seq,
             prepared,
-            snapshot: snap_box,
+            snapshot: Some(snap_box),
         });
         Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
         Ok(ImageOp(ImageOpInner::ResidentCompute(slot)))
@@ -1749,9 +1748,12 @@ impl SplitDataStage {
         snapshot: &KeplerComputeDispatchSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) {
+        let Some(ref shader) = prepared.shader else {
+            return;
+        };
         let op_seq = prepared.op_seq;
         let written = written_images(
-            &prepared.shader.3.resources.storage_images,
+            &shader.3.resources.storage_images,
             &prepared.in_buffers,
             &prepared.cbufs,
             snapshot,
@@ -2426,7 +2428,7 @@ impl SplitImageStage {
         let t_img_ph = self.image.perf.start_timer();
         let res = match op.0 {
             ImageOpInner::ResidentDraw(mut slot) => {
-                let Some(draw) = slot.0.take() else {
+                let Some(draw) = slot.0.as_mut() else {
                     Vk3dPerfAtomics::add_ns_opt(&self.image.perf.image_phase_ns, t_img_ph);
                     return Ok(());
                 };
@@ -2434,29 +2436,8 @@ impl SplitImageStage {
                 // It may have been taken back meanwhile, or the worker may be a new one.
                 self.image.send_zpass_selection(self.selected_zpass)?;
                 let mut recycled = RecycledDrawScratch::default();
-                let res = self.image.resident_draw(
-                    &draw.cmd,
-                    &draw.ctx,
-                    draw.topology,
-                    draw.viewport,
-                    draw.scissor,
-                    draw.depth_state,
-                    draw.stencil_state,
-                    draw.inputs,
-                    draw.lower_left_frag_coord_height_bits,
-                    draw.fixed_point_size_bits,
-                    draw.invert_point_coord_y,
-                    draw.alpha_test,
-                    draw.cbufs,
-                    draw.fetched_ssbos,
-                    draw.geom,
-                    draw.ext_si_formats,
-                    draw.xfb_config,
-                    &draw.xfb_targets,
-                    draw.cond_seq,
-                    &mut recycled,
-                    bus,
-                );
+                let res = self.image.resident_draw(draw, &mut recycled, bus);
+                slot.0 = None;
                 self.push_return_item(ImageReturnItem::DrawScratch {
                     scratch: recycled,
                     draw_slot: Some(slot),
@@ -2488,18 +2469,23 @@ impl SplitImageStage {
             }
             ImageOpInner::ResidentCompute(mut slot) => {
                 self.learn_compute_caps();
-                let Some(comp) = slot.op.take() else {
+                let Some(comp) = slot.op.as_mut() else {
+                    return Ok(());
+                };
+                let Some(snap) = comp.snapshot.take() else {
+                    slot.op = None;
                     return Ok(());
                 };
                 let mut recycled = RecycledComputeScratch::default();
                 let res = self.image.finish_resident_compute_images(
-                    comp.prepared,
-                    &comp.snapshot,
+                    &mut comp.prepared,
+                    &snap,
                     &mut self.compute_ctx,
                     &mut recycled,
                     bus,
                 );
-                slot.recycled_snapshot = Some(comp.snapshot);
+                slot.recycled_snapshot = Some(snap);
+                slot.op = None;
                 self.push_return_item(ImageReturnItem::ComputeScratch {
                     scratch: recycled,
                     compute_slot: Some(slot),

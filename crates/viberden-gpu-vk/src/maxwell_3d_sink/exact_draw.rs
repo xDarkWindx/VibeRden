@@ -118,7 +118,7 @@ pub(super) struct PreparedResidentDraw {
     pub(super) scissor: crate::maxwell_3d::Maxwell3dScissor,
     pub(super) depth_state: crate::maxwell_3d_state::DepthState,
     pub(super) stencil_state: crate::maxwell_3d_state::StencilState,
-    pub(super) inputs: ResidentDrawInputs,
+    pub(super) inputs: Option<ResidentDrawInputs>,
     pub(super) lower_left_frag_coord_height_bits: Option<u32>,
     pub(super) fixed_point_size_bits: Option<u32>,
     pub(super) invert_point_coord_y: bool,
@@ -950,33 +950,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let t_img_ph = self.image.perf.start_timer();
         let res = match outcome {
             PreparedDrawOutcome::Resident => {
-                let Some(op) = resident_slot else {
+                let Some(mut op) = resident_slot else {
                     return Err(GpuExecError::InvalidSurface("missing_prepared_resident_draw"));
                 };
                 let mut recycled = RecycledDrawScratch::default();
-                let res = self.image.resident_draw(
-                    &op.cmd,
-                    &op.ctx,
-                    op.topology,
-                    op.viewport,
-                    op.scissor,
-                    op.depth_state,
-                    op.stencil_state,
-                    op.inputs,
-                    op.lower_left_frag_coord_height_bits,
-                    op.fixed_point_size_bits,
-                    op.invert_point_coord_y,
-                    op.alpha_test,
-                    op.cbufs,
-                    op.fetched_ssbos,
-                    op.geom,
-                    op.ext_si_formats,
-                    op.xfb_config,
-                    &op.xfb_targets,
-                    op.cond_seq,
-                    &mut recycled,
-                    bus,
-                );
+                let res = self.image.resident_draw(&mut op, &mut recycled, bus);
                 self.data.recycle_draw_scratch(&mut recycled);
                 res
             }
@@ -1463,7 +1441,10 @@ impl super::data_stage::DataStage {
                             }
                         }
                     }
-                    self.perf.shader_tr_hits.fetch_add(2, Ordering::Relaxed);
+                    self.local_shader_tr_hits = self.local_shader_tr_hits.wrapping_add(2);
+                    if self.local_shader_tr_hits & 255 == 0 {
+                        self.perf.shader_tr_hits.fetch_add(256, Ordering::Relaxed);
+                    }
                     let t_cbuf = self.perf.start_timer();
                     self.ssbo_content_cache.sync_landed_ssbos(bus);
                     let mut cbufs = std::mem::take(&mut self.scratch_cbufs);
@@ -1622,12 +1603,12 @@ impl super::data_stage::DataStage {
                             scissor: scissor_c,
                             depth_state: depth_state_c,
                             stencil_state: stencil_state_c,
-                            inputs: ResidentDrawInputs::Cached {
+                            inputs: Some(ResidentDrawInputs::Cached {
                                 payload: payload_arc,
                                 blend_override,
                                 base_rasterizer_state: base_rs_c,
                                 depth_bias: depth_bias_c,
-                            },
+                            }),
                             lower_left_frag_coord_height_bits: ll_h_c,
                             fixed_point_size_bits: fp_c,
                             invert_point_coord_y: inv_pc_c,
@@ -2420,12 +2401,12 @@ impl super::data_stage::DataStage {
                         scissor: scissor_c,
                         depth_state: depth_state_c,
                         stencil_state: stencil_state_c,
-                        inputs: ResidentDrawInputs::Cached {
+                        inputs: Some(ResidentDrawInputs::Cached {
                             payload: payload_for_draw,
                             blend_override: None,
                             base_rasterizer_state: base_rs_c,
                             depth_bias: depth_bias_c,
-                        },
+                        }),
                         lower_left_frag_coord_height_bits: ll_h_c,
                         fixed_point_size_bits: fp_c,
                         invert_point_coord_y: inv_pc_c,
@@ -2543,7 +2524,7 @@ impl super::data_stage::DataStage {
                     scissor,
                     depth_state,
                     stencil_state,
-                    inputs: ResidentDrawInputs::Owned(Box::new(
+                    inputs: Some(ResidentDrawInputs::Owned(Box::new(
                         super::worker::OwnedResidentDrawInputs {
                             blend_states,
                             vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
@@ -2553,7 +2534,7 @@ impl super::data_stage::DataStage {
                             base_rasterizer_state,
                             depth_bias,
                         },
-                    )),
+                    ))),
                     lower_left_frag_coord_height_bits,
                     fixed_point_size_bits,
                     invert_point_coord_y,

@@ -777,63 +777,66 @@ pub(super) struct StageTexBankMemo {
 }
 
 impl ImageStage {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "resident draw path orchestrates RT/ZETA residency, RT-as-texture, feedback copy, and Verify oracle"
-    )]
     pub(super) fn resident_draw(
         &mut self,
-        cmd: &super::data_stage::PreparedDrawImageCmd,
-        ctx: &ValidatedDrawContext,
-        topology: Maxwell3dTopology,
-        viewport: Maxwell3dViewport,
-        scissor: Maxwell3dScissor,
-        depth_state: DepthState,
-        stencil_state: crate::StencilState,
-        inputs: ResidentDrawInputs,
-        lower_left_frag_coord_height_bits: Option<u32>,
-        fixed_point_size_bits: Option<u32>,
-        invert_point_coord_y: bool,
-        alpha_test: Option<viberden_shader::AlphaTestConfig>,
-        cbufs: Vec<(ShaderStage, u32, CbufData)>,
-        fetched_ssbos: FetchedDrawSsbos,
-        mut geom: super::data_stage::PreparedDrawGeometry,
-        ext_si_formats: bool,
-        xfb_config: Option<Arc<XfbConfig>>,
-        xfb_targets: &[CaptureTarget],
-        cond_seq: u64,
+        draw: &mut super::exact_draw::PreparedResidentDraw,
         recycled: &mut RecycledDrawScratch,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let op_seq = geom.op_seq;
+        let Some(inputs) = draw.inputs.take() else {
+            return Ok(());
+        };
+        let op_seq = draw.geom.op_seq;
         self.sync_device_local_bytes();
         let fallback_target = self.compute_dummy_target;
         let mut pending_buffer_updates = Some((
-            std::mem::take(&mut geom.ssbo_updates),
-            std::mem::take(&mut geom.early_copies),
+            std::mem::take(&mut draw.geom.ssbo_updates),
+            std::mem::take(&mut draw.geom.early_copies),
         ));
+        let geom = super::data_stage::PreparedDrawGeometry {
+            kind: std::mem::replace(
+                &mut draw.geom.kind,
+                super::worker::WorkerDrawKind::Arrays {
+                    first_vertex: 0,
+                    vertex_count: 0,
+                    indirect_slot: None,
+                },
+            ),
+            resident_ib: draw.geom.resident_ib,
+            cached_max_index: draw.geom.cached_max_index,
+            vertex_buffers: std::mem::take(&mut draw.geom.vertex_buffers),
+            resident_vbs: std::mem::take(&mut draw.geom.resident_vbs),
+            tex_handles: std::mem::take(&mut draw.geom.tex_handles),
+            op_seq,
+            work_seqs: draw.geom.work_seqs,
+            zero_draw: draw.geom.zero_draw,
+            ssbo_updates: Vec::new(),
+            early_copies: Vec::new(),
+            cbuf_ids: std::mem::take(&mut draw.geom.cbuf_ids),
+            resident_ubos: std::mem::take(&mut draw.geom.resident_ubos),
+        };
         let res = {
             let _op_guard = super::dirty_ssbo::ImageOpSeqGuard::enter(op_seq);
             self.resident_draw_inner(
-                cmd,
-                ctx,
-                topology,
-                viewport,
-                scissor,
-                depth_state,
-                stencil_state,
+                &draw.cmd,
+                &draw.ctx,
+                draw.topology,
+                draw.viewport,
+                draw.scissor,
+                draw.depth_state,
+                draw.stencil_state,
                 inputs,
-                lower_left_frag_coord_height_bits,
-                fixed_point_size_bits,
-                invert_point_coord_y,
-                alpha_test,
-                cbufs,
-                fetched_ssbos,
+                draw.lower_left_frag_coord_height_bits,
+                draw.fixed_point_size_bits,
+                draw.invert_point_coord_y,
+                draw.alpha_test,
+                std::mem::take(&mut draw.cbufs),
+                std::mem::take(&mut draw.fetched_ssbos),
                 geom,
-                ext_si_formats,
-                xfb_config,
-                xfb_targets,
-                cond_seq,
+                draw.ext_si_formats,
+                draw.xfb_config.take(),
+                &draw.xfb_targets,
+                draw.cond_seq,
                 &mut pending_buffer_updates,
                 recycled,
                 bus,

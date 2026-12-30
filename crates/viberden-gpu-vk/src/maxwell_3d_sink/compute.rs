@@ -279,14 +279,14 @@ impl VkMaxwell3dSink {
         };
         compute_sink.sync_caps_from_3d(self.data.translate_config.device_caps, synced_cl);
         let t_data_ph = self.data.perf.start_timer();
-        let prepared = self
+        let mut prepared = self
             .data
             .prepare_resident_compute_data(snapshot, compute_sink, bus)?;
         Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
         let mut recycled = RecycledComputeScratch::default();
         let t_img_ph = self.image.perf.start_timer();
         let res = self.image.finish_resident_compute_images(
-            prepared,
+            &mut prepared,
             snapshot,
             compute_sink,
             &mut recycled,
@@ -422,7 +422,7 @@ impl ImageStage {
     /// texture-trait retranslation, alias validation, and `VulkanWorker` dispatch).
     pub(super) fn finish_resident_compute_images(
         &mut self,
-        mut prepared: PreparedComputeData,
+        prepared: &mut PreparedComputeData,
         snapshot: &viberden_gpu_core::KeplerComputeDispatchSnapshot,
         compute_sink: &mut impl crate::kepler_compute_sink::ComputeImageHost,
         recycled: &mut RecycledComputeScratch,
@@ -465,7 +465,7 @@ impl ImageStage {
     #[inline(always)]
     fn finish_resident_compute_images_inner(
         &mut self,
-        prepared: PreparedComputeData,
+        prepared: &mut PreparedComputeData,
         snapshot: &viberden_gpu_core::KeplerComputeDispatchSnapshot,
         compute_sink: &mut impl crate::kepler_compute_sink::ComputeImageHost,
         pending_buffer_updates: &mut Option<(
@@ -479,21 +479,20 @@ impl ImageStage {
             ComputeTexTraits, compute_tex_traits, fetch_compute_storage_images_with_resident,
             trim_greedy_compute_ssbos_against_non_ssbos, write_compute_readbacks_to_bus,
         };
-        let PreparedComputeData {
-            target,
-            op_seq,
-            mut work_seqs,
-            shader: (code, code_hash, isa, tr),
-            mut cbufs,
-            mut cbuf_ids,
-            mut resident_ubos,
-            mut fetched_ssbos,
-            mut resident_rw_meta,
-            in_buffers,
-            probed_bytes,
-            timers_enabled,
-            ..
-        } = prepared;
+        let Some((code, code_hash, isa, tr)) = prepared.shader.take() else {
+            return Ok(false);
+        };
+        let target = prepared.target;
+        let op_seq = prepared.op_seq;
+        let mut work_seqs = prepared.work_seqs;
+        let mut cbufs = std::mem::take(&mut prepared.cbufs);
+        let mut cbuf_ids = std::mem::take(&mut prepared.cbuf_ids);
+        let mut resident_ubos = std::mem::take(&mut prepared.resident_ubos);
+        let mut fetched_ssbos = std::mem::take(&mut prepared.fetched_ssbos);
+        let mut resident_rw_meta = std::mem::take(&mut prepared.resident_rw_meta);
+        let in_buffers = std::mem::take(&mut prepared.in_buffers);
+        let probed_bytes = prepared.probed_bytes;
+        let timers_enabled = prepared.timers_enabled;
 
         // 2. Fetch storage images, binding live resident VRAM surfaces directly or promoting
         //    eligible 2D / 2DArray compute storage images into `ResidentSurfaceTable` (zero landing!).

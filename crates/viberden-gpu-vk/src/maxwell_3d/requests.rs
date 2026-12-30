@@ -359,6 +359,7 @@ pub(crate) struct ResidentDrawRequest<'a> {
     /// Render area `(width, height)` used when both `rts` and `zeta` are absent (targetless draws).
     pub(crate) fallback_render_extent: (u32, u32),
     pub(crate) resident_textures: &'a [ResidentTexBinding],
+    pub(crate) resident_tex_banks: [&'a [ResidentTexBinding]; 2],
     pub(crate) normal_textures: &'a [(ShaderStage, u32, Maxwell3dTextureUpload<'a>, u64)],
     pub(crate) evict_texture_content_ids: &'a [u64],
     /// Bindless heap content when a stage reads the heap.
@@ -398,6 +399,23 @@ pub(crate) struct ResidentDrawRequest<'a> {
     /// Monotonic deferred GPU conditional rendering predicate (`0` = unconditional).
     pub(crate) cond_seq: u64,
     pub(crate) kind: DrawKind<'a>,
+}
+
+impl<'a> ResidentDrawRequest<'a> {
+    #[inline]
+    pub(crate) fn has_resident_textures(&self) -> bool {
+        !self.resident_textures.is_empty()
+            || !self.resident_tex_banks[0].is_empty()
+            || !self.resident_tex_banks[1].is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn all_resident_textures(&self) -> impl Iterator<Item = &'a ResidentTexBinding> {
+        self.resident_tex_banks[0]
+            .iter()
+            .chain(self.resident_tex_banks[1].iter())
+            .chain(self.resident_textures.iter())
+    }
 }
 
 /// Result of [`Maxwell3dVkSession::execute_resident_draw`].

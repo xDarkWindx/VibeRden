@@ -641,6 +641,7 @@ pub(super) struct WorkerResidentDrawReq {
     pub(super) rts: Vec<Option<ResidentRtAttachmentReq>>,
     pub(super) zeta: Option<ResidentZetaAttachmentReq>,
     pub(super) resident_textures: Vec<ResidentTexBinding>,
+    pub(super) resident_tex_banks: [Option<Arc<Vec<ResidentTexBinding>>>; 2],
     pub(super) normal_tex_banks: [Option<Arc<[DecodedTexture2d]>>; 2],
     pub(super) normal_textures: Vec<DecodedTexture2d>,
     pub(super) evict_texture_content_ids: Vec<u64>,
@@ -1141,6 +1142,7 @@ fn reset_draw_req_for_pool(
     req.rts.clear();
     req.zeta = None;
     req.resident_textures.clear();
+    req.resident_tex_banks = [None, None];
     req.normal_tex_banks = [None, None];
     req.normal_textures.clear();
     req.evict_texture_content_ids.clear();
@@ -2326,6 +2328,14 @@ impl WorkerState {
                 zeta: req_zeta,
                 fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
                 resident_textures: &req.resident_textures,
+                resident_tex_banks: [
+                    req.resident_tex_banks[0]
+                        .as_deref()
+                        .map_or(&[][..], Vec::as_slice),
+                    req.resident_tex_banks[1]
+                        .as_deref()
+                        .map_or(&[][..], Vec::as_slice),
+                ],
                 normal_textures: textures,
                 evict_texture_content_ids: &req.evict_texture_content_ids,
                 heap,

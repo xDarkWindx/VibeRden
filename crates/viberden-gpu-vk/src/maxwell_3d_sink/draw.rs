@@ -406,6 +406,8 @@ impl LastDrawShadersCache {
 #[derive(Default)]
 struct StageTexBank {
     textures: Option<Arc<[DecodedTexture2d]>>,
+    resident_textures: Option<Arc<Vec<ResidentTexBinding>>>,
+    resident_guest_ranges: Option<Arc<[viberden_gpu_core::GpuVAddrRange]>>,
     unnorm_mask: u128,
     sample_grid: Option<SampleGrid>,
     uint_mask: u128,
@@ -758,13 +760,17 @@ pub(super) struct StageTexBankMemo {
     uint_mask: u128,
     sint_mask: u128,
     sampled_buffer_mask: u128,
-    resident_bindings: Vec<ResidentTexBinding>,
+    resident_bindings: Arc<Vec<ResidentTexBinding>>,
     resident_normalized: Vec<bool>,
+    res_unnorm_mask: u128,
+    res_uint_mask: u128,
+    res_sint_mask: u128,
+    res_sample_grid: Option<SampleGrid>,
     /// The first byte of the surfaces of each of `resident_bindings` and the one past the last.
     resident_bounds: Box<[(u64, u64)]>,
     /// Up to which change of the mirror those surfaces are known. `None`: not at all.
     seen_changes: Option<u64>,
-    resident_guest_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
+    resident_guest_ranges: Arc<[viberden_gpu_core::GpuVAddrRange]>,
     pub(super) as_tex_hits: u64,
     fb_copies: u64,
     last_used_draw: u64,
@@ -1473,9 +1479,8 @@ impl ImageStage {
                         &Arc<[(PageIndex, ContentEpoch)]>,
                     )> = Vec::new();
                     let mut all_dirty_now = true;
-                    let rbs_lookup_ok = m.resident_bindings.iter_mut().all(|rb| match &mut rb
-                        .source
-                    {
+                    let mut handles_changed = false;
+                    let rbs_lookup_ok = m.resident_bindings.iter().all(|rb| match &rb.source {
                         ResidentTexSource::Direct {
                             handle,
                             image_id,
@@ -1488,9 +1493,10 @@ impl ImageStage {
                             surface_key,
                             ..
                         } => surfaces.get(surface_key).is_some_and(|s| {
+                            if *handle != s.handle || *image_id != Some(s.image_id) {
+                                handles_changed = true;
+                            }
                             if s.dirty_on_gpu {
-                                *handle = s.handle;
-                                *image_id = Some(s.image_id);
                                 return true;
                             }
                             all_dirty_now = false;
@@ -1508,8 +1514,6 @@ impl ImageStage {
                                     overflow_stamps.push(&s.page_stamps);
                                     overflow_ids.push((s.image_id, &s.page_stamps));
                                 }
-                                *handle = s.handle;
-                                *image_id = Some(s.image_id);
                                 true
                             }
                         }),
@@ -1542,6 +1546,27 @@ impl ImageStage {
                             })
                         }
                     });
+                    if rbs_lookup_ok && handles_changed {
+                        for rb in Arc::make_mut(&mut m.resident_bindings) {
+                            if let ResidentTexSource::Direct {
+                                handle,
+                                image_id,
+                                surface_key,
+                                ..
+                            }
+                            | ResidentTexSource::FeedbackCopy {
+                                handle,
+                                image_id,
+                                surface_key,
+                                ..
+                            } = &mut rb.source
+                                && let Some(s) = surfaces.get(surface_key)
+                            {
+                                *handle = s.handle;
+                                *image_id = Some(s.image_id);
+                            }
+                        }
+                    }
                     // Capture lock-free region epochs BEFORE validating clean surfaces so any
                     // concurrent CPU write either fails validation or bumps the epoch after.
                     let mut rbs_still_valid = rbs_lookup_ok;
@@ -1990,29 +2015,43 @@ impl ImageStage {
                 if coherent {
                     self.perf.tex_memo_hits.fetch_add(1, Ordering::Relaxed);
                     m.last_used_draw = cur_draw_seq;
-                    if allow_bank_arc && m.all_uploaded {
-                        if !m.normal_textures.is_empty() {
-                            *bank = StageTexBank {
-                                textures: Some(Arc::clone(&m.normal_textures)),
-                                unnorm_mask: m.unnorm_mask,
-                                sample_grid: m.sample_grid,
-                                uint_mask: m.uint_mask,
-                                sint_mask: m.sint_mask,
-                                sampled_buffer_mask: m.sampled_buffer_mask,
-                            };
+                    if allow_bank_arc {
+                        if m.all_uploaded {
+                            if !m.normal_textures.is_empty() {
+                                bank.textures = Some(Arc::clone(&m.normal_textures));
+                                bank.unnorm_mask |= m.unnorm_mask;
+                                bank.uint_mask |= m.uint_mask;
+                                bank.sint_mask |= m.sint_mask;
+                                bank.sampled_buffer_mask |= m.sampled_buffer_mask;
+                                bank.sample_grid =
+                                    common_sample_grid([bank.sample_grid, m.sample_grid])?;
+                            }
+                        } else {
+                            normal_textures.extend(m.normal_textures.iter().cloned());
+                        }
+                        if !m.resident_bindings.is_empty() {
+                            bank.resident_textures = Some(Arc::clone(&m.resident_bindings));
+                            bank.unnorm_mask |= m.res_unnorm_mask;
+                            bank.uint_mask |= m.res_uint_mask;
+                            bank.sint_mask |= m.res_sint_mask;
+                            bank.sample_grid =
+                                common_sample_grid([bank.sample_grid, m.res_sample_grid])?;
+                        }
+                        if !m.resident_guest_ranges.is_empty() {
+                            bank.resident_guest_ranges = Some(Arc::clone(&m.resident_guest_ranges));
                         }
                     } else {
                         normal_textures.extend(m.normal_textures.iter().cloned());
+                        res_tex_ctx
+                            .out_bindings
+                            .extend(m.resident_bindings.iter().cloned());
+                        res_tex_ctx
+                            .out_normalized
+                            .extend(m.resident_normalized.iter().copied());
+                        res_tex_ctx
+                            .out_guest_ranges
+                            .extend(m.resident_guest_ranges.iter().copied());
                     }
-                    res_tex_ctx
-                        .out_bindings
-                        .extend(m.resident_bindings.iter().cloned());
-                    res_tex_ctx
-                        .out_normalized
-                        .extend(m.resident_normalized.iter().copied());
-                    res_tex_ctx
-                        .out_guest_ranges
-                        .extend(m.resident_guest_ranges.iter().copied());
                     if m.as_tex_hits > 0 {
                         self.resident_rt_as_tex_hits
                             .fetch_add(m.as_tex_hits, Ordering::Relaxed);
@@ -2317,16 +2356,51 @@ impl ImageStage {
                         .resident_rt_feedback_copies
                         .load(Ordering::Relaxed)
                         .saturating_sub(fbs_before);
-                    let resident_bindings = res_tex_ctx
-                        .out_bindings
-                        .get(res_bind_base..)
-                        .unwrap_or_default()
-                        .to_vec();
+                    let resident_bindings = Arc::new(
+                        res_tex_ctx
+                            .out_bindings
+                            .get(res_bind_base..)
+                            .unwrap_or_default()
+                            .to_vec(),
+                    );
                     let resident_normalized = res_tex_ctx
                         .out_normalized
                         .get(res_bind_base..)
                         .unwrap_or_default()
                         .to_vec();
+                    let mut res_unnorm_mask = 0_u128;
+                    let mut res_uint_mask = 0_u128;
+                    let mut res_sint_mask = 0_u128;
+                    for (binding, normalized_coords) in resident_bindings
+                        .iter()
+                        .zip(resident_normalized.iter().copied())
+                    {
+                        if binding.slot < 128 && binding.stage == stage {
+                            let bit = 1u128 << binding.slot;
+                            if !normalized_coords {
+                                res_unnorm_mask |= bit;
+                            }
+                            let (vk_fmt, aspect) = match &binding.source {
+                                ResidentTexSource::Direct {
+                                    vk_format, aspect, ..
+                                }
+                                | ResidentTexSource::FeedbackCopy {
+                                    vk_format, aspect, ..
+                                }
+                                | ResidentTexSource::MipChainAssemble {
+                                    vk_format, aspect, ..
+                                } => (*vk_format, *aspect),
+                            };
+                            if is_uint_vk_format(vk_fmt) || aspect == vk::ImageAspectFlags::STENCIL
+                            {
+                                res_uint_mask |= bit;
+                            } else if is_sint_vk_format(vk_fmt) {
+                                res_sint_mask |= bit;
+                            }
+                        }
+                    }
+                    let res_sample_grid =
+                        common_sample_grid(resident_bindings.iter().map(|b| b.sample_grid))?;
                     // Any of these levels may be drawn next, which the memo would not notice.
                     let has_guest_levels = resident_bindings.iter().any(|binding| {
                         matches!(
@@ -2526,13 +2600,18 @@ impl ImageStage {
                         sampled_buffer_mask,
                         resident_bindings,
                         resident_normalized,
+                        res_unnorm_mask,
+                        res_uint_mask,
+                        res_sint_mask,
+                        res_sample_grid,
                         resident_bounds,
                         seen_changes: use_snap_map_tex.then(|| self.mirror.changes().now()),
-                        resident_guest_ranges: res_tex_ctx
-                            .out_guest_ranges
-                            .get(res_range_base..)
-                            .unwrap_or_default()
-                            .to_vec(),
+                        resident_guest_ranges: Arc::from(
+                            res_tex_ctx
+                                .out_guest_ranges
+                                .get(res_range_base..)
+                                .unwrap_or_default(),
+                        ),
                         as_tex_hits,
                         fb_copies,
                         last_used_draw: cur_draw_seq,
@@ -3635,6 +3714,13 @@ impl ImageStage {
                             non_ssbo_ranges.push(r);
                         }
                     }
+                    for r in [&vs_bank.resident_guest_ranges, &fs_bank.resident_guest_ranges]
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|b| b.iter())
+                    {
+                        non_ssbo_ranges.push(*r);
+                    }
                     non_ssbo_ranges.extend(resident_tex_ranges.iter().copied());
                 }
                 non_ssbo_ranges.extend(ctx.rts.iter().flatten().map(|rt| rt.range));
@@ -4389,6 +4475,7 @@ impl ImageStage {
             req.zeta = resident_zeta;
             std::mem::swap(&mut req.resident_textures, &mut resident_textures);
             self.scratch_resident_textures = resident_textures;
+            req.resident_tex_banks = [vs_bank.resident_textures, fs_bank.resident_textures];
             req.normal_tex_banks = [vs_bank.textures, fs_bank.textures];
             std::mem::swap(&mut req.normal_textures, &mut normal_textures);
             self.scratch_normal_textures = normal_textures;
@@ -4571,6 +4658,7 @@ impl ImageStage {
                 rts: resident_rts,
                 zeta: resident_zeta,
                 resident_textures,
+                resident_tex_banks: [vs_bank.resident_textures, fs_bank.resident_textures],
                 normal_tex_banks: [vs_bank.textures, fs_bank.textures],
                 normal_textures,
                 evict_texture_content_ids: Vec::new(),
@@ -4714,6 +4802,7 @@ impl ImageStage {
         }
         self.perf.img_dep_draws.fetch_add(1, Ordering::Relaxed);
         if !req.resident_textures.is_empty()
+            || req.resident_tex_banks.iter().any(Option::is_some)
             || !req.resident_storage_images.is_empty()
             || req.heap.as_ref().is_some_and(|h| !h.resident.is_empty())
         {

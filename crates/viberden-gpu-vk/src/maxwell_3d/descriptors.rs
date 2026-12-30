@@ -39,7 +39,7 @@ use crate::{VkBackendError as E, VkHeadlessContext};
 
 const UNIFORM_KEEP_SETS: usize = 4096;
 const UNIFORM_KEEP_MASK: usize = UNIFORM_KEEP_SETS - 1;
-const DESC_FAST_L1_SLOTS: usize = 2048;
+const DESC_FAST_L1_SLOTS: usize = 16_384;
 const DESC_FAST_L1_MASK: usize = DESC_FAST_L1_SLOTS - 1;
 
 /// Compact 24-byte slot (`192 KiB` total for 8,192 slots — half the prior 384 KiB L2 footprint):
@@ -2340,16 +2340,6 @@ pub(super) fn prepare_descriptors(
 ) -> Res<Option<PreparedSet0>> {
     let timing_on = perf.is_some_and(Vk3dPerfAtomics::timing_enabled);
     let t_cb = timing_on.then(Instant::now);
-    let in_binding_order = cbufs.len() == pipe.cbuf_bindings.len()
-        && cbufs
-            .iter()
-            .zip(pipe.cbuf_bindings.iter())
-            .all(|(&(s, sl, _), spec)| s == spec.stage && sl == spec.slot);
-    let provided_cbufs = if in_binding_order {
-        None
-    } else {
-        Some(validate_cbufs_compact(cbufs)?)
-    };
     if pipe.cbuf_bindings.is_empty()
         && pipe.ssbo_bindings.is_empty()
         && pipe.tex2d_bindings.is_empty()
@@ -2366,14 +2356,15 @@ pub(super) fn prepare_descriptors(
 
     let has_resident_ubos = resident_ssbos.has_resident_ubos();
     prep_scratch.bufs.clear();
-    if in_binding_order
+    let mut fast_cbufs_done = false;
+    if cbufs.len() == pipe.cbuf_bindings.len()
         && !has_resident_ubos
         && let (Some((ring, safe_end_abs)), Some(cache)) =
             (ubo_ring.as_mut(), uniform_keep_cache.as_deref_mut())
     {
-        // Compact hoisted fast path: keeps the `UniformKeepCache` hit loop tiny (zero closure
-        // call, zero repeated `Option` unwraps, one `note_reuse` per draw) while pushing all
-        // staging/transient misses out-of-line into `stage_or_alloc_cbuf_miss`.
+        // Compact hoisted fast path: verifies binding order inline (eliminating a separate
+        // pre-pass over `pipe.cbuf_bindings`), keeps the `UniformKeepCache` hit loop tiny, and
+        // pushes staging/transient misses out-of-line into `stage_or_alloc_cbuf_miss`.
         let safe_end = *safe_end_abs;
         let mut ring_buf = ring.vk_buffer();
         let mut min_reuse = u64::MAX;
@@ -2381,9 +2372,14 @@ pub(super) fn prepare_descriptors(
         if prep_scratch.bufs.capacity() < n_cbufs {
             prep_scratch.bufs.reserve(n_cbufs);
         }
-        for (binding_idx, (spec, &(_, _, data))) in
+        let mut order_ok = true;
+        for (binding_idx, (spec, &(s, sl, data))) in
             pipe.cbuf_bindings.iter().zip(cbufs.iter()).enumerate()
         {
+            if s != spec.stage || sl != spec.slot {
+                order_ok = false;
+                break;
+            }
             let (upload_u64, upload_usize) = validate_cbuf_upload_range(
                 data.len(),
                 spec.bound_bytes(data.len()),
@@ -2457,7 +2453,25 @@ pub(super) fn prepare_descriptors(
         if min_reuse != u64::MAX {
             ring.note_reuse(min_reuse);
         }
-    } else {
+        if order_ok {
+            fast_cbufs_done = true;
+        } else {
+            prep_scratch.bufs.clear();
+            dyn_offset_count = 0;
+            all_ubos_persistent = use_dynamic_ubos || pipe.cbuf_bindings.is_empty();
+        }
+    }
+    if !fast_cbufs_done {
+        let in_binding_order = cbufs.len() == pipe.cbuf_bindings.len()
+            && cbufs
+                .iter()
+                .zip(pipe.cbuf_bindings.iter())
+                .all(|(&(s, sl, _), spec)| s == spec.stage && sl == spec.slot);
+        let provided_cbufs = if in_binding_order {
+            None
+        } else {
+            Some(validate_cbufs_compact(cbufs)?)
+        };
         let mut alloc_or_keep_cbuf = |data: &[u8],
                                       cbuf_id: u64,
                                       upload_u64: u64,

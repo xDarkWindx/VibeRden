@@ -1043,8 +1043,8 @@ pub(super) fn map_worker_storage_images(
         .collect()
 }
 
-pub(super) const MAX_RECYCLED_DRAW_REQS: usize = 256;
-pub(super) const DRAW_REQ_BATCH_XFER: usize = 32;
+pub(super) const MAX_RECYCLED_DRAW_REQS: usize = 512;
+pub(super) const DRAW_REQ_BATCH_XFER: usize = 64;
 pub(super) const MAX_RECYCLED_COMPUTE_REQS: usize = 128;
 pub(super) const COMPUTE_REQ_BATCH_XFER: usize = 16;
 pub(super) const MAX_RECYCLED_CBUF_ARCS: usize = 512;
@@ -1169,18 +1169,21 @@ fn reset_draw_req_for_pool(
     req.resident_ib = None;
     req.cached_max_index = None;
     if local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS {
-        for (_, _, data) in req.cbufs.drain(..) {
-            if let CbufData::Shared(mut arc) = data
+        for (_, _, data) in &mut req.cbufs {
+            if let CbufData::Shared(arc) = data
                 && arc.len() <= MAX_RECYCLED_CBUF_LEN
-                && local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS
-                && Arc::get_mut(&mut arc).is_some()
+                && Arc::get_mut(arc).is_some()
             {
-                local_cbuf_arcs.push(arc);
+                if let CbufData::Shared(owned) = std::mem::replace(data, CbufData::EMPTY) {
+                    local_cbuf_arcs.push(owned);
+                    if local_cbuf_arcs.len() >= MAX_RECYCLED_CBUF_ARCS {
+                        break;
+                    }
+                }
             }
         }
-    } else {
-        req.cbufs.clear();
     }
+    req.cbufs.clear();
     req.cbuf_ids.clear();
     req.resident_ubos.clear();
     req.ssbos.clear();

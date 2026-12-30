@@ -222,7 +222,7 @@ pub(crate) static NULL_SSBO_BYTES: [u8; 4096] = [0; 4096];
 /// Tag bit identifying resident geometry (VB/IB) buffers, which are managed exclusively by
 /// `GeomBufferCache` and never LRU-evicted by `ResidentSsboBuffers`.
 const GEOM_CONTENT_ID_BIT: u64 = 1u64 << 62;
-const GEOM_BUF_CACHE_SLOTS: usize = 256;
+const GEOM_BUF_CACHE_SLOTS: usize = 2048;
 const GEOM_BUF_CACHE_MASK: usize = GEOM_BUF_CACHE_SLOTS - 1;
 
 /// Whether shaders may write the buffer that a draw takes its vertices or indices from.
@@ -230,16 +230,16 @@ pub(super) const fn is_shared_geometry(content_id: u64) -> bool {
     content_id & GEOM_CONTENT_ID_BIT == 0
 }
 
-/// 256-slot 1-way direct-mapped L1 cache (~6 KiB) fronting `ResidentSsboBuffers::buffers` with
+/// 2048-slot 1-way direct-mapped L1/L2 cache (~48 KiB) fronting `ResidentSsboBuffers::buffers` with
 /// single-branch lookup (no multiply or 2-way loop on the hot `vk-worker` draw path).
 struct GeomBufDirectCache {
-    slots: [(u64, vk::Buffer, u64); GEOM_BUF_CACHE_SLOTS],
+    slots: Box<[(u64, vk::Buffer, u64)]>,
 }
 
 impl Default for GeomBufDirectCache {
     fn default() -> Self {
         Self {
-            slots: [(0, vk::Buffer::null(), 0); GEOM_BUF_CACHE_SLOTS],
+            slots: vec![(0, vk::Buffer::null(), 0); GEOM_BUF_CACHE_SLOTS].into_boxed_slice(),
         }
     }
 }
@@ -247,7 +247,7 @@ impl Default for GeomBufDirectCache {
 impl GeomBufDirectCache {
     #[inline]
     fn slot_idx(cid: u64) -> usize {
-        let mixed = cid ^ (cid >> 8) ^ (cid >> 16);
+        let mixed = cid ^ (cid >> 11) ^ (cid >> 22);
         usize::try_from(mixed & (GEOM_BUF_CACHE_MASK as u64)).unwrap_or(0)
     }
 

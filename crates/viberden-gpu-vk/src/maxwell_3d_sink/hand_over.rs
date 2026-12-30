@@ -222,24 +222,24 @@ impl ImageStage {
             removed.extend(surfaces.replaced_by(&new.key));
         }
         let rows: Vec<Arc<[(u64, u64)]>> = added.iter().map(|snap| snap.key.rows()).collect();
-        let owed: Vec<(u64, u64)> = rows.iter().flat_map(|rows| rows.iter().copied()).collect();
+        let target_rows = rows.first().cloned().unwrap_or_else(|| Arc::from([]));
 
         let work_seq = work_seqs.next()?;
         let pre_mark_seq = self.next_pre_mark_seq();
-        let leftover_owed = (rows.len() > 1).then(|| {
-            let collected: Vec<(u64, u64)> = rows
-                .get(1..)
-                .unwrap_or(&[])
+        let leftover_entries = (added.len() > 1).then(|| {
+            added
                 .iter()
-                .flat_map(|r| r.iter().copied())
-                .collect();
-            Arc::from(collected.as_slice())
+                .zip(&rows)
+                .skip(1)
+                .map(|(snap, r)| (snap.image_id, false, Arc::clone(r)))
+                .collect()
         });
-        self.dirty_surfaces.pre_mark_with_leftovers(
-            pre_mark_seq,
-            Arc::from(owed.as_slice()),
-            leftover_owed,
-        );
+        let has_leftover_pre_mark = leftover_entries.is_some();
+        // Put ONLY the non-leftover new target (`rows[0]`) in `pending_pre_marks`, and put
+        // `rows[1..]` ONLY in `pending_leftover_pre_marks` so an async `forget_leftovers`
+        // immediately clears those bytes from `merged` without triggering a spurious sync `vk_land`.
+        self.dirty_surfaces
+            .pre_mark_with_leftovers(pre_mark_seq, target_rows, leftover_entries);
         let mut stack_new_ids = [0_u64; 8];
         let mut heap_new_ids: Vec<u64> = Vec::new();
         let new_ids: &[u64] = if added.len() <= stack_new_ids.len() {
@@ -300,6 +300,9 @@ impl ImageStage {
             self.give_up_hand_over(new_ids, pre_mark_seq, bus);
             return Err(err);
         }
+        if has_leftover_pre_mark {
+            self.dirty_surfaces.mark_leftover_pre_mark_sent(pre_mark_seq);
+        }
         // Only now do the old ones owe nothing: an access of the guest that lands in between finds
         // either them or the new ones at the worker.
         let mut stack_drawn_ids = [0_u64; 8];
@@ -326,7 +329,9 @@ impl ImageStage {
         self.perf.hand_overs.fetch_add(1, Ordering::Relaxed);
         self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
         if let Some(heap) = &mut self.cached_bindless_heap {
-            heap.mark_crop_dirty_for_ranges(&owed);
+            for r in &rows {
+                heap.mark_crop_dirty_for_ranges(r);
+            }
         }
         Ok(HandedOver::Done)
     }
@@ -416,17 +421,17 @@ impl ImageStage {
 
         let work_seq = work_seqs.next()?;
         let pre_mark_seq = self.next_pre_mark_seq();
-        let trimmed_owed = (!trimmed_sources.is_empty()).then(|| {
-            let collected: Vec<(u64, u64)> = trimmed_sources
+        let trimmed_entries = (!trimmed_sources.is_empty()).then(|| {
+            trimmed_sources
                 .iter()
-                .flat_map(|(_, rows)| rows.iter().copied())
-                .collect();
-            Arc::from(collected.as_slice())
+                .map(|(id, rows)| (*id, true, Arc::clone(rows)))
+                .collect()
         });
+        let has_trimmed_pre_mark = trimmed_entries.is_some();
         self.dirty_surfaces.pre_mark_with_leftovers(
             pre_mark_seq,
             Arc::from(next_rows.as_slice()),
-            trimmed_owed,
+            trimmed_entries,
         );
 
         let marks = [(image_id, next_rows.as_slice(), !uncovered.is_empty())];
@@ -477,6 +482,9 @@ impl ImageStage {
         if let Err(err) = sent {
             self.give_up_hand_over(&[image_id], pre_mark_seq, bus);
             return Err(err);
+        }
+        if has_trimmed_pre_mark {
+            self.dirty_surfaces.mark_leftover_pre_mark_sent(pre_mark_seq);
         }
         for &(src_id, ..) in drawn {
             self.clear_only_surface_ids.remove(&src_id);

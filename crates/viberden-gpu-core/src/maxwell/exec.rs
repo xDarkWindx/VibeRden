@@ -682,6 +682,16 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         Ok(false)
     }
 
+    /// Like [`Self::forget_leftovers`], operating directly on pre-resolved physical byte ranges
+    /// `(phys_start, len)`. Returns `Ok(None)` when the bus does not implement physical-range
+    /// forgetting so callers can fall back to [`Self::forget_leftovers`].
+    fn forget_leftovers_phys(
+        &mut self,
+        _phys_ranges: &[(u64, u64)],
+    ) -> Result<Option<bool>, GpuExecError> {
+        Ok(None)
+    }
+
     /// Validates whether every `(PageIndex, ContentEpoch)` in `stamps` still matches the current
     /// host-memory ledger epoch (`Lote 3B`).
     fn validate_gpu_page_epochs(&self, _stamps: &[(PageIndex, ContentEpoch)]) -> bool {

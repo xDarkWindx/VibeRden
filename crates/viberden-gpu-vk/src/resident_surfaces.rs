@@ -759,8 +759,18 @@ impl ChunkBloom {
 }
 
 type PreMarkEntry = (u64, Arc<[(u64, u64)]>);
-type LeftoverEntry = (u64, bool, Arc<[(u64, u64)]>);
+pub(crate) type LeftoverEntry = (u64, bool, Arc<[(u64, u64)]>);
 type PendingAsyncForget = (u64, Vec<u64>, Vec<(u64, u64)>);
+
+#[derive(Debug)]
+struct PendingLeftoverPreMark {
+    seq: u64,
+    /// Becomes `true` once `ImageStage` has pushed the corresponding `HandOverAsync` /
+    /// `TrimAndCreateSurfaceAsync` into `PendingAsyncMsgs` so any subsequent
+    /// `ForgetLeftoversAsync` flushed after it is guaranteed to execute strictly afterwards.
+    sent: bool,
+    entries: Vec<LeftoverEntry>,
+}
 
 #[derive(Debug, Default)]
 struct DirtySurfaceState {
@@ -784,11 +794,17 @@ struct DirtySurfaceState {
     worker_leftover_ranges: Vec<(u64, u64)>,
     /// Dirty leftover surface count from the latest `VulkanWorker` publication (after async forgets).
     worker_leftover_count: u64,
-    /// Pre-marked leftover ranges for in-flight `HandOverAsync` ops (`plan.rest`).
-    pending_leftover_pre_marks: Vec<PreMarkEntry>,
+    /// Pre-marked forgettable entries for in-flight `HandOverAsync` / `TrimAndCreateSurfaceAsync`.
+    pending_leftover_pre_marks: Vec<PendingLeftoverPreMark>,
     /// Monotonic sequence and in-flight async forgets initiated by `gpu-back` before `VulkanWorker` catches up.
     next_forget_seq: u64,
     pending_async_forgets: Vec<PendingAsyncForget>,
+    /// Forgotten byte ranges `(until_pre_mark_seq, ranges)` from in-flight `HandOverAsync` /
+    /// `TrimAndCreateSurfaceAsync` pre-marks whose old non-leftover source is still in
+    /// `worker_non_leftover_ranges` until `retired_seq >= until_pre_mark_seq`. Subtracted ONLY from
+    /// `worker_non_leftover_ranges` (never from `pending_pre_marks`), and dropped as soon as
+    /// `retired_seq >= until_pre_mark_seq`, so any later draw (`seq > until_pre_mark_seq`) is untouched.
+    pending_worker_non_leftover_cuts: Vec<(u64, Vec<(u64, u64)>)>,
     /// Highest `pre_mark_seq` retired by `VulkanWorker`.
     retired_seq: u64,
     /// `(table_ptr, snapshot_revision)` of the last published `ResidentSurfaceTable`.
@@ -812,11 +828,41 @@ fn apply_forgets_to_entries(
     phys_ranges: &[(u64, u64)],
     mut out: Option<&mut crate::maxwell_3d::ForgottenLeftovers>,
 ) {
+    apply_forgets_to_entries_dedup(
+        entries,
+        target_ids,
+        phys_ranges,
+        None,
+        out.as_deref_mut(),
+        None,
+    );
+}
+
+fn apply_forgets_to_entries_dedup(
+    entries: &mut Vec<LeftoverEntry>,
+    target_ids: Option<&[u64]>,
+    phys_ranges: &[(u64, u64)],
+    mut seen_ids: Option<&mut Vec<u64>>,
+    mut out: Option<&mut crate::maxwell_3d::ForgottenLeftovers>,
+    mut forgotten_ranges: Option<&mut Vec<(u64, u64)>>,
+) -> bool {
     if entries.is_empty() || phys_ranges.is_empty() {
-        return;
+        return false;
     }
+    let mut changed = false;
     let mut keep = Vec::with_capacity(entries.len());
     for (image_id, is_partial_trim, owned_rows) in entries.drain(..) {
+        let is_newest = match seen_ids.as_deref_mut() {
+            Some(seen) => {
+                if seen.contains(&image_id) {
+                    false
+                } else {
+                    seen.push(image_id);
+                    true
+                }
+            }
+            None => true,
+        };
         if target_ids.is_some_and(|ids| !ids.contains(&image_id))
             || !ranges_overlap_slice(&owned_rows, phys_ranges)
         {
@@ -824,20 +870,38 @@ fn apply_forgets_to_entries(
             continue;
         }
         if !is_partial_trim {
-            if let Some(ref mut acc) = out {
-                acc.discarded.push(image_id);
+            changed = true;
+            if is_newest {
+                if let Some(ref mut acc) = out {
+                    acc.discarded.push(image_id);
+                }
+                if let Some(ref mut fr) = forgotten_ranges {
+                    fr.extend_from_slice(&owned_rows);
+                }
             }
             continue;
         }
         let remaining = crate::surface_bytes::subtract_ranges(&owned_rows, phys_ranges);
         if remaining.is_empty() {
-            if let Some(ref mut acc) = out {
-                acc.discarded.push(image_id);
+            changed = true;
+            if is_newest {
+                if let Some(ref mut acc) = out {
+                    acc.discarded.push(image_id);
+                }
+                if let Some(ref mut fr) = forgotten_ranges {
+                    fr.extend_from_slice(&owned_rows);
+                }
             }
         } else if remaining.as_slice() != owned_rows.as_ref() {
-            if let Some(ref mut acc) = out {
+            changed = true;
+            if is_newest {
                 let cut = crate::surface_bytes::subtract_ranges(&owned_rows, &remaining);
-                acc.trimmed.push((image_id, cut));
+                if let Some(ref mut fr) = forgotten_ranges {
+                    fr.extend_from_slice(&cut);
+                }
+                if let Some(ref mut acc) = out {
+                    acc.trimmed.push((image_id, cut));
+                }
             }
             keep.push((image_id, true, Arc::from(remaining)));
         } else {
@@ -845,6 +909,7 @@ fn apply_forgets_to_entries(
         }
     }
     *entries = keep;
+    changed
 }
 
 fn rebuild_worker_leftover_ranges_from_entries(st: &mut DirtySurfaceState) {
@@ -883,15 +948,19 @@ impl DirtySurfaceIndex {
         st.scratch_leftovers.clear();
         st.scratch_leftovers
             .extend_from_slice(&st.worker_leftover_ranges);
+        let mut pending_leftover_count = 0_u64;
         if !st.pending_leftover_pre_marks.is_empty() {
-            for (_, ranges) in &st.pending_leftover_pre_marks {
-                st.scratch_leftovers.extend_from_slice(ranges);
+            for pm in &st.pending_leftover_pre_marks {
+                for (_, _, rows) in &pm.entries {
+                    st.scratch_leftovers.extend_from_slice(rows);
+                    pending_leftover_count = pending_leftover_count.saturating_add(1);
+                }
             }
             normalize_phys_ranges(&mut st.scratch_leftovers);
         }
-        let total_leftovers = st.worker_leftover_count.saturating_add(
-            u64::try_from(st.pending_leftover_pre_marks.len()).unwrap_or(u64::MAX),
-        );
+        let total_leftovers = st
+            .worker_leftover_count
+            .saturating_add(pending_leftover_count);
         if st.scratch_leftovers != st.merged_leftovers {
             std::mem::swap(&mut st.merged_leftovers, &mut st.scratch_leftovers);
             let mut new_words = [0_u64; ChunkBloom::WORDS];
@@ -919,8 +988,20 @@ impl DirtySurfaceIndex {
 
     fn rebuild_and_publish_drawn_locked(&self, st: &mut DirtySurfaceState) {
         st.scratch_merged.clear();
-        st.scratch_merged
-            .extend_from_slice(&st.worker_non_leftover_ranges);
+        if st.pending_worker_non_leftover_cuts.is_empty() || st.worker_non_leftover_ranges.is_empty()
+        {
+            st.scratch_merged
+                .extend_from_slice(&st.worker_non_leftover_ranges);
+        } else {
+            let mut cur = st.worker_non_leftover_ranges.clone();
+            for (_, cut) in &st.pending_worker_non_leftover_cuts {
+                cur = crate::surface_bytes::subtract_ranges(&cur, cut);
+                if cur.is_empty() {
+                    break;
+                }
+            }
+            st.scratch_merged.extend_from_slice(&cur);
+        }
         let mut need_norm = false;
         if !st.merged_leftovers.is_empty() {
             need_norm |= !st.scratch_merged.is_empty();
@@ -935,9 +1016,15 @@ impl DirtySurfaceIndex {
         if need_norm {
             normalize_phys_ranges(&mut st.scratch_merged);
         }
+        let pending_leftover_count: u64 = st
+            .pending_leftover_pre_marks
+            .iter()
+            .map(|pm| u64::try_from(pm.entries.len()).unwrap_or(u64::MAX))
+            .fold(0_u64, u64::saturating_add);
         let total_count = st
             .worker_non_leftover_count
             .saturating_add(st.worker_leftover_count)
+            .saturating_add(pending_leftover_count)
             .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
         if st.scratch_merged == st.merged {
             self.count.store(total_count, Ordering::Release);
@@ -980,10 +1067,10 @@ impl DirtySurfaceIndex {
         &self,
         seq: u64,
         ranges: Arc<[(u64, u64)]>,
-        leftover_ranges: Option<Arc<[(u64, u64)]>>,
+        leftover_entries: Option<Vec<LeftoverEntry>>,
     ) {
         let has_ranges = !ranges.is_empty();
-        let has_leftovers = leftover_ranges.as_ref().is_some_and(|r| !r.is_empty());
+        let has_leftovers = leftover_entries.as_ref().is_some_and(|r| !r.is_empty());
         if !has_ranges && !has_leftovers {
             return;
         }
@@ -1019,11 +1106,51 @@ impl DirtySurfaceIndex {
                 self.generation.fetch_add(1, Ordering::Release);
             }
         }
-        if let Some(leftovers) = leftover_ranges
-            && !leftovers.is_empty()
+        if let Some(mut entries) = leftover_entries
+            && !entries.is_empty()
         {
-            st.pending_leftover_pre_marks.push((seq, leftovers));
-            self.rebuild_and_publish_leftovers_locked(&mut st);
+            // Preserve `SurfaceOrigin::Leftover` (`is_partial_trim == false`) if an in-place
+            // trim updates an existing leftover whose immutable origin is already known here.
+            for (id, is_partial_trim, _) in &mut entries {
+                if *is_partial_trim
+                    && (st
+                        .worker_leftover_entries
+                        .iter()
+                        .any(|&(oid, partial, _)| oid == *id && !partial)
+                        || st.pending_leftover_pre_marks.iter().any(|pm| {
+                            pm.entries
+                                .iter()
+                                .any(|&(oid, partial, _)| oid == *id && !partial)
+                        }))
+                {
+                    *is_partial_trim = false;
+                }
+            }
+            if !st.pending_async_forgets.is_empty() {
+                for (_, target_ids, phys) in &st.pending_async_forgets {
+                    apply_forgets_to_entries(&mut entries, Some(target_ids.as_slice()), phys, None);
+                }
+            }
+            if !entries.is_empty() {
+                st.pending_leftover_pre_marks.push(PendingLeftoverPreMark {
+                    seq,
+                    sent: false,
+                    entries,
+                });
+                self.rebuild_and_publish_locked(&mut st);
+            }
+        }
+    }
+
+    /// Marks the leftover pre-mark for `seq` as enqueued in `PendingAsyncMsgs` so `gpu-back`
+    /// can safely forget it asynchronously via `ForgetLeftoversAsync` strictly after it.
+    pub(crate) fn mark_leftover_pre_mark_sent(&self, seq: u64) {
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        for pm in &mut st.pending_leftover_pre_marks {
+            if pm.seq == seq {
+                pm.sent = true;
+                break;
+            }
         }
     }
 
@@ -1086,9 +1213,13 @@ impl DirtySurfaceIndex {
                 st.retired_seq = seq;
                 let before_p = st.pending_pre_marks.len();
                 let before_l = st.pending_leftover_pre_marks.len();
+                let before_c = st.pending_worker_non_leftover_cuts.len();
                 st.pending_pre_marks.retain(|(s, _)| *s > seq);
-                st.pending_leftover_pre_marks.retain(|(s, _)| *s > seq);
-                drawn_pre_changed = st.pending_pre_marks.len() != before_p;
+                st.pending_leftover_pre_marks.retain(|pm| pm.seq > seq);
+                st.pending_worker_non_leftover_cuts
+                    .retain(|(s, _)| *s > seq);
+                drawn_pre_changed = st.pending_pre_marks.len() != before_p
+                    || st.pending_worker_non_leftover_cuts.len() != before_c;
                 leftover_pre_changed = st.pending_leftover_pre_marks.len() != before_l;
             }
             if leftover_pre_changed {
@@ -1137,9 +1268,13 @@ impl DirtySurfaceIndex {
             st.retired_seq = seq;
             let before_p = st.pending_pre_marks.len();
             let before_l = st.pending_leftover_pre_marks.len();
+            let before_c = st.pending_worker_non_leftover_cuts.len();
             st.pending_pre_marks.retain(|(s, _)| *s > seq);
-            st.pending_leftover_pre_marks.retain(|(s, _)| *s > seq);
-            drawn_pre_changed = st.pending_pre_marks.len() != before_p;
+            st.pending_leftover_pre_marks.retain(|pm| pm.seq > seq);
+            st.pending_worker_non_leftover_cuts
+                .retain(|(s, _)| *s > seq);
+            drawn_pre_changed = st.pending_pre_marks.len() != before_p
+                || st.pending_worker_non_leftover_cuts.len() != before_c;
             leftover_pre_changed = st.pending_leftover_pre_marks.len() != before_l;
         }
         st.worker_snapshot_rev = surfaces.map(|s| (cur_ptr, s.snapshot_revision()));
@@ -1188,20 +1323,62 @@ impl DirtySurfaceIndex {
             return Some((0, Vec::new(), crate::maxwell_3d::ForgottenLeftovers::default()));
         }
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        if st
-            .pending_leftover_pre_marks
-            .iter()
-            .any(|(_, pre)| ranges_overlap_slice(pre, phys_ranges))
-            || st
-                .pending_pre_marks
-                .iter()
-                .any(|(_, pre)| ranges_overlap_slice(pre, phys_ranges))
-        {
+        // Only bail to synchronous `ForgetLeftovers` if an overlapping `HandOverAsync` /
+        // `TrimAndCreateSurfaceAsync` pre-mark has NOT been pushed to `PendingAsyncMsgs` yet
+        // (brief window while `ImageStage` is mid-hand-over). Once `sent == true`, its message
+        // is already ahead of our `ForgetLeftoversAsync` in the FIFO.
+        if st.pending_leftover_pre_marks.iter().any(|pm| {
+            !pm.sent
+                && pm
+                    .entries
+                    .iter()
+                    .any(|(_, _, rows)| ranges_overlap_slice(rows, phys_ranges))
+        }) {
             return None;
         }
         let mut out = crate::maxwell_3d::ForgottenLeftovers::default();
-        apply_forgets_to_entries(&mut st.worker_leftover_entries, None, phys_ranges, Some(&mut out));
+        let mut seen_ids: Vec<u64> = Vec::new();
+        let mut pre_changed = false;
+        let mut new_cuts: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
+        for pm in st.pending_leftover_pre_marks.iter_mut().rev() {
+            let mut pm_forgotten: Vec<(u64, u64)> = Vec::new();
+            if apply_forgets_to_entries_dedup(
+                &mut pm.entries,
+                None,
+                phys_ranges,
+                Some(&mut seen_ids),
+                Some(&mut out),
+                Some(&mut pm_forgotten),
+            ) {
+                pre_changed = true;
+                if !pm_forgotten.is_empty() {
+                    normalize_phys_ranges(&mut pm_forgotten);
+                    new_cuts.push((pm.seq, pm_forgotten));
+                }
+            }
+        }
+        if pre_changed {
+            st.pending_leftover_pre_marks
+                .retain(|pm| !pm.entries.is_empty());
+        }
+        let worker_changed = apply_forgets_to_entries_dedup(
+            &mut st.worker_leftover_entries,
+            None,
+            phys_ranges,
+            Some(&mut seen_ids),
+            Some(&mut out),
+            None,
+        );
+        if !new_cuts.is_empty() {
+            st.pending_worker_non_leftover_cuts.extend(new_cuts);
+        }
         if out.is_empty() {
+            if pre_changed || worker_changed {
+                if worker_changed {
+                    rebuild_worker_leftover_ranges_from_entries(&mut st);
+                }
+                self.rebuild_and_publish_locked(&mut st);
+            }
             return Some((0, Vec::new(), out));
         }
         let mut target_ids = Vec::with_capacity(out.len());
@@ -1213,7 +1390,9 @@ impl DirtySurfaceIndex {
         let forget_seq = st.next_forget_seq;
         st.pending_async_forgets
             .push((forget_seq, target_ids.clone(), phys_ranges.to_vec()));
-        rebuild_worker_leftover_ranges_from_entries(&mut st);
+        if worker_changed {
+            rebuild_worker_leftover_ranges_from_entries(&mut st);
+        }
         self.rebuild_and_publish_locked(&mut st);
         Some((forget_seq, target_ids, out))
     }
@@ -1228,9 +1407,15 @@ impl DirtySurfaceIndex {
         st.retired_seq = seq;
         let before = st.pending_pre_marks.len();
         let before_l = st.pending_leftover_pre_marks.len();
+        let before_c = st.pending_worker_non_leftover_cuts.len();
         st.pending_pre_marks.retain(|(s, _)| *s > seq);
-        st.pending_leftover_pre_marks.retain(|(s, _)| *s > seq);
-        if st.pending_pre_marks.len() != before || st.pending_leftover_pre_marks.len() != before_l {
+        st.pending_leftover_pre_marks.retain(|pm| pm.seq > seq);
+        st.pending_worker_non_leftover_cuts
+            .retain(|(s, _)| *s > seq);
+        if st.pending_pre_marks.len() != before
+            || st.pending_leftover_pre_marks.len() != before_l
+            || st.pending_worker_non_leftover_cuts.len() != before_c
+        {
             self.rebuild_and_publish_locked(&mut st);
         }
     }
@@ -1241,10 +1426,15 @@ impl DirtySurfaceIndex {
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let before = st.pending_pre_marks.len();
         let before_l = st.pending_leftover_pre_marks.len();
+        let before_c = st.pending_worker_non_leftover_cuts.len();
         st.pending_pre_marks.retain(|&(other, _)| other != seq);
-        st.pending_leftover_pre_marks
+        st.pending_leftover_pre_marks.retain(|pm| pm.seq != seq);
+        st.pending_worker_non_leftover_cuts
             .retain(|&(other, _)| other != seq);
-        if st.pending_pre_marks.len() != before || st.pending_leftover_pre_marks.len() != before_l {
+        if st.pending_pre_marks.len() != before
+            || st.pending_leftover_pre_marks.len() != before_l
+            || st.pending_worker_non_leftover_cuts.len() != before_c
+        {
             self.rebuild_and_publish_locked(&mut st);
         }
     }

@@ -4304,12 +4304,35 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             return Ok(false);
         };
         // What the Image stage reads by address may be a texture, which gets the real bytes.
-        if is_image_stage_thread() || !is_buffer_access(self.scratch.borrow().exec_op_tag) {
+        if !handle.forgets_leftovers_enabled()
+            || is_image_stage_thread()
+            || !is_buffer_access(self.scratch.borrow().exec_op_tag)
+        {
             return Ok(false);
         }
         let mut phys_ranges = Vec::new();
         self.resolve_backing_ranges(gpu_va, len.get(), &mut phys_ranges)?;
         forget_leftovers_on(self.guards, handle, &phys_ranges)
+    }
+
+    fn forget_leftovers_phys(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Result<Option<bool>, GpuExecError> {
+        let Some(handle) = self.land_handle else {
+            return Ok(Some(false));
+        };
+        if phys_ranges.is_empty()
+            || !handle.forgets_leftovers_enabled()
+            || is_image_stage_thread()
+            || !is_buffer_access(self.scratch.borrow().exec_op_tag)
+        {
+            return Ok(Some(false));
+        }
+        if !handle.overlaps_dirty_leftovers(phys_ranges) {
+            return Ok(Some(false));
+        }
+        forget_leftovers_on(self.guards, handle, phys_ranges).map(Some)
     }
 
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
@@ -5373,6 +5396,13 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn forget_leftovers(&mut self, gpu_va: GpuVAddr, len: ByteLen) -> Result<bool, GpuExecError> {
         self.inner.forget_leftovers(gpu_va, len)
+    }
+
+    fn forget_leftovers_phys(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Result<Option<bool>, GpuExecError> {
+        self.inner.forget_leftovers_phys(phys_ranges)
     }
 
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
@@ -10023,6 +10053,13 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
         self.inner.forget_leftovers(gpu_va, len)
     }
 
+    fn forget_leftovers_phys(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Result<Option<bool>, GpuExecError> {
+        self.inner.forget_leftovers_phys(phys_ranges)
+    }
+
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
         self.inner.validate_gpu_page_epochs(stamps)
     }
@@ -11773,6 +11810,30 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             return Ok(false);
         }
         forget_leftovers_on(self.inner.guards, handle, &phys_ranges)
+    }
+
+    fn forget_leftovers_phys(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Result<Option<bool>, GpuExecError> {
+        let Some(handle) = self.inner.land_handle else {
+            return Ok(Some(false));
+        };
+        if phys_ranges.is_empty()
+            || !handle.forgets_leftovers_enabled()
+            || is_image_stage_thread()
+            || !is_buffer_access(self.inner.scratch.borrow().exec_op_tag)
+        {
+            return Ok(Some(false));
+        }
+        // Always drain overlapping in-flight `ImageStage` writes first (`Rule 2`) so async
+        // leftover forgetting and subsequent SSBO writes never overtake earlier draws on the
+        // same transient RT memory.
+        self.wait_rule2_for_phys(phys_ranges, "fgt")?;
+        if !handle.overlaps_dirty_leftovers(phys_ranges) {
+            return Ok(Some(false));
+        }
+        forget_leftovers_on(self.inner.guards, handle, phys_ranges).map(Some)
     }
 
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {

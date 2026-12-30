@@ -4134,24 +4134,45 @@ impl SsboContentCache {
                     if dirty_pages.len().saturating_mul(2) > entry.page_stamps.len()
                         && any_asked_surf
                     {
-                        let may_have_leftover = dirty_surfaces.is_none_or(|ds| {
-                            let mut runs: Vec<(u64, u64)> = Vec::with_capacity(8);
-                            for &pg in &dirty_pages {
-                                let pa = pg.get().wrapping_shl(12);
-                                if let Some(last) = runs.last_mut()
-                                    && last.0.saturating_add(last.1) == pa
-                                {
-                                    last.1 = last.1.saturating_add(0x1000);
+                        let mut runs: Vec<(u64, u64)> = Vec::with_capacity(8);
+                        for &pg in &dirty_pages {
+                            let pa = pg.get().wrapping_shl(12);
+                            if let Some(last) = runs.last_mut()
+                                && last.0.saturating_add(last.1) == pa
+                            {
+                                last.1 = last.1.saturating_add(0x1000);
+                            } else {
+                                runs.push((pa, 0x1000));
+                            }
+                        }
+                        if runs.len() > 1 {
+                            runs.sort_unstable_by_key(|&(s, _)| s);
+                            let mut w = 0usize;
+                            for r in 1..runs.len() {
+                                let (rs, rl) = runs[r];
+                                let (ws, wl) = runs[w];
+                                let wend = ws.saturating_add(wl);
+                                if rs <= wend {
+                                    let rend = rs.saturating_add(rl);
+                                    if rend > wend {
+                                        runs[w].1 = rend.saturating_sub(ws);
+                                    }
                                 } else {
-                                    runs.push((pa, 0x1000));
+                                    w += 1;
+                                    runs[w] = (rs, rl);
                                 }
                             }
-                            ds.overlaps_leftovers(&runs)
-                        });
+                            runs.truncate(w + 1);
+                        }
+                        let may_have_leftover =
+                            dirty_surfaces.is_none_or(|ds| ds.overlaps_leftovers(&runs));
                         if may_have_leftover {
                             SSBO_PATCH_FGT_N.fetch_add(1, Ordering::Relaxed);
                             let _t_fgt = NsTimer::start(timing_on, &SSBO_PATCH_FGT_NS);
-                            let forgot = bus.forget_leftovers(base, len)?;
+                            let forgot = match bus.forget_leftovers_phys(&runs)? {
+                                Some(f) => f,
+                                None => bus.forget_leftovers(base, len)?,
+                            };
                             drop(_t_fgt);
                             if forgot {
                                 for &pg in &dirty_pages {

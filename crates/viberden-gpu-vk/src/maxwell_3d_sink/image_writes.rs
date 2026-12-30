@@ -1258,11 +1258,7 @@ impl SharedImageWrites {
             if let Some(idx) = exact_hit_idx {
                 let len = runs.len();
                 if idx + 1 < len {
-                    if len - idx <= 8 {
-                        runs[idx..].rotate_left(1);
-                    } else {
-                        runs.swap(idx, len - 1);
-                    }
+                    runs.swap(idx, len - 1);
                 }
                 last_atomic.store(op_seq, Ordering::Release);
                 return;
@@ -1278,11 +1274,7 @@ impl SharedImageWrites {
             run.end = run.end.max(end);
             let len = runs.len();
             if idx + 1 < len {
-                if len - idx <= 8 {
-                    runs[idx..].rotate_left(1);
-                } else {
-                    runs.swap(idx, len - 1);
-                }
+                runs.swap(idx, len - 1);
             }
             if pa_pg_start >= old_pg_start && pa_pg_end <= old_pg_end {
                 last_atomic.store(op_seq, Ordering::Release);

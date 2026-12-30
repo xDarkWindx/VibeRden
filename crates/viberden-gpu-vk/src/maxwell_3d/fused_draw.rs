@@ -1,6 +1,5 @@
 //! Exact draw path, one submission per draw.
 
-use std::collections::HashSet;
 use std::ops::BitOr;
 use std::sync::Arc;
 
@@ -53,7 +52,7 @@ use crate::maxwell_3d_state::{
     cmd_image_barrier_range, cmd_tex_to_shader_read_range, depth_attachment_ops,
     tex_target_to_vk_types,
 };
-use crate::resident_surfaces::ResidentSurfaceEntry;
+use crate::resident_surfaces::{FxHashSet, ResidentSurfaceEntry};
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::{VkBackendError as E, VkHeadlessContext};
 
@@ -1355,7 +1354,7 @@ impl Maxwell3dVkSession {
         let had_transient_textures = !transient.transient_textures.is_empty();
         self.destroy_transient(&mut transient);
         if res.is_err() || had_transient_textures {
-            let live: HashSet<vk::Image> = self
+            let live: FxHashSet<vk::Image> = self
                 .resident_textures
                 .values()
                 .map(|r| r.image.image)

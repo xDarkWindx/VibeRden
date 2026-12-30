@@ -1,6 +1,5 @@
 //! Resident textures, samplers and the bindless heap.
 
-use std::collections::HashSet;
 use std::ops::BitOr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -27,7 +26,7 @@ use crate::maxwell_3d_state::{
     cmd_tex_to_shader_read_range, cmd_tex2d_barrier_transfer_to_shader_read,
     tex_target_to_vk_types, validate_texture_2d_upload,
 };
-use crate::resident_surfaces::FxHashMap;
+use crate::resident_surfaces::{FxHashMap, FxHashSet};
 use crate::resources::{VkBufferEntry, dev_handles};
 
 const BOUND_TEX_FAST_STAGES: usize = 5;
@@ -397,9 +396,9 @@ impl Maxwell3dVkSession {
             self.sampler_l1[0] = Some((cfg, sampler));
             return Ok(sampler);
         }
-        let in_heap: HashSet<vk::Sampler> = (self.bindless_heap.as_ref())
+        let in_heap: FxHashSet<vk::Sampler> = (self.bindless_heap.as_ref())
             .filter(|_| self.sampler_cache.len() >= MAX_RESIDENT_SAMPLERS)
-            .map_or_else(HashSet::new, |heap| heap.samplers().collect());
+            .map_or_else(FxHashSet::default, |heap| heap.samplers().collect());
         while self.sampler_cache.len() >= MAX_RESIDENT_SAMPLERS
             && let Some(evict_key) = self
                 .sampler_cache
@@ -468,7 +467,7 @@ impl Maxwell3dVkSession {
         // (`0 < content_id < (1 << 63)`, whose lifecycle is governed in exact FIFO order by
         // `TextureDecodeCache` via `evict_resident_textures_by_content_ids`) are never evicted
         // behind the main thread's back, so elided host-RAM pixels can never miss `resident_textures`.
-        let bound: HashSet<vk::Image> = self.bound_textures.values().map(|b| b.image).collect();
+        let bound: FxHashSet<vk::Image> = self.bound_textures.values().map(|b| b.image).collect();
         let victims = collect_lru(
             budget,
             total,
@@ -506,7 +505,7 @@ impl Maxwell3dVkSession {
         if content_ids.is_empty() {
             return;
         }
-        let id_set: HashSet<u64> = content_ids.iter().copied().collect();
+        let id_set: FxHashSet<u64> = content_ids.iter().copied().collect();
         self.texel_buffers.forget(
             |content_id| id_set.contains(&content_id),
             &mut self.pending_transient.compute_texel_buffers,
@@ -534,7 +533,8 @@ impl Maxwell3dVkSession {
         // previous frame's dynamic texture before the new draw rebinds the slot): move the image
         // into `retired` (alive until GPU fence completion), clear stale `bound_textures` entries,
         // and invalidate cached descriptor sets referencing retired views.
-        let mut retired_images: HashSet<vk::Image> = HashSet::with_capacity(keys.len());
+        let mut retired_images: FxHashSet<vk::Image> =
+            FxHashSet::with_capacity_and_hasher(keys.len(), Default::default());
         for key in keys {
             if let Some(removed) = self.resident_textures.remove(key) {
                 self.resident_texture_bytes = self

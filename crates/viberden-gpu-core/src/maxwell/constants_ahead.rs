@@ -1195,6 +1195,7 @@ struct LastDraw {
     /// Of the executor of the channel.
     executor: u64,
     bound: Box<Bound>,
+    bound_gen: u64,
     programs: Option<u32>,
     needs: Option<Arc<DrawConstantNeeds>>,
     /// [`ConstantsShared::needs_told`] at the last look for `needs`.
@@ -1354,9 +1355,12 @@ impl ConstantsTracker {
             return;
         };
         let programs = Programs::of(&base.state);
-        let at = self
-            .state
-            .bind(base.state_epoch >> 40, programs, &base.state.const_buffers);
+        let at = self.state.bind(
+            base.state_epoch >> 40,
+            programs,
+            &base.state.const_buffers,
+            base.gens.const_buffers_gen,
+        );
         self.state
             .look_up(at, base.state_epoch, &mut base.ahead, shared, memory);
     }
@@ -1377,12 +1381,15 @@ impl ConstantsTracker {
             return;
         };
         if let Some(draw) = self.state.draws.get_mut(at) {
-            for &(stage, slot, binding) in &delta.const_buffer_updates {
-                if let Some(slot) = (draw.bound.get_mut(usize::from(stage)))
-                    .and_then(|slots| slots.get_mut(usize::from(slot)))
-                {
-                    *slot = binding;
+            if !delta.const_buffer_updates.is_empty() {
+                for &(stage, slot, binding) in &delta.const_buffer_updates {
+                    if let Some(slot) = (draw.bound.get_mut(usize::from(stage)))
+                        .and_then(|slots| slots.get_mut(usize::from(slot)))
+                    {
+                        *slot = binding;
+                    }
                 }
+                draw.bound_gen = delta.gens.const_buffers_gen;
             }
         }
         self.state
@@ -1450,7 +1457,13 @@ impl TrackerState {
     }
 
     /// Notes what a channel draws with from now on. Returns its place in `draws`.
-    fn bind(&mut self, executor: u64, known: Programs, bound: &Bound) -> usize {
+    fn bind(
+        &mut self,
+        executor: u64,
+        known: Programs,
+        bound: &Bound,
+        const_buffers_gen: u64,
+    ) -> usize {
         let next = u32::try_from(self.programs.len()).unwrap_or(u32::MAX);
         let programs = match self.programs.get(&known) {
             Some(&number) => Some(number),
@@ -1468,6 +1481,7 @@ impl TrackerState {
             self.draws.push(LastDraw {
                 executor,
                 bound: Box::new([[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]),
+                bound_gen: 0,
                 programs: None,
                 needs: None,
                 needs_told: 0,
@@ -1476,7 +1490,10 @@ impl TrackerState {
             self.draws.len().saturating_sub(1)
         });
         if let Some(draw) = self.draws.get_mut(at) {
-            *draw.bound = *bound;
+            if const_buffers_gen == 0 || draw.bound_gen != const_buffers_gen {
+                *draw.bound = *bound;
+                draw.bound_gen = const_buffers_gen;
+            }
             if draw.programs != programs {
                 draw.programs = programs;
                 draw.needs = None;

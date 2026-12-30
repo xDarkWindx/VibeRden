@@ -512,6 +512,7 @@ impl VkMaxwell3dSink {
             local_format_storage_cache: FxHashMap::default(),
             dual_src_blend_supported: Arc::new(AtomicBool::new(false)),
             list_restart: Arc::new(AtomicU8::new(0)),
+            conditional_rendering_supported: Arc::new(AtomicBool::new(false)),
             demote_supported: Arc::new(AtomicBool::new(false)),
             storage_image_extended_formats_supported: Arc::new(AtomicBool::new(true)),
             device_local_bytes: Arc::new(AtomicU64::new(0)),

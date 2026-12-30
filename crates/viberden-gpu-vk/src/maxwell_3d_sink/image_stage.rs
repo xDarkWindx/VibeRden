@@ -144,6 +144,7 @@ pub(super) struct ImageStage {
     pub(super) dual_src_blend_supported: Arc<AtomicBool>,
     /// [`crate::maxwell_3d_state::ListRestart`] of the host as bits; nothing until the worker opens its session.
     pub(super) list_restart: Arc<AtomicU8>,
+    pub(super) conditional_rendering_supported: Arc<AtomicBool>,
     pub(super) demote_supported: Arc<AtomicBool>,
     pub(super) storage_image_extended_formats_supported: Arc<AtomicBool>,
     /// `DEVICE_LOCAL` heap bytes of the live device (`0` until the worker opens it); sizes the
@@ -527,6 +528,7 @@ impl ImageStage {
             let worker_format_storage_support = Arc::clone(&self.format_storage_support);
             let worker_dual_src_blend = Arc::clone(&self.dual_src_blend_supported);
             let worker_list_restart = Arc::clone(&self.list_restart);
+            let worker_cond_render = Arc::clone(&self.conditional_rendering_supported);
             let worker_demote = Arc::clone(&self.demote_supported);
             let worker_si_ext_fmts = Arc::clone(&self.storage_image_extended_formats_supported);
             let worker_device_local_bytes = Arc::clone(&self.device_local_bytes);
@@ -583,6 +585,7 @@ impl ImageStage {
                         format_storage_support: worker_format_storage_support,
                         dual_src_blend_supported: worker_dual_src_blend,
                         list_restart: worker_list_restart,
+                        conditional_rendering_supported: worker_cond_render,
                         demote_supported: worker_demote,
                         storage_image_extended_formats_supported: worker_si_ext_fmts,
                         device_local_bytes: worker_device_local_bytes,

@@ -69,9 +69,9 @@ pub use maxwell_3d::{
     Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkPipeline, Maxwell3dVkSession,
     PipelineCacheIdentity, PipelineCompileRequest, Vk3dPerfSnapshot, color_output_type_for_rt,
     decode_pipeline_cache_blob, encode_pipeline_cache_blob, global_desc_diag,
-    global_desc_pm_diag, global_desc_ubo_np_split, global_render_pass_diag,
+    global_desc_pm_diag, global_desc_ubo_np_split, global_gpu_cond_diag, global_render_pass_diag,
     load_pipeline_cache_from_disk, map_rt_format_to_vk, pixel_format_to_maxwell_rt,
-    save_pipeline_cache_to_disk,
+    record_gpu_cond_cpu_fallback, record_gpu_cond_cpu_fast, save_pipeline_cache_to_disk,
 };
 pub use maxwell_3d_pool::{
     DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, ShaderBuildCounters,

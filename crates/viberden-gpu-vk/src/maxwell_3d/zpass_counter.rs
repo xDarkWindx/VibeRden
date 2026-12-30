@@ -5,20 +5,401 @@
 //! order of the stream and adds them up once the GPU finished them.
 
 use std::collections::VecDeque;
+use std::ops::BitOr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
-use viberden_gpu_core::maxwell::{Maxwell3dReportValue, counter_report_bytes};
+use viberden_gpu_core::maxwell::{
+    Maxwell3dReportValue, RENDER_REPORT_BYTES, RenderTest, counter_report_bytes,
+};
 use viberden_types::{ChannelHandle, GpuFenceSeq};
 
 use super::perf::Vk3dPerfAtomics;
 use super::ssbos::{NULL_SSBO_CONTENT_ID, SCRATCH_SSBO_CONTENT_ID};
 use super::{Maxwell3dVkSession, Res, SsboReadback, finished_err};
 use crate::VkBackendError as E;
+use crate::astc_gpu::create_compute_pipeline;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context::VkHeadlessContext;
 use crate::context_probe::vk_err;
-use crate::resident_surfaces::FxHashMap;
-use crate::resources::dev_handles;
+use crate::resident_surfaces::{FxHashMap, FxHashSet};
+use crate::resources::{VkBufferEntry, dev_handles};
+
+static GPU_COND_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static GPU_COND_PRED: AtomicU64 = AtomicU64::new(0);
+static GPU_COND_CONST_T: AtomicU64 = AtomicU64::new(0);
+static GPU_COND_CONST_F: AtomicU64 = AtomicU64::new(0);
+static GPU_COND_DRAWS_COND: AtomicU64 = AtomicU64::new(0);
+static GPU_COND_DRAWS_CULLED: AtomicU64 = AtomicU64::new(0);
+static GPU_COND_CPU_FAST: AtomicU64 = AtomicU64::new(0);
+static GPU_COND_CPU_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn record_gpu_cond_cpu_fast() {
+    GPU_COND_CPU_FAST.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn record_gpu_cond_cpu_fallback() {
+    GPU_COND_CPU_FALLBACK.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_gpu_cond_deferred() {
+    GPU_COND_DEFERRED.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn record_gpu_cond_draw_predicated() {
+    GPU_COND_DRAWS_COND.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn record_gpu_cond_draw_const_culled() {
+    GPU_COND_DRAWS_CULLED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Returns `[deferred, gpu_pred, const_t, const_f, draws_cond, draws_culled, cpu_fast, cpu_fallback]`.
+#[must_use]
+pub fn global_gpu_cond_diag() -> [u64; 8] {
+    [
+        GPU_COND_DEFERRED.load(Ordering::Relaxed),
+        GPU_COND_PRED.load(Ordering::Relaxed),
+        GPU_COND_CONST_T.load(Ordering::Relaxed),
+        GPU_COND_CONST_F.load(Ordering::Relaxed),
+        GPU_COND_DRAWS_COND.load(Ordering::Relaxed),
+        GPU_COND_DRAWS_CULLED.load(Ordering::Relaxed),
+        GPU_COND_CPU_FAST.load(Ordering::Relaxed),
+        GPU_COND_CPU_FALLBACK.load(Ordering::Relaxed),
+    ]
+}
+
+const ZPASS_COND_EVAL_SPV: &[u8] = include_bytes!("../../shaders/zpass_cond_eval.spv");
+const QUERY_SCRATCH_U32: u32 = 0;
+const PRED_BASE_U32: u32 = 17_408;
+const OP_BASE_U32: u32 = 21_504;
+const MAX_QUERY_SCRATCH: usize = 4096;
+const MAX_GPU_CHANNELS: usize = 512;
+const MAX_GPU_REPORT_SLOTS: usize = 4096;
+const MAX_GPU_PREDS: usize = 4096;
+const MAX_GPU_OPS_PER_DISPATCH: usize = 2048;
+const STATE_BUF_BYTES: u64 =
+    ((OP_BASE_U32 as u64) + (MAX_GPU_OPS_PER_DISPATCH as u64) * 4) * 4;
+
+const OP_SET_CH: u32 = 1;
+const OP_ADD_CH_QUERY: u32 = 3;
+const OP_WRITE_REP_CH: u32 = 4;
+const OP_WRITE_REP_IMM: u32 = 5;
+const OP_LOAD_A_REP: u32 = 6;
+const OP_LOAD_A_IMM: u32 = 7;
+const OP_LOAD_B_REP: u32 = 8;
+const OP_LOAD_B_IMM: u32 = 9;
+const OP_EVAL_COND: u32 = 10;
+
+/// Resolved conditional rendering predicate for a deferred `cond_seq` on `vk-worker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GpuCondState {
+    Constant(bool),
+    GpuPredicate { buffer: vk::Buffer, offset: u64 },
+}
+
+/// Lazily initialized Vulkan compute resources for GPU-side ZPass accumulation & condition eval.
+struct ZPassGpuEvaluator {
+    state_buf: VkBufferEntry,
+    ds_layout: vk::DescriptorSetLayout,
+    desc_pool: vk::DescriptorPool,
+    desc_set: vk::DescriptorSet,
+    pipe_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+impl ZPassGpuEvaluator {
+    fn create(ctx: &VkHeadlessContext, dev: &ash::Device, cb: vk::CommandBuffer) -> Res<Self> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            .bitor(vk::BufferUsageFlags::TRANSFER_DST)
+            .bitor(vk::BufferUsageFlags::TRANSFER_SRC)
+            .bitor(vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT);
+        let state_buf = VkBufferEntry::create(
+            ctx,
+            STATE_BUF_BYTES,
+            usage,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            true,
+        )?;
+        let binding = vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE);
+        let dsl_info =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(std::slice::from_ref(&binding));
+        // SAFETY: `dev` is live and `dsl_info` describes one compute SSBO binding.
+        let ds_layout = match unsafe { dev.create_descriptor_set_layout(&dsl_info, None) } {
+            Ok(l) => l,
+            Err(r) => {
+                state_buf.destroy(ctx);
+                return Err(vk_err("vkCreateDescriptorSetLayout(zpass_cond)", r));
+            }
+        };
+        let (pipe_layout, pipeline) = match create_compute_pipeline(
+            dev,
+            ZPASS_COND_EVAL_SPV,
+            ds_layout,
+            4,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                // SAFETY: `ds_layout` was just created and is unused.
+                unsafe { dev.destroy_descriptor_set_layout(ds_layout, None) };
+                state_buf.destroy(ctx);
+                return Err(err);
+            }
+        };
+        let pool_size = vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1);
+        let dp_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(std::slice::from_ref(&pool_size));
+        // SAFETY: `dev` is live and `dp_info` requests 1 SSBO descriptor set.
+        let desc_pool = match unsafe { dev.create_descriptor_pool(&dp_info, None) } {
+            Ok(p) => p,
+            Err(r) => {
+                // SAFETY: Cleanup after pool creation failure.
+                unsafe { dev.destroy_pipeline(pipeline, None) };
+                unsafe { dev.destroy_pipeline_layout(pipe_layout, None) };
+                unsafe { dev.destroy_descriptor_set_layout(ds_layout, None) };
+                state_buf.destroy(ctx);
+                return Err(vk_err("vkCreateDescriptorPool(zpass_cond)", r));
+            }
+        };
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(desc_pool)
+            .set_layouts(std::slice::from_ref(&ds_layout));
+        // SAFETY: `desc_pool` has capacity for 1 set matching `ds_layout`.
+        let sets = match unsafe { dev.allocate_descriptor_sets(&alloc_info) } {
+            Ok(s) => s,
+            Err(r) => {
+                // SAFETY: Cleanup after set allocation failure.
+                unsafe { dev.destroy_descriptor_pool(desc_pool, None) };
+                unsafe { dev.destroy_pipeline(pipeline, None) };
+                unsafe { dev.destroy_pipeline_layout(pipe_layout, None) };
+                unsafe { dev.destroy_descriptor_set_layout(ds_layout, None) };
+                state_buf.destroy(ctx);
+                return Err(vk_err("vkAllocateDescriptorSets(zpass_cond)", r));
+            }
+        };
+        let Some(&desc_set) = sets.first() else {
+            // SAFETY: Cleanup on unexpected empty set vec.
+            unsafe { dev.destroy_descriptor_pool(desc_pool, None) };
+            unsafe { dev.destroy_pipeline(pipeline, None) };
+            unsafe { dev.destroy_pipeline_layout(pipe_layout, None) };
+            unsafe { dev.destroy_descriptor_set_layout(ds_layout, None) };
+            state_buf.destroy(ctx);
+            return Err(E::RecorderStateViolation("empty_zpass_cond_desc_set"));
+        };
+        let buf_info = vk::DescriptorBufferInfo::default()
+            .buffer(state_buf.buffer)
+            .offset(0)
+            .range(STATE_BUF_BYTES);
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(desc_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(std::slice::from_ref(&buf_info));
+        // SAFETY: `desc_set` and `state_buf.buffer` are live on `dev`.
+        unsafe { dev.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
+        // Zero-fill state buffer once before first use.
+        // SAFETY: `cb` is recording outside any render pass; `state_buf` is 4-byte aligned.
+        unsafe { dev.cmd_fill_buffer(cb, state_buf.buffer, 0, STATE_BUF_BYTES, 0) };
+        let init_barrier = vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    .bitor(vk::AccessFlags::SHADER_WRITE)
+                    .bitor(vk::AccessFlags::TRANSFER_WRITE),
+            )
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(state_buf.buffer)
+            .offset(0)
+            .size(STATE_BUF_BYTES);
+        // SAFETY: `cb` is recording outside any render pass.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER.bitor(vk::PipelineStageFlags::TRANSFER),
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&init_barrier),
+                &[],
+            );
+        }
+        Ok(Self {
+            state_buf,
+            ds_layout,
+            desc_pool,
+            desc_set,
+            pipe_layout,
+            pipeline,
+        })
+    }
+
+    fn dispatch_chunk(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        queries: &[QuerySlot],
+        ops: &[[u32; 4]],
+    ) {
+        if ops.is_empty() {
+            return;
+        }
+        let buf = self.state_buf.buffer;
+        let pre_transfer = vk::BufferMemoryBarrier::default()
+            .src_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    .bitor(vk::AccessFlags::SHADER_WRITE)
+                    .bitor(vk::AccessFlags::TRANSFER_WRITE),
+            )
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buf)
+            .offset(0)
+            .size(STATE_BUF_BYTES);
+        // SAFETY: `cb` is recording outside any render pass; `buf` is valid.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER.bitor(vk::PipelineStageFlags::TRANSFER),
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&pre_transfer),
+                &[],
+            );
+        }
+        let mut q_off_idx = 0usize;
+        for stretch in stretches(queries) {
+            if let Some(first) = stretch.first() {
+                let count = u32::try_from(stretch.len()).unwrap_or(0);
+                let dst_offset = (u64::from(QUERY_SCRATCH_U32) * 4)
+                    .saturating_add((q_off_idx as u64).saturating_mul(8));
+                let flags = vk::QueryResultFlags::TYPE_64.bitor(vk::QueryResultFlags::WAIT);
+                // SAFETY: `cb` is outside any render pass; queries in `stretch` were ended before
+                // this copy and stay pinned until this batch finishes.
+                unsafe {
+                    dev.cmd_copy_query_pool_results(
+                        cb,
+                        first.pool,
+                        first.index,
+                        count,
+                        buf,
+                        dst_offset,
+                        8,
+                        flags,
+                    );
+                }
+            }
+            q_off_idx = q_off_idx.saturating_add(stretch.len());
+        }
+        let mut op_bytes = Vec::with_capacity(ops.len().saturating_mul(16));
+        for word_quad in ops {
+            for w in word_quad {
+                op_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        // SAFETY: `cb` is outside any render pass; `OP_BASE_U32 * 4` and `op_bytes.len()` are
+        // multiples of 4 and `op_bytes.len() <= 32768 <= 65536`.
+        unsafe {
+            dev.cmd_update_buffer(cb, buf, u64::from(OP_BASE_U32) * 4, &op_bytes);
+        }
+        let to_compute = vk::BufferMemoryBarrier::default()
+            .src_access_mask(
+                vk::AccessFlags::TRANSFER_WRITE.bitor(vk::AccessFlags::SHADER_WRITE),
+            )
+            .dst_access_mask(vk::AccessFlags::SHADER_READ.bitor(vk::AccessFlags::SHADER_WRITE))
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buf)
+            .offset(0)
+            .size(STATE_BUF_BYTES);
+        // SAFETY: `cb` is recording outside any render pass.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER.bitor(vk::PipelineStageFlags::COMPUTE_SHADER),
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&to_compute),
+                &[],
+            );
+        }
+        // SAFETY: `self.pipeline` is a live compute pipeline on `dev`.
+        unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline) };
+        // SAFETY: `self.desc_set` matches `self.pipe_layout` set 0.
+        unsafe {
+            dev.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipe_layout,
+                0,
+                std::slice::from_ref(&self.desc_set),
+                &[],
+            );
+        }
+        let op_count = u32::try_from(ops.len()).unwrap_or(0);
+        // SAFETY: Push constant range `[0..4)` is declared for `COMPUTE` in `self.pipe_layout`.
+        unsafe {
+            dev.cmd_push_constants(
+                cb,
+                self.pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &op_count.to_le_bytes(),
+            );
+        }
+        // SAFETY: Compute pipeline, descriptor set, and push constants are bound above.
+        unsafe { dev.cmd_dispatch(cb, 1, 1, 1) };
+        let to_cond = vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT
+                    .bitor(vk::AccessFlags::SHADER_READ)
+                    .bitor(vk::AccessFlags::SHADER_WRITE),
+            )
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buf)
+            .offset(0)
+            .size(STATE_BUF_BYTES);
+        // SAFETY: `cb` is recording outside any render pass; `VK_EXT_conditional_rendering` is enabled.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT
+                    .bitor(vk::PipelineStageFlags::COMPUTE_SHADER),
+                vk::DependencyFlags::empty(),
+                &[],
+                std::slice::from_ref(&to_cond),
+                &[],
+            );
+        }
+    }
+
+    fn destroy(self, ctx: &VkHeadlessContext, dev: &ash::Device) {
+        // SAFETY: Caller waited for device idle.
+        unsafe { dev.destroy_descriptor_pool(self.desc_pool, None) };
+        unsafe { dev.destroy_pipeline(self.pipeline, None) };
+        unsafe { dev.destroy_pipeline_layout(self.pipe_layout, None) };
+        unsafe { dev.destroy_descriptor_set_layout(self.ds_layout, None) };
+        self.state_buf.destroy(ctx);
+    }
+}
 
 const QUERIES_PER_POOL: u32 = 4096;
 const PAGE_BYTES: usize = 0x1000;
@@ -39,7 +420,7 @@ pub(crate) const fn is_report_page_id(id: u64) -> bool {
 }
 
 /// Occlusion query of one stretch of draws.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct QuerySlot {
     pool: vk::QueryPool,
     index: u32,
@@ -182,6 +563,48 @@ impl ReportPage {
         runs
     }
 
+    fn read_u64_if_written(&self, offset: usize) -> Option<u64> {
+        if offset.saturating_add(8) > PAGE_BYTES {
+            return None;
+        }
+        for byte in offset..offset.saturating_add(8) {
+            let word_idx = byte / 64;
+            let bit = 1_u64 << (byte % 64);
+            if (self.written.get(word_idx).copied().unwrap_or(0) & bit) == 0 {
+                return None;
+            }
+        }
+        let slice = self.bytes.get(offset..offset.saturating_add(8))?;
+        let arr: [u8; 8] = slice.try_into().ok()?;
+        Some(u64::from_le_bytes(arr))
+    }
+
+    fn collect_written_u64_slots(&self) -> Vec<(u16, u64)> {
+        let mut out = Vec::new();
+        let mut mask = self.written_word_mask;
+        while mask != 0 {
+            let word_idx = mask.trailing_zeros() as usize;
+            mask &= mask.wrapping_sub(1);
+            let Some(&word) = self.written.get(word_idx) else {
+                continue;
+            };
+            let base = word_idx.saturating_mul(64);
+            for sub in 0..8usize {
+                let byte_mask = 0xFF_u64 << (sub * 8);
+                if (word & byte_mask) == byte_mask {
+                    let off = base.saturating_add(sub * 8);
+                    if let Some(slice) = self.bytes.get(off..off.saturating_add(8))
+                        && let Ok(arr) = <[u8; 8]>::try_from(slice)
+                        && let Ok(off16) = u16::try_from(off)
+                    {
+                        out.push((off16, u64::from_le_bytes(arr)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn take_written(&mut self) -> Vec<(usize, Vec<u8>)> {
         let runs = self.written_runs();
         let mut mask = self.written_word_mask;
@@ -216,6 +639,12 @@ pub(crate) struct ZPassLedger {
     waiting: u64,
     /// Whether a page has news.
     has_news: bool,
+    /// Settled `(cond_seq, paints)` preserved across session reconfigurations.
+    preserved_conds: Vec<(u64, bool)>,
+    /// Recent landed report pages `(write_seq, [(offset, u64_val)])` for race-free GPU condition
+    /// evaluation when a report page early-lands between `ImageStage` and `vk-worker`.
+    last_landed_reports: FxHashMap<u64, (u64, Vec<(u16, u64)>)>,
+    last_landed_order: VecDeque<u64>,
 }
 
 impl ZPassLedger {
@@ -378,12 +807,38 @@ impl ZPassLedger {
         out
     }
 
-    fn finalize_known_pages(&mut self, landed: &[(u64, bool)]) {
+    fn record_last_landed(&mut self, id: u64, write_seq: u64, slots: Vec<(u16, u64)>) {
+        if slots.is_empty() {
+            return;
+        }
+        if !self.last_landed_reports.contains_key(&id) {
+            if self.last_landed_order.len() >= 128
+                && let Some(evict) = self.last_landed_order.pop_front()
+            {
+                let _ = self.last_landed_reports.remove(&evict);
+            }
+            self.last_landed_order.push_back(id);
+        }
+        self.last_landed_reports.insert(id, (write_seq, slots));
+    }
+
+    pub(crate) fn set_cond_constant_without_session(&mut self, cond_seq: u64, paints: bool) {
+        if self.preserved_conds.len() >= 256 {
+            let _ = self.preserved_conds.remove(0);
+        }
+        self.preserved_conds.push((cond_seq, paints));
+    }
+
+    fn finalize_known_pages(&mut self, landed: &[(u64, bool)]) -> Vec<u64> {
+        let mut removed = Vec::new();
         for &(id, ok) in landed {
-            if ok {
-                let _ = self.pages.remove(&id);
+            if ok && let Some(page) = self.pages.remove(&id) {
+                let slots = page.collect_written_u64_slots();
+                self.record_last_landed(id, page.write_seq, slots);
+                removed.push(id);
             }
         }
+        removed
     }
 
     #[cfg(test)]
@@ -412,18 +867,36 @@ impl ZPassLedger {
 
     /// Takes the known report bytes of these pages (all of them without `ids`).
     pub(crate) fn take_pages(&mut self, ids: Option<&[u64]>) -> Vec<SsboReadback> {
+        self.take_pages_with_removed(ids).0
+    }
+
+    fn take_pages_with_removed(&mut self, ids: Option<&[u64]>) -> (Vec<SsboReadback>, Vec<u64>) {
         let mut out = Vec::new();
+        let mut landed_snapshots = Vec::new();
+        let mut removed = Vec::new();
         self.pages.retain(|&id, page| {
             if ids.is_some_and(|ids| !ids.contains(&id)) {
                 return true;
+            }
+            let slots = page.collect_written_u64_slots();
+            if !slots.is_empty() {
+                landed_snapshots.push((id, page.write_seq, slots));
             }
             let runs = page.take_written();
             if !runs.is_empty() {
                 out.push((id, runs));
             }
-            page.waiting > 0
+            if page.waiting > 0 {
+                true
+            } else {
+                removed.push(id);
+                false
+            }
         });
-        out
+        for (id, write_seq, slots) in landed_snapshots {
+            self.record_last_landed(id, write_seq, slots);
+        }
+        (out, removed)
     }
 }
 
@@ -441,9 +914,241 @@ pub(super) struct ZPassCounters {
     pools: Vec<vk::QueryPool>,
     /// Queries that were reset and nobody uses.
     free: Vec<QuerySlot>,
+    /// Lazily allocated GPU compute evaluator for `VK_EXT_conditional_rendering`.
+    gpu_eval: Option<ZPassGpuEvaluator>,
+    /// Events recorded in the current batch not yet flushed to `gpu_eval`.
+    gpu_recording: Vec<CounterEvent>,
+    recycled_gpu_events: Vec<CounterEvent>,
+    /// Submitted batches' events not yet flushed to `gpu_eval`.
+    gpu_submitted: VecDeque<(u64, Vec<CounterEvent>)>,
+    /// Dense GPU channel indices `[0..512)` in `CH_BASE_U32`.
+    gpu_channel_map: FxHashMap<ChannelHandle, u32>,
+    /// Channels whose GPU accumulator matches all settled events prior to `gpu_submitted`.
+    gpu_synced_channels: FxHashSet<ChannelHandle>,
+    /// Dense GPU report slots `[0..4096)` in `REP_BASE_U32` for `(page_id, offset)`.
+    gpu_report_slots: FxHashMap<(u64, u16), u32>,
+    gpu_report_slots_by_page: FxHashMap<u64, Vec<u16>>,
+    gpu_free_report_slots: Vec<u32>,
+    gpu_next_report_slot: u32,
+    /// Pages that received a sub-8-byte or misaligned report (must settle on CPU).
+    gpu_report_pages_invalid: FxHashSet<u64>,
+    /// Queries copied by `vkCmdCopyQueryPoolResults` in the current unsealed batch.
+    pinned_recording: Vec<QuerySlot>,
+    /// Submitted batches holding pins on copied queries until `copy_fence <= completed`.
+    pinned_submitted: VecDeque<(u64, Vec<QuerySlot>)>,
+    pinned_queries: FxHashMap<QuerySlot, u32>,
+    /// Finished queries waiting for their `pinned_queries` count to reach 0 before host reset.
+    deferred_reset_queries: Vec<QuerySlot>,
+    /// Ring cursor and in-flight fences for predicate words in `PRED_BASE_U32`.
+    next_pred_idx: usize,
+    pred_used_in_recording: Vec<usize>,
+    pred_in_flight_fence: Vec<u64>,
+    /// Resolved states for recent `cond_seq` identifiers.
+    cond_states: FxHashMap<u64, GpuCondState>,
+    cond_order: VecDeque<u64>,
 }
 
 impl ZPassCounters {
+    fn record_samples(&mut self, counter: ChannelHandle, slot: QuerySlot) {
+        self.ledger.samples(counter, slot);
+        self.gpu_recording.push(CounterEvent::Samples(counter, slot));
+    }
+
+    fn record_clear(&mut self, counter: ChannelHandle) {
+        self.ledger.clear(counter);
+        self.gpu_recording.push(CounterEvent::Clear(counter));
+    }
+
+    fn record_report(&mut self, value: Maxwell3dReportValue, target: ZPassReportTarget) {
+        if target.byte_len < 8 || (target.offset & 7) != 0 {
+            self.gpu_report_pages_invalid.insert(target.page);
+        }
+        self.ledger.report(value, target);
+        self.gpu_recording.push(CounterEvent::Report(value, target));
+    }
+
+    fn seal(&mut self, fence: u64) {
+        self.ledger.seal(fence);
+        if !self.gpu_recording.is_empty() {
+            let mut next_buf = std::mem::take(&mut self.recycled_gpu_events);
+            next_buf.clear();
+            let events = std::mem::replace(&mut self.gpu_recording, next_buf);
+            self.gpu_submitted.push_back((fence, events));
+        }
+        if !self.pinned_recording.is_empty() {
+            let pinned = std::mem::take(&mut self.pinned_recording);
+            self.pinned_submitted.push_back((fence, pinned));
+        }
+        if !self.pred_used_in_recording.is_empty() {
+            if self.pred_in_flight_fence.len() < MAX_GPU_PREDS {
+                self.pred_in_flight_fence.resize(MAX_GPU_PREDS, 0);
+            }
+            for idx in self.pred_used_in_recording.drain(..) {
+                if let Some(slot) = self.pred_in_flight_fence.get_mut(idx) {
+                    *slot = (*slot).max(fence);
+                }
+            }
+        }
+    }
+
+    fn free_gpu_report_slot(&mut self, page: u64, offset: u16) {
+        if let Some(rep_idx) = self.gpu_report_slots.remove(&(page, offset)) {
+            self.gpu_free_report_slots.push(rep_idx);
+        }
+    }
+
+    fn clear_gpu_report_page(&mut self, page: u64) {
+        self.gpu_report_pages_invalid.remove(&page);
+        if let Some(offsets) = self.gpu_report_slots_by_page.remove(&page) {
+            for off in offsets {
+                if let Some(rep_idx) = self.gpu_report_slots.remove(&(page, off)) {
+                    self.gpu_free_report_slots.push(rep_idx);
+                }
+            }
+        }
+    }
+
+    fn alloc_gpu_report_slot(&mut self, page: u64, offset: u16) -> Option<u32> {
+        if let Some(&existing) = self.gpu_report_slots.get(&(page, offset)) {
+            return Some(existing);
+        }
+        let idx = if let Some(reused) = self.gpu_free_report_slots.pop() {
+            reused
+        } else {
+            let cur = self.gpu_next_report_slot;
+            if usize::try_from(cur).unwrap_or(usize::MAX) >= MAX_GPU_REPORT_SLOTS {
+                return None;
+            }
+            self.gpu_next_report_slot = cur.saturating_add(1);
+            cur
+        };
+        self.gpu_report_slots.insert((page, offset), idx);
+        self.gpu_report_slots_by_page
+            .entry(page)
+            .or_default()
+            .push(offset);
+        Some(idx)
+    }
+
+    fn set_cond_state(&mut self, cond_seq: u64, state: GpuCondState) {
+        if !self.cond_states.contains_key(&cond_seq) {
+            if self.cond_order.len() >= MAX_GPU_PREDS
+                && let Some(old) = self.cond_order.pop_front()
+            {
+                let _ = self.cond_states.remove(&old);
+            }
+            self.cond_order.push_back(cond_seq);
+        }
+        self.cond_states.insert(cond_seq, state);
+    }
+
+    pub(super) fn cond_state(&self, cond_seq: u64) -> Option<GpuCondState> {
+        self.cond_states.get(&cond_seq).copied()
+    }
+
+    fn needs_gpu_for_slots(&self, page_id: u64, off_a: u16, opt_off_b: Option<u16>) -> bool {
+        if self.gpu_report_slots.contains_key(&(page_id, off_a))
+            || opt_off_b.is_some_and(|ob| self.gpu_report_slots.contains_key(&(page_id, ob)))
+        {
+            return true;
+        }
+        let matches_target = |ev: &CounterEvent| {
+            matches!(
+                ev,
+                CounterEvent::Report(_, t)
+                    if t.page == page_id && (t.offset == off_a || opt_off_b == Some(t.offset))
+            )
+        };
+        self.gpu_recording.iter().any(matches_target)
+            || self
+                .gpu_submitted
+                .iter()
+                .any(|(_, evs)| evs.iter().any(matches_target))
+    }
+
+    fn read_cpu_slot(
+        &self,
+        page_id: u64,
+        expected_write_seq: u64,
+        off: u16,
+        ram_fallback: &[u8; RENDER_REPORT_BYTES],
+        fallback_slice_off: usize,
+    ) -> u64 {
+        if let Some(page) = self.ledger.pages.get(&page_id)
+            && let Some(v) = page.read_u64_if_written(usize::from(off))
+        {
+            return v;
+        }
+        if let Some((wseq, slots)) = self.ledger.last_landed_reports.get(&page_id)
+            && *wseq == expected_write_seq
+            && let Some(&(_, v)) = slots.iter().find(|&&(o, _)| o == off)
+        {
+            return v;
+        }
+        ram_fallback
+            .get(fallback_slice_off..fallback_slice_off.saturating_add(8))
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .map_or(0, u64::from_le_bytes)
+    }
+
+    fn eval_test_u64(test: RenderTest, a: u64, b: u64) -> bool {
+        let mut buf = [0_u8; RENDER_REPORT_BYTES];
+        buf[..8].copy_from_slice(&a.to_le_bytes());
+        buf[16..24].copy_from_slice(&b.to_le_bytes());
+        test.paints(&buf)
+    }
+
+    fn pin_queries(&mut self, slots: &[QuerySlot]) {
+        for &slot in slots {
+            *self.pinned_queries.entry(slot).or_insert(0) += 1;
+            self.pinned_recording.push(slot);
+        }
+    }
+
+    fn unpin_completed_queries(&mut self, dev: &ash::Device, completed: u64) {
+        let mut any_unpinned = false;
+        while self
+            .pinned_submitted
+            .front()
+            .is_some_and(|&(fence, _)| fence <= completed)
+        {
+            let Some((_, slots)) = self.pinned_submitted.pop_front() else {
+                break;
+            };
+            for slot in slots {
+                if let Some(cnt) = self.pinned_queries.get_mut(&slot) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        let _ = self.pinned_queries.remove(&slot);
+                        any_unpinned = true;
+                    }
+                }
+            }
+        }
+        if any_unpinned && !self.deferred_reset_queries.is_empty() {
+            let mut ready = Vec::new();
+            self.deferred_reset_queries.retain(|&slot| {
+                if self.pinned_queries.contains_key(&slot) {
+                    true
+                } else {
+                    ready.push(slot);
+                    false
+                }
+            });
+            if !ready.is_empty() {
+                ready.sort_unstable();
+                for stretch in stretches(&ready) {
+                    if let Some(first) = stretch.first() {
+                        let count = u32::try_from(stretch.len()).unwrap_or(0);
+                        // SAFETY: `hostQueryReset` is enabled and no batch uses these queries anymore.
+                        unsafe { dev.reset_query_pool(first.pool, first.index, count) };
+                    }
+                }
+                self.free.extend(ready.into_iter().rev());
+            }
+        }
+    }
+
     fn take_query(&mut self, dev: &ash::Device) -> Res<QuerySlot> {
         if self.free.is_empty() {
             let info = vk::QueryPoolCreateInfo::default()
@@ -476,6 +1181,32 @@ impl ZPassCounters {
     }
 
     pub(super) fn settle(&mut self, dev: &ash::Device, completed: u64) -> Res<()> {
+        if !self.pinned_submitted.is_empty() {
+            self.unpin_completed_queries(dev, completed);
+        }
+        while self
+            .gpu_submitted
+            .front()
+            .is_some_and(|&(fence, _)| fence <= completed)
+        {
+            let Some((_, mut events)) = self.gpu_submitted.pop_front() else {
+                break;
+            };
+            for ev in events.drain(..) {
+                match ev {
+                    CounterEvent::Samples(ch, _) | CounterEvent::Clear(ch) => {
+                        self.gpu_synced_channels.remove(&ch);
+                    }
+                    CounterEvent::Report(_, target) => {
+                        self.free_gpu_report_slot(target.page, target.offset);
+                    }
+                }
+            }
+            if events.capacity() <= 16_384 && events.capacity() > self.recycled_gpu_events.capacity()
+            {
+                self.recycled_gpu_events = events;
+            }
+        }
         if !self.ledger.has_submitted_up_to(completed) {
             return Ok(());
         }
@@ -496,15 +1227,27 @@ impl ZPassCounters {
                 break;
             };
             rest = others;
-            let count = u32::try_from(stretch.len()).unwrap_or(0);
             let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY;
             // SAFETY: the submissions that used the queries finished, and `results` holds both
             // values for each of them.
             let read =
                 unsafe { dev.get_query_pool_results(first.pool, first.index, results, flags) };
-            // SAFETY: `hostQueryReset` is enabled and the GPU no longer uses the queries.
-            unsafe { dev.reset_query_pool(first.pool, first.index, count) };
             outcome = outcome.and(were_read(read));
+        }
+        let mut unpinned = Vec::with_capacity(slots.len());
+        for &slot in &slots {
+            if self.pinned_queries.contains_key(&slot) {
+                self.deferred_reset_queries.push(slot);
+            } else {
+                unpinned.push(slot);
+            }
+        }
+        for stretch in stretches(&unpinned) {
+            if let Some(first) = stretch.first() {
+                let count = u32::try_from(stretch.len()).unwrap_or(0);
+                // SAFETY: `hostQueryReset` is enabled and no batch uses these unpinned queries.
+                unsafe { dev.reset_query_pool(first.pool, first.index, count) };
+            }
         }
         self.ledger.settle(completed, |slot| {
             let at = slots.binary_search(&slot);
@@ -512,13 +1255,20 @@ impl ZPassCounters {
             samples.map_or(0, |&samples| counted_samples(samples))
         });
         // The last one is taken first, so draws use consecutive queries.
-        self.free.extend(slots.into_iter().rev());
+        self.free.extend(unpinned.into_iter().rev());
         outcome
     }
 
-    /// Destroys the queries. The device must be idle.
-    pub(super) fn destroy(&mut self, dev: &ash::Device) {
+    /// Destroys the queries and GPU evaluator. The device must be idle.
+    pub(super) fn destroy(&mut self, ctx: &VkHeadlessContext, dev: &ash::Device) {
+        if let Some(eval) = self.gpu_eval.take() {
+            eval.destroy(ctx, dev);
+        }
         self.free.clear();
+        self.deferred_reset_queries.clear();
+        self.pinned_queries.clear();
+        self.pinned_recording.clear();
+        self.pinned_submitted.clear();
         for pool in self.pools.drain(..) {
             // SAFETY: the caller waited for the device.
             unsafe { dev.destroy_query_pool(pool, None) };
@@ -591,7 +1341,7 @@ impl Maxwell3dVkSession {
             // SAFETY: `cb` is inside a render pass, and the query was reset and is not in use.
             unsafe { dev.cmd_begin_query(cb, slot.pool, slot.index, flags) };
             self.zpass.open = Some((counter, slot));
-            self.zpass.ledger.samples(counter, slot);
+            self.zpass.record_samples(counter, slot);
         }
         Ok(())
     }
@@ -604,7 +1354,7 @@ impl Maxwell3dVkSession {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
         let slot = self.zpass.take_query(dev)?;
-        self.zpass.ledger.samples(counter, slot);
+        self.zpass.record_samples(counter, slot);
         Ok(Some((slot, self.zpass_query_flags())))
     }
 
@@ -624,14 +1374,14 @@ impl Maxwell3dVkSession {
     /// Without a command buffer being recorded, the events depend only on submitted work.
     fn seal_zpass_without_batch(&mut self) {
         if self.pending_cb.is_none() {
-            self.zpass.ledger.seal(self.fence_seq.get());
+            self.zpass.seal(self.fence_seq.get());
         }
     }
 
     pub(super) fn seal_zpass_of_submission(&mut self, cb: vk::CommandBuffer, fence: GpuFenceSeq) {
         // The events belong to the batch, which may still be recording when another one goes out.
         if self.pending_cb.is_none_or(|batch| batch == cb) {
-            self.zpass.ledger.seal(fence.get());
+            self.zpass.seal(fence.get());
         }
     }
 
@@ -641,7 +1391,7 @@ impl Maxwell3dVkSession {
 
     pub(crate) fn clear_zpass_counter(&mut self, counter: ChannelHandle) -> Res<()> {
         self.end_zpass_stretch()?;
-        self.zpass.ledger.clear(counter);
+        self.zpass.record_clear(counter);
         self.seal_zpass_without_batch();
         Ok(())
     }
@@ -654,9 +1404,347 @@ impl Maxwell3dVkSession {
         if matches!(value, Maxwell3dReportValue::ZPass(_)) {
             self.end_zpass_stretch()?;
         }
-        self.zpass.ledger.report(value, target);
+        self.zpass.record_report(value, target);
         self.seal_zpass_without_batch();
         Ok(())
+    }
+
+    /// Stores a render condition already resolved to a constant boolean on `ImageStage`.
+    pub(crate) fn set_gpu_render_condition_immediate(&mut self, cond_seq: u64, paints: bool) {
+        if paints {
+            GPU_COND_CONST_T.fetch_add(1, Ordering::Relaxed);
+        } else {
+            GPU_COND_CONST_F.fetch_add(1, Ordering::Relaxed);
+        }
+        self.zpass
+            .set_cond_state(cond_seq, GpuCondState::Constant(paints));
+    }
+
+    /// Evaluates a deferred render condition `cond_seq` in stream order using either already-settled
+    /// CPU values (zero render-pass break) or the GPU compute evaluator + `VK_EXT_conditional_rendering`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single stream-ordered evaluator combining CPU fast-path and GPU compute fallback"
+    )]
+    pub(crate) fn set_gpu_render_condition(
+        &mut self,
+        cond_seq: u64,
+        page: Option<(u64, u64)>,
+        offset: u16,
+        test: RenderTest,
+        ram_fallback: [u8; RENDER_REPORT_BYTES],
+    ) -> Res<()> {
+        let opt_off_b = (test != RenderTest::Counted).then(|| offset.saturating_add(16));
+        // Opportunistically settle already-completed submits without blocking so finished queries
+        // resolve straight to a zero-cost CPU Constant without breaking the active render pass.
+        if !self.zpass.ledger.submitted.is_empty() || !self.zpass.pinned_submitted.is_empty() {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (h, dev) = dev_handles(ctx)?;
+            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+            let completed = unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
+                .map_err(|e| vk_err("vkGetSemaphoreCounterValue", e))?;
+            self.zpass.settle(dev, completed)?;
+        }
+        let Some((page_id, expected_write_seq)) = page else {
+            let paints = test.paints(&ram_fallback);
+            self.set_gpu_render_condition_immediate(cond_seq, paints);
+            return Ok(());
+        };
+        if self.zpass.gpu_report_pages_invalid.contains(&page_id)
+            || !self.device_limits.conditional_rendering
+        {
+            self.finish_zpass_reports(Some(&[page_id]))?;
+            let mut combined = ram_fallback;
+            if let Some(rp) = self.zpass.ledger.pages.get(&page_id) {
+                let base = usize::from(offset);
+                for (i, dst) in combined.iter_mut().take(test.byte_len()).enumerate() {
+                    let b_idx = base.saturating_add(i);
+                    let w_idx = b_idx / 64;
+                    if (rp.written.get(w_idx).copied().unwrap_or(0) & (1_u64 << (b_idx % 64))) != 0
+                        && let Some(&b) = rp.bytes.get(b_idx)
+                    {
+                        *dst = b;
+                    }
+                }
+            }
+            let paints = test.paints(&combined);
+            self.set_gpu_render_condition_immediate(cond_seq, paints);
+            return Ok(());
+        }
+        if !self.zpass.needs_gpu_for_slots(page_id, offset, opt_off_b) {
+            let val_a =
+                self.zpass
+                    .read_cpu_slot(page_id, expected_write_seq, offset, &ram_fallback, 0);
+            let val_b = opt_off_b.map_or(0, |ob| {
+                self.zpass
+                    .read_cpu_slot(page_id, expected_write_seq, ob, &ram_fallback, 16)
+            });
+            let paints = ZPassCounters::eval_test_u64(test, val_a, val_b);
+            self.set_gpu_render_condition_immediate(cond_seq, paints);
+            return Ok(());
+        }
+        // Capacity safety valve: if channel/report tables are full, settle synchronously and reset.
+        if self.zpass.gpu_channel_map.len() >= MAX_GPU_CHANNELS.saturating_sub(8)
+            || (self.zpass.gpu_free_report_slots.is_empty()
+                && usize::try_from(self.zpass.gpu_next_report_slot).unwrap_or(usize::MAX)
+                    >= MAX_GPU_REPORT_SLOTS.saturating_sub(64))
+        {
+            self.settle_zpass_counters()?;
+            self.zpass.gpu_channel_map.clear();
+            self.zpass.gpu_synced_channels.clear();
+            self.zpass.gpu_report_slots.clear();
+            self.zpass.gpu_report_slots_by_page.clear();
+            self.zpass.gpu_free_report_slots.clear();
+            self.zpass.gpu_next_report_slot = 0;
+            let val_a =
+                self.zpass
+                    .read_cpu_slot(page_id, expected_write_seq, offset, &ram_fallback, 0);
+            let val_b = opt_off_b.map_or(0, |ob| {
+                self.zpass
+                    .read_cpu_slot(page_id, expected_write_seq, ob, &ram_fallback, 16)
+            });
+            let paints = ZPassCounters::eval_test_u64(test, val_a, val_b);
+            self.set_gpu_render_condition_immediate(cond_seq, paints);
+            return Ok(());
+        }
+
+        let cb = self.acquire_batched_command_buffer()?;
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            dev.clone()
+        };
+        // Vulkan forbids vkCmdCopyQueryPoolResults / vkCmdUpdateBuffer / vkCmdDispatch inside a
+        // render pass; ending the pass also closes any open occlusion query cleanly.
+        self.end_active_render_pass(&dev, cb);
+
+        if self.zpass.gpu_eval.is_none() {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            self.zpass.gpu_eval = Some(ZPassGpuEvaluator::create(ctx, &dev, cb)?);
+        }
+
+        // Allocate predicate ring slot; wait ONLY if wrapped across > 4096 in-flight predicates.
+        let pred_idx = self.zpass.next_pred_idx & (MAX_GPU_PREDS - 1);
+        self.zpass.next_pred_idx = self.zpass.next_pred_idx.wrapping_add(1);
+        let reuse_fence = self
+            .zpass
+            .pred_in_flight_fence
+            .get(pred_idx)
+            .copied()
+            .unwrap_or(0);
+        if reuse_fence > 0 {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (h, dev_ref) = dev_handles(ctx)?;
+            // SAFETY: `h.timeline_semaphore` is live.
+            let completed = unsafe { dev_ref.get_semaphore_counter_value(h.timeline_semaphore) }
+                .map_err(|e| vk_err("vkGetSemaphoreCounterValue", e))?;
+            if completed < reuse_fence {
+                wait_timeline_semaphore_raw(
+                    dev_ref,
+                    h.timeline_semaphore,
+                    GpuFenceSeq::new(reuse_fence),
+                )
+                .map_err(|e| vk_err("vkWaitSemaphores", e))?;
+            }
+        }
+        self.zpass.pred_used_in_recording.push(pred_idx);
+
+        // Drain all un-flushed events in stream order and encode GPU compute ops.
+        let mut drained: Vec<CounterEvent> = Vec::new();
+        while let Some((_, mut evs)) = self.zpass.gpu_submitted.pop_front() {
+            drained.extend(evs.drain(..));
+            if evs.capacity() <= 16_384 && evs.capacity() > self.zpass.recycled_gpu_events.capacity()
+            {
+                self.zpass.recycled_gpu_events = evs;
+            }
+        }
+        drained.append(&mut self.zpass.gpu_recording);
+
+        let mut ops: Vec<[u32; 4]> = Vec::with_capacity(drained.len().saturating_add(8));
+        let mut queries: Vec<QuerySlot> = Vec::new();
+        let flush_chunk = |zpass: &mut ZPassCounters,
+                               ops: &mut Vec<[u32; 4]>,
+                               queries: &mut Vec<QuerySlot>| {
+            if ops.is_empty() {
+                return;
+            }
+            if let Some(ref eval) = zpass.gpu_eval {
+                eval.dispatch_chunk(&dev, cb, queries, ops);
+            }
+            zpass.pin_queries(queries);
+            ops.clear();
+            queries.clear();
+        };
+
+        let ensure_channel = |zpass: &mut ZPassCounters,
+                              ch: ChannelHandle,
+                              seed_if_unsynced: bool,
+                              ops: &mut Vec<[u32; 4]>|
+         -> u32 {
+            let idx = if let Some(&existing) = zpass.gpu_channel_map.get(&ch) {
+                existing
+            } else {
+                let next = u32::try_from(zpass.gpu_channel_map.len()).unwrap_or(0);
+                zpass.gpu_channel_map.insert(ch, next);
+                next
+            };
+            if zpass.gpu_synced_channels.insert(ch) && seed_if_unsynced {
+                let init = zpass.ledger.total(ch);
+                ops.push([
+                    OP_SET_CH,
+                    idx,
+                    init as u32,
+                    (init >> 32) as u32,
+                ]);
+            }
+            idx
+        };
+
+        for ev in drained {
+            if ops.len() >= MAX_GPU_OPS_PER_DISPATCH - 8
+                || queries.len() >= MAX_QUERY_SCRATCH - 1
+            {
+                flush_chunk(&mut self.zpass, &mut ops, &mut queries);
+            }
+            match ev {
+                CounterEvent::Clear(ch) => {
+                    let ch_idx = ensure_channel(&mut self.zpass, ch, false, &mut ops);
+                    ops.push([OP_SET_CH, ch_idx, 0, 0]);
+                }
+                CounterEvent::Samples(ch, slot) => {
+                    let ch_idx = ensure_channel(&mut self.zpass, ch, true, &mut ops);
+                    let q_idx = u32::try_from(queries.len()).unwrap_or(0);
+                    queries.push(slot);
+                    ops.push([OP_ADD_CH_QUERY, ch_idx, q_idx, 0]);
+                }
+                CounterEvent::Report(val, target) => {
+                    if let Some(rep_idx) =
+                        self.zpass.alloc_gpu_report_slot(target.page, target.offset)
+                    {
+                        match val {
+                            Maxwell3dReportValue::ZPass(ch) => {
+                                let ch_idx = ensure_channel(&mut self.zpass, ch, true, &mut ops);
+                                ops.push([OP_WRITE_REP_CH, rep_idx, ch_idx, 0]);
+                            }
+                            Maxwell3dReportValue::Known(v) => {
+                                ops.push([OP_WRITE_REP_IMM, rep_idx, v, 0]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if ops.len() >= MAX_GPU_OPS_PER_DISPATCH - 4 {
+            flush_chunk(&mut self.zpass, &mut ops, &mut queries);
+        }
+
+        if let Some(&rep_a) = self.zpass.gpu_report_slots.get(&(page_id, offset)) {
+            ops.push([OP_LOAD_A_REP, rep_a, 0, 0]);
+        } else {
+            let val_a =
+                self.zpass
+                    .read_cpu_slot(page_id, expected_write_seq, offset, &ram_fallback, 0);
+            ops.push([OP_LOAD_A_IMM, val_a as u32, (val_a >> 32) as u32, 0]);
+        }
+        if let Some(off_b) = opt_off_b {
+            if let Some(&rep_b) = self.zpass.gpu_report_slots.get(&(page_id, off_b)) {
+                ops.push([OP_LOAD_B_REP, rep_b, 0, 0]);
+            } else {
+                let val_b = self.zpass.read_cpu_slot(
+                    page_id,
+                    expected_write_seq,
+                    off_b,
+                    &ram_fallback,
+                    16,
+                );
+                ops.push([OP_LOAD_B_IMM, val_b as u32, (val_b >> 32) as u32, 0]);
+            }
+        }
+        ops.push([
+            OP_EVAL_COND,
+            test.mode(),
+            u32::try_from(pred_idx).unwrap_or(0),
+            0,
+        ]);
+        flush_chunk(&mut self.zpass, &mut ops, &mut queries);
+        self.pending_ops = self.pending_ops.saturating_add(1);
+
+        let state_buf = self
+            .zpass
+            .gpu_eval
+            .as_ref()
+            .ok_or(E::RecorderStateViolation("missing_zpass_gpu_eval"))?
+            .state_buf
+            .buffer;
+        let pred_offset =
+            (u64::from(PRED_BASE_U32) * 4).saturating_add((pred_idx as u64).saturating_mul(4));
+        self.zpass.set_cond_state(
+            cond_seq,
+            GpuCondState::GpuPredicate {
+                buffer: state_buf,
+                offset: pred_offset,
+            },
+        );
+        GPU_COND_PRED.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Synchronously resolves a `cond_seq` to a CPU boolean (used only for rare `ExactDraw`
+    /// fallback under a GPU-deferred condition).
+    pub(crate) fn resolve_gpu_cond_sync(&mut self, cond_seq: u64) -> Res<bool> {
+        if cond_seq == 0 {
+            return Ok(true);
+        }
+        match self.zpass.cond_state(cond_seq) {
+            None => Ok(true),
+            Some(GpuCondState::Constant(paints)) => Ok(paints),
+            Some(GpuCondState::GpuPredicate { buffer, offset }) => {
+                self.flush_pending_batch()?;
+                let staging = {
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let (h, dev) = dev_handles(ctx)?;
+                    let fence = self.fence_seq;
+                    wait_timeline_semaphore_raw(dev, h.timeline_semaphore, fence)
+                        .map_err(|e| vk_err("vkWaitSemaphores", e))?;
+                    VkBufferEntry::create(
+                        ctx,
+                        4,
+                        vk::BufferUsageFlags::TRANSFER_DST,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            .bitor(vk::MemoryPropertyFlags::HOST_COHERENT),
+                        false,
+                    )?
+                };
+                let cb = self.acquire_batched_command_buffer()?;
+                let dev_cl = {
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let (_, dev) = dev_handles(ctx)?;
+                    dev.clone()
+                };
+                self.end_active_render_pass(&dev_cl, cb);
+                let region = vk::BufferCopy::default()
+                    .src_offset(offset)
+                    .dst_offset(0)
+                    .size(4);
+                // SAFETY: `cb` is recording outside any render pass; both buffers cover 4 bytes.
+                unsafe { dev_cl.cmd_copy_buffer(cb, buffer, staging.buffer, &[region]) };
+                self.pending_ops = self.pending_ops.saturating_add(1);
+                self.flush_pending_batch()?;
+                let ctx2 = self.context.as_ref().ok_or_else(finished_err)?;
+                let (h2, dev2) = dev_handles(ctx2)?;
+                wait_timeline_semaphore_raw(dev2, h2.timeline_semaphore, self.fence_seq)
+                    .map_err(|e| vk_err("vkWaitSemaphores", e))?;
+                let slice = staging.mapped_slice(4)?;
+                let mut bytes = [0_u8; 4];
+                bytes.copy_from_slice(slice);
+                staging.destroy(ctx2);
+                let paints = u32::from_le_bytes(bytes) != 0;
+                self.zpass
+                    .set_cond_state(cond_seq, GpuCondState::Constant(paints));
+                Ok(paints)
+            }
+        }
     }
 
     /// Value of a counter after every draw recorded so far.
@@ -671,6 +1759,9 @@ impl Maxwell3dVkSession {
         while let Some(&(fence, _)) = self.zpass.ledger.submitted.front() {
             self.wait_and_settle_zpass(fence)?;
         }
+        while let Some(&(fence, _)) = self.zpass.pinned_submitted.front() {
+            self.wait_and_settle_zpass(fence)?;
+        }
         Ok(())
     }
 
@@ -679,7 +1770,9 @@ impl Maxwell3dVkSession {
     }
 
     pub(crate) fn has_zpass_work_to_land(&self) -> bool {
-        self.zpass.ledger.has_news || !self.zpass.ledger.submitted.is_empty()
+        self.zpass.ledger.has_news
+            || !self.zpass.ledger.submitted.is_empty()
+            || !self.zpass.pinned_submitted.is_empty()
     }
 
     /// Submits what a report still waits for, which nobody else may do before the guest looks.
@@ -693,7 +1786,16 @@ impl Maxwell3dVkSession {
 
     /// Settles completed timeline fences and returns all known report pages ready to land.
     pub(crate) fn collect_known_reports(&mut self) -> Res<Vec<(u64, u64, Vec<ReportRun>)>> {
-        if let Some(&(fence, _)) = self.zpass.ledger.submitted.front() {
+        let min_fence = self
+            .zpass
+            .ledger
+            .submitted
+            .front()
+            .map(|&(f, _)| f)
+            .into_iter()
+            .chain(self.zpass.pinned_submitted.front().map(|&(f, _)| f))
+            .min();
+        if let Some(fence) = min_fence {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (h, dev) = dev_handles(ctx)?;
             // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
@@ -708,7 +1810,10 @@ impl Maxwell3dVkSession {
 
     /// Removes report pages whose batched landing succeeded.
     pub(crate) fn finalize_known_reports(&mut self, landed: &[(u64, bool)]) {
-        self.zpass.ledger.finalize_known_pages(landed);
+        let removed = self.zpass.ledger.finalize_known_pages(landed);
+        for page in removed {
+            self.zpass.clear_gpu_report_page(page);
+        }
     }
 
     fn wait_and_settle_zpass(&mut self, fence: u64) -> Res<()> {
@@ -733,7 +1838,11 @@ impl Maxwell3dVkSession {
         ids: Option<&[u64]>,
     ) -> Res<Vec<SsboReadback>> {
         self.finish_zpass_reports(ids)?;
-        Ok(self.zpass.ledger.take_pages(ids))
+        let (out, removed) = self.zpass.ledger.take_pages_with_removed(ids);
+        for page in removed {
+            self.zpass.clear_gpu_report_page(page);
+        }
+        Ok(out)
     }
 
     /// Waits for the draws that the reports of these pages count.
@@ -756,11 +1865,25 @@ impl Maxwell3dVkSession {
     /// Takes the counters and the reports that did not land, for the session that replaces this one.
     pub(crate) fn take_zpass_ledger(&mut self) -> Res<ZPassLedger> {
         self.settle_zpass_counters()?;
-        Ok(std::mem::take(&mut self.zpass.ledger))
+        let pending_seqs: Vec<u64> = self.zpass.cond_order.iter().copied().collect();
+        let mut preserved = Vec::new();
+        for seq in pending_seqs {
+            if let Ok(paints) = self.resolve_gpu_cond_sync(seq) {
+                preserved.push((seq, paints));
+            }
+        }
+        let mut ledger = std::mem::take(&mut self.zpass.ledger);
+        ledger.preserved_conds = preserved;
+        Ok(ledger)
     }
 
-    pub(crate) fn restore_zpass_ledger(&mut self, ledger: ZPassLedger) {
+    pub(crate) fn restore_zpass_ledger(&mut self, mut ledger: ZPassLedger) {
+        let preserved = std::mem::take(&mut ledger.preserved_conds);
         self.zpass.ledger = ledger;
+        for (seq, paints) in preserved {
+            self.zpass
+                .set_cond_state(seq, GpuCondState::Constant(paints));
+        }
     }
 }
 

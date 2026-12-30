@@ -1,0 +1,101 @@
+#version 450
+
+// GPU-side ZPass occlusion counter accumulation and conditional rendering predicate evaluator.
+// Uses pure 32-bit SSBO words (manual 64-bit carry arithmetic) so shaderInt64 is not required
+// (portable across NVIDIA, AMD, Intel, and Android Adreno 600+).
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+const uint QUERY_SCRATCH_U32 = 0u;     // 4096 * 2 u32s (32 KiB)
+const uint CH_BASE_U32       = 8192u;  // 512  * 2 u32s (4 KiB)
+const uint REP_BASE_U32      = 9216u;  // 4096 * 2 u32s (32 KiB)
+const uint PRED_BASE_U32     = 17408u; // 4096 * 1 u32  (16 KiB)
+const uint OP_BASE_U32       = 21504u; // 2048 * 4 u32s (32 KiB)
+
+const uint OP_SET_CH        = 1u;
+const uint OP_ADD_CH_IMM    = 2u;
+const uint OP_ADD_CH_QUERY  = 3u;
+const uint OP_WRITE_REP_CH  = 4u;
+const uint OP_WRITE_REP_IMM = 5u;
+const uint OP_LOAD_A_REP    = 6u;
+const uint OP_LOAD_A_IMM    = 7u;
+const uint OP_LOAD_B_REP    = 8u;
+const uint OP_LOAD_B_IMM    = 9u;
+const uint OP_EVAL_COND     = 10u;
+
+layout(std430, set = 0, binding = 0) buffer ZPassStateBuf {
+    uint data[];
+} buf;
+
+layout(push_constant) uniform PushConstants {
+    uint op_count;
+} pc;
+
+uvec2 add64(uvec2 a, uvec2 b) {
+    uint lo = a.x + b.x;
+    uint carry = (lo < a.x) ? 1u : 0u;
+    uint hi = a.y + b.y + carry;
+    return uvec2(lo, hi);
+}
+
+void main() {
+    uvec2 reg_a = uvec2(0u, 0u);
+    uvec2 reg_b = uvec2(0u, 0u);
+
+    for (uint i = 0u; i < pc.op_count; ++i) {
+        uint base = OP_BASE_U32 + i * 4u;
+        uint op = buf.data[base + 0u];
+        uint a  = buf.data[base + 1u];
+        uint b  = buf.data[base + 2u];
+        uint c  = buf.data[base + 3u];
+
+        if (op == OP_SET_CH) {
+            uint ch = CH_BASE_U32 + a * 2u;
+            buf.data[ch + 0u] = b;
+            buf.data[ch + 1u] = c;
+        } else if (op == OP_ADD_CH_IMM) {
+            uint ch = CH_BASE_U32 + a * 2u;
+            uvec2 cur = uvec2(buf.data[ch + 0u], buf.data[ch + 1u]);
+            uvec2 sum = add64(cur, uvec2(b, c));
+            buf.data[ch + 0u] = sum.x;
+            buf.data[ch + 1u] = sum.y;
+        } else if (op == OP_ADD_CH_QUERY) {
+            uint ch = CH_BASE_U32 + a * 2u;
+            uint q  = QUERY_SCRATCH_U32 + b * 2u;
+            uvec2 cur = uvec2(buf.data[ch + 0u], buf.data[ch + 1u]);
+            uvec2 val = uvec2(buf.data[q + 0u], buf.data[q + 1u]);
+            uvec2 sum = add64(cur, val);
+            buf.data[ch + 0u] = sum.x;
+            buf.data[ch + 1u] = sum.y;
+        } else if (op == OP_WRITE_REP_CH) {
+            uint rep = REP_BASE_U32 + a * 2u;
+            uint ch  = CH_BASE_U32 + b * 2u;
+            buf.data[rep + 0u] = buf.data[ch + 0u];
+            buf.data[rep + 1u] = buf.data[ch + 1u];
+        } else if (op == OP_WRITE_REP_IMM) {
+            uint rep = REP_BASE_U32 + a * 2u;
+            buf.data[rep + 0u] = b;
+            buf.data[rep + 1u] = c;
+        } else if (op == OP_LOAD_A_REP) {
+            uint rep = REP_BASE_U32 + a * 2u;
+            reg_a = uvec2(buf.data[rep + 0u], buf.data[rep + 1u]);
+        } else if (op == OP_LOAD_A_IMM) {
+            reg_a = uvec2(a, b);
+        } else if (op == OP_LOAD_B_REP) {
+            uint rep = REP_BASE_U32 + a * 2u;
+            reg_b = uvec2(buf.data[rep + 0u], buf.data[rep + 1u]);
+        } else if (op == OP_LOAD_B_IMM) {
+            reg_b = uvec2(a, b);
+        } else if (op == OP_EVAL_COND) {
+            bool paints = true;
+            if (a == 2u) {
+                paints = (reg_a.x != 0u) && (reg_a.y != 0u);
+            } else if (a == 3u) {
+                paints = (reg_a.x == reg_b.x) && (reg_a.y == reg_b.y);
+            } else if (a == 4u) {
+                paints = (reg_a.x != reg_b.x) || (reg_a.y != reg_b.y);
+            }
+            buf.data[PRED_BASE_U32 + b] = paints ? 1u : 0u;
+        }
+    }
+}

@@ -2289,6 +2289,54 @@ impl DirtySsboIndex {
         }
     }
 
+    /// Returns `true` if `phys_ranges` overlaps an in-flight landing, any non-report GPU-dirty
+    /// SSBO's exact written bytes, or any report record with undelivered CPU write overlays.
+    pub(super) fn overlaps_non_report_exact_phys_or_in_flight(
+        &self,
+        phys_ranges: &[(u64, u64)],
+    ) -> bool {
+        if self.in_flight.overlaps_other_thread(phys_ranges, true) {
+            return true;
+        }
+        if !self.may_overlap_phys(phys_ranges) {
+            return false;
+        }
+        let guard = self.records();
+        guard.pages().any_id_on(phys_ranges, |id| {
+            guard.get(id).is_some_and(|rec| {
+                if is_report_page_id(id) {
+                    rec.has_undelivered_overlays() && rec.exact_phys_overlaps(phys_ranges)
+                } else {
+                    rec.exact_phys_overlaps(phys_ranges)
+                }
+            })
+        })
+    }
+
+    /// Returns `true` if `phys_ranges` overlaps the exact written byte spans of any active GPU
+    /// `ZPass` report page.
+    pub(super) fn overlaps_report_exact_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        if !self.may_overlap_phys(phys_ranges) {
+            return false;
+        }
+        let guard = self.records();
+        guard.pages().any_id_on(phys_ranges, |id| {
+            is_report_page_id(id)
+                && guard
+                    .get(id)
+                    .is_some_and(|rec| rec.exact_phys_overlaps(phys_ranges))
+        })
+    }
+
+    /// Returns the active `write_seq` of report page `page_id`, or `None` if it already landed.
+    pub(super) fn report_write_seq_if_active(&self, page_id: u64) -> Option<u64> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let guard = self.records();
+        guard.get(page_id).map(|rec| rec.write_seq)
+    }
+
     /// Returns `true` if `phys_ranges` overlaps the exact compute-written byte spans of any
     /// GPU-dirty SSBO (avoiding sub-page false sharing on read-only bus accesses), including
     /// those that another thread is landing right now.

@@ -393,6 +393,8 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) cached_max_index: MaxIndexScan,
     pub(crate) xfb_config: Option<&'a Arc<XfbConfig>>,
     pub(crate) xfb_buffers: &'a [XfbBufferTarget],
+    /// Monotonic deferred GPU conditional rendering predicate (`0` = unconditional).
+    pub(crate) cond_seq: u64,
     pub(crate) kind: DrawKind<'a>,
 }
 

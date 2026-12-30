@@ -19,7 +19,7 @@ use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotTable, SL
 use viberden_gpu_core::maxwell::pipeline_queue::BackStageProgress;
 use viberden_gpu_core::maxwell::{
     GpuExecError, GpuMemoryBus, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSnapshot,
-    Maxwell3dSurfaceLayout,
+    Maxwell3dSurfaceLayout, RENDER_REPORT_BYTES, RenderTest,
 };
 use viberden_gpu_core::{KeplerComputeDispatchSnapshot, Maxwell3dReportWrite};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
@@ -76,6 +76,7 @@ pub(super) struct DataImageCaps {
     pub(super) dual_src_blend_supported: Arc<AtomicBool>,
     pub(super) storage_image_extended_formats_supported: Arc<AtomicBool>,
     pub(super) list_restart: Arc<AtomicU8>,
+    pub(super) conditional_rendering_supported: Arc<AtomicBool>,
 }
 
 /// Prepared resident compute dispatch sent from [`SplitDataStage`] to [`SplitImageStage`].
@@ -118,6 +119,7 @@ enum ImageOpInner {
     ResidentDraw(Box<ImageDrawSlot>),
     ExactDraw {
         op_seq: u64,
+        cond_seq: u64,
         op: Box<PreparedExactDraw>,
     },
     ResidentClear {
@@ -155,6 +157,19 @@ enum ImageOpInner {
     ClearZPass {
         op_seq: u64,
         counter: ChannelHandle,
+    },
+    SetGpuRenderCondition {
+        op_seq: u64,
+        cond_seq: u64,
+        addr: GpuVAddr,
+        pa: u64,
+        test: RenderTest,
+        ram_fallback: [u8; RENDER_REPORT_BYTES],
+    },
+    ResolveGpuCond {
+        op_seq: u64,
+        cond_seq: u64,
+        reply: SyncSender<Option<bool>>,
     },
     Barrier {
         op_seq: u64,
@@ -202,6 +217,8 @@ impl ImageOp {
             | ImageOpInner::Report { op_seq, .. }
             | ImageOpInner::SelectZPass { op_seq, .. }
             | ImageOpInner::ClearZPass { op_seq, .. }
+            | ImageOpInner::SetGpuRenderCondition { op_seq, .. }
+            | ImageOpInner::ResolveGpuCond { op_seq, .. }
             | ImageOpInner::Barrier { op_seq, .. }
             | ImageOpInner::InlineCbufWritten { op_seq, .. }
             | ImageOpInner::CpuMemorySync { op_seq }
@@ -228,6 +245,7 @@ impl ImageOp {
                 | ImageOpInner::ResidentCompute(_)
                 | ImageOpInner::Blit2d { .. }
                 | ImageOpInner::Report { .. }
+                | ImageOpInner::SetGpuRenderCondition { .. }
         )
     }
 
@@ -242,6 +260,8 @@ impl ImageOp {
             ImageOpInner::Report { .. } => "Report",
             ImageOpInner::SelectZPass { .. } => "SelectZPass",
             ImageOpInner::ClearZPass { .. } => "ClearZPass",
+            ImageOpInner::SetGpuRenderCondition { .. } => "SetGpuRenderCondition",
+            ImageOpInner::ResolveGpuCond { .. } => "ResolveGpuCond",
             ImageOpInner::Barrier { .. } => "Barrier",
             ImageOpInner::InlineCbufWritten { .. } => "InlineCbufWritten",
             ImageOpInner::CpuMemorySync { .. } => "CpuMemorySync",
@@ -487,6 +507,7 @@ impl VkMaxwell3dSink {
                 &image.storage_image_extended_formats_supported,
             ),
             list_restart: Arc::clone(&image.list_restart),
+            conditional_rendering_supported: Arc::clone(&image.conditional_rendering_supported),
         };
         let turing_gob_swap = image.config.turing_gob_swap;
         let residency_mode = image.config.residency_mode;
@@ -1040,6 +1061,51 @@ impl SplitDataStage {
         })
     }
 
+    /// Whether this split sink supports GPU-deferred `VK_EXT_conditional_rendering`.
+    #[must_use]
+    pub fn supports_gpu_render_condition(&self) -> bool {
+        self.residency_mode == GpuResidencyMode::Resident
+            && self
+                .caps
+                .conditional_rendering_supported
+                .load(Ordering::Acquire)
+    }
+
+    /// Prepares a deferred GPU render condition op in stream order.
+    pub fn prepare_set_gpu_render_condition(
+        &mut self,
+        cond_seq: u64,
+        addr: GpuVAddr,
+        pa: u64,
+        test: RenderTest,
+        ram_fallback: [u8; RENDER_REPORT_BYTES],
+    ) -> ImageOp {
+        let op_seq = self.allocate_op_seq();
+        ImageOp(ImageOpInner::SetGpuRenderCondition {
+            op_seq,
+            cond_seq,
+            addr,
+            pa,
+            test,
+            ram_fallback,
+        })
+    }
+
+    /// Prepares a synchronous resolve op for a GPU-deferred render condition (used when a guest
+    /// macro reads back `RENDER_ENABLE_MODE`).
+    pub fn prepare_resolve_gpu_cond(
+        &mut self,
+        cond_seq: u64,
+        reply: SyncSender<Option<bool>>,
+    ) -> ImageOp {
+        let op_seq = self.allocate_op_seq();
+        ImageOp(ImageOpInner::ResolveGpuCond {
+            op_seq,
+            cond_seq,
+            reply,
+        })
+    }
+
     /// Prepares a 3D draw on `DataStage` and registers its Rule 2 target physical ranges in
     /// [`ImageWritesInFlight`] before returning the [`ImageOp`] for `ImageStage`.
     #[expect(
@@ -1050,6 +1116,7 @@ impl SplitDataStage {
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
         state_epoch: u64,
+        cond_seq: u64,
         emit_op: &mut dyn FnMut(ImageOp) -> Result<(), GpuExecError>,
         drop_gate_around: &mut dyn FnMut(&mut dyn FnMut()),
         bus: &mut dyn GpuMemoryBus,
@@ -1167,6 +1234,9 @@ impl SplitDataStage {
 
         match outcome {
             PreparedDrawOutcome::Resident => {
+                if let Some(op_mut) = slot.0.as_mut() {
+                    op_mut.cond_seq = cond_seq;
+                }
                 let Some(op) = slot.0.as_ref() else {
                     if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
                         self.draw_slot_pool.push(slot);
@@ -1337,7 +1407,11 @@ impl SplitDataStage {
                     super::image_writes::UnknownWriteSrc::ExactDraw,
                 );
                 Vk3dPerfAtomics::add_ns_opt(&self.data.perf.data_phase_ns, t_data_ph);
-                Ok(ImageOp(ImageOpInner::ExactDraw { op_seq, op }))
+                Ok(ImageOp(ImageOpInner::ExactDraw {
+                    op_seq,
+                    cond_seq,
+                    op,
+                }))
             }
         }
     }
@@ -2116,6 +2190,32 @@ impl SplitImageStage {
             ImageOpInner::ClearZPass { counter, .. } => self
                 .image
                 .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
+            ImageOpInner::ResolveGpuCond {
+                cond_seq, reply, ..
+            } => {
+                let res = (|| {
+                    let (rtx, rrx) = mpsc::sync_channel(1);
+                    let send_res = self
+                        .image
+                        .ensure_worker_flushed()?
+                        .send(WorkerMsg::ZPass(ZPassMsg::ResolveCond(cond_seq, rtx)));
+                    if send_res.is_err() {
+                        self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                        return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+                    }
+                    self.image.finish_worker_reply(rrx.recv())
+                })();
+                match res {
+                    Ok(paints) => {
+                        let _ = reply.send(Some(paints));
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let _ = reply.send(None);
+                        Err(err)
+                    }
+                }
+            }
             ImageOpInner::Barrier { .. } => {
                 if self.image.use_general_resident_layout() && self.image.worker.is_some() {
                     self.image.send_async_worker_msg(WorkerMsg::GraphicsBarrier)
@@ -2195,7 +2295,8 @@ impl SplitImageStage {
             | ImageOpInner::ResidentClear { .. }
             | ImageOpInner::ResidentCompute(_)
             | ImageOpInner::Blit2d { .. }
-            | ImageOpInner::Report { .. } => {
+            | ImageOpInner::Report { .. }
+            | ImageOpInner::SetGpuRenderCondition { .. } => {
                 Err(GpuExecError::InvalidSurface("image_op_requires_bus"))
             }
         };
@@ -2325,6 +2426,7 @@ impl SplitImageStage {
                     draw.ext_si_formats,
                     draw.xfb_config,
                     &draw.xfb_targets,
+                    draw.cond_seq,
                     &mut recycled,
                     bus,
                 );
@@ -2334,7 +2436,18 @@ impl SplitImageStage {
                 });
                 res
             }
-            ImageOpInner::ExactDraw { op, .. } => {
+            ImageOpInner::ExactDraw { cond_seq, op, .. } => {
+                if cond_seq != 0 {
+                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                    let msg = WorkerMsg::ZPass(ZPassMsg::ResolveCond(cond_seq, reply_tx));
+                    if self.image.ensure_worker_flushed()?.send(msg).is_err() {
+                        self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                        return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+                    }
+                    if !self.image.finish_worker_reply(reply_rx.recv())? {
+                        return Ok(());
+                    }
+                }
                 self.image.step_rdc_capture();
                 // It may have been taken back meanwhile, or the worker may be a new one.
                 self.image.send_zpass_selection(self.selected_zpass)?;
@@ -2404,6 +2517,42 @@ impl SplitImageStage {
             ImageOpInner::ClearZPass { counter, .. } => self
                 .image
                 .send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Clear(counter))),
+            ImageOpInner::SetGpuRenderCondition {
+                cond_seq,
+                addr,
+                pa,
+                test,
+                ram_fallback,
+                ..
+            } => self
+                .image
+                .set_gpu_render_condition(cond_seq, addr, pa, test, ram_fallback, bus),
+            ImageOpInner::ResolveGpuCond {
+                cond_seq, reply, ..
+            } => {
+                let res = (|| {
+                    let (rtx, rrx) = mpsc::sync_channel(1);
+                    let send_res = self
+                        .image
+                        .ensure_worker_flushed()?
+                        .send(WorkerMsg::ZPass(ZPassMsg::ResolveCond(cond_seq, rtx)));
+                    if send_res.is_err() {
+                        self.image.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                        return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+                    }
+                    self.image.finish_worker_reply(rrx.recv())
+                })();
+                match res {
+                    Ok(paints) => {
+                        let _ = reply.send(Some(paints));
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let _ = reply.send(None);
+                        Err(err)
+                    }
+                }
+            }
             ImageOpInner::Barrier { .. } => {
                 if self.image.use_general_resident_layout() && self.image.worker.is_some() {
                     self.image.send_async_worker_msg(WorkerMsg::GraphicsBarrier)

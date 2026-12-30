@@ -88,6 +88,7 @@ pub(crate) struct VkContextHandles {
     pub(crate) depth_bias_control: Option<ash::ext::depth_bias_control::Device>,
     pub(crate) transform_feedback: Option<ash::ext::transform_feedback::Device>,
     pub(crate) mesh_shader: Option<ash::ext::mesh_shader::Device>,
+    pub(crate) conditional_rendering: Option<ash::ext::conditional_rendering::Device>,
     pub(crate) queue: vk::Queue,
     pub(crate) command_pool: vk::CommandPool,
     pub(crate) command_buffer: vk::CommandBuffer,
@@ -400,6 +401,7 @@ fn create_instance_and_surface(
         depth_bias_control: None,
         transform_feedback: None,
         mesh_shader: None,
+        conditional_rendering: None,
         queue: vk::Queue::null(),
         command_pool: vk::CommandPool::null(),
         command_buffer: vk::CommandBuffer::null(),
@@ -550,6 +552,7 @@ impl LogicalDeviceFeatureFlags {
     const OCCLUSION_QUERY_PRECISE: u64 = 1 << 37;
     const LIST_RESTART: u64 = 1 << 38;
     const PATCH_LIST_RESTART: u64 = 1 << 39;
+    const CONDITIONAL_RENDERING: u64 = 1 << 40;
     const ALL: Self = Self(u64::MAX);
 
     const fn contains(self, bit: u64) -> bool {
@@ -714,6 +717,7 @@ const EXT_TRANSFORM_FEEDBACK: &str = "VK_EXT_transform_feedback";
 const EXT_MESH_SHADER: &str = "VK_EXT_mesh_shader";
 const EXT_LIST_RESTART: &str = "VK_EXT_primitive_topology_list_restart";
 const EXT_MEMORY_BUDGET: &str = "VK_EXT_memory_budget";
+const EXT_CONDITIONAL_RENDERING: &str = "VK_EXT_conditional_rendering";
 
 const fn select_optional_ssbo_atomic_features(
     has_robust2_ext: bool,
@@ -774,6 +778,7 @@ struct ProbedOptionalFeatures {
     storage_buffer_array_indexing: bool,
     list_restart: bool,
     patch_list_restart: bool,
+    conditional_rendering: bool,
     memory_budget: bool,
     max_compute_workgroup_subgroups: u32,
 }
@@ -830,6 +835,9 @@ fn probe_optional_ssbo_atomic_features(
     let has_memory_budget_ext = raw_exts
         .iter()
         .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_MEMORY_BUDGET);
+    let has_conditional_rendering_ext = raw_exts
+        .iter()
+        .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_CONDITIONAL_RENDERING);
 
     let mut vk11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -840,6 +848,7 @@ fn probe_optional_ssbo_atomic_features(
     let mut transform_fb = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
     let mut mesh_feat = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
     let mut restart_feat = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
+    let mut cond_render_feat = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default();
     let mut feats2 = vk::PhysicalDeviceFeatures2::default()
         .push_next(&mut vk11)
         .push_next(&mut vk12)
@@ -861,6 +870,9 @@ fn probe_optional_ssbo_atomic_features(
     }
     if has_list_restart_ext {
         feats2 = feats2.push_next(&mut restart_feat);
+    }
+    if has_conditional_rendering_ext {
+        feats2 = feats2.push_next(&mut cond_render_feat);
     }
     // SAFETY: `pdev` reports Vulkan >= 1.3; chained feature structs stay alive across the call.
     unsafe { instance.get_physical_device_features2(pdev, &mut feats2) };
@@ -931,6 +943,9 @@ fn probe_optional_ssbo_atomic_features(
         && allow_features.contains(LogicalDeviceFeatureFlags::MESH_SUBGROUP_SIZE_32);
     let list_restart_ok = restart_feat.primitive_topology_list_restart == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::LIST_RESTART);
+    let conditional_rendering_ok = has_conditional_rendering_ext
+        && cond_render_feat.conditional_rendering == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::CONDITIONAL_RENDERING);
     Ok(ProbedOptionalFeatures {
         robust_buffer_access2: en_robust2,
         shader_buffer_f32_atomic_add: f32_add_ok,
@@ -953,6 +968,7 @@ fn probe_optional_ssbo_atomic_features(
             && restart_feat.primitive_topology_patch_list_restart == vk::TRUE
             && allow_features.contains(LogicalDeviceFeatureFlags::TESSELLATION_SHADER)
             && allow_features.contains(LogicalDeviceFeatureFlags::PATCH_LIST_RESTART),
+        conditional_rendering: conditional_rendering_ok,
         memory_budget: has_memory_budget_ext,
         max_compute_workgroup_subgroups: props_subgroup_ctrl.max_compute_workgroup_subgroups,
     })
@@ -1000,6 +1016,9 @@ fn init_logical_device(
     }
     if opt.list_restart {
         append_unique_ext(&mut final_exts, EXT_LIST_RESTART);
+    }
+    if opt.conditional_rendering {
+        append_unique_ext(&mut final_exts, EXT_CONDITIONAL_RENDERING);
     }
     if opt.memory_budget {
         append_unique_ext(&mut final_exts, EXT_MEMORY_BUDGET);
@@ -1068,6 +1087,9 @@ fn init_logical_device(
     if opt.patch_list_restart {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::PATCH_LIST_RESTART;
     }
+    if opt.conditional_rendering {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::CONDITIONAL_RENDERING;
+    }
     if opt.storage_buffer_array_indexing {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::STORAGE_BUFFER_ARRAY_INDEXING;
     }
@@ -1109,6 +1131,8 @@ fn init_logical_device(
     let mut en_restart_feat = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default()
         .primitive_topology_list_restart(true)
         .primitive_topology_patch_list_restart(opt.patch_list_restart);
+    let mut en_cond_render_feat =
+        vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default().conditional_rendering(true);
     let mut dev_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(std::slice::from_ref(&q_info))
         .enabled_extension_names(&e_ptrs)
@@ -1137,6 +1161,9 @@ fn init_logical_device(
     if opt.list_restart {
         dev_info = dev_info.push_next(&mut en_restart_feat);
     }
+    if opt.conditional_rendering {
+        dev_info = dev_info.push_next(&mut en_cond_render_feat);
+    }
     // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en11`, `en12`, `en13`, and optional feature structs live across the call.
     let device = unsafe { h.instance.create_device(pdev, &dev_info, None) }
         .map_err(|e| vk_err("vkCreateDevice", e))?;
@@ -1149,6 +1176,9 @@ fn init_logical_device(
     h.mesh_shader = opt
         .mesh_shader
         .then(|| ash::ext::mesh_shader::Device::new(&h.instance, &device));
+    h.conditional_rendering = opt
+        .conditional_rendering
+        .then(|| ash::ext::conditional_rendering::Device::new(&h.instance, &device));
     h.physical_device = pdev;
     h.queue_family_index = qfi;
     // SAFETY: `h.instance` and `pdev` are valid handles.
@@ -1754,6 +1784,14 @@ impl VkHeadlessContext {
     pub const fn transform_feedback_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::TRANSFORM_FEEDBACK)
+    }
+
+    /// Returns whether `VK_EXT_conditional_rendering` (`conditionalRendering`) was enabled on the
+    /// logical device.
+    #[must_use]
+    pub const fn conditional_rendering_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::CONDITIONAL_RENDERING)
     }
 
     /// Returns whether `VK_EXT_mesh_shader` (`taskShader` + `meshShader`) was enabled on the logical

@@ -95,6 +95,40 @@ pub trait Maxwell3dDrawSink {
         self.draw(cmd, bus)
     }
 
+    /// Executes a draw like [`Self::draw_with_state_epoch`], optionally predicated by a
+    /// GPU-evaluated conditional rendering sequence `cond_seq` (`0` = unconditional).
+    fn draw_with_state_epoch_and_cond(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        state_epoch: u64,
+        _cond_seq: u64,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.draw_with_state_epoch(cmd, state_epoch, bus)
+    }
+
+    /// Whether this sink supports deferring `BackOp::RenderCondition` evaluation onto the GPU via
+    /// `VK_EXT_conditional_rendering` without stalling `GPUBack`.
+    fn supports_gpu_render_condition(&self) -> bool {
+        false
+    }
+
+    /// Evaluates a deferred render condition `cond_seq` on the GPU in stream order against pending
+    /// `ZPass` reports at `(addr, pa)`, using `ram_fallback` for any slot not overwritten by a
+    /// pending GPU report.
+    fn set_gpu_render_condition(
+        &mut self,
+        _cond_seq: u64,
+        _addr: GpuVAddr,
+        _pa: u64,
+        _test: super::RenderTest,
+        _ram_fallback: [u8; super::RENDER_REPORT_BYTES],
+    ) -> Result<(), GpuExecError> {
+        Err(GpuExecError::UnsupportedOp {
+            op: "gpu_render_condition",
+        })
+    }
+
     /// Hands over the constants of the next draw that the front looked up, and takes back those of
     /// an earlier one, whose room the front uses again.
     fn offer_constants(&mut self, _ahead: &mut Option<Box<ConstantsAhead>>) {}

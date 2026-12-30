@@ -8,7 +8,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
-use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
+use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, RENDER_REPORT_BYTES, RenderTest};
 use viberden_gpu_core::{Maxwell3dReportValue, Maxwell3dReportWrite};
 use viberden_policy::GpuResidencyMode;
 use viberden_types::{ByteLen, GpuVAddr, WorkSeq};
@@ -212,6 +212,49 @@ impl ImageStage {
         }
         let value = self.finish_worker_reply(reply_rx.recv())?;
         report.write(value, bus)
+    }
+
+    /// Evaluates a deferred GPU render condition in stream order against active `ZPass` reports.
+    pub(super) fn set_gpu_render_condition(
+        &mut self,
+        cond_seq: u64,
+        addr: GpuVAddr,
+        pa: u64,
+        test: RenderTest,
+        ram_fallback: [u8; RENDER_REPORT_BYTES],
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        crate::maxwell_3d::record_gpu_cond_deferred();
+        let offset = u16::try_from(pa & 0xFFF).unwrap_or(0);
+        let frame = pa & !0xFFF;
+        let page_va = addr.get() & !0xFFF;
+        let active_page = self
+            .zpass_reports
+            .known_page_id((page_va, frame))
+            .and_then(|pid| {
+                self.dirty_ssbos
+                    .report_write_seq_if_active(pid)
+                    .map(|wseq| (pid, wseq))
+            });
+        if let Some((page_id, write_seq)) = active_page {
+            return self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::SetRenderCondition {
+                cond_seq,
+                page: Some((page_id, write_seq)),
+                offset,
+                test,
+                ram_fallback,
+            }));
+        }
+        // Report page already landed to guest RAM before ImageStage reached this op: read exact
+        // bytes through `bus` (which applies UndoJournal for any later DataStage writes).
+        let mut fresh = [0_u8; RENDER_REPORT_BYTES];
+        if let Some(dst) = fresh.get_mut(..test.byte_len()) {
+            bus.read_gpu(addr, dst)?;
+        }
+        let paints = test.paints(&fresh);
+        self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::SetRenderConditionImmediate(
+            cond_seq, paints,
+        )))
     }
 
     /// Registers a report as written by the GPU, for whoever reads its page.

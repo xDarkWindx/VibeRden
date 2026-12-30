@@ -756,6 +756,7 @@ impl ImageStage {
         ext_si_formats: bool,
         xfb_config: Option<Arc<XfbConfig>>,
         xfb_targets: &[CaptureTarget],
+        cond_seq: u64,
         recycled: &mut RecycledDrawScratch,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
@@ -786,6 +787,7 @@ impl ImageStage {
                 ext_si_formats,
                 xfb_config,
                 xfb_targets,
+                cond_seq,
                 &mut pending_buffer_updates,
                 recycled,
                 bus,
@@ -832,6 +834,7 @@ impl ImageStage {
         ext_si_formats: bool,
         xfb_config: Option<Arc<XfbConfig>>,
         xfb_targets: &[CaptureTarget],
+        cond_seq: u64,
         pending_buffer_updates: &mut Option<(
             Vec<crate::maxwell_3d::ResidentSsboUpdate>,
             Vec<EarlyCopy>,
@@ -4395,6 +4398,7 @@ impl ImageStage {
             req.instance_id_offset = cmd.draw_instance_offset;
             req.xfb_config = xfb_config;
             req.xfb_buffers = xfb_buffers;
+            req.cond_seq = cond_seq;
             req.kind = kind;
             req
         } else {
@@ -4528,6 +4532,7 @@ impl ImageStage {
                 instance_id_offset: cmd.draw_instance_offset,
                 xfb_config,
                 xfb_buffers,
+                cond_seq,
                 kind,
             })
         };

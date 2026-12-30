@@ -305,6 +305,19 @@ fn dma_write(
     })
 }
 
+/// Result of a non-blocking render-condition report read attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonblockingReportRead {
+    /// `reports` was filled with the exact up-to-date report bytes without stalling.
+    Ready,
+    /// One or more report slots depend on a pending GPU `ZPass` report on physical address `pa`
+    /// (8-byte aligned, within a single 4 KiB page) with no non-report GPU write overlapping.
+    /// `reports` holds guest RAM fallback bytes (plus any in-flight known words).
+    PendingZPass { pa: u64 },
+    /// Caller must fall back to synchronous [`GpuMemoryReader::read_reports`].
+    MustBlock,
+}
+
 /// Read-only GPU virtual memory interface used by pure decoding stages (e.g. `GPUFront` and
 /// MME64 FIFO DMA reads). By separating reads from [`GpuMemoryBus`], the type system enforces
 /// that front-end decoding cannot write guest memory or increment Host1x syncpoints.
@@ -316,6 +329,15 @@ pub trait GpuMemoryReader {
     /// stamp, which may be left out of `reports`, and another value.
     fn read_reports(&mut self, gpu_va: GpuVAddr, reports: &mut [u8]) -> Result<(), GpuExecError> {
         self.read_gpu(gpu_va, reports)
+    }
+
+    /// Attempts to read render-condition reports without stalling on pending GPU `ZPass` queries.
+    fn try_read_reports_nonblocking(
+        &mut self,
+        _gpu_va: GpuVAddr,
+        _reports: &mut [u8],
+    ) -> Result<NonblockingReportRead, GpuExecError> {
+        Ok(NonblockingReportRead::MustBlock)
     }
 
     /// Whether the conditions of `RENDER_ENABLE_MODE` are decided further down the stream, instead
@@ -4461,6 +4483,21 @@ impl MaxwellFrontExecutor {
     }
 }
 
+/// Process-wide monotonic identifier for GPU-deferred conditional rendering predicates.
+static NEXT_GPU_COND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Current render-condition state tracked by [`MaxwellBackExecutor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackRenderCondition {
+    Known(bool),
+    /// Deferred to GPU-side `VK_EXT_conditional_rendering` predicate `cond_seq`.
+    GpuDeferred {
+        cond_seq: u64,
+        addr: GpuVAddr,
+        test: super::RenderTest,
+    },
+}
+
 /// Pure Layer 1 back-end executor for a single Maxwell/Ampere GPU channel (`GPUBack`).
 ///
 /// Consumes [`BackOp`]s emitted by [`MaxwellFrontExecutor`] in exact stream order against a
@@ -4474,8 +4511,8 @@ pub struct MaxwellBackExecutor {
     cached_draw_snap: Option<CachedDrawSnap>,
     /// Counter the draws of this channel add to, while the guest has it on.
     zpass_counter: Option<ChannelHandle>,
-    /// What the last [`BackOp::RenderCondition`] said.
-    render_condition: bool,
+    /// What the last [`BackOp::RenderCondition`] said (or GPU-deferred predicate).
+    render_condition: BackRenderCondition,
     waiters: AcquireWaiters,
     last_op_tag: &'static str,
     timing_enabled: bool,
@@ -4522,7 +4559,7 @@ impl MaxwellBackExecutor {
             maxwell_compute,
             cached_draw_snap: None,
             zpass_counter: None,
-            render_condition: true,
+            render_condition: BackRenderCondition::Known(true),
             waiters: AcquireWaiters::default(),
             last_op_tag: "init",
             timing_enabled: true,
@@ -4550,10 +4587,43 @@ impl MaxwellBackExecutor {
         }
     }
 
-    /// What the last [`BackOp::RenderCondition`] said.
+    /// What the last [`BackOp::RenderCondition`] said when already resolved on CPU.
     #[must_use]
     pub const fn render_condition(&self) -> bool {
-        self.render_condition
+        match self.render_condition {
+            BackRenderCondition::Known(paints) => paints,
+            BackRenderCondition::GpuDeferred { .. } => true,
+        }
+    }
+
+    /// Returns the deferred GPU conditional rendering sequence if the current render condition is
+    /// pending evaluation on the GPU.
+    #[must_use]
+    pub const fn deferred_render_condition_seq(&self) -> Option<u64> {
+        match self.render_condition {
+            BackRenderCondition::Known(_) => None,
+            BackRenderCondition::GpuDeferred { cond_seq, .. } => Some(cond_seq),
+        }
+    }
+
+    /// Resolves the last [`BackOp::RenderCondition`] to a concrete CPU boolean, settling any
+    /// GPU-deferred predicate synchronously via `bus.read_reports` if needed.
+    pub fn resolve_render_condition(
+        &mut self,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        match self.render_condition {
+            BackRenderCondition::Known(paints) => Ok(paints),
+            BackRenderCondition::GpuDeferred { addr, test, .. } => {
+                let mut reports = [0_u8; RENDER_REPORT_BYTES];
+                if let Some(read) = reports.get_mut(..test.byte_len()) {
+                    bus.read_reports(addr, read)?;
+                }
+                let paints = test.paints(&reports);
+                self.render_condition = BackRenderCondition::Known(paints);
+                Ok(paints)
+            }
+        }
     }
 
     /// Attaches the waits that the releases of this channel may meet.
@@ -4687,7 +4757,7 @@ impl MaxwellBackExecutor {
         self.maxwell_compute.set_shared_qmd_scheduler(qmd_sched);
         self.cached_draw_snap = None;
         self.zpass_counter = None;
-        self.render_condition = true;
+        self.render_condition = BackRenderCondition::Known(true);
     }
 
     fn recycle_draw_state_box(&mut self, state: Box<Maxwell3dDrawState>) {
@@ -4917,20 +4987,30 @@ impl MaxwellBackExecutor {
                                 u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
                             );
                         }
-                        let done = if base.conditional && !self.render_condition {
-                            if let Some(ahead) = base.ahead.take() {
-                                self.recycle_constants_ahead_box(ahead);
+                        let draw_cond_seq = if !base.conditional {
+                            0
+                        } else {
+                            match self.render_condition {
+                                BackRenderCondition::Known(false) => {
+                                    if let Some(ahead) = base.ahead.take() {
+                                        self.recycle_constants_ahead_box(ahead);
+                                    }
+                                    stats.draws_culled = stats.draws_culled.saturating_add(1);
+                                    return Ok(());
+                                }
+                                BackRenderCondition::Known(true) => 0,
+                                BackRenderCondition::GpuDeferred { cond_seq, .. } => cond_seq,
                             }
-                            stats.draws_culled = stats.draws_culled.saturating_add(1);
-                            return Ok(());
-                        } else if let Some(ref cached) = self.cached_draw_snap {
+                        };
+                        let done = if let Some(ref cached) = self.cached_draw_snap {
                             sink_3d.offer_constants(&mut base.ahead);
                             let res = sink_3d
                                 .select_zpass_counter(self.zpass_counter)
                                 .and_then(|()| {
-                                    sink_3d.draw_with_state_epoch(
+                                    sink_3d.draw_with_state_epoch_and_cond(
                                         &cached.snap,
                                         base.state_epoch,
+                                        draw_cond_seq,
                                         bus,
                                     )
                                 });
@@ -5069,16 +5149,31 @@ impl MaxwellBackExecutor {
                         .back_dapp_ns
                         .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
-                if delta.conditional && !self.render_condition {
-                    self.recycle_draw_delta_box(delta);
-                    stats.draws_culled = stats.draws_culled.saturating_add(1);
-                    return Ok(());
-                }
+                let draw_cond_seq = if !delta.conditional {
+                    0
+                } else {
+                    match self.render_condition {
+                        BackRenderCondition::Known(false) => {
+                            self.recycle_draw_delta_box(delta);
+                            stats.draws_culled = stats.draws_culled.saturating_add(1);
+                            return Ok(());
+                        }
+                        BackRenderCondition::Known(true) => 0,
+                        BackRenderCondition::GpuDeferred { cond_seq, .. } => cond_seq,
+                    }
+                };
                 let state_epoch = delta.state_epoch;
                 sink_3d.offer_constants(&mut delta.ahead);
                 let done = sink_3d
                     .select_zpass_counter(self.zpass_counter)
-                    .and_then(|()| sink_3d.draw_with_state_epoch(snap, state_epoch, bus));
+                    .and_then(|()| {
+                        sink_3d.draw_with_state_epoch_and_cond(
+                            snap,
+                            state_epoch,
+                            draw_cond_seq,
+                            bus,
+                        )
+                    });
                 self.recycle_draw_delta_box(delta);
                 let res = count_or_skip(done, sink_3d, &mut stats.draws_3d);
                 if let Some(t) = t_3o {
@@ -5094,10 +5189,41 @@ impl MaxwellBackExecutor {
                 bus.note_exec_op_tag("rc");
                 let t_rc = self.timing_enabled.then(std::time::Instant::now);
                 let mut reports = [0_u8; RENDER_REPORT_BYTES];
-                if let Some(read) = reports.get_mut(..test.byte_len()) {
-                    bus.read_reports(addr, read)?;
+                if sink_3d.supports_gpu_render_condition() {
+                    let nb = match reports.get_mut(..test.byte_len()) {
+                        Some(read) => bus.try_read_reports_nonblocking(addr, read)?,
+                        None => NonblockingReportRead::MustBlock,
+                    };
+                    match nb {
+                        NonblockingReportRead::Ready => {
+                            self.render_condition =
+                                BackRenderCondition::Known(test.paints(&reports));
+                        }
+                        NonblockingReportRead::PendingZPass { pa } => {
+                            let cond_seq = NEXT_GPU_COND_SEQ
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                .max(1);
+                            sink_3d.set_gpu_render_condition(cond_seq, addr, pa, test, reports)?;
+                            self.render_condition = BackRenderCondition::GpuDeferred {
+                                cond_seq,
+                                addr,
+                                test,
+                            };
+                        }
+                        NonblockingReportRead::MustBlock => {
+                            if let Some(read) = reports.get_mut(..test.byte_len()) {
+                                bus.read_reports(addr, read)?;
+                            }
+                            self.render_condition =
+                                BackRenderCondition::Known(test.paints(&reports));
+                        }
+                    }
+                } else {
+                    if let Some(read) = reports.get_mut(..test.byte_len()) {
+                        bus.read_reports(addr, read)?;
+                    }
+                    self.render_condition = BackRenderCondition::Known(test.paints(&reports));
                 }
-                self.render_condition = test.paints(&reports);
                 stats.render_conditions = stats.render_conditions.saturating_add(1);
                 if let Some(t) = t_rc {
                     stats.render_condition_ns = stats
@@ -5110,7 +5236,7 @@ impl MaxwellBackExecutor {
             BackOp::ClearSurface { clear, conditional } => {
                 self.last_op_tag = "3d_clear";
                 bus.note_exec_op_tag("clear");
-                if conditional && !self.render_condition {
+                if conditional && !self.resolve_render_condition(bus)? {
                     stats.draws_culled = stats.draws_culled.saturating_add(1);
                     return Ok(());
                 }

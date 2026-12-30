@@ -108,6 +108,7 @@ pub(super) struct PreparedResidentDraw {
     pub(super) ext_si_formats: bool,
     pub(super) xfb_config: Option<Arc<XfbConfig>>,
     pub(super) xfb_targets: Vec<CaptureTarget>,
+    pub(super) cond_seq: u64,
 }
 
 /// Prepared non-resident draw (used in `Exact` mode or rare scattered RT/ZETA draws).
@@ -949,6 +950,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     op.ext_si_formats,
                     op.xfb_config,
                     &op.xfb_targets,
+                    op.cond_seq,
                     &mut recycled,
                     bus,
                 );
@@ -1467,6 +1469,7 @@ impl super::data_stage::DataStage {
                         ext_si_formats,
                         xfb_config: None,
                         xfb_targets: Vec::new(),
+                        cond_seq: 0,
                     });
                     return Ok(PreparedDrawOutcome::Resident);
                 }
@@ -2242,6 +2245,7 @@ impl super::data_stage::DataStage {
                     ext_si_formats,
                     xfb_config: None,
                     xfb_targets: Vec::new(),
+                    cond_seq: 0,
                 });
                 return Ok(PreparedDrawOutcome::Resident);
             }
@@ -2361,6 +2365,7 @@ impl super::data_stage::DataStage {
                 ext_si_formats,
                 xfb_config,
                 xfb_targets,
+                cond_seq: 0,
             });
             return Ok(PreparedDrawOutcome::Resident);
         }

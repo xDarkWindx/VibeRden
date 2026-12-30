@@ -1284,6 +1284,22 @@ impl SharedImageWrites {
         res
     }
 
+    /// Returns `true` if any non-report in-flight write with `op_seq > images_seq` overlaps
+    /// `phys_ranges` (including unknown-range writes).
+    #[inline]
+    #[must_use]
+    pub fn overlaps_non_report_after(&self, phys_ranges: &[(u64, u64)], images_seq: u64) -> bool {
+        self.overlap_op_seq_no_reports(phys_ranges, images_seq)
+            .is_some()
+    }
+
+    /// Returns `true` if any in-flight report write (`op_seq > images_seq`) overlaps `phys_ranges`.
+    #[inline]
+    #[must_use]
+    pub fn overlaps_report_after(&self, phys_ranges: &[(u64, u64)], images_seq: u64) -> bool {
+        self.report_on(phys_ranges, images_seq).is_some()
+    }
+
     /// What a reader of the word at `pa` must do while writes after `images_seq` are in flight.
     #[must_use]
     pub fn word_in_flight(&self, pa: u64, images_seq: u64) -> WordInFlight {

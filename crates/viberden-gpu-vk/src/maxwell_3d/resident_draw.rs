@@ -69,6 +69,9 @@ use super::targets::CachedFeedbackImage;
 use super::vertex::{DUMMY_ZERO_VERTEX_INDEX_BYTES, find_vertex_buffer_bytes};
 use super::viewport::{effective_vk_viewport_for_depth_clamp, resolve_draw_viewport_and_scissor};
 use super::xfb::{XfbCapture, cmd_begin_xfb, cmd_end_xfb, cmd_xfb_host_barrier, prepare_xfb};
+use super::zpass_counter::{
+    GpuCondState, record_gpu_cond_draw_const_culled, record_gpu_cond_draw_predicated,
+};
 use super::{COLOR_LAYERS, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::bindless_heap::HEAP_BIND_STAGE;
@@ -1134,7 +1137,7 @@ impl Maxwell3dVkSession {
 
         let t_rec = self.perf.start_timer();
         let cb = self.acquire_batched_command_buffer()?;
-        let (dev, depth_bias_ctrl, tfb_dev, mesh_dev) = {
+        let (dev, depth_bias_ctrl, tfb_dev, mesh_dev, cond_dev) = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (h, dev) = dev_handles(ctx)?;
             (
@@ -1147,6 +1150,11 @@ impl Maxwell3dVkSession {
                 },
                 if matches!(req.kind, super::DrawKind::Arrays { .. }) {
                     h.mesh_shader.clone()
+                } else {
+                    None
+                },
+                if req.cond_seq != 0 {
+                    h.conditional_rendering.clone()
                 } else {
                     None
                 },
@@ -2055,39 +2063,72 @@ impl Maxwell3dVkSession {
                     }
                 }
                 flush_vb_run(run_first, run_len, &run_bufs, &run_offs, &run_sizes);
-                self.count_zpass_of_next_draw(&dev, cb)?;
-                if let Some(ref xfb) = transient.xfb {
-                    let tfb = tfb_dev
-                        .as_ref()
-                        .ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
-                    cmd_begin_xfb(tfb, cb, xfb);
-                }
-                let draw_inv_res = record_draw_invocation_cached(
-                    &dev,
-                    cb,
-                    p,
-                    req.kind,
-                    transient,
-                    Some(&mut self.bound_ib),
-                    mesh_dev.as_ref(),
-                    Some(&self.list_slots),
-                );
-                if let Some(ref xfb) = transient.xfb {
-                    let tfb = tfb_dev
-                        .as_ref()
-                        .ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
-                    cmd_end_xfb(tfb, cb, xfb);
-                }
-                draw_inv_res?;
-                let has_writable_draw_res = transient.ssbos.iter().any(|(_, w, ..)| *w)
-                    || transient.storage_images.iter().any(|s| s.writable)
-                    || transient.xfb.as_ref().is_some_and(XfbCapture::is_read_back);
-                if has_writable_draw_res {
-                    self.end_active_render_pass(&dev, cb);
-                    cmd_ssbo_write_barrier_if_needed(&dev, cb, &transient.ssbos);
-                    record_storage_images_readback(&dev, cb, &transient.storage_images);
+                let cond_state = if req.cond_seq != 0 {
+                    self.zpass.cond_state(req.cond_seq)
+                } else {
+                    None
+                };
+                if matches!(cond_state, Some(GpuCondState::Constant(false))) {
+                    record_gpu_cond_draw_const_culled();
+                } else {
+                    self.count_zpass_of_next_draw(&dev, cb)?;
                     if let Some(ref xfb) = transient.xfb {
-                        cmd_xfb_host_barrier(&dev, cb, xfb);
+                        let tfb = tfb_dev
+                            .as_ref()
+                            .ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
+                        cmd_begin_xfb(tfb, cb, xfb);
+                    }
+                    let pred_active =
+                        if let Some(GpuCondState::GpuPredicate { buffer, offset }) = cond_state {
+                            if let Some(ref cond) = cond_dev {
+                                let info = vk::ConditionalRenderingBeginInfoEXT::default()
+                                    .buffer(buffer)
+                                    .offset(offset);
+                                // SAFETY: `cb` is inside the active render pass, `buffer` has
+                                // `CONDITIONAL_RENDERING_EXT` usage, `offset` is 4-byte aligned,
+                                // and `cmd_end_conditional_rendering_ext` runs right after the draw.
+                                unsafe { (cond.fp().cmd_begin_conditional_rendering_ext)(cb, &info) };
+                                record_gpu_cond_draw_predicated();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                    let draw_inv_res = record_draw_invocation_cached(
+                        &dev,
+                        cb,
+                        p,
+                        req.kind,
+                        transient,
+                        Some(&mut self.bound_ib),
+                        mesh_dev.as_ref(),
+                        Some(&self.list_slots),
+                    );
+                    if pred_active
+                        && let Some(ref cond) = cond_dev
+                    {
+                        // SAFETY: Paired with `cmd_begin_conditional_rendering_ext` in the same pass.
+                        unsafe { (cond.fp().cmd_end_conditional_rendering_ext)(cb) };
+                    }
+                    if let Some(ref xfb) = transient.xfb {
+                        let tfb = tfb_dev
+                            .as_ref()
+                            .ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
+                        cmd_end_xfb(tfb, cb, xfb);
+                    }
+                    draw_inv_res?;
+                    let has_writable_draw_res = transient.ssbos.iter().any(|(_, w, ..)| *w)
+                        || transient.storage_images.iter().any(|s| s.writable)
+                        || transient.xfb.as_ref().is_some_and(XfbCapture::is_read_back);
+                    if has_writable_draw_res {
+                        self.end_active_render_pass(&dev, cb);
+                        cmd_ssbo_write_barrier_if_needed(&dev, cb, &transient.ssbos);
+                        record_storage_images_readback(&dev, cb, &transient.storage_images);
+                        if let Some(ref xfb) = transient.xfb {
+                            cmd_xfb_host_barrier(&dev, cb, xfb);
+                        }
                     }
                 }
             }

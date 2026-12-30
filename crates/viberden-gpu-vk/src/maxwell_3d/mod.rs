@@ -88,6 +88,10 @@ pub use descriptors::{
     Maxwell3dStorageImageInput, global_desc_diag, global_desc_pm_diag, global_desc_ubo_np_split,
 };
 pub use resident_draw::global_render_pass_diag;
+pub use zpass_counter::{
+    global_gpu_cond_diag, record_gpu_cond_cpu_fallback, record_gpu_cond_cpu_fast,
+};
+pub(crate) use zpass_counter::record_gpu_cond_deferred;
 use descriptors::{
     DescSetCache, PreparedSet0, UniformKeepCache, create_persistent_descriptor_pool,
     create_reusable_descriptor_pool,
@@ -1087,7 +1091,7 @@ impl Maxwell3dVkSession {
         self.last_local_pipelines = [usize::MAX; 8];
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);
-        self.zpass.destroy(dev);
+        self.zpass.destroy(ctx, dev);
         self.uniform_keep_cache.clear();
         self.desc_set_cache.clear();
         self.persistent_desc_cache.clear();

@@ -7,7 +7,7 @@
 //! the stream, marks the draws under it, and `GPUBack` decides.
 
 /// Size of what a condition reads: two reports of 16 bytes, without the last timestamp.
-pub(crate) const RENDER_REPORT_BYTES: usize = 24;
+pub const RENDER_REPORT_BYTES: usize = 24;
 
 /// Test of a pair of reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,7 +33,8 @@ impl RenderTest {
     }
 
     /// The `RENDER_ENABLE_MODE` with this test.
-    pub(crate) const fn mode(self) -> u32 {
+    #[must_use]
+    pub const fn mode(self) -> u32 {
         match self {
             Self::Counted => 2,
             Self::Equal => 3,

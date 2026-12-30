@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use viberden_gpu_core::maxwell::list_indirect::ListDrawWords;
-use viberden_gpu_core::maxwell::{GpuExecError, Maxwell3dReportValue};
+use viberden_gpu_core::maxwell::{
+    GpuExecError, Maxwell3dReportValue, RENDER_REPORT_BYTES, RenderTest,
+};
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
 use viberden_session::{DisplayConfig, ResolutionScale};
@@ -666,6 +668,7 @@ pub(super) struct WorkerResidentDrawReq {
     pub(super) instance_id_offset: u32,
     pub(super) xfb_config: Option<Arc<XfbConfig>>,
     pub(super) xfb_buffers: Vec<XfbBufferTarget>,
+    pub(super) cond_seq: u64,
     pub(super) kind: WorkerDrawKind,
 }
 
@@ -688,6 +691,18 @@ pub(super) enum ZPassMsg {
     Report(Maxwell3dReportValue, ZPassReportTarget),
     /// Value after every draw sent before.
     Read(ChannelHandle, SyncSender<Result<u64, VkBackendError>>),
+    /// Evaluate deferred render condition on GPU in stream order.
+    SetRenderCondition {
+        cond_seq: u64,
+        page: Option<(u64, u64)>,
+        offset: u16,
+        test: RenderTest,
+        ram_fallback: [u8; RENDER_REPORT_BYTES],
+    },
+    /// Store a render condition already resolved to a constant boolean on `ImageStage`.
+    SetRenderConditionImmediate(u64, bool),
+    /// Synchronously resolve a deferred render condition for rare `ExactDraw` fallback.
+    ResolveCond(u64, SyncSender<Result<bool, VkBackendError>>),
 }
 
 /// Reply to [`WorkerMsg::ReadbackDirtySsbos`], pairing readback spans with the highest global
@@ -1170,6 +1185,7 @@ pub(super) struct WorkerState {
         Arc<Mutex<crate::resident_surfaces::FxHashMap<vk::Format, bool>>>,
     pub(super) dual_src_blend_supported: Arc<AtomicBool>,
     pub(super) list_restart: Arc<AtomicU8>,
+    pub(super) conditional_rendering_supported: Arc<AtomicBool>,
     pub(super) demote_supported: Arc<AtomicBool>,
     pub(super) storage_image_extended_formats_supported: Arc<AtomicBool>,
     /// `DEVICE_LOCAL` heap bytes of the live device (`0` until the worker opens it); sizes the
@@ -1531,6 +1547,10 @@ impl WorkerState {
                 session.query_standard_format_storage_support();
             self.list_restart.store(
                 session.device_limits().list_restart.to_bits(),
+                Ordering::Release,
+            );
+            self.conditional_rendering_supported.store(
+                session.device_limits().conditional_rendering,
                 Ordering::Release,
             );
             self.dual_src_blend_supported
@@ -2280,6 +2300,7 @@ impl WorkerState {
                 cached_max_index: req.cached_max_index,
                 xfb_config: req.xfb_config.as_ref(),
                 xfb_buffers: &req.xfb_buffers,
+                cond_seq: req.cond_seq,
                 kind,
             },
             force_flush,
@@ -2663,6 +2684,20 @@ impl WorkerState {
                 ZPassMsg::Read(counter, reply) => {
                     let _ = reply.send(Ok(ledger.total(counter)));
                 }
+                ZPassMsg::SetRenderCondition {
+                    cond_seq,
+                    test,
+                    ram_fallback,
+                    ..
+                } => {
+                    ledger.set_cond_constant_without_session(cond_seq, test.paints(&ram_fallback));
+                }
+                ZPassMsg::SetRenderConditionImmediate(cond_seq, paints) => {
+                    ledger.set_cond_constant_without_session(cond_seq, paints);
+                }
+                ZPassMsg::ResolveCond(_cond_seq, reply) => {
+                    let _ = reply.send(Ok(true));
+                }
             }
             ledger.settle_without_draws();
             return;
@@ -2676,6 +2711,21 @@ impl WorkerState {
             ZPassMsg::Report(value, target) => session.write_report(value, target),
             ZPassMsg::Read(counter, reply) => {
                 let _ = reply.send(session.read_zpass_counter(counter));
+                Ok(())
+            }
+            ZPassMsg::SetRenderCondition {
+                cond_seq,
+                page,
+                offset,
+                test,
+                ram_fallback,
+            } => session.set_gpu_render_condition(cond_seq, page, offset, test, ram_fallback),
+            ZPassMsg::SetRenderConditionImmediate(cond_seq, paints) => {
+                session.set_gpu_render_condition_immediate(cond_seq, paints);
+                Ok(())
+            }
+            ZPassMsg::ResolveCond(cond_seq, reply) => {
+                let _ = reply.send(session.resolve_gpu_cond_sync(cond_seq));
                 Ok(())
             }
         };

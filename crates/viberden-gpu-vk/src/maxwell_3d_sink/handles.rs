@@ -663,6 +663,21 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.overlaps_phys(phys_ranges)
     }
 
+    /// Returns `true` if `phys_ranges` overlaps an in-flight landing, any non-report GPU-dirty
+    /// SSBO's exact written bytes, or a report record with pending CPU write overlays.
+    #[must_use]
+    pub fn overlaps_dirty_non_report_ssbo_or_in_flight(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.dirty_ssbos
+            .overlaps_non_report_exact_phys_or_in_flight(phys_ranges)
+    }
+
+    /// Returns `true` if `phys_ranges` overlaps the exact written byte spans of any active GPU
+    /// `ZPass` report page.
+    #[must_use]
+    pub fn overlaps_dirty_report_exact_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.dirty_ssbos.overlaps_report_exact_phys(phys_ranges)
+    }
+
     /// Returns `true` if `phys_ranges` overlaps the exact compute-written byte spans of any
     /// GPU-dirty resident SSBO (used for read-only bus accesses to avoid sub-page false sharing).
     #[must_use]

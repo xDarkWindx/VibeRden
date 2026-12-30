@@ -110,6 +110,8 @@ pub struct Maxwell3dDeviceLimits {
     pub mesh_subgroup_size_32: bool,
     /// List topologies the device can restart (`VK_EXT_primitive_topology_list_restart`).
     pub list_restart: ListRestart,
+    /// Whether `VK_EXT_conditional_rendering` (`conditionalRendering`) is enabled.
+    pub conditional_rendering: bool,
     /// Most workgroups one draw can start along X, for both task and mesh pipelines.
     pub max_mesh_draw_groups: u32,
     /// `VkPhysicalDeviceMeshShaderPropertiesEXT::maxTaskPayloadSize`.
@@ -318,6 +320,7 @@ impl Maxwell3dDeviceLimits {
             mesh_shader: false,
             mesh_subgroup_size_32: false,
             list_restart: ListRestart::from_bits(0),
+            conditional_rendering: false,
             max_mesh_draw_groups: 0,
             max_task_payload_bytes: 0,
             max_mesh_output_vertices: 0,
@@ -498,6 +501,7 @@ impl Maxwell3dDeviceLimits {
         out.mesh_shader = context.mesh_shader_enabled();
         out.mesh_subgroup_size_32 = context.mesh_required_subgroup_size_32_enabled();
         out.list_restart = context.list_restart();
+        out.conditional_rendering = context.conditional_rendering_enabled();
         let [task_groups, ..] = mesh_props.max_task_work_group_count;
         let [mesh_groups, ..] = mesh_props.max_mesh_work_group_count;
         out.max_mesh_draw_groups = task_groups

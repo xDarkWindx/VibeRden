@@ -84,7 +84,8 @@ pub use exec::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, BusEpochSnapshot, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
     DEFAULT_MAX_SURFACE_BYTES, FailClosedFermi2dSink, Fermi2dBlitSink, FrontQmdSchedulerState,
     GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, MaxwellBackExecutor,
-    MaxwellChannelExecutor, MaxwellFrontExecutor, ParkedAcquire, PartialRoWatch, SignedBlitRect,
+    MaxwellChannelExecutor, MaxwellFrontExecutor, NonblockingReportRead, ParkedAcquire,
+    PartialRoWatch, SignedBlitRect,
     SignedPitchedCopy,
     SubmitStats,
     block_linear_byte_offset, block_linear_byte_offset_turing,
@@ -130,7 +131,7 @@ pub use reg_file::{
     DirtyMask, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT, MAXWELL_3D_SHADOW_RAM_CONTROL,
     Maxwell3dRegisterTransaction, RegisterBank, ShadowRamControl,
 };
-pub use render_condition::RenderTest;
+pub use render_condition::{RENDER_REPORT_BYTES, RenderTest};
 
 /// Upper bound of a 13-bit pushbuffer method header word count (`0x1FFF`).
 const MAX_HW_METHOD_WORDS: u16 = 0x1FFF;

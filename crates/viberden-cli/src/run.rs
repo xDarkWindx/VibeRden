@@ -10980,6 +10980,161 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         self.read_report_phys_slice(gpu_va, start, reports, done, host_inval)
     }
 
+    fn try_read_reports_nonblocking(
+        &mut self,
+        gpu_va: GpuVAddr,
+        reports: &mut [u8],
+    ) -> Result<viberden_gpu_core::maxwell::NonblockingReportRead, GpuExecError> {
+        use viberden_gpu_core::maxwell::NonblockingReportRead;
+        if reports.is_empty() {
+            viberden_gpu_vk::record_gpu_cond_cpu_fast();
+            return Ok(NonblockingReportRead::Ready);
+        }
+        if self.syncpoint_shim_id(gpu_va, reports.len()).is_some() {
+            viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+            return Ok(NonblockingReportRead::MustBlock);
+        }
+        let len = reports.len() as u64;
+        let Some(start) = self.inner.resolve_single_span_phys(gpu_va, ByteLen::new(len)) else {
+            viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+            return Ok(NonblockingReportRead::MustBlock);
+        };
+        if (start & 7) != 0 || (start & 0xFFF).saturating_add(len) > 0x1000 {
+            viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+            return Ok(NonblockingReportRead::MustBlock);
+        }
+        let done = self.images_op_progress.consumed_seq();
+        let host_inval = self
+            .inner
+            .guards
+            .first()
+            .map(|p| p.host().translator().invalidation_epoch());
+        let val_spans_2 = [(start, 8), (start.saturating_add(16), 8)];
+        let val_spans: &[(u64, u64)] = if reports.len() >= 24 {
+            &val_spans_2
+        } else {
+            &val_spans_2[..1]
+        };
+        if let Some(h) = self.inner.land_handle {
+            if h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(val_spans) {
+                viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+                return Ok(NonblockingReportRead::MustBlock);
+            }
+            if h.dirty_ssbo_count() > 0 && h.overlaps_dirty_non_report_ssbo_or_in_flight(val_spans)
+            {
+                viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+                return Ok(NonblockingReportRead::MustBlock);
+            }
+        }
+        let Some(primary) = self.inner.guards.first() else {
+            viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+            return Ok(NonblockingReportRead::MustBlock);
+        };
+        if primary
+            .read_physical_bytes(GuestPAddr::new(start), reports)
+            .is_err()
+            || Some(primary.host().translator().invalidation_epoch()) != host_inval
+        {
+            viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+            return Ok(NonblockingReportRead::MustBlock);
+        }
+        let mut any_pending_gpu = false;
+        let slot_offs: &[usize] = if reports.len() >= 24 { &[0, 16] } else { &[0] };
+        let has_in_flight_any = self.image_writes.has_report_after(done)
+            || self.image_writes.has_known_word_after(done)
+            || self.image_writes.has_unknown_after(done)
+            || self.image_writes.overlaps_non_report_after(val_spans, done);
+        for &slot_off in slot_offs {
+            let slot_pa = start.saturating_add(slot_off as u64);
+            let slot_range = [(slot_pa, 8)];
+            let (w0, w1) = if has_in_flight_any {
+                (
+                    self.image_writes.word_in_flight(slot_pa, done),
+                    self.image_writes
+                        .word_in_flight(slot_pa.saturating_add(4), done),
+                )
+            } else {
+                (
+                    viberden_gpu_vk::WordInFlight::InMemory,
+                    viberden_gpu_vk::WordInFlight::InMemory,
+                )
+            };
+            match (w0, w1) {
+                (
+                    viberden_gpu_vk::WordInFlight::Known(v0),
+                    viberden_gpu_vk::WordInFlight::Known(v1),
+                ) => {
+                    if self.image_writes.overlaps_non_report_after(&slot_range, done)
+                        && self.inner.land_handle.is_some_and(|h| {
+                            h.dirty_ssbo_count() > 0
+                                && h.overlaps_dirty_report_exact_phys(&slot_range)
+                        })
+                    {
+                        viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+                        return Ok(NonblockingReportRead::MustBlock);
+                    }
+                    if let Some(dst) = reports.get_mut(slot_off..slot_off.saturating_add(8)) {
+                        dst[..4].copy_from_slice(&v0.to_le_bytes());
+                        dst[4..8].copy_from_slice(&v1.to_le_bytes());
+                    }
+                }
+                (
+                    viberden_gpu_vk::WordInFlight::InMemory,
+                    viberden_gpu_vk::WordInFlight::InMemory,
+                ) => {
+                    if self.inner.land_handle.is_some_and(|h| {
+                        h.dirty_ssbo_count() > 0 && h.overlaps_dirty_report_exact_phys(&slot_range)
+                    }) {
+                        any_pending_gpu = true;
+                    }
+                }
+                (viberden_gpu_vk::WordInFlight::Unknown, _)
+                | (_, viberden_gpu_vk::WordInFlight::Unknown) => {
+                    if self.image_writes.overlaps_non_report_after(&slot_range, done) {
+                        viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+                        return Ok(NonblockingReportRead::MustBlock);
+                    }
+                    any_pending_gpu = true;
+                }
+                (
+                    viberden_gpu_vk::WordInFlight::Known(v0),
+                    viberden_gpu_vk::WordInFlight::InMemory,
+                ) => {
+                    if self.inner.land_handle.is_some_and(|h| {
+                        h.dirty_ssbo_count() > 0 && h.overlaps_dirty_report_exact_phys(&slot_range)
+                    }) {
+                        viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+                        return Ok(NonblockingReportRead::MustBlock);
+                    }
+                    if let Some(dst) = reports.get_mut(slot_off..slot_off.saturating_add(4)) {
+                        dst.copy_from_slice(&v0.to_le_bytes());
+                    }
+                }
+                (
+                    viberden_gpu_vk::WordInFlight::InMemory,
+                    viberden_gpu_vk::WordInFlight::Known(v1),
+                ) => {
+                    if self.inner.land_handle.is_some_and(|h| {
+                        h.dirty_ssbo_count() > 0 && h.overlaps_dirty_report_exact_phys(&slot_range)
+                    }) {
+                        viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+                        return Ok(NonblockingReportRead::MustBlock);
+                    }
+                    if let Some(dst) =
+                        reports.get_mut(slot_off.saturating_add(4)..slot_off.saturating_add(8))
+                    {
+                        dst.copy_from_slice(&v1.to_le_bytes());
+                    }
+                }
+            }
+        }
+        if !any_pending_gpu {
+            viberden_gpu_vk::record_gpu_cond_cpu_fast();
+            return Ok(NonblockingReportRead::Ready);
+        }
+        Ok(NonblockingReportRead::PendingZPass { pa: start })
+    }
+
     fn defers_render_conditions(&self) -> bool {
         self.inner.defers_render_conditions()
     }
@@ -11912,6 +12067,16 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
         state_epoch: u64,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        self.draw_with_state_epoch_and_cond(cmd, state_epoch, 0, bus)
+    }
+
+    fn draw_with_state_epoch_and_cond(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        state_epoch: u64,
+        cond_seq: u64,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
         let t0 = self.timing_enabled.then(Instant::now);
         let op = {
             let mut data = self
@@ -11921,6 +12086,7 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
             data.prepare_draw(
                 cmd,
                 state_epoch,
+                cond_seq,
                 &mut |op| self.emit_op(op),
                 &mut |f| self.drop_gate_around(f),
                 bus,
@@ -11933,6 +12099,28 @@ impl Maxwell3dDrawSink for DataMaxwell3dSink<'_, '_, '_, '_> {
                 .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
         Ok(())
+    }
+
+    fn supports_gpu_render_condition(&self) -> bool {
+        self.data
+            .try_borrow()
+            .is_ok_and(|data| data.supports_gpu_render_condition())
+    }
+
+    fn set_gpu_render_condition(
+        &mut self,
+        cond_seq: u64,
+        addr: GpuVAddr,
+        pa: u64,
+        test: viberden_gpu_core::maxwell::RenderTest,
+        ram_fallback: [u8; viberden_gpu_core::maxwell::RENDER_REPORT_BYTES],
+    ) -> Result<(), GpuExecError> {
+        let op = self
+            .data
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("split_data_reentrant_borrow"))?
+            .prepare_set_gpu_render_condition(cond_seq, addr, pa, test, ram_fallback);
+        self.emit_op(op)
     }
 
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
@@ -14069,11 +14257,27 @@ impl AsyncGpuPipelineBackend {
                                     image_tx.send(ImageStageMsg::ReadSyncpointShim { id, reply });
                             }
                             BackStageMsg::ReadRenderCondition { channel_fd, reply } => {
-                                let paints = back_executors
-                                    .get(&channel_fd)
-                                    .filter(|_| !data_failed)
-                                    .map(|exec| exec.render_condition());
-                                let _ = reply.send(paints);
+                                if data_failed {
+                                    let _ = reply.send(None);
+                                } else if let Some(exec) = back_executors.get(&channel_fd) {
+                                    if let Some(cond_seq) = exec.deferred_render_condition_seq() {
+                                        let op =
+                                            split_data.prepare_resolve_gpu_cond(cond_seq, reply);
+                                        send_image_msg_tracked(
+                                            &image_tx,
+                                            &data_last_sent_op,
+                                            ImageStageMsg::Op {
+                                                op,
+                                                as_view: Arc::new(OwnedNvGpuAsView::default()),
+                                                gpu_ticks: 0,
+                                            },
+                                        );
+                                    } else {
+                                        let _ = reply.send(Some(exec.render_condition()));
+                                    }
+                                } else {
+                                    let _ = reply.send(None);
+                                }
                             }
                             BackStageMsg::ReadListSlots { slots, reply } => {
                                 let op = split_data.prepare_read_list_slots(slots, reply);
@@ -26990,6 +27194,13 @@ fn finish_run_session_artifacts(
                 writer.write_config_line(&format!(
                     "[Stop] render_pass_diag: begins={} reuses={} zeta_ro_kept={} zeta_ro_fb_break={} zeta_up_break={} outside_break={}",
                     rp[0], rp[1], rp[2], rp[3], rp[4], rp[5],
+                ))?;
+            }
+            let gc = viberden_gpu_vk::global_gpu_cond_diag();
+            if gc.iter().any(|&v| v != 0) {
+                writer.write_config_line(&format!(
+                    "[Stop] gpu_cond_diag: deferred={} pred={} const_t={} const_f={} draws_cond={} draws_culled={} cpu_fast={} cpu_fallback={}",
+                    gc[0], gc[1], gc[2], gc[3], gc[4], gc[5], gc[6], gc[7],
                 ))?;
             }
         }

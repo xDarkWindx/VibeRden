@@ -42,8 +42,8 @@ pub use host_info::{
     select_physical_core_masks,
 };
 pub use host_memory::{
-    HostMemory, HostMemoryAccessGuard, ImageProducerMark, ImageProducerTrim,
-    SsboProducerLandingBatchItem, global_protect_diag,
+    HostMemory, HostMemoryAccessGuard, ImageProducerMark, ImageProducerTrim, PROTECT_SITE_COUNT,
+    PROTECT_SITE_NAMES, SsboProducerLandingBatchItem, global_protect_diag, global_protect_sites,
 };
 pub use os_vm::{
     MAX_ADDRESS_SPACE_BITS, MIN_ADDRESS_SPACE_BITS, OsVmError, VmProtect,

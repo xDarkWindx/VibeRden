@@ -334,6 +334,36 @@ fn narrow_whole_page_reports_on_guards(
     }
 }
 
+static ARM_RO_SITE_CALLS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static ARM_RO_SITE_PAGES: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[inline]
+fn record_arm_ro_site(pages: u64) {
+    let idx = usize::from(viberden_gpu_vk::current_ssbo_arm_site()).min(5);
+    if let Some(c) = ARM_RO_SITE_CALLS.get(idx) {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(p) = ARM_RO_SITE_PAGES.get(idx) {
+        p.fetch_add(pages, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn snapshot_arm_ro_sites() -> [(u64, u64); 6] {
+    let mut out = [(0_u64, 0_u64); 6];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let c = ARM_RO_SITE_CALLS
+            .get(idx)
+            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed));
+        let p = ARM_RO_SITE_PAGES
+            .get(idx)
+            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed));
+        *slot = (c, p);
+    }
+    out
+}
+
 fn rearm_landed_phys_ranges(
     host: &CliHostMemory,
     ranges: &[(u64, u64)],
@@ -4173,7 +4203,10 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .host()
             .try_arm_ro_and_snapshot_physical_pages(epoch_ranges)
         {
-            Ok(Some(stamps)) if !stamps.is_empty() => Ok(Some(stamps)),
+            Ok(Some(stamps)) if !stamps.is_empty() => {
+                record_arm_ro_site(stamps.len() as u64);
+                Ok(Some(stamps))
+            }
             Ok(_) | Err(_) => Ok(None),
         }
     }
@@ -4258,7 +4291,10 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .host()
             .try_arm_ro_and_snapshot_physical_pages(epoch_ranges)
         {
-            Ok(Some(stamps)) if !stamps.is_empty() => Ok(Some(stamps)),
+            Ok(Some(stamps)) if !stamps.is_empty() => {
+                record_arm_ro_site(stamps.len() as u64);
+                Ok(Some(stamps))
+            }
             Ok(_) | Err(_) => Ok(None),
         }
     }
@@ -26904,6 +26940,38 @@ fn finish_run_session_artifacts(
                 "[Stop] protect_diag: noaccess={} ro={} rw={} remap={}",
                 pd[0], pd[1], pd[2], pd[3],
             ))?;
+            let sites = viberden_host_mem::global_protect_sites();
+            let mut parts: Vec<String> = Vec::new();
+            for (name, [na, ro, rw]) in viberden_host_mem::PROTECT_SITE_NAMES
+                .iter()
+                .zip(sites.iter())
+            {
+                if *na > 0 || *ro > 0 || *rw > 0 {
+                    parts.push(format!("{name}=({na}/{ro}/{rw})"));
+                }
+            }
+            if !parts.is_empty() {
+                writer.write_config_line(&format!(
+                    "[Stop] protect_sites(na/ro/rw): {}",
+                    parts.join(" "),
+                ))?;
+            }
+            let arm_sites = snapshot_arm_ro_sites();
+            if arm_sites.iter().any(|&(c, _)| c > 0) {
+                const NAMES: [&str; 6] = [
+                    "other", "ssbo_new", "ssbo_dref", "ssbo_inc", "ssbo_bulk", "ssbo_cool",
+                ];
+                let mut aparts: Vec<String> = Vec::new();
+                for (name, &(calls, pages)) in NAMES.iter().zip(arm_sites.iter()) {
+                    if calls > 0 {
+                        aparts.push(format!("{name}=({calls}/{pages}p)"));
+                    }
+                }
+                writer.write_config_line(&format!(
+                    "[Stop] arm_ro_sites(calls/pages): {}",
+                    aparts.join(" "),
+                ))?;
+            }
         }
         let dd = viberden_gpu_vk::global_desc_diag();
         if dd[0] > 0 || dd[1] > 0 || dd[2] > 0 || dd[3] > 0 {

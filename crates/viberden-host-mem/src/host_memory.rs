@@ -11,18 +11,70 @@ static PROTECT_TO_RO: AtomicU64 = AtomicU64::new(0);
 static PROTECT_TO_RW: AtomicU64 = AtomicU64::new(0);
 static PROTECT_FROM_REMAP: AtomicU64 = AtomicU64::new(0);
 
+/// Call-site attribution for fastmem `VirtualProtect` syscalls (`[na, ro, rw]` per site).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum ProtectSite {
+    OpenCpu = 0,
+    WriteSeg = 1,
+    WriteInline = 2,
+    WritePhys = 3,
+    WriteAtom = 4,
+    ArmRo = 5,
+    ArmPart = 6,
+    MarkProd = 7,
+    MarkBatch = 8,
+    MarkRep = 9,
+    LandSsbo = 10,
+    LandImg = 11,
+    Discard = 12,
+    FillCopy = 13,
+    ExclOther = 14,
+}
+
+/// Number of attributed `VirtualProtect` call sites in [`global_protect_sites`].
+pub const PROTECT_SITE_COUNT: usize = 15;
+
+/// Labels corresponding to [`global_protect_sites`] indices.
+pub const PROTECT_SITE_NAMES: [&str; PROTECT_SITE_COUNT] = [
+    "open_cpu",
+    "write_seg",
+    "write_inl",
+    "write_phys",
+    "write_atom",
+    "arm_ro",
+    "arm_part",
+    "mark_prod",
+    "mark_batch",
+    "mark_rep",
+    "land_ssbo",
+    "land_img",
+    "discard",
+    "fill_copy",
+    "excl_oth",
+];
+
+static PROTECT_SITE_COUNTS: [AtomicU64; PROTECT_SITE_COUNT * 3] =
+    [const { AtomicU64::new(0) }; PROTECT_SITE_COUNT * 3];
+
 #[inline]
-fn record_protect_kind(prot: VmProtect) {
-    match prot {
+fn record_protect_kind(prot: VmProtect, site: ProtectSite) {
+    let kind_off = match prot {
         VmProtect::NoAccess => {
             PROTECT_TO_NOACCESS.fetch_add(1, Ordering::Relaxed);
+            0
         }
         VmProtect::ReadOnly => {
             PROTECT_TO_RO.fetch_add(1, Ordering::Relaxed);
+            1
         }
         VmProtect::ReadWrite => {
             PROTECT_TO_RW.fetch_add(1, Ordering::Relaxed);
+            2
         }
+    };
+    if let Some(slot) = PROTECT_SITE_COUNTS.get((site as usize) * 3 + kind_off) {
+        slot.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -35,6 +87,20 @@ pub fn global_protect_diag() -> [u64; 4] {
         PROTECT_TO_RW.load(Ordering::Relaxed),
         PROTECT_FROM_REMAP.load(Ordering::Relaxed),
     ]
+}
+
+/// Returns per-site `[to_noaccess, to_ro, to_rw]` fastmem `VirtualProtect` counts.
+#[must_use]
+pub fn global_protect_sites() -> [[u64; 3]; PROTECT_SITE_COUNT] {
+    let mut out = [[0_u64; 3]; PROTECT_SITE_COUNT];
+    for (idx, row) in out.iter_mut().enumerate() {
+        for (k, cell) in row.iter_mut().enumerate() {
+            if let Some(slot) = PROTECT_SITE_COUNTS.get(idx * 3 + k) {
+                *cell = slot.load(Ordering::Relaxed);
+            }
+        }
+    }
+    out
 }
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -858,6 +924,7 @@ fn sync_shared_fastmem_for_physical_pages(
     pages: &[PageIndex],
     vm_failures: &AtomicU64,
     protection_updates: &AtomicU64,
+    site: ProtectSite,
 ) -> Result<(), HostMemoryError> {
     if !binding.arena.shares_physical_backing() {
         return Ok(());
@@ -896,7 +963,7 @@ fn sync_shared_fastmem_for_physical_pages(
                         .is_ok()
                     {
                         protection_updates.fetch_add(1, Ordering::Relaxed);
-                        record_protect_kind(tr.new_protect);
+                        record_protect_kind(tr.new_protect, site);
                     } else {
                         binding.faulted.store(true, Ordering::Release);
                         vm_failures.fetch_add(1, Ordering::Relaxed);
@@ -1068,7 +1135,7 @@ fn sync_shared_fastmem_for_physical_pages(
             .is_ok()
         {
             protection_updates.fetch_add(1, Ordering::Relaxed);
-            record_protect_kind(prot);
+            record_protect_kind(prot, site);
         } else {
             binding.faulted.store(true, Ordering::Release);
             vm_failures.fetch_add(1, Ordering::Relaxed);
@@ -1095,6 +1162,7 @@ fn sync_shared_fastmem_for_physical_range(
     len: ByteLen,
     vm_failures: &AtomicU64,
     protection_updates: &AtomicU64,
+    site: ProtectSite,
 ) {
     if !binding.arena.shares_physical_backing() {
         return;
@@ -1111,6 +1179,7 @@ fn sync_shared_fastmem_for_physical_range(
         &pages,
         vm_failures,
         protection_updates,
+        site,
     );
 }
 
@@ -1831,6 +1900,7 @@ impl<T, L> HostMemory<T, L> {
                 &demoted_pages,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                ProtectSite::ExclOther,
             );
         }
         Ok(())
@@ -2317,6 +2387,7 @@ impl<T, L> HostMemory<T, L> {
         paddr: GuestPAddr,
         len: ByteLen,
         changes: &ProtectionBatch,
+        site: ProtectSite,
     ) {
         if changes.is_empty() {
             return;
@@ -2332,6 +2403,7 @@ impl<T, L> HostMemory<T, L> {
                 len,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                site,
             );
         }
     }
@@ -2353,6 +2425,7 @@ impl<T, L> HostMemory<T, L> {
                 cleared_pages,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                ProtectSite::ExclOther,
             );
         }
     }
@@ -3032,6 +3105,7 @@ impl<T, L> HostMemory<T, L> {
                 &changed_pages,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                ProtectSite::MarkProd,
             )?;
         } else if any_restamped {
             sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
@@ -3269,6 +3343,7 @@ impl<T, L> HostMemory<T, L> {
                 &changed_pages,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                ProtectSite::MarkBatch,
             ) {
                 sync_err = Some(err);
             }
@@ -3392,6 +3467,7 @@ impl<T, L> HostMemory<T, L> {
                 changed_slice,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                ProtectSite::MarkRep,
             )?;
         }
         if whole_page {
@@ -3470,6 +3546,7 @@ impl<T, L> HostMemory<T, L> {
                 &affected_pages,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                ProtectSite::Discard,
             )?;
         }
         Ok(())
@@ -3519,6 +3596,7 @@ impl<T, L> HostMemory<T, L> {
                 &affected_pages,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                ProtectSite::Discard,
             )?;
         }
         Ok(())
@@ -3651,6 +3729,7 @@ impl<T, L> HostMemory<T, L> {
                 &affected_pages,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                ProtectSite::LandImg,
             )?;
         }
         for (paddr, byte_len) in bumped_ranges {
@@ -3956,6 +4035,7 @@ impl<T, L> HostMemory<T, L> {
                     &affected_pages,
                     &self.fastmem_vm_failures,
                     &self.fastmem_protection_updates,
+                    ProtectSite::LandSsbo,
                 );
             }
             for (paddr, byte_len) in bumped_ranges {
@@ -4172,6 +4252,7 @@ impl<T, L> HostMemory<T, L> {
                 &affected_pages,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                ProtectSite::LandSsbo,
             )?;
         }
         for (paddr, byte_len) in bumped_ranges {
@@ -4348,7 +4429,13 @@ impl<T, L> HostMemory<T, L> {
         else {
             return Ok(None);
         };
-        self.follow_ledger(&mut state.ledger, paddr, len, &protection_batch);
+        self.follow_ledger(
+            &mut state.ledger,
+            paddr,
+            len,
+            &protection_batch,
+            ProtectSite::WriteInline,
+        );
         if !cleared_pages.is_empty() {
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         }
@@ -4790,6 +4877,7 @@ impl<T, L> HostMemory<T, L> {
                 changed_slice,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                ProtectSite::WriteInline,
             );
         }
         // Bump each unique touched region ONCE strictly after every write, ledger update, and
@@ -5081,6 +5169,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 &changed_pages,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
+                ProtectSite::ArmPart,
             )?;
         }
         Ok(Some((stamps, unarmed_volatile, future_producer_stamps)))
@@ -5172,6 +5261,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     &changed_pages,
                     &self.fastmem_vm_failures,
                     &self.fastmem_protection_updates,
+                    ProtectSite::ArmRo,
                 )?;
             }
 
@@ -5251,7 +5341,13 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     CoherenceFaultKind::LedgerError,
                 ));
             };
-            self.follow_ledger(&mut state.ledger, paddr, len, &protection_batch);
+            self.follow_ledger(
+                &mut state.ledger,
+                paddr,
+                len,
+                &protection_batch,
+                ProtectSite::WritePhys,
+            );
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(&mut state.ledger, paddr, len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
@@ -5347,7 +5443,13 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     CoherenceFaultKind::LedgerError,
                 ));
             };
-            self.follow_ledger(&mut state.ledger, paddr, len, &protection_batch);
+            self.follow_ledger(
+                &mut state.ledger,
+                paddr,
+                len,
+                &protection_batch,
+                ProtectSite::WritePhys,
+            );
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(&mut state.ledger, paddr, len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
@@ -5701,6 +5803,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     sync_slice,
                     &self.fastmem_vm_failures,
                     &self.fastmem_protection_updates,
+                    ProtectSite::ExclOther,
                 )
                 .is_err()
                 {
@@ -5748,6 +5851,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     &opened,
                     &self.fastmem_vm_failures,
                     &self.fastmem_protection_updates,
+                    ProtectSite::OpenCpu,
                 );
             }
         }
@@ -5804,6 +5908,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                         &[page],
                         &self.fastmem_vm_failures,
                         &self.fastmem_protection_updates,
+                        ProtectSite::FillCopy,
                     )?;
                 }
             }
@@ -5892,6 +5997,10 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         clippy::too_many_lines,
         reason = "one retry loop over the producers of a write"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one retry loop over the producers of a write"
+    )]
     fn prepare_write_phase1<'a>(
         &'a self,
         addr: GuestVAddr,
@@ -5899,6 +6008,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         writer: WriterId,
         require_write_perm: bool,
         overlay_bytes: Option<&[u8]>,
+        defer_open_left_closed: bool,
         segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<(GateGuard<'a>, bool), GuestAccessError> {
         let mut budget = self.retry_budget(guest_page_count(addr, len));
@@ -6062,7 +6172,9 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     .map_err(|err| Self::map_land_err(addr, len, err))?;
                 continue;
             }
-            self.open_for_cpu(&mut state, segments);
+            if !defer_open_left_closed {
+                self.open_for_cpu(&mut state, segments);
+            }
             return Ok((state, false));
         }
     }
@@ -6224,7 +6336,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             return Err(fault(addr, len, CoherenceFaultKind::Other));
         };
         let (mut state, _overlaid) =
-            self.prepare_write_phase1(addr, len, writer, true, None, segments)?;
+            self.prepare_write_phase1(addr, len, writer, true, None, false, segments)?;
         self.validate_segments(addr, len, segments, true, true, false)?;
         let Some(&seg) = segments.first() else {
             return Err(fault(addr, len, CoherenceFaultKind::Other));
@@ -6258,7 +6370,13 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         else {
             return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
         };
-        self.follow_ledger(&mut state.ledger, seg.paddr, seg.len, &protection_batch);
+        self.follow_ledger(
+            &mut state.ledger,
+            seg.paddr,
+            seg.len,
+            &protection_batch,
+            ProtectSite::WriteAtom,
+        );
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         self.bump_region_write_epochs(&mut state.ledger, seg.paddr, seg.len);
         self.sync_armed_invalidation_epoch(&mut state.ledger);
@@ -6307,6 +6425,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             writer,
             require_write_perm,
             overlay_bytes,
+            true,
             segments,
         )?;
         self.commit_write_segments(
@@ -6363,6 +6482,18 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             let cleared_pages = self
                 .exclusive_monitor
                 .invalidate_physical_range_returning_cleared(seg.paddr, seg.len);
+            let mut opened = if !overlaid
+                && let Some((s, e)) = page_span_for_range(seg.paddr, seg.len)
+            {
+                let opened = (state.ledger).open_left_closed(PageIndex::new(s), PageIndex::new(e));
+                if !opened.is_empty() {
+                    self.pages_opened_for_cpu
+                        .fetch_add(opened.len() as u64, Ordering::Relaxed);
+                }
+                opened
+            } else {
+                Vec::new()
+            };
             let (latest_content_epoch, protection_batch) = if overlaid {
                 state
                     .ledger
@@ -6383,7 +6514,38 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 };
                 (latest_content_epoch, protection_batch)
             };
-            self.follow_ledger(&mut state.ledger, seg.paddr, seg.len, &protection_batch);
+            if opened.is_empty() {
+                self.follow_ledger(
+                    &mut state.ledger,
+                    seg.paddr,
+                    seg.len,
+                    &protection_batch,
+                    ProtectSite::WriteSeg,
+                );
+            } else if let Some(binding) = &self.fastmem {
+                // Fuse `left_closed` reopen and `Armed -> Quiet` transition into ONE VirtualProtect
+                // syscall (`NoAccess -> ReadWrite`) instead of `NoAccess -> ReadOnly -> ReadWrite`.
+                if !protection_batch.is_empty()
+                    && let Some((s, e)) = page_span_for_range(seg.paddr, seg.len)
+                    && (opened.len() != usize::try_from(e.saturating_sub(s)).unwrap_or(usize::MAX)
+                        || opened.first().map(|p| p.get()) != Some(s))
+                {
+                    opened.extend((s..e).map(PageIndex::new));
+                    opened.sort_unstable();
+                    opened.dedup();
+                }
+                sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
+                let _ = sync_shared_fastmem_for_physical_pages(
+                    binding,
+                    &self.device_memory,
+                    &state.ledger,
+                    &self.trapped_reservation_pages(),
+                    &opened,
+                    &self.fastmem_vm_failures,
+                    &self.fastmem_protection_updates,
+                    ProtectSite::WriteSeg,
+                );
+            }
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(&mut state.ledger, seg.paddr, seg.len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
@@ -6421,7 +6583,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             return Err(fault(addr, len, CoherenceFaultKind::Other));
         };
 
-        let (mut state, _) = self.prepare_write_phase1(addr, len, writer, true, None, segments)?;
+        let (mut state, _) =
+            self.prepare_write_phase1(addr, len, writer, true, None, false, segments)?;
         let (committed, cleared_pages) = if self.fastmem_inline_exclusives.load(Ordering::Acquire) {
             let committed = if let &[seg] = segments.as_slice() {
                 self.device_memory
@@ -6526,7 +6689,13 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             else {
                 return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
             };
-            self.follow_ledger(&mut state.ledger, seg.paddr, seg.len, &protection_batch);
+            self.follow_ledger(
+                &mut state.ledger,
+                seg.paddr,
+                seg.len,
+                &protection_batch,
+                ProtectSite::WriteAtom,
+            );
             self.bump_region_write_epochs(&mut state.ledger, seg.paddr, seg.len);
             self.sync_armed_invalidation_epoch(&mut state.ledger);
             self.bump_all_write_epochs();

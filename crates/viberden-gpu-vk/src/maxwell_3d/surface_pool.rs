@@ -164,6 +164,7 @@ mod tests {
             base_format: vk::Format::R8G8B8A8_UNORM,
             supports_storage: true,
             current_layout: vk::ImageLayout::UNDEFINED,
+            last_view: None,
             views: FxHashMap::default(),
             content: SurfaceContent::default(),
             image_id: image,

@@ -1661,6 +1661,9 @@ pub(crate) struct ResidentSurfaceEntry {
     pub(crate) base_format: vk::Format,
     pub(crate) supports_storage: bool,
     pub(crate) current_layout: vk::ImageLayout,
+    /// Inline L0 cache for the most recently requested view (mirrors `ResidentTextureImage::primary_view`),
+    /// avoiding `FxHashMap` hashing/probing on every RT/ZETA/sampled-surface lookup.
+    pub(crate) last_view: Option<(ResidentSurfaceViewKey, vk::ImageView)>,
     pub(crate) views: FxHashMap<ResidentSurfaceViewKey, vk::ImageView>,
     pub(crate) content: SurfaceContent,
     pub(crate) image_id: u64,
@@ -1716,7 +1719,13 @@ impl ResidentSurfaceEntry {
         dev: &ash::Device,
         view_key: ResidentSurfaceViewKey,
     ) -> Res<vk::ImageView> {
+        if let Some((cached_key, cached_view)) = self.last_view
+            && cached_key == view_key
+        {
+            return Ok(cached_view);
+        }
         if let Some(&view) = self.views.get(&view_key) {
+            self.last_view = Some((view_key, view));
             return Ok(view);
         }
         let (vk_format, aspect, swizzle, view_type) = view_key;
@@ -1758,6 +1767,7 @@ impl ResidentSurfaceEntry {
         let view = unsafe { dev.create_image_view(&view_info, None) }
             .map_err(|e| vk_err("vkCreateImageView", e))?;
         self.views.insert(view_key, view);
+        self.last_view = Some((view_key, view));
         Ok(view)
     }
 
@@ -2819,6 +2829,7 @@ pub(crate) mod tests {
             },
             supports_storage: !is_depth_stencil,
             current_layout: vk::ImageLayout::UNDEFINED,
+            last_view: None,
             views: FxHashMap::default(),
             content: SurfaceContent {
                 dirty_on_gpu,

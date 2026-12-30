@@ -1020,13 +1020,17 @@ impl SsboContentEntry {
     /// looks must not pass for seen.
     fn hot_pages_are_as_checked(
         &mut self,
+        asked: &Range<usize>,
         submit_seq: u64,
         global_write_epoch: Option<u64>,
         non_inline_write_epoch: Option<u64>,
         inline_hit_gen: u64,
         bus: &dyn GpuMemoryBus,
     ) -> bool {
-        if self.hot_checked_submit_seq != submit_seq {
+        if self.hot_checked_submit_seq != submit_seq
+            && !(self.hot_regions_submit_seq == submit_seq
+                && self.asked_hot_all_checked(asked, submit_seq))
+        {
             return false;
         }
         let non_inline = non_inline_write_epoch.or_else(|| bus.non_inline_write_epoch());
@@ -2013,6 +2017,7 @@ impl SsboContentCache {
             }
         }
         let cur_global = bus.global_write_epoch();
+        let cur_non_inline = bus.non_inline_write_epoch();
         let cur_land_gen = self.dirty_ssbos.land_gen.load(Ordering::Acquire);
         let was_checked = self.entries.get_mut(&entry_base).is_none_or(|entry| {
             if entry
@@ -2029,9 +2034,10 @@ impl SsboContentCache {
                         && entry.asked_hot_all_checked(asked, cur_submit_seq)))
                     && cur_global == Some(entry.hot_global_write_epoch))
                 || entry.hot_pages_are_as_checked(
+                    asked,
                     cur_submit_seq,
                     cur_global,
-                    None,
+                    cur_non_inline,
                     cur_inline_gen,
                     bus,
                 )
@@ -2039,7 +2045,6 @@ impl SsboContentCache {
         if was_checked {
             return;
         }
-        let cur_non_inline = bus.non_inline_write_epoch();
         // On a mid-submit wake (`same_submit`), check exact 4 KiB hot-page epochs FIRST: if no hot
         // page actually changed, return immediately without locking `DirtySurfaceIndex` or scanning
         // drawn surfaces.
@@ -4096,6 +4101,7 @@ impl SsboContentCache {
                         .hot_written_covered_land_gen
                         .is_none_or(|g| g == self.dirty_ssbos.land_gen())
                     && entry.hot_pages_are_as_checked(
+                        &asked,
                         self.submit_seq,
                         bus.global_write_epoch(),
                         bus.non_inline_write_epoch(),
@@ -4372,6 +4378,7 @@ impl SsboContentCache {
                     .hot_written_covered_land_gen
                     .is_none_or(|g| g == self.dirty_ssbos.land_gen())
                 && entry.hot_pages_are_as_checked(
+                    &asked,
                     self.submit_seq,
                     ep.settled,
                     ep.non_inline,
@@ -4767,6 +4774,7 @@ impl SsboContentCache {
                             );
                         hot_fast_match
                             || entry.hot_pages_are_as_checked(
+                                &asked,
                                 self.submit_seq,
                                 hot_global,
                                 hot_ni,
@@ -4991,6 +4999,7 @@ impl SsboContentCache {
                             );
                         !(hot_fast_match
                             || entry.hot_pages_are_as_checked(
+                                &asked,
                                 self.submit_seq,
                                 hot_global,
                                 hot_ni,
@@ -5079,11 +5088,7 @@ impl SsboContentCache {
                 if let Some(p) = perf {
                     bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                 }
-                let need_hot = entry.hot_overlaps(&asked)
-                    || (!entry.hot_pages.is_empty()
-                        && dirty_surfaces.is_some_and(|s| {
-                            s.count() > 0 && s.generation() != entry.hot_surfaces_checked_gen
-                        }));
+                let need_hot = entry.hot_overlaps(&asked);
                 let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
                 let out_cap = entry.end.is_cap();
                 if need_hot {

@@ -8,6 +8,7 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell3dDrawSnapsh
 use viberden_shader::mesh::{MeshProgramState, attach_mesh_state, per_primitive_generics};
 use viberden_shader::{MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderBytecodeDigest, ShaderStage};
 
+use crate::maxwell_3d_sink::state::first_stage;
 use crate::resident_surfaces::FxHashMap;
 
 /// Byte of a program header with the input map of the system attributes `0x60..0x80`; bit 0 is the
@@ -21,6 +22,7 @@ const MAX_MESH_PROGRAMS: usize = 4096;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MeshDrawState {
     registers: Maxwell3dMeshState,
+    has_task: bool,
     primitive_header: [u8; MAXWELL_HEADER_BYTES],
     consumer_generics: u32,
     consumer_primitive_id: bool,
@@ -45,6 +47,7 @@ impl MeshDrawState {
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_shader_header"))?;
         Ok(Some(Self {
             registers,
+            has_task: first_stage(cmd) == ShaderStage::Task,
             primitive_header,
             consumer_generics: fragment.active_generic_inputs_mask(),
             consumer_primitive_id: fragment
@@ -68,7 +71,12 @@ impl MeshDrawState {
             stage,
             shader_a: self.registers.shader_a,
             shader_b: self.registers.shader_b,
-            init: self.registers.init,
+            // Without a task program the register keeps what an earlier draw left in it.
+            init: if self.has_task {
+                self.registers.init
+            } else {
+                0
+            },
             consumer_generics: self.consumer_generics,
             consumer_primitive_id: self.consumer_primitive_id,
             primitive_header: self.primitive_header,

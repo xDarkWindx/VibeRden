@@ -38,7 +38,7 @@ pub struct MeshProgramState {
     /// `SET_MESH_SHADER_B`: mesh threads `25:20`.
     pub shader_b: u32,
     /// `SET_MESH_INIT_SHADER`: task threads `5:0`, task region lines `20:12`, lines handed to the
-    /// mesh `30:22`. A line has 128 bytes.
+    /// mesh `30:22`. A line has 128 bytes. `0` for a mesh program that no task program launches.
     pub init: u32,
     /// Generics (bit per location) the fragment program reads; the others are not copied out.
     pub consumer_generics: u32,
@@ -85,6 +85,8 @@ pub struct MeshInfo {
     pub threads: u32,
     /// Words of the task output region, which is the mesh input region.
     pub payload_words: u32,
+    /// A task program launches the mesh workgroups, and its output region is there to be read.
+    pub has_task: bool,
     pub topology: MeshTopology,
     pub max_vertices: u32,
     pub max_primitives: u32,
@@ -329,6 +331,7 @@ pub fn mesh_info(
     let mut info = MeshInfo {
         threads: threads.max(1),
         payload_words: region_lines.max(1).saturating_mul(ISBE_GROUP),
+        has_task: state.init != 0,
         topology,
         max_vertices: (state.shader_a >> 4) & 0x1FF,
         max_primitives: (state.shader_a >> 13) & 0x3FF,

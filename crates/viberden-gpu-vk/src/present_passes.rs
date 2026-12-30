@@ -507,7 +507,7 @@ pub struct PresentPassExecutor {
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: Vec<vk::DescriptorSet>,
     pipelines: HashMap<(PresentShaderKind, vk::Format), vk::Pipeline>,
-    scratches: [Option<ScratchImage>; 2],
+    scratches: [[Option<ScratchImage>; 2]; MAX_PRESENT_FRAME_SLOTS],
     pending_submission: PendingSubmissionGate<PendingPresentSubmission>,
 }
 
@@ -549,7 +549,7 @@ impl<'a> ExecutorInitGuard<'a> {
             descriptor_pool: self.descriptor_pool.take().ok_or_else(missing)?,
             descriptor_sets,
             pipelines: HashMap::new(),
-            scratches: [None, None],
+            scratches: std::array::from_fn(|_| [None, None]),
             pending_submission: PendingSubmissionGate::new(),
         };
         Ok(exec)
@@ -1022,7 +1022,8 @@ impl PresentPassExecutor {
                     intermediate_step_extent(step, src_w, src_h, chain.target_rect());
                 let slot = self
                     .scratches
-                    .get_mut(idx)
+                    .get_mut(frame_slot)
+                    .and_then(|s| s.get_mut(idx))
                     .ok_or(E::RecorderStateViolation("scratch_slot_oob"))?;
                 let (out_img, out_view) =
                     Self::ensure_scratch(ctx, slot, out_w, out_h, dst_format)?;
@@ -1494,9 +1495,11 @@ impl PresentPassExecutor {
             Ok(h) => h,
             Err(err) => return Err((self, err)),
         };
-        for slot in &mut self.scratches {
-            if let Some(s) = slot.take() {
-                s.destroy(dev);
+        for frame_scratches in &mut self.scratches {
+            for slot in frame_scratches {
+                if let Some(s) = slot.take() {
+                    s.destroy(dev);
+                }
             }
         }
         for (_, pipe) in self.pipelines.drain() {

@@ -1579,10 +1579,6 @@ impl WindowSwapchainCore {
             &self.display,
         )
         .map_err(|_| E::RecorderStateViolation("invalid_display_config"))?;
-        // Multi-pass chains share `PresentPassExecutor::scratches` across slots.
-        if chain.iter().count() > 1 {
-            self.wait_previous_submit(ctx)?;
-        }
         let Some((img_idx, idx)) = self.acquire_swapchain_image(ctx, slot_idx)? else {
             return Ok(false);
         };

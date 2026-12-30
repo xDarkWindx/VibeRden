@@ -2481,6 +2481,9 @@ struct CliBusScratch {
     /// `verify_constants_ahead_batch` can memoize `EqualBytes` windows across unrelated inline
     /// cbuf writes without invalidating the entire cache.
     inline_page_gen: Box<[u32; 2048]>,
+    /// Per-2 MiB-region counters bumped on inline `DataGpuMemoryBus` writes so single-region
+    /// `EqualBytes` windows spanning > 4 pages (up to 64 KiB) can also be memoized in O(1).
+    inline_region_gen: Box<[u32; 1024]>,
     /// Monotonic counter bumped when a write cannot be bounded to <= 64 pages, falls back to
     /// the slow path, or a `u32` page-bucket counter wraps.
     inline_bulk_gen: u64,
@@ -2496,20 +2499,36 @@ impl CliBusScratch {
         if len == 0 {
             return;
         }
+        let end_incl = pa.saturating_add(len.saturating_sub(1));
         let p0 = pa >> 12;
-        let p1 = pa.saturating_add(len.saturating_sub(1)) >> 12;
+        let p1 = end_incl >> 12;
         if p1.saturating_sub(p0) >= 64 {
             self.inline_bulk_gen = self.inline_bulk_gen.wrapping_add(1).max(1);
             return;
         }
+        let mut wrapped = false;
         for pg in p0..=p1 {
             let slot = &mut self.inline_page_gen[(pg as usize) & 2047];
-            if let Some(next) = slot.checked_add(1) {
-                *slot = next;
+            if *slot < u32::MAX - 1 {
+                *slot = slot.wrapping_add(1);
             } else {
                 *slot = 1;
-                self.inline_bulk_gen = self.inline_bulk_gen.wrapping_add(1).max(1);
+                wrapped = true;
             }
+        }
+        let r0 = pa >> 21;
+        let r1 = end_incl >> 21;
+        for r in r0..=r1 {
+            let rslot = &mut self.inline_region_gen[(r as usize) & 1023];
+            if *rslot < u32::MAX - 1 {
+                *rslot = rslot.wrapping_add(1);
+            } else {
+                *rslot = 1;
+                wrapped = true;
+            }
+        }
+        if wrapped {
+            self.inline_bulk_gen = self.inline_bulk_gen.wrapping_add(1).max(1);
         }
     }
 
@@ -2530,6 +2549,7 @@ impl Default for CliBusScratch {
             exec_op_tag: "",
             undo_scratch: UndoWriteScratch::default(),
             inline_page_gen: Box::new([1; 2048]),
+            inline_region_gen: Box::new([1; 1024]),
             inline_bulk_gen: 1,
             verified_equal_cbufs: Box::new([(0, 0, 0, [0; 4], 0); 1024]),
         }
@@ -4635,6 +4655,29 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .physical_region_non_inline_write_epoch(region_idx)
     }
 
+    fn capture_non_inline_page_epochs(
+        &self,
+        phys: u64,
+        len: u64,
+        out_fines: &mut [u32; 16],
+    ) -> (u32, u8) {
+        let Some(guard) = self.guards.first() else {
+            return (0, 0);
+        };
+        guard
+            .host()
+            .capture_non_inline_page_epochs(phys, len, out_fines)
+    }
+
+    fn non_inline_page_epochs_match(&self, phys: u64, wide: u32, fines: &[u32]) -> bool {
+        let Some(guard) = self.guards.first() else {
+            return false;
+        };
+        guard
+            .host()
+            .non_inline_page_epochs_match(phys, wide, fines)
+    }
+
     fn note_exec_op_tag(&mut self, tag: &'static str) {
         self.scratch.borrow_mut().exec_op_tag = tag;
     }
@@ -5586,6 +5629,21 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
     fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
         self.inner
             .physical_region_non_inline_write_epoch(region_idx)
+    }
+
+    fn capture_non_inline_page_epochs(
+        &self,
+        phys: u64,
+        len: u64,
+        out_fines: &mut [u32; 16],
+    ) -> (u32, u8) {
+        self.inner
+            .capture_non_inline_page_epochs(phys, len, out_fines)
+    }
+
+    fn non_inline_page_epochs_match(&self, phys: u64, wide: u32, fines: &[u32]) -> bool {
+        self.inner
+            .non_inline_page_epochs_match(phys, wide, fines)
     }
 
     fn note_exec_op_tag(&mut self, tag: &'static str) {
@@ -10254,6 +10312,21 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
             .physical_region_non_inline_write_epoch(region_idx)
     }
 
+    fn capture_non_inline_page_epochs(
+        &self,
+        phys: u64,
+        len: u64,
+        out_fines: &mut [u32; 16],
+    ) -> (u32, u8) {
+        self.inner
+            .capture_non_inline_page_epochs(phys, len, out_fines)
+    }
+
+    fn non_inline_page_epochs_match(&self, phys: u64, wide: u32, fines: &[u32]) -> bool {
+        self.inner
+            .non_inline_page_epochs_match(phys, wide, fines)
+    }
+
     fn validate_gpu_page_epochs_for_range(
         &self,
         gpu_va: GpuVAddr,
@@ -11830,7 +11903,8 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
 
         let mut scratch = None;
         let mut scratch_attempted = false;
-        let mut last_region: (usize, Option<u64>) = (usize::MAX, None);
+        let mut reg_cache: [(usize, Option<u64>); 2] = [(usize::MAX, None), (usize::MAX, None)];
+        let mut reg_cache_next = 0_usize;
         for (opt_f, dst) in found.iter().zip(out.iter_mut()) {
             let Some(f) = opt_f else {
                 *dst = ConstantsAheadCheck::Unchecked;
@@ -11859,12 +11933,15 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 *dst = ConstantsAheadCheck::Changed;
                 continue;
             };
-            let cur_ep = if last_region.0 == region {
-                last_region.1
+            let cur_ep = if reg_cache[0].0 == region {
+                reg_cache[0].1
+            } else if reg_cache[1].0 == region {
+                reg_cache[1].1
             } else {
                 let ep = primary
                     .and_then(|p| p.host().physical_region_non_inline_write_epoch(region));
-                last_region = (region, ep);
+                reg_cache[reg_cache_next] = (region, ep);
+                reg_cache_next ^= 1;
                 ep
             };
             if cur_ep == Some(f.writes) {
@@ -11891,28 +11968,40 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             let p0 = f.phys >> 12;
             let end_byte = f.phys.saturating_add(len.saturating_sub(1));
             let p1 = end_byte >> 12;
-            let can_cache = len > 0
+            let single_region = len > 0
                 && bulk_gen != 0
-                && p1 <= p0.saturating_add(3)
                 && (f.phys >> 21) == (end_byte >> 21);
+            let is_small_4p = single_region && p1 <= p0.saturating_add(3);
             let slot_idx =
                 usize::try_from((f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ f.phys) >> 12)
                     .unwrap_or(0)
                     & 1023;
-            if can_cache
-                && let Some(ep) = cur_ep
+            let gens = if single_region
                 && let Some(ref s) = scratch
             {
-                let gens = [
-                    s.inline_page_gen[(p0 as usize) & 2047],
-                    s.inline_page_gen[(p0.saturating_add(1).min(p1) as usize) & 2047],
-                    s.inline_page_gen[(p0.saturating_add(2).min(p1) as usize) & 2047],
-                    s.inline_page_gen[(p1 as usize) & 2047],
-                ];
-                if s.verified_equal_cbufs[slot_idx] == (f.id, f.phys, ep, gens, bulk_gen) {
-                    *dst = ConstantsAheadCheck::EqualBytes;
-                    continue;
+                if is_small_4p {
+                    Some([
+                        s.inline_page_gen[(p0 as usize) & 2047],
+                        s.inline_page_gen[(p0.saturating_add(1).min(p1) as usize) & 2047],
+                        s.inline_page_gen[(p0.saturating_add(2).min(p1) as usize) & 2047],
+                        s.inline_page_gen[(p1 as usize) & 2047],
+                    ])
+                } else {
+                    Some([
+                        s.inline_region_gen[region & 1023],
+                        u32::MAX,
+                        u32::MAX,
+                        u32::MAX,
+                    ])
                 }
+            } else {
+                None
+            };
+            if let (Some(gens), Some(ep), Some(s)) = (gens, cur_ep, scratch.as_ref())
+                && s.verified_equal_cbufs[slot_idx] == (f.id, f.phys, ep, gens, bulk_gen)
+            {
+                *dst = ConstantsAheadCheck::EqualBytes;
+                continue;
             }
             let bytes = usize::try_from(len)
                 .ok()
@@ -11920,18 +12009,11 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             if let (Some(p), Some(b)) = (primary, bytes) {
                 let begun = p.host().begun_non_inline_write_epoch();
                 if p.bytes_equal_physical(GuestPAddr::new(f.phys), b).ok() == Some(true) {
-                    if can_cache
-                        && let Some(ep) = cur_ep
+                    if let (Some(gens), Some(ep)) = (gens, cur_ep)
                         && p.host().settled_non_inline_write_epoch() == begun
                         && p.host().physical_region_non_inline_write_epoch(region) == Some(ep)
                         && let Some(ref mut s) = scratch
                     {
-                        let gens = [
-                            s.inline_page_gen[(p0 as usize) & 2047],
-                            s.inline_page_gen[(p0.saturating_add(1).min(p1) as usize) & 2047],
-                            s.inline_page_gen[(p0.saturating_add(2).min(p1) as usize) & 2047],
-                            s.inline_page_gen[(p1 as usize) & 2047],
-                        ];
                         s.verified_equal_cbufs[slot_idx] = (f.id, f.phys, ep, gens, bulk_gen);
                     }
                     *dst = ConstantsAheadCheck::EqualBytes;
@@ -12120,6 +12202,21 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
     fn physical_region_non_inline_write_epoch(&self, region_idx: usize) -> Option<u64> {
         self.inner
             .physical_region_non_inline_write_epoch(region_idx)
+    }
+
+    fn capture_non_inline_page_epochs(
+        &self,
+        phys: u64,
+        len: u64,
+        out_fines: &mut [u32; 16],
+    ) -> (u32, u8) {
+        self.inner
+            .capture_non_inline_page_epochs(phys, len, out_fines)
+    }
+
+    fn non_inline_page_epochs_match(&self, phys: u64, wide: u32, fines: &[u32]) -> bool {
+        self.inner
+            .non_inline_page_epochs_match(phys, wide, fines)
     }
 
     fn validate_gpu_page_epochs_for_range(

@@ -827,6 +827,10 @@ pub(super) struct CbufCacheEntry {
     phys_region_idx: Option<usize>,
     region_write_epoch: Option<u64>,
     non_inline_region_write_epoch: Option<u64>,
+    /// Boxed per-4 KiB-page non-inline epoch snapshot `(wide, count, fines)` allocated lazily
+    /// only for unarmed single-span entries that survive a 2 MiB region write collision, keeping
+    /// `CbufCacheEntry` compact in L3 across 35K+ slab entries.
+    ni_page_epochs: Option<Box<(u32, u8, [u32; 16])>>,
     armed_invalidation_epoch: Option<u64>,
     armed_region_epoch: Option<u64>,
     page_stamps: Option<Arc<[(PageIndex, ContentEpoch)]>>,
@@ -1696,11 +1700,45 @@ impl CbufReadCache {
                         false,
                     ));
                 }
-                if let (Some(reg_idx), Some(saved_ni_reg)) =
-                    (entry.phys_region_idx, entry.non_inline_region_write_epoch)
-                    && bus.physical_region_non_inline_write_epoch(reg_idx) == Some(saved_ni_reg)
+                let cur_ni_reg = entry
+                    .phys_region_idx
+                    .and_then(|reg_idx| bus.physical_region_non_inline_write_epoch(reg_idx));
+                if let Some(saved_ni_reg) = entry.non_inline_region_write_epoch
+                    && cur_ni_reg == Some(saved_ni_reg)
                     && entry.is_away_from_inline_writes(&self.inline_page_epochs)
                 {
+                    entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
+                    entry.global_write_epoch = global_ep;
+                    entry.inline_page_seq = cur_inline_seq;
+                    entry.submit_seq = cur_submit_seq;
+                    entry.consecutive_misses = 0;
+                    self.diag.slow_l1_miss_epoch_hit =
+                        self.diag.slow_l1_miss_epoch_hit.saturating_add(1);
+                    return Ok((
+                        entry.bytes.clone(),
+                        entry.cbuf_id,
+                        entry.zeroed_any,
+                        true,
+                        false,
+                    ));
+                }
+                if let Some(ni_box) = entry.ni_page_epochs.as_deref()
+                    && ni_box.1 > 0
+                    && let CbufPhysMapping::Single { phys, .. } = entry.phys_map
+                    && ni_box
+                        .2
+                        .get(..usize::from(ni_box.1).min(ni_box.2.len()))
+                        .is_some_and(|fines| {
+                            bus.non_inline_page_epochs_match(phys, ni_box.0, fines)
+                        })
+                    && entry.is_away_from_inline_writes(&self.inline_page_epochs)
+                {
+                    // `cur_ni_reg` was loaded before the per-page check and `HostMemory` bumps
+                    // `non_inline_page_buckets`/`wide` before `non_inline_region_write_epochs`:
+                    // advancing `non_inline_region_write_epoch` makes subsequent hits O(1).
+                    if cur_ni_reg.is_some() {
+                        entry.non_inline_region_write_epoch = cur_ni_reg;
+                    }
                     entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
                     entry.global_write_epoch = global_ep;
                     entry.inline_page_seq = cur_inline_seq;
@@ -1928,6 +1966,18 @@ impl CbufReadCache {
             };
             let mut non_inline_region_write_epoch = checked_ni_reg_ep
                 .unwrap_or_else(|| entry.non_inline_region_write_epoch_now(read_usize, bus));
+            // Capture per-4 KiB-page non-inline epochs BEFORE reading guest DRAM so unarmed static
+            // cbufs (including `hot_cbuf_pages` and `zeroed_any` prefix entries) survive unrelated
+            // non-inline writes elsewhere in the same 2 MiB region with zero `VirtualProtect`.
+            let mut pre_ni_page_fines = [0u32; 16];
+            let (pre_ni_wide_epoch, pre_ni_page_count) = if map_ok
+                && let CbufPhysMapping::Single { phys, len } = entry.phys_map
+                && len > 0
+            {
+                bus.capture_non_inline_page_epochs(phys, len as u64, &mut pre_ni_page_fines)
+            } else {
+                (0, 0)
+            };
             // Zero-copy physical fast path when the entry's single-span mapping (full range or
             // mapped prefix + unmapped zero tail) is still valid: compares directly against
             // physical guest DRAM via `bytes_equal_physical` (skipping GMMU walks and
@@ -2402,6 +2452,19 @@ impl CbufReadCache {
                     entry.consecutive_misses = 0;
                     entry.region_write_epoch = region_write_epoch;
                     entry.non_inline_region_write_epoch = non_inline_region_write_epoch;
+                    if pre_ni_page_count > 0 {
+                        if let Some(ni_box) = entry.ni_page_epochs.as_deref_mut() {
+                            *ni_box = (pre_ni_wide_epoch, pre_ni_page_count, pre_ni_page_fines);
+                        } else {
+                            entry.ni_page_epochs = Some(Box::new((
+                                pre_ni_wide_epoch,
+                                pre_ni_page_count,
+                                pre_ni_page_fines,
+                            )));
+                        }
+                    } else if let Some(ni_box) = entry.ni_page_epochs.as_deref_mut() {
+                        ni_box.1 = 0;
+                    }
                     return Ok((
                         entry.bytes.clone(),
                         entry.cbuf_id,
@@ -2432,10 +2495,10 @@ impl CbufReadCache {
             } else {
                 (cur_gmmu, cur_host)
             };
-            if !map_ok
+            let phys_map_changed = !map_ok
                 || entry.zeroed_any != zeroed_any
-                || (entry.phys_map.is_unresolved() && read_usize > 0)
-            {
+                || (entry.phys_map.is_unresolved() && read_usize > 0);
+            if phys_map_changed {
                 let (phys_map, spg, pcnt, sln, lcnt, ridx) =
                     resolve_cbuf_phys_span(bus, address, read_usize, zeroed_any);
                 if entry.phys_map != phys_map {
@@ -2603,6 +2666,19 @@ impl CbufReadCache {
                     entry.consecutive_misses = 0;
                     entry.region_write_epoch = region_write_epoch;
                     entry.non_inline_region_write_epoch = non_inline_region_write_epoch;
+                    if !phys_map_changed && pre_ni_page_count > 0 {
+                        if let Some(ni_box) = entry.ni_page_epochs.as_deref_mut() {
+                            *ni_box = (pre_ni_wide_epoch, pre_ni_page_count, pre_ni_page_fines);
+                        } else {
+                            entry.ni_page_epochs = Some(Box::new((
+                                pre_ni_wide_epoch,
+                                pre_ni_page_count,
+                                pre_ni_page_fines,
+                            )));
+                        }
+                    } else if let Some(ni_box) = entry.ni_page_epochs.as_deref_mut() {
+                        ni_box.1 = 0;
+                    }
                     return Ok((
                         entry.bytes.clone(),
                         entry.cbuf_id,
@@ -2674,6 +2750,19 @@ impl CbufReadCache {
                 entry.inline_page_seq = cur_inline_seq;
                 entry.region_write_epoch = region_write_epoch;
                 entry.non_inline_region_write_epoch = non_inline_region_write_epoch;
+                if !phys_map_changed && pre_ni_page_count > 0 {
+                    if let Some(ni_box) = entry.ni_page_epochs.as_deref_mut() {
+                        *ni_box = (pre_ni_wide_epoch, pre_ni_page_count, pre_ni_page_fines);
+                    } else {
+                        entry.ni_page_epochs = Some(Box::new((
+                            pre_ni_wide_epoch,
+                            pre_ni_page_count,
+                            pre_ni_page_fines,
+                        )));
+                    }
+                } else if let Some(ni_box) = entry.ni_page_epochs.as_deref_mut() {
+                    ni_box.1 = 0;
+                }
                 let reindex = matches!(
                     entry.phys_map,
                     CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable
@@ -2774,6 +2863,7 @@ impl CbufReadCache {
                 phys_region_idx,
                 region_write_epoch,
                 non_inline_region_write_epoch,
+                ni_page_epochs: None,
                 armed_invalidation_epoch: None,
                 armed_region_epoch: None,
                 page_stamps: None,

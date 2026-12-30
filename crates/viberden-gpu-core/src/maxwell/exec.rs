@@ -798,6 +798,23 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         None
     }
 
+    /// Captures the 2 MiB wide non-inline write epoch and up to 16 per-4 KiB-page fine bucket
+    /// epochs covering `[phys, phys + len)` when all pages lie in one 2 MiB region.
+    fn capture_non_inline_page_epochs(
+        &self,
+        _phys: u64,
+        _len: u64,
+        _out_fines: &mut [u32; 16],
+    ) -> (u32, u8) {
+        (0, 0)
+    }
+
+    /// Returns `true` iff the 2 MiB wide non-inline write epoch and all `fines` bucket epochs for
+    /// pages starting at `phys >> 12` still match live non-inline epochs.
+    fn non_inline_page_epochs_match(&self, _phys: u64, _wide: u32, _fines: &[u32]) -> bool {
+        false
+    }
+
     /// Validates whether `stamps` still matches both the exact physical `PageIndex` set currently
     /// backing `[gpu_va, gpu_va + len)` and every page's host-memory ledger epoch (`#378 [D1/D2]`).
     fn validate_gpu_page_epochs_for_range(

@@ -683,7 +683,7 @@ impl Maxwell3dVkSession {
         let mut translate_config = config.translate_config.clone();
         translate_config.device_caps = device_limits.to_shader_device_caps();
         let pool = match PipelineCompilePool::new(
-            dev.clone(),
+            (**dev).clone(),
             vk_pipeline_cache,
             device_limits,
             translate_config,

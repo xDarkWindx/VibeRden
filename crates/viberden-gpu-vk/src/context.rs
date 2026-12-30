@@ -84,7 +84,7 @@ pub(crate) struct VkContextHandles {
     /// What the player left of the card (`vram_limit`), and how often it was not enough.
     vram_limit: Option<NonZeroU64>,
     vram_refusals: AtomicU64,
-    device: Option<ash::Device>,
+    device: Option<Arc<ash::Device>>,
     pub(crate) depth_bias_control: Option<ash::ext::depth_bias_control::Device>,
     pub(crate) transform_feedback: Option<ash::ext::transform_feedback::Device>,
     pub(crate) mesh_shader: Option<ash::ext::mesh_shader::Device>,
@@ -97,7 +97,7 @@ pub(crate) struct VkContextHandles {
 }
 
 impl VkContextHandles {
-    pub(crate) fn device(&self) -> Res<&ash::Device> {
+    pub(crate) fn device(&self) -> Res<&Arc<ash::Device>> {
         self.device.as_ref().ok_or_else(destroyed_err)
     }
 
@@ -245,7 +245,7 @@ impl VkContextHandles {
         wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>,
     ) -> Result<(), E> {
         let mut device_lost = false;
-        if let Some(dev) = self.device.as_ref() {
+        if let Some(dev) = self.device.as_deref() {
             match classify_wait_result("vkDeviceWaitIdle", wait_device(dev)) {
                 WaitOutcome::Completed => {}
                 WaitOutcome::DeviceLost => device_lost = true,
@@ -1185,7 +1185,7 @@ fn init_logical_device(
     h.memory_properties = unsafe { h.instance.get_physical_device_memory_properties(pdev) };
     // SAFETY: Queue family `qfi` was created with 1 queue, so index `0` is valid.
     h.queue = unsafe { device.get_device_queue(qfi, 0) };
-    let dev = h.device.insert(device);
+    let dev = h.device.insert(Arc::new(device));
     let pool_info = vk::CommandPoolCreateInfo::default()
         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
         .queue_family_index(qfi);

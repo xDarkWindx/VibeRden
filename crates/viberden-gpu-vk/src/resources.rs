@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::ops::BitOr;
 use std::ptr;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use ash::vk::{self, MemoryPropertyFlags as Mpf};
 use viberden_gpu_core::{PixelFormat, QUAD_VERTEX_STRIDE_BYTES};
@@ -19,7 +19,7 @@ use crate::shaders::{QUAD_FRAG_SPV, QUAD_VERT_SPV, validate_spirv_words};
 
 type Res<T> = Result<T, E>;
 
-pub(crate) fn dev_handles(ctx: &VkHeadlessContext) -> Res<(&VkContextHandles, &ash::Device)> {
+pub(crate) fn dev_handles(ctx: &VkHeadlessContext) -> Res<(&VkContextHandles, &Arc<ash::Device>)> {
     let h = ctx.handles()?;
     Ok((h, h.device()?))
 }

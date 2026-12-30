@@ -1200,18 +1200,33 @@ impl Maxwell3dVkSession {
 
         let t_rec = self.perf.start_timer();
         let cb = self.acquire_batched_command_buffer()?;
+        let db_state_preview = (
+            [
+                depth_bias.0.to_bits(),
+                depth_bias.1.to_bits(),
+                depth_bias.2.to_bits(),
+            ],
+            force_unorm_depth_bias,
+        );
+        let need_depth_bias_ctrl = self.bound_depth_bias != Some(db_state_preview);
+        let need_mesh_dev = matches!(req.kind, super::DrawKind::Arrays { .. })
+            && pipe.as_ref().is_some_and(|p| p.is_mesh);
         let (dev, depth_bias_ctrl, tfb_dev, mesh_dev, cond_dev) = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (h, dev) = dev_handles(ctx)?;
             (
-                dev.clone(),
-                h.depth_bias_control.clone(),
+                Arc::clone(dev),
+                if need_depth_bias_ctrl {
+                    h.depth_bias_control.clone()
+                } else {
+                    None
+                },
                 if !req.xfb_buffers.is_empty() {
                     h.transform_feedback.clone()
                 } else {
                     None
                 },
-                if matches!(req.kind, super::DrawKind::Arrays { .. }) {
+                if need_mesh_dev {
                     h.mesh_shader.clone()
                 } else {
                     None

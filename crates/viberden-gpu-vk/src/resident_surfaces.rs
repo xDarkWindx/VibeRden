@@ -1584,6 +1584,9 @@ impl SurfaceContent {
 pub(crate) struct ResidentSurfaceEntry {
     pub(crate) handle: Option<ImageHandle>,
     pub(crate) key: ResidentSurfaceKey,
+    /// Precomputed `[first, last)` physical bounds of `key.phys_ranges`, used by `note_drawn` to
+    /// avoid walking `phys_ranges` on every draw.
+    pub(crate) phys_bounds: (u64, u64),
     /// When `Some`, this surface was partially overwritten in place and owns only these sorted,
     /// non-overlapping physical byte ranges (a strict subset of `key.rows()`). Detached from
     /// `key_to_handle` so it is never mistakenly reused as a whole surface.
@@ -1889,14 +1892,14 @@ impl ResidentSurfaceTable {
     /// memory had its bytes until now.
     pub(crate) fn note_drawn(&mut self, handle: ImageHandle) -> Option<(u64, u64, bool)> {
         let entry = self.slots.get_mut(handle).ok()?;
-        self.written.note(&entry.key.phys_ranges);
+        self.written.note_bounds(entry.phys_bounds);
         entry.content.producer_gen = entry.content.producer_gen.saturating_add(1);
         let newly = !entry.content.dirty_on_gpu;
         let old_seq = entry.last_used_seq;
         entry.content.dirty_on_gpu = true;
         let drawn = (entry.image_id, entry.content.producer_gen, newly);
-        let owned = entry.owned_rows();
         if newly {
+            let owned = entry.owned_rows();
             self.clean_lru.remove(&(old_seq, handle));
             self.drawn.add(handle, &owned);
             self.drawn_count = self.drawn_count.saturating_add(1);
@@ -1927,7 +1930,7 @@ impl ResidentSurfaceTable {
         };
         entry.packing_meta = packing_meta;
         if from_memory {
-            self.written.note(&entry.key.phys_ranges);
+            self.written.note_bounds(entry.phys_bounds);
             entry.content.producer_gen = entry.content.producer_gen.saturating_add(1);
             if entry.region_write_epoch.is_some() || !entry.page_stamps.is_empty() {
                 entry.region_write_epoch = None;
@@ -2205,7 +2208,7 @@ impl ResidentSurfaceTable {
         entry.page_stamps = Arc::from([]);
         entry.region_write_epoch = None;
         entry.content.producer_gen = entry.content.producer_gen.saturating_add(1);
-        self.written.note(&entry.key.phys_ranges);
+        self.written.note_bounds(entry.phys_bounds);
         self.mark_topology_changed();
         self.mark_snapshot_changed();
         true
@@ -2231,7 +2234,7 @@ impl ResidentSurfaceTable {
         } else {
             self.clean_lru.remove(&(entry.last_used_seq, handle));
         }
-        self.written.note(&entry.key.phys_ranges);
+        self.written.note_bounds(entry.phys_bounds);
         self.total_bytes = self.total_bytes.saturating_sub(entry.footprint_bytes);
         self.mark_topology_changed();
         self.mark_snapshot_changed();
@@ -2490,6 +2493,8 @@ impl ResidentSurfaceTable {
         retired.extend(self.evict_for_handles(entry.footprint_bytes, protected_handles));
         let entry_seq = self.next_seq();
         entry.last_used_seq = entry_seq;
+        let phys_bounds = crate::by_address::bounds_of(&entry.key.phys_ranges);
+        entry.phys_bounds = phys_bounds;
         let key = entry.key.clone();
         let (image_id, footprint) = (entry.image_id, entry.footprint_bytes);
         let is_drawn = entry.content.dirty_on_gpu;
@@ -2518,7 +2523,7 @@ impl ResidentSurfaceTable {
         } else {
             self.clean_lru.insert((entry_seq, handle));
         }
-        self.written.note(&key.phys_ranges);
+        self.written.note_bounds(phys_bounds);
         self.key_to_handle.insert(key, handle);
         self.mark_topology_changed();
         self.mark_snapshot_changed();
@@ -2710,6 +2715,7 @@ pub(crate) mod tests {
         ResidentSurfaceEntry {
             handle: None,
             key: dummy_key(phys_start, len, is_depth_stencil),
+            phys_bounds: (u64::MAX, 0),
             owned_rows: None,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),

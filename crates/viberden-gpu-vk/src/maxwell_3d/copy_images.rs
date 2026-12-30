@@ -325,7 +325,23 @@ impl Maxwell3dVkSession {
             format,
             bytes_key,
         );
-        if self.mip_chain_cache.use_of(&cache_key).is_none() {
+        // Single-lookup steady-state fast path when the mip-chain image is already cached and
+        // unchanged since its last draw (avoids 3x `mip_chain_cache` hash lookups per draw).
+        if let Some(cached) = self.mip_chain_cache.use_of(&cache_key) {
+            let written = self.resident_surfaces.written();
+            if req.guest_levels.is_empty() && cached.has_last_of(req.slices, written) {
+                if let Some(last) = &mut cached.copied {
+                    last.seen = written.now();
+                }
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                let view = cached.fb.get_or_create_view(
+                    dev,
+                    (req.vk_format, req.aspect, req.swizzle, req.view_type),
+                )?;
+                return Ok((cached.fb.image, view));
+            }
+        } else {
             self.perf.wk_mc_misses.fetch_add(1, Ordering::Relaxed);
             let fb = self.take_copy_image(CopyImageShape {
                 width,
@@ -493,9 +509,30 @@ pub(super) fn record_mip_chain_copies(
     cb: vk::CommandBuffer,
     copies: &[MipChainCopy],
 ) -> Res<()> {
-    let mut sources: Vec<SourceImage> = Vec::new();
+    if copies.is_empty() {
+        return Ok(());
+    }
+    let mut stack_sources = [SourceImage {
+        image: vk::Image::null(),
+        layout: Lay::UNDEFINED,
+        format: vk::Format::UNDEFINED,
+    }; 8];
+    let mut heap_sources: Vec<SourceImage> = Vec::new();
     for copy in copies {
-        sources.clear();
+        let mut stack_len = 0_usize;
+        heap_sources.clear();
+        let mut push_source = |src: SourceImage| {
+            if !heap_sources.is_empty() {
+                heap_sources.push(src);
+            } else if let Some(slot) = stack_sources.get_mut(stack_len) {
+                *slot = src;
+                stack_len = stack_len.saturating_add(1);
+            } else {
+                heap_sources.reserve(stack_sources.len().saturating_add(4));
+                heap_sources.extend_from_slice(&stack_sources);
+                heap_sources.push(src);
+            }
+        };
         let mut prepare_source = |entry: &mut crate::resident_surfaces::ResidentSurfaceEntry| {
             if entry.current_layout == Lay::GENERAL {
                 // Copies read from the general layout, and earlier writes were already waited
@@ -512,7 +549,7 @@ pub(super) fn record_mip_chain_copies(
                 );
                 entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
             }
-            sources.push(SourceImage {
+            push_source(SourceImage {
                 image: entry.image,
                 layout: entry.current_layout,
                 format: entry.base_format,
@@ -533,6 +570,11 @@ pub(super) fn record_mip_chain_copies(
             }
             MipChainCopySource::Buffer(_) => {}
         }
+        let sources: &[SourceImage] = if !heap_sources.is_empty() {
+            &heap_sources
+        } else {
+            stack_sources.get(..stack_len).unwrap_or(&[])
+        };
         let barrier = |old_layout, new_layout| {
             cmd_resident_surface_barrier_mip(
                 dev,

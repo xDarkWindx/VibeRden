@@ -881,6 +881,7 @@ impl Maxwell3dVkSession {
                 let dummy = ResidentSurfaceEntry {
                     handle: None,
                     key: key.clone(),
+                    phys_bounds: (u64::MAX, 0),
                     owned_rows: None,
                     image,
                     memory,
@@ -1423,6 +1424,7 @@ impl Maxwell3dVkSession {
             let entry = ResidentSurfaceEntry {
                 handle: None,
                 key: rest_key.clone(),
+                phys_bounds: (u64::MAX, 0),
                 owned_rows: None,
                 image: vk::Image::null(),
                 memory: vk::DeviceMemory::null(),

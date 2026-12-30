@@ -1435,16 +1435,6 @@ impl Maxwell3dVkSession {
         ram_fallback: [u8; RENDER_REPORT_BYTES],
     ) -> Res<()> {
         let opt_off_b = (test != RenderTest::Counted).then(|| offset.saturating_add(16));
-        // Opportunistically settle already-completed submits without blocking so finished queries
-        // resolve straight to a zero-cost CPU Constant without breaking the active render pass.
-        if !self.zpass.ledger.submitted.is_empty() || !self.zpass.pinned_submitted.is_empty() {
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (h, dev) = dev_handles(ctx)?;
-            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
-            let completed = unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
-                .map_err(|e| vk_err("vkGetSemaphoreCounterValue", e))?;
-            self.zpass.settle(dev, completed)?;
-        }
         let Some((page_id, expected_write_seq)) = page else {
             let paints = test.paints(&ram_fallback);
             self.set_gpu_render_condition_immediate(cond_seq, paints);
@@ -1470,6 +1460,16 @@ impl Maxwell3dVkSession {
             let paints = test.paints(&combined);
             self.set_gpu_render_condition_immediate(cond_seq, paints);
             return Ok(());
+        }
+        // Only query the Vulkan timeline semaphore and settle finished queries when these slots
+        // actually have unsettled GPU work; already-settled slots resolve immediately on CPU.
+        if self.zpass.needs_gpu_for_slots(page_id, offset, opt_off_b)
+            && (!self.zpass.ledger.submitted.is_empty() || !self.zpass.pinned_submitted.is_empty())
+        {
+            let completed = self.query_completed_timeline()?;
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            self.zpass.settle(dev, completed)?;
         }
         if !self.zpass.needs_gpu_for_slots(page_id, offset, opt_off_b) {
             let val_a =

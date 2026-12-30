@@ -236,14 +236,44 @@ impl RecentChanges {
     }
 
     /// Something changed within `ranges`.
+    #[inline]
     pub(crate) fn note(&mut self, ranges: &Ranges) {
+        self.note_bounds(bounds_of(ranges));
+    }
+
+    /// Something changed within precomputed `[first, last)` physical bounds.
+    #[inline]
+    pub(crate) fn note_bounds(&mut self, bounds: (u64, u64)) {
         self.count = self.count.wrapping_add(1);
-        let bounds = bounds_of(ranges);
-        let mut last = self.last.iter().rev().take(MAX_REPEATED);
-        if let Some(back) = last.position(|&(_, other)| other == bounds) {
-            let place = self.last.len().saturating_sub(back).saturating_sub(1);
-            self.last.remove(place);
-        } else if self.last.len() == MAX_CHANGES
+        if let Some(back) = self.last.back_mut()
+            && back.1 == bounds
+        {
+            back.0 = self.count;
+            return;
+        }
+        let len = self.last.len();
+        let search = len.min(MAX_REPEATED);
+        for back in 1..search {
+            let place = len - 1 - back;
+            if let Some(&(_, other)) = self.last.get(place)
+                && other == bounds
+            {
+                // Shift the 1..MAX_REPEATED-1 newer entries down by 1 in place so `last` stays
+                // sorted by ascending sequence number without VecDeque length/ring churn.
+                for idx in place..(len - 1) {
+                    if let Some(next_val) = self.last.get(idx + 1).copied()
+                        && let Some(slot) = self.last.get_mut(idx)
+                    {
+                        *slot = next_val;
+                    }
+                }
+                if let Some(tail) = self.last.back_mut() {
+                    *tail = (self.count, bounds);
+                }
+                return;
+            }
+        }
+        if len == MAX_CHANGES
             && let Some((number, _)) = self.last.pop_front()
         {
             self.forgotten = number;

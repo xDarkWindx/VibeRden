@@ -80,7 +80,7 @@ use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 
 use batch::{InFlightBatch, PendingCoherenceCommit};
 pub(crate) use blit::resident_blit_is_raw_alias_copy;
-use compute::ResidentComputeState;
+use compute::{ResidentComputeScratch, ResidentComputeState};
 use copy_cache::CopyCache;
 use copy_images::CopyImageKind;
 pub(crate) use copy_images::TexelsBeside;
@@ -615,6 +615,7 @@ pub struct Maxwell3dVkSession {
     ssbo_conservative_dirty_bytes: u64,
     depth_fallback_logs: Vec<String>,
     resident_draw_scratch: ResidentDrawScratch,
+    resident_compute_scratch: ResidentComputeScratch,
     list_slots: ListSlotBuffer,
     blend_constants: [f32; 4],
     depth_bias: DepthBiasParams,
@@ -873,6 +874,7 @@ impl Maxwell3dVkSession {
             ssbo_conservative_dirty_bytes: 0,
             depth_fallback_logs,
             resident_draw_scratch: ResidentDrawScratch::default(),
+            resident_compute_scratch: ResidentComputeScratch::default(),
             list_slots: ListSlotBuffer::default(),
             blend_constants: [0.0; 4],
             depth_bias: DepthBiasParams::default(),

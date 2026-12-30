@@ -157,6 +157,7 @@ mod tests {
                 canonical_format: vk::Format::R8G8B8A8_UNORM,
                 zeta_guest_format: None,
             },
+            phys_bounds: (u64::MAX, 0),
             owned_rows: None,
             image: vk::Image::from_raw(image),
             memory: vk::DeviceMemory::null(),

@@ -731,16 +731,41 @@ impl Maxwell3dVkSession {
                         )
                     };
                     let cache_key = (resolved_h, shape.width, shape.height, shape.format);
-                    let there = (self.feedback_copy_cache.use_of(&cache_key)).map(|copy| {
-                        copy.fb.shape.array_layers == shape.array_layers
-                            && copy.fb.shape.sample_count == shape.sample_count
-                    });
-                    if there == Some(false)
-                        && let Some(old) = self.feedback_copy_cache.remove(&cache_key)
+                    let tex_layout = Lay::SHADER_READ_ONLY_OPTIMAL;
+                    let (fb_img, fb_view) = if let Some(cached) =
+                        self.feedback_copy_cache.use_of(&cache_key)
+                        && cached.fb.shape.array_layers == shape.array_layers
+                        && cached.fb.shape.sample_count == shape.sample_count
                     {
-                        transient.pooled_feedback_images.push(old.fb);
-                    }
-                    if there != Some(true) {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let (_, dev) = dev_handles(ctx)?;
+                        let fb_view = cached.fb.get_or_create_view(
+                            dev,
+                            (*vk_format, *aspect, *swizzle, rtex.view_type),
+                        )?;
+                        let fb_img = cached.fb.image;
+                        if cached.source_image_id != src_image_id
+                            || cached.source_producer_gen != src_producer_gen
+                        {
+                            let old_fb_layout = cached.current_layout;
+                            cached.source_image_id = src_image_id;
+                            cached.source_producer_gen = src_producer_gen;
+                            cached.current_layout = tex_layout;
+                            self.perf.wk_fb_copies.fetch_add(1, Ordering::Relaxed);
+                            feedback_copies.push((
+                                resolved_h,
+                                fb_img,
+                                aspect_all,
+                                shape,
+                                old_fb_layout,
+                                tex_layout,
+                            ));
+                        }
+                        (fb_img, fb_view)
+                    } else {
+                        if let Some(old) = self.feedback_copy_cache.remove(&cache_key) {
+                            transient.pooled_feedback_images.push(old.fb);
+                        }
                         let copy = CachedFeedbackImage {
                             fb: self.take_copy_image(shape)?,
                             source_image_id: 0,
@@ -753,20 +778,16 @@ impl Maxwell3dVkSession {
                         (transient.pooled_feedback_images)
                             .extend(evicted.into_iter().map(|old| old.fb));
                         self.note_kept_copies();
-                    }
-                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                    let (_, dev) = dev_handles(ctx)?;
-                    let cached = (self.feedback_copy_cache)
-                        .use_of(&cache_key)
-                        .ok_or_else(finished_err)?;
-                    let fb_view = cached
-                        .fb
-                        .get_or_create_view(dev, (*vk_format, *aspect, *swizzle, rtex.view_type))?;
-                    let fb_img = cached.fb.image;
-                    let tex_layout = Lay::SHADER_READ_ONLY_OPTIMAL;
-                    if cached.source_image_id != src_image_id
-                        || cached.source_producer_gen != src_producer_gen
-                    {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let (_, dev) = dev_handles(ctx)?;
+                        let cached = (self.feedback_copy_cache)
+                            .use_of(&cache_key)
+                            .ok_or_else(finished_err)?;
+                        let fb_view = cached.fb.get_or_create_view(
+                            dev,
+                            (*vk_format, *aspect, *swizzle, rtex.view_type),
+                        )?;
+                        let fb_img = cached.fb.image;
                         let old_fb_layout = cached.current_layout;
                         cached.source_image_id = src_image_id;
                         cached.source_producer_gen = src_producer_gen;
@@ -780,7 +801,8 @@ impl Maxwell3dVkSession {
                             old_fb_layout,
                             tex_layout,
                         ));
-                    }
+                        (fb_img, fb_view)
+                    };
                     scratch.transient_bound_keys.push(map_key);
                     self.bound_textures.insert(
                         map_key,

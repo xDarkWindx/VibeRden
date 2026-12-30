@@ -1424,11 +1424,18 @@ impl WorkerState {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        self.depth_reconfigures
-            .store(session.depth_reconfigure_count(), Ordering::Relaxed);
-        self.d24_emulated_via_d32_count
-            .store(session.d24_emulated_via_d32_count(), Ordering::Relaxed);
-        if let Some(is_emu) = emulated_d24_override {
+        let reconfig = session.depth_reconfigure_count();
+        if self.depth_reconfigures.load(Ordering::Relaxed) != reconfig {
+            self.depth_reconfigures.store(reconfig, Ordering::Relaxed);
+        }
+        let emu_count = session.d24_emulated_via_d32_count();
+        if self.d24_emulated_via_d32_count.load(Ordering::Relaxed) != emu_count {
+            self.d24_emulated_via_d32_count
+                .store(emu_count, Ordering::Relaxed);
+        }
+        if let Some(is_emu) = emulated_d24_override
+            && self.d24_emulated_via_d32.load(Ordering::Relaxed) != is_emu
+        {
             self.d24_emulated_via_d32.store(is_emu, Ordering::Relaxed);
         }
         let session_logs = session.depth_fallback_logs();
@@ -2332,12 +2339,18 @@ impl WorkerState {
             df == MaxwellDepthFormat::D24UnormS8Uint
                 && !session.device_limits().d24_unorm_s8_supported
         });
-        self.pipelines_evicted
-            .store(pipelines_evicted, Ordering::Relaxed);
-        self.ssbo_conservative_dirty_bytes
-            .store(ssbo_dirty, Ordering::Relaxed);
-        self.oob_vertex_index_draws
-            .store(oob_draws, Ordering::Relaxed);
+        if self.pipelines_evicted.load(Ordering::Relaxed) != pipelines_evicted {
+            self.pipelines_evicted
+                .store(pipelines_evicted, Ordering::Relaxed);
+        }
+        if self.ssbo_conservative_dirty_bytes.load(Ordering::Relaxed) != ssbo_dirty {
+            self.ssbo_conservative_dirty_bytes
+                .store(ssbo_dirty, Ordering::Relaxed);
+        }
+        if self.oob_vertex_index_draws.load(Ordering::Relaxed) != oob_draws {
+            self.oob_vertex_index_draws
+                .store(oob_draws, Ordering::Relaxed);
+        }
         self.sync_depth_diagnostics(Some(emulated_d24));
         Ok(out)
     }

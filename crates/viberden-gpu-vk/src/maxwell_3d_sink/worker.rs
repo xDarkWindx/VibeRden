@@ -903,6 +903,13 @@ pub(super) enum WorkerMsg {
         phys_ranges: Vec<(u64, u64)>,
         reply: SyncSender<crate::maxwell_3d::ForgottenLeftovers>,
     },
+    /// Fire-and-forget counterpart of [`Self::ForgetLeftovers`] for published leftovers already
+    /// removed from [`DirtySurfaceIndex`] on `gpu-back`.
+    ForgetLeftoversAsync {
+        forget_seq: u64,
+        target_ids: Vec<u64>,
+        phys_ranges: Vec<(u64, u64)>,
+    },
     TryPresentResident {
         phys_ranges: Vec<(u64, u64)>,
         width: u32,
@@ -982,6 +989,7 @@ impl WorkerMsg {
             Self::ReadbackResidentRgba8 { .. } => "ReadbackResidentRgba8",
             Self::EvictResidentSurfaces { .. } => "EvictResidentSurfaces",
             Self::ForgetLeftovers { .. } => "ForgetLeftovers",
+            Self::ForgetLeftoversAsync { .. } => "ForgetLeftoversAsync",
             Self::TryPresentResident { .. } => "TryPresentResident",
             Self::PresentRgba8Fallback { .. } => "PresentRgba8Fallback",
             Self::SetWindowDisplay { .. } => "SetWindowDisplay",
@@ -2773,6 +2781,31 @@ impl WorkerState {
         forgotten
     }
 
+    fn handle_forget_leftovers_async(
+        &mut self,
+        forget_seq: u64,
+        target_ids: &[u64],
+        phys_ranges: &[(u64, u64)],
+    ) {
+        let forgotten = match self.session.as_mut() {
+            Some(session) => session.forget_leftovers_for_ids(target_ids, phys_ranges),
+            None => crate::maxwell_3d::ForgottenLeftovers::default(),
+        };
+        if !forgotten.is_empty() {
+            self.mirror_epoch.fetch_add(1, Ordering::Release);
+            if !forgotten.trimmed.is_empty() {
+                self.topology_epoch.fetch_add(1, Ordering::Release);
+            }
+            self.land_epoch.fetch_add(1, Ordering::Release);
+        }
+        self.dirty_surfaces.publish_retiring_async_forget(
+            self.session
+                .as_ref()
+                .map(Maxwell3dVkSession::resident_surfaces),
+            forget_seq,
+        );
+    }
+
     fn has_unlanded_eager_ssbos(&self) -> bool {
         self.eager_land_armed
             && self.has_early_ssbo_lander.load(Ordering::Relaxed)
@@ -3814,6 +3847,13 @@ impl WorkerState {
             }
             WorkerMsg::ForgetLeftovers { phys_ranges, reply } => {
                 let _ = reply.send(self.handle_forget_leftovers(&phys_ranges));
+            }
+            WorkerMsg::ForgetLeftoversAsync {
+                forget_seq,
+                target_ids,
+                phys_ranges,
+            } => {
+                self.handle_forget_leftovers_async(forget_seq, &target_ids, &phys_ranges);
             }
             WorkerMsg::TryPresentResident {
                 phys_ranges,

@@ -1186,6 +1186,32 @@ impl VkMaxwell3dLandHandle {
         if !self.forgets_leftovers || !self.dirty_surfaces.overlaps_leftovers(phys_ranges) {
             return Ok(crate::maxwell_3d::ForgottenLeftovers::default());
         }
+        // Fast path: when all overlapping leftovers are already published by `VulkanWorker` (no
+        // overlapping in-flight pre-mark), compute the exact discard/trim locally on `gpu-back`,
+        // update `DirtySurfaceIndex`, and notify `VulkanWorker` asynchronously without stalling.
+        if let Some((forget_seq, target_ids, forgotten)) =
+            self.dirty_surfaces.try_forget_leftovers_async(phys_ranges)
+        {
+            if !forgotten.is_empty() && forget_seq != 0 {
+                let tx = self
+                    .worker_tx
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if let Some(tx) = tx {
+                    let _ = self.pending_async.flush_with_tx(&tx);
+                    let _ = tx.send(WorkerMsg::ForgetLeftoversAsync {
+                        forget_seq,
+                        target_ids,
+                        phys_ranges: phys_ranges.to_vec(),
+                    });
+                }
+                self.perf
+                    .forgotten_leftovers
+                    .fetch_add(forgotten.total_count(), Ordering::Relaxed);
+            }
+            return Ok(forgotten);
+        }
         self.pending_async.flush_with_shared_tx(&self.worker_tx)?;
         let tx = self
             .worker_tx

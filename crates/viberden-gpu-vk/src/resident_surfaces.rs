@@ -759,33 +759,101 @@ impl ChunkBloom {
 }
 
 type PreMarkEntry = (u64, Arc<[(u64, u64)]>);
+type LeftoverEntry = (u64, bool, Arc<[(u64, u64)]>);
+type PendingAsyncForget = (u64, Vec<u64>, Vec<(u64, u64)>);
 
 #[derive(Debug, Default)]
 struct DirtySurfaceState {
-    /// Merged sorted disjoint intervals (`worker_ranges ∪ pending_pre_marks`).
+    /// Merged sorted disjoint intervals (`worker_non_leftover_ranges ∪ merged_leftovers ∪ pending_pre_marks`).
     merged: Vec<(u64, u64)>,
     /// Reusable scratch buffer for diffing rebuilt intervals against `merged`.
     scratch_merged: Vec<(u64, u64)>,
-    /// Latest sorted disjoint intervals published by `VulkanWorker`.
-    worker_ranges: Vec<(u64, u64)>,
-    /// Dirty surface count from the latest `VulkanWorker` publication.
-    worker_count: u64,
+    /// Latest sorted disjoint intervals of NON-forgettable dirty surfaces published by `VulkanWorker`.
+    worker_non_leftover_ranges: Vec<(u64, u64)>,
+    /// Non-forgettable dirty surface count from the latest `VulkanWorker` publication.
+    worker_non_leftover_count: u64,
     /// Ranges pre-marked by `GPUBack` for in-flight async ops (`(pre_mark_seq, phys_ranges)`).
     pending_pre_marks: Vec<PreMarkEntry>,
-    /// Merged sorted disjoint intervals of dirty `SurfaceOrigin::Leftover` surfaces.
+    /// Merged sorted disjoint intervals of dirty forgettable (`Leftover` / partial) surfaces.
     merged_leftovers: Vec<(u64, u64)>,
     /// Reusable scratch buffer for rebuilding `merged_leftovers`.
     scratch_leftovers: Vec<(u64, u64)>,
-    /// Latest dirty leftover ranges published by `VulkanWorker`.
+    /// Per-surface forgettable entries `(image_id, is_partial_trim, owned_rows)` published by `VulkanWorker`.
+    worker_leftover_entries: Vec<LeftoverEntry>,
+    /// Latest dirty leftover ranges published by `VulkanWorker` (after applying `pending_async_forgets`).
     worker_leftover_ranges: Vec<(u64, u64)>,
-    /// Dirty leftover surface count from the latest `VulkanWorker` publication.
+    /// Dirty leftover surface count from the latest `VulkanWorker` publication (after async forgets).
     worker_leftover_count: u64,
     /// Pre-marked leftover ranges for in-flight `HandOverAsync` ops (`plan.rest`).
     pending_leftover_pre_marks: Vec<PreMarkEntry>,
+    /// Monotonic sequence and in-flight async forgets initiated by `gpu-back` before `VulkanWorker` catches up.
+    next_forget_seq: u64,
+    pending_async_forgets: Vec<PendingAsyncForget>,
     /// Highest `pre_mark_seq` retired by `VulkanWorker`.
     retired_seq: u64,
     /// `(table_ptr, snapshot_revision)` of the last published `ResidentSurfaceTable`.
     worker_snapshot_rev: Option<(usize, u64)>,
+}
+
+fn ranges_overlap_slice(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    a.iter().any(|&(s, l)| {
+        if l == 0 {
+            return false;
+        }
+        let e = s.saturating_add(l);
+        b.iter()
+            .any(|&(bs, bl)| bl > 0 && s < bs.saturating_add(bl) && bs < e)
+    })
+}
+
+fn apply_forgets_to_entries(
+    entries: &mut Vec<LeftoverEntry>,
+    target_ids: Option<&[u64]>,
+    phys_ranges: &[(u64, u64)],
+    mut out: Option<&mut crate::maxwell_3d::ForgottenLeftovers>,
+) {
+    if entries.is_empty() || phys_ranges.is_empty() {
+        return;
+    }
+    let mut keep = Vec::with_capacity(entries.len());
+    for (image_id, is_partial_trim, owned_rows) in entries.drain(..) {
+        if target_ids.is_some_and(|ids| !ids.contains(&image_id))
+            || !ranges_overlap_slice(&owned_rows, phys_ranges)
+        {
+            keep.push((image_id, is_partial_trim, owned_rows));
+            continue;
+        }
+        if !is_partial_trim {
+            if let Some(ref mut acc) = out {
+                acc.discarded.push(image_id);
+            }
+            continue;
+        }
+        let remaining = crate::surface_bytes::subtract_ranges(&owned_rows, phys_ranges);
+        if remaining.is_empty() {
+            if let Some(ref mut acc) = out {
+                acc.discarded.push(image_id);
+            }
+        } else if remaining.as_slice() != owned_rows.as_ref() {
+            if let Some(ref mut acc) = out {
+                let cut = crate::surface_bytes::subtract_ranges(&owned_rows, &remaining);
+                acc.trimmed.push((image_id, cut));
+            }
+            keep.push((image_id, true, Arc::from(remaining)));
+        } else {
+            keep.push((image_id, true, owned_rows));
+        }
+    }
+    *entries = keep;
+}
+
+fn rebuild_worker_leftover_ranges_from_entries(st: &mut DirtySurfaceState) {
+    st.worker_leftover_ranges.clear();
+    for (_, _, rows) in &st.worker_leftover_entries {
+        st.worker_leftover_ranges.extend_from_slice(rows);
+    }
+    normalize_phys_ranges(&mut st.worker_leftover_ranges);
+    st.worker_leftover_count = u64::try_from(st.worker_leftover_entries.len()).unwrap_or(u64::MAX);
 }
 
 #[derive(Debug, Default)]
@@ -798,6 +866,7 @@ pub(crate) struct DirtySurfaceIndex {
     leftover_count: AtomicU64,
     leftover_min_start: AtomicU64,
     leftover_max_end: AtomicU64,
+    leftover_bloom: ChunkBloom,
     /// Last published `(table_ptr, drawn_revision, leftovers_revision)` for lock-free unchanged-rev
     /// fast exit on `VulkanWorker` (`0` means `None`).
     last_worker_ptr: AtomicUsize,
@@ -805,7 +874,7 @@ pub(crate) struct DirtySurfaceIndex {
     last_worker_leftover_rev: AtomicU64,
     /// Worker-only scratch buffers used to collect and pre-normalize surface ranges outside
     /// `self.state.write()`, minimizing RwLock hold time against `gpu-back` / `gpu-image` readers.
-    publish_scratch: Mutex<(Vec<(u64, u64)>, Vec<(u64, u64)>)>,
+    publish_scratch: Mutex<(Vec<(u64, u64)>, Vec<LeftoverEntry>)>,
     state: RwLock<DirtySurfaceState>,
 }
 
@@ -825,14 +894,22 @@ impl DirtySurfaceIndex {
         );
         if st.scratch_leftovers != st.merged_leftovers {
             std::mem::swap(&mut st.merged_leftovers, &mut st.scratch_leftovers);
+            let mut new_words = [0_u64; ChunkBloom::WORDS];
+            for &(s, l) in &st.merged_leftovers {
+                ChunkBloom::mark_range_words(&mut new_words, s, l);
+            }
+            self.leftover_bloom.insert_words(&new_words);
             let (min_s, max_e) = match (st.merged_leftovers.first(), st.merged_leftovers.last()) {
                 (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
                 _ => (u64::MAX, 0),
             };
             self.leftover_min_start.store(min_s, Ordering::Release);
             self.leftover_max_end.store(max_e, Ordering::Release);
+            self.leftover_count.store(total_leftovers, Ordering::Release);
+            self.leftover_bloom.store_words(&new_words);
+        } else {
+            self.leftover_count.store(total_leftovers, Ordering::Release);
         }
-        self.leftover_count.store(total_leftovers, Ordering::Release);
     }
 
     fn rebuild_and_publish_locked(&self, st: &mut DirtySurfaceState) {
@@ -842,15 +919,25 @@ impl DirtySurfaceIndex {
 
     fn rebuild_and_publish_drawn_locked(&self, st: &mut DirtySurfaceState) {
         st.scratch_merged.clear();
-        st.scratch_merged.extend_from_slice(&st.worker_ranges);
+        st.scratch_merged
+            .extend_from_slice(&st.worker_non_leftover_ranges);
+        let mut need_norm = false;
+        if !st.merged_leftovers.is_empty() {
+            need_norm |= !st.scratch_merged.is_empty();
+            st.scratch_merged.extend_from_slice(&st.merged_leftovers);
+        }
         if !st.pending_pre_marks.is_empty() {
+            need_norm = true;
             for (_, ranges) in &st.pending_pre_marks {
                 st.scratch_merged.extend_from_slice(ranges);
             }
+        }
+        if need_norm {
             normalize_phys_ranges(&mut st.scratch_merged);
         }
         let total_count = st
-            .worker_count
+            .worker_non_leftover_count
+            .saturating_add(st.worker_leftover_count)
             .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
         if st.scratch_merged == st.merged {
             self.count.store(total_count, Ordering::Release);
@@ -911,7 +998,8 @@ impl DirtySurfaceIndex {
             let owed = Arc::clone(&ranges);
             st.pending_pre_marks.push((seq, owed));
             let total_count = st
-                .worker_count
+                .worker_non_leftover_count
+                .saturating_add(st.worker_leftover_count)
                 .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
             if already_covered {
                 self.count.store(total_count, Ordering::Release);
@@ -952,23 +1040,44 @@ impl DirtySurfaceIndex {
         surfaces: Option<&ResidentSurfaceTable>,
         retire_seq: Option<u64>,
     ) {
-        let (cur_ptr, cur_drawn_rev, cur_leftover_rev) = surfaces.map_or((0_usize, 0_u64, 0_u64), |s| {
-            (
-                std::ptr::from_ref(s) as usize,
-                s.drawn_revision(),
-                s.leftovers_revision(),
-            )
-        });
+        self.publish_with_retire_and_forget(surfaces, retire_seq, None);
+    }
+
+    pub(crate) fn publish_retiring_async_forget(
+        &self,
+        surfaces: Option<&ResidentSurfaceTable>,
+        retire_forget_seq: u64,
+    ) {
+        self.publish_with_retire_and_forget(surfaces, None, Some(retire_forget_seq));
+    }
+
+    fn publish_with_retire_and_forget(
+        &self,
+        surfaces: Option<&ResidentSurfaceTable>,
+        retire_seq: Option<u64>,
+        retire_forget_seq: Option<u64>,
+    ) {
+        let (cur_ptr, cur_drawn_rev, cur_leftover_rev) =
+            surfaces.map_or((0_usize, 0_u64, 0_u64), |s| {
+                (
+                    std::ptr::from_ref(s) as usize,
+                    s.drawn_revision(),
+                    s.leftovers_revision(),
+                )
+            });
         let prev_ptr = self.last_worker_ptr.load(Ordering::Relaxed);
         let drawn_unchanged = cur_ptr == prev_ptr
             && cur_drawn_rev == self.last_worker_drawn_rev.load(Ordering::Relaxed);
         let leftover_unchanged = cur_ptr == prev_ptr
             && cur_leftover_rev == self.last_worker_leftover_rev.load(Ordering::Relaxed);
         if drawn_unchanged && leftover_unchanged {
-            if retire_seq.is_none() {
+            if retire_seq.is_none() && retire_forget_seq.is_none() {
                 return;
             }
             let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(fseq) = retire_forget_seq {
+                st.pending_async_forgets.retain(|(s, _, _)| *s != fseq);
+            }
             let mut drawn_pre_changed = false;
             let mut leftover_pre_changed = false;
             if let Some(seq) = retire_seq
@@ -985,7 +1094,7 @@ impl DirtySurfaceIndex {
             if leftover_pre_changed {
                 self.rebuild_and_publish_leftovers_locked(&mut st);
             }
-            if drawn_pre_changed {
+            if drawn_pre_changed || leftover_pre_changed {
                 self.rebuild_and_publish_drawn_locked(&mut st);
             }
             return;
@@ -997,32 +1106,29 @@ impl DirtySurfaceIndex {
             .publish_scratch
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (ref mut drawn_buf, ref mut leftover_buf) = *scratch;
-        let worker_count = if !drawn_unchanged {
-            drawn_buf.clear();
-            drawn_buf.extend(
-                surfaces
-                    .into_iter()
-                    .flat_map(ResidentSurfaceTable::drawn_memory),
-            );
-            surfaces.map_or(0, ResidentSurfaceTable::dirty_count)
+        let (ref mut non_leftover_buf, ref mut leftover_entries_buf) = *scratch;
+        let non_leftover_count = if !drawn_unchanged || !leftover_unchanged {
+            non_leftover_buf.clear();
+            if let Some(s) = surfaces {
+                s.collect_drawn_non_leftover_memory(non_leftover_buf);
+                s.dirty_count().saturating_sub(s.dirty_leftover_count())
+            } else {
+                0
+            }
         } else {
             0
         };
-        let worker_leftover_count = if !leftover_unchanged {
-            leftover_buf.clear();
-            leftover_buf.extend(
-                surfaces
-                    .into_iter()
-                    .flat_map(ResidentSurfaceTable::drawn_leftover_memory),
-            );
-            normalize_phys_ranges(leftover_buf);
-            surfaces.map_or(0, ResidentSurfaceTable::dirty_leftover_count)
-        } else {
-            0
-        };
+        if !leftover_unchanged {
+            leftover_entries_buf.clear();
+            if let Some(s) = surfaces {
+                s.collect_drawn_leftover_entries(leftover_entries_buf);
+            }
+        }
 
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(fseq) = retire_forget_seq {
+            st.pending_async_forgets.retain(|(s, _, _)| *s != fseq);
+        }
         let mut drawn_pre_changed = false;
         let mut leftover_pre_changed = false;
         if let Some(seq) = retire_seq
@@ -1037,15 +1143,27 @@ impl DirtySurfaceIndex {
             leftover_pre_changed = st.pending_leftover_pre_marks.len() != before_l;
         }
         st.worker_snapshot_rev = surfaces.map(|s| (cur_ptr, s.snapshot_revision()));
-        if !drawn_unchanged {
-            std::mem::swap(&mut st.worker_ranges, drawn_buf);
-            st.worker_count = worker_count;
+        if !drawn_unchanged || !leftover_unchanged {
+            std::mem::swap(&mut st.worker_non_leftover_ranges, non_leftover_buf);
+            st.worker_non_leftover_count = non_leftover_count;
             self.last_worker_drawn_rev
                 .store(cur_drawn_rev, Ordering::Relaxed);
         }
         if !leftover_unchanged {
-            std::mem::swap(&mut st.worker_leftover_ranges, leftover_buf);
-            st.worker_leftover_count = worker_leftover_count;
+            std::mem::swap(&mut st.worker_leftover_entries, leftover_entries_buf);
+            if !st.pending_async_forgets.is_empty() {
+                let pending = std::mem::take(&mut st.pending_async_forgets);
+                for (_, target_ids, phys) in &pending {
+                    apply_forgets_to_entries(
+                        &mut st.worker_leftover_entries,
+                        Some(target_ids.as_slice()),
+                        phys,
+                        None,
+                    );
+                }
+                st.pending_async_forgets = pending;
+            }
+            rebuild_worker_leftover_ranges_from_entries(&mut st);
             self.last_worker_leftover_rev
                 .store(cur_leftover_rev, Ordering::Relaxed);
         }
@@ -1053,9 +1171,51 @@ impl DirtySurfaceIndex {
         if !leftover_unchanged || leftover_pre_changed {
             self.rebuild_and_publish_leftovers_locked(&mut st);
         }
-        if !drawn_unchanged || drawn_pre_changed {
+        if !drawn_unchanged || !leftover_unchanged || drawn_pre_changed || leftover_pre_changed {
             self.rebuild_and_publish_drawn_locked(&mut st);
         }
+    }
+
+    /// Attempts to forget published leftover/partial surfaces overlapping `phys_ranges` locally on
+    /// `gpu-back` without stalling for `VulkanWorker`. Returns `None` when an in-flight
+    /// `ImageStage` leftover pre-mark overlaps `phys_ranges` (caller falls back to synchronous
+    /// `WorkerMsg::ForgetLeftovers`). Otherwise returns `Some((forget_seq, target_ids, forgotten))`.
+    pub(crate) fn try_forget_leftovers_async(
+        &self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Option<(u64, Vec<u64>, crate::maxwell_3d::ForgottenLeftovers)> {
+        if self.leftover_count.load(Ordering::Acquire) == 0 || phys_ranges.is_empty() {
+            return Some((0, Vec::new(), crate::maxwell_3d::ForgottenLeftovers::default()));
+        }
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if st
+            .pending_leftover_pre_marks
+            .iter()
+            .any(|(_, pre)| ranges_overlap_slice(pre, phys_ranges))
+            || st
+                .pending_pre_marks
+                .iter()
+                .any(|(_, pre)| ranges_overlap_slice(pre, phys_ranges))
+        {
+            return None;
+        }
+        let mut out = crate::maxwell_3d::ForgottenLeftovers::default();
+        apply_forgets_to_entries(&mut st.worker_leftover_entries, None, phys_ranges, Some(&mut out));
+        if out.is_empty() {
+            return Some((0, Vec::new(), out));
+        }
+        let mut target_ids = Vec::with_capacity(out.len());
+        target_ids.extend_from_slice(&out.discarded);
+        for &(id, _) in &out.trimmed {
+            target_ids.push(id);
+        }
+        st.next_forget_seq = st.next_forget_seq.wrapping_add(1).max(1);
+        let forget_seq = st.next_forget_seq;
+        st.pending_async_forgets
+            .push((forget_seq, target_ids.clone(), phys_ranges.to_vec()));
+        rebuild_worker_leftover_ranges_from_entries(&mut st);
+        self.rebuild_and_publish_locked(&mut st);
+        Some((forget_seq, target_ids, out))
     }
 
     /// Retires pre-marks up to `seq` when an async op completed without needing a table snapshot
@@ -1122,7 +1282,7 @@ impl DirtySurfaceIndex {
         let any_in_bbox = ranges
             .iter()
             .any(|&(start, len)| len > 0 && start < max_e && start.saturating_add(len) > min_s);
-        if !any_in_bbox {
+        if !any_in_bbox || !self.leftover_bloom.may_overlap_ranges(ranges) {
             return false;
         }
         let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
@@ -1371,6 +1531,9 @@ pub(crate) struct ResidentSurfaceTable {
     on_memory: ByAddress<ImageHandle>,
     /// Those that hold bytes guest memory lacks.
     drawn: ByAddress<ImageHandle>,
+    /// Dirty non-forgettable surfaces maintained incrementally so `collect_drawn_non_leftover_memory`
+    /// is O(merged_intervals) with zero `by_image` scan or `key.rows()` allocations.
+    drawn_non_leftovers: ByAddress<ImageHandle>,
     drawn_count: u64,
     /// Dirty `SurfaceOrigin::Leftover` handles maintained incrementally so `drawn_leftover_memory`
     /// and `dirty_leftover_count` never scan `by_image`.
@@ -1418,6 +1581,7 @@ impl ResidentSurfaceTable {
             by_image: FxHashMap::default(),
             on_memory: ByAddress::default(),
             drawn: ByAddress::default(),
+            drawn_non_leftovers: ByAddress::default(),
             drawn_count: 0,
             drawn_leftovers: FxHashSet::default(),
             clean_lru: BTreeSet::new(),
@@ -1485,11 +1649,28 @@ impl ResidentSurfaceTable {
 
     /// The memory whose bytes a surface holds and guest memory lacks, as few ranges as possible in
     /// ascending order.
+    #[cfg(test)]
     pub(crate) fn drawn_memory(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.drawn.covered()
     }
 
+    /// Collects normalized physical ranges of dirty surfaces that are NOT forgettable leftovers.
+    pub(crate) fn collect_drawn_non_leftover_memory(&self, out: &mut Vec<(u64, u64)>) {
+        out.extend(self.drawn_non_leftovers.covered());
+    }
+
+    /// Collects `(image_id, is_partial_trim, owned_rows)` for all dirty forgettable surfaces.
+    pub(crate) fn collect_drawn_leftover_entries(&self, out: &mut Vec<LeftoverEntry>) {
+        for &handle in &self.drawn_leftovers {
+            if let Ok(entry) = self.slots.get(handle) {
+                let is_partial_trim = entry.origin != SurfaceOrigin::Leftover && entry.is_partial();
+                out.push((entry.image_id, is_partial_trim, entry.owned_rows()));
+            }
+        }
+    }
+
     /// Physical ranges of dirty `SurfaceOrigin::Leftover` surfaces.
+    #[cfg(test)]
     pub(crate) fn drawn_leftover_memory(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.drawn_leftovers
             .iter()
@@ -1530,8 +1711,12 @@ impl ResidentSurfaceTable {
             self.drawn.add(handle, &owned);
             self.drawn_count = self.drawn_count.saturating_add(1);
             self.drawn_revision = self.drawn_revision.wrapping_add(1);
-            if entry.is_forgettable() && self.drawn_leftovers.insert(handle) {
-                self.leftovers_revision = self.leftovers_revision.wrapping_add(1);
+            if entry.is_forgettable() {
+                if self.drawn_leftovers.insert(handle) {
+                    self.leftovers_revision = self.leftovers_revision.wrapping_add(1);
+                }
+            } else {
+                self.drawn_non_leftovers.add(handle, &owned);
             }
             self.mark_snapshot_changed();
         }
@@ -1595,6 +1780,8 @@ impl ResidentSurfaceTable {
             self.drawn_revision = self.drawn_revision.wrapping_add(1);
             if is_forgettable && self.drawn_leftovers.remove(&handle) {
                 self.leftovers_revision = self.leftovers_revision.wrapping_add(1);
+            } else {
+                self.drawn_non_leftovers.remove(handle, &owned);
             }
             self.clean_lru.insert((entry.last_used_seq, handle));
             changed = true;
@@ -1803,6 +1990,8 @@ impl ResidentSurfaceTable {
                 self.drawn_revision = self.drawn_revision.wrapping_add(1);
                 if self.drawn_leftovers.remove(&handle) {
                     self.leftovers_revision = self.leftovers_revision.wrapping_add(1);
+                } else {
+                    self.drawn_non_leftovers.remove(handle, &old_owned);
                 }
                 self.clean_lru.insert((entry.last_used_seq, handle));
             }
@@ -1817,7 +2006,9 @@ impl ResidentSurfaceTable {
             self.drawn.remove(handle, &old_owned);
             self.drawn.add(handle, &owned);
             self.drawn_revision = self.drawn_revision.wrapping_add(1);
-            self.drawn_leftovers.insert(handle);
+            if self.drawn_leftovers.insert(handle) {
+                self.drawn_non_leftovers.remove(handle, &old_owned);
+            }
             self.leftovers_revision = self.leftovers_revision.wrapping_add(1);
             entry.owned_rows = Some(owned);
         }
@@ -1844,6 +2035,8 @@ impl ResidentSurfaceTable {
             self.drawn_revision = self.drawn_revision.wrapping_add(1);
             if entry.is_forgettable() && self.drawn_leftovers.remove(&handle) {
                 self.leftovers_revision = self.leftovers_revision.wrapping_add(1);
+            } else {
+                self.drawn_non_leftovers.remove(handle, &rows);
             }
         } else {
             self.clean_lru.remove(&(entry.last_used_seq, handle));
@@ -2125,8 +2318,12 @@ impl ResidentSurfaceTable {
             self.drawn.add(handle, &rows);
             self.drawn_count = self.drawn_count.saturating_add(1);
             self.drawn_revision = self.drawn_revision.wrapping_add(1);
-            if is_forgettable && self.drawn_leftovers.insert(handle) {
-                self.leftovers_revision = self.leftovers_revision.wrapping_add(1);
+            if is_forgettable {
+                if self.drawn_leftovers.insert(handle) {
+                    self.leftovers_revision = self.leftovers_revision.wrapping_add(1);
+                }
+            } else {
+                self.drawn_non_leftovers.add(handle, &rows);
             }
         } else {
             self.clean_lru.insert((entry_seq, handle));
@@ -2167,6 +2364,7 @@ impl ResidentSurfaceTable {
         let had_drawn = self.drawn_count > 0;
         let had_leftovers = !self.drawn_leftovers.is_empty();
         self.drawn.clear();
+        self.drawn_non_leftovers.clear();
         self.drawn_count = 0;
         self.drawn_leftovers.clear();
         if had_drawn {

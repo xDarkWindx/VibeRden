@@ -131,6 +131,23 @@ impl Maxwell3dVkSession {
     /// guest memory, as if they had landed, and tells which images were discarded or trimmed.
     /// They stay in VRAM because the Image stage may have planned already to take bytes from them.
     pub(crate) fn forget_leftovers(&mut self, phys_ranges: &[(u64, u64)]) -> ForgottenLeftovers {
+        self.forget_leftovers_filtered(None, phys_ranges)
+    }
+
+    /// Like [`Self::forget_leftovers`], restricted to `target_ids` already computed by `gpu-back`.
+    pub(crate) fn forget_leftovers_for_ids(
+        &mut self,
+        target_ids: &[u64],
+        phys_ranges: &[(u64, u64)],
+    ) -> ForgottenLeftovers {
+        self.forget_leftovers_filtered(Some(target_ids), phys_ranges)
+    }
+
+    fn forget_leftovers_filtered(
+        &mut self,
+        target_ids: Option<&[u64]>,
+        phys_ranges: &[(u64, u64)],
+    ) -> ForgottenLeftovers {
         enum Action {
             Discard(u64, u64),
             Trim {
@@ -143,6 +160,7 @@ impl Maxwell3dVkSession {
             .resident_surfaces
             .find_dirty_image_ids(Some(phys_ranges))
             .into_iter()
+            .filter(|id| target_ids.is_none_or(|ids| ids.contains(id)))
             .filter_map(|image_id| {
                 let entry = self.resident_surfaces.find_by_image_id(image_id)?;
                 if entry.origin == crate::resident_surfaces::SurfaceOrigin::Leftover {

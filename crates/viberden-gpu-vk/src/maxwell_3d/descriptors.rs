@@ -1264,25 +1264,25 @@ pub(super) fn create_persistent_descriptor_pool(dev: &ash::Device) -> Res<vk::De
     let pool_sizes = [
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(65_536),
+            .descriptor_count(131_072),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-            .descriptor_count(131_072),
+            .descriptor_count(262_144),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
-            .descriptor_count(65_536),
-        vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(65_536),
-        vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(131_072),
         vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(131_072),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(262_144),
+        vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_IMAGE)
-            .descriptor_count(16_384),
+            .descriptor_count(32_768),
     ];
     let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(40_960)
+        .max_sets(81_920)
         .pool_sizes(&pool_sizes);
     // SAFETY: `dev` is live and `pool_sizes` lives across `vkCreateDescriptorPool`.
     unsafe { dev.create_descriptor_pool(&pool_info, None) }

@@ -45,7 +45,7 @@ pub(super) struct InFlightBatch {
 
 const MIN_BATCH_UPLOAD_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REUSABLE_DESC_POOL_ALLOCS_BEFORE_ROTATE: u32 = 6144;
-pub(super) const MAX_PERSISTENT_DESC_POOL_ALLOCS_BEFORE_ROTATE: u32 = 32_768;
+pub(super) const MAX_PERSISTENT_DESC_POOL_ALLOCS_BEFORE_ROTATE: u32 = 65_536;
 
 pub(super) type PendingCoherenceCommit = (
     ResidentSurfaceKey,

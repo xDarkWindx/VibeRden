@@ -557,7 +557,7 @@ pub struct Maxwell3dVkSession {
     gpu_profiler: GpuProfiler,
     gpu_prof_pass_begins: u32,
     gpu_prof_pass_reuses: u32,
-    cp_dirty_surfaces: FxHashSet<ResidentSurfaceKey>,
+    cp_dirty_surfaces: FxHashSet<ImageHandle>,
     cp_dirty_ssbos: FxHashSet<u64>,
     cp_dirty_any_inline: bool,
     gfx_wrote_general_surface: bool,

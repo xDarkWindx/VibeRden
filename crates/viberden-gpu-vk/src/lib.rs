@@ -12,6 +12,7 @@ pub(crate) mod clock_hold;
 pub(crate) mod cmd_ops;
 pub mod context;
 pub(crate) mod context_probe;
+pub(crate) mod crash_trail;
 pub mod device_policy;
 pub mod fermi_2d_sink;
 pub(crate) mod gpu_profiler;
@@ -51,6 +52,7 @@ pub use context::{
     HeadlessSurfaceKind, ValidationReport, VkAdapterSummary, VkHeadlessConfig, VkHeadlessContext,
     probe_selected_gpu_summary,
 };
+pub use crash_trail::crash_trail_report;
 pub use device_policy::{
     DRIVER_QUIRKS, DeviceCaps, DeviceFacts, DeviceFeatureBits, DevicePolicy, DeviceType, DriverId,
     DriverQuirkSpec, DriverVersion, QuirkEffect, QuirkLogEntry, QuirkMatch, VENDOR_AMD, VENDOR_ARM,

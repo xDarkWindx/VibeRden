@@ -60,6 +60,7 @@ use crate::bindless_heap::BindlessHeap;
 use crate::cmd_ops::{WaitOutcome, classify_wait_result};
 use crate::context::VkContextHandles;
 use crate::context_probe::vk_err;
+use crate::crash_trail::{Begun, CrashTrail};
 use crate::gpu_profiler::GpuProfiler;
 use crate::maxwell_3d_pool::{
     DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool,
@@ -592,6 +593,8 @@ pub struct Maxwell3dVkSession {
     resident_batch_flushes: u64,
     pending_coherence_commits: Vec<PendingCoherenceCommit>,
     gpu_profiler: GpuProfiler,
+    crash_trail: CrashTrail,
+    pass_step: Option<Begun>,
     gpu_prof_pass_begins: u32,
     gpu_prof_pass_reuses: u32,
     cp_dirty_surfaces: FxHashSet<ImageHandle>,
@@ -865,6 +868,8 @@ impl Maxwell3dVkSession {
             resident_batch_flushes: 0,
             pending_coherence_commits: Vec::new(),
             gpu_profiler: GpuProfiler::new(config.gpu_profile.clone()),
+            crash_trail: CrashTrail::default(),
+            pass_step: None,
             gpu_prof_pass_begins: 0,
             gpu_prof_pass_reuses: 0,
             cp_dirty_surfaces: FxHashSet::default(),
@@ -1084,6 +1089,13 @@ impl Maxwell3dVkSession {
         self.pool.prefetch(req)
     }
 
+    /// Keeps what the card was doing, for the closing lines of the log.
+    pub(crate) fn report_lost_device(&mut self) {
+        if let Some(ctx) = self.context.as_ref() {
+            self.crash_trail.report_loss(ctx);
+        }
+    }
+
     /// Shows the driver the shaders of earlier runs on a thread of their own.
     pub(crate) fn show_shaders_ahead(&mut self, known: Arc<crate::ShaderDiskCache>) -> Res<()> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -1243,6 +1255,7 @@ impl Maxwell3dVkSession {
             entry.image.destroy(ctx);
         }
         self.gpu_profiler.destroy(dev);
+        self.crash_trail.destroy(ctx);
         self.resident_ssbos.destroy(ctx);
         self.list_slots.destroy(ctx);
         self.cpu_copies.destroy(ctx);

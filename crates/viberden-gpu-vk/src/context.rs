@@ -89,6 +89,8 @@ pub(crate) struct VkContextHandles {
     pub(crate) transform_feedback: Option<ash::ext::transform_feedback::Device>,
     pub(crate) mesh_shader: Option<ash::ext::mesh_shader::Device>,
     pub(crate) conditional_rendering: Option<ash::ext::conditional_rendering::Device>,
+    pub(crate) buffer_marker: Option<ash::amd::buffer_marker::Device>,
+    pub(crate) device_fault: Option<ash::ext::device_fault::Device>,
     pub(crate) has_draw_indirect_count: bool,
     pub(crate) queue: vk::Queue,
     pub(crate) command_pool: vk::CommandPool,
@@ -403,6 +405,8 @@ fn create_instance_and_surface(
         transform_feedback: None,
         mesh_shader: None,
         conditional_rendering: None,
+        buffer_marker: None,
+        device_fault: None,
         has_draw_indirect_count: false,
         queue: vk::Queue::null(),
         command_pool: vk::CommandPool::null(),
@@ -720,6 +724,8 @@ const EXT_MESH_SHADER: &str = "VK_EXT_mesh_shader";
 const EXT_LIST_RESTART: &str = "VK_EXT_primitive_topology_list_restart";
 const EXT_MEMORY_BUDGET: &str = "VK_EXT_memory_budget";
 const EXT_CONDITIONAL_RENDERING: &str = "VK_EXT_conditional_rendering";
+const EXT_BUFFER_MARKER: &str = "VK_AMD_buffer_marker";
+const EXT_DEVICE_FAULT: &str = "VK_EXT_device_fault";
 
 const fn select_optional_ssbo_atomic_features(
     has_robust2_ext: bool,
@@ -782,6 +788,8 @@ struct ProbedOptionalFeatures {
     patch_list_restart: bool,
     conditional_rendering: bool,
     memory_budget: bool,
+    buffer_marker: bool,
+    device_fault: bool,
     draw_indirect_count: bool,
     max_compute_workgroup_subgroups: u32,
 }
@@ -973,7 +981,14 @@ fn probe_optional_ssbo_atomic_features(
             && allow_features.contains(LogicalDeviceFeatureFlags::PATCH_LIST_RESTART),
         conditional_rendering: conditional_rendering_ok,
         memory_budget: has_memory_budget_ext,
+        buffer_marker: raw_exts
+            .iter()
+            .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_BUFFER_MARKER),
         draw_indirect_count: vk12.draw_indirect_count == vk::TRUE,
+        // The extension does not come without its one required feature.
+        device_fault: raw_exts
+            .iter()
+            .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_DEVICE_FAULT),
         max_compute_workgroup_subgroups: props_subgroup_ctrl.max_compute_workgroup_subgroups,
     })
 }
@@ -1026,6 +1041,12 @@ fn init_logical_device(
     }
     if opt.memory_budget {
         append_unique_ext(&mut final_exts, EXT_MEMORY_BUDGET);
+    }
+    if opt.buffer_marker {
+        append_unique_ext(&mut final_exts, EXT_BUFFER_MARKER);
+    }
+    if opt.device_fault {
+        append_unique_ext(&mut final_exts, EXT_DEVICE_FAULT);
     }
     h.has_memory_budget = opt.memory_budget;
     h.has_draw_indirect_count = opt.draw_indirect_count;
@@ -1170,6 +1191,10 @@ fn init_logical_device(
     if opt.conditional_rendering {
         dev_info = dev_info.push_next(&mut en_cond_render_feat);
     }
+    let mut en_fault_feat = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+    if opt.device_fault {
+        dev_info = dev_info.push_next(&mut en_fault_feat);
+    }
     // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en11`, `en12`, `en13`, and optional feature structs live across the call.
     let device = unsafe { h.instance.create_device(pdev, &dev_info, None) }
         .map_err(|e| vk_err("vkCreateDevice", e))?;
@@ -1185,6 +1210,12 @@ fn init_logical_device(
     h.conditional_rendering = opt
         .conditional_rendering
         .then(|| ash::ext::conditional_rendering::Device::new(&h.instance, &device));
+    h.buffer_marker = opt
+        .buffer_marker
+        .then(|| ash::amd::buffer_marker::Device::new(&h.instance, &device));
+    h.device_fault = opt
+        .device_fault
+        .then(|| ash::ext::device_fault::Device::new(&h.instance, &device));
     h.physical_device = pdev;
     h.queue_family_index = qfi;
     // SAFETY: `h.instance` and `pdev` are valid handles.

@@ -2804,8 +2804,13 @@ impl WorkerState {
         self.note_async_error(done);
     }
 
-    fn note_async_error(&self, done: Result<(), VkBackendError>) {
+    fn note_async_error(&mut self, done: Result<(), VkBackendError>) {
         if let Err(err) = done {
+            if matches!(err, VkBackendError::VulkanApi { code, .. } if code == vk::Result::ERROR_DEVICE_LOST.as_raw())
+                && let Some(session) = self.session.as_mut()
+            {
+                session.report_lost_device();
+            }
             self.async_error
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)

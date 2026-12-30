@@ -74,8 +74,10 @@ use super::zpass_counter::{
     GpuCondState, record_gpu_cond_draw_const_culled, record_gpu_cond_draw_predicated,
 };
 use super::{COLOR_LAYERS, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, Res, finished_err};
+use crate::Maxwell3dVkPipeline;
 use crate::VkBackendError as E;
 use crate::bindless_heap::HEAP_BIND_STAGE;
+use crate::crash_trail::Step;
 use crate::maxwell_3d::DrawKind;
 use crate::maxwell_3d_state::{
     BlendState, BoundTextureSlot, DEPTH_LAYERS, DepthBiasMode, MaxwellDepthFormat, STENCIL_LAYERS,
@@ -210,6 +212,38 @@ impl ActivePassFastKey {
             }
             _ => false,
         }
+    }
+}
+
+const fn step_of_draw(
+    pipeline: &Maxwell3dVkPipeline,
+    kind: DrawKind<'_>,
+    is_predicated: bool,
+) -> Step {
+    let (count, is_indexed, is_indirect) = match kind {
+        DrawKind::Arrays {
+            vertex_count,
+            instance_count,
+            indirect_slot,
+            ..
+        } => (
+            [vertex_count, instance_count],
+            false,
+            indirect_slot.is_some(),
+        ),
+        DrawKind::Indexed {
+            index_count,
+            instance_count,
+            ..
+        } => ([index_count, instance_count], true, false),
+    };
+    Step::Draw {
+        shaders: pipeline.shader_names,
+        count,
+        is_mesh: pipeline.is_mesh,
+        is_indexed,
+        is_indirect,
+        is_predicated,
     }
 }
 
@@ -2033,6 +2067,16 @@ impl Maxwell3dVkSession {
                         };
                         let span = self.begin_operation_profile(cb)?;
                         self.gpu_profiler.pass_span = span.map(|(_, span)| (span, 1, area.extent));
+                        if let Some(ctx) = self.context.as_ref() {
+                            let submit = self.perf.vk_submits.load(Ordering::Relaxed);
+                            let size = [area.extent.width, area.extent.height];
+                            self.pass_step = self.crash_trail.begin(
+                                ctx,
+                                cb,
+                                submit,
+                                Step::RenderPass { size },
+                            )?;
+                        }
                         // SAFETY: `dev` has `dynamicRendering` enabled and all attachment views are in attachment-optimal layout.
                         unsafe { dev.cmd_begin_rendering(cb, &info) };
                         self.active_render_pass = Some(desired_pass_key);
@@ -2237,6 +2281,14 @@ impl Maxwell3dVkSession {
                     } else {
                         false
                     };
+                    let step = if let Some(ctx) = self.context.as_ref() {
+                        let submit = self.perf.vk_submits.load(Ordering::Relaxed);
+                        let is_predicated = pred_active || mesh_draw_if.is_some();
+                        let step = step_of_draw(p, req.kind, is_predicated);
+                        self.crash_trail.begin(ctx, cb, submit, step)?
+                    } else {
+                        None
+                    };
                     let draw_inv_res = if let Some(count) = mesh_draw_if {
                         let mesh_dev = (mesh_dev.as_ref())
                             .ok_or(E::UnsupportedDeviceFeature("VK_EXT_mesh_shader"))?;
@@ -2253,6 +2305,9 @@ impl Maxwell3dVkSession {
                             Some(&self.list_slots),
                         )
                     };
+                    if let Some(ctx) = self.context.as_ref() {
+                        self.crash_trail.end(ctx, cb, step);
+                    }
                     if pred_active && let Some(ref cond) = cond_dev {
                         // SAFETY: Paired with `cmd_begin_conditional_rendering_ext` in the same pass.
                         unsafe { (cond.fp().cmd_end_conditional_rendering_ext)(cb) };

@@ -7516,6 +7516,9 @@ impl KeptShaders {
             let (ahead, took_us) = viberden_gpu_vk::shaders_ahead_outcome();
             let _ = write!(line, " shown_ahead={ahead}/{}ms", took_us / 1000);
         }
+        if let Some(trail) = viberden_gpu_vk::crash_trail_report() {
+            let _ = write!(line, "\n[Stop] device_lost: {trail}\n[Stop] vram:");
+        }
         if let Some(vram) = self
             .builds
             .as_ref()

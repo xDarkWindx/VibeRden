@@ -146,6 +146,10 @@ impl Maxwell3dVkSession {
             self.zpass.end_query(dev, cb);
             // SAFETY: `cb` is recording with an open dynamic rendering pass started by `cmd_begin_rendering`.
             unsafe { dev.cmd_end_rendering(cb) };
+            let step = self.pass_step.take();
+            if let Some(ctx) = self.context.as_ref() {
+                self.crash_trail.end(ctx, cb, step);
+            }
             if let Some((span, draws, size)) = self.gpu_profiler.pass_span.take() {
                 self.gpu_profiler.end(dev, cb, span);
                 // Who ended the pass is why it ended.

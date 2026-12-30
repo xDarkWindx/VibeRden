@@ -26,6 +26,7 @@ use super::requests::{
 use super::texel_buffers::{TexelBufferUse, view_of_texels};
 use super::{DirtySurfaceRanges, Maxwell3dVkSession, MipChainSlice, Res, finished_err};
 use crate::context_probe::vk_err;
+use crate::crash_trail::Step;
 use crate::kepler_compute_sink::{TransientImage, TransientTexelBuffer};
 use crate::maxwell_3d_state::{
     Maxwell3dMipCopyRegion, Maxwell3dTextureUpload, ResidentImageViewKey, ResidentTextureImage,
@@ -2241,6 +2242,16 @@ impl Maxwell3dVkSession {
                     );
             }
 
+            let step = self.crash_trail.begin(
+                ctx,
+                cb,
+                submit,
+                Step::Dispatch {
+                    shader: pipe_hash_u64,
+                    grid: req.grid,
+                    is_indirect: req.indirect_list_slot.is_some(),
+                },
+            )?;
             if let Some(slot) = req.indirect_list_slot {
                 let (buf, off) = self
                     .list_slots
@@ -2254,6 +2265,7 @@ impl Maxwell3dVkSession {
                 unsafe { dev.cmd_dispatch(cb, req.grid[0], req.grid[1], req.grid[2]) };
             }
 
+            self.crash_trail.end(ctx, cb, step);
             if let Some(span) = prof_span {
                 self.gpu_profiler.end(dev, cb, span);
             }

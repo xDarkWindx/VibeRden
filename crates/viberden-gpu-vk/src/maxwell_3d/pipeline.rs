@@ -138,6 +138,8 @@ pub struct Maxwell3dVkPipeline {
     pub(crate) from_cache: bool,
     /// Drawn with `vkCmdDrawMeshTasksEXT`: the vertex count is the number of workgroups.
     pub(crate) is_mesh: bool,
+    /// First and last shader, for the report of a lost device.
+    pub(crate) shader_names: [u64; 2],
 }
 
 impl fmt::Debug for Maxwell3dVkPipeline {
@@ -1182,6 +1184,13 @@ pub(super) fn nothing_is_emitted(
         && last.is_some_and(|resources| !resources.emits_vertices)
 }
 
+/// Start of the hash of `spirv`, to name a shader in a report.
+fn shader_name(spirv: &[u32]) -> u64 {
+    let hash = viberden_shader::hash_spirv_words(spirv, 0);
+    hash.first_chunk()
+        .map_or(0, |start| u64::from_be_bytes(*start))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal shader-module + pipeline creation helper with deterministic rollback"
@@ -1842,6 +1851,10 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         reads_instance_id,
         from_cache,
         is_mesh,
+        shader_names: [
+            shader_name(spirv_set.vs),
+            spirv_set.fs.map_or(0, shader_name),
+        ],
     })
 }
 

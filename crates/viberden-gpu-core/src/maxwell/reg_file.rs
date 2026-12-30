@@ -316,9 +316,50 @@ const fn is_depth_stencil_reg(idx: usize) -> bool {
         || (idx >= 0x03D5 && idx <= 0x03D7)
 }
 
+const REG_MEANING_DRAW_STATE: u8 = 0;
+const REG_MEANING_VOLATILE_OTHER: u8 = 1;
+const REG_MEANING_VERTEX_STREAM_RANGE: u8 = 2;
+const REG_MEANING_BLEND_STATE: u8 = 3;
+const REG_MEANING_CULL_BIAS: u8 = 4;
+const REG_MEANING_VIEWPORT_SCISSOR: u8 = 5;
+const REG_MEANING_DEPTH_STENCIL: u8 = 6;
+
+const fn build_reg_meaning_kind() -> [u8; MAXWELL_3D_REG_COUNT] {
+    let volatile = build_draw_volatile_mask();
+    let mut table = [REG_MEANING_DRAW_STATE; MAXWELL_3D_REG_COUNT];
+    let mut idx = 0usize;
+    while idx < MAXWELL_3D_REG_COUNT {
+        let word_idx = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        let is_volatile = (volatile[word_idx] & bit) != 0;
+        if is_volatile {
+            table[idx] = if is_vertex_stream_range_reg(idx) {
+                REG_MEANING_VERTEX_STREAM_RANGE
+            } else if is_blend_state_reg(idx) {
+                REG_MEANING_BLEND_STATE
+            } else if is_cull_bias_reg(idx) {
+                REG_MEANING_CULL_BIAS
+            } else if is_viewport_scissor_reg(idx) {
+                REG_MEANING_VIEWPORT_SCISSOR
+            } else if is_depth_stencil_reg(idx) {
+                REG_MEANING_DEPTH_STENCIL
+            } else {
+                REG_MEANING_VOLATILE_OTHER
+            };
+        }
+        idx += 1;
+    }
+    table
+}
+
+/// Compile-time L1-resident register category lookup table replacing 25+ range comparisons per
+/// register write on `Maxwell3dEngine`.
+static REG_MEANING_KIND: [u8; MAXWELL_3D_REG_COUNT] = build_reg_meaning_kind();
+
 /// Returns `true` for Maxwell 3D registers that do not affect the cached decoded fields of
 /// `Maxwell3dDrawState` (either never read during draw state capture or always refreshed
 /// explicitly on the draw-state cache fast path).
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 #[expect(clippy::inline_always, reason = "runs on every register write")]
 #[inline(always)]
 fn is_draw_volatile_reg(idx: usize) -> bool {
@@ -362,19 +403,34 @@ impl<const DIRTY_WORDS: usize> Changes<DIRTY_WORDS> {
 
     #[inline]
     fn note_meaning(&mut self, idx: usize, old: u32, new: u32) {
-        if !is_draw_volatile_reg(idx) {
-            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
-            self.draw_state_hash ^= hash_of_register(idx, old) ^ hash_of_register(idx, new);
-        } else if is_vertex_stream_range_reg(idx) {
-            self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
-        } else if is_blend_state_reg(idx) {
-            self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
-        } else if is_cull_bias_reg(idx) {
-            self.cull_bias_gen = self.cull_bias_gen.wrapping_add(1);
-        } else if is_viewport_scissor_reg(idx) {
-            self.viewport_scissor_gen = self.viewport_scissor_gen.wrapping_add(1);
-        } else if is_depth_stencil_reg(idx) {
-            self.depth_stencil_gen = self.depth_stencil_gen.wrapping_add(1);
+        // Non-3D register banks (Compute, 2D, DMA, I2M) never query 3D draw-state generations or
+        // `draw_state_hash`; monomorphizing on `DIRTY_WORDS` dead-code-eliminates all 3D tracking
+        // and 128-bit hashing for those engines.
+        if DIRTY_WORDS != MAXWELL_3D_DIRTY_WORDS {
+            return;
+        }
+        match REG_MEANING_KIND.get(idx).copied().unwrap_or(REG_MEANING_DRAW_STATE) {
+            REG_MEANING_VOLATILE_OTHER => {}
+            REG_MEANING_DRAW_STATE => {
+                self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+                self.draw_state_hash ^= hash_of_register(idx, old) ^ hash_of_register(idx, new);
+            }
+            REG_MEANING_VERTEX_STREAM_RANGE => {
+                self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
+            }
+            REG_MEANING_BLEND_STATE => {
+                self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
+            }
+            REG_MEANING_CULL_BIAS => {
+                self.cull_bias_gen = self.cull_bias_gen.wrapping_add(1);
+            }
+            REG_MEANING_VIEWPORT_SCISSOR => {
+                self.viewport_scissor_gen = self.viewport_scissor_gen.wrapping_add(1);
+            }
+            REG_MEANING_DEPTH_STENCIL => {
+                self.depth_stencil_gen = self.depth_stencil_gen.wrapping_add(1);
+            }
+            _ => {}
         }
     }
 }
@@ -771,6 +827,9 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     /// performing one slot lookup and hoisting shadow-RAM mode dispatch outside the loop.
     #[inline]
     pub(crate) fn write_non_increasing_plain_slice(&mut self, idx: usize, words: &[u32]) {
+        let Some(&last) = words.last() else {
+            return;
+        };
         let (Some(reg_slot), Some(shadow_slot)) =
             (self.regs.get_mut(idx), self.shadow.get_mut(idx))
         else {
@@ -778,20 +837,16 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         };
         match self.shadow_control {
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
-                for &arg in words {
-                    *shadow_slot = arg;
-                    if *reg_slot != arg {
-                        self.changes.note(idx, *reg_slot, arg);
-                        *reg_slot = arg;
-                    }
+                *shadow_slot = last;
+                if *reg_slot != last {
+                    self.changes.note(idx, *reg_slot, last);
+                    *reg_slot = last;
                 }
             }
             ShadowRamControl::Passthrough => {
-                for &arg in words {
-                    if *reg_slot != arg {
-                        self.changes.note(idx, *reg_slot, arg);
-                        *reg_slot = arg;
-                    }
+                if *reg_slot != last {
+                    self.changes.note(idx, *reg_slot, last);
+                    *reg_slot = last;
                 }
             }
             ShadowRamControl::Replay => {

@@ -485,7 +485,7 @@ impl Maxwell3dVkSession {
             if let Some(h) = resolved_zeta {
                 protected_handles.push(h);
             }
-            for rtex in req.resident_textures {
+            for rtex in req.all_resident_textures() {
                 match &rtex.source {
                     ResidentTexSource::Direct {
                         handle,
@@ -652,11 +652,10 @@ impl Maxwell3dVkSession {
             .heap
             .as_ref()
             .map_or(&[][..], |h| &h.resident_bindings[..]);
-        if !req.resident_textures.is_empty() || !heap_resident.is_empty() {
+        if req.has_resident_textures() || !heap_resident.is_empty() {
             let t_fb = self.perf.start_timer();
             let resident_items = req
-                .resident_textures
-                .iter()
+                .all_resident_textures()
                 .map(|r| ((r.stage.as_u8(), r.slot), r))
                 .chain(heap_resident.iter().map(|r| ((HEAP_BIND_STAGE, r.slot), r)));
             for (map_key, rtex) in resident_items {

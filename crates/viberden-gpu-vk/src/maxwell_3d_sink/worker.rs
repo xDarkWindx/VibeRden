@@ -594,10 +594,20 @@ pub(super) struct LastDrawPreambleCache {
     pub(super) last_guest_blends:
         [viberden_gpu_core::Maxwell3dBlendState; viberden_gpu_core::maxwell::NUM_RENDER_TARGETS],
     pub(super) override_blends: Vec<BlendState>,
+    pub(super) last_cull_test_enable: bool,
+    pub(super) last_front_face: u32,
+    pub(super) last_cull_face: u32,
+    pub(super) last_polygon_offset: viberden_gpu_core::maxwell::Maxwell3dPolygonOffsetState,
+    pub(super) last_guest_viewport: viberden_gpu_core::Maxwell3dViewportSnapshot,
+    pub(super) last_guest_scissor: viberden_gpu_core::Maxwell3dScissor,
+    pub(super) last_guest_depth_state: viberden_gpu_core::Maxwell3dDepthState,
+    pub(super) last_guest_stencil_enable: bool,
+    pub(super) last_guest_stencil_state: viberden_gpu_core::maxwell::Maxwell3dStencilState,
     pub(super) ctx: Arc<ValidatedDrawContext>,
     pub(super) viewport: Maxwell3dViewport,
     pub(super) scissor: Maxwell3dScissor,
     pub(super) depth_state: DepthState,
+    pub(super) stencil_state: StencilState,
     pub(super) invert_point_coord_y: bool,
     pub(super) alpha_test: Option<viberden_shader::AlphaTestConfig>,
     pub(super) lower_left_frag_coord_height_bits: Option<u32>,
@@ -631,6 +641,7 @@ pub(super) struct WorkerResidentDrawReq {
     pub(super) rts: Vec<Option<ResidentRtAttachmentReq>>,
     pub(super) zeta: Option<ResidentZetaAttachmentReq>,
     pub(super) resident_textures: Vec<ResidentTexBinding>,
+    pub(super) resident_tex_banks: [Option<Arc<Vec<ResidentTexBinding>>>; 2],
     pub(super) normal_tex_banks: [Option<Arc<[DecodedTexture2d]>>; 2],
     pub(super) normal_textures: Vec<DecodedTexture2d>,
     pub(super) evict_texture_content_ids: Vec<u64>,
@@ -1131,6 +1142,7 @@ fn reset_draw_req_for_pool(
     req.rts.clear();
     req.zeta = None;
     req.resident_textures.clear();
+    req.resident_tex_banks = [None, None];
     req.normal_tex_banks = [None, None];
     req.normal_textures.clear();
     req.evict_texture_content_ids.clear();
@@ -2316,6 +2328,14 @@ impl WorkerState {
                 zeta: req_zeta,
                 fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
                 resident_textures: &req.resident_textures,
+                resident_tex_banks: [
+                    req.resident_tex_banks[0]
+                        .as_deref()
+                        .map_or(&[][..], Vec::as_slice),
+                    req.resident_tex_banks[1]
+                        .as_deref()
+                        .map_or(&[][..], Vec::as_slice),
+                ],
                 normal_textures: textures,
                 evict_texture_content_ids: &req.evict_texture_content_ids,
                 heap,

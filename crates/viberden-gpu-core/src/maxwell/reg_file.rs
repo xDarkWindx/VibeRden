@@ -194,28 +194,44 @@ const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
     set_mask_range(&mut mask, 0x00D8, 0x00D9); // DEPTH_BOUNDS_PACK (unused by draw state capture)
     set_mask_range(&mut mask, 0x0141, 0x0142); // SET_ROOT_TABLE_{SELECTOR,DATA}
     set_mask_range(&mut mask, 0x0180, 0x01BF); // AMPERE_VERTEX_STREAM_SIZES[0..32]
+    set_mask_range(&mut mask, 0x0280, 0x0285); // VIEWPORT_TRANSFORM[0].{scale,translate} (viewport_scissor_gen; excludes +6 swizzle)
+    set_mask_range(&mut mask, 0x0300, 0x0303); // VIEWPORT[0].{xy,wh,near,far} (viewport_scissor_gen)
     set_mask_range(&mut mask, 0x035D, 0x035E); // VERTEX_BUFFER_{FIRST,COUNT}
     set_mask_range(&mut mask, 0x0360, 0x0364); // CLEAR_COLOR[0..4], CLEAR_DEPTH
     set_mask_bit(&mut mask, 0x0368); // CLEAR_STENCIL
+    set_mask_range(&mut mask, 0x0370, 0x0372); // POLYGON_OFFSET_{POINT,LINE,FILL}_ENABLE (cull_bias_gen)
     set_mask_bit(&mut mask, 0x0378); // FRAGMENT_BARRIER
+    set_mask_range(&mut mask, 0x0380, 0x0382); // SCISSOR[0].{enable,x,y} (viewport_scissor_gen)
+    set_mask_range(&mut mask, 0x03D5, 0x03D7); // STENCIL_BACK_{REF,MASK,FUNC_MASK} (depth_stencil_gen)
     set_mask_bit(&mut mask, 0x03DF); // TILED_CACHE_BARRIER
     set_mask_bit(&mut mask, 0x03E4); // COLOR_MASK_COMMON (tracked via blend_state_gen)
+    set_mask_range(&mut mask, 0x03E7, 0x03E8); // DEPTH_BOUNDS_{MIN,MAX} (depth_stencil_gen)
     set_mask_bit(&mut mask, 0x043E); // CLEAR_CONTROL
     set_mask_bit(&mut mask, 0x0446); // VERTEX_ID_BASE (draw state reads 0x050D)
     set_mask_range(&mut mask, 0x047C, 0x047D); // BIT_MASK_SELECT / TRIGGER_FLAG (unused by draw state)
     set_mask_range(&mut mask, 0x0485, 0x0486); // VERTEX_ARRAY_INSTANCE_{FIRST,SUBSEQUENT}
     set_mask_range(&mut mask, 0x0490, 0x0497); // VIEWPORT_GUARD_BOUNDS (unused by draw state)
     set_mask_bit(&mut mask, 0x04B2); // INVALIDATE_SHADER_CACHES_NO_WFI
+    set_mask_bit(&mut mask, 0x04B3); // DEPTH_TEST_ENABLE (depth_stencil_gen)
     set_mask_bit(&mut mask, 0x04B9); // BLEND_PER_TARGET_ENABLED (tracked via blend_state_gen)
+    set_mask_bit(&mut mask, 0x04BA); // DEPTH_WRITE_ENABLE (depth_stencil_gen)
+    set_mask_bit(&mut mask, 0x04C3); // DEPTH_TEST_FUNC (depth_stencil_gen)
     set_mask_range(&mut mask, 0x04C7, 0x04CA); // BLEND_COLOR[0..4] (tracked via blend_state_gen)
     set_mask_range(&mut mask, 0x04CF, 0x04DF); // BLEND_BASE[0..8] + BLEND_ENABLE[0..8] (blend_state_gen)
+    set_mask_range(&mut mask, 0x04E0, 0x04E7); // STENCIL_ENABLE + STENCIL_FRONT_* (depth_stencil_gen)
     set_mask_range(&mut mask, 0x050D, 0x050E); // GLOBAL_BASE_{VERTEX,INSTANCE}_INDEX
     set_mask_bit(&mut mask, 0x0545); // ZPASS_PIXEL_COUNT_ENABLE (tracked via ZPassCounter op)
     set_mask_range(&mut mask, 0x0554, 0x0556); // RENDER_ENABLE_{ADDRESS_{HIGH,LOW},MODE} (decides whether to draw, not what)
+    set_mask_bit(&mut mask, 0x055B); // SLOPE_SCALE_DEPTH_BIAS (cull_bias_gen)
+    set_mask_range(&mut mask, 0x0565, 0x0569); // STENCIL_TWO_SIDE_ENABLE + STENCIL_BACK_OP_* (depth_stencil_gen)
+    set_mask_bit(&mut mask, 0x056F); // DEPTH_BIAS (cull_bias_gen)
     set_mask_range(&mut mask, 0x0585, 0x0586); // DRAW_{END,BEGIN}
     set_mask_range(&mut mask, 0x05F2, 0x05F8); // INDEX_BUFFER_*
+    set_mask_bit(&mut mask, 0x061F); // DEPTH_BIAS_CLAMP (cull_bias_gen)
+    set_mask_range(&mut mask, 0x0646, 0x0648); // GL_CULL_TEST_ENABLED, GL_FRONT_FACE, GL_CULL_FACE (cull_bias_gen)
     set_mask_bit(&mut mask, 0x0652); // PRIMITIVE_TOPOLOGY_CONTROL
     set_mask_bit(&mut mask, 0x065C); // TOPOLOGY_OVERRIDE
+    set_mask_bit(&mut mask, 0x066F); // DEPTH_BOUNDS_ENABLE (depth_stencil_gen)
     set_mask_bit(&mut mask, 0x0674); // CLEAR_SURFACE
     set_mask_range(&mut mask, 0x0680, 0x0687); // COLOR_MASK[0..8] (tracked via blend_state_gen)
     set_mask_range(&mut mask, 0x06C0, 0x06C3); // REPORT_SEMAPHORE_*
@@ -264,6 +280,42 @@ const fn is_blend_state_reg(idx: usize) -> bool {
         || idx == 0x03E4
 }
 
+/// Returns `true` for cull, front-face, and polygon-offset depth-bias registers tracked via
+/// `cull_bias_gen`.
+#[expect(clippy::inline_always, reason = "runs on every register write")]
+#[inline(always)]
+const fn is_cull_bias_reg(idx: usize) -> bool {
+    (idx >= 0x0646 && idx <= 0x0648)
+        || (idx >= 0x0370 && idx <= 0x0372)
+        || idx == 0x055B
+        || idx == 0x056F
+        || idx == 0x061F
+}
+
+/// Returns `true` for viewport 0 transform/bounds and scissor 0 registers tracked via
+/// `viewport_scissor_gen`.
+#[expect(clippy::inline_always, reason = "runs on every register write")]
+#[inline(always)]
+const fn is_viewport_scissor_reg(idx: usize) -> bool {
+    (idx >= 0x0280 && idx <= 0x0285)
+        || (idx >= 0x0300 && idx <= 0x0303)
+        || (idx >= 0x0380 && idx <= 0x0382)
+}
+
+/// Returns `true` for depth-test/bounds and stencil registers tracked via `depth_stencil_gen`.
+#[expect(clippy::inline_always, reason = "runs on every register write")]
+#[inline(always)]
+const fn is_depth_stencil_reg(idx: usize) -> bool {
+    idx == 0x04B3
+        || idx == 0x04BA
+        || idx == 0x04C3
+        || idx == 0x066F
+        || (idx >= 0x03E7 && idx <= 0x03E8)
+        || (idx >= 0x04E0 && idx <= 0x04E7)
+        || (idx >= 0x0565 && idx <= 0x0569)
+        || (idx >= 0x03D5 && idx <= 0x03D7)
+}
+
 /// Returns `true` for Maxwell 3D registers that do not affect the cached decoded fields of
 /// `Maxwell3dDrawState` (either never read during draw state capture or always refreshed
 /// explicitly on the draw-state cache fast path).
@@ -292,6 +344,9 @@ struct Changes<const DIRTY_WORDS: usize> {
     draw_state_gen: u64,
     vertex_stream_range_gen: u64,
     blend_state_gen: u64,
+    cull_bias_gen: u64,
+    viewport_scissor_gen: u64,
+    depth_stencil_gen: u64,
     draw_state_hash: u128,
     dirty: DirtyMask<DIRTY_WORDS>,
 }
@@ -314,6 +369,12 @@ impl<const DIRTY_WORDS: usize> Changes<DIRTY_WORDS> {
             self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
         } else if is_blend_state_reg(idx) {
             self.blend_state_gen = self.blend_state_gen.wrapping_add(1);
+        } else if is_cull_bias_reg(idx) {
+            self.cull_bias_gen = self.cull_bias_gen.wrapping_add(1);
+        } else if is_viewport_scissor_reg(idx) {
+            self.viewport_scissor_gen = self.viewport_scissor_gen.wrapping_add(1);
+        } else if is_depth_stencil_reg(idx) {
+            self.depth_stencil_gen = self.depth_stencil_gen.wrapping_add(1);
         }
     }
 }
@@ -359,6 +420,9 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                 draw_state_gen: 1,
                 vertex_stream_range_gen: 1,
                 blend_state_gen: 1,
+                cull_bias_gen: 1,
+                viewport_scissor_gen: 1,
+                depth_stencil_gen: 1,
                 draw_state_hash: 0,
                 dirty: DirtyMask::new(),
             },
@@ -439,6 +503,9 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             self.changes.vertex_stream_range_gen =
                 self.changes.vertex_stream_range_gen.wrapping_add(1);
             self.changes.blend_state_gen = self.changes.blend_state_gen.wrapping_add(1);
+            self.changes.cull_bias_gen = self.changes.cull_bias_gen.wrapping_add(1);
+            self.changes.viewport_scissor_gen = self.changes.viewport_scissor_gen.wrapping_add(1);
+            self.changes.depth_stencil_gen = self.changes.depth_stencil_gen.wrapping_add(1);
         }
     }
 
@@ -492,6 +559,24 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     #[must_use]
     pub const fn blend_state_gen(&self) -> u64 {
         self.changes.blend_state_gen
+    }
+
+    /// Returns the cull/front-face/polygon-offset register generation counter.
+    #[must_use]
+    pub const fn cull_bias_gen(&self) -> u64 {
+        self.changes.cull_bias_gen
+    }
+
+    /// Returns the viewport 0 / scissor 0 register generation counter.
+    #[must_use]
+    pub const fn viewport_scissor_gen(&self) -> u64 {
+        self.changes.viewport_scissor_gen
+    }
+
+    /// Returns the depth/stencil state register generation counter.
+    #[must_use]
+    pub const fn depth_stencil_gen(&self) -> u64 {
+        self.changes.depth_stencil_gen
     }
 
     /// Explicitly advances `draw_state_gen` (e.g. when a volatile stream-range write toggles

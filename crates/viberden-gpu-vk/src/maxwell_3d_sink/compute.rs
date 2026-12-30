@@ -1021,7 +1021,7 @@ impl ImageStage {
             }
         }
         req.ssbos.clear();
-        for (binding, sb, writable) in fetched_ssbos.ssbos {
+        for (binding, sb, writable) in fetched_ssbos.ssbos.drain(..) {
             // What goes through a null pointer is not writable here, as nobody reads it back.
             let slice = if sb.content_id != 0 && sb.content_id != SCRATCH_SSBO_CONTENT_ID {
                 let (sub_offset, dirty_len) = resident_rw_meta
@@ -1263,6 +1263,8 @@ impl ImageStage {
         recycled.ssbo_ranges = Some(fetched_ssbos.ranges);
         recycled.ssbo_min_ends = Some(fetched_ssbos.range_min_ends);
         recycled.ssbo_writebacks = Some(fetched_ssbos.writebacks);
+        recycled.ssbo_out_ssbos = Some(fetched_ssbos.ssbos);
+        recycled.ssbo_out_owners = Some(fetched_ssbos.range_owners);
         recycled.rw_meta = Some(resident_rw_meta);
         compute_sink.record_resident_dispatch_ok(probed_bytes);
         Ok(true)

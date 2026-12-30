@@ -1282,7 +1282,7 @@ impl SplitDataStage {
                         *dst = (rt.range.gpu_va().get(), rt.range.len().get());
                     }
                 }
-                let need_ds_write = op.depth_state.write_enable || op.ctx.stencil_state.enable;
+                let need_ds_write = op.depth_state.write_enable || op.stencil_state.enable;
                 let zeta_va_len = if need_ds_write {
                     op.cmd
                         .zeta
@@ -2445,6 +2445,7 @@ impl SplitImageStage {
                     draw.viewport,
                     draw.scissor,
                     draw.depth_state,
+                    draw.stencil_state,
                     draw.inputs,
                     draw.lower_left_frag_coord_height_bits,
                     draw.fixed_point_size_bits,

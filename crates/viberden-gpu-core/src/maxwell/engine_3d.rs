@@ -742,7 +742,7 @@ pub struct Maxwell3dViewport {
 }
 
 /// Decoded Maxwell 3D scissor rectangle (`SCISSOR_TEST[0]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dScissor {
     /// Whether scissor test is enabled.
     pub enabled: bool,
@@ -775,7 +775,7 @@ pub struct Maxwell3dConstBufferBinding {
 }
 
 /// Decoded Maxwell 3D depth test/write state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dDepthState {
     /// Whether `DEPTH_TEST_ENABLE` is non-zero.
     pub test_enable: bool,
@@ -1830,6 +1830,9 @@ struct CachedDrawState {
     const_buffers_gen: u64,
     vertex_stream_range_gen: u64,
     blend_state_gen: u64,
+    cull_bias_gen: u64,
+    viewport_scissor_gen: u64,
+    depth_stencil_gen: u64,
     ampere_mode: bool,
     state: Box<Maxwell3dDrawState>,
 }
@@ -1845,6 +1848,9 @@ struct LastFrontDrawState {
     const_buffers_gen: u64,
     vertex_stream_range_gen: u64,
     blend_state_gen: u64,
+    cull_bias_gen: u64,
+    viewport_scissor_gen: u64,
+    depth_stencil_gen: u64,
     ampere_mode: bool,
     vs_meta_len: usize,
     vs_meta: [(u8, u16, bool, u32); NUM_VERTEX_STREAMS],
@@ -2622,6 +2628,11 @@ pub struct Maxwell3dEngine {
     draw_state_pool: Vec<Box<Maxwell3dDrawState>>,
     #[expect(
         clippy::vec_box,
+        reason = "recycled BackDrawBase boxes avoid per-DrawBase outer Box and ahead allocations"
+    )]
+    draw_base_pool: Vec<Box<BackDrawBase>>,
+    #[expect(
+        clippy::vec_box,
         reason = "recycled delta containers retain heap vec capacities across draws"
     )]
     draw_delta_pool: Vec<Box<BackDrawDelta>>,
@@ -2770,6 +2781,7 @@ impl Maxwell3dEngine {
             render_condition: RenderCondition::Known(true),
             render_mode_stand_ins: StandIns::NONE,
             draw_state_pool: Vec::new(),
+            draw_base_pool: Vec::new(),
             draw_delta_pool: Vec::new(),
             cached_draw_state: None,
             last_front_draw: None,
@@ -3031,6 +3043,9 @@ impl Maxwell3dEngine {
                 const_buffers_gen: gens.const_buffers_gen,
                 vertex_stream_range_gen: gens.vertex_stream_range_gen,
                 blend_state_gen: gens.blend_state_gen,
+                cull_bias_gen: gens.cull_bias_gen,
+                viewport_scissor_gen: gens.viewport_scissor_gen,
+                depth_stencil_gen: gens.depth_stencil_gen,
                 ampere_mode: gens.ampere_mode,
                 state,
             }) {
@@ -3057,8 +3072,8 @@ impl Maxwell3dEngine {
     }
 
     #[inline]
-    pub(crate) fn has_recycled_draw_state(&self) -> bool {
-        !self.draw_state_pool.is_empty()
+    pub(crate) fn has_recycled_draw_base(&self) -> bool {
+        !self.draw_base_pool.is_empty()
     }
 
     #[inline]
@@ -3066,12 +3081,11 @@ impl Maxwell3dEngine {
         !self.draw_delta_pool.is_empty()
     }
 
-    /// Returns an untagged free [`Maxwell3dDrawState`] allocation back to `GPUFront`'s pool.
-    ///
-    /// Recycled boxes are treated purely as free memory (never tagged with a draw generation).
-    pub(crate) fn push_recycled_draw_state(&mut self, state: Box<Maxwell3dDrawState>) {
-        if self.draw_state_pool.len() < 8 {
-            self.draw_state_pool.push(state);
+    /// Returns a cleared [`BackDrawBase`] allocation back to `GPUFront`'s pool.
+    pub(crate) fn push_recycled_draw_base(&mut self, mut base: Box<BackDrawBase>) {
+        if self.draw_base_pool.len() < 8 {
+            base.clear_for_recycle();
+            self.draw_base_pool.push(base);
         }
     }
 
@@ -4075,6 +4089,9 @@ impl Maxwell3dEngine {
                     self.root_tables_pool = None;
                     for s in &mut self.draw_state_pool {
                         s.native_root_tables = None;
+                    }
+                    for b in &mut self.draw_base_pool {
+                        b.state.native_root_tables = None;
                     }
                 }
                 out.truncate(start_out);
@@ -6213,6 +6230,9 @@ impl Maxwell3dEngine {
         let conditional = self.painting() == Painting::OnCondition;
         let cur_vs_gen = self.regs.vertex_stream_range_gen();
         let cur_blend_gen = self.regs.blend_state_gen();
+        let cur_cull_bias_gen = self.regs.cull_bias_gen();
+        let cur_vp_sc_gen = self.regs.viewport_scissor_gen();
+        let cur_ds_gen = self.regs.depth_stencil_gen();
         let cur_draw_hash = self.regs.draw_state_hash();
 
         let try_delta = self.last_front_draw.as_ref().is_some_and(|last| {
@@ -6279,6 +6299,74 @@ impl Maxwell3dEngine {
                 None
             };
 
+            let cull_bias_update = if layout_matches
+                && self
+                    .last_front_draw
+                    .as_ref()
+                    .is_some_and(|last| last.cull_bias_gen != cur_cull_bias_gen)
+            {
+                Some((
+                    self.regs.read(maxwell3d_reg::GL_CULL_TEST_ENABLED) != 0,
+                    self.regs.read(maxwell3d_reg::GL_FRONT_FACE),
+                    self.regs.read(maxwell3d_reg::GL_CULL_FACE),
+                    Maxwell3dPolygonOffsetState {
+                        point_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_POINT_ENABLE)
+                            != 0,
+                        line_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_LINE_ENABLE) != 0,
+                        fill_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_FILL_ENABLE) != 0,
+                        slope_factor_bits: self.regs.read(maxwell3d_reg::SLOPE_SCALE_DEPTH_BIAS),
+                        depth_bias_bits: self.regs.read(maxwell3d_reg::DEPTH_BIAS),
+                        clamp_bits: self.regs.read(maxwell3d_reg::DEPTH_BIAS_CLAMP),
+                    },
+                ))
+            } else {
+                None
+            };
+
+            let vp_sc_update = if layout_matches
+                && self
+                    .last_front_draw
+                    .as_ref()
+                    .is_some_and(|last| last.viewport_scissor_gen != cur_vp_sc_gen)
+            {
+                let vp_base = maxwell3d_reg::VIEWPORT_BASE;
+                let vp_xy = self.regs.read(vp_base);
+                let vp_wh = self.regs.read(vp_base.wrapping_add(1));
+                let vp_xf_base = maxwell3d_reg::VIEWPORT_TRANSFORM_BASE;
+                Some((
+                    low_u16(vp_xy),
+                    high_u16(vp_xy),
+                    low_u16(vp_wh),
+                    high_u16(vp_wh),
+                    self.regs.read(vp_base.wrapping_add(2)),
+                    self.regs.read(vp_base.wrapping_add(3)),
+                    [
+                        self.regs.read(vp_xf_base),
+                        self.regs.read(vp_xf_base.wrapping_add(1)),
+                        self.regs.read(vp_xf_base.wrapping_add(2)),
+                    ],
+                    [
+                        self.regs.read(vp_xf_base.wrapping_add(3)),
+                        self.regs.read(vp_xf_base.wrapping_add(4)),
+                        self.regs.read(vp_xf_base.wrapping_add(5)),
+                    ],
+                    self.decode_scissor0(),
+                ))
+            } else {
+                None
+            };
+
+            let ds_update = if layout_matches
+                && self
+                    .last_front_draw
+                    .as_ref()
+                    .is_some_and(|last| last.depth_stencil_gen != cur_ds_gen)
+            {
+                Some((self.decode_depth_state(), self.decode_stencil_state()))
+            } else {
+                None
+            };
+
             if layout_matches && let Some(ref mut last) = self.last_front_draw {
                 let mut delta = self
                     .draw_delta_pool
@@ -6289,6 +6377,9 @@ impl Maxwell3dEngine {
                     const_buffers_gen: self.const_buffers_gen,
                     vertex_stream_range_gen: cur_vs_gen,
                     blend_state_gen: cur_blend_gen,
+                    cull_bias_gen: cur_cull_bias_gen,
+                    viewport_scissor_gen: cur_vp_sc_gen,
+                    depth_stencil_gen: cur_ds_gen,
                     ampere_mode: self.ampere_mode,
                 };
                 delta.state_epoch = last.state_epoch;
@@ -6314,6 +6405,52 @@ impl Maxwell3dEngine {
                     last.blend_state_gen = cur_blend_gen;
                 } else {
                     delta.blend_changed = false;
+                }
+                if let Some((cull_test_enable, front_face, cull_face, polygon_offset)) =
+                    cull_bias_update
+                {
+                    delta.cull_bias_changed = true;
+                    delta.cull_test_enable = cull_test_enable;
+                    delta.front_face = front_face;
+                    delta.cull_face = cull_face;
+                    delta.polygon_offset = polygon_offset;
+                    last.cull_bias_gen = cur_cull_bias_gen;
+                } else {
+                    delta.cull_bias_changed = false;
+                }
+                if let Some((
+                    vp_x,
+                    vp_w,
+                    vp_y,
+                    vp_h,
+                    vp_near,
+                    vp_far,
+                    vp_scale,
+                    vp_trans,
+                    scissor,
+                )) = vp_sc_update
+                {
+                    delta.viewport_scissor_changed = true;
+                    delta.viewport_x = vp_x;
+                    delta.viewport_width = vp_w;
+                    delta.viewport_y = vp_y;
+                    delta.viewport_height = vp_h;
+                    delta.viewport_depth_near_bits = vp_near;
+                    delta.viewport_depth_far_bits = vp_far;
+                    delta.viewport_scale_bits = vp_scale;
+                    delta.viewport_translate_bits = vp_trans;
+                    delta.scissor = scissor;
+                    last.viewport_scissor_gen = cur_vp_sc_gen;
+                } else {
+                    delta.viewport_scissor_changed = false;
+                }
+                if let Some((depth_state, stencil_state)) = ds_update {
+                    delta.depth_stencil_changed = true;
+                    delta.depth_state = depth_state;
+                    delta.stencil_state = stencil_state;
+                    last.depth_stencil_gen = cur_ds_gen;
+                } else {
+                    delta.depth_stencil_changed = false;
                 }
                 delta.const_buffer_updates.clear();
                 if last.const_buffers_gen != self.const_buffers_gen {
@@ -6367,13 +6504,41 @@ impl Maxwell3dEngine {
             }
         }
 
-        // Full base capture using an untagged free Box<Maxwell3dDrawState>.
+        // Full base capture reusing a pooled `Box<BackDrawBase>` (and its inner state/ahead boxes)
+        // when available so steady-state `DrawBase`s perform zero heap allocations.
         let prev_fast = self.fast_draw_capture;
         self.fast_draw_capture = true;
-        let state_res = self.capture_draw_state_full_boxed(topology, true);
-        self.fast_draw_capture = prev_fast;
-        let mut state = state_res?;
-        state.instance_count = instance_count;
+        let mut base = if let Some(mut pooled_base) = self.draw_base_pool.pop() {
+            let cap_res = self.capture_draw_state_into_mut(topology, &mut pooled_base.state, true);
+            self.fast_draw_capture = prev_fast;
+            if let Err(err) = cap_res {
+                self.push_recycled_draw_base(pooled_base);
+                return Err(err);
+            }
+            pooled_base
+        } else {
+            let state_res = self.capture_draw_state_full_boxed(topology, true);
+            self.fast_draw_capture = prev_fast;
+            let state = state_res?;
+            Box::new(BackDrawBase {
+                gens: DrawStateGens {
+                    draw_state_gen: 0,
+                    const_buffers_gen: 0,
+                    vertex_stream_range_gen: 0,
+                    blend_state_gen: 0,
+                    cull_bias_gen: 0,
+                    viewport_scissor_gen: 0,
+                    depth_stencil_gen: 0,
+                    ampere_mode: false,
+                },
+                state_epoch: 0,
+                kind,
+                conditional,
+                state,
+                ahead: None,
+            })
+        };
+        base.state.instance_count = instance_count;
 
         let final_draw_gen = self.regs.draw_state_gen();
         let gens = DrawStateGens {
@@ -6381,13 +6546,16 @@ impl Maxwell3dEngine {
             const_buffers_gen: self.const_buffers_gen,
             vertex_stream_range_gen: cur_vs_gen,
             blend_state_gen: cur_blend_gen,
+            cull_bias_gen: cur_cull_bias_gen,
+            viewport_scissor_gen: cur_vp_sc_gen,
+            depth_stencil_gen: cur_ds_gen,
             ampere_mode: self.ampere_mode,
         };
         let mut vs_meta = [(0_u8, 0_u16, false, 0_u32); NUM_VERTEX_STREAMS];
-        let vs_meta_len = state.vertex_streams.len().min(NUM_VERTEX_STREAMS);
+        let vs_meta_len = base.state.vertex_streams.len().min(NUM_VERTEX_STREAMS);
         for (dst, s) in vs_meta
             .iter_mut()
-            .zip(state.vertex_streams.iter().take(vs_meta_len))
+            .zip(base.state.vertex_streams.iter().take(vs_meta_len))
         {
             *dst = (s.index, s.stride, s.instanced, s.divisor);
         }
@@ -6408,6 +6576,9 @@ impl Maxwell3dEngine {
             const_buffers_gen: self.const_buffers_gen,
             vertex_stream_range_gen: cur_vs_gen,
             blend_state_gen: cur_blend_gen,
+            cull_bias_gen: cur_cull_bias_gen,
+            viewport_scissor_gen: cur_vp_sc_gen,
+            depth_stencil_gen: cur_ds_gen,
             ampere_mode: self.ampere_mode,
             vs_meta_len,
             vs_meta,
@@ -6415,14 +6586,11 @@ impl Maxwell3dEngine {
             root_table_gens,
         });
 
-        Ok(Front3dOp::DrawBase(Box::new(BackDrawBase {
-            gens,
-            state_epoch,
-            kind,
-            conditional,
-            state,
-            ahead: None,
-        })))
+        base.gens = gens;
+        base.state_epoch = state_epoch;
+        base.kind = kind;
+        base.conditional = conditional;
+        Ok(Front3dOp::DrawBase(base))
     }
 
     fn capture_draw_state_boxed(
@@ -6432,6 +6600,9 @@ impl Maxwell3dEngine {
         let mut cur_draw_gen = self.regs.draw_state_gen();
         let cur_vs_gen = self.regs.vertex_stream_range_gen();
         let cur_blend_gen = self.regs.blend_state_gen();
+        let cur_cull_bias_gen = self.regs.cull_bias_gen();
+        let cur_vp_sc_gen = self.regs.viewport_scissor_gen();
+        let cur_ds_gen = self.regs.depth_stencil_gen();
         let pooled = if self.fast_draw_capture {
             if let Some(mut cached) = self.cached_draw_state.take() {
                 if cached.draw_state_gen == cur_draw_gen && cached.ampere_mode == self.ampere_mode {
@@ -6487,6 +6658,62 @@ impl Maxwell3dEngine {
                         cached.state.blend_states = blend_states;
                         cached.state.blend_color_bits = self.decode_blend_color_bits();
                     }
+                    if cached.cull_bias_gen != cur_cull_bias_gen {
+                        cached.state.cull_test_enable =
+                            self.regs.read(maxwell3d_reg::GL_CULL_TEST_ENABLED) != 0;
+                        cached.state.front_face = self.regs.read(maxwell3d_reg::GL_FRONT_FACE);
+                        cached.state.cull_face = self.regs.read(maxwell3d_reg::GL_CULL_FACE);
+                        cached.state.polygon_offset = Maxwell3dPolygonOffsetState {
+                            point_enable: self
+                                .regs
+                                .read(maxwell3d_reg::POLYGON_OFFSET_POINT_ENABLE)
+                                != 0,
+                            line_enable: self
+                                .regs
+                                .read(maxwell3d_reg::POLYGON_OFFSET_LINE_ENABLE)
+                                != 0,
+                            fill_enable: self
+                                .regs
+                                .read(maxwell3d_reg::POLYGON_OFFSET_FILL_ENABLE)
+                                != 0,
+                            slope_factor_bits: self
+                                .regs
+                                .read(maxwell3d_reg::SLOPE_SCALE_DEPTH_BIAS),
+                            depth_bias_bits: self.regs.read(maxwell3d_reg::DEPTH_BIAS),
+                            clamp_bits: self.regs.read(maxwell3d_reg::DEPTH_BIAS_CLAMP),
+                        };
+                    }
+                    if cached.viewport_scissor_gen != cur_vp_sc_gen {
+                        let vp_base = maxwell3d_reg::VIEWPORT_BASE;
+                        let vp_xy = self.regs.read(vp_base);
+                        let vp_wh = self.regs.read(vp_base.wrapping_add(1));
+                        cached.state.viewport.x = low_u16(vp_xy);
+                        cached.state.viewport.width = high_u16(vp_xy);
+                        cached.state.viewport.y = low_u16(vp_wh);
+                        cached.state.viewport.height = high_u16(vp_wh);
+                        cached.state.viewport.depth_near_bits =
+                            self.regs.read(vp_base.wrapping_add(2));
+                        cached.state.viewport.depth_far_bits =
+                            self.regs.read(vp_base.wrapping_add(3));
+                        let vp_xf_base = maxwell3d_reg::VIEWPORT_TRANSFORM_BASE;
+                        cached.state.viewport_scale_bits = [
+                            self.regs.read(vp_xf_base),
+                            self.regs.read(vp_xf_base.wrapping_add(1)),
+                            self.regs.read(vp_xf_base.wrapping_add(2)),
+                        ];
+                        cached.state.viewport_translate_bits = [
+                            self.regs.read(vp_xf_base.wrapping_add(3)),
+                            self.regs.read(vp_xf_base.wrapping_add(4)),
+                            self.regs.read(vp_xf_base.wrapping_add(5)),
+                        ];
+                        cached.state.scissor = self.decode_scissor0();
+                    }
+                    if cached.depth_stencil_gen != cur_ds_gen {
+                        cached.state.depth_state = self.decode_depth_state();
+                        let st = self.decode_stencil_state();
+                        cached.state.stencil_enable = st.enable;
+                        cached.state.stencil_state = st;
+                    }
                     if cached.const_buffers_gen != self.const_buffers_gen {
                         cached.state.const_buffers = self.const_buffers;
                     }
@@ -6506,6 +6733,9 @@ impl Maxwell3dEngine {
                             const_buffers_gen: self.const_buffers_gen,
                             vertex_stream_range_gen: cur_vs_gen,
                             blend_state_gen: cur_blend_gen,
+                            cull_bias_gen: cur_cull_bias_gen,
+                            viewport_scissor_gen: cur_vp_sc_gen,
+                            depth_stencil_gen: cur_ds_gen,
                             ampere_mode: self.ampere_mode,
                         })
                     } else {
@@ -6531,6 +6761,9 @@ impl Maxwell3dEngine {
                     const_buffers_gen: self.const_buffers_gen,
                     vertex_stream_range_gen: cur_vs_gen,
                     blend_state_gen: cur_blend_gen,
+                    cull_bias_gen: cur_cull_bias_gen,
+                    viewport_scissor_gen: cur_vp_sc_gen,
+                    depth_stencil_gen: cur_ds_gen,
                     ampere_mode: self.ampere_mode,
                 })
             } else {
@@ -6549,10 +6782,27 @@ impl Maxwell3dEngine {
         self.capture_draw_state_into_pooled(topology, pooled, untagged_pool)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "captures the full draw state in register order"
-    )]
+    fn capture_draw_state_into_mut(
+        &mut self,
+        topology: u32,
+        dst: &mut Maxwell3dDrawState,
+        untagged_pool: bool,
+    ) -> Result<(), MaxwellFrontError> {
+        let next = self.capture_draw_state_value(
+            topology,
+            std::mem::take(&mut dst.render_target_slots),
+            std::mem::take(&mut dst.render_targets),
+            std::mem::take(&mut dst.vertex_streams),
+            std::mem::take(&mut dst.vertex_buffers),
+            std::mem::take(&mut dst.vertex_attribs),
+            dst.native_root_tables.take(),
+            dst.transform_feedback.take(),
+            untagged_pool,
+        )?;
+        *dst = next;
+        Ok(())
+    }
+
     fn capture_draw_state_into_pooled(
         &mut self,
         topology: u32,
@@ -6560,11 +6810,11 @@ impl Maxwell3dEngine {
         untagged_pool: bool,
     ) -> Result<Box<Maxwell3dDrawState>, MaxwellFrontError> {
         let (
-            mut render_target_slots,
-            mut render_targets,
-            mut vertex_streams,
-            mut vertex_buffers,
-            mut vertex_attribs,
+            render_target_slots,
+            render_targets,
+            vertex_streams,
+            vertex_buffers,
+            vertex_attribs,
             prev_rt_box,
             prev_tfb_box,
         ) = if let Some(ref mut s) = pooled {
@@ -6588,6 +6838,43 @@ impl Maxwell3dEngine {
                 None,
             )
         };
+        let next = self.capture_draw_state_value(
+            topology,
+            render_target_slots,
+            render_targets,
+            vertex_streams,
+            vertex_buffers,
+            vertex_attribs,
+            prev_rt_box,
+            prev_tfb_box,
+            untagged_pool,
+        )?;
+        let out_box = if let Some(mut boxed) = pooled {
+            *boxed = next;
+            boxed
+        } else {
+            Box::new(next)
+        };
+        Ok(out_box)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "captures the full draw state in register order reusing caller Vec/Box scratch"
+    )]
+    fn capture_draw_state_value(
+        &mut self,
+        topology: u32,
+        mut render_target_slots: Vec<Option<Maxwell3dRenderTarget>>,
+        mut render_targets: Vec<Maxwell3dRenderTarget>,
+        mut vertex_streams: Vec<Maxwell3dVertexStream>,
+        mut vertex_buffers: Vec<GpuVAddrRange>,
+        mut vertex_attribs: Vec<Maxwell3dVertexAttrib>,
+        prev_rt_box: Option<Box<NativeRootTables>>,
+        prev_tfb_box: Option<Box<Maxwell3dTransformFeedback>>,
+        untagged_pool: bool,
+    ) -> Result<Maxwell3dDrawState, MaxwellFrontError> {
         self.decode_render_target_slots_into(&mut render_target_slots)?;
         render_targets.clear();
         if !self.fast_draw_capture {
@@ -6775,13 +7062,7 @@ impl Maxwell3dEngine {
             native_root_tables,
             transform_feedback,
         };
-        let out_box = if let Some(mut boxed) = pooled {
-            *boxed = next;
-            boxed
-        } else {
-            Box::new(next)
-        };
-        Ok(out_box)
+        Ok(next)
     }
 
     fn decode_transform_feedback(

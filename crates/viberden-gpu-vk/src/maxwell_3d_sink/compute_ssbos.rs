@@ -94,7 +94,9 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         &self,
         lookup: &mut SsboLookup<'_>,
         bus: &mut dyn GpuMemoryBus,
-        mut acc: StageSsboAcc,
+        acc: &mut StageSsboAcc,
+        mut out_ssbos: Vec<(u32, super::ssbos::SsboBytes, bool)>,
+        mut out_owners: Vec<super::SsboRangeOwner>,
         written: &mut Vec<WrittenWindow>,
     ) -> Result<(FetchedComputeSsbos, u64), GpuExecError> {
         let buffers = self.bindings.len().saturating_add(self.texels.len());
@@ -104,11 +106,13 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
             }
             acc.clear();
             written.clear();
-            let ssbo_epochs = self.look_up(lookup, bus, &mut acc, written, pass > 0)?;
+            let ssbo_epochs = self.look_up(lookup, bus, acc, written, pass > 0)?;
             let bytes = acc.probed_bytes;
             let t_coal = lookup.perf.timing_enabled().then(Instant::now);
             let mut fetched = coalesce_overlapping_compute_ssbos_resident(
-                std::mem::take(&mut acc),
+                acc,
+                std::mem::take(&mut out_ssbos),
+                std::mem::take(&mut out_owners),
                 bus,
                 Some(&mut *lookup.cache),
                 u64::from(self.align),
@@ -134,6 +138,17 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
             {
                 self.find_first_texels(&mut fetched)?;
                 return Ok((fetched, bytes));
+            }
+            out_ssbos = fetched.ssbos;
+            out_owners = fetched.range_owners;
+            if acc.ranges.capacity() == 0 {
+                acc.ranges = fetched.ranges;
+            }
+            if acc.min_ends.capacity() == 0 {
+                acc.min_ends = fetched.range_min_ends;
+            }
+            if acc.writebacks.capacity() == 0 {
+                acc.writebacks = fetched.writebacks;
             }
         }
         Err(GpuExecError::InvalidSurface(

@@ -15,8 +15,8 @@ use super::dma::{DmaOperandLayout, I2mLayout};
 use super::list_indirect::ListEntryProbe;
 use super::queued_releases::{InQueue, QueuedReleases};
 use super::{
-    AcquireCheck, BackDrawDelta, BackOp, BackOpSink, ConstantsMemory, ConstantsShared,
-    ConstantsTracker, Fermi2dEngine, GpuExecError, InlineCbufBatch, Maxwell3dDrawState,
+    AcquireCheck, BackDrawBase, BackDrawDelta, BackOp, BackOpSink, ConstantsMemory,
+    ConstantsShared, ConstantsTracker, Fermi2dEngine, GpuExecError, InlineCbufBatch,
     MaxwellComputeEngine, ParkedAcquire, SemaphoreAcquireOp,
 };
 
@@ -28,8 +28,8 @@ pub const DEFAULT_FRONT_BATCH_LIMIT: usize = 128;
 pub enum BackReturnItem {
     /// Cleared `Vec<BackOp>` batch container retaining capacity.
     OpBatch(Vec<BackOp>),
-    /// Untagged free [`Maxwell3dDrawState`] allocation retaining inner `Vec`/`Box` capacities.
-    DrawState(Box<Maxwell3dDrawState>),
+    /// Cleared [`BackDrawBase`] allocation retaining inner state/Vec/ahead capacities.
+    DrawBase(Box<BackDrawBase>),
     /// Cleared [`BackDrawDelta`] allocation retaining inner `Vec` capacities.
     DrawDelta(Box<BackDrawDelta>),
     /// Cleared [`InlineCbufBatch`] allocation retaining `runs`/`bytes` capacities.
@@ -656,9 +656,9 @@ pub struct FrontRecyclePools {
     op_batches: Vec<Vec<BackOp>>,
     #[expect(
         clippy::vec_box,
-        reason = "untagged recycled boxes keep inner Vec/Box allocations intact across submits"
+        reason = "recycled base boxes keep inner state/Vec/ahead allocations intact across submits"
     )]
-    draw_states: Vec<Box<Maxwell3dDrawState>>,
+    draw_bases: Vec<Box<BackDrawBase>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled delta boxes keep inner Vec capacities intact across draws"
@@ -717,9 +717,10 @@ impl FrontRecyclePools {
                     self.op_batches.push(batch);
                 }
             }
-            BackReturnItem::DrawState(state) => {
-                if self.draw_states.len() < Self::MAX_DRAW_STATES {
-                    self.draw_states.push(state);
+            BackReturnItem::DrawBase(mut base) => {
+                if self.draw_bases.len() < Self::MAX_DRAW_STATES {
+                    base.clear_for_recycle();
+                    self.draw_bases.push(base);
                 }
             }
             BackReturnItem::DrawDelta(mut delta) => {
@@ -753,7 +754,7 @@ impl FrontRecyclePools {
     pub fn extend_from_shared(
         &mut self,
         op_batches: &mut Vec<Vec<BackOp>>,
-        draw_states: &mut Vec<Box<Maxwell3dDrawState>>,
+        draw_bases: &mut Vec<Box<BackDrawBase>>,
         draw_deltas: &mut Vec<Box<BackDrawDelta>>,
         cbuf_batches: &mut Vec<Box<InlineCbufBatch>>,
         constants_ahead: &mut Vec<Box<super::ConstantsAhead>>,
@@ -764,9 +765,10 @@ impl FrontRecyclePools {
                 self.op_batches.push(batch);
             }
         }
-        for state in draw_states.drain(..) {
-            if self.draw_states.len() < Self::MAX_DRAW_STATES {
-                self.draw_states.push(state);
+        for mut base in draw_bases.drain(..) {
+            if self.draw_bases.len() < Self::MAX_DRAW_STATES {
+                base.clear_for_recycle();
+                self.draw_bases.push(base);
             }
         }
         for mut delta in draw_deltas.drain(..) {
@@ -811,8 +813,8 @@ impl FrontRecyclePools {
             .unwrap_or_else(|| Vec::with_capacity(cap))
     }
 
-    fn take_draw_state(&mut self) -> Option<Box<Maxwell3dDrawState>> {
-        self.draw_states.pop()
+    fn take_draw_base(&mut self) -> Option<Box<BackDrawBase>> {
+        self.draw_bases.pop()
     }
 
     fn take_draw_delta(&mut self) -> Option<Box<BackDrawDelta>> {
@@ -1354,12 +1356,12 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         *self.seq
     }
 
-    fn take_recycled_draw_state(&mut self) -> Option<Box<Maxwell3dDrawState>> {
-        if let Some(state) = self.pools.take_draw_state() {
-            return Some(state);
+    fn take_recycled_draw_base(&mut self) -> Option<Box<BackDrawBase>> {
+        if let Some(base) = self.pools.take_draw_base() {
+            return Some(base);
         }
         self.pools.drain_from_bridge(self.bridge);
-        self.pools.take_draw_state()
+        self.pools.take_draw_base()
     }
 
     fn take_recycled_draw_delta(&mut self) -> Option<Box<BackDrawDelta>> {
@@ -2158,8 +2160,8 @@ mod tests {
                             ) {
                                 errors.push(err);
                             }
-                            while let Some(s) = back.take_recycled_draw_state() {
-                                let _ = ret_tx.try_send(BackReturnItem::DrawState(s));
+                            while let Some(b) = back.take_recycled_draw_base() {
+                                let _ = ret_tx.try_send(BackReturnItem::DrawBase(b));
                             }
                             while let Some(d) = back.take_recycled_draw_delta() {
                                 let _ = ret_tx.try_send(BackReturnItem::DrawDelta(d));

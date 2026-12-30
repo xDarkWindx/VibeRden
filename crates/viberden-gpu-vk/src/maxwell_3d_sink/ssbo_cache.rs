@@ -1987,7 +1987,7 @@ impl SsboContentCache {
             {
                 let cur_surf_gen = s.generation();
                 let disjoint = !s.may_overlap_pa_bounds(e.hot_phys_min, e.hot_phys_max)
-                    || (e.hot_pages.len() <= 16
+                    || (e.hot_pages.len() <= 128
                         && !e.hot_pages.iter().any(|hp| {
                             s.may_overlap_pa_bounds(
                                 hp.phys_addr,
@@ -2073,8 +2073,8 @@ impl SsboContentCache {
             let same_submit = entry.hot_regions_submit_seq == cur_submit_seq;
             if same_submit {
                 entry.hot_same_sub_misses = entry.hot_same_sub_misses.saturating_add(1);
-                if entry.hot_same_sub_misses >= 4 {
-                    entry.hot_batch_cooldown = 16;
+                if entry.hot_same_sub_misses >= 2 {
+                    entry.hot_batch_cooldown = 32;
                 }
                 // One or more 2 MiB regions containing hot pages changed mid-submit (typically an
                 // unrelated inline CB write in the same 2 MiB region): check exact 4 KiB epochs
@@ -2179,7 +2179,7 @@ impl SsboContentCache {
                 // pages checked before a mid-submit recapture are re-verified against the new
                 // baseline rather than skipped on `checked_submit_seq == cur_submit_seq`.
                 entry.hot_same_sub_misses = 0;
-                let batch_all = entry.hot_pages.len() <= 256 || entry.hot_batch_cooldown > 0;
+                let batch_all = entry.hot_pages.len() <= 16 || entry.hot_batch_cooldown > 0;
                 for hp in &mut entry.hot_pages {
                     hp.checked_submit_seq = 0;
                 }
@@ -2321,6 +2321,10 @@ impl SsboContentCache {
                         let is_asked_page = !(asked.end <= hot.va_off || asked.start >= hot_end);
                         let (start, end) = hot.span();
                         if spans_overlap_interval(&written, start, end) {
+                            if spans::covers(&written, (start, end)) {
+                                written_covered_unchecked.push(idx);
+                                continue;
+                            }
                             let beside = spans::without(&[(start, end)], &written);
                             if beside.is_empty() {
                                 written_covered_unchecked.push(idx);
@@ -2438,6 +2442,10 @@ impl SsboContentCache {
                         let is_asked_page = !(asked.end <= hot.va_off || asked.start >= hot_end);
                         let (start, end) = hot.span();
                         if spans_overlap_interval(&written, start, end) {
+                            if spans::covers(&written, (start, end)) {
+                                written_covered_unchecked.push(idx);
+                                continue;
+                            }
                             let beside = spans::without(&[(start, end)], &written);
                             if beside.is_empty() {
                                 written_covered_unchecked.push(idx);
@@ -2558,7 +2566,7 @@ impl SsboContentCache {
                     }
                 }
                 if patches.len().saturating_sub(patches_before) >= 2 {
-                    entry.hot_batch_cooldown = 16;
+                    entry.hot_batch_cooldown = 32;
                 } else {
                     entry.hot_batch_cooldown = entry.hot_batch_cooldown.saturating_sub(1);
                 }
@@ -2614,6 +2622,10 @@ impl SsboContentCache {
                         }
                         let (start, end) = hot.span();
                         if spans_overlap_interval(&written, start, end) {
+                            if spans::covers(&written, (start, end)) {
+                                written_covered_unchecked.push(idx);
+                                continue;
+                            }
                             let beside = spans::without(&[(start, end)], &written);
                             if beside.is_empty() {
                                 written_covered_unchecked.push(idx);
@@ -3602,12 +3614,7 @@ impl SsboContentCache {
                 && cur_armed == entry.armed_invalidation_epoch;
             if has_all && armed_clean {
                 SSBO_DREF_EMPTY_N.fetch_add(1, Ordering::Relaxed);
-                let need_hot = entry.hot_overlaps(asked)
-                    || (!entry.hot_pages.is_empty()
-                        && surfaces.is_some_and(|s| {
-                            s.count() > 0 && s.generation() != entry.hot_surfaces_checked_gen
-                        }));
-                if need_hot {
+                if entry.hot_overlaps(asked) {
                     self.refresh_hot_pages_if_needed(entry_base, asked, surfaces, bus);
                 }
                 return true;
@@ -3617,12 +3624,7 @@ impl SsboContentCache {
                 if cur_armed.is_some() && !entry.page_stamps.is_empty() {
                     entry.armed_invalidation_epoch = cur_armed;
                 }
-                let need_hot = entry.hot_overlaps(asked)
-                    || (!entry.hot_pages.is_empty()
-                        && surfaces.is_some_and(|s| {
-                            s.count() > 0 && s.generation() != entry.hot_surfaces_checked_gen
-                        }));
-                if need_hot {
+                if entry.hot_overlaps(asked) {
                     self.refresh_hot_pages_if_needed(entry_base, asked, surfaces, bus);
                 }
                 return true;
@@ -3773,11 +3775,7 @@ impl SsboContentCache {
                 if cur_armed.is_some() {
                     entry.armed_invalidation_epoch = cur_armed;
                 }
-                need_hot = entry.hot_overlaps(asked)
-                    || (!entry.hot_pages.is_empty()
-                        && surfaces.is_some_and(|s| {
-                            s.count() > 0 && s.generation() != entry.hot_surfaces_checked_gen
-                        }));
+                need_hot = entry.hot_overlaps(asked);
             }
             self.scratch_dirty_pages = dirty_pages;
             self.scratch_dirty_regs = dirty_regs;
@@ -3891,11 +3889,7 @@ impl SsboContentCache {
                 if cur_armed.is_some() {
                     entry.armed_invalidation_epoch = cur_armed;
                 }
-                need_hot = entry.hot_overlaps(asked)
-                    || (!entry.hot_pages.is_empty()
-                        && surfaces.is_some_and(|s| {
-                            s.count() > 0 && s.generation() != entry.hot_surfaces_checked_gen
-                        }));
+                need_hot = entry.hot_overlaps(asked);
             }
             self.scratch_dirty_updates = dirty_updates;
             self.scratch_spans = spans;
@@ -4597,7 +4591,7 @@ impl SsboContentCache {
                 } else {
                     let disjoint =
                         !s.may_overlap_pa_bounds(entry.hot_phys_min, entry.hot_phys_max)
-                            || (entry.hot_pages.len() <= 16
+                            || (entry.hot_pages.len() <= 128
                                 && !entry.hot_pages.iter().any(|hp| {
                                     s.may_overlap_pa_bounds(
                                         hp.phys_addr,
@@ -5329,12 +5323,7 @@ impl SsboContentCache {
                         if let Some(p) = perf {
                             bump_ssbo_ro_hit(&mut self.local_ro_hits, Some(p));
                         }
-                        let need_hot = entry.hot_overlaps(&asked)
-                            || (!entry.hot_pages.is_empty()
-                                && dirty_surfaces.is_some_and(|s| {
-                                    s.count() > 0
-                                        && s.generation() != entry.hot_surfaces_checked_gen
-                                }));
+                        let need_hot = entry.hot_overlaps(&asked);
                         let mut out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
                         let out_cap = entry.end.is_cap();
                         self.scratch_dirty_pages = dirty_pages;

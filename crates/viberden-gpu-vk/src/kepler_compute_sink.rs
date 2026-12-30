@@ -2600,11 +2600,22 @@ fn coalesce_overlapping_compute_ssbos(
 /// GPU VAs aliasing the same physical page are NOT merged and remain rejected fail-closed by
 /// `reject_overlapping_writable_ssbos`.
 pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
-    acc: StageSsboAcc,
+    mut acc: StageSsboAcc,
     bus: &mut dyn GpuMemoryBus,
     last_err: Option<&mut Option<String>>,
 ) -> Result<FetchedComputeSsbos, GpuExecError> {
-    coalesce_overlapping_compute_ssbos_resident(acc, bus, None, 16, None, None, None, last_err)
+    coalesce_overlapping_compute_ssbos_resident(
+        &mut acc,
+        Vec::new(),
+        Vec::new(),
+        bus,
+        None,
+        16,
+        None,
+        None,
+        None,
+        last_err,
+    )
 }
 
 #[expect(
@@ -2620,7 +2631,9 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
     reason = "coalesces overlapping compute SSBO clusters using optional resident backing and captured epoch snapshot"
 )]
 pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
-    mut acc: StageSsboAcc,
+    acc: &mut StageSsboAcc,
+    mut out_ssbos: Vec<(u32, SsboBytes, bool)>,
+    mut out_owners: Vec<SsboRangeOwner>,
     bus: &mut dyn GpuMemoryBus,
     mut content_cache: Option<&mut SsboContentCache>,
     min_offset_align: u64,
@@ -2655,10 +2668,16 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
     };
     if !has_writable_va_overlap {
         let n = acc.ranges.len();
-        let mut out_ssbos = Vec::with_capacity(n.saturating_add(acc.null_slices.len()));
-        let mut out_owners = Vec::with_capacity(n);
-        for (idx, ((range, writable), (_, binding, bytes))) in
-            acc.ranges.iter().copied().zip(acc.slices).enumerate()
+        out_ssbos.clear();
+        out_ssbos.reserve(n.saturating_add(acc.null_slices.len()));
+        out_owners.clear();
+        out_owners.reserve(n);
+        for (idx, ((range, writable), (_, binding, bytes))) in acc
+            .ranges
+            .iter()
+            .copied()
+            .zip(acc.slices.drain(..))
+            .enumerate()
         {
             let end_va = range.gpu_va().get().saturating_add(range.len().get());
             if let Some(min_end) = acc.min_ends.get_mut(idx) {
@@ -2669,44 +2688,45 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
         }
         out_ssbos.extend(
             acc.null_slices
-                .into_iter()
+                .drain(..)
                 .map(|(_, binding, bytes)| (binding, bytes, false)),
         );
+        acc.dirty_spans.clear();
         return Ok(FetchedComputeSsbos {
             ssbos: out_ssbos,
             shared_groups: Vec::new(),
-            writebacks: acc.writebacks,
-            ranges: acc.ranges,
-            range_min_ends: acc.min_ends,
+            writebacks: std::mem::take(&mut acc.writebacks),
+            ranges: std::mem::take(&mut acc.ranges),
+            range_min_ends: std::mem::take(&mut acc.min_ends),
             range_owners: out_owners,
         });
     }
-    let mut clusters = build_compute_ssbo_clusters(&acc);
+    let mut clusters = build_compute_ssbo_clusters(acc);
     let mut trimmed_any = false;
     for (start, end, any_writable, members_idx) in &clusters {
         if members_idx.len() >= 2
             && *any_writable
             && end.saturating_sub(*start) > MAX_SSBO_BIND_RANGE
         {
-            trimmed_any |= trim_overcap_ssbo_cluster_tails(&mut acc, members_idx);
+            trimmed_any |= trim_overcap_ssbo_cluster_tails(acc, members_idx);
         }
     }
     if trimmed_any {
-        clusters = build_compute_ssbo_clusters(&acc);
+        clusters = build_compute_ssbo_clusters(acc);
     }
     let mut wb_by_binding: BTreeMap<u32, SsboWritebackEntry> = acc
         .writebacks
-        .into_iter()
+        .drain(..)
         .map(|wb| (wb.binding, wb))
         .collect();
     let mut slices_opt: Vec<Option<(ShaderStage, u32, SsboBytes)>> =
-        acc.slices.into_iter().map(Some).collect();
-    let mut out_ssbos = Vec::new();
+        acc.slices.drain(..).map(Some).collect();
+    out_ssbos.clear();
+    out_owners.clear();
     let mut shared_groups = Vec::new();
     let mut out_writebacks = Vec::new();
     let mut out_ranges = Vec::new();
     let mut out_min_ends = Vec::new();
-    let mut out_owners = Vec::new();
 
     for (start, end, any_writable, members_idx) in clusters {
         if members_idx.len() >= 2 && any_writable {
@@ -2869,7 +2889,7 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
     }
     out_ssbos.extend(
         acc.null_slices
-            .into_iter()
+            .drain(..)
             .map(|(_, binding, bytes)| (binding, bytes, false)),
     );
     Ok(FetchedComputeSsbos {

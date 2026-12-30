@@ -86,6 +86,8 @@ pub(super) struct RecycledComputeScratch {
     pub(super) ssbo_ranges: Option<Vec<(viberden_gpu_core::GpuVAddrRange, bool)>>,
     pub(super) ssbo_min_ends: Option<Vec<u64>>,
     pub(super) ssbo_writebacks: Option<Vec<super::ssbos::SsboWritebackEntry>>,
+    pub(super) ssbo_out_ssbos: Option<Vec<(u32, super::ssbos::SsboBytes, bool)>>,
+    pub(super) ssbo_out_owners: Option<Vec<super::SsboRangeOwner>>,
     pub(super) rw_meta: Option<Vec<super::compute_ssbos::WrittenWindow>>,
     pub(super) early_copies: Option<Vec<EarlyCopy>>,
 }

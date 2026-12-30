@@ -97,6 +97,7 @@ pub(super) struct PreparedResidentDraw {
     pub(super) viewport: crate::maxwell_3d::Maxwell3dViewport,
     pub(super) scissor: crate::maxwell_3d::Maxwell3dScissor,
     pub(super) depth_state: crate::maxwell_3d_state::DepthState,
+    pub(super) stencil_state: crate::maxwell_3d_state::StencilState,
     pub(super) inputs: ResidentDrawInputs,
     pub(super) lower_left_frag_coord_height_bits: Option<u32>,
     pub(super) fixed_point_size_bits: Option<u32>,
@@ -939,6 +940,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     op.viewport,
                     op.scissor,
                     op.depth_state,
+                    op.stencil_state,
                     op.inputs,
                     op.lower_left_frag_coord_height_bits,
                     op.fixed_point_size_bits,
@@ -1244,7 +1246,78 @@ impl super::data_stage::DataStage {
                         }
                     }
                 }
-                if blend_compatible {
+                let mut ds_compatible = true;
+                if blend_compatible
+                    && (cmd.depth_state != cached.last_guest_depth_state
+                        || cmd.stencil_enable != cached.last_guest_stencil_enable
+                        || cmd.stencil_state != cached.last_guest_stencil_state)
+                {
+                    let mut new_stencil =
+                        match map_draw_stencil_state(cmd.stencil_enable, cmd.stencil_state) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                if let Some(bo) = blend_override {
+                                    self.scratch_blend_states = bo;
+                                }
+                                self.keep_draw_preamble(cached);
+                                return Err(e);
+                            }
+                        };
+                    if new_stencil.enable
+                        && let Some(zeta) = cmd.zeta
+                    {
+                        match decode_supported_zeta_format(zeta.format) {
+                            Ok(fmt) => {
+                                if !fmt.has_stencil() {
+                                    new_stencil.enable = false;
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(bo) = blend_override {
+                                    self.scratch_blend_states = bo;
+                                }
+                                self.keep_draw_preamble(cached);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    let need_depth = cmd.depth_state.test_enable
+                        || cmd.depth_state.write_enable
+                        || cmd.depth_state.bounds_test_enable;
+                    let need_zeta = need_depth || new_stencil.enable;
+                    if need_zeta != cached.ctx.zeta.is_some() {
+                        ds_compatible = false;
+                    } else {
+                        if need_zeta
+                            && let Some(z) = cmd.zeta
+                            && let Err(e) =
+                                validate_zeta_capabilities(z.format, need_depth, new_stencil.enable)
+                        {
+                            if let Some(bo) = blend_override {
+                                self.scratch_blend_states = bo;
+                            }
+                            self.keep_draw_preamble(cached);
+                            return Err(e);
+                        }
+                        match map_draw_depth_state(cmd.depth_state) {
+                            Ok(new_depth) => {
+                                cached.depth_state = new_depth;
+                                cached.stencil_state = new_stencil;
+                                cached.last_guest_depth_state = cmd.depth_state;
+                                cached.last_guest_stencil_enable = cmd.stencil_enable;
+                                cached.last_guest_stencil_state = cmd.stencil_state;
+                            }
+                            Err(e) => {
+                                if let Some(bo) = blend_override {
+                                    self.scratch_blend_states = bo;
+                                }
+                                self.keep_draw_preamble(cached);
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+                if blend_compatible && ds_compatible {
                     if cmd.instance_count == 0 {
                         if let Some(bo) = blend_override {
                             self.scratch_blend_states = bo;
@@ -1262,22 +1335,88 @@ impl super::data_stage::DataStage {
                             return Err(e);
                         }
                     };
-                    // The restart follows the draw, not the register state the preamble is keyed on:
-                    // it depends on whether the draw is indexed and on the guest's own topology.
+                    if cmd.viewport != cached.last_guest_viewport {
+                        match resolve_draw_viewport(cmd, cached.ctx.pixel_width, cached.ctx.height)
+                        {
+                            Ok(vp) => {
+                                cached.viewport = vp;
+                                cached.last_guest_viewport = cmd.viewport;
+                            }
+                            Err(e) => {
+                                if let Some(bo) = blend_override {
+                                    self.scratch_blend_states = bo;
+                                }
+                                self.keep_draw_preamble(cached);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    if cmd.scissor != cached.last_guest_scissor {
+                        match map_draw_scissor(
+                            cmd.scissor,
+                            cmd.window_origin,
+                            cmd.surface_clip,
+                            cached.ctx.pixel_width,
+                            cached.ctx.height,
+                        ) {
+                            Ok(sc) => {
+                                cached.scissor = sc;
+                                cached.last_guest_scissor = cmd.scissor;
+                            }
+                            Err(e) => {
+                                if let Some(bo) = blend_override {
+                                    self.scratch_blend_states = bo;
+                                }
+                                self.keep_draw_preamble(cached);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    // The restart, cull/front-face, and polygon-offset bias follow the draw, not
+                    // the register state the preamble is keyed on.
                     let host_restart = env.host_list_restart;
-                    if topology != cached.last_topology
+                    let cull_bias_changed = cmd.cull_test_enable != cached.last_cull_test_enable
+                        || cmd.front_face != cached.last_front_face
+                        || cmd.cull_face != cached.last_cull_face
+                        || cmd.polygon_offset != cached.last_polygon_offset;
+                    if cull_bias_changed
+                        || topology != cached.last_topology
                         || resolve_draw_primitive_restart(cmd, host_restart)
                             != Ok(cached.base_rasterizer_state.primitive_restart_mode)
                     {
-                        let fp = resolve_fixed_point_size_bits(
-                            topology,
-                            cmd,
-                            &payload_arc.vs_tr.resources.output_attrs,
-                        );
+                        let fresh_base_rs = if cull_bias_changed {
+                            match map_draw_rasterizer_state(
+                                cmd.cull_test_enable,
+                                cmd.cull_face,
+                                cmd.front_face,
+                                cmd.window_origin,
+                                cmd.viewport.clip.clip_control,
+                            ) {
+                                Ok(rs) => rs,
+                                Err(e) => {
+                                    if let Some(bo) = blend_override {
+                                        self.scratch_blend_states = bo;
+                                    }
+                                    self.keep_draw_preamble(cached);
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            cached.base_rasterizer_state
+                        };
+                        let fp = if topology != cached.last_topology {
+                            resolve_fixed_point_size_bits(
+                                topology,
+                                cmd,
+                                &payload_arc.vs_tr.resources.output_attrs,
+                            )
+                        } else {
+                            cached.fixed_point_size_bits
+                        };
                         match resolve_draw_rasterizer_and_bias(
                             cmd,
                             topology,
-                            &cached.ctx.rasterizer_state,
+                            &fresh_base_rs,
                             fp,
                             cached.invert_point_coord_y,
                             cached.alpha_test,
@@ -1289,6 +1428,10 @@ impl super::data_stage::DataStage {
                                 cached.fixed_point_size_bits = fp;
                                 cached.base_rasterizer_state = rs;
                                 cached.depth_bias = db;
+                                cached.last_cull_test_enable = cmd.cull_test_enable;
+                                cached.last_front_face = cmd.front_face;
+                                cached.last_cull_face = cmd.cull_face;
+                                cached.last_polygon_offset = cmd.polygon_offset;
                             }
                             Err(e) => {
                                 if let Some(bo) = blend_override {
@@ -1413,6 +1556,7 @@ impl super::data_stage::DataStage {
                         cmd,
                         &cached.ctx,
                         cached.depth_state,
+                        cached.stencil_state,
                         &mut fetched_ssbos,
                         &[],
                         &mut geom,
@@ -1439,6 +1583,7 @@ impl super::data_stage::DataStage {
                     let viewport_c = cached.viewport;
                     let scissor_c = cached.scissor;
                     let depth_state_c = cached.depth_state;
+                    let stencil_state_c = cached.stencil_state;
                     let base_rs_c = cached.base_rasterizer_state;
                     let depth_bias_c = cached.depth_bias;
                     let ll_h_c = cached.lower_left_frag_coord_height_bits;
@@ -1453,6 +1598,7 @@ impl super::data_stage::DataStage {
                         viewport: viewport_c,
                         scissor: scissor_c,
                         depth_state: depth_state_c,
+                        stencil_state: stencil_state_c,
                         inputs: ResidentDrawInputs::Cached {
                             payload: payload_arc,
                             blend_override,
@@ -1472,6 +1618,9 @@ impl super::data_stage::DataStage {
                         cond_seq: 0,
                     });
                     return Ok(PreparedDrawOutcome::Resident);
+                }
+                if let Some(bo) = blend_override {
+                    self.scratch_blend_states = bo;
                 }
             }
             self.recycle_missed_preamble(cached);
@@ -2137,6 +2286,16 @@ impl super::data_stage::DataStage {
                     base_guest_blends: cmd.blend_states,
                     last_guest_blends: cmd.blend_states,
                     override_blends: Vec::new(),
+                    last_cull_test_enable: cmd.cull_test_enable,
+                    last_front_face: cmd.front_face,
+                    last_cull_face: cmd.cull_face,
+                    last_polygon_offset: cmd.polygon_offset,
+                    last_guest_viewport: cmd.viewport,
+                    last_guest_scissor: cmd.scissor,
+                    last_guest_depth_state: cmd.depth_state,
+                    last_guest_stencil_enable: cmd.stencil_enable,
+                    last_guest_stencil_state: cmd.stencil_state,
+                    stencil_state: ctx.stencil_state,
                     ctx: Arc::new(ctx),
                     viewport,
                     scissor,
@@ -2195,6 +2354,7 @@ impl super::data_stage::DataStage {
                     cmd,
                     &cached.ctx,
                     cached.depth_state,
+                    cached.stencil_state,
                     &mut fetched_ssbos,
                     &[],
                     &mut geom,
@@ -2218,6 +2378,7 @@ impl super::data_stage::DataStage {
                 let viewport_c = cached.viewport;
                 let scissor_c = cached.scissor;
                 let depth_state_c = cached.depth_state;
+                let stencil_state_c = cached.stencil_state;
                 let base_rs_c = cached.base_rasterizer_state;
                 let depth_bias_c = cached.depth_bias;
                 let ll_h_c = cached.lower_left_frag_coord_height_bits;
@@ -2232,6 +2393,7 @@ impl super::data_stage::DataStage {
                     viewport: viewport_c,
                     scissor: scissor_c,
                     depth_state: depth_state_c,
+                    stencil_state: stencil_state_c,
                     inputs: ResidentDrawInputs::Cached {
                         payload: payload_for_draw,
                         blend_override: None,
@@ -2319,6 +2481,7 @@ impl super::data_stage::DataStage {
                 cmd,
                 &ctx,
                 depth_state,
+                ctx.stencil_state,
                 &mut fetched_ssbos,
                 &xfb_targets,
                 &mut geom,
@@ -2342,6 +2505,7 @@ impl super::data_stage::DataStage {
                     || !vs_tr.resources.storage_images.is_empty()
                     || !fs_tr.resources.storage_images.is_empty(),
             );
+            let stencil_state = ctx.stencil_state;
             *out_resident = Some(PreparedResidentDraw {
                 cmd: img_cmd,
                 ctx: Arc::new(ctx),
@@ -2349,6 +2513,7 @@ impl super::data_stage::DataStage {
                 viewport,
                 scissor,
                 depth_state,
+                stencil_state,
                 inputs: ResidentDrawInputs::Owned {
                     blend_states,
                     vs: (vs_key, vs_tr, vs_bytecode, vs_digest),

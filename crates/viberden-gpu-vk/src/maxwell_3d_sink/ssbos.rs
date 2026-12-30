@@ -808,6 +808,66 @@ pub(super) fn locate_ssbo(
     })
 }
 
+/// Fast path of [`locate_ssbo`] reading 4-byte-aligned non-pointer-table root-table descriptors
+/// directly from `words` without materializing a 256-byte byte array on the stack.
+#[inline]
+fn locate_ssbo_from_root_words(
+    ssbo: &SsboBinding,
+    words: &[u32; NativeRootTables::WORDS_PER_TABLE],
+    known: Option<&mut KnownPointers>,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<LocatedSsbo, GpuExecError> {
+    const OOB: GpuExecError = GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob");
+    let (pointer_offset, entry) = split_table_entry(ssbo.cbuf_byte_offset);
+    let word_idx = usize::try_from(pointer_offset >> 2).map_err(|_| OOB)?;
+    let pointer = words
+        .get(word_idx..word_idx.saturating_add(2))
+        .map(|w| u64::from(w[0]) | (u64::from(w[1]) << 32));
+    let Some(pointer) = pointer else {
+        return if ssbo.array.is_some() {
+            Ok(LocatedSsbo::Null)
+        } else {
+            Err(OOB)
+        };
+    };
+    let address = if let Some(entry_offset) = entry {
+        let Some(entry_va) = pointer
+            .checked_add(u64::from(entry_offset))
+            .filter(|_| pointer != 0)
+        else {
+            return Ok(LocatedSsbo::Null);
+        };
+        bus.note_exec_op_tag("ssbo_ptr");
+        let read = read_pointer(entry_va, known, bus);
+        bus.note_exec_op_tag("");
+        match read {
+            Err(GpuExecError::UnmappedGpuVa { .. }) => 0,
+            read => read?,
+        }
+    } else {
+        pointer
+    };
+    if address == 0 {
+        return Ok(LocatedSsbo::Null);
+    }
+    let size = if ssbo.size_follows {
+        let sz_word = usize::try_from(ssbo.cbuf_byte_offset >> 2)
+            .ok()
+            .and_then(|w| w.checked_add(2));
+        sz_word
+            .and_then(|w| words.get(w..w.saturating_add(2)))
+            .map(|w| u64::from(w[0]) | (u64::from(w[1]) << 32))
+            .filter(|&sz| sz != 0 && u32::try_from(sz).is_ok())
+    } else {
+        None
+    };
+    Ok(LocatedSsbo::Guest(GuestBuffer {
+        address,
+        size,
+        reached: u64::from(ssbo.min_byte_range),
+    }))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "fetches per-stage SSBOs with optional root tables, RO content cache, dirty-surface guard, and perf atomics"
@@ -870,8 +930,7 @@ fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
     let align_u64 = u64::from(effective_align.max(16));
     let align_mask = align_u64.saturating_sub(1);
     let mut tables = TableMemories::default();
-    let mut cached_rt_bank: u32 = u32::MAX;
-    let mut cached_rt_bytes = [0u8; NativeRootTables::SIZE_BYTES];
+    let mut cached_rt_bytes: Option<(u32, [u8; NativeRootTables::SIZE_BYTES])> = None;
     let mut cached_cb_slot: Option<(u32, &[u8])> = None;
     if ssbo_epochs.is_none()
         && let Some(cache) = content_cache.as_deref_mut()
@@ -889,18 +948,28 @@ fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
         };
         let located = if NativeRootTables::is_bank(ssbo.cbuf_binding) {
             if let Some(words) = native_root_tables.and_then(|rt| rt.data(ssbo.cbuf_binding)) {
-                if cached_rt_bank != ssbo.cbuf_binding {
-                    for (dst, &w) in cached_rt_bytes
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(words.iter())
-                    {
-                        *dst = w.to_le_bytes();
-                    }
-                    cached_rt_bank = ssbo.cbuf_binding;
+                if PointerTable::unpack(ssbo.cbuf_byte_offset).is_none()
+                    && (ssbo.cbuf_byte_offset & 3) == 0
+                {
+                    locate_ssbo_from_root_words(ssbo, words, known.as_deref_mut(), &mut *bus)?
+                } else {
+                    let bytes = match cached_rt_bytes {
+                        Some((bank, ref bytes)) if bank == ssbo.cbuf_binding => bytes,
+                        _ => {
+                            let mut buf = [0u8; NativeRootTables::SIZE_BYTES];
+                            for (dst, &w) in buf.as_chunks_mut::<4>().0.iter_mut().zip(words.iter())
+                            {
+                                *dst = w.to_le_bytes();
+                            }
+                            cached_rt_bytes = Some((ssbo.cbuf_binding, buf));
+                            match cached_rt_bytes.as_ref() {
+                                Some((_, bytes)) => bytes,
+                                None => unreachable!(),
+                            }
+                        }
+                    };
+                    locate(bytes)?
                 }
-                locate(&cached_rt_bytes)?
             } else if let Some(cbuf_bytes) = cbufs
                 .iter()
                 .find(|(st, slot, _)| *st == stage && *slot == ssbo.cbuf_binding)

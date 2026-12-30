@@ -1,0 +1,364 @@
+VibeRden build=0e0e3b0a7613-dirty profile=release opt=unknown debug_assertions=false target=x86_64-pc-windows-msvc target_features="avx,avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,sse,sse2,sse3,sse4.1,sse4.2,ssse3,xsave" rustc="rustc 1.100.0 (0ef1bc386 2026-11-09)" rustflags="-C target-cpu=x86-64-v3" binary_confirmed=false benchmark_clean=false
+[Policy] effective: cpu_backend=dynarmic-fast(env) memory_layout=auto(default) gpu_threading=split(preset) gpu_front_back=on(preset) gpu_data_image=on(preset) list_indirect=on(preset) ungated_inline_writes=on(preset) video_decode=ahead(preset) read_trap=owner(default) shader_unknown_opcode=reject(default) async_pipeline_compile=off(default) temporal_upscaler=off(default) present_filter=scaleforce(env) frame_gen=off(default) telemetry_level=off(default) detached_surface=pause(default) depth_d24_early_z=early_z_preserved(default) gpu_residency=resident(preset) producer_cpu_write=overlay(preset) readback_eager=history(preset) fastmem_fault_site=keep(env) page_rewatch=learned(preset) cpu_accuracy=unsafe(env) cpu_threading=multicore(preset) cpu_cold_code=translate(env) feedback_barrier=general(preset) astc_decode=gpu(preset) storage_speed=host(default) vram_limit=off(default) constants_ahead=on(preset) guest_memory=ahead(default) image_alias=gpu(preset) image_to_buffer=forget(preset) gpu_pointer_read=known(preset) heap_texture_read=known(preset) linear_clear_fill=auto(default) guest_arch=a64 safe_downgrades=0 benchmark_compatible=true shader_policy_bits=0x740dfc078b23e4d7
+[Policy] mitigation: cpu_backend=dynarmic-fast: enables Vibeden dynarmic fast optimizations; verify against interp before trusting
+[Policy] mitigation: gpu_threading=split: runs GPU Front/Back/Render asynchronously across dedicated threads
+[Policy] mitigation: gpu_front_back=on: reads the commands of the game on one thread and runs them on another; needs gpu_threading=split
+[Policy] mitigation: gpu_data_image=on: prepares the data of draws on one thread and their images on another; needs gpu_front_back=on and gpu_residency=resident
+[Policy] mitigation: list_indirect=on: lets command lists that the GPU wrote reach draws and dispatches as indirect arguments, without waiting for the GPU; needs gpu_front_back=on
+[Policy] mitigation: ungated_inline_writes=on: lets inline GPU writes to pages that no cache watches and no producer holds go without the coherence gate; needs gpu_front_back=on
+[Policy] mitigation: video_decode=ahead: decodes the movies of a game on threads of their own, so that a picture reaches its image some time after the call that asked for it, as on the console
+[Policy] mitigation: gpu_residency=resident: keeps read-only textures and eligible GPU surfaces resident on device with write-epoch coherence
+[Policy] mitigation: producer_cpu_write=overlay: writes CPU stores on GPU-producer SSBO pages to guest RAM and replays exact overlay patches before GPU consumption
+[Policy] mitigation: readback_eager=history: schedules non-blocking early readbacks for GPU producer ranges previously read by the CPU
+[Policy] mitigation: fastmem_fault_site=keep: keeps faulting JIT memory sites on fastmem without recompiling to callbacks
+[Policy] mitigation: page_rewatch=learned: promotes repeatedly rewritten non-producer pages to Volatile to avoid per-frame protect faults
+[Policy] mitigation: cpu_accuracy=unsafe: additionally enables unsafe JIT optimizations (UnfuseFMA, 64-bit fastmem bounds, IgnoreGlobalMonitor) on dynarmic-fast
+[Policy] mitigation: cpu_threading=multicore: runs each virtual Switch CPU core on its own host thread with wall-clock CNTPCT and shared exclusive monitor
+[Policy] mitigation: feedback_barrier=general: keeps resident GPU surfaces in VK_IMAGE_LAYOUT_GENERAL and binds non-cropped bindless heap slots directly without per-draw FeedbackCopy
+[Policy] mitigation: astc_decode=gpu: uploads linear deswizzled ASTC blocks and transcodes ASTC to BC3 via Vulkan compute shaders instead of CPU threads
+[Policy] mitigation: image_alias=gpu: moves the bytes between images that share guest memory with compute shaders instead of through guest memory
+[Policy] mitigation: image_to_buffer=forget: a shader that uses as a buffer the memory of an image that another one took the place of sees the bytes from before it was drawn
+[Policy] mitigation: gpu_pointer_read=known: a draw uses the address of a buffer as it was read last from a table that the GPU wrote since; a change is seen some draws late
+[Policy] mitigation: heap_texture_read=known: a shader that takes from the bindless heap a texture whose memory the GPU wrote as a buffer sees the one from before, for up to 512 looks at the slot
+[Log] selection: basic
+[Log] flags: dirty=true benchmark_clean=false vk_validation=false
+[Log] pl_shared_font=builtin
+[Log] display: filter=scaleforce aa=none fsr_sharpness=88 vsync=immediate aspect=default_16x9 speed_limit=100 scale=1x
+user_config=["launcher:stdin"]
+[Log] locale: language=american_english region=usa timezone=Auto mode=docked
+[Log] controller=pro
+[Log] update_title_id=0x04007EF01F8AE000
+[Log] mods: mods_loaded=1 mods_disabled=0 romfs_files_overlaid=0 exefs_files_replaced=0 binary_patches_applied=59 cheats_loaded=1 cheat_files_unmatched=0
+[Log] present_path=win32-swapchain
+[Log] fastmem_page_table=off
+[Host] os="Windows 10.0.26300 (x86_64)" cpu="AMD Ryzen 7 5700X 8-Core Processor" cores=16 ram_total_mib=65450 ram_avail_mib=48635 process_priority=above_normal
+[Video] native_decoder=ffmpeg version=9.0.2 execution=ahead
+[Audio] backend=wasapi volume=0% muted=false device="LG TV SSCR2 (NVIDIA High Definition Audio)"
+[Host] gpu="NVIDIA GeForce RTX 5060 Ti" driver="610.88" api="1.4.341" vram_mib=16050
+[Host] exe="E:\GitRepos\VibeRden\.claude\worktrees\ocarina-60fps-optimization-4c33eb\target\release\viberden-cli.exe" target="E:\EmuRoms\ROMS\switch2\FW-update-131072.nup"
+[Log] clock: posix=1798643281 place=America/Araguaina (same offsets as the PC)
+[Stats][perf] window: frames=0 last_report_ms=0.0
+[Stats][perf] steps=- ticks=115510481 elapsed_ms=4009.398
+[Warn][gpu_exec][live] the guest reads zero from counters that are not implemented: maxwell3d_report_vertices_generated,maxwell3d_report_primitives_generated,maxwell3d_report_vertex_shader_invocations,maxwell3d_report_geometry_shader_invocations,maxwell3d_report_geometry_shader_primitives,maxwell3d_report_streaming_primitives_succeeded,maxwell3d_report_clipper,maxwell3d_report_vtg_primitives_out,maxwell3d_report_pixel_shader_invocations,maxwell3d_report_tessellation
+[Display] target_fps=60 swap_interval=1 refresh_hz=60
+[Stats][perf] first_frame_latency_ms=5303.333 frame=1
+[Stats][perf] window: frames=19 fps=7.66 median_ms=16.4 p99_ms=2074.3 max_ms=2074.3 low1_fps=0.48 over_2x_median=4 last_report_ms=0.1
+[Stats][perf] threads: front=0%/0.0ms back=1%/2.5ms image=12%/26.3ms worker=19%/40.3ms present=0%/0.0ms game=42%/88.8ms other=4%/7.4ms(viberden-prepare) held_back_by=none
+[Stats][perf] steps=- ticks=241004440 elapsed_ms=8025.214
+[Stats][perf] window: frames=73 fps=17.22 median_ms=16.9 p99_ms=1257.2 max_ms=1257.2 low1_fps=0.80 over_2x_median=13 last_report_ms=0.2
+[Stats][perf] threads: front=4%/2.4ms back=6%/3.2ms image=21%/11.3ms worker=20%/10.9ms present=0%/0.0ms game=35%/19.0ms other=4%/2.1ms(viberden-prepare) held_back_by=none
+[Stats][perf] steps=- ticks=366422690 elapsed_ms=12038.598
+[Stats][perf] window: frames=241 fps=59.99 median_ms=16.6 p99_ms=19.9 max_ms=27.3 low1_fps=41.82 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=33%/5.5ms back=26%/4.3ms image=19%/3.1ms worker=29%/4.8ms present=0%/0.1ms game=21%/3.6ms other=2%/0.3ms(main) held_back_by=none
+[Stats][perf] steps=- ticks=491504240 elapsed_ms=16041.200
+[Stats][perf] window: frames=239 fps=59.72 median_ms=16.6 p99_ms=19.7 max_ms=43.7 low1_fps=32.68 over_2x_median=1 last_report_ms=0.1
+[Stats][perf] threads: front=31%/5.2ms back=21%/3.5ms image=18%/3.0ms worker=32%/5.4ms present=0%/0.0ms game=22%/3.7ms other=2%/0.3ms(main) held_back_by=none
+[Stats][perf] steps=- ticks=616556531 elapsed_ms=20042.874
+[Stats][perf] window: frames=163 fps=43.37 median_ms=16.7 p99_ms=211.5 max_ms=374.3 low1_fps=3.41 over_2x_median=13 last_report_ms=0.1
+[Stats][perf] threads: front=15%/3.7ms back=13%/3.2ms image=10%/2.4ms worker=16%/3.9ms present=0%/0.0ms game=40%/9.9ms other=6%/1.4ms(viberden-prepare) held_back_by=none
+[Stats][perf] steps=- ticks=742590081 elapsed_ms=24075.947
+[Stats][perf] window: frames=40 fps=15.79 median_ms=17.3 p99_ms=778.7 max_ms=778.7 low1_fps=1.28 over_2x_median=6 last_report_ms=0.2
+[Stats][perf] threads: front=2%/1.6ms back=5%/5.1ms image=18%/18.0ms worker=20%/19.9ms present=0%/0.0ms game=47%/47.3ms other=1%/1.2ms(main) held_back_by=none
+[Stats][perf] steps=- ticks=868025703 elapsed_ms=28089.888
+[Stats][perf] window: frames=133 fps=23.02 median_ms=20.5 p99_ms=180.2 max_ms=1942.5 low1_fps=0.94 over_2x_median=23 last_report_ms=0.1
+[Stats][perf] threads: front=51%/15.3ms back=53%/16.1ms image=22%/6.7ms worker=80%/24.2ms present=0%/0.0ms game=47%/14.1ms other=1%/0.4ms(main) held_back_by=none
+[Stats][perf] steps=- ticks=993713612 elapsed_ms=32111.904
+[Stats][perf] window: frames=171 fps=42.71 median_ms=21.0 p99_ms=48.1 max_ms=56.6 low1_fps=19.09 over_2x_median=4 last_report_ms=0.1
+[Stats][perf] threads: front=86%/20.1ms back=82%/19.2ms image=44%/10.3ms worker=86%/20.2ms present=1%/0.2ms game=54%/12.7ms other=9%/2.1ms(viberden-vk-pcache) held_back_by=worker
+[Stats][perf] steps=- ticks=1119287381 elapsed_ms=36130.266
+[Stats][perf] window: frames=203 fps=50.34 median_ms=18.7 p99_ms=33.0 max_ms=47.2 low1_fps=25.30 over_2x_median=2 last_report_ms=0.1
+[Stats][perf] threads: front=87%/17.2ms back=91%/18.0ms image=48%/9.5ms worker=91%/18.0ms present=1%/0.2ms game=62%/12.2ms other=2%/0.4ms(main) held_back_by=worker
+[Stats][perf] steps=- ticks=1244884593 elapsed_ms=40149.384
+[Stats][perf] window: frames=218 fps=54.32 median_ms=18.0 p99_ms=23.2 max_ms=24.5 low1_fps=41.67 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=93%/17.1ms back=93%/17.2ms image=43%/7.9ms worker=92%/17.0ms present=0%/0.1ms game=64%/11.8ms other=2%/0.4ms(main) held_back_by=back
+[Stats][perf] steps=- ticks=1370438603 elapsed_ms=44167.099
+[Stats][perf] window: frames=207 fps=51.68 median_ms=18.4 p99_ms=32.2 max_ms=34.8 low1_fps=29.87 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=90%/17.4ms back=91%/17.7ms image=49%/9.4ms worker=92%/17.9ms present=1%/0.2ms game=61%/11.9ms other=2%/0.3ms(main) held_back_by=worker
+[Stats][perf] steps=- ticks=1495841775 elapsed_ms=48180.016
+[Stats][perf] window: frames=216 fps=53.77 median_ms=18.1 p99_ms=25.0 max_ms=27.3 low1_fps=38.63 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=90%/16.7ms back=91%/17.0ms image=50%/9.3ms worker=91%/17.0ms present=1%/0.2ms game=61%/11.4ms other=0%/0.1ms(main) held_back_by=worker
+[Stats][perf] steps=- ticks=1621331746 elapsed_ms=52195.685
+[Stats][perf] window: frames=218 fps=54.13 median_ms=18.0 p99_ms=24.6 max_ms=26.8 low1_fps=39.05 over_2x_median=0 last_report_ms=0.2
+[Stats][perf] threads: front=94%/17.3ms back=92%/17.0ms image=51%/9.3ms worker=91%/16.8ms present=1%/0.2ms game=61%/11.3ms other=1%/0.2ms(main) held_back_by=front
+[Stats][perf] steps=- ticks=1746814743 elapsed_ms=56211.137
+[Stats][perf] window: frames=212 fps=53.12 median_ms=18.4 p99_ms=25.3 max_ms=27.4 low1_fps=38.29 over_2x_median=0 last_report_ms=0.2
+[Stats][perf] threads: front=94%/17.7ms back=94%/17.8ms image=47%/8.9ms worker=92%/17.4ms present=2%/0.4ms game=59%/11.2ms other=2%/0.4ms(main) held_back_by=back
+[Stats][perf] steps=- ticks=1871905425 elapsed_ms=60214.045
+[Stats][perf] window: frames=214 fps=53.28 median_ms=18.0 p99_ms=26.0 max_ms=28.9 low1_fps=36.11 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=91%/17.0ms back=91%/17.1ms image=45%/8.4ms worker=90%/16.9ms present=0%/0.1ms game=58%/11.0ms other=1%/0.2ms(main) held_back_by=back
+[Stats][perf] steps=- ticks=1997561896 elapsed_ms=64235.050
+[Stats][perf] window: frames=220 fps=54.31 median_ms=18.0 p99_ms=24.4 max_ms=26.3 low1_fps=39.47 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=94%/17.2ms back=91%/16.7ms image=45%/8.2ms worker=91%/16.8ms present=0%/0.1ms game=65%/12.0ms other=2%/0.3ms(main) held_back_by=front
+[Stats][perf] steps=- ticks=2123710481 elapsed_ms=68271.809
+[Stats][perf] window: frames=210 fps=52.13 median_ms=18.4 p99_ms=27.0 max_ms=27.7 low1_fps=36.57 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=94%/18.1ms back=90%/17.2ms image=47%/9.0ms worker=89%/17.1ms present=1%/0.1ms game=58%/11.1ms other=1%/0.1ms(main) held_back_by=front
+[Stats][perf] steps=- ticks=2249543459 elapsed_ms=72298.459
+[Stats][perf] window: frames=218 fps=54.23 median_ms=18.0 p99_ms=26.1 max_ms=28.4 low1_fps=37.12 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=94%/17.4ms back=94%/17.3ms image=48%/8.8ms worker=92%/17.0ms present=0%/0.1ms game=66%/12.1ms other=1%/0.2ms(main) held_back_by=front
+[Stats][perf] steps=- ticks=2375228121 elapsed_ms=76320.372
+[Stats][perf] window: frames=216 fps=53.67 median_ms=18.3 p99_ms=23.8 max_ms=27.2 low1_fps=39.36 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=92%/17.2ms back=90%/16.8ms image=46%/8.6ms worker=91%/17.0ms present=1%/0.2ms game=63%/11.7ms other=3%/0.5ms(main) held_back_by=front
+[Stats][perf] steps=- ticks=2500957443 elapsed_ms=80343.713
+[Stats][perf] window: frames=216 fps=54.13 median_ms=17.9 p99_ms=25.2 max_ms=27.0 low1_fps=38.11 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=94%/17.5ms back=91%/16.8ms image=44%/8.1ms worker=92%/17.1ms present=1%/0.2ms game=62%/11.4ms other=1%/0.1ms(main) held_back_by=front
+[Stats][perf] steps=- ticks=2626003525 elapsed_ms=84345.183
+[Stats][perf] window: frames=214 fps=53.03 median_ms=18.2 p99_ms=25.8 max_ms=28.7 low1_fps=36.44 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=93%/17.5ms back=89%/16.7ms image=44%/8.3ms worker=90%/17.0ms present=0%/0.0ms game=60%/11.2ms other=1%/0.2ms(main) held_back_by=front
+[Stats][perf] steps=- ticks=2751753375 elapsed_ms=88369.179
+[Stats][perf] window: frames=209 fps=52.01 median_ms=18.3 p99_ms=30.7 max_ms=33.9 low1_fps=31.18 over_2x_median=0 last_report_ms=0.1
+[Stats][perf] threads: front=93%/17.9ms back=89%/17.2ms image=48%/9.3ms worker=95%/18.2ms present=0%/0.1ms game=62%/11.9ms other=5%/1.0ms(unnamed) held_back_by=worker
+[Stats][perf] steps=- ticks=2877600500 elapsed_ms=92396.281
+[Stop] reason=quit_requested steps=- svc_breaks=0 frames_queued=4151 frames_displayed=0
+[Stop] ipc_diag: copy_limit_rejects=0 b_trunc=0 c_trunc=0 max_b=87479464 max_storage_read=87479464 max_storage_write=0 stream_reads=4010 stream_read_bytes=1503948526 stream_writes=0 stream_write_bytes=0 partial_write_faults=0 video_resume_failures=0
+[Stop] hos_lock: q=0/0/0.0ms svc=3177879/667382/6011.3ms irq=19651/10042/205.8ms ent=6/0/0.0ms tmr=58886/15162/460.8ms oth=6/0/0.0ms q_safety=0 q_tick_sw=0 loans=9901 max_loan_ticks=555988
+[Stop] svc_top: total=3091944 0x1b(ArbitrateUnlock)=733234(23.7%) 0x1a(ArbitrateLock)=717428(23.2%) 0x34(WaitForAddress)=402547(13.0%) 0x35(SignalToAddress)=402537(13.0%) 0x1c(WaitProcessWideKeyAtomic)=382216(12.4%) 0x1d(SignalProcessWideKey)=164482(5.3%) 0x21(SendSyncRequest)=85940(2.8%) 0x0b(SleepThread)=82277(2.7%) 0x17(ResetSignal)=47439(1.5%) 0x18(WaitSynchronization)=32705(1.1%)
+[Stop] swapchain_present: frames_presented=4151 vram_presents=4151 fallback_presents=0 frames_dropped=0 out_of_date_recreates=0 suboptimal=0 zero_extent_skips=0 present_errors=0 mode_req=immediate mode_actual=immediate mode_fallback=false format=R8G8B8A8_UNORM images=3 extent=3432x1662
+[Guest] snapshot trigger=stop tick=2925085234 threads=33
+[Guest][thread] id=1 name="MainThread" state=Running prio=44 core=0
+[Guest][stack] <- P+0x1a548c <- P+0x16fe20 <- P+0x164824 <- X+0x197b9d4 <- X+0xa82a68 <- X+0x648d30 <- X+0x180b3c0 <- X+0x180ae90 <- X+0x657674 <- P+0x1351f8 <- P+0x8c
+[Guest][thread] id=2 name="SdkSystemThread" state=WaitingSync prio=28 core=5 waits=sync[event]
+[Guest][stack] <- P+0x1a5470 <- P+0x16ddd8 <- P+0x167d80 <- P+0x168134 <- P+0x1644f4 <- P+0x1698c4 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=3 name="Basic_Worker1" state=Running prio=44 core=1
+[Guest][stack] <- X+0xa8341c <- X+0xa83458 <- X+0x197f7c0 <- X+0x197ec30 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=4 name="Basic_Worker2" state=Running prio=44 core=2
+[Guest][stack] <- X+0x196cb70 <- X+0x196cb70 <- X+0xa83458 <- X+0x197f848 <- X+0x197ec30 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=5 name="Basic_Worker3" state=Running prio=44 core=3
+[Guest][stack] <- X+0x196d2b0 <- X+0x196cb70 <- X+0xa83458 <- X+0x197f848 <- X+0x197ec30 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=6 name="Basic_Worker4" state=Running prio=44 core=4
+[Guest][stack] <- X+0x196d2c0 <- X+0x196cb70 <- X+0xa83458 <- X+0x197f848 <- X+0x197ec30 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=7 name="SYS_Notification" state=WaitingSync prio=28 core=0 waits=sync[event]
+[Guest][stack] <- P+0x1a5470 <- P+0x16efb8 <- P+0x597788 <- X+0x1818264 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=8 name="FS_Load" state=WaitingCondVar prio=47 core=3 waits=condvar@0x551b1e24
+[Guest][stack] <- P+0x1a549c <- P+0x16f58c <- P+0x1611cc <- X+0x180938c <- X+0x634314 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=9 name="FS_Decode1" state=WaitingCondVar prio=47 core=1 waits=condvar@0x551b1e8c
+[Guest][stack] <- P+0x1a549c <- P+0x16f58c <- P+0x1611cc <- X+0x180938c <- X+0x634848 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=10 name="FS_Decode2" state=WaitingCondVar prio=47 core=2 waits=condvar@0x551b1e8c
+[Guest][stack] <- P+0x1a549c <- P+0x16f58c <- P+0x1611cc <- X+0x180938c <- X+0x634848 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=11 name="FS_Decode3" state=WaitingCondVar prio=47 core=4 waits=condvar@0x551b1e8c
+[Guest][stack] <- P+0x1a549c <- P+0x16f58c <- P+0x1611cc <- X+0x180938c <- X+0x634848 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=12 name="FS_DecodeExt" state=WaitingCondVar prio=48 core=3 waits=condvar@0x551b2050
+[Guest][stack] <- P+0x1a549c <- P+0x16f58c <- P+0x161460 <- X+0x6348e8 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=13 name="FS_PostProcAsync" state=WaitingCondVar prio=47 core=3 waits=condvar@0x551b1f54
+[Guest][stack] <- P+0x1a549c <- P+0x16f58c <- P+0x1611cc <- X+0x180938c <- X+0x634998 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=14 name="FS_BGGC" state=WaitingCondVar prio=47 core=1 waits=condvar@0x551b20dc until_tick=2929030853
+[Guest][stack] <- P+0x1a549c <- P+0x16f608 <- P+0x161e58 <- X+0x634ab8 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=15 name="cuda-EvtHandlr" state=WaitingSync prio=44 core=1 waits=sync[]
+[Guest][stack] <- P+0x1a5470 <- P+0x16ddd8 <- P+0x167d80 <- P+0x168134 <- P+0x1644f4 <- P+0x5f5ab0 <- L+0x12e144 <- L+0x1b6aac <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=16 name="GFX_Worker0" state=WaitingCondVar prio=44 core=0 waits=condvar@0x55227678
+[Guest][stack] <- P+0x1a566c <- P+0x161780 <- X+0x1982910 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=17 name="GFX_Worker1" state=WaitingCondVar prio=44 core=1 waits=condvar@0x552278e8
+[Guest][stack] <- P+0x1a566c <- P+0x161780 <- X+0x1982910 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=18 name="GFX_Worker2" state=WaitingCondVar prio=44 core=2 waits=condvar@0x55227b58
+[Guest][stack] <- P+0x1a566c <- P+0x161780 <- X+0x1982910 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=19 name="GFX_Worker3" state=WaitingCondVar prio=44 core=3 waits=condvar@0x55227dc8
+[Guest][stack] <- P+0x1a566c <- P+0x161780 <- X+0x1982910 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=20 name="GFX_Worker4" state=WaitingCondVar prio=44 core=4 waits=condvar@0x55228038
+[Guest][stack] <- P+0x1a566c <- P+0x161780 <- X+0x1982910 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=21 name="HID_VibrationNode" state=WaitingCondVar prio=29 core=5 waits=condvar@0x57d52464 until_tick=2925156276
+[Guest][stack] <- P+0x1a549c <- P+0x16f608 <- P+0x161e58 <- X+0x6181f8 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=22 name="SAVE_Worker" state=WaitingCondVar prio=59 core=3 waits=condvar@0x57d61588
+[Guest][stack] <- P+0x1a566c <- P+0x163acc <- X+0x1908164 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=23 name="nn::atk::detail::TaskThread" state=WaitingCondVar prio=28 core=5 waits=condvar@0xa202c90
+[Guest][stack] <- P+0x1a549c <- P+0x16f58c <- P+0x162a54 <- X+0x2a3038 <- X+0x2a3328 <- X+0x2b4b60 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=24 name="nn::atk::detail::driver::SoundThread" state=WaitingSync prio=28 core=4 waits=sync[event] until_tick=2928160613
+[Guest][stack] <- P+0x1a5470 <- P+0x16f114 <- X+0x2a28b4 <- X+0x2b4b60 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=25 name="SND_PlayerUpdate" state=WaitingCondVar prio=29 core=5 waits=condvar@0x1b2f56bf2c until_tick=2925151210
+[Guest][stack] <- P+0x1a549c <- P+0x16f608 <- P+0x161e58 <- X+0x17aa64 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=26 name="SND_PlayerTask" state=WaitingCondVar prio=30 core=5 waits=condvar@0x57e590f4
+[Guest][stack] <- P+0x1a566c <- P+0x16181c <- X+0x17ab98 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=27 name="SND_Load" state=WaitingCondVar prio=58 core=5 waits=condvar@0x1b593f5f2c until_tick=2925396806
+[Guest][stack] <- P+0x1a549c <- P+0x16f608 <- P+0x161e58 <- X+0x15a4b0 <- X+0x157278 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=28 name="SND_Update" state=WaitingCondVar prio=38 core=5 waits=condvar@0x1b355f9f2c until_tick=2925156646
+[Guest][stack] <- P+0x1a549c <- P+0x16f608 <- P+0x161e58 <- X+0x15735c <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=30 name="AS_Build" state=Sleeping prio=57 core=1 waits=sleep until_tick=2925101731
+[Guest][stack] <- P+0x1a53cc <- X+0x62df58 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=31 name="MOCull_Worker1" state=WaitingCondVar prio=45 core=2 waits=condvar@0x57d504c8
+[Guest][stack] <- P+0x1a566c <- P+0x161780 <- X+0x1971128 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=32 name="MOCull_Worker2" state=WaitingCondVar prio=45 core=4 waits=condvar@0x57d50a88
+[Guest][stack] <- P+0x1a566c <- P+0x161780 <- X+0x1971128 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=33 name="MOCull_Leader" state=WaitingCondVar prio=45 core=1 waits=condvar@0x585384d0
+[Guest][stack] <- P+0x1a549c <- P+0x16f58c <- P+0x162a54 <- X+0x1971730 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][thread] id=34 name="PX_Executor" state=WaitingCondVar prio=45 core=2 waits=condvar@0x5853b1e8
+[Guest][stack] <- P+0x1a566c <- P+0x161780 <- X+0x1978c70 <- X+0x1979bd8 <- P+0x1673d0 <- P+0x16eaf8
+[Guest][calls] nvdrv::INvDrvServices cmd=11 calls=29063 failures=0
+[Guest][calls] audren:u::IAudioRenderer cmd=4 calls=18185 failures=0
+[Guest][calls] am::ISyncpointSupervisor cmd=103 calls=9832 failures=8298 last=0xf201
+[Guest][calls] am::IVi2Session cmd=212 calls=5019 failures=0
+[Guest][calls] am::IVi2Session cmd=229 calls=4151 failures=0
+[Guest][calls] fsp-srv::IStorage cmd=0 calls=3993 failures=0
+[Guest][calls] fsp-srv::IStorage cmd=4 calls=3988 failures=0
+[Guest][calls] am::IVi2Session cmd=21 calls=3973 failures=0
+[Guest][calls] am::IGpuWorker cmd=211 calls=2950 failures=0
+[Guest][calls] am::IGpuWorker cmd=101 calls=2857 failures=0
+[Guest][calls] am::ISyncpointSupervisor cmd=201 calls=762 failures=0
+[Guest][calls] am::IGpuWorker cmd=212 calls=538 failures=0
+[Guest][failed] am::ISyncpointSupervisor cmd=103 calls=9832 failures=8298 last=0xf201
+[Guest][recent] am::IVi2Session cmd=21 result=0x0
+[Guest][recent] am::IVi2Session cmd=212 result=0x0
+[Guest][recent] am::ISyncpointSupervisor cmd=103 result=0xf201
+[Guest][recent] audren:u::IAudioRenderer cmd=4 result=0x0
+[Guest][recent] audren:u::IAudioRenderer cmd=4 result=0x0
+[Guest][recent] nvdrv::INvDrvServices cmd=11 result=0x0
+[Guest][recent] nvdrv::INvDrvServices cmd=11 result=0x0
+[Guest][recent] nvdrv::INvDrvServices cmd=11 result=0x0
+[Guest][recent] nvdrv::INvDrvServices cmd=11 result=0x0
+[Guest][recent] nvdrv::INvDrvServices cmd=11 result=0x0
+[Guest][recent] nvdrv::INvDrvServices cmd=11 result=0x0
+[Guest][recent] nvdrv::INvDrvServices cmd=11 result=0x0
+[Guest][recent] am::IVi2Session cmd=229 result=0x0
+[Guest][recent] am::ISyncpointSupervisor cmd=103 result=0xf201
+[Guest][recent] audren:u::IAudioRenderer cmd=4 result=0x0
+[Guest][recent] audren:u::IAudioRenderer cmd=4 result=0x0
+[Guest][nvdrv_err] op=open dev="/dev/nvhost-prof-gpu" fd=0 ioctl=0x0 in=20 out=0 res=0x2
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=104 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=88 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=56 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=88 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=12 ioctl=0xc018481b in=1568 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=1088 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=12 ioctl=0xc018481b in=544 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=104 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=88 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=56 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=88 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=12 ioctl=0xc018481b in=1568 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=1072 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=12 ioctl=0xc018481b in=544 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=104 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=88 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=56 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=88 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=12 ioctl=0xc018481b in=1568 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=1120 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=12 ioctl=0xc018481b in=544 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=104 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=88 out=24 res=0x0
+[Guest][nvdrv] op=ioctl2 dev="/dev/nvhost-gpu" fd=10 ioctl=0xc018481b in=56 out=24 res=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][svc_err] imm=0x17 result=0xfa01 (1-125) detail=0x0
+[Guest][recent_svc] imm=0x1b arg0=0x5508b100 arg1=0x0 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1a arg0=0x5508b100 arg1=0xc0014 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1b arg0=0x5508b100 arg1=0x0 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1b arg0=0x5508b100 arg1=0x0 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1b arg0=0x5508b100 arg1=0x0 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1a arg0=0x5508b100 arg1=0xc8015 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1a arg0=0x5508b100 arg1=0xc8015 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1a arg0=0x5508b100 arg1=0xc8015 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1b arg0=0x5508b100 arg1=0x0 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1a arg0=0x5508b100 arg1=0xb8013 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1c arg0=0x5508b114 arg1=0x5508b100 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1b arg0=0x5508b100 arg1=0x0 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1a arg0=0x5508b100 arg1=0xc0014 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1a arg0=0x5508b100 arg1=0xc0014 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1c arg0=0x5508b114 arg1=0x5508b100 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1c arg0=0x5508b114 arg1=0x5508b100 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1c arg0=0x5508b114 arg1=0x5508b100 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1d arg0=0x5508b114 arg1=0xffffffff result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1b arg0=0x5508b100 arg1=0x0 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1a arg0=0x5508b100 arg1=0xb8013 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1b arg0=0x5508b100 arg1=0x0 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1b arg0=0x5508b100 arg1=0x0 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1b arg0=0x5508b100 arg1=0x0 result=0x0 out=0x0
+[Guest][recent_svc] imm=0x1b arg0=0x5508b100 arg1=0x0 result=0x0 out=0x0
+[Stop] mem_diag: lands=841 land_waits=0 command_waits=854 command_waited_ms=180 remap_retries=0 kept_away=2 retries_exceeded=0 write_log_full=0 gate_poisoned=0 vm_failures=0 small_blocks_mib=364 inline_ungated=19235785 inline_gated=258 cpu_reads_open=2973696 cpu_reads_gated=11158 protections=106969 left_closed=340647 opened_by_reads=16069 land_failures=0
+[Stop] shader_cache: known=2452 loaded=409 added=24 broken=0 refused=0 pipelines_built=24 pipelines_reused=427 vram_mib=7354 vram_free_mib=7927 vram_refusals=0
+[Stop] vram_mib_by_holder: textures=4915 surfaces=849 buffers=352 copies=57 spare_images=227 unused_parts=133
+[Stop] constants_ahead: looked=59711634 kept=45981251 read=10481087 needs_unknown=2158 not_in_one_piece=3215907 gpu_has_newer=0 being_written=33389 order_unknown=0 taken=56462332 compared=1131686 refused_needs=2158 refused_mapping=0 refused_written=0 refused_gpu=0 wrong=0 shadow=(no:10448538 full:0 part:32549 ord:0 fb_pe:0 fb_ms:0 fb_oth:0)
+[Stop] producer_access_diag: read_lands=370 write_lands=471 overlay_hits=157103 overlay_fallbacks=471
+[Stop] code_ahead: known=0 translated_ahead=0 added=0
+[Stop] vi2_slot_diag: slots=2 max_queued=2 releases=4150 with_waiter=982 queued=(1:111 2:4039 3:0 4+:0) lag=(0:112 1:4038 2:0 3+:0) polls_empty=0
+[Audio] summary backend=wasapi submitted_frames=4372080 rendered_frames=4595040 peak=7864 underruns=17 overrun_drops=0 active_streams=1
+[Audio] audren_diag rev=16 updates=18185 frames=18217 v_start=295096 v_ran=294089 decoded=70286772 fmt=0xa pk_dec=24463 pk_vol=16490 pk_voices=13798 pk_final=7864 aux=40576 aux_pk=13798 dir=294089 split=0 dev_sinks=18217
+[Warn][gpu_exec] uncounted_reports=215852 counters=maxwell3d_report_vertices_generated,maxwell3d_report_primitives_generated,maxwell3d_report_vertex_shader_invocations,maxwell3d_report_geometry_shader_invocations,maxwell3d_report_geometry_shader_primitives,maxwell3d_report_streaming_primitives_succeeded,maxwell3d_report_clipper,maxwell3d_report_vtg_primitives_out,maxwell3d_report_pixel_shader_invocations,maxwell3d_report_tessellation
+[Stop] image_landings: count=1 gpu read of 0x90000 <- 120x68x16 layers=1 texel=4 block=[0, 4] src=cp_simg at=+0x0 <- 1280x720x1 layers=1 texel=4 block=[4, 0] src=hand_over at=-0x340000
+[Stop] image_landings: count=1 gpu read of 0x90000 <- 1792x1008x1 layers=1 texel=8 block=[4, 0] src=clear at=-0x580000
+[Stop] image_landings: count=1 gpu read of 0x90000 <- 2048x2048x1 layers=1 texel=4 depth block=[4, 0] src=zeta at=-0xa00000
+[Stop] image_landings: count=1 gpu read of 0xf0000 <- 2048x2048x1 layers=1 texel=4 depth block=[4, 0] src=zeta at=-0x2f0000
+[Stop] image_landings: count=1 gpu read of 0xf0000 <- 2560x1440x1 layers=1 texel=4 block=[4, 0] src=blit2d at=+0x68000
+[Stop] image_landings: count=1 target (only_from_memory) 1280x720x1 layers=1 texel=4 depth block=[4, 0] <- 1280x720x1 layers=1 texel=4 D32_SFLOAT_S8_UINT block=[4, 0] at=+0x2d4000 <- 3456x1x1 layers=1 texel=4 R32_UINT pitch=13824 at=+0x2ce800 <- 1408x1x1 layers=1 texel=4 R32_UINT pitch=5632 at=+0x2cb600 ...
+[Stop] image_landings: count=1 target (only_from_memory) 1280x720x1 layers=1 texel=4 depth block=[4, 0] <- 2048x2048x1 layers=1 texel=4 D32_SFLOAT_S8_UINT block=[4, 0] at=-0x30000
+[Stop] image_landings: count=1 target (only_from_memory) 1280x720x1 layers=1 texel=4 depth block=[4, 0] <- 2560x1440x1 layers=1 texel=4 B10G11R11_UFLOAT_PACK32 block=[4, 0] at=-0x538000
+[Stop] image_landings: count=1 target (only_from_memory) 2048x2048x1 layers=1 texel=4 depth block=[4, 0] <- 1280x720x1 layers=1 texel=4 R8G8B8A8_UNORM block=[4, 0] at=-0x390000 <- 1280x720x1 layers=1 texel=4 R8G8B8A8_UNORM block=[4, 0] at=+0x3f0000 <- 1280x720x1 layers=1 texel=4 D32_SFLOAT_S8_UINT block=[4, 0] at=+0x30000 ...
+[Stop] image_landings: count=1 target (only_from_memory) 2048x2048x1 layers=1 texel=4 depth block=[4, 0] <- 2048x2048x1 layers=1 texel=4 D32_SFLOAT_S8_UINT block=[4, 0] at=+0xa90000
+[Stop] image_landings: count=1 target (only_from_memory) 2048x2048x1 layers=1 texel=4 depth block=[4, 0] <- 2048x2048x1 layers=1 texel=4 D32_SFLOAT_S8_UINT block=[4, 0] at=-0x570000 <- 2048x2048x1 layers=1 texel=4 D32_SFLOAT_S8_UINT block=[4, 0] at=+0xa90000
+[Stop] image_landings: count=1 target (only_from_memory) 2048x2048x1 layers=1 texel=4 depth block=[4, 0] <- 640x360x1 layers=4 texel=4 R32_SFLOAT block=[4, 0] at=+0x2f0000 <- 640x360x1 layers=4 texel=4 R16G16_SFLOAT block=[4, 0] at=+0x6b0000 <- 640x360x1 layers=1 texel=4 R32_SFLOAT block=[4, 0] at=+0xb60000 ...
+[Stop] image_landings: count=1 target (only_from_memory) 640x360x1 layers=4 texel=4 block=[4, 0] <- 2048x2048x1 layers=1 texel=4 D32_SFLOAT_S8_UINT block=[4, 0] at=-0x2f0000
+[Stop] image_landings: count=1 target (only_from_memory) 640x360x1 layers=4 texel=4 block=[4, 0] <- 2560x1440x1 layers=1 texel=4 R32_SFLOAT block=[4, 0] at=+0x248000
+[Stop] image_landings: count=1 target (shape) 120x68x16 layers=1 texel=4 block=[0, 4] <- 1280x720x1 layers=1 texel=4 B10G11R11_UFLOAT_PACK32 block=[4, 0] at=-0x340000
+[Stop] image_landings: count=1 target (shape) 120x68x16 layers=1 texel=4 block=[0, 4] <- 1792x1008x1 layers=1 texel=8 R16G16B16A16_SFLOAT block=[4, 0] at=-0x580000
+[Stop] buffer_landings: count=60 ms=748 guest wait of 0x1000 written=0x1e0 reports
+[Stop] buffer_landings: count=236 ms=366 guest wait of 0x1000 written=0x400
+[Stop] buffer_landings: count=167 ms=122 guest of 0x1000 written=0x2040
+[Stop] buffer_landings: count=65 ms=115 guest wait of 0x1000 written=0x5a0
+[Stop] buffer_landings: count=16 ms=95 guest wait of 0x1000 written=0xc0
+[Stop] buffer_landings: count=54 ms=72 guest wait of 0x1000 written=0xfc0
+[Stop] buffer_landings: count=173 ms=69 guest wait of 0x1000 written=0x2040
+[Stop] buffer_landings: count=12 ms=59 guest of 0x1000 written=0x1e0 reports
+[Stop] buffer_landings: count=40 ms=52 guest wait of 0x1000 written=0x6240
+[Stop] buffer_landings: count=33 ms=51 guest wait of 0x1000 written=0x840
+[Stop] buffer_landings: count=38 ms=49 guest wait of 0x1000 written=0x900
+[Stop] buffer_landings: count=1 ms=45 gpu read of 0x1c00000 written=0xc73800
+[Stop] buffer_landings: count=28 ms=42 guest wait of 0x1000 written=0x40f0
+[Stop] buffer_landings: count=25 ms=32 guest wait of 0x1000 written=0x600
+[Stop] buffer_landings: count=15 ms=22 guest wait of 0x1000 written=0x5bd0
+[Stop] buffer_landings: count=4 ms=12 guest wait of 0x1000 written=0x780
+[Stop] image_hand_overs: count=460 in_place_trims=64
+[Stop] vk_submits_by_cause: total=35880 eager_phase=3456 eager_end=3973 idle_eager=1337 idle_ops=4 quiet_rep=777 ssbo_rb=139 zpass_sync=2 surf_rb=28 present=4148 batch_cap=21834 other=182
+[Stop] memo_diag: early_land=9369/12067 early_land_blk_ovl=0 cbuf=0/0 geom=0/0 draw_ssbo=0/0 tex_memo=hit:6950544 abs:8759 base:0 surf:15 ssbo:0 coh:0 slow_res:60 slow_coh:1892275 fast_res=5147/72 fast_stat=hit:56864 ep:3 ssbo:0 fp:0 dirty:0 resolve_tic=2302
+[Stop] zpass_diag: whole_reg=4605 exact_banned=0 exact_watched=0 narrowed=0 (wr=0 wat=0 prod=0) sub_whole=239850 sub_exact=0
+[Stop] cbuf_diag: slow_hit=2042886 unarm_eq=1259307 unarm_eq_b=4359290704 unarm_chg=2512863 arm_inval=7168 inv_why=(inl:0 ni:5829 mp:11) new=33344 dirty_ssbo=0 evict=0 arm_ok=9256 arm_decl=0 eq_cf=(0:120538 1:15553 2+:1123216 cs16:1038650 blk:1051021 blk_pg:1048581) cf2p_why=(z:60440 ss:17 c2:12553 sm:0 oth:0)
+[Stop] ssbo_miss_diag: total=62 no_cover=62 mapping=0 arm_fail=0 unarmed=0 set_aside=0
+[Stop] rest_copy_diag: staged=0 hit_done=0 hit_wait=0 hit_pend=0 miss=5 same_batch=0 diff_batch=5
+[Stop] compute_read8_diag: same=0 diff=0 ssbo_rb_early=(ready=0 inflight=0 absent=38(nosh:0 noask:1 unsub:37 span:0)) pa_4096x113=0x0 pa_draw_fd200=0x0
+[Stop] overlay_target_diag: 65883x(written=0x400,bnd=true) 60752x(written=0x1e0,bnd=true) 12436x(written=0xe0,bnd=true) 1667x(written=0x14ee0,bnd=true) 411x(written=0xf0,bnd=true) 287x(written=0x2b20,bnd=true) 280x(written=0x14df0,bnd=true) 242x(written=0x1fb0,bnd=true)
+[Stop] heap_diag: fast_o1=1080496 fast_owed=76 slow_static=5473 match_empty=0 match_work=3997 follow_page_val=2 ms=(st_ok:0.0 tic:0.0 tsc:0.0 wat:0.0 mat:0.0)
+[Stop] cp_ssbo_diag: probes=2912879 texels_ms=0.0 locate_ms=0.0 probe_ms=0.0 coalesce_ms=0.0 retries=2 overlap_clusters=19965
+[Stop] ssbo_probe_diag: fast_ro=9567036 fast_stamp=0 dirty_fast=3340 dirty_ref=2659/0.0ms ro_clean=35969(hot:28784 gmmu:0 oth:7185) hot_why=(surf:0 sub:28673(new:28436 same:237(max_hp:80) unchk:0) inl:0 ni:111) patch=12286/0.0ms hot_ms=0.0 host_upg=1 miss=62 ev=(lru:0 inv:0 join:3) no_stamps=0
+[Stop] ssbo_patch_diag: find=0.0ms lo=0.0ms fgt=0/0.0ms empty=11378 inc=908(arm:0.0ms rd:0.0ms) bulk=0/0.0ms prom=3527 dref=(empty:57307 arm:0.0ms rd:0.0ms) self=(ok:740356 hot:0 part:0 pre:1343) dref_why=(lo:0 part:129) noprom=(gt64:2649 ginv:0 rland:1131 s1:6264 cap:0 oth:0)
+[Stop] clear_diag: dirty=233403 opt=4081 sync=0 ms=(drop:0.0 sland:0.0 pland:0.0 mark:0.0 sync:0.0)
+[Stop] rt_miss_diag: rt=27 zeta=0 arm_empty=0 partial=(ok:0 fail:0 hit:0) clean_mirror_upd=0 fut_prod_pages_max=0
+[Stop] protect_diag: noaccess=16148 ro=26953 rw=34239 remap=29629
+[Stop] protect_sites(na/ro/rw): open_cpu=(0/379/3775) write_seg=(0/0/30236) write_inl=(0/0/228) arm_ro=(0/26574/0) mark_prod=(12324/0/0) mark_batch=(20/0/0) mark_rep=(3804/0/0)
+[Stop] arm_ro_sites(calls/pages): ssbo_new=(62/61559p) ssbo_dref=(363/2631p) ssbo_inc=(528/7542p) ssbo_cool=(1923/1923p) geom=(53392/107306p) tex=(7679/740233p) cbuf=(9840/11324p) heap=(3976/1017604p) draw=(1049/1823p) shader=(522/1359p) desc=(83/83p)
+[Stop] desc_diag: pers=(hit:11694727 miss:5366) reus=(hit:0 miss:7986) not_pers=(allow:7986 shape:0(texel:0 bufs:0 imgs:0) ubo:0(nd:0 rg:0 max_cb:0) ssbo:0 simg:0 ubocopy:0)
+[Stop] desc_pm_diag: rot=0 inv=(surf:14 fb:0 mc:0 tex:7988 gone:3) miss=(cold:103 tomb:0 ubo:11(rg:11) ssbo:2109(off:2062) img:698 multi:2445)
+[Stop] render_pass_diag: begins=584851 reuses=10351224 zeta_ro_kept=355037 zeta_ro_fb_break=0 zeta_up_break=3587 outside_break=11606
+[Stop] written_ssbo_diag: empty_early_calls=80259 empty_early_ms=0.00
+[Stop] rblit_2d: linear_ssbo_ok=0 reject_surf=0 reject_overlap=0 reject_probe=0 image_path=78338
+[Stats][perf] blits_2d_cpu_fallback=0 first_2d_cpu_fallback=none
+[Stats][perf] steps=- ticks=2925085234 elapsed_ms=95882.280
+ipc_diag: copy_limit_rejects=0 b_trunc=0 c_trunc=0 max_b=87479464 max_storage_read=87479464 max_storage_write=0 stream_reads=4010 stream_read_bytes=1503948526 stream_writes=0 stream_write_bytes=0 partial_write_faults=0 video_resume_failures=0
+swapchain_present: frames_presented=4151 vram_presents=4151 fallback_presents=0 frames_dropped=0 out_of_date_recreates=0 suboptimal=0 zero_extent_skips=0 present_errors=0 mode_req=immediate mode_actual=immediate mode_fallback=false format=R8G8B8A8_UNORM images=3 extent=3432x1662
+[Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0 benchmark_valid=false
+[Exit] status=quit_requested
+[Process] exit_code=0x00000000 cause=ok log_complete=true

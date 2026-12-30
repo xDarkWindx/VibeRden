@@ -25,11 +25,11 @@ use viberden_memory_model::WritePos;
 use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex, WorkSeq};
 
 use super::{
-    AcquireWaiters, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DmaClearOp, DmaCopyOp,
-    DmaOperandLayout, DmaRemapPayload, DrawStateGens, FailClosed3dSink, Fermi2dEngine,
+    AcquireWaiters, BackDrawBase, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DmaClearOp,
+    DmaCopyOp, DmaOperandLayout, DmaRemapPayload, DrawStateGens, FailClosed3dSink, Fermi2dEngine,
     Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, InlineCbufBatch,
     KeplerComputeSink, MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dCounter,
-    Maxwell3dDrawSink, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dReport, Maxwell3dReportValue,
+    Maxwell3dDrawSink, Maxwell3dEngine, Maxwell3dReport, Maxwell3dReportValue,
     Maxwell3dReportWrite, Maxwell3dZPassCounterOp, MaxwellComputeEngine, MaxwellFrontError,
     MaxwellI2mState, MaxwellOp, MaxwellOpKind, MmeEmittedMethod, MmeLimits, NativeQmdScheduler,
     NativeRootTables, Puller, PullerLimits, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,
@@ -37,7 +37,7 @@ use super::{
     back_op::Front3dOp,
     block_linear_footprint_bytes,
     engine_2d::sample_coord_fixed_2x,
-    engine_3d::{DEFAULT_MAX_INLINE_UPLOAD_BYTES, Undrawn},
+    engine_3d::{DEFAULT_MAX_INLINE_UPLOAD_BYTES, OnSampleGrid, Undrawn},
     engine_compute::{
         AMPERE_COMPUTE_REG_COUNT, ComputeNativeRegOverlay, ComputeOverlayScratch,
         MAX_COMPUTE_MACRO_PARAMS, QMD_BYTE_SIZE, QMD_WORDS, SharedFrontComputeState,
@@ -3350,10 +3350,10 @@ impl MaxwellFrontExecutor {
                         base.ahead = sink.take_recycled_constants_ahead();
                     }
                     let _ = sink.push_op(BackOp::DrawBase(base))?;
-                    if !self.maxwell_3d.has_recycled_draw_state()
-                        && let Some(recycled) = sink.take_recycled_draw_state()
+                    if !self.maxwell_3d.has_recycled_draw_base()
+                        && let Some(recycled) = sink.take_recycled_draw_base()
                     {
-                        self.maxwell_3d.push_recycled_draw_state(recycled);
+                        self.maxwell_3d.push_recycled_draw_base(recycled);
                     }
                 }
                 Front3dOp::DrawDelta(delta) => {
@@ -4596,9 +4596,9 @@ pub struct MaxwellBackExecutor {
     back_compute_state: Option<Arc<SharedFrontComputeState>>,
     #[expect(
         clippy::vec_box,
-        reason = "recycled untagged boxes keep allocated Vec capacities across channels"
+        reason = "recycled draw-base containers keep inner state/Vec/ahead allocations across channels"
     )]
-    free_draw_states: Vec<Box<Maxwell3dDrawState>>,
+    free_draw_bases: Vec<Box<BackDrawBase>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled delta containers keep allocated Vec capacities across channels"
@@ -4641,7 +4641,7 @@ impl MaxwellBackExecutor {
             queued_mode,
             list_slots: None,
             back_compute_state: None,
-            free_draw_states: Vec::new(),
+            free_draw_bases: Vec::new(),
             free_draw_deltas: Vec::new(),
             free_cbuf_batches: Vec::new(),
             free_constants_ahead: Vec::new(),
@@ -4773,9 +4773,9 @@ impl MaxwellBackExecutor {
         self.maxwell_compute.shared_qmd_scheduler()
     }
 
-    /// Pops an untagged recycled [`Maxwell3dDrawState`] allocation for return to `GPUFront`.
-    pub fn take_recycled_draw_state(&mut self) -> Option<Box<Maxwell3dDrawState>> {
-        self.free_draw_states.pop()
+    /// Pops a cleared recycled [`BackDrawBase`] allocation for return to `GPUFront`.
+    pub fn take_recycled_draw_base(&mut self) -> Option<Box<BackDrawBase>> {
+        self.free_draw_bases.pop()
     }
 
     /// Pops a cleared recycled [`BackDrawDelta`] allocation for return to `GPUFront`.
@@ -4801,13 +4801,13 @@ impl MaxwellBackExecutor {
     )]
     pub fn drain_recycled_into(
         &mut self,
-        draw_states: &mut Vec<Box<Maxwell3dDrawState>>,
+        draw_bases: &mut Vec<Box<BackDrawBase>>,
         draw_deltas: &mut Vec<Box<BackDrawDelta>>,
         cbuf_batches: &mut Vec<Box<InlineCbufBatch>>,
         constants_ahead: &mut Vec<Box<super::ConstantsAhead>>,
     ) {
-        if !self.free_draw_states.is_empty() {
-            draw_states.append(&mut self.free_draw_states);
+        if !self.free_draw_bases.is_empty() {
+            draw_bases.append(&mut self.free_draw_bases);
         }
         if !self.free_draw_deltas.is_empty() {
             draw_deltas.append(&mut self.free_draw_deltas);
@@ -4835,9 +4835,10 @@ impl MaxwellBackExecutor {
         self.render_condition = BackRenderCondition::Known(true);
     }
 
-    fn recycle_draw_state_box(&mut self, state: Box<Maxwell3dDrawState>) {
-        if self.free_draw_states.len() < 256 {
-            self.free_draw_states.push(state);
+    fn recycle_draw_base_box(&mut self, mut base: Box<BackDrawBase>) {
+        if self.free_draw_bases.len() < 256 {
+            base.clear_for_recycle();
+            self.free_draw_bases.push(base);
         }
     }
 
@@ -4855,6 +4856,7 @@ impl MaxwellBackExecutor {
         }
     }
 
+    #[allow(dead_code)]
     fn recycle_constants_ahead_box(&mut self, mut ahead: Box<super::ConstantsAhead>) {
         if self.free_constants_ahead.len() < 512 {
             ahead.found.clear();
@@ -5056,7 +5058,6 @@ impl MaxwellBackExecutor {
                     Ok(()) => {
                         // Base is already installed BEFORE calling `sink_3d.draw_with_state_epoch`
                         // so a failing draw followed by a DrawDelta still binds to the new base.
-                        self.recycle_draw_state_box(base.state);
                         if let Some(t) = t_dapp {
                             stats.back_dapp_ns = stats.back_dapp_ns.saturating_add(
                                 u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -5067,9 +5068,7 @@ impl MaxwellBackExecutor {
                         } else {
                             match self.render_condition {
                                 BackRenderCondition::Known(false) => {
-                                    if let Some(ahead) = base.ahead.take() {
-                                        self.recycle_constants_ahead_box(ahead);
-                                    }
+                                    self.recycle_draw_base_box(base);
                                     stats.draws_culled = stats.draws_culled.saturating_add(1);
                                     return Ok(());
                                 }
@@ -5079,34 +5078,26 @@ impl MaxwellBackExecutor {
                         };
                         let done = if let Some(ref cached) = self.cached_draw_snap {
                             sink_3d.offer_constants(&mut base.ahead);
-                            let res = sink_3d
+                            let state_epoch = base.state_epoch;
+                            sink_3d
                                 .select_zpass_counter(self.zpass_counter)
                                 .and_then(|()| {
                                     sink_3d.draw_with_state_epoch_and_cond(
                                         &cached.snap,
-                                        base.state_epoch,
+                                        state_epoch,
                                         draw_cond_seq,
                                         bus,
                                     )
-                                });
-                            if let Some(ahead) = base.ahead.take() {
-                                self.recycle_constants_ahead_box(ahead);
-                            }
-                            res
+                                })
                         } else {
-                            if let Some(ahead) = base.ahead.take() {
-                                self.recycle_constants_ahead_box(ahead);
-                            }
                             Ok(())
                         };
+                        self.recycle_draw_base_box(base);
                         count_or_skip(done, sink_3d, &mut stats.draws_3d)
                     }
                     Err(err) => {
                         self.cached_draw_snap = None;
-                        self.recycle_draw_state_box(base.state);
-                        if let Some(ahead) = base.ahead.take() {
-                            self.recycle_constants_ahead_box(ahead);
-                        }
+                        self.recycle_draw_base_box(base);
                         if let Some(t) = t_dapp {
                             stats.back_dapp_ns = stats.back_dapp_ns.saturating_add(
                                 u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -5195,6 +5186,57 @@ impl MaxwellBackExecutor {
                     snap.blend_state = delta.blend_states[0];
                     snap.blend_color_bits = delta.blend_color_bits;
                     cached.gens.blend_state_gen = delta.gens.blend_state_gen;
+                }
+                if delta.cull_bias_changed {
+                    snap.cull_test_enable = delta.cull_test_enable;
+                    snap.front_face = delta.front_face;
+                    snap.cull_face = delta.cull_face;
+                    snap.polygon_offset = delta.polygon_offset;
+                    cached.gens.cull_bias_gen = delta.gens.cull_bias_gen;
+                }
+                if delta.viewport_scissor_changed {
+                    let (across, down) = snap.msaa_mode.scale_xy();
+                    let across = f32::from(u8::try_from(across).unwrap_or(1));
+                    let down = f32::from(u8::try_from(down).unwrap_or(1));
+                    let raw_vp = super::Maxwell3dViewport {
+                        x: delta.viewport_x,
+                        width: delta.viewport_width,
+                        y: delta.viewport_y,
+                        height: delta.viewport_height,
+                        depth_near_bits: delta.viewport_depth_near_bits,
+                        depth_far_bits: delta.viewport_depth_far_bits,
+                        clip_control: snap.viewport.clip.clip_control,
+                    };
+                    snap.viewport = super::Maxwell3dViewportSnapshot {
+                        scale: [
+                            f32::from_bits(delta.viewport_scale_bits[0]) * across,
+                            f32::from_bits(delta.viewport_scale_bits[1]) * down,
+                            f32::from_bits(delta.viewport_scale_bits[2]),
+                        ],
+                        translate: [
+                            f32::from_bits(delta.viewport_translate_bits[0]) * across,
+                            f32::from_bits(delta.viewport_translate_bits[1]) * down,
+                            f32::from_bits(delta.viewport_translate_bits[2]),
+                        ],
+                        clip: raw_vp.on_sample_grid(snap.msaa_mode),
+                    };
+                    snap.scissor = delta.scissor.on_sample_grid(snap.msaa_mode);
+                    cached.gens.viewport_scissor_gen = delta.gens.viewport_scissor_gen;
+                }
+                if delta.depth_stencil_changed {
+                    snap.depth_state = if snap.zeta.is_some() {
+                        delta.depth_state
+                    } else {
+                        super::Maxwell3dDepthState {
+                            test_enable: false,
+                            write_enable: false,
+                            bounds_test_enable: false,
+                            ..delta.depth_state
+                        }
+                    };
+                    snap.stencil_enable = delta.stencil_state.enable && snap.zeta.is_some();
+                    snap.stencil_state = delta.stencil_state;
+                    cached.gens.depth_stencil_gen = delta.gens.depth_stencil_gen;
                 }
                 if !delta.const_buffer_updates.is_empty() {
                     for &(stage_u8, slot_u8, binding) in &delta.const_buffer_updates {
@@ -5760,8 +5802,8 @@ impl BackOpSink for DirectBackOpSink<'_, '_> {
     }
 
     #[inline]
-    fn take_recycled_draw_state(&mut self) -> Option<Box<Maxwell3dDrawState>> {
-        self.back.take_recycled_draw_state()
+    fn take_recycled_draw_base(&mut self) -> Option<Box<BackDrawBase>> {
+        self.back.take_recycled_draw_base()
     }
 
     #[inline]

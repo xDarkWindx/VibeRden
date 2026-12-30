@@ -118,6 +118,8 @@ pub(super) struct DataStage {
     pub(super) scratch_compute_cbuf_ids: Vec<u64>,
     pub(super) scratch_compute_resident_ubos: Vec<(u32, u64, u64, usize, u64)>,
     pub(super) scratch_compute_ssbo_acc: StageSsboAcc,
+    pub(super) scratch_compute_out_ssbos: Vec<(u32, super::ssbos::SsboBytes, bool)>,
+    pub(super) scratch_compute_out_owners: Vec<super::SsboRangeOwner>,
     pub(super) mesh_programs: MeshProgramCache,
     pub(super) scratch_cbuf_ids: Vec<u64>,
     pub(super) scratch_resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
@@ -492,6 +494,12 @@ impl DataStage {
             if let Some(v) = recycled.ssbo_writebacks.as_mut() {
                 v.clear();
             }
+            if let Some(v) = recycled.ssbo_out_ssbos.as_mut() {
+                v.clear();
+            }
+            if let Some(v) = recycled.ssbo_out_owners.as_mut() {
+                v.clear();
+            }
             if let Some(v) = recycled.rw_meta.as_mut() {
                 v.clear();
             }
@@ -547,6 +555,18 @@ impl DataStage {
             self.scratch_compute_ssbo_acc.writebacks = v;
         }
         self.scratch_compute_ssbo_acc.clear();
+        if self.scratch_compute_out_ssbos.capacity() == 0
+            && let Some(mut v) = recycled.ssbo_out_ssbos.take()
+        {
+            v.clear();
+            self.scratch_compute_out_ssbos = v;
+        }
+        if self.scratch_compute_out_owners.capacity() == 0
+            && let Some(mut v) = recycled.ssbo_out_owners.take()
+        {
+            v.clear();
+            self.scratch_compute_out_owners = v;
+        }
         if self.scratch_compute_rw_meta.capacity() == 0
             && let Some(mut v) = recycled.rw_meta.take()
         {
@@ -667,6 +687,7 @@ impl DataStage {
         cmd: &Maxwell3dDrawSnapshot,
         ctx: &ValidatedDrawContext,
         depth_state: DepthState,
+        stencil_state: crate::StencilState,
         fetched_ssbos: &mut FetchedDrawSsbos,
         xfb_targets: &[CaptureTarget],
         geom: &mut PreparedDrawGeometry,
@@ -686,7 +707,7 @@ impl DataStage {
                 let need_ds = depth_state.test_enable
                     || depth_state.write_enable
                     || depth_state.bounds_test_enable
-                    || ctx.stencil_state.enable;
+                    || stencil_state.enable;
                 let non_ssbo_ranges = &mut self.scratch_non_ssbo_ranges;
                 non_ssbo_ranges.clear();
                 non_ssbo_ranges.extend(ctx.rts.iter().flatten().map(|rt| rt.range));
@@ -901,7 +922,9 @@ impl DataStage {
 
         // Fetch SSBOs via the 3D sink's unified SsboContentCache (caching both RO and RW SSBOs).
         let t_ssbo = timers_enabled.then(Instant::now);
-        let ssbo_acc = std::mem::take(&mut self.scratch_compute_ssbo_acc);
+        let mut ssbo_acc = std::mem::take(&mut self.scratch_compute_ssbo_acc);
+        let out_ssbos = std::mem::take(&mut self.scratch_compute_out_ssbos);
+        let out_owners = std::mem::take(&mut self.scratch_compute_out_owners);
         let mut resident_rw_meta = std::mem::take(&mut self.scratch_compute_rw_meta);
         let limits = *compute_sink.compute_limits();
         let texels = buffer_images(&tr.resources.storage_images, &cbufs, snapshot, &limits, bus);
@@ -926,7 +949,14 @@ impl DataStage {
             perf: &self.perf,
             last_err: compute_sink.last_vk_error_mut(),
         };
-        let mut resolved = dispatch.resolve(&mut lookup, bus, ssbo_acc, &mut resident_rw_meta);
+        let mut resolved = dispatch.resolve(
+            &mut lookup,
+            bus,
+            &mut ssbo_acc,
+            out_ssbos,
+            out_owners,
+            &mut resident_rw_meta,
+        );
         let mut in_buffers = match &resolved {
             Ok((fetched, _)) => kept_bindings(&texels, dispatch.texel_align, fetched),
             Err(_) if texels.is_empty() => Some(Vec::new()),
@@ -934,9 +964,17 @@ impl DataStage {
         };
         if in_buffers.is_none() {
             dispatch.texels = &[];
-            let acc = StageSsboAcc::default();
-            resolved = dispatch.resolve(&mut lookup, bus, acc, &mut resident_rw_meta);
+            resolved = dispatch.resolve(
+                &mut lookup,
+                bus,
+                &mut ssbo_acc,
+                Vec::new(),
+                Vec::new(),
+                &mut resident_rw_meta,
+            );
         }
+        ssbo_acc.clear();
+        self.scratch_compute_ssbo_acc = ssbo_acc;
         let in_buffers = in_buffers.take().unwrap_or_default();
         let (fetched_ssbos, probed_bytes) = match resolved {
             Ok(v) => v,

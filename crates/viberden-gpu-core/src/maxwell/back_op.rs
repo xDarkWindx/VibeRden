@@ -16,10 +16,10 @@ use super::list_indirect::{ComputeListPatches, ListDrawWords, ListEntryProbe};
 use super::{
     ConstantsAhead, DmaClearOp, DmaCopyOp, DmaQueryReport, EngineMethodDispatch, GpuExecError,
     I2mUploadOp, Maxwell3dBlendState, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding,
-    Maxwell3dCounter, Maxwell3dDrawState, Maxwell3dReport, Maxwell3dVertexStream,
+    Maxwell3dCounter, Maxwell3dDepthState, Maxwell3dDrawState, Maxwell3dPolygonOffsetState,
+    Maxwell3dReport, Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dVertexStream,
     Maxwell3dZPassCounterOp, MaxwellComputeEngine, NUM_RENDER_TARGETS, NativeRootTables,
-    RenderTest, SemaphoreAcquireOp,
-    TuringMmeProgramSnapshot,
+    RenderTest, SemaphoreAcquireOp, TuringMmeProgramSnapshot,
 };
 
 /// Monotonic draw-state generation tuple captured by `GPUFront` for a 3D draw.
@@ -33,6 +33,12 @@ pub struct DrawStateGens {
     pub vertex_stream_range_gen: u64,
     /// Blend and color write-mask register generation.
     pub blend_state_gen: u64,
+    /// Cull/front-face/polygon-offset register generation.
+    pub cull_bias_gen: u64,
+    /// Viewport 0 / scissor 0 register generation.
+    pub viewport_scissor_gen: u64,
+    /// Depth/stencil state register generation.
+    pub depth_stencil_gen: u64,
     /// Whether Ampere 3D (`0xC797`) mode was active for this draw.
     pub ampere_mode: bool,
 }
@@ -65,7 +71,7 @@ pub enum BackDrawKind {
 ///
 /// `state` is popped from an untagged free pool on `GPUFront` and returned to the untagged free
 /// pool by `GPUBack` after swapping reusable allocations out of the previous cached snapshot.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BackDrawBase {
     /// Generation tuple at draw capture time.
     pub gens: DrawStateGens,
@@ -79,6 +85,17 @@ pub struct BackDrawBase {
     pub state: Box<Maxwell3dDrawState>,
     /// Constants of the draw that the front looked up.
     pub ahead: Option<Box<ConstantsAhead>>,
+}
+
+impl BackDrawBase {
+    /// Clears dynamic per-draw lookup state while keeping outer/inner heap allocations for reuse.
+    pub fn clear_for_recycle(&mut self) {
+        if let Some(ahead) = &mut self.ahead
+            && !ahead.found.is_empty()
+        {
+            ahead.found.clear();
+        }
+    }
 }
 
 /// Sparse bank-level Ampere `NativeRootTables` update for [`BackDrawDelta`].
@@ -131,6 +148,42 @@ pub struct BackDrawDelta {
     pub blend_color_bits: [u32; 4],
     /// Updated `COLOR_MASK_COMMON` flag when `blend_changed` is `true`.
     pub color_mask_common: bool,
+    /// When `true`, cull/front-face/polygon-offset fields carry updated state for `gens.cull_bias_gen`.
+    pub cull_bias_changed: bool,
+    /// Updated `GL_CULL_TEST_ENABLED` when `cull_bias_changed` is `true`.
+    pub cull_test_enable: bool,
+    /// Updated `GL_FRONT_FACE` when `cull_bias_changed` is `true`.
+    pub front_face: u32,
+    /// Updated `GL_CULL_FACE` when `cull_bias_changed` is `true`.
+    pub cull_face: u32,
+    /// Updated polygon offset / depth bias state when `cull_bias_changed` is `true`.
+    pub polygon_offset: Maxwell3dPolygonOffsetState,
+    /// When `true`, viewport 0 and scissor 0 fields carry updated state for `gens.viewport_scissor_gen`.
+    pub viewport_scissor_changed: bool,
+    /// Updated raw viewport 0 `x` when `viewport_scissor_changed` is `true`.
+    pub viewport_x: u16,
+    /// Updated raw viewport 0 `width` when `viewport_scissor_changed` is `true`.
+    pub viewport_width: u16,
+    /// Updated raw viewport 0 `y` when `viewport_scissor_changed` is `true`.
+    pub viewport_y: u16,
+    /// Updated raw viewport 0 `height` when `viewport_scissor_changed` is `true`.
+    pub viewport_height: u16,
+    /// Updated raw viewport 0 `depth_near` bits when `viewport_scissor_changed` is `true`.
+    pub viewport_depth_near_bits: u32,
+    /// Updated raw viewport 0 `depth_far` bits when `viewport_scissor_changed` is `true`.
+    pub viewport_depth_far_bits: u32,
+    /// Updated raw viewport 0 transform scale bits when `viewport_scissor_changed` is `true`.
+    pub viewport_scale_bits: [u32; 3],
+    /// Updated raw viewport 0 transform translate bits when `viewport_scissor_changed` is `true`.
+    pub viewport_translate_bits: [u32; 3],
+    /// Updated raw scissor 0 when `viewport_scissor_changed` is `true`.
+    pub scissor: Maxwell3dScissor,
+    /// When `true`, depth and stencil fields carry updated state for `gens.depth_stencil_gen`.
+    pub depth_stencil_changed: bool,
+    /// Updated raw depth state when `depth_stencil_changed` is `true`.
+    pub depth_state: Maxwell3dDepthState,
+    /// Updated raw stencil state when `depth_stencil_changed` is `true`.
+    pub stencil_state: Maxwell3dStencilState,
     /// Sparse changed constant-buffer bindings `(stage, slot, binding)` when `const_buffers_gen` changed.
     pub const_buffer_updates: Vec<(u8, u8, Option<Maxwell3dConstBufferBinding>)>,
     /// Sparse changed Ampere root-table banks when `ampere_mode` is active.
@@ -149,6 +202,9 @@ impl BackDrawDelta {
                 const_buffers_gen: 0,
                 vertex_stream_range_gen: 0,
                 blend_state_gen: 0,
+                cull_bias_gen: 0,
+                viewport_scissor_gen: 0,
+                depth_stencil_gen: 0,
                 ampere_mode: false,
             },
             state_epoch: 0,
@@ -168,6 +224,24 @@ impl BackDrawDelta {
             blend_states: [Maxwell3dBlendState::default(); NUM_RENDER_TARGETS],
             blend_color_bits: [0; 4],
             color_mask_common: false,
+            cull_bias_changed: false,
+            cull_test_enable: false,
+            front_face: 0,
+            cull_face: 0,
+            polygon_offset: Maxwell3dPolygonOffsetState::default(),
+            viewport_scissor_changed: false,
+            viewport_x: 0,
+            viewport_width: 0,
+            viewport_y: 0,
+            viewport_height: 0,
+            viewport_depth_near_bits: 0,
+            viewport_depth_far_bits: 0,
+            viewport_scale_bits: [0; 3],
+            viewport_translate_bits: [0; 3],
+            scissor: Maxwell3dScissor::default(),
+            depth_stencil_changed: false,
+            depth_state: Maxwell3dDepthState::default(),
+            stencil_state: Maxwell3dStencilState::default(),
             const_buffer_updates: Vec::new(),
             root_table_updates: Vec::new(),
             ahead: None,
@@ -179,6 +253,9 @@ impl BackDrawDelta {
         self.vertex_streams_changed = false;
         self.vertex_streams.clear();
         self.blend_changed = false;
+        self.cull_bias_changed = false;
+        self.viewport_scissor_changed = false;
+        self.depth_stencil_changed = false;
         self.const_buffer_updates.clear();
         self.root_table_updates.clear();
         if let Some(ahead) = &mut self.ahead
@@ -573,8 +650,9 @@ pub trait BackOpSink {
     /// Returns the sequence number of the most recently pushed [`BackOp`] (`0` if none yet).
     fn current_seq(&self) -> u64;
 
-    /// Returns an untagged recycled [`Maxwell3dDrawState`] box if available for [`BackOp::DrawBase`].
-    fn take_recycled_draw_state(&mut self) -> Option<Box<Maxwell3dDrawState>> {
+    /// Returns a recycled [`BackDrawBase`] box (carrying its reusable state and ahead containers)
+    /// if available for [`BackOp::DrawBase`].
+    fn take_recycled_draw_base(&mut self) -> Option<Box<BackDrawBase>> {
         None
     }
 

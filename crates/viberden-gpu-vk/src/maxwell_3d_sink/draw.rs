@@ -783,6 +783,7 @@ impl ImageStage {
         viewport: Maxwell3dViewport,
         scissor: Maxwell3dScissor,
         depth_state: DepthState,
+        stencil_state: crate::StencilState,
         inputs: ResidentDrawInputs,
         lower_left_frag_coord_height_bits: Option<u32>,
         fixed_point_size_bits: Option<u32>,
@@ -814,6 +815,7 @@ impl ImageStage {
                 viewport,
                 scissor,
                 depth_state,
+                stencil_state,
                 inputs,
                 lower_left_frag_coord_height_bits,
                 fixed_point_size_bits,
@@ -861,6 +863,7 @@ impl ImageStage {
         viewport: Maxwell3dViewport,
         scissor: Maxwell3dScissor,
         depth_state: DepthState,
+        stencil_state: crate::StencilState,
         inputs: ResidentDrawInputs,
         _lower_left_frag_coord_height_bits: Option<u32>,
         _fixed_point_size_bits: Option<u32>,
@@ -932,7 +935,7 @@ impl ImageStage {
         let drawn_layers = DrawnLayers::of(vs_tr_ref, opt_stages_ref);
         let need_depth =
             depth_state.test_enable || depth_state.write_enable || depth_state.bounds_test_enable;
-        let need_ds = need_depth || ctx.stencil_state.enable;
+        let need_ds = need_depth || stencil_state.enable;
         let depth_format = if need_ds {
             let z = cmd
                 .zeta
@@ -954,9 +957,9 @@ impl ImageStage {
         let is_verify_mode = self.config.residency_mode == GpuResidencyMode::Verify;
         let zeta_writes = need_ds
             && (depth_state.write_enable
-                || (ctx.stencil_state.enable
-                    && ((ctx.stencil_state.front.write_mask & 0xFF) != 0
-                        || (ctx.stencil_state.back.write_mask & 0xFF) != 0)));
+                || (stencil_state.enable
+                    && ((stencil_state.front.write_mask & 0xFF) != 0
+                        || (stencil_state.back.write_mask & 0xFF) != 0)));
         let bus_ep = bus.bus_epoch_snapshot(true);
         let (cur_gmmu_for_memo, cur_host_for_memo) = (bus_ep.gmmu_eff, bus_ep.host_eff);
         let mapping_counts = MappingCounts::from_epoch_snapshot(bus_ep);
@@ -4240,7 +4243,7 @@ impl ImageStage {
                     initial_depth_d32: verify_pre_depth,
                     initial_stencil_u8: verify_pre_stencil,
                     readback_depth: resident_zeta.is_some() && depth_state.write_enable,
-                    readback_stencil: resident_zeta.is_some() && ctx.stencil_state.enable,
+                    readback_stencil: resident_zeta.is_some() && stencil_state.enable,
                     readback_rt_bufs: (0..usize::from(target.format_len))
                         .map(|_| Vec::new())
                         .collect(),
@@ -4264,7 +4267,7 @@ impl ImageStage {
                     viewport,
                     scissor,
                     depth_state,
-                    stencil_state: ctx.stencil_state,
+                    stencil_state,
                     blend_states: v_blends.clone(),
                     blend_constants: cmd.blend_color_bits.map(f32::from_bits),
                     depth_bias,
@@ -4476,7 +4479,7 @@ impl ImageStage {
             req.viewport = viewport;
             req.scissor = scissor;
             req.depth_state = depth_state;
-            req.stencil_state = ctx.stencil_state;
+            req.stencil_state = stencil_state;
             req.blend_constants = cmd.blend_color_bits.map(f32::from_bits);
             req.depth_bias = depth_bias;
             req.rasterizer_state = rasterizer_state;
@@ -4609,7 +4612,7 @@ impl ImageStage {
                 viewport,
                 scissor,
                 depth_state,
-                stencil_state: ctx.stencil_state,
+                stencil_state,
                 blend_states,
                 blend_constants: cmd.blend_color_bits.map(f32::from_bits),
                 depth_bias,

@@ -2076,7 +2076,7 @@ const fn pack_pipe_misc(
     emulated_d24: bool,
     depth_format: Option<MaxwellDepthFormat>,
     norm_depth: DepthState,
-    stencil_enable: bool,
+    norm_stencil: StencilState,
     rasterizer_state: &RasterizerState,
     eff_poly: PolygonMode,
     has_alpha_test: bool,
@@ -2103,11 +2103,21 @@ const fn pack_pipe_misc(
     let poly: u64 = eff_poly as u64;
     let dbias: u64 = rasterizer_state.depth_bias_mode as u64;
     let prestart: u64 = rasterizer_state.primitive_restart_mode as u64;
+    let st_bits: u64 = if norm_stencil.enable {
+        (norm_stencil.front.compare_op as u64)
+            | ((norm_stencil.front.pass_op as u64) << 3)
+            | ((norm_stencil.front.fail_op as u64) << 6)
+            | ((norm_stencil.front.depth_fail_op as u64) << 9)
+            | ((norm_stencil.back.compare_op as u64) << 12)
+            | ((norm_stencil.back.pass_op as u64) << 15)
+    } else {
+        0
+    };
     let flags: u64 = (emulated_d24 as u64)
         | ((norm_depth.test_enable as u64) << 1)
         | ((norm_depth.write_enable as u64) << 2)
         | ((norm_depth.bounds_test_enable as u64) << 3)
-        | ((stencil_enable as u64) << 4)
+        | ((norm_stencil.enable as u64) << 4)
         | ((has_alpha_test as u64) << 5)
         | ((rasterizer_state.depth_clamp_enable as u64) << 6)
         | ((rasterizer_state.rasterizer_discard_enable as u64) << 7)
@@ -2123,6 +2133,7 @@ const fn pack_pipe_misc(
         | (dbias << 26)
         | (prestart << 27)
         | (flags << 32)
+        | (st_bits << 42)
 }
 
 #[inline(always)]
@@ -2269,7 +2280,7 @@ impl Maxwell3dVkSession {
                 emulated_d24,
                 depth_format,
                 norm_depth,
-                norm_stencil.enable,
+                norm_stencil,
                 rasterizer_state,
                 eff_poly,
                 eff_alpha.is_some(),

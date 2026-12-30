@@ -2576,7 +2576,7 @@ impl Default for CliBusScratch {
 #[derive(Default)]
 struct SharedBackRecycle {
     op_batches: Vec<Vec<BackOp>>,
-    draw_states: Vec<Box<Maxwell3dDrawState>>,
+    draw_bases: Vec<Box<viberden_gpu_core::maxwell::BackDrawBase>>,
     draw_deltas: Vec<Box<BackDrawDelta>>,
     cbuf_batches: Vec<Box<InlineCbufBatch>>,
     constants_ahead: Vec<Box<viberden_gpu_core::maxwell::ConstantsAhead>>,
@@ -2584,20 +2584,20 @@ struct SharedBackRecycle {
 
 impl SharedBackRecycle {
     const MAX_OP_BATCHES: usize = 256;
-    const MAX_DRAW_STATES: usize = 512;
+    const MAX_DRAW_BASES: usize = 512;
     const MAX_DRAW_DELTAS: usize = 1024;
     const MAX_CBUF_BATCHES: usize = 1024;
     const MAX_CONSTANTS_AHEAD: usize = 512;
 
     fn drain_from_executor(&mut self, back_exec: &mut MaxwellBackExecutor) {
         back_exec.drain_recycled_into(
-            &mut self.draw_states,
+            &mut self.draw_bases,
             &mut self.draw_deltas,
             &mut self.cbuf_batches,
             &mut self.constants_ahead,
         );
-        if self.draw_states.len() > Self::MAX_DRAW_STATES {
-            self.draw_states.truncate(Self::MAX_DRAW_STATES);
+        if self.draw_bases.len() > Self::MAX_DRAW_BASES {
+            self.draw_bases.truncate(Self::MAX_DRAW_BASES);
         }
         if self.draw_deltas.len() > Self::MAX_DRAW_DELTAS {
             self.draw_deltas.truncate(Self::MAX_DRAW_DELTAS);
@@ -9146,7 +9146,7 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
             let g = &mut *guard;
             pools.extend_from_shared(
                 &mut g.op_batches,
-                &mut g.draw_states,
+                &mut g.draw_bases,
                 &mut g.draw_deltas,
                 &mut g.cbuf_batches,
                 &mut g.constants_ahead,

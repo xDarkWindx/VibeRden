@@ -598,6 +598,9 @@ impl DeviceMemory {
         let Ok(data_len) = u32::try_from(changed.len()) else {
             return Err(HostMemoryError::PhysicalRangeOverflow { paddr, len });
         };
+        if out_data.capacity() == 0 {
+            out_data.reserve(changed.len().max(4096));
+        }
         out_data.extend_from_slice(changed);
         Ok(Some((diff_at.saturating_add(first_rel), data_off, data_len)))
     }

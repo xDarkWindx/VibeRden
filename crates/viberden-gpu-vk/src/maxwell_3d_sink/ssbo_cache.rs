@@ -2445,6 +2445,9 @@ impl SsboContentCache {
                                     data_off,
                                     data_len,
                                 } => {
+                                    if packed_spans.capacity() == 0 {
+                                        packed_spans.reserve(16);
+                                    }
                                     let abs_off = va_off.saturating_add(rel_off);
                                     packed_spans.push((abs_off as u64, data_off, data_len));
                                     post_results.push((idx, is_asked_page, 1));
@@ -2585,6 +2588,9 @@ impl SsboContentCache {
                                     data_off,
                                     data_len,
                                 } => {
+                                    if packed_spans.capacity() == 0 {
+                                        packed_spans.reserve(16);
+                                    }
                                     let abs_off = va_off.saturating_add(rel_off);
                                     packed_spans.push((abs_off as u64, data_off, data_len));
                                     post_results.push((idx, is_asked_page, 1));
@@ -2783,6 +2789,9 @@ impl SsboContentCache {
                                     data_off,
                                     data_len,
                                 } => {
+                                    if packed_spans.capacity() == 0 {
+                                        packed_spans.reserve(16);
+                                    }
                                     let abs_off = va_off.saturating_add(rel_off);
                                     packed_spans.push((abs_off as u64, data_off, data_len));
                                     post_results.push((idx, true, 1));
@@ -2835,6 +2844,9 @@ impl SsboContentCache {
                         if let Some((rel, data_off, data_len)) =
                             hot.take_change_packed(tmp_slice, &mut packed_data)
                         {
+                            if packed_spans.capacity() == 0 {
+                                packed_spans.reserve(16);
+                            }
                             let abs_off = hot.va_off.saturating_add(rel);
                             packed_spans.push((abs_off as u64, data_off, data_len));
                         }

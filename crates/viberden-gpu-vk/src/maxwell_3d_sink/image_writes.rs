@@ -27,8 +27,8 @@ const PAGE_TO_CHUNK_SHIFT: u32 = 4;
 /// Number of `u64` words in [`PhysChunkIndex`]'s 4096-bit bloom filter (512 bytes, L1-resident).
 const CHUNK_INDEX_BLOOM_WORDS: usize = 64;
 const CHUNK_INDEX_BLOOM_BITS: usize = CHUNK_INDEX_BLOOM_WORDS * 64;
-/// Entries spanning more than this many 64 KiB chunks (`4 MiB`) live in `wide`.
-const CHUNK_INDEX_MAX_CHUNKS_PER_ENTRY: u64 = 64;
+/// Entries spanning more than this many 64 KiB chunks (`64 MiB`) live in `wide`.
+const CHUNK_INDEX_MAX_CHUNKS_PER_ENTRY: u64 = 1024;
 /// Queries spanning more than this many 64 KiB chunks (`16 MiB`) walk `chunks` directly.
 const CHUNK_INDEX_MAX_QUERY_CHUNKS: u64 = 256;
 
@@ -909,10 +909,12 @@ pub struct SharedImageWrites {
     report_bbox_seq: AtomicU64,
     report_min_pa: AtomicU64,
     report_max_pa: AtomicU64,
+    report_page_bloom: [AtomicU64; PHYS_MASK_WORDS],
     last_unknown_report: AtomicU64,
     unknown_report_bbox_seq: AtomicU64,
     unknown_report_min_pa: AtomicU64,
     unknown_report_max_pa: AtomicU64,
+    unknown_report_page_bloom: [AtomicU64; PHYS_MASK_WORDS],
     wait_cause_unknown: AtomicU64,
     wait_cause_report: AtomicU64,
     wait_cause_range: AtomicU64,
@@ -999,10 +1001,22 @@ impl SharedImageWrites {
             report_bbox_seq: AtomicU64::new(0),
             report_min_pa: AtomicU64::new(u64::MAX),
             report_max_pa: AtomicU64::new(0),
+            report_page_bloom: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
             last_unknown_report: AtomicU64::new(0),
             unknown_report_bbox_seq: AtomicU64::new(0),
             unknown_report_min_pa: AtomicU64::new(u64::MAX),
             unknown_report_max_pa: AtomicU64::new(0),
+            unknown_report_page_bloom: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
             wait_cause_unknown: AtomicU64::new(0),
             wait_cause_report: AtomicU64::new(0),
             wait_cause_range: AtomicU64::new(0),
@@ -1019,9 +1033,31 @@ impl SharedImageWrites {
         )
     }
 
+    #[inline]
+    fn report_page_mask(start: u64, end: u64) -> [u64; PHYS_MASK_WORDS] {
+        let mut mask = [0_u64; PHYS_MASK_WORDS];
+        if start >= end {
+            return mask;
+        }
+        let p0 = start >> 12;
+        let p1 = end.saturating_sub(1) >> 12;
+        if p1.saturating_sub(p0) >= 64 {
+            return [u64::MAX; PHYS_MASK_WORDS];
+        }
+        let mut p = p0;
+        while p <= p1 {
+            let bit_idx = usize::try_from((p ^ (p >> 8)) & 255).unwrap_or(0);
+            if let Some(slot) = mask.get_mut(bit_idx >> 6) {
+                *slot |= 1_u64 << (bit_idx & 63);
+            }
+            p = p.saturating_add(1);
+        }
+        mask
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        reason = "updates one ReportRun list and publishes its lock-free atomic bbox under the caller's lock"
+        reason = "updates one ReportRun list and publishes its lock-free atomic bbox+bloom under the caller's lock"
     )]
     fn push_report_run_unlocked(
         runs: &mut Vec<ReportRun>,
@@ -1030,6 +1066,7 @@ impl SharedImageWrites {
         bbox_seq: &AtomicU64,
         min_pa_atomic: &AtomicU64,
         max_pa_atomic: &AtomicU64,
+        page_bloom: &[AtomicU64; PHYS_MASK_WORDS],
         op_seq: u64,
         pa: u64,
         len: u64,
@@ -1047,6 +1084,12 @@ impl SharedImageWrites {
         }
         let cur_min = min_pa_atomic.load(Ordering::Relaxed);
         let cur_max = max_pa_atomic.load(Ordering::Relaxed);
+        let cur_bloom = [
+            page_bloom[0].load(Ordering::Relaxed),
+            page_bloom[1].load(Ordering::Relaxed),
+            page_bloom[2].load(Ordering::Relaxed),
+            page_bloom[3].load(Ordering::Relaxed),
+        ];
         let continued = if let Some(last) = runs.last_mut()
             && last.op_seq > images_seq
             && pa <= last.end.saturating_add(REPORT_GAP)
@@ -1060,11 +1103,21 @@ impl SharedImageWrites {
                     && run.start <= end.saturating_add(REPORT_GAP)
             })
         };
-        let (new_min, new_max) = if let Some(run) = continued {
+        let (new_min, new_max, new_bloom) = if let Some(run) = continued {
             run.op_seq = op_seq;
             run.start = run.start.min(pa);
             run.end = run.end.max(end);
-            (cur_min.min(run.start), cur_max.max(run.end))
+            let m = Self::report_page_mask(run.start, run.end);
+            (
+                cur_min.min(run.start),
+                cur_max.max(run.end),
+                [
+                    cur_bloom[0] | m[0],
+                    cur_bloom[1] | m[1],
+                    cur_bloom[2] | m[2],
+                    cur_bloom[3] | m[3],
+                ],
+            )
         } else if runs.len() >= *prune_at {
             let before_len = runs.len();
             runs.retain(|run| run.op_seq > images_seq);
@@ -1078,13 +1131,29 @@ impl SharedImageWrites {
             if pruned {
                 let mut mn = u64::MAX;
                 let mut mx = 0_u64;
+                let mut b = [0_u64; PHYS_MASK_WORDS];
                 for r in runs.iter() {
                     mn = mn.min(r.start);
                     mx = mx.max(r.end);
+                    let m = Self::report_page_mask(r.start, r.end);
+                    b[0] |= m[0];
+                    b[1] |= m[1];
+                    b[2] |= m[2];
+                    b[3] |= m[3];
                 }
-                (mn, mx)
+                (mn, mx, b)
             } else {
-                (cur_min.min(pa), cur_max.max(end))
+                let m = Self::report_page_mask(pa, end);
+                (
+                    cur_min.min(pa),
+                    cur_max.max(end),
+                    [
+                        cur_bloom[0] | m[0],
+                        cur_bloom[1] | m[1],
+                        cur_bloom[2] | m[2],
+                        cur_bloom[3] | m[3],
+                    ],
+                )
             }
         } else {
             runs.push(ReportRun {
@@ -1092,16 +1161,29 @@ impl SharedImageWrites {
                 start: pa,
                 end,
             });
-            (cur_min.min(pa), cur_max.max(end))
+            let m = Self::report_page_mask(pa, end);
+            (
+                cur_min.min(pa),
+                cur_max.max(end),
+                [
+                    cur_bloom[0] | m[0],
+                    cur_bloom[1] | m[1],
+                    cur_bloom[2] | m[2],
+                    cur_bloom[3] | m[3],
+                ],
+            )
         };
-        if new_min != cur_min || new_max != cur_max {
-            // Seqlock-protected bounding-box publish (portable across x86-64 and AArch64):
-            // odd sequence marks update in progress; even marks a stable snapshot of `runs`.
+        if new_min != cur_min || new_max != cur_max || new_bloom != cur_bloom {
+            // Seqlock-protected bounding-box + 4 KiB page bloom publish (portable x86-64 / AArch64).
             let s = bbox_seq.load(Ordering::Relaxed);
             bbox_seq.store(s.wrapping_add(1), Ordering::Release);
             std::sync::atomic::fence(Ordering::Release);
             min_pa_atomic.store(new_min, Ordering::Relaxed);
             max_pa_atomic.store(new_max, Ordering::Relaxed);
+            page_bloom[0].store(new_bloom[0], Ordering::Relaxed);
+            page_bloom[1].store(new_bloom[1], Ordering::Relaxed);
+            page_bloom[2].store(new_bloom[2], Ordering::Relaxed);
+            page_bloom[3].store(new_bloom[3], Ordering::Relaxed);
             bbox_seq.store(s.wrapping_add(2), Ordering::Release);
         }
         last_atomic.store(op_seq, Ordering::Release);
@@ -1112,6 +1194,7 @@ impl SharedImageWrites {
         bbox_seq: &AtomicU64,
         min_pa_atomic: &AtomicU64,
         max_pa_atomic: &AtomicU64,
+        page_bloom: &[AtomicU64; PHYS_MASK_WORDS],
         phys_ranges: &[(u64, u64)],
     ) -> bool {
         let s1 = bbox_seq.load(Ordering::Acquire);
@@ -1120,6 +1203,10 @@ impl SharedImageWrites {
         }
         let mn = min_pa_atomic.load(Ordering::Relaxed);
         let mx = max_pa_atomic.load(Ordering::Relaxed);
+        let b0 = page_bloom[0].load(Ordering::Relaxed);
+        let b1 = page_bloom[1].load(Ordering::Relaxed);
+        let b2 = page_bloom[2].load(Ordering::Relaxed);
+        let b3 = page_bloom[3].load(Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::Acquire);
         if bbox_seq.load(Ordering::Relaxed) != s1 {
             return false;
@@ -1127,9 +1214,22 @@ impl SharedImageWrites {
         if mn >= mx {
             return true;
         }
-        !phys_ranges
-            .iter()
-            .any(|&(pa, len)| len > 0 && pa < mx && mn < pa.saturating_add(len))
+        let mut any_hit = false;
+        for &(pa, len) in phys_ranges {
+            if len == 0 {
+                continue;
+            }
+            let end = pa.saturating_add(len);
+            if pa >= mx || mn >= end {
+                continue;
+            }
+            let m = Self::report_page_mask(pa, end);
+            if ((b0 & m[0]) | (b1 & m[1]) | (b2 & m[2]) | (b3 & m[3])) != 0 {
+                any_hit = true;
+                break;
+            }
+        }
+        !any_hit
     }
 
     /// Records the report `op_seq` of `len` bytes at `pa` (conservative: value treated as unknown).
@@ -1160,6 +1260,7 @@ impl SharedImageWrites {
             &self.report_bbox_seq,
             &self.report_min_pa,
             &self.report_max_pa,
+            &self.report_page_bloom,
             op_seq,
             pa,
             len,
@@ -1173,6 +1274,7 @@ impl SharedImageWrites {
                 &self.unknown_report_bbox_seq,
                 &self.unknown_report_min_pa,
                 &self.unknown_report_max_pa,
+                &self.unknown_report_page_bloom,
                 op_seq,
                 pa,
                 len,
@@ -1191,6 +1293,7 @@ impl SharedImageWrites {
             &self.report_bbox_seq,
             &self.report_min_pa,
             &self.report_max_pa,
+            &self.report_page_bloom,
             phys_ranges,
         ) {
             return None;
@@ -1216,6 +1319,7 @@ impl SharedImageWrites {
             &self.unknown_report_bbox_seq,
             &self.unknown_report_min_pa,
             &self.unknown_report_max_pa,
+            &self.unknown_report_page_bloom,
             phys_ranges,
         ) {
             return None;

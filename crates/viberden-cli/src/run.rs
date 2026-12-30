@@ -11040,10 +11040,19 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         }
         let mut any_pending_gpu = false;
         let slot_offs: &[usize] = if reports.len() >= 24 { &[0, 16] } else { &[0] };
-        let has_in_flight_any = self.image_writes.has_report_after(done)
-            || self.image_writes.has_known_word_after(done)
-            || self.image_writes.has_unknown_after(done)
+        // One-shot lock-free bloom/bbox check across `val_spans` skips 2-4x per-word
+        // `word_in_flight` lookups on the >98% fast path where nothing in flight overlaps.
+        let has_in_flight_any = self.image_writes.overlaps_report_after(val_spans, done)
             || self.image_writes.overlaps_non_report_after(val_spans, done);
+        if !has_in_flight_any {
+            if self.inner.land_handle.is_some_and(|h| {
+                h.dirty_ssbo_count() > 0 && h.overlaps_dirty_report_exact_phys(val_spans)
+            }) {
+                return Ok(NonblockingReportRead::PendingZPass { pa: start });
+            }
+            viberden_gpu_vk::record_gpu_cond_cpu_fast();
+            return Ok(NonblockingReportRead::Ready);
+        }
         for &slot_off in slot_offs {
             let slot_pa = start.saturating_add(slot_off as u64);
             let slot_range = [(slot_pa, 8)];
@@ -11756,13 +11765,9 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let mut phys_ranges = Vec::new();
         self.inner
             .resolve_gpu_physical_ranges(gpu_va, len, &mut phys_ranges)?;
-        // Fast path: if a leftover is already published/pre-marked in `DirtySurfaceIndex`,
-        // forget it immediately without waiting for unrelated in-flight RTs on `ImageStage`.
-        if handle.overlaps_dirty_leftovers(&phys_ranges)
-            && forget_leftovers_on(self.inner.guards, handle, &phys_ranges)?
-        {
-            return Ok(true);
-        }
+        // Always drain overlapping in-flight `ImageStage` writes first (`Rule 2`) so async
+        // leftover forgetting and subsequent SSBO writes never overtake earlier draws on the
+        // same transient RT memory.
         self.wait_rule2_for_phys(&phys_ranges, "fgt")?;
         if !handle.overlaps_dirty_leftovers(&phys_ranges) {
             return Ok(false);
@@ -11884,6 +11889,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
     ) -> Result<(), GpuExecError> {
+        self.wait_rule2_for_phys(phys_ranges, "ssbo_wr")?;
         self.inner
             .mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)
     }
@@ -11894,6 +11900,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
     ) -> Result<Option<(u64, u64)>, GpuExecError> {
+        self.wait_rule2_for_phys(phys_ranges, "ssbo_wr")?;
         self.inner
             .mark_gpu_image_producer_ranges_with_armed_epochs(image_id, phys_ranges, work_seq)
     }
@@ -11906,6 +11913,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
         out_reg_transitions: &mut Vec<(usize, u64, u64)>,
     ) -> Result<Option<(u64, u64, bool)>, GpuExecError> {
+        self.wait_rule2_for_phys(phys_ranges, "ssbo_wr")?;
         self.inner
             .mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
                 image_id,

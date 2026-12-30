@@ -113,7 +113,24 @@ impl std::fmt::Debug for ImageOp {
 #[derive(Default)]
 pub(super) struct ImageDrawSlot(Option<PreparedResidentDraw>);
 
-const MAX_RECYCLED_DRAW_SLOTS: usize = 128;
+const MAX_RECYCLED_DRAW_SLOTS: usize = 512;
+
+/// Small-buffer storage for inline constant-buffer page notifications so draws following
+/// `<= 8` touched cbuf pages emit `InlineCbufWritten` with zero heap allocation.
+enum InlineCbufPages {
+    Inline { len: u8, pages: [u64; 8] },
+    Spill(Vec<u64>),
+}
+
+impl InlineCbufPages {
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { len, pages } => pages.get(..usize::from(*len)).unwrap_or(&[]),
+            Self::Spill(v) => v.as_slice(),
+        }
+    }
+}
 
 enum ImageOpInner {
     ResidentDraw(Box<ImageDrawSlot>),
@@ -176,7 +193,7 @@ enum ImageOpInner {
     },
     InlineCbufWritten {
         op_seq: u64,
-        phys_pages: Vec<u64>,
+        phys_pages: InlineCbufPages,
     },
     CpuMemorySync {
         op_seq: u64,
@@ -1016,7 +1033,20 @@ impl SplitDataStage {
         if self.pending_inline_pages.is_empty() {
             return None;
         }
-        let phys_pages = std::mem::take(&mut self.pending_inline_pages);
+        let phys_pages = if self.pending_inline_pages.len() <= 8 {
+            let mut pages = [0_u64; 8];
+            let len = self.pending_inline_pages.len();
+            if let Some(dst) = pages.get_mut(..len) {
+                dst.copy_from_slice(&self.pending_inline_pages);
+            }
+            self.pending_inline_pages.clear();
+            InlineCbufPages::Inline {
+                len: len as u8,
+                pages,
+            }
+        } else {
+            InlineCbufPages::Spill(std::mem::take(&mut self.pending_inline_pages))
+        };
         let op_seq = self.allocate_op_seq();
         Some(ImageOp(ImageOpInner::InlineCbufWritten {
             op_seq,
@@ -1131,8 +1161,8 @@ impl SplitDataStage {
             bus,
         );
         let t_data_ph = self.data.perf.start_timer();
-        let synced_caps_arc = Arc::clone(&self.caps.synced_device_caps);
-        let synced_cl_arc = Arc::clone(&self.caps.synced_compute_limits);
+        let synced_caps_ref = &self.caps.synced_device_caps;
+        let synced_cl_ref = &self.caps.synced_compute_limits;
         let cached_cl = &mut self.cached_compute_limits;
         let device_local_bytes = self.caps.device_local_bytes.load(Ordering::Acquire);
         let demote_supported = self.caps.demote_supported.load(Ordering::Acquire);
@@ -1202,7 +1232,7 @@ impl SplitDataStage {
             dual_src_blend_supported,
             ext_si_formats,
             host_list_restart,
-            synced_device_caps: &synced_caps_arc,
+            synced_device_caps: synced_caps_ref,
             sync_caps: &mut sync_caps_fn,
             read_list_slots: &mut read_list_slots_fn,
         };
@@ -1227,7 +1257,7 @@ impl SplitDataStage {
             }
         };
         if cached_cl.is_none()
-            && let Some(cl) = *synced_cl_arc.lock().unwrap_or_else(PoisonError::into_inner)
+            && let Some(cl) = *synced_cl_ref.lock().unwrap_or_else(PoisonError::into_inner)
         {
             *cached_cl = Some(cl);
         }
@@ -2224,7 +2254,7 @@ impl SplitImageStage {
                 }
             }
             ImageOpInner::InlineCbufWritten { phys_pages, .. } => {
-                for pg in phys_pages {
+                for &pg in phys_pages.as_slice() {
                     let pa = pg << 12;
                     self.image
                         .image_inline_page_epochs
@@ -2561,7 +2591,7 @@ impl SplitImageStage {
                 }
             }
             ImageOpInner::InlineCbufWritten { phys_pages, .. } => {
-                for pg in phys_pages {
+                for &pg in phys_pages.as_slice() {
                     let pa = pg << 12;
                     self.image
                         .image_inline_page_epochs

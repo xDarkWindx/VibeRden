@@ -417,7 +417,7 @@ impl InlinePageEpochTable {
     }
 }
 
-const MAX_CBUF_MULTI_PHYS_SPANS: usize = 16;
+const MAX_CBUF_MULTI_PHYS_SPANS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CbufPhysMapping {
@@ -1947,7 +1947,7 @@ impl CbufReadCache {
                 match &entry.phys_map {
                     CbufPhysMapping::Single { phys, .. } => {
                         if (entry.consecutive_misses >= 1 && len_usize <= INLINE_CBUF_CAP)
-                            || (entry.consecutive_misses >= 3
+                            || (entry.consecutive_misses >= 1
                                 && len_usize > INLINE_CBUF_CAP
                                 && len_usize <= MAX_RECYCLED_CBUF_LEN)
                         {
@@ -2071,7 +2071,7 @@ impl CbufReadCache {
                     }
                     CbufPhysMapping::Multi { spans, .. } => {
                         if (entry.consecutive_misses >= 1 && len_usize <= INLINE_CBUF_CAP)
-                            || (entry.consecutive_misses >= 3
+                            || (entry.consecutive_misses >= 1
                                 && len_usize > INLINE_CBUF_CAP
                                 && len_usize <= MAX_RECYCLED_CBUF_LEN)
                         {

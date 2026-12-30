@@ -1129,6 +1129,15 @@ impl SharedImageWrites {
             last_atomic.store(op_seq, Ordering::Release);
             return;
         }
+        // Fast containment check across other live runs before touching the 14 bbox/bloom/exact
+        // atomics: alternating report buffers hit an existing run with unchanged bounds.
+        if let Some(contained) = runs.iter_mut().rev().skip(1).find(|run| {
+            run.op_seq > images_seq && pa >= run.start && end <= run.end
+        }) {
+            contained.op_seq = op_seq;
+            last_atomic.store(op_seq, Ordering::Release);
+            return;
+        }
         let cur_min = min_pa_atomic.load(Ordering::Relaxed);
         let cur_max = max_pa_atomic.load(Ordering::Relaxed);
         let cur_bloom = [

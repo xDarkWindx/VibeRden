@@ -138,6 +138,47 @@ pub struct UndoWriteScratch {
     meta: Vec<(u64, usize, usize)>,
 }
 
+impl UndoWriteScratch {
+    /// Resets prebuilt scratch buffers before staging a candidate batch of writes.
+    pub fn prebuilt_begin(&mut self, max_bytes: usize, max_entries: usize) {
+        self.meta.clear();
+        if self.meta.capacity() < max_entries {
+            self.meta.reserve(max_entries);
+        }
+        if self.bytes.len() < max_bytes {
+            self.bytes.resize(max_bytes, 0);
+        }
+    }
+
+    /// Reads the current bytes at `pa` once into scratch at `*offset` and compares them against
+    /// `new_bytes`. Returns `Some(false)` when equal (nothing staged), `Some(true)` when
+    /// different (staged in `self.meta` and `*offset` advanced), or `None` if `read_prev` failed.
+    pub fn prebuilt_read_and_stage_if_diff(
+        &mut self,
+        pa: u64,
+        new_bytes: &[u8],
+        offset: &mut usize,
+        read_prev: impl FnOnce(u64, &mut [u8]) -> bool,
+    ) -> Option<bool> {
+        let len = new_bytes.len();
+        let start = *offset;
+        let end = start.checked_add(len)?;
+        if self.bytes.len() < end {
+            self.bytes.resize(end, 0);
+        }
+        let dst = self.bytes.get_mut(start..end)?;
+        if !read_prev(pa, dst) {
+            return None;
+        }
+        if dst == new_bytes {
+            return Some(false);
+        }
+        self.meta.push((pa, len, start));
+        *offset = end;
+        Some(true)
+    }
+}
+
 /// Snapshot of [`UndoJournal`] diagnostic counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct UndoJournalDiag {
@@ -350,6 +391,61 @@ impl UndoJournal {
         op_seq: u64,
         writes: &[(u64, usize)],
         scratch: &mut UndoWriteScratch,
+        read_prev: impl FnMut(u64, &mut [u8]) -> Result<(), GpuExecError>,
+        before_wait: impl FnMut(),
+        after_wait: impl FnMut(),
+    ) -> Result<(), GpuExecError> {
+        self.record_batch_inner(
+            op_seq,
+            writes,
+            scratch,
+            false,
+            read_prev,
+            before_wait,
+            after_wait,
+        )
+    }
+
+    /// Like [`Self::record_batch_before_write_with_scratch`], reusing pre-read previous bytes
+    /// already staged in `scratch` via [`UndoWriteScratch::prebuilt_read_and_stage_if_diff`]
+    /// when the journal fits without waiting (avoiding a second guest-DRAM read per dirty write).
+    /// If the journal was full and the caller had to yield the gate, `read_prev` is invoked again
+    /// after waiting to refresh the snapshot.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors record_batch_before_write_with_scratch with caller-owned prebuilt scratch"
+    )]
+    pub fn record_batch_prebuilt_with_scratch(
+        &self,
+        op_seq: u64,
+        writes: &[(u64, usize)],
+        scratch: &mut UndoWriteScratch,
+        read_prev: impl FnMut(u64, &mut [u8]) -> Result<(), GpuExecError>,
+        before_wait: impl FnMut(),
+        after_wait: impl FnMut(),
+    ) -> Result<(), GpuExecError> {
+        self.record_batch_inner(
+            op_seq,
+            writes,
+            scratch,
+            true,
+            read_prev,
+            before_wait,
+            after_wait,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "one sequence of steps over the same state, in the order that they happen"
+    )]
+    fn record_batch_inner(
+        &self,
+        op_seq: u64,
+        writes: &[(u64, usize)],
+        scratch: &mut UndoWriteScratch,
+        prebuilt: bool,
         mut read_prev: impl FnMut(u64, &mut [u8]) -> Result<(), GpuExecError>,
         mut before_wait: impl FnMut(),
         mut after_wait: impl FnMut(),
@@ -437,7 +533,9 @@ impl UndoJournal {
                 }
                 Ok(())
             };
-        read_into_scratch(&mut read_prev, scratch)?;
+        if !prebuilt || waited_once {
+            read_into_scratch(&mut read_prev, scratch)?;
+        }
 
         let mut guard = loop {
             let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -480,7 +578,9 @@ impl UndoJournal {
             after_wait();
             waited_once = true;
             // Re-read previous bytes in case a guest fault landed GPU bytes while waiting.
+            if !prebuilt || waited_once {
             read_into_scratch(&mut read_prev, scratch)?;
+        }
         };
         let _ = waited_once;
         Self::maybe_compact(&mut guard);

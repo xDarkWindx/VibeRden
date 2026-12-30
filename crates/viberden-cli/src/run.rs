@@ -10749,6 +10749,21 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
     }
 
     fn record_undo_for_phys_slices(&mut self, undo_ranges: &[(u64, usize)]) -> Result<(), GpuExecError> {
+        self.record_undo_for_phys_slices_inner(undo_ranges, false)
+    }
+
+    fn record_undo_prebuilt_for_phys_slices(
+        &mut self,
+        undo_ranges: &[(u64, usize)],
+    ) -> Result<(), GpuExecError> {
+        self.record_undo_for_phys_slices_inner(undo_ranges, true)
+    }
+
+    fn record_undo_for_phys_slices_inner(
+        &mut self,
+        undo_ranges: &[(u64, usize)],
+        prebuilt: bool,
+    ) -> Result<(), GpuExecError> {
         let had_gate = std::cell::Cell::new(false);
         let guards = &self.inner.guards;
         let submit_gate = self.submit_gate;
@@ -10758,53 +10773,67 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let undo_journal = self.undo_journal;
         let prune_target = self.current_write_op;
         let mut scratch_guard = self.inner.scratch.borrow_mut();
-        self.undo_journal.record_batch_before_write_with_scratch(
-            self.current_write_op,
-            undo_ranges,
-            &mut scratch_guard.undo_scratch,
-            |pa, dst| {
-                let Some(primary) = guards.first() else {
-                    dst.fill(0);
-                    return Ok(());
-                };
-                primary
-                    .read_physical_bytes(GuestPAddr::new(pa), dst)
-                    .map_err(|_| GpuExecError::InvalidSurface("undo_read_prev_failed"))
-            },
-            || {
-                had_gate.set(
-                    commands_run
-                        .try_borrow_mut()
-                        .ok()
-                        .and_then(|mut g| g.take())
-                        .is_some(),
-                );
-                // Ensure ImageStage can prune entries pushed at `current_write_op` even
-                // when no ImageOp carrying that op_seq has been emitted yet.
-                if let Ok(btx) = batch_tx.try_borrow()
-                    && let Ok(mut unsent) = btx.unsent()
-                {
-                    let last_sent_op = &unsent.last_sent_op;
-                    if prune_target > last_sent_op.load(std::sync::atomic::Ordering::Acquire) {
-                        unsent.push(BatchedImageOp::PruneFence {
-                            op_seq: prune_target,
-                        });
-                        unsent.send();
-                    } else if images_op_progress.consumed_seq() >= prune_target {
-                        undo_journal.prune_up_to(prune_target);
-                    } else {
-                        unsent.send();
-                    }
+        let read_prev = |pa: u64, dst: &mut [u8]| {
+            let Some(primary) = guards.first() else {
+                dst.fill(0);
+                return Ok(());
+            };
+            primary
+                .read_physical_bytes(GuestPAddr::new(pa), dst)
+                .map_err(|_| GpuExecError::InvalidSurface("undo_read_prev_failed"))
+        };
+        let before_wait = || {
+            had_gate.set(
+                commands_run
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .is_some(),
+            );
+            // Ensure ImageStage can prune entries pushed at `current_write_op` even
+            // when no ImageOp carrying that op_seq has been emitted yet.
+            if let Ok(btx) = batch_tx.try_borrow()
+                && let Ok(mut unsent) = btx.unsent()
+            {
+                let last_sent_op = &unsent.last_sent_op;
+                if prune_target > last_sent_op.load(std::sync::atomic::Ordering::Acquire) {
+                    unsent.push(BatchedImageOp::PruneFence {
+                        op_seq: prune_target,
+                    });
+                    unsent.send();
+                } else if images_op_progress.consumed_seq() >= prune_target {
+                    undo_journal.prune_up_to(prune_target);
+                } else {
+                    unsent.send();
                 }
-            },
-            || {
-                if had_gate.replace(false)
-                    && let Ok(mut g) = commands_run.try_borrow_mut()
-                {
-                    *g = Some(submit_gate.run_commands());
-                }
-            },
-        )
+            }
+        };
+        let after_wait = || {
+            if had_gate.replace(false)
+                && let Ok(mut g) = commands_run.try_borrow_mut()
+            {
+                *g = Some(submit_gate.run_commands());
+            }
+        };
+        if prebuilt {
+            self.undo_journal.record_batch_prebuilt_with_scratch(
+                self.current_write_op,
+                undo_ranges,
+                &mut scratch_guard.undo_scratch,
+                read_prev,
+                before_wait,
+                after_wait,
+            )
+        } else {
+            self.undo_journal.record_batch_before_write_with_scratch(
+                self.current_write_op,
+                undo_ranges,
+                &mut scratch_guard.undo_scratch,
+                read_prev,
+                before_wait,
+                after_wait,
+            )
+        }
     }
 
     /// Fused single-TLB-lookup fast path for `CONST_BUFFER_DATA` inline batches: resolves each
@@ -10904,25 +10933,55 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let mut dirty_pw = [(GuestPAddr::new(0), &[][..]); MAX_BATCH];
         let mut dirty_undo = [(0_u64, 0_usize); MAX_BATCH];
         let mut dirty_n = 0_usize;
+        let need_undo = self.prev_emitted_op > self.images_op_progress.consumed_seq();
         {
             let Some(primary) = self.inner.guards.first() else {
                 return Ok(None);
             };
-            for &(pa, src) in pw_slice {
-                match primary.bytes_equal_physical(pa, src) {
-                    Ok(true) => continue,
-                    Ok(false) => {
-                        if let (Some(dpw), Some(du)) =
-                            (dirty_pw.get_mut(dirty_n), dirty_undo.get_mut(dirty_n))
-                        {
-                            *dpw = (pa, src);
-                            *du = (pa.get(), src.len());
-                            dirty_n = dirty_n.saturating_add(1);
-                        } else {
-                            return Ok(None);
+            if need_undo {
+                // Fuse equal-skip and undo pre-read into ONE guest DRAM read into `undo_scratch`.
+                let mut scratch = self.inner.scratch.borrow_mut();
+                scratch.undo_scratch.prebuilt_begin(total_bytes, n);
+                let mut undo_off = 0_usize;
+                for &(pa, src) in pw_slice {
+                    match scratch.undo_scratch.prebuilt_read_and_stage_if_diff(
+                        pa.get(),
+                        src,
+                        &mut undo_off,
+                        |p, dst| primary.read_physical_bytes(GuestPAddr::new(p), dst).is_ok(),
+                    ) {
+                        Some(false) => continue,
+                        Some(true) => {
+                            if let (Some(dpw), Some(du)) =
+                                (dirty_pw.get_mut(dirty_n), dirty_undo.get_mut(dirty_n))
+                            {
+                                *dpw = (pa, src);
+                                *du = (pa.get(), src.len());
+                                dirty_n = dirty_n.saturating_add(1);
+                            } else {
+                                return Ok(None);
+                            }
                         }
+                        None => return Ok(None),
                     }
-                    Err(_) => return Ok(None),
+                }
+            } else {
+                for &(pa, src) in pw_slice {
+                    match primary.bytes_equal_physical(pa, src) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            if let (Some(dpw), Some(du)) =
+                                (dirty_pw.get_mut(dirty_n), dirty_undo.get_mut(dirty_n))
+                            {
+                                *dpw = (pa, src);
+                                *du = (pa.get(), src.len());
+                                dirty_n = dirty_n.saturating_add(1);
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                        Err(_) => return Ok(None),
+                    }
                 }
             }
             if dirty_n == 0 {
@@ -10937,11 +10996,11 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         else {
             return Ok(None);
         };
-        if self.prev_emitted_op > self.images_op_progress.consumed_seq() {
+        if need_undo {
             if self.active_desc_pools.overlaps_phys_usize(dirty_undo_slice) {
                 self.wait_images_dropping_gate(self.prev_emitted_op)?;
             } else {
-                self.record_undo_for_phys_slices(dirty_undo_slice)?;
+                self.record_undo_prebuilt_for_phys_slices(dirty_undo_slice)?;
             }
         }
         let _data_op = viberden_gpu_vk::enter_data_op_seq(self.current_write_op);
@@ -11670,8 +11729,9 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             && ssbo_active
             && land_handle.is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice));
 
-        let mut scratch = self.inner.scratch.try_borrow_mut().ok();
-        let bulk_gen = scratch.as_ref().map_or(0, |s| s.inline_bulk_gen);
+        let mut scratch = None;
+        let mut scratch_attempted = false;
+        let mut last_region: (usize, Option<u64>) = (usize::MAX, None);
         for (opt_f, dst) in found.iter().zip(out.iter_mut()) {
             let Some(f) = opt_f else {
                 *dst = ConstantsAheadCheck::Unchecked;
@@ -11700,8 +11760,14 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 *dst = ConstantsAheadCheck::Changed;
                 continue;
             };
-            let cur_ep =
-                primary.and_then(|p| p.host().physical_region_non_inline_write_epoch(region));
+            let cur_ep = if last_region.0 == region {
+                last_region.1
+            } else {
+                let ep = primary
+                    .and_then(|p| p.host().physical_region_non_inline_write_epoch(region));
+                last_region = (region, ep);
+                ep
+            };
             if cur_ep == Some(f.writes) {
                 *dst = ConstantsAheadCheck::Clean;
                 continue;
@@ -11733,6 +11799,11 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     continue;
                 }
             }
+            if !scratch_attempted {
+                scratch = self.inner.scratch.try_borrow_mut().ok();
+                scratch_attempted = true;
+            }
+            let bulk_gen = scratch.as_ref().map_or(0, |s| s.inline_bulk_gen);
             let p0 = f.phys >> 12;
             let end_byte = f.phys.saturating_add(len.saturating_sub(1));
             let p1 = end_byte >> 12;

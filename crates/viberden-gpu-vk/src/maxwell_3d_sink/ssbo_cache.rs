@@ -785,6 +785,7 @@ pub(crate) struct SsboContentCache {
     pub(super) scratch_hot_post_results: Vec<(usize, bool, u8)>,
     pub(super) scratch_hot_behind: Vec<(usize, bool)>,
     pub(super) scratch_hot_sel: Vec<usize>,
+    pub(super) scratch_hot_tmp: Box<[u8; 4096]>,
     /// L0 last-hit window `(entry_base, entry_len, end, slab_slot)` and O(1) direct-mapped lookup
     /// cache `(entry_base, entry_len, end, slab_slot, clear_gen)` checked before `BTreeMap::range`.
     pub(super) last_entry: (u64, u64, WindowEnd, usize),
@@ -1384,6 +1385,7 @@ impl Default for SsboContentCache {
             scratch_hot_post_results: Vec::new(),
             scratch_hot_behind: Vec::new(),
             scratch_hot_sel: Vec::new(),
+            scratch_hot_tmp: Box::new([0u8; 4096]),
             last_entry: NO_WINDOW,
             lookup_cache: vec![(0, 0, WindowEnd::Unmapped, usize::MAX, 0); SSBO_LOOKUP_CACHE_SLOTS]
                 .into_boxed_slice(),
@@ -1984,16 +1986,14 @@ impl SsboContentCache {
                 && s.generation() != e.hot_surfaces_checked_gen
             {
                 let cur_surf_gen = s.generation();
-                let disjoint = if e.hot_pages.len() <= 16 {
-                    !e.hot_pages.iter().any(|hp| {
-                        s.may_overlap_pa_bounds(
-                            hp.phys_addr,
-                            hp.phys_addr.saturating_add(hp.len as u64),
-                        )
-                    })
-                } else {
-                    !s.may_overlap_pa_bounds(e.hot_phys_min, e.hot_phys_max)
-                };
+                let disjoint = !s.may_overlap_pa_bounds(e.hot_phys_min, e.hot_phys_max)
+                    || (e.hot_pages.len() <= 16
+                        && !e.hot_pages.iter().any(|hp| {
+                            s.may_overlap_pa_bounds(
+                                hp.phys_addr,
+                                hp.phys_addr.saturating_add(hp.len as u64),
+                            )
+                        }));
                 if disjoint {
                     e.hot_surfaces_checked_gen = cur_surf_gen;
                     false
@@ -2285,9 +2285,9 @@ impl SsboContentCache {
         behind_pages.clear();
         let mut sel_indices = std::mem::take(&mut self.scratch_hot_sel);
         sel_indices.clear();
-        let mut tmp = [0u8; 4096];
         let mut need_rebuild_regions = false;
         let demote_clean_submits = self.hot_page_demote_clean_submits();
+        let tmp = &mut *self.scratch_hot_tmp;
         if let Some(entry) = self.entries.get_mut(&entry_base) {
             if let Some(mut only_indices) = dirty_hot_only {
                 if only_indices.len() > 1 {
@@ -4595,16 +4595,15 @@ impl SsboContentCache {
                 if cur_surf_gen == entry.hot_surfaces_checked_gen {
                     false
                 } else {
-                    let disjoint = if entry.hot_pages.len() <= 16 {
-                        !entry.hot_pages.iter().any(|hp| {
-                            s.may_overlap_pa_bounds(
-                                hp.phys_addr,
-                                hp.phys_addr.saturating_add(hp.len as u64),
-                            )
-                        })
-                    } else {
+                    let disjoint =
                         !s.may_overlap_pa_bounds(entry.hot_phys_min, entry.hot_phys_max)
-                    };
+                            || (entry.hot_pages.len() <= 16
+                                && !entry.hot_pages.iter().any(|hp| {
+                                    s.may_overlap_pa_bounds(
+                                        hp.phys_addr,
+                                        hp.phys_addr.saturating_add(hp.len as u64),
+                                    )
+                                }));
                     if disjoint {
                         entry.hot_surfaces_checked_gen = cur_surf_gen;
                         false

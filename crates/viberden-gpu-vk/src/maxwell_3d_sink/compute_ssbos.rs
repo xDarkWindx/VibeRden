@@ -161,6 +161,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
         let timing_on = lookup.perf.timing_enabled();
         let mut ssbo_epochs = (!self.bindings.is_empty())
             .then(|| SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
+        let mut probes_done = 0_u64;
         for ssbo in self.bindings {
             let cbuf_bytes = match cached_cb_slot {
                 Some((s, bytes)) if s == ssbo.cbuf_binding => bytes,
@@ -227,7 +228,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                     Ordering::Relaxed,
                 );
             }
-            CP_SSBO_DIAG_PROBES.fetch_add(1, Ordering::Relaxed);
+            probes_done = probes_done.saturating_add(1);
             if lookup.cache.misses != misses_before {
                 ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
             }
@@ -286,6 +287,9 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 acc.dirty_spans.push((0, 0));
             }
             acc.slices.push((ShaderStage::Compute, ssbo.binding, bytes));
+        }
+        if probes_done > 0 {
+            CP_SSBO_DIAG_PROBES.fetch_add(probes_done, Ordering::Relaxed);
         }
         if !self.texels.is_empty() {
             let t_tex = timing_on.then(Instant::now);

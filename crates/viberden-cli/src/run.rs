@@ -2502,6 +2502,9 @@ struct CliBusScratch {
     /// `(f.id, f.phys, region_non_inline_epoch, [g0, g1, g2, g3], inline_bulk_gen)` entries
     /// already verified `EqualBytes` by `verify_constants_ahead_batch`.
     verified_equal_cbufs: Box<[(u64, u64, u64, [u32; 4], u64); 1024]>,
+    /// Reusable 4 KiB scratch buffer for `diff_hot_physical_pages_batch` (eliminates per-call
+    /// 4 KiB stack zero-initialization on `gpu-back`).
+    hot_diff_tail: Box<[u8; 4096]>,
 }
 
 impl CliBusScratch {
@@ -2563,6 +2566,7 @@ impl Default for CliBusScratch {
             inline_region_gen: Box::new([1; 1024]),
             inline_bulk_gen: 1,
             verified_equal_cbufs: Box::new([(0, 0, 0, [0; 4], 0); 1024]),
+            hot_diff_tail: Box::new([0u8; 4096]),
         }
     }
 }
@@ -4219,7 +4223,15 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         if let Some(h) = self.land_handle {
             h.mark_overlaps_dirty_hot_batch(phys_min, phys_max, items);
         }
-        let mut scratch = [0u8; 4096];
+        let mut borrowed_scratch = self.scratch.try_borrow_mut().ok();
+        let mut fallback_scratch;
+        let scratch: &mut [u8; 4096] = match borrowed_scratch.as_deref_mut() {
+            Some(s) => &mut *s.hot_diff_tail,
+            None => {
+                fallback_scratch = [0u8; 4096];
+                &mut fallback_scratch
+            }
+        };
         for item in items.iter_mut() {
             if !matches!(
                 item.outcome,
@@ -4234,7 +4246,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             item.outcome = match primary.diff_physical_into_shadow(
                 GuestPAddr::new(item.phys_addr),
                 item.shadow,
-                &mut scratch,
+                scratch,
             ) {
                 Ok(None) => viberden_gpu_core::maxwell::HotPageDiffOutcome::Unchanged,
                 Ok(Some((off, bytes))) => {

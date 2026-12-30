@@ -1497,10 +1497,7 @@ impl PendingCbufWrite {
                 && self.batch.bytes.len().saturating_add(byte_len) <= MAX_PENDING_CBUF_BYTES
                 && !self.overlaps_prefix(self.batch.runs.len().saturating_sub(1), start_va, end_va)
             {
-                self.batch.bytes.reserve(byte_len);
-                for &w in words {
-                    self.batch.bytes.extend_from_slice(&w.to_le_bytes());
-                }
+                extend_u32_le_bytes(&mut self.batch.bytes, words);
                 if let Some(last) = self.batch.runs.last_mut() {
                     last.2 = last.2.saturating_add(byte_len);
                 }
@@ -1518,10 +1515,7 @@ impl PendingCbufWrite {
         }
 
         let off = self.batch.bytes.len();
-        self.batch.bytes.reserve(byte_len);
-        for &w in words {
-            self.batch.bytes.extend_from_slice(&w.to_le_bytes());
-        }
+        extend_u32_le_bytes(&mut self.batch.bytes, words);
         self.batch.runs.push((start_va, off, byte_len));
         if self.batch.bytes.len() >= MAX_PENDING_CBUF_BYTES
             || self.batch.runs.len() >= MAX_PENDING_CBUF_RUNS
@@ -1529,6 +1523,29 @@ impl PendingCbufWrite {
             self.flush(sink)?;
         }
         Ok(())
+    }
+}
+
+/// Appends little-endian bytes of `words` in 32-byte chunks so LLVM emits wide vector stores
+/// without per-word `Vec::extend_from_slice` length/capacity checks.
+#[inline]
+fn extend_u32_le_bytes(dst: &mut Vec<u8>, words: &[u32]) {
+    dst.reserve(words.len().saturating_mul(4));
+    let mut chunks = words.chunks_exact(8);
+    for c in &mut chunks {
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&c[0].to_le_bytes());
+        buf[4..8].copy_from_slice(&c[1].to_le_bytes());
+        buf[8..12].copy_from_slice(&c[2].to_le_bytes());
+        buf[12..16].copy_from_slice(&c[3].to_le_bytes());
+        buf[16..20].copy_from_slice(&c[4].to_le_bytes());
+        buf[20..24].copy_from_slice(&c[5].to_le_bytes());
+        buf[24..28].copy_from_slice(&c[6].to_le_bytes());
+        buf[28..32].copy_from_slice(&c[7].to_le_bytes());
+        dst.extend_from_slice(&buf);
+    }
+    for &w in chunks.remainder() {
+        dst.extend_from_slice(&w.to_le_bytes());
     }
 }
 
@@ -3086,35 +3103,9 @@ impl MaxwellFrontExecutor {
                                             if class == MaxwellEngineClass::Ampere3d {
                                                 self.native_ampere_seen = true;
                                             }
-                                            // Fast path 1: contiguous CONST_BUFFER_DATA burst.
-                                            if let Some(write_va) =
-                                                self.maxwell_3d.try_apply_const_buffer_burst(
-                                                    class, mode, method, words,
-                                                )
-                                            {
-                                                self.last_op_tag = "3d_cbuf_update";
-                                                pending_cbuf.push_words(write_va, words, sink)?;
-                                                stats.cbuf_updates =
-                                                    stats.cbuf_updates.saturating_add(
-                                                        u64::try_from(words.len()).unwrap_or(0),
-                                                    );
-                                                return Ok(StreamControl::Continue);
-                                            }
-                                            // Fast path 2: contiguous Ampere SET_ROOT_TABLE_DATA burst.
-                                            if self.maxwell_3d.try_apply_root_table_burst(
-                                                class, mode, method, words,
-                                            ) {
-                                                self.last_op_tag = "engine_3d_method";
-                                                return Ok(StreamControl::Continue);
-                                            }
-                                            // Fast path 2b: contiguous plain (non-special) 3D register burst.
-                                            if self.maxwell_3d.try_apply_plain_reg_burst(
-                                                class, mode, method, words,
-                                            ) {
-                                                self.last_op_tag = "engine_3d_method";
-                                                return Ok(StreamControl::Continue);
-                                            }
-                                            // Fast path 3: batched MME macro parameter burst.
+                                            // Dispatch directly by method category so MME macro
+                                            // bursts and plain register bursts skip unrelated
+                                            // fast-path predicates.
                                             if method >= crate::maxwell3d_reg::MACRO_REGISTERS_START
                                             {
                                                 self.last_op_tag = "engine_3d_method";
@@ -3165,6 +3156,39 @@ impl MaxwellFrontExecutor {
                                                     }
                                                     return Ok(StreamControl::Continue);
                                                 }
+                                            } else if (crate::maxwell3d_reg::CONST_BUFFER_DATA_FIRST
+                                                ..=crate::maxwell3d_reg::CONST_BUFFER_DATA_LAST)
+                                                .contains(&method)
+                                            {
+                                                if let Some(write_va) =
+                                                    self.maxwell_3d.try_apply_const_buffer_burst(
+                                                        class, mode, method, words,
+                                                    )
+                                                {
+                                                    self.last_op_tag = "3d_cbuf_update";
+                                                    pending_cbuf.push_words(
+                                                        write_va, words, sink,
+                                                    )?;
+                                                    stats.cbuf_updates =
+                                                        stats.cbuf_updates.saturating_add(
+                                                            u64::try_from(words.len()).unwrap_or(0),
+                                                        );
+                                                    return Ok(StreamControl::Continue);
+                                                }
+                                            } else if method
+                                                == crate::maxwell3d_reg::SET_ROOT_TABLE_DATA
+                                            {
+                                                if self.maxwell_3d.try_apply_root_table_burst(
+                                                    class, mode, method, words,
+                                                ) {
+                                                    self.last_op_tag = "engine_3d_method";
+                                                    return Ok(StreamControl::Continue);
+                                                }
+                                            } else if self.maxwell_3d.try_apply_plain_reg_burst(
+                                                class, mode, method, words,
+                                            ) {
+                                                self.last_op_tag = "engine_3d_method";
+                                                return Ok(StreamControl::Continue);
                                             }
                                             // General 3D burst loop.
                                             self.last_op_tag = "engine_3d_method";

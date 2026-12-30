@@ -1,0 +1,25 @@
+#version 450
+
+// Work without a result, for `gpu_clock=held` (src/clock_hold.rs): scattered atomics over a small
+// buffer keep the shader engines and the memory of the card awake at little cost.
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Words {
+    uint words[];
+};
+
+uint scramble(uint x) {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return x;
+}
+
+void main() {
+    uint width = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    uint mine = scramble(gl_GlobalInvocationID.y * width + gl_GlobalInvocationID.x + 1u);
+    uint other = scramble(mine);
+    uint value = atomicAdd(words[other % uint(words.length())], 0u) + 1u;
+    atomicAdd(words[mine % uint(words.length())], value);
+}

@@ -1770,6 +1770,63 @@ impl SharedImageWrites {
             .overlaps_after(phys_ranges, images_seq)
     }
 
+    /// Marks every `Pending` item in `items` overlapping an in-flight image write above
+    /// `images_seq` as `Skipped`, acquiring the mutex at most once for the whole batch.
+    pub fn mark_overlaps_after_hot_batch(
+        &self,
+        env_min: u64,
+        env_max: u64,
+        items: &mut [viberden_gpu_core::maxwell::HotPageDiffItem<'_>],
+        images_seq: u64,
+    ) {
+        if items.is_empty() || env_min >= env_max {
+            return;
+        }
+        if self.unknown_op.load(Ordering::Acquire) > images_seq {
+            for item in items.iter_mut() {
+                if matches!(
+                    item.outcome,
+                    viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending
+                ) {
+                    item.outcome = viberden_gpu_core::maxwell::HotPageDiffOutcome::Skipped;
+                }
+            }
+            return;
+        }
+        let env = [(env_min, env_max.saturating_sub(env_min))];
+        if self.report_on(&env, images_seq).is_some() {
+            for item in items.iter_mut() {
+                if matches!(
+                    item.outcome,
+                    viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending
+                ) {
+                    let single = [(item.phys_addr, item.shadow.len() as u64)];
+                    if self.report_on(&single, images_seq).is_some() {
+                        item.outcome = viberden_gpu_core::maxwell::HotPageDiffOutcome::Skipped;
+                    }
+                }
+            }
+        }
+        if !self.may_overlap_lockfree(&env) {
+            return;
+        }
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if !inner.overlaps_after(&env, images_seq) {
+            return;
+        }
+        for item in items.iter_mut() {
+            if matches!(
+                item.outcome,
+                viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending
+            ) {
+                let single = [(item.phys_addr, item.shadow.len() as u64)];
+                if inner.overlaps_after(&single, images_seq) {
+                    item.outcome = viberden_gpu_core::maxwell::HotPageDiffOutcome::Skipped;
+                }
+            }
+        }
+    }
+
     /// Lock-free fast-reject overlap query returning the highest `op_seq > images_seq` overlapping
     /// `phys_ranges`, if any.
     #[inline]

@@ -2468,6 +2468,64 @@ impl DirtySsboIndex {
             || self.in_flight.overlaps_other_thread(phys_ranges, true)
     }
 
+    /// Marks every `Pending` item in `items` that overlaps exact compute-written SSBO bytes or an
+    /// active in-flight landing from another thread as `Skipped`, taking `self.records()` at most
+    /// once for the entire batch.
+    pub(super) fn mark_overlaps_exact_phys_hot_batch(
+        &self,
+        env_min: u64,
+        env_max: u64,
+        items: &mut [viberden_gpu_core::maxwell::HotPageDiffItem<'_>],
+    ) {
+        if items.is_empty() || env_min >= env_max {
+            return;
+        }
+        let env = [(env_min, env_max.saturating_sub(env_min))];
+        if self.in_flight.overlaps_other_thread(&env, true) {
+            for item in items.iter_mut() {
+                if matches!(
+                    item.outcome,
+                    viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending
+                ) {
+                    let single = [(item.phys_addr, item.shadow.len() as u64)];
+                    if self.in_flight.overlaps_other_thread(&single, true) {
+                        item.outcome = viberden_gpu_core::maxwell::HotPageDiffOutcome::Skipped;
+                    }
+                }
+            }
+        }
+        if !self.may_overlap_phys(&env) {
+            return;
+        }
+        let guard = self.records();
+        let op_p_opt = current_image_op_seq();
+        for item in items.iter_mut() {
+            if !matches!(
+                item.outcome,
+                viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending
+            ) {
+                continue;
+            }
+            let len = item.shadow.len() as u64;
+            if len == 0 {
+                continue;
+            }
+            let single = [(item.phys_addr, len)];
+            let hit = if let Some(op_p) = op_p_opt {
+                guard.pages().any_id_on(&single, |id| {
+                    guard
+                        .get(id)
+                        .is_some_and(|rec| rec.exact_phys_overlaps_before(&single, op_p))
+                })
+            } else {
+                guard.any_exact_phys_on(&single)
+            };
+            if hit {
+                item.outcome = viberden_gpu_core::maxwell::HotPageDiffOutcome::Skipped;
+            }
+        }
+    }
+
     fn overlaps_record_bytes(&self, phys_ranges: &[(u64, u64)]) -> bool {
         if !self.may_overlap_phys(phys_ranges) {
             return false;
@@ -2551,13 +2609,21 @@ impl DirtySsboIndex {
 
     /// The bytes of its window, in order, that only the buffer `content_id` has.
     pub(super) fn written_of(&self, content_id: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        self.copy_written_of_into(content_id, &mut out);
+        out
+    }
+
+    /// Copies the exact GPU-written spans of `content_id` into `out`, reusing its capacity.
+    pub(super) fn copy_written_of_into(&self, content_id: u64, out: &mut Vec<(u64, u64)>) {
+        out.clear();
         if self.count.load(Ordering::Acquire) == 0 {
-            return Vec::new();
+            return;
         }
         let guard = self.records();
-        guard
-            .get(content_id)
-            .map_or_else(Vec::new, |record| record.exact_dirty_spans().to_vec())
+        if let Some(record) = guard.get(content_id) {
+            out.extend_from_slice(record.exact_dirty_spans());
+        }
     }
 
     /// Copies of what [`Self::take_overlapping_phys`] would take, which stays here.

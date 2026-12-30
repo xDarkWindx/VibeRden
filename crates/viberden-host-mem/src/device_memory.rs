@@ -359,6 +359,91 @@ impl DeviceMemory {
         Ok(true)
     }
 
+    /// Single-pass physical page diff directly against `shadow`: returns `Ok(None)` without
+    /// modifying `shadow` or touching `scratch_tail` when every byte matches; otherwise snapshots
+    /// only the differing suffix into `scratch_tail`, refines the minimal changed subrange,
+    /// updates `shadow` in place, and returns `Ok(Some((first_off, changed_bytes)))`.
+    pub(crate) fn diff_physical_into_shadow(
+        &self,
+        paddr: GuestPAddr,
+        shadow: &mut [u8],
+        scratch_tail: &mut [u8; 4096],
+    ) -> Result<Option<(usize, Vec<u8>)>, HostMemoryError> {
+        let byte_len = shadow.len();
+        if byte_len == 0 {
+            return Ok(None);
+        }
+        if byte_len > scratch_tail.len() {
+            return Err(HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(u64::try_from(byte_len).unwrap_or(u64::MAX)),
+            });
+        }
+        let len = ByteLen::new(u64::try_from(byte_len).unwrap_or(u64::MAX));
+        let (start, end) = self.validate_physical_range(paddr, len)?;
+        let Some(src) = self.atomic_slice().get(start..end) else {
+            return Err(HostMemoryError::PhysicalRangeOverflow { paddr, len });
+        };
+        // SAFETY: `src` is a validated `start..end` subslice of `self.atomic_slice()` with
+        // length `byte_len`, and `shadow` is a live disjoint slice of the same length.
+        let diff_at =
+            unsafe { atomic_first_diff_chunk_backing(src.as_ptr(), shadow.as_ptr(), byte_len) };
+        if diff_at >= byte_len {
+            return Ok(None);
+        }
+        let tail_len = byte_len.saturating_sub(diff_at);
+        let Some(live_tail) = scratch_tail.get_mut(..tail_len) else {
+            return Ok(None);
+        };
+        // SAFETY: `diff_at < byte_len`, `src` and `live_tail` are disjoint with `tail_len` bytes.
+        let from = unsafe { src.as_ptr().add(diff_at) };
+        // SAFETY: `from` and `live_tail` are valid, disjoint, and cover `tail_len` bytes.
+        unsafe { atomic_copy_from_backing(from, live_tail.as_mut_ptr(), tail_len) };
+        let Some(shadow_tail) = shadow.get_mut(diff_at..byte_len) else {
+            return Ok(None);
+        };
+        const BLOCK: usize = 32;
+        let first_rel = {
+            let (old, new) = (
+                shadow_tail.as_chunks::<BLOCK>().0,
+                live_tail.as_chunks::<BLOCK>().0,
+            );
+            let equal = old.iter().zip(new).take_while(|(o, n)| o == n);
+            let start_off = equal.count().saturating_mul(BLOCK);
+            let mut rest = shadow_tail.iter().zip(live_tail.iter()).skip(start_off);
+            let Some(pos) = rest.position(|(o, n)| o != n) else {
+                return Ok(None);
+            };
+            start_off.saturating_add(pos)
+        };
+        let last_rel = {
+            let (old, new) = (
+                shadow_tail.as_rchunks::<BLOCK>().1,
+                live_tail.as_rchunks::<BLOCK>().1,
+            );
+            let behind = old
+                .iter()
+                .rev()
+                .zip(new.iter().rev())
+                .take_while(|(o, n)| o == n)
+                .count();
+            let end_off = tail_len.saturating_sub(behind.saturating_mul(BLOCK));
+            let mut rest = shadow_tail.iter().zip(live_tail.iter()).take(end_off);
+            let Some(pos) = rest.rposition(|(o, n)| o != n) else {
+                return Ok(None);
+            };
+            pos.saturating_add(1)
+        };
+        let Some(changed) = live_tail.get(first_rel..last_rel) else {
+            return Ok(None);
+        };
+        let Some(dst_shadow) = shadow_tail.get_mut(first_rel..last_rel) else {
+            return Ok(None);
+        };
+        dst_shadow.copy_from_slice(changed);
+        Ok(Some((diff_at.saturating_add(first_rel), changed.to_vec())))
+    }
+
     fn is_page_dirty_usize(&self, page: usize) -> bool {
         let word_idx = page.wrapping_shr(6);
         let bit_idx = u32::try_from(page & 63).unwrap_or(0);

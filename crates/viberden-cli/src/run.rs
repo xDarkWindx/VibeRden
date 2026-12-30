@@ -4173,6 +4173,48 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .ok()
     }
 
+    fn diff_hot_physical_pages_batch(
+        &self,
+        phys_min: u64,
+        phys_max: u64,
+        items: &mut [viberden_gpu_core::maxwell::HotPageDiffItem<'_>],
+    ) -> bool {
+        let Some(primary) = self.guards.first() else {
+            return false;
+        };
+        if items.is_empty() {
+            return true;
+        }
+        if let Some(h) = self.land_handle {
+            h.mark_overlaps_dirty_hot_batch(phys_min, phys_max, items);
+        }
+        let mut scratch = [0u8; 4096];
+        for item in items.iter_mut() {
+            if !matches!(
+                item.outcome,
+                viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending
+            ) {
+                continue;
+            }
+            if item.shadow.is_empty() {
+                item.outcome = viberden_gpu_core::maxwell::HotPageDiffOutcome::Unchanged;
+                continue;
+            }
+            item.outcome = match primary.diff_physical_into_shadow(
+                GuestPAddr::new(item.phys_addr),
+                item.shadow,
+                &mut scratch,
+            ) {
+                Ok(None) => viberden_gpu_core::maxwell::HotPageDiffOutcome::Unchanged,
+                Ok(Some((off, bytes))) => {
+                    viberden_gpu_core::maxwell::HotPageDiffOutcome::Changed(off, bytes)
+                }
+                Err(_) => viberden_gpu_core::maxwell::HotPageDiffOutcome::Skipped,
+            };
+        }
+        true
+    }
+
     fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {
         let primary = self.guards.first()?;
         for (pa, expected) in words {
@@ -5425,6 +5467,16 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn read_physical_if_changed(&self, phys: u64, expected: &[u8], dst: &mut [u8]) -> Option<bool> {
         self.inner.read_physical_if_changed(phys, expected, dst)
+    }
+
+    fn diff_hot_physical_pages_batch(
+        &self,
+        phys_min: u64,
+        phys_max: u64,
+        items: &mut [viberden_gpu_core::maxwell::HotPageDiffItem<'_>],
+    ) -> bool {
+        self.inner
+            .diff_hot_physical_pages_batch(phys_min, phys_max, items)
     }
 
     fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {
@@ -10017,6 +10069,37 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
         self.inner.read_physical_if_changed(phys, expected, dst)
     }
 
+    fn diff_hot_physical_pages_batch(
+        &self,
+        phys_min: u64,
+        phys_max: u64,
+        items: &mut [viberden_gpu_core::maxwell::HotPageDiffItem<'_>],
+    ) -> bool {
+        if !items.is_empty()
+            && phys_min < phys_max
+            && !self.undo_journal.is_empty()
+            && self.undo_journal.overlaps_after(
+                self.current_op_seq,
+                &[(phys_min, phys_max.saturating_sub(phys_min))],
+            )
+        {
+            for item in items.iter_mut() {
+                if matches!(
+                    item.outcome,
+                    viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending
+                ) && !item.shadow.is_empty()
+                    && self
+                        .undo_journal
+                        .overlaps_after(self.current_op_seq, &[(item.phys_addr, item.shadow.len() as u64)])
+                {
+                    item.outcome = viberden_gpu_core::maxwell::HotPageDiffOutcome::Skipped;
+                }
+            }
+        }
+        self.inner
+            .diff_hot_physical_pages_batch(phys_min, phys_max, items)
+    }
+
     fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {
         if !self.undo_journal.is_empty() {
             for &(pa, _) in words {
@@ -11737,6 +11820,21 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             return None;
         }
         self.inner.read_physical_if_changed(phys, expected, dst)
+    }
+
+    fn diff_hot_physical_pages_batch(
+        &self,
+        phys_min: u64,
+        phys_max: u64,
+        items: &mut [viberden_gpu_core::maxwell::HotPageDiffItem<'_>],
+    ) -> bool {
+        if !items.is_empty() && phys_min < phys_max {
+            let consumed = self.images_op_progress.consumed_seq();
+            self.image_writes
+                .mark_overlaps_after_hot_batch(phys_min, phys_max, items, consumed);
+        }
+        self.inner
+            .diff_hot_physical_pages_batch(phys_min, phys_max, items)
     }
 
     fn all_physical_desc_words_equal(&self, words: &[(u64, [u8; 32])]) -> Option<bool> {

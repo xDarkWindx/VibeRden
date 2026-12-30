@@ -1518,6 +1518,43 @@ impl DirtySurfaceIndex {
                     .is_some_and(|&(s, _)| s < start.saturating_add(len))
             })
     }
+
+    /// Marks every `Pending` item in `items` that overlaps a dirty resident surface as `Skipped`,
+    /// taking the read lock at most once for the whole batch after a lock-free envelope pre-check.
+    pub(crate) fn mark_overlaps_hot_batch(
+        &self,
+        env_min: u64,
+        env_max: u64,
+        items: &mut [viberden_gpu_core::maxwell::HotPageDiffItem<'_>],
+    ) {
+        if items.is_empty() || !self.may_overlap_pa_bounds(env_min, env_max) {
+            return;
+        }
+        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        if st.merged.is_empty() {
+            return;
+        }
+        for item in items.iter_mut() {
+            if !matches!(
+                item.outcome,
+                viberden_gpu_core::maxwell::HotPageDiffOutcome::Pending
+            ) {
+                continue;
+            }
+            let len = item.shadow.len() as u64;
+            if len == 0 {
+                continue;
+            }
+            let start = item.phys_addr;
+            let end = start.saturating_add(len);
+            let idx = st
+                .merged
+                .partition_point(|&(s, l)| s.saturating_add(l) <= start);
+            if st.merged.get(idx).is_some_and(|&(s, _)| s < end) {
+                item.outcome = viberden_gpu_core::maxwell::HotPageDiffOutcome::Skipped;
+            }
+        }
+    }
 }
 
 impl DirtySurfaceIndex {

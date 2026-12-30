@@ -685,6 +685,27 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.overlaps_exact_phys(phys_ranges)
     }
 
+    /// Marks every `Pending` item in `items` overlapping a dirty resident surface or exact
+    /// compute-written SSBO bytes as `Skipped`, locking each index at most once for the batch.
+    pub fn mark_overlaps_dirty_hot_batch(
+        &self,
+        env_min: u64,
+        env_max: u64,
+        items: &mut [viberden_gpu_core::maxwell::HotPageDiffItem<'_>],
+    ) {
+        if items.is_empty() || env_min >= env_max {
+            return;
+        }
+        if self.dirty_surfaces.count() > 0 {
+            self.dirty_surfaces
+                .mark_overlaps_hot_batch(env_min, env_max, items);
+        }
+        if self.dirty_ssbos.count() > 0 {
+            self.dirty_ssbos
+                .mark_overlaps_exact_phys_hot_batch(env_min, env_max, items);
+        }
+    }
+
     /// Returns `(allowed_future_producer_ids, earliest_future_op_seq)` for an `ImageStage`
     /// clean-surface watch at `cur_op`, or `None` if an in-flight landing or pre-`cur_op` SSBO
     /// write overlaps `phys_ranges`.

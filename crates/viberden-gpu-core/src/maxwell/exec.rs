@@ -371,6 +371,27 @@ pub type ImageProducerMark<'a> = (u64, &'a [(u64, u64)], bool);
 /// An image producer whose owned byte ranges are trimmed: `(image_id, cut_phys_ranges)`.
 pub type ImageProducerTrim<'a> = (u64, &'a [(u64, u64)]);
 
+/// Outcome for one page processed by [`GpuMemoryBus::diff_hot_physical_pages_batch`].
+#[derive(Debug)]
+pub enum HotPageDiffOutcome {
+    /// Not yet checked.
+    Pending,
+    /// Could not read non-landingly (overlaps GPU producer, in-flight write, undo, or OOB).
+    Skipped,
+    /// Guest RAM bytes matched `shadow` (unchanged).
+    Unchanged,
+    /// `shadow` was updated in place; `(rel_off, changed_bytes)` covers the modified subrange.
+    Changed(usize, Vec<u8>),
+}
+
+/// Input/output entry for [`GpuMemoryBus::diff_hot_physical_pages_batch`].
+#[derive(Debug)]
+pub struct HotPageDiffItem<'a> {
+    pub phys_addr: u64,
+    pub shadow: &'a mut [u8],
+    pub outcome: HotPageDiffOutcome,
+}
+
 /// Synchronous GPU virtual memory and Host1x syncpoint bus used by [`MaxwellChannelExecutor`].
 pub trait GpuMemoryBus: GpuMemoryReader {
     /// Writes `src` bytes starting at `gpu_va`.
@@ -588,6 +609,22 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         _dst: &mut [u8],
     ) -> Option<bool> {
         None
+    }
+
+    /// Batch-diffs hot physical pages directly against their shadow copies without landing any
+    /// GPU producer. `phys_min..phys_max` is a conservative physical envelope covering every item
+    /// in `items`, allowing bus layers to check in-flight image writes, dirty surfaces, and dirty
+    /// SSBOs once per batch instead of once per 4 KiB page.
+    ///
+    /// Returns `true` when the bus resolved every `HotPageDiffOutcome::Pending` item; `false`
+    /// instructs the caller to fall back to per-page `read_physical_if_changed`.
+    fn diff_hot_physical_pages_batch(
+        &self,
+        _phys_min: u64,
+        _phys_max: u64,
+        _items: &mut [HotPageDiffItem<'_>],
+    ) -> bool {
+        false
     }
 
     /// Checks whether every `(phys_addr, expected_32b)` descriptor word matches guest RAM in a

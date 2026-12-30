@@ -7011,6 +7011,20 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
             .read_physical_if_changed_in_place(paddr, buf)
     }
 
+    /// Single-pass physical page diff directly into `shadow` (see
+    /// [`DeviceMemory::diff_physical_into_shadow`]).
+    #[inline]
+    pub fn diff_physical_into_shadow(
+        &self,
+        paddr: GuestPAddr,
+        shadow: &mut [u8],
+        scratch_tail: &mut [u8; 4096],
+    ) -> Result<Option<(usize, Vec<u8>)>, HostMemoryError> {
+        self.host
+            .device_memory
+            .diff_physical_into_shadow(paddr, shadow, scratch_tail)
+    }
+
     /// Direct-physical GPU inline write with optional `CbEqualSkip` (see
     /// [`HostMemory::try_write_physical_gpu_inline`]).
     pub fn try_write_physical_gpu_inline<F: FnMut() -> bool>(

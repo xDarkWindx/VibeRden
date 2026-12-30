@@ -2,7 +2,37 @@
 
 use std::ops::BitOr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static RP_BEGINS: AtomicU64 = AtomicU64::new(0);
+static RP_REUSES: AtomicU64 = AtomicU64::new(0);
+static RP_ZETA_RO_KEPT: AtomicU64 = AtomicU64::new(0);
+static RP_ZETA_RO_FB_BREAK: AtomicU64 = AtomicU64::new(0);
+static RP_ZETA_UPGRADE_BREAK: AtomicU64 = AtomicU64::new(0);
+static RP_OUTSIDE_PASS_BREAK: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn record_rp_batch_totals(begins: u32, reuses: u32) {
+    if begins != 0 {
+        RP_BEGINS.fetch_add(u64::from(begins), Ordering::Relaxed);
+    }
+    if reuses != 0 {
+        RP_REUSES.fetch_add(u64::from(reuses), Ordering::Relaxed);
+    }
+}
+
+/// Returns `[begins, reuses, zeta_ro_kept, zeta_ro_fb_break, zeta_upgrade_break, outside_pass_break]`.
+#[must_use]
+pub fn global_render_pass_diag() -> [u64; 6] {
+    [
+        RP_BEGINS.load(Ordering::Relaxed),
+        RP_REUSES.load(Ordering::Relaxed),
+        RP_ZETA_RO_KEPT.load(Ordering::Relaxed),
+        RP_ZETA_RO_FB_BREAK.load(Ordering::Relaxed),
+        RP_ZETA_UPGRADE_BREAK.load(Ordering::Relaxed),
+        RP_OUTSIDE_PASS_BREAK.load(Ordering::Relaxed),
+    ]
+}
 
 use ash::vk;
 use ash::vk::{
@@ -70,6 +100,37 @@ pub(super) struct ActiveRenderPassKey {
     stencil_view: Option<(vk::ImageView, vk::ImageLayout, bool)>,
 }
 
+impl ActiveRenderPassKey {
+    #[inline]
+    fn matches_asymmetric(&self, want: &Self, allow_zeta_ro_in_writable: bool) -> bool {
+        if self.render_area != want.render_area
+            || self.layers != want.layers
+            || self.rasterizer_discard != want.rasterizer_discard
+            || self.color_view_count != want.color_view_count
+            || self.color_views.get(..self.color_view_count)
+                != want.color_views.get(..want.color_view_count)
+        {
+            return false;
+        }
+        let att_ok = |active: Option<(vk::ImageView, vk::ImageLayout, bool)>,
+                      desired: Option<(vk::ImageView, vk::ImageLayout, bool)>| {
+            match (active, desired) {
+                (None, None) => true,
+                (Some((av, al, aw)), Some((wv, wl, ww))) => {
+                    av == wv && al == wl && (aw == ww || (allow_zeta_ro_in_writable && aw && !ww))
+                }
+                _ => false,
+            }
+        };
+        att_ok(self.depth_view, want.depth_view) && att_ok(self.stencil_view, want.stencil_view)
+    }
+
+    #[inline]
+    fn is_zeta_writable(&self) -> bool {
+        self.depth_view.is_some_and(|(_, _, w)| w) || self.stencil_view.is_some_and(|(_, _, w)| w)
+    }
+}
+
 /// Reusable per-draw scratch vectors owned by [`Maxwell3dVkSession`] so steady-state resident
 /// draws avoid per-draw Windows process-heap alloc/free churn.
 #[derive(Default)]
@@ -125,6 +186,26 @@ pub(super) struct ActivePassFastKey {
     rts: [Option<(ImageHandle, vk::Format)>; MAX_COLOR_ATTACHMENTS],
     zeta: Option<(ImageHandle, bool)>,
     rasterizer_discard: bool,
+}
+
+impl ActivePassFastKey {
+    #[inline]
+    fn matches_asymmetric(&self, want: &Self, allow_zeta_ro_in_writable: bool) -> bool {
+        if self.layers != want.layers
+            || self.rt_count != want.rt_count
+            || self.rasterizer_discard != want.rasterizer_discard
+            || self.rts != want.rts
+        {
+            return false;
+        }
+        match (self.zeta, want.zeta) {
+            (None, None) => true,
+            (Some((ah, aw)), Some((wh, ww))) => {
+                ah == wh && (aw == ww || (allow_zeta_ro_in_writable && aw && !ww))
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Maxwell3dVkSession {
@@ -1104,6 +1185,9 @@ impl Maxwell3dVkSession {
                 || any_direct_tex_barrier
                 || !transient.storage_images.is_empty();
             if needs_outside_pass {
+                if self.active_render_pass.is_some() {
+                    RP_OUTSIDE_PASS_BREAK.fetch_add(1, Ordering::Relaxed);
+                }
                 self.end_active_render_pass(&dev, cb);
             }
 
@@ -1441,9 +1525,42 @@ impl Maxwell3dVkSession {
                 } else {
                     None
                 };
+                // Asymmetric depth-write reuse under `feedback_barrier=general`: if the active
+                // pass already opened with a writable depth/stencil attachment (`store_op=STORE`),
+                // a subsequent read-only depth draw on the same attachments does not need to end
+                // the render pass unless it samples that depth surface (two-way feedback barrier).
+                // Passes that opened read-only (`store_op=NONE`) stay read-only and never pay an
+                // unnecessary depth store.
+                let mut zeta_ro_kept = false;
+                let mut allow_zeta_ro_in_writable = false;
+                let mut zeta_ro_fb_broke = false;
+                if self.use_general_resident_layout
+                    && !zeta_writes_pass
+                    && let Some(zh) = zeta_handle
+                    && self
+                        .active_render_pass
+                        .as_ref()
+                        .is_some_and(ActiveRenderPassKey::is_zeta_writable)
+                {
+                    let samples_bound_zeta = direct_tex_transitions.iter().any(|&(h, _)| h == zh)
+                        || (p.uses_bindless_heap()
+                            && self.bindless_heap.as_ref().is_some_and(|bh| {
+                                self.resident_surfaces
+                                    .get_by_handle(zh)
+                                    .is_some_and(|e| {
+                                        e.views.values().any(|v| bh.active_contains_view(*v))
+                                    })
+                            }));
+                    if samples_bound_zeta {
+                        zeta_ro_fb_broke = true;
+                    } else {
+                        allow_zeta_ro_in_writable = true;
+                    }
+                }
                 let fast_reuse_hit = if let Some(fk) = fast_pass_key
                     && self.active_render_pass.is_some()
-                    && self.active_pass_fast == Some(fk)
+                    && let Some(active_fk) = self.active_pass_fast
+                    && active_fk.matches_asymmetric(&fk, allow_zeta_ro_in_writable)
                 {
                     let rt_layout = if self.use_general_resident_layout {
                         Lay::GENERAL
@@ -1461,7 +1578,7 @@ impl Maxwell3dVkSession {
                                     .get_by_handle(*h)
                                     .is_some_and(|e| e.current_layout == rt_layout),
                             });
-                    let zeta_ready = match fk.zeta {
+                    let zeta_ready = match active_fk.zeta {
                         Some((zh, zw)) => {
                             let z_layout = if self.use_general_resident_layout {
                                 Lay::GENERAL
@@ -1476,11 +1593,21 @@ impl Maxwell3dVkSession {
                         }
                         None => true,
                     };
-                    rts_ready && zeta_ready
+                    if rts_ready && zeta_ready {
+                        if active_fk.zeta != fk.zeta {
+                            zeta_ro_kept = true;
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
                 if fast_reuse_hit {
+                    if zeta_ro_kept {
+                        RP_ZETA_RO_KEPT.fetch_add(1, Ordering::Relaxed);
+                    }
                     self.gpu_prof_pass_reuses = self.gpu_prof_pass_reuses.saturating_add(1);
                     if let Some((_, draws, _)) = self.gpu_profiler.pass_span.as_mut() {
                         *draws = draws.saturating_add(1);
@@ -1668,15 +1795,37 @@ impl Maxwell3dVkSession {
                             stencil_view_key
                         },
                     };
-                    let reuse_pass = self.active_render_pass.as_ref() == Some(&desired_pass_key)
-                        && all_layouts_ready;
+                    let reuse_pass = all_layouts_ready
+                        && self.active_render_pass.as_ref().is_some_and(|active| {
+                            active.matches_asymmetric(&desired_pass_key, allow_zeta_ro_in_writable)
+                        });
                     if reuse_pass {
-                        self.active_pass_fast = fast_pass_key;
+                        let kept_writable = self
+                            .active_render_pass
+                            .as_ref()
+                            .is_some_and(|active| active != &desired_pass_key);
+                        if kept_writable {
+                            RP_ZETA_RO_KEPT.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            self.active_pass_fast = fast_pass_key;
+                        }
                         self.gpu_prof_pass_reuses = self.gpu_prof_pass_reuses.saturating_add(1);
                         if let Some((_, draws, _)) = self.gpu_profiler.pass_span.as_mut() {
                             *draws = draws.saturating_add(1);
                         }
                     } else {
+                        if let Some(active) = self.active_render_pass.as_ref() {
+                            if zeta_ro_fb_broke
+                                && active.matches_asymmetric(&desired_pass_key, true)
+                            {
+                                RP_ZETA_RO_FB_BREAK.fetch_add(1, Ordering::Relaxed);
+                            } else if !active.is_zeta_writable()
+                                && desired_pass_key.is_zeta_writable()
+                                && desired_pass_key.matches_asymmetric(active, true)
+                            {
+                                RP_ZETA_UPGRADE_BREAK.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         self.end_active_render_pass(&dev, cb);
                         let rt_layout = if self.use_general_resident_layout {
                             Lay::GENERAL

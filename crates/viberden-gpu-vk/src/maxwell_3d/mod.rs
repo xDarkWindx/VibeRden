@@ -87,6 +87,7 @@ pub(crate) use copy_images::TexelsBeside;
 pub use descriptors::{
     Maxwell3dStorageImageInput, global_desc_diag, global_desc_pm_diag, global_desc_ubo_np_split,
 };
+pub use resident_draw::global_render_pass_diag;
 use descriptors::{
     DescSetCache, PreparedSet0, UniformKeepCache, create_persistent_descriptor_pool,
     create_reusable_descriptor_pool,

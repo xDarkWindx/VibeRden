@@ -26917,6 +26917,13 @@ fn finish_run_session_artifacts(
                 "[Stop] desc_pm_diag: rot={} inv=(surf:{} fb:{} mc:{} tex:{} gone:{}) miss=(cold:{} tomb:{} ubo:{}(rg:{}) ssbo:{}(off:{}) img:{} multi:{})",
                 pm[0], pm[1], pm[2], pm[3], pm[4], pm[5], pm[6], pm[7], pm[8], pm[9], pm[10], pm[11], pm[12], pm[13],
             ))?;
+            let rp = viberden_gpu_vk::global_render_pass_diag();
+            if rp[0] != 0 || rp[1] != 0 {
+                writer.write_config_line(&format!(
+                    "[Stop] render_pass_diag: begins={} reuses={} zeta_ro_kept={} zeta_ro_fb_break={} zeta_up_break={} outside_break={}",
+                    rp[0], rp[1], rp[2], rp[3], rp[4], rp[5],
+                ))?;
+            }
         }
         let fpb = viberden_gpu_core::maxwell::global_front_pb_diag();
         if fpb.iter().any(|&v| v > 0) {

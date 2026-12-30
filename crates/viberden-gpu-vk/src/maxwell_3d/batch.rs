@@ -584,6 +584,10 @@ impl Maxwell3dVkSession {
 
     /// Closes the profiled span of a command buffer about to be submitted.
     fn end_command_buffer_profile(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
+        super::resident_draw::record_rp_batch_totals(
+            self.gpu_prof_pass_begins,
+            self.gpu_prof_pass_reuses,
+        );
         if let Some(span) = self.gpu_profiler.command_buffer_span.take() {
             self.gpu_profiler.end(dev, cb, span);
             let label = format!(

@@ -1151,16 +1151,26 @@ impl SharedImageWrites {
         let pa_pg_start = page_start(pa);
         let pa_pg_end = page_end(end);
         // O(1) fast path when the image stage has already retired every earlier report run:
-        // drop all stale runs in place and publish only the new run's page metadata so we never
-        // scan up to 64 dead runs or let retired report pages pollute the bloom/exact filter.
+        // if a single cached run already contains `[pa, end)`, just bump its `op_seq` without
+        // touching `meta` or the seqlock; otherwise drop all stale runs in place and publish only
+        // the new run's page metadata.
         if last_atomic.load(Ordering::Relaxed) <= images_seq {
+            if runs.len() == 1
+                && let Some(only) = runs.first_mut()
+                && pa >= only.start
+                && end <= only.end
+            {
+                only.op_seq = op_seq;
+                last_atomic.store(op_seq, Ordering::Release);
+                return;
+            }
             runs.clear();
             runs.push(ReportRun {
                 op_seq,
                 start: pa,
                 end,
             });
-            *prune_at = 32;
+            *prune_at = 64;
             let new_bloom = Self::report_page_mask(pa, end);
             let mut new_exact_count = 0_usize;
             let mut new_exact = [0_u64; REPORT_EXACT_PAGES];
@@ -1335,7 +1345,27 @@ impl SharedImageWrites {
                 start: pa,
                 end,
             });
-            *prune_at = runs.len().saturating_mul(2).clamp(32, 64);
+            // Sort and coalesce overlapping or `REPORT_GAP`-adjacent runs so out-of-order query
+            // reports collapse into minimal contiguous runs instead of fragmenting `runs`.
+            if runs.len() > 1 {
+                runs.sort_unstable_by_key(|r| r.start);
+                let mut w = 0_usize;
+                for r in 1..runs.len() {
+                    let cur = runs[r];
+                    let prev = &mut runs[w];
+                    if cur.start <= prev.end.saturating_add(REPORT_GAP) {
+                        prev.end = prev.end.max(cur.end);
+                        prev.op_seq = prev.op_seq.max(cur.op_seq);
+                    } else {
+                        w = w.saturating_add(1);
+                        runs[w] = cur;
+                    }
+                }
+                runs.truncate(w.saturating_add(1));
+            }
+            // Amortized O(1) prune threshold: never cap below `runs.len() * 2` when >64 live
+            // report runs are in flight simultaneously.
+            *prune_at = runs.len().saturating_mul(2).max(64);
             if pruned {
                 let mut mn = u64::MAX;
                 let mut mx = 0_u64;

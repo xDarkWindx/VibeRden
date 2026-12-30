@@ -419,6 +419,7 @@ enum DescRearmOutcome {
         armed_epoch: Option<u64>,
         writes_seen: WritesSeen,
         watched_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
+        desc_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
     },
     /// A concurrent write modified descriptor bytes while re-arming; treat as a cache miss.
     Raced,
@@ -567,6 +568,7 @@ fn try_rearm_desc_pages(
     let pre_rearm_armed = bus.armed_invalidation_epoch();
     let mut fresh_stamps: Vec<(PageIndex, ContentEpoch)> =
         Vec::with_capacity(tex_page_stamps.len().saturating_add(desc_pages.len()));
+    let mut desc_stamps: Vec<(PageIndex, ContentEpoch)> = Vec::with_capacity(desc_pages.len());
     fresh_stamps.extend_from_slice(tex_page_stamps);
     for page_va in desc_pages {
         let _arm_site =
@@ -597,6 +599,7 @@ fn try_rearm_desc_pages(
                         },
                     );
                 }
+                desc_stamps.extend_from_slice(&stamps);
                 fresh_stamps.extend(stamps);
             }
             _ => {
@@ -621,10 +624,13 @@ fn try_rearm_desc_pages(
     }
     fresh_stamps.sort_unstable_by_key(|&(page, _)| page);
     fresh_stamps.dedup_by_key(|(page, _)| *page);
+    desc_stamps.sort_unstable_by_key(|&(page, _)| page);
+    desc_stamps.dedup_by_key(|(page, _)| *page);
     DescRearmOutcome::Rearmed {
         armed_epoch: all_static_tex_armed.then_some(pre_rearm_armed).flatten(),
         writes_seen: pre_rearm_writes,
         watched_page_stamps: Box::from(fresh_stamps),
+        desc_page_stamps: Box::from(desc_stamps),
     }
 }
 
@@ -683,6 +689,10 @@ pub(super) struct StageTexBankMemo {
     /// Lock-free 2 MiB physical region epochs covering ONLY TIC/TSC descriptor pages, so
     /// `desc_pages_volatile` entries skip `validate_desc_words` when unrelated 2 MiB regions write.
     desc_region_epochs: RegionEpochs,
+    /// Exact 4 KiB RO-armed page stamps covering ONLY TIC/TSC descriptor pages, allowing lock-free
+    /// `validate_gpu_page_epochs` hits when an unrelated page in the same 2 MiB region writes even
+    /// when large (>64 page) textures overflow `watched_page_stamps`.
+    desc_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
     /// Exact 32-byte TIC/TSC descriptor bytes (with pre-resolved single-span physical address for
     /// zero-GMMU `bytes_equal_physical` validation) checked when descriptor pages share a 4 KiB
     /// page with hot UBO writes.
@@ -1781,8 +1791,10 @@ impl ImageStage {
                                             armed_epoch,
                                             writes_seen: rearm_writes,
                                             watched_page_stamps,
+                                            desc_page_stamps,
                                         }) => {
                                             m.watched_page_stamps = watched_page_stamps;
+                                            m.desc_page_stamps = desc_page_stamps;
                                             m.watched_armed_region_epochs =
                                                 ArmedRegionEpochs::capture(
                                                     bus,
@@ -1848,13 +1860,17 @@ impl ImageStage {
                     } else if m.desc_words_valid && validate_tex_ok(m, &mut self.texture_cache, bus)
                     {
                         if can_trust_epochs
-                            && !m.desc_region_epochs.is_empty()
-                            && m.desc_region_epochs.is_valid(bus)
+                            && ((!m.desc_region_epochs.is_empty()
+                                && m.desc_region_epochs.is_valid(bus))
+                                || (!m.desc_page_stamps.is_empty()
+                                    && bus.validate_gpu_page_epochs(&m.desc_page_stamps)))
                         {
-                            // Only a large (>64 page) static texture's 2 MiB region saw an
-                            // unrelated write; descriptor pages were untouched. Refresh epochs
-                            // without latching `desc_pages_volatile`.
+                            // Descriptor pages are still RO-armed and untouched (only an unrelated
+                            // page in the same 2 MiB region or a large texture's region changed).
+                            // Refresh epochs without re-reading descriptors or calling `arm_ro`.
+                            m.desc_region_epochs.follow(writes_seen, bus);
                             m.watched_region_epochs.follow(writes_seen, bus);
+                            m.watched_armed_region_epochs.follow(writes_seen, bus);
                             m.global_write_epoch = cg;
                             m.non_inline_write_epoch = cur_non_inline_tex;
                             m.inline_page_seq = cur_inline_seq_tex;
@@ -1879,8 +1895,10 @@ impl ImageStage {
                                     armed_epoch,
                                     writes_seen: rearm_writes,
                                     watched_page_stamps,
+                                    desc_page_stamps,
                                 } => {
                                     m.watched_page_stamps = watched_page_stamps;
+                                    m.desc_page_stamps = desc_page_stamps;
                                     m.watched_armed_region_epochs =
                                         ArmedRegionEpochs::capture(bus, &m.watched_page_stamps)
                                             .read_since(rearm_writes, bus);
@@ -2091,6 +2109,12 @@ impl ImageStage {
                 && memo_textures_ok
             {
                 let desc_region_epochs = RegionEpochs::from_pairs(watched_epochs.regions);
+                let desc_page_stamps: Box<[(PageIndex, ContentEpoch)]> =
+                    if all_pages_covered && !watched_epochs.pages.is_empty() {
+                        Box::from(watched_epochs.pages.as_slice())
+                    } else {
+                        Box::from([])
+                    };
                 let mut tex_only_regions: Vec<(usize, u64)> = Vec::new();
                 let mut all_tex_regions_ok = true;
                 let mut has_any_static_tex = false;
@@ -2419,6 +2443,7 @@ impl ImageStage {
                         tex_region_epochs,
                         tex_armed_region_epochs,
                         desc_region_epochs,
+                        desc_page_stamps,
                         desc_words,
                         desc_words_valid,
                         desc_pages_volatile: false,

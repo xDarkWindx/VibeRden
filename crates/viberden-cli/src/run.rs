@@ -27203,7 +27203,7 @@ fn finish_run_session_artifacts(
         if sp[0] > 0 || sp[1] > 0 || sp[2] > 0 || sp[3] > 0 || sp[5] > 0 || sp[6] > 0 || sp[10] > 0
         {
             writer.write_config_line(&format!(
-                "[Stop] ssbo_probe_diag: fast_ro={} fast_stamp={} dirty_fast={} dirty_ref={}/{:.1}ms ro_clean={}(hot:{} gmmu:{} oth:{}) hot_why=(surf:{} sub:{}(new:{} same:{} unchk:{}) inl:{} ni:{}) patch={}/{:.1}ms hot_ms={:.1} host_upg={} miss={} ev=(lru:{} inv:{} join:{}) no_stamps={}",
+                "[Stop] ssbo_probe_diag: fast_ro={} fast_stamp={} dirty_fast={} dirty_ref={}/{:.1}ms ro_clean={}(hot:{} gmmu:{} oth:{}) hot_why=(surf:{} sub:{}(new:{} same:{}(max_hp:{}) unchk:{}) inl:{} ni:{}) patch={}/{:.1}ms hot_ms={:.1} host_upg={} miss={} ev=(lru:{} inv:{} join:{}) no_stamps={}",
                 sp[0],
                 sp[1],
                 sp[2],
@@ -27217,6 +27217,7 @@ fn finish_run_session_artifacts(
                 sp[20],
                 sp[23],
                 sp[24],
+                sp[26],
                 sp[25],
                 sp[21],
                 sp[22],
@@ -27230,6 +27231,21 @@ fn finish_run_session_artifacts(
                 sp[14],
                 sp[15],
             ))?;
+            let nss = viberden_gpu_vk::global_ssbo_no_stamps_samples();
+            if !nss.is_empty() {
+                let items: Vec<String> = nss
+                    .iter()
+                    .map(|&(base, len, min_b, end_opt, j, ek)| {
+                        format!(
+                            "(va={base:#x} len={len:#x} min={min_b:#x} end={end_opt:?} j={j} ek={ek})"
+                        )
+                    })
+                    .collect();
+                writer.write_config_line(&format!(
+                    "[Stop] ssbo_no_stamps_samples: {}",
+                    items.join(" "),
+                ))?;
+            }
         }
         let spd = viberden_gpu_vk::global_ssbo_patch_diag();
         if spd[0] > 0 || spd[4] > 0 || spd[5] > 0 || spd[8] > 0 || spd[10] > 0 || spd[11] > 0 {

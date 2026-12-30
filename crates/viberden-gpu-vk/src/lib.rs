@@ -89,7 +89,7 @@ pub use maxwell_3d_sink::{
     global_clear_diag, global_cp_ssbo_diag, global_heap_diag, global_heap_ns_diag,
     current_ssbo_arm_site, global_image_write_wait_causes, global_rt_miss_diag,
     global_ssbo_patch_diag,
-    global_ssbo_probe_diag, global_unknown_write_src_counts,
+    global_ssbo_no_stamps_samples, global_ssbo_probe_diag, global_unknown_write_src_counts,
     ZPassNarrowReason, enter_data_op_seq, enter_image_op_seq, fetch_maxwell_shader_bytecode,
     fetch_maxwell_textures_2d, map_maxwell_blend_factor, map_maxwell_blend_op,
     map_maxwell_compare_op, map_maxwell_cull_face, map_maxwell_front_face, map_maxwell_rt_format,

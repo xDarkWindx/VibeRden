@@ -74,6 +74,20 @@ static SSBO_DREF_PARTIAL_N: AtomicU64 = AtomicU64::new(0);
 static SSBO_HOT_SUB_NEW: AtomicU64 = AtomicU64::new(0);
 static SSBO_HOT_SUB_SAME: AtomicU64 = AtomicU64::new(0);
 static SSBO_HOT_SUB_UNCHK: AtomicU64 = AtomicU64::new(0);
+static SSBO_HOT_SAME_MAX_PAGES: AtomicU64 = AtomicU64::new(0);
+static SSBO_NO_STAMPS_SAMPLES: std::sync::LazyLock<
+    std::sync::Mutex<Vec<(u64, u64, u64, Option<u64>, bool, u8)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Returns up to 8 `(base, len, min_bytes, reach_end, joined, end_kind)` samples where
+/// `NewWindowWatch::begin` returned `stamps: None` (`no_stamps`).
+#[must_use]
+pub fn global_ssbo_no_stamps_samples() -> Vec<(u64, u64, u64, Option<u64>, bool, u8)> {
+    SSBO_NO_STAMPS_SAMPLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
 thread_local! {
     static CURRENT_ARM_RO_SITE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -146,7 +160,7 @@ pub fn global_ssbo_patch_diag() -> [u64; 20] {
 
 /// Returns SSBO probe breakdown counters and nanosecond totals.
 #[must_use]
-pub fn global_ssbo_probe_diag() -> [u64; 26] {
+pub fn global_ssbo_probe_diag() -> [u64; 27] {
     [
         SSBO_P_FAST_RO.load(Ordering::Relaxed),
         SSBO_P_FAST_STAMP.load(Ordering::Relaxed),
@@ -174,6 +188,7 @@ pub fn global_ssbo_probe_diag() -> [u64; 26] {
         SSBO_HOT_SUB_NEW.load(Ordering::Relaxed),
         SSBO_HOT_SUB_SAME.load(Ordering::Relaxed),
         SSBO_HOT_SUB_UNCHK.load(Ordering::Relaxed),
+        SSBO_HOT_SAME_MAX_PAGES.load(Ordering::Relaxed),
     ]
 }
 
@@ -705,6 +720,11 @@ pub(super) struct SsboContentEntry {
     /// `DirtySurfaceIndex::generation()` when `leave_out_drawn_hot_pages` last checked
     /// `DirtySurfaceIndex` (`u64::MAX` when unchecked).
     hot_surfaces_checked_gen: u64,
+    /// Number of same-submit hot-page refreshes observed in the current submit.
+    hot_same_sub_misses: u16,
+    /// Hysteresis counter: while `> 0`, `is_new_submit` batch-syncs all `hot_pages` (even when
+    /// `hot_pages.len() > 256`) so multi-slice dynamic rings coalesce into one `Patch` per submit.
+    hot_batch_cooldown: u8,
     /// `DirtySsboIndex::land_gen` when one or more `hot_pages` were skipped as 100% covered by
     /// this entry's own GPU writes (`written_covered`). Valid until a landing bumps `land_gen`
     /// or the next submit starts.
@@ -1791,7 +1811,7 @@ impl SsboContentCache {
                 entry.hot_surfaces_checked_gen = surf_gen;
             }
         }
-        let (is_new_submit, content_id, dirty_hot_only) = {
+        let (is_new_submit, content_id, dirty_hot_only, batch_all_hot) = {
             let Some(entry) = self.entries.get_mut(&entry_base) else {
                 return;
             };
@@ -1800,6 +1820,10 @@ impl SsboContentCache {
             }
             let same_submit = entry.hot_regions_submit_seq == cur_submit_seq;
             if same_submit {
+                entry.hot_same_sub_misses = entry.hot_same_sub_misses.saturating_add(1);
+                if entry.hot_same_sub_misses >= 4 {
+                    entry.hot_batch_cooldown = 16;
+                }
                 // One or more 2 MiB regions containing hot pages changed mid-submit (typically an
                 // unrelated inline CB write in the same 2 MiB region): check exact 4 KiB epochs
                 // ONLY for hot pages inside the changed region(s).
@@ -1889,19 +1913,21 @@ impl SsboContentCache {
                         self.scratch_hot_dirty = dirty_indices;
                         return;
                     }
-                    (false, entry.content_id, Some(dirty_indices))
+                    (false, entry.content_id, Some(dirty_indices), false)
                 } else {
                     for hp in &mut entry.hot_pages {
                         hp.checked_submit_seq = 0;
                     }
                     self.scratch_hot_dirty = dirty_indices;
-                    (false, entry.content_id, None)
+                    (false, entry.content_id, None, false)
                 }
             } else {
                 // New GPFIFO submit or mid-submit region recapture: snapshot region epochs BEFORE
                 // reading guest memory (`[D3]`). Clear every hot page's `checked_submit_seq` so
                 // pages checked before a mid-submit recapture are re-verified against the new
                 // baseline rather than skipped on `checked_submit_seq == cur_submit_seq`.
+                entry.hot_same_sub_misses = 0;
+                let batch_all = entry.hot_pages.len() <= 256 || entry.hot_batch_cooldown > 0;
                 for hp in &mut entry.hot_pages {
                     hp.checked_submit_seq = 0;
                 }
@@ -1945,7 +1971,7 @@ impl SsboContentCache {
                     entry.hot_non_inline_write_epoch = ni;
                 }
                 entry.hot_inline_hit_gen = cur_inline_gen;
-                (true, entry.content_id, None)
+                (true, entry.content_id, None, batch_all)
             }
         };
         let dirty_hot_only = if same_submit_check
@@ -2054,12 +2080,13 @@ impl SsboContentCache {
                     hot.checked_submit_seq = cur_submit_seq;
                 }
                 self.scratch_hot_dirty = only_indices;
-            } else if is_new_submit && entry.hot_pages.len() <= 256 {
+            } else if is_new_submit && batch_all_hot {
                 // Batch-sync all RAM-backed hot pages once on the first touch of a new submit so
                 // every changed page coalesces into a single `ResidentSsboUpdate::Patch` (avoiding
                 // per-draw mid-render-pass `Patch` splits and `same`-submit `ro_clean` misses).
                 // Unasked pages use strictly non-landing `read_physical_if_changed` and are left
                 // unchecked (never force-landed) if behind a GPU producer or in-flight image write.
+                let patches_before = patches.len();
                 for idx in 0..entry.hot_pages.len() {
                     let Some(hot) = entry.hot_pages.get_mut(idx) else {
                         continue;
@@ -2121,6 +2148,11 @@ impl SsboContentCache {
                             }
                         }
                     }
+                }
+                if patches.len().saturating_sub(patches_before) >= 2 {
+                    entry.hot_batch_cooldown = 16;
+                } else {
+                    entry.hot_batch_cooldown = entry.hot_batch_cooldown.saturating_sub(1);
                 }
             } else {
                 let va_lo = entry
@@ -4222,6 +4254,8 @@ impl SsboContentCache {
                             SSBO_HOT_SUB_UNCHK.fetch_add(1, Ordering::Relaxed);
                         } else {
                             SSBO_HOT_SUB_SAME.fetch_add(1, Ordering::Relaxed);
+                            SSBO_HOT_SAME_MAX_PAGES
+                                .fetch_max(entry.hot_pages.len() as u64, Ordering::Relaxed);
                         }
                     } else if !inline_clean {
                         SSBO_HOT_WHY_INL.fetch_add(1, Ordering::Relaxed);
@@ -5079,6 +5113,23 @@ impl SsboContentCache {
         } = watch
         else {
             SSBO_MISS_NO_STAMPS.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut samples) = SSBO_NO_STAMPS_SAMPLES.lock()
+                && samples.len() < 8
+            {
+                let end_kind = match window_end {
+                    WindowEnd::Unmapped => 0_u8,
+                    WindowEnd::DrawnSurface => 1_u8,
+                    WindowEnd::Cap => 2_u8,
+                };
+                samples.push((
+                    probe_base,
+                    len_u64,
+                    min_bytes,
+                    reach.end,
+                    joined.is_some(),
+                    end_kind,
+                ));
+            }
             if self.retire(probe_base) {
                 self.rebuild_hot_pages_bloom();
             }
@@ -5201,6 +5252,8 @@ impl SsboContentCache {
                 hot_checked_submit_seq: 0,
                 hot_regions_submit_seq: 0,
                 hot_surfaces_checked_gen: u64::MAX,
+    hot_same_sub_misses: 0,
+    hot_batch_cooldown: 0,
                 hot_written_covered_land_gen: None,
                 hot_va_min: usize::MAX,
                 hot_va_max: 0,
@@ -5432,6 +5485,8 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: cache.submit_seq,
             hot_regions_submit_seq: cache.submit_seq,
             hot_surfaces_checked_gen: u64::MAX,
+    hot_same_sub_misses: 0,
+    hot_batch_cooldown: 0,
             hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 4096,
@@ -5547,6 +5602,8 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: 0,
             hot_regions_submit_seq: 0,
             hot_surfaces_checked_gen: u64::MAX,
+    hot_same_sub_misses: 0,
+    hot_batch_cooldown: 0,
             hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 4096,
@@ -5690,6 +5747,8 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: 0,
             hot_regions_submit_seq: 0,
             hot_surfaces_checked_gen: u64::MAX,
+    hot_same_sub_misses: 0,
+    hot_batch_cooldown: 0,
             hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 8192,
@@ -5803,6 +5862,8 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: cache.submit_seq,
             hot_regions_submit_seq: cache.submit_seq,
             hot_surfaces_checked_gen: u64::MAX,
+    hot_same_sub_misses: 0,
+    hot_batch_cooldown: 0,
             hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 4096,
@@ -5903,6 +5964,8 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: cache.submit_seq,
             hot_regions_submit_seq: cache.submit_seq,
             hot_surfaces_checked_gen: u64::MAX,
+    hot_same_sub_misses: 0,
+    hot_batch_cooldown: 0,
             hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 4096,
@@ -6031,6 +6094,8 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: cache.submit_seq,
             hot_regions_submit_seq: cache.submit_seq,
             hot_surfaces_checked_gen: u64::MAX,
+    hot_same_sub_misses: 0,
+    hot_batch_cooldown: 0,
             hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 4096,
@@ -9176,6 +9241,8 @@ mod hot_page_tests {
             hot_checked_submit_seq: 0,
             hot_regions_submit_seq: 0,
             hot_surfaces_checked_gen: u64::MAX,
+    hot_same_sub_misses: 0,
+    hot_batch_cooldown: 0,
             hot_written_covered_land_gen: None,
             hot_va_min: usize::MAX,
             hot_va_max: 0,
@@ -9363,6 +9430,8 @@ mod hot_page_tests {
             hot_checked_submit_seq: cache.submit_seq,
             hot_regions_submit_seq: cache.submit_seq,
             hot_surfaces_checked_gen: u64::MAX,
+    hot_same_sub_misses: 0,
+    hot_batch_cooldown: 0,
             hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 0x1000,
@@ -9591,6 +9660,8 @@ mod hot_page_tests {
             hot_checked_submit_seq: 0,
             hot_regions_submit_seq: 0,
             hot_surfaces_checked_gen: u64::MAX,
+    hot_same_sub_misses: 0,
+    hot_batch_cooldown: 0,
             hot_written_covered_land_gen: None,
             hot_va_min: usize::MAX,
             hot_va_max: 0,

@@ -14,6 +14,7 @@ mod lower_mem;
 mod lower_ptr_array;
 mod lower_ptr_select;
 mod lower_tex;
+mod passthrough;
 mod structurize;
 
 pub use decode::{

@@ -961,6 +961,7 @@ fn emit_cfg_program(
     suppress_live_in_cbuf: bool,
 ) -> Result<ProgramPass, ShaderError> {
     let mut ctx = AmpereLowerCtx::new_for_cfg(header, config);
+    ctx.open_passthrough(config.geometry_passthrough);
     ctx.probing_origins = probing;
     ctx.suppress_live_in_cbuf = suppress_live_in_cbuf;
     ctx.known_ssbos.clone_from(known_ssbos);
@@ -1066,6 +1067,7 @@ fn emit_cfg_program(
     // Populate entry block last so only touched locals are initialized.
     ctx.cur_block = entry_block;
     ctx.init_cfg_entry_locals(Some(pc_local), loop_header);
+    ctx.copy_vertices_on_exits(loop_header)?;
 
     let origin_missing = ctx.origin_missing;
     let found_ssbos = std::mem::take(&mut ctx.known_ssbos);

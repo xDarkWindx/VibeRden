@@ -11,6 +11,7 @@ use crate::frontend::ampere::decode::{
     extract_wide_slot,
 };
 use crate::frontend::ampere::lower::AmpereLowerCtx;
+use crate::frontend::ampere::passthrough::VIEWPORT_MASK_OFFSET;
 use crate::header::PixelImap;
 use crate::ir::{AttrId, CmpOp, Inst, IrType, ShuffleMode, SysVal, ValueId, VoteOp};
 
@@ -18,7 +19,7 @@ use crate::ir::{AttrId, CmpOp, Inst, IrType, ShuffleMode, SysVal, ValueId, VoteO
 /// coarsely fragments are shaded; shading every pixel is the finest rate the guest could ask for.
 const SHADING_RATE_TABLE_INDEX: u32 = 0x5C;
 
-fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, ShaderError> {
+pub(super) fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, ShaderError> {
     if !byte_offset.is_multiple_of(4) {
         return Err(ShaderError::UnsupportedFeature {
             offset: insn_offset,
@@ -1021,6 +1022,11 @@ impl AmpereLowerCtx<'_> {
         let vtx_reg = u8::try_from(insn.bits(64, 8)).unwrap_or(REG_RZ);
         let components = u8::try_from(insn.bits(74, 2).saturating_add(1)).unwrap_or(1);
         let is_patch = insn.bits(76, 1) != 0;
+
+        if !is_patch && components == 1 && address == VIEWPORT_MASK_OFFSET {
+            let mask = self.read_u32(data_reg);
+            return self.store_viewport_mask(mask, guard, insn.offset);
+        }
 
         let mut stores: Vec<(AttrId, ValueId)> = Vec::with_capacity(usize::from(components));
         for c in 0..components {

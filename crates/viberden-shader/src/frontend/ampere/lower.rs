@@ -17,6 +17,7 @@ use crate::frontend::ampere::decode::{
 use crate::frontend::ampere::jump_table;
 use crate::frontend::ampere::lower_ptr_array::{ElementPointer, array_index};
 use crate::frontend::ampere::lower_ptr_select::GuardedPointer;
+use crate::frontend::ampere::passthrough::Passthrough;
 use crate::header::MaxwellHeader;
 use crate::ir::pass::{IrPassBudget, MemoCache, trace_unique_cbuf_origin};
 use crate::ir::{
@@ -125,12 +126,6 @@ pub fn lower_ampere(
     code: &[u8],
     config: &TranslateConfig,
 ) -> Result<AmpereLowerOutput, ShaderError> {
-    if header.geometry_passthrough() {
-        return Err(ShaderError::UnsupportedFeature {
-            offset: 0,
-            detail: "Ampere pass-through geometry program",
-        });
-    }
     let (raw_code, jump_entries) = jump_table::split_jump_tables(code);
     let insns = decode_instructions(raw_code)?;
     let indirect_branches = jump_table::indirect_branches(&insns, &jump_entries)?;
@@ -140,6 +135,9 @@ pub fn lower_ampere(
     }
 
     let mut ctx = AmpereLowerCtx::new(header, config);
+    ctx.open_passthrough(config.geometry_passthrough);
+    let start = ctx.cur_block;
+    ctx.init_viewport_mask();
     let mut decoded_count = 0u32;
     let mut terminated = false;
 
@@ -200,6 +198,7 @@ pub fn lower_ampere(
         ctx.emit(None, Inst::Return);
     }
 
+    ctx.copy_vertices_on_exits(start)?;
     let unknown_opcodes_mitigated = ctx.unknown_mitigated;
     Ok(AmpereLowerOutput {
         program: ctx.into_program(),
@@ -260,6 +259,7 @@ pub(super) struct AmpereLowerCtx<'a> {
     pub(super) element_locals: BTreeMap<(bool, u8), [LocalId; 2]>,
     bindless_budget: IrPassBudget,
     bindless_memo: MemoCache<CbufBinding>,
+    pub(super) passthrough: Option<Passthrough>,
 }
 
 fn init_program_metadata(
@@ -349,6 +349,7 @@ impl<'a> AmpereLowerCtx<'a> {
             element_locals: BTreeMap::new(),
             bindless_budget: IrPassBudget::new(config.ir_visit_budget),
             bindless_memo: MemoCache::default(),
+            passthrough: None,
         }
     }
 
@@ -547,6 +548,7 @@ impl<'a> AmpereLowerCtx<'a> {
                 },
             );
         }
+        self.init_viewport_mask();
         self.emit(None, Inst::Branch(first_block));
     }
 
@@ -1575,6 +1577,45 @@ impl<'a> AmpereLowerCtx<'a> {
             }
             0x355 | 0x356 | 0x91C | 0x91F => {
                 self.lower_bmov(insn, guard);
+                return Ok(());
+            }
+            // Geometry program counter load (`LEPC`) and native exit stub setup/finish
+            0x34E => {
+                if self.header.stage != ShaderStage::Geometry {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: insn.offset,
+                        detail: "Ampere LEPC only valid in Geometry stage",
+                    });
+                }
+                let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
+                if insn.bits(24, 8) != 0 || insn.words[1] != 0 || insn.words[2] != 0 || dst == 254
+                {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: insn.offset,
+                        detail: "Ampere LEPC unsupported encoding",
+                    });
+                }
+                if dst != REG_RZ {
+                    let lo = self.const_u32(insn.offset);
+                    let hi = self.const_u32(0);
+                    self.write_u32(dst, lo, guard);
+                    self.write_u32(dst.saturating_add(1), hi, guard);
+                }
+                return Ok(());
+            }
+            0x357 | 0x957 => {
+                if self.header.stage != ShaderStage::Geometry {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: insn.offset,
+                        detail: "Ampere geometry exit stub only valid in Geometry stage",
+                    });
+                }
+                if insn.bits(16, 8) != 0 || insn.words[1] != 0 || insn.words[2] != 0 {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: insn.offset,
+                        detail: "Ampere geometry exit stub unsupported encoding",
+                    });
+                }
                 return Ok(());
             }
             // Predicate logic

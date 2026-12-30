@@ -339,7 +339,8 @@ impl DataStage {
             }
         };
         let write_seq = self.next_work_seq();
-        let mut segments: Vec<(u64, u64, u64)> = Vec::new();
+        let mut segments = std::mem::take(&mut self.scratch_written_segments);
+        segments.clear();
         for &(start, end) in &missing {
             let Ok(phys) = self.phys_range_cache.resolve_slice(
                 GpuVAddr::new(entry_base.saturating_add(start)),
@@ -355,6 +356,7 @@ impl DataStage {
             }
         }
         if segments.is_empty() {
+            self.scratch_written_segments = segments;
             return Ok(());
         }
         // The index knows the bytes before memory traps on them: an access that traps looks for
@@ -370,24 +372,31 @@ impl DataStage {
             op_seq,
             written_meta,
         );
+        self.scratch_written_segments = segments;
         (self.ssbo_content_cache).mark_entry_gpu_dirty(entry_base, content_id);
         // Only these bytes: something else that is on the same page may be read and watched as if
         // the GPU had not written there.
         self.ssbo_content_cache
             .sync_armed_epoch_from_regions_before_self_mark(entry_base, content_id, bus);
-        let mut restamped_beside: Vec<(
-            viberden_types::PageIndex,
-            viberden_types::ContentEpoch,
-            viberden_types::ContentEpoch,
-        )> = Vec::new();
-        let mut reg_transitions: Vec<(usize, u64, u64)> = Vec::new();
-        let armed_triple = bus.mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
+        let mut restamped_beside = std::mem::take(&mut self.scratch_restamped_beside);
+        restamped_beside.clear();
+        let mut reg_transitions = std::mem::take(&mut self.scratch_reg_transitions);
+        reg_transitions.clear();
+        let armed_res = bus.mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
             ssbo_producer_id(content_id),
             &added.new_phys,
             write_seq,
             &mut restamped_beside,
             &mut reg_transitions,
-        )?;
+        );
+        let armed_triple = match armed_res {
+            Ok(v) => v,
+            Err(err) => {
+                self.scratch_restamped_beside = restamped_beside;
+                self.scratch_reg_transitions = reg_transitions;
+                return Err(err);
+            }
+        };
         let mut final_meta_rev = published_meta_rev;
         if let Some((pre_armed, post_armed, partial_preserved)) = armed_triple
             && self.ssbo_content_cache.note_self_producer_marked_with_beside(
@@ -409,6 +418,8 @@ impl DataStage {
             self.dirty_ssbos
                 .update_written_meta(content_id, updated_meta, op_seq);
         }
+        self.scratch_restamped_beside = restamped_beside;
+        self.scratch_reg_transitions = reg_transitions;
         if let Some(all) = &added.landing {
             // What was there before may be on its way to memory from before this write.
             bus.advance_gpu_image_producer_work_seq(
@@ -510,19 +521,25 @@ impl DataStage {
             // stamps and armed epochs so this window does not self-invalidate on next probe.
             self.ssbo_content_cache
                 .sync_armed_epoch_from_regions_before_self_mark(entry_base, content_id, bus);
-            let mut restamped_beside: Vec<(
-                viberden_types::PageIndex,
-                viberden_types::ContentEpoch,
-                viberden_types::ContentEpoch,
-            )> = Vec::new();
-            let mut reg_transitions: Vec<(usize, u64, u64)> = Vec::new();
-            let armed_triple = bus.mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
+            let mut restamped_beside = std::mem::take(&mut self.scratch_restamped_beside);
+            restamped_beside.clear();
+            let mut reg_transitions = std::mem::take(&mut self.scratch_reg_transitions);
+            reg_transitions.clear();
+            let armed_res = bus.mark_gpu_image_producer_ranges_with_armed_epochs_and_beside(
                 producer,
                 new,
                 write_seq,
                 &mut restamped_beside,
                 &mut reg_transitions,
-            )?;
+            );
+            let armed_triple = match armed_res {
+                Ok(v) => v,
+                Err(err) => {
+                    self.scratch_restamped_beside = restamped_beside;
+                    self.scratch_reg_transitions = reg_transitions;
+                    return Err(err);
+                }
+            };
             if let Some((pre_armed, post_armed, partial_preserved)) = armed_triple
                 && self.ssbo_content_cache.note_self_producer_marked_with_beside(
                     entry_base,
@@ -545,6 +562,8 @@ impl DataStage {
                 self.dirty_ssbos
                     .update_written_meta(content_id, updated_meta, op_seq);
             }
+            self.scratch_restamped_beside = restamped_beside;
+            self.scratch_reg_transitions = reg_transitions;
         }
         if let EarlyLandWriteSeqStatus::EarlyLandingActive(all) = status {
             bus.advance_gpu_image_producer_work_seq(producer, &others(&all, new), write_seq)?;

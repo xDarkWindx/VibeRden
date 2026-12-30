@@ -3298,20 +3298,9 @@ impl SsboContentCache {
             }
             let mut capped = false;
             let mut any_hot_written = false;
-            let mut affected_regs: Vec<usize> = Vec::new();
             for &(pa, len) in new_phys {
                 if len == 0 {
                     continue;
-                }
-                let p0 = pa >> 12;
-                let p1 = pa.saturating_add(len.saturating_sub(1)) >> 12;
-                for pg_idx in p0..=p1 {
-                    if let Ok(reg) = usize::try_from(
-                        (pg_idx << 12) >> viberden_types::REGION_WRITE_EPOCH_SHIFT,
-                    ) && !affected_regs.contains(&reg)
-                    {
-                        affected_regs.push(reg);
-                    }
                 }
                 // Only strictly-interior 100%-covered 4 KiB pages go into `gpu_written_pages`.
                 // Keep already-hot CPU/GPU shared pages in `hot_pages` (marking `is_behind` and
@@ -3352,6 +3341,7 @@ impl SsboContentCache {
             // `prev_ep` captured inside `lock_gate()`, proving zero intervening writes to that
             // page even if an unrelated region bumped global `armed_invalidation_epoch`.
             let mut stamps_updated = false;
+            let need_matched = !partial_boundary_pages.is_empty();
             let mut matched_restamped: Vec<PageIndex> = Vec::new();
             for &(pg, prev_ep, new_ep) in restamped_beside {
                 if let Ok(idx) = entry.page_stamps.binary_search_by_key(&pg, |&(p, _)| p)
@@ -3362,7 +3352,9 @@ impl SsboContentCache {
                         slot.1 = new_ep;
                         stamps_updated = true;
                     }
-                    matched_restamped.push(pg);
+                    if need_matched {
+                        matched_restamped.push(pg);
+                    }
                 }
             }
             let mut bad_regs: Vec<usize> = Vec::new();
@@ -3474,6 +3466,20 @@ impl SsboContentCache {
                 }
                 (removed_any_hot || stamps_updated, removed_any_hot)
             } else if entry.armed_invalidation_epoch == Some(pre_armed) {
+                let mut affected_regs: Vec<usize> = Vec::new();
+                for &(pa, len) in new_phys {
+                    if len == 0 {
+                        continue;
+                    }
+                    let r0 = pa >> viberden_types::REGION_WRITE_EPOCH_SHIFT;
+                    let r1 = pa.saturating_add(len.saturating_sub(1))
+                        >> viberden_types::REGION_WRITE_EPOCH_SHIFT;
+                    for reg_u64 in r0..=r1 {
+                        if let Ok(reg) = usize::try_from(reg_u64) && !affected_regs.contains(&reg) {
+                            affected_regs.push(reg);
+                        }
+                    }
+                }
                 let prev = entry.armed_invalidation_epoch;
                 let updated = entry.region_epochs.update_regions(bus, &affected_regs);
                 let cur_armed = bus.armed_invalidation_epoch();

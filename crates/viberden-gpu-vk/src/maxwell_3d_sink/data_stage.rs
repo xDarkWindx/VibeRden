@@ -128,6 +128,13 @@ pub(super) struct DataStage {
     pub(super) scratch_non_ssbo_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     pub(super) scratch_compute_rw_meta: Vec<WrittenWindow>,
     pub(super) scratch_written_ranges: Vec<WrittenRange>,
+    pub(super) scratch_written_segments: Vec<(u64, u64, u64)>,
+    pub(super) scratch_restamped_beside: Vec<(
+        viberden_types::PageIndex,
+        viberden_types::ContentEpoch,
+        viberden_types::ContentEpoch,
+    )>,
+    pub(super) scratch_reg_transitions: Vec<(usize, u64, u64)>,
     pub(super) scratch_early_copies: Vec<EarlyCopy>,
     pub(super) scratch_ctx_rts: Vec<Option<Maxwell3dRenderTarget>>,
     pub(super) scratch_ctx_formats: Vec<MaxwellRtFormat>,

@@ -49,7 +49,8 @@ struct Region {
 /// Regions of the task or mesh program being emitted.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MeshRegions {
-    payload: Region,
+    /// `None` in a mesh program without a task program: Vulkan forbids to declare it there.
+    payload: Option<Region>,
     attributes: Option<Region>,
     map: Option<Region>,
     primitive_count: Option<u32>,
@@ -164,8 +165,9 @@ impl SpirvBuilder<'_> {
     /// Declares the stage buffer regions of a task or mesh program.
     pub(super) fn declare_mesh_regions(&mut self, info: &MeshInfo) {
         self.capabilities.enable(SpvCapabilities::MESH_SHADING_EXT);
-        let payload = self.region(STORAGE_TASK_PAYLOAD_WORKGROUP_EXT, info.payload_words);
         let is_mesh = self.stage == ShaderStage::Mesh;
+        let payload = (!is_mesh || info.has_task)
+            .then(|| self.region(STORAGE_TASK_PAYLOAD_WORKGROUP_EXT, info.payload_words));
         let attributes = is_mesh.then(|| self.region(STORAGE_WORKGROUP, info.attribute_words()));
         let map = is_mesh.then(|| self.region(STORAGE_WORKGROUP, info.map_bytes()));
         let primitive_count = is_mesh.then(|| {
@@ -529,17 +531,18 @@ impl SpirvBuilder<'_> {
             )?;
             push_op(&mut self.body, OP_RETURN, &[]);
         } else {
-            self.region_store(regions.payload, task_count, zero);
+            let payload = regions.payload.ok_or_else(missing_mesh_info)?;
+            self.region_store(payload, task_count, zero);
             self.workgroup_barrier();
             self.value_op(OP_FUNCTION_CALL, self.ty_void, &[guest_fn]);
             self.workgroup_barrier();
-            let count = self.region_load(regions.payload, task_count);
+            let count = self.region_load(payload, task_count);
             let most = self.const_u32(MAX_TASK_LAUNCH);
             let count = self.umin(count, most);
             push_op(
                 &mut self.body,
                 OP_EMIT_MESH_TASKS_EXT,
-                &[count, one, one, regions.payload.var],
+                &[count, one, one, payload.var],
             );
         }
         push_op(&mut self.body, OP_FUNCTION_END, &[]);
@@ -620,14 +623,17 @@ pub(super) fn emit_isbe_inst(
             }
             let address = lookup_val(byte_address, val_map)?;
             let own = b.compute_id(VarKey::InputWorkgroupId)?;
-            let word = b.load_region_word(regions.payload, address);
             let zero = b.const_u32(0);
+            let word = match regions.payload {
+                Some(payload) => b.load_region_word(payload, address),
+                None => zero,
+            };
             let is_index = b.value_op(OP_IEQUAL, b.ty_bool, &[address, zero]);
             Ok(Some(b.u32_op(OP_SELECT, &[is_index, own, word])))
         }
         Inst::LoadIsbeOutput { byte_address } => {
             let address = lookup_val(byte_address, val_map)?;
-            let region = regions.attributes.unwrap_or(regions.payload);
+            let region = (regions.attributes.or(regions.payload)).ok_or_else(missing_mesh_info)?;
             Ok(Some(b.load_region_word(region, address)))
         }
         Inst::StoreIsbeAttr {
@@ -636,7 +642,7 @@ pub(super) fn emit_isbe_inst(
         } => {
             let address = lookup_val(byte_address, val_map)?;
             let value = lookup_val(value, val_map)?;
-            let region = regions.attributes.unwrap_or(regions.payload);
+            let region = (regions.attributes.or(regions.payload)).ok_or_else(missing_mesh_info)?;
             let (two, limit) = (b.const_u32(2), b.const_u32(region.words));
             let index = b.u32_op(OP_SHIFT_RIGHT_LOGICAL, &[address, two]);
             let index = b.umin(index, limit);

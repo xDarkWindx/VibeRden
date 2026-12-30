@@ -499,13 +499,26 @@ impl<R: Read + Seek> NcaArchive<R> {
         encrypted_header: &[u8; NCA_HEADER_SIZE],
         keys: &KeySet,
     ) -> Result<NcaHeaderInfo, ContainerError> {
-        let header_key = keys
-            .header_key
-            .ok_or(ContainerError::MissingKey("header_key"))?;
-        let xts = NintendoAes128Xts::new(&header_key);
-        let mut decrypted = *encrypted_header;
-        xts.decrypt_sectors(0, &mut decrypted)?;
-        parse_decrypted_nca3_header(&decrypted)
+        if let Some(header_key) = keys.header_key {
+            let xts = NintendoAes128Xts::new(&header_key);
+            let mut decrypted = *encrypted_header;
+            xts.decrypt_sectors(0, &mut decrypted)?;
+            match parse_decrypted_nca3_header(&decrypted) {
+                Ok(info) => return Ok(info),
+                Err(ContainerError::InvalidMagic { .. })
+                    if encrypted_header.get(0x200..0x204) == Some(&NCA3_MAGIC) =>
+                {
+                    // Standard HOS NcaReader fallback: accept plaintext NCA3 headers when
+                    // AES-XTS decryption does not yield NCA3 magic.
+                    return parse_decrypted_nca3_header(encrypted_header);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if encrypted_header.get(0x200..0x204) == Some(&NCA3_MAGIC) {
+            return parse_decrypted_nca3_header(encrypted_header);
+        }
+        Err(ContainerError::MissingKey("header_key"))
     }
 
     /// Opens an `NCA3` archive at `[base_offset .. base_offset + nca_size)` inside `reader`.
@@ -539,7 +552,16 @@ impl<R: Read + Seek> NcaArchive<R> {
             let _ = check_range(section.offset, section.size, nca_size)?;
         }
 
-        let section_key = resolve_section_key(&header, keys, ticket_titlekey)?;
+        let needs_section_key = header
+            .fs_headers
+            .iter()
+            .flatten()
+            .any(|fs| fs.encryption_type != NcaEncryptionType::None);
+        let section_key = if needs_section_key {
+            resolve_section_key(&header, keys, ticket_titlekey)?
+        } else {
+            [0u8; 16]
+        };
         Ok(Self {
             reader,
             base_offset,

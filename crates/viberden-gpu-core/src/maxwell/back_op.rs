@@ -83,6 +83,10 @@ pub struct BackDrawBase {
     pub conditional: bool,
     /// Full captured Maxwell/Ampere 3D draw state.
     pub state: Box<Maxwell3dDrawState>,
+    /// Executor ID that last populated `state.const_buffers` (`0` = untagged/unknown).
+    pub cached_exec_id: u64,
+    /// `const_buffers_gen` of `cached_exec_id` when `state.const_buffers` was last copied (`0` = unknown).
+    pub cached_cbuf_gen: u64,
     /// Constants of the draw that the front looked up.
     pub ahead: Option<Box<ConstantsAhead>>,
 }

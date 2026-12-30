@@ -3111,7 +3111,7 @@ impl Maxwell3dEngine {
 
     /// Returns a cleared [`BackDrawBase`] allocation back to `GPUFront`'s pool.
     pub(crate) fn push_recycled_draw_base(&mut self, mut base: Box<BackDrawBase>) {
-        if self.draw_base_pool.len() < 8 {
+        if self.draw_base_pool.len() < 32 {
             base.clear_for_recycle();
             self.draw_base_pool.push(base);
         }
@@ -3119,7 +3119,7 @@ impl Maxwell3dEngine {
 
     /// Returns a cleared [`BackDrawDelta`] allocation back to `GPUFront`'s pool.
     pub(crate) fn push_recycled_draw_delta(&mut self, mut delta: Box<BackDrawDelta>) {
-        if self.draw_delta_pool.len() < 8 {
+        if self.draw_delta_pool.len() < 32 {
             delta.clear_for_recycle();
             self.draw_delta_pool.push(delta);
         }
@@ -6551,16 +6551,29 @@ impl Maxwell3dEngine {
         }
 
         // Full base capture reusing a pooled `Box<BackDrawBase>` (and its inner state/ahead boxes)
-        // when available so steady-state `DrawBase`s perform zero heap allocations.
+        // when available so steady-state `DrawBase`s perform zero heap allocations and mutate
+        // `pooled_base.state` directly in place (zero 6 KiB stack build / memmove / SEH unwind).
         let prev_fast = self.fast_draw_capture;
         self.fast_draw_capture = true;
         let mut base = if let Some(mut pooled_base) = self.draw_base_pool.pop() {
-            let cap_res = self.capture_draw_state_into_mut(topology, &mut pooled_base.state, true);
+            let skip_cbufs = self.exec_id != 0
+                && self.const_buffers_gen != 0
+                && pooled_base.cached_exec_id == self.exec_id
+                && pooled_base.cached_cbuf_gen == self.const_buffers_gen;
+            let cap_res = self.capture_draw_state_into_mut(
+                topology,
+                &mut pooled_base.state,
+                true,
+                skip_cbufs,
+            );
             self.fast_draw_capture = prev_fast;
             if let Err(err) = cap_res {
+                pooled_base.cached_cbuf_gen = 0;
                 self.push_recycled_draw_base(pooled_base);
                 return Err(err);
             }
+            pooled_base.cached_exec_id = self.exec_id;
+            pooled_base.cached_cbuf_gen = self.const_buffers_gen;
             pooled_base
         } else {
             let state_res = self.capture_draw_state_full_boxed(topology, true);
@@ -6581,6 +6594,8 @@ impl Maxwell3dEngine {
                 kind,
                 conditional,
                 state,
+                cached_exec_id: self.exec_id,
+                cached_cbuf_gen: self.const_buffers_gen,
                 ahead: None,
             })
         };
@@ -6832,24 +6847,171 @@ impl Maxwell3dEngine {
         self.capture_draw_state_into_pooled(topology, pooled, untagged_pool)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "writes the full draw state directly into dst in place without a 6 KiB stack copy"
+    )]
     fn capture_draw_state_into_mut(
         &mut self,
         topology: u32,
         dst: &mut Maxwell3dDrawState,
         untagged_pool: bool,
+        skip_const_buffers: bool,
     ) -> Result<(), MaxwellFrontError> {
-        let next = self.capture_draw_state_value(
-            topology,
-            std::mem::take(&mut dst.render_target_slots),
-            std::mem::take(&mut dst.render_targets),
-            std::mem::take(&mut dst.vertex_streams),
-            std::mem::take(&mut dst.vertex_buffers),
-            std::mem::take(&mut dst.vertex_attribs),
-            dst.native_root_tables.take(),
-            dst.transform_feedback.take(),
-            untagged_pool,
-        )?;
-        *dst = next;
+        let base_instance = self
+            .regs
+            .read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX)
+            .checked_add(self.draw_instance_offset)
+            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                "base_instance overflow",
+            ))?;
+        self.decode_render_target_slots_into(&mut dst.render_target_slots)?;
+        dst.render_targets.clear();
+        if !self.fast_draw_capture {
+            dst.render_targets
+                .extend(dst.render_target_slots.iter().flatten().copied());
+        }
+        dst.zeta = self.decode_zeta(false)?;
+        self.decode_vertex_streams_into(&mut dst.vertex_streams)?;
+        dst.vertex_buffers.clear();
+        if !self.fast_draw_capture {
+            dst.vertex_buffers
+                .extend(dst.vertex_streams.iter().map(|s| s.range));
+        }
+        self.decode_vertex_attribs_into(&mut dst.vertex_attribs);
+        dst.tic_pool =
+            self.decode_descriptor_pool(maxwell3d_reg::TEX_HEADER_BASE, "maxwell3d_tic_pool")?;
+        dst.tsc_pool =
+            self.decode_descriptor_pool(maxwell3d_reg::TEX_SAMPLER_BASE, "maxwell3d_tsc_pool")?;
+        if self.ampere_mode {
+            let rt_box = dst.native_root_tables.get_or_insert_with(|| {
+                self.root_tables_pool
+                    .take()
+                    .unwrap_or_else(|| Box::new(NativeRootTables::new()))
+            });
+            if untagged_pool {
+                (*rt_box).copy_from(&self.native_root_tables);
+            } else {
+                (*rt_box).sync_from(&self.native_root_tables);
+            }
+            dst.program_region = GpuVAddr::ZERO;
+            dst.ampere_shader_addresses = self.decode_ampere_shader_addresses();
+        } else {
+            if let Some(rt_box) = dst.native_root_tables.take() {
+                self.root_tables_pool = Some(rt_box);
+            }
+            dst.program_region = combine_gpu_va_40(
+                self.regs.read(maxwell3d_reg::PROGRAM_REGION_BASE),
+                self.regs
+                    .read(maxwell3d_reg::PROGRAM_REGION_BASE.wrapping_add(1)),
+                "maxwell3d_program_region",
+            )?;
+            dst.ampere_shader_addresses = [None; NUM_SHADER_STAGES];
+        }
+        let prev_tfb_box = dst.transform_feedback.take();
+        dst.transform_feedback = self.decode_transform_feedback(prev_tfb_box)?;
+
+        let vp_base = maxwell3d_reg::VIEWPORT_BASE;
+        let vp_xy = self.regs.read(vp_base);
+        let vp_wh = self.regs.read(vp_base.wrapping_add(1));
+        dst.viewport = Maxwell3dViewport {
+            x: low_u16(vp_xy),
+            width: high_u16(vp_xy),
+            y: low_u16(vp_wh),
+            height: high_u16(vp_wh),
+            depth_near_bits: self.regs.read(vp_base.wrapping_add(2)),
+            depth_far_bits: self.regs.read(vp_base.wrapping_add(3)),
+            clip_control: Maxwell3dViewportClipControl::from_raw(
+                self.regs.read(maxwell3d_reg::VIEWPORT_CLIP_CONTROL),
+            ),
+        };
+        let vp_xf_base = maxwell3d_reg::VIEWPORT_TRANSFORM_BASE;
+        dst.viewport_scale_bits = [
+            self.regs.read(vp_xf_base),
+            self.regs.read(vp_xf_base.wrapping_add(1)),
+            self.regs.read(vp_xf_base.wrapping_add(2)),
+        ];
+        dst.viewport_translate_bits = [
+            self.regs.read(vp_xf_base.wrapping_add(3)),
+            self.regs.read(vp_xf_base.wrapping_add(4)),
+            self.regs.read(vp_xf_base.wrapping_add(5)),
+        ];
+        dst.viewport_swizzle_raw = self.regs.read(vp_xf_base.wrapping_add(6));
+        dst.viewport_scale_offset_enable =
+            self.regs.read(maxwell3d_reg::VIEWPORT_SCALE_OFFSET_ENABLED) != 0;
+        dst.depth_mode_minus_one_to_one = self.regs.read(maxwell3d_reg::DEPTH_MODE) == 0;
+        dst.scissor = self.decode_scissor0();
+        dst.depth_state = self.decode_depth_state();
+        dst.alpha_test = self.decode_alpha_test_state();
+        let color_mask_common = self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
+        dst.color_mask_common = color_mask_common;
+        let blend_states = self.decode_blend_states(color_mask_common);
+        dst.blend_state = blend_states[0];
+        dst.blend_states = blend_states;
+        dst.blend_color_bits = self.decode_blend_color_bits();
+        dst.shader_offsets = self.decode_shader_offsets();
+        dst.topology = topology;
+        for (i, slot) in dst.attribute_skip_mask.iter_mut().enumerate() {
+            let word = u16::try_from(i).unwrap_or(0);
+            *slot = self.regs.read(
+                maxwell3d_reg::POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK_BASE.wrapping_add(word),
+            );
+        }
+        if !skip_const_buffers {
+            dst.const_buffers = self.const_buffers;
+        }
+        dst.base_vertex = self
+            .regs
+            .read(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX)
+            .cast_signed();
+        dst.base_instance = base_instance;
+        dst.draw_instance_offset = self.draw_instance_offset;
+        dst.instance_count = 1;
+        dst.cull_test_enable = self.regs.read(maxwell3d_reg::GL_CULL_TEST_ENABLED) != 0;
+        dst.front_face = self.regs.read(maxwell3d_reg::GL_FRONT_FACE);
+        dst.cull_face = self.regs.read(maxwell3d_reg::GL_CULL_FACE);
+        let stencil_state = self.decode_stencil_state();
+        dst.stencil_enable = stencil_state.enable;
+        dst.stencil_state = stencil_state;
+        dst.bindless_texture_cb_slot = self
+            .regs
+            .read(maxwell3d_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT);
+        dst.sampler_binding = self.regs.read(maxwell3d_reg::SAMPLER_BINDING);
+        dst.window_origin = self.decode_window_origin();
+        dst.surface_clip = self.decode_surface_clip();
+        dst.framebuffer_srgb = self.regs.read(maxwell3d_reg::FRAMEBUFFER_SRGB) != 0;
+        dst.point_size_bits = self.regs.read(maxwell3d_reg::POINT_SIZE);
+        dst.point_size_program_enable =
+            (self.regs.read(maxwell3d_reg::POINT_SIZE_ATTRIBUTE) & 1) != 0;
+        dst.point_sprite_enable = self.regs.read(maxwell3d_reg::POINT_SPRITE_ENABLE) != 0;
+        dst.point_sprite_origin_top = ((self.regs.read(maxwell3d_reg::POINT_SPRITE) >> 2) & 1) != 0;
+        dst.rasterize_enable = self.regs.read(maxwell3d_reg::RASTERIZE_ENABLE) != 0;
+        dst.polygon_mode_front = self.regs.read(maxwell3d_reg::POLYGON_MODE_FRONT);
+        dst.polygon_mode_back = self.regs.read(maxwell3d_reg::POLYGON_MODE_BACK);
+        dst.polygon_offset = Maxwell3dPolygonOffsetState {
+            point_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_POINT_ENABLE) != 0,
+            line_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_LINE_ENABLE) != 0,
+            fill_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_FILL_ENABLE) != 0,
+            slope_factor_bits: self.regs.read(maxwell3d_reg::SLOPE_SCALE_DEPTH_BIAS),
+            depth_bias_bits: self.regs.read(maxwell3d_reg::DEPTH_BIAS),
+            clamp_bits: self.regs.read(maxwell3d_reg::DEPTH_BIAS_CLAMP),
+        };
+        dst.primitive_restart = Maxwell3dPrimitiveRestartState {
+            enable: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_ENABLE) != 0,
+            index: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_INDEX),
+        };
+        dst.patch_vertices = self.regs.read(maxwell3d_reg::PATCH_VERTICES);
+        dst.mandated_early_z = self.regs.read(maxwell3d_reg::MANDATED_EARLY_Z) != 0;
+        dst.user_clip_enable = self.user_clip_enable();
+        dst.user_clip_op = pack_user_clip_op_mask(self.user_clip_op());
+        dst.anti_alias_samples_mode_raw = self.regs.read(maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE);
+        dst.alpha_to_coverage = (self.regs.read(maxwell3d_reg::ANTI_ALIAS_ALPHA_CONTROL) & 1) != 0;
+        dst.logic_op = Maxwell3dLogicOpState {
+            enable: self.regs.read(maxwell3d_reg::LOGIC_OP_ENABLE) != 0,
+            op: self.regs.read(maxwell3d_reg::LOGIC_OP_FUNC),
+        };
+        dst.is_ampere_shader = self.ampere_mode;
+        dst.mesh = self.decode_mesh_state(&dst.ampere_shader_addresses);
         Ok(())
     }
 

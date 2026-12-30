@@ -528,7 +528,12 @@ pub(super) struct DirtySsboIndex {
     pub(super) host_lands: AtomicU64,
     pub(super) has_pending_syncs: AtomicBool,
     pub(super) has_pending_overlays: AtomicBool,
-    pending_overlay_cid_mask: AtomicU64,
+    /// Exact single `content_id` with pending CPU overlays (`0` = empty, `u64::MAX` = multiple or
+    /// reserved CID), eliminating 64-bit bloom false positives when one dirty SSBO holds overlays.
+    pending_overlay_single_cid: AtomicU64,
+    /// 256-bit 2-hash bloom filter of `content_id`s with pending overlays (used when `>= 2` CIDs
+    /// simultaneously hold pending overlays).
+    pending_overlay_bloom: [AtomicU64; 4],
     /// Exact count of undelivered overlay runs (`pending_overlays` + `in_flight_overlays`) across
     /// all records, enabling O(1) capacity checks and O(1) fast exit in `drop_overlays_of_others`.
     undelivered_overlay_runs: AtomicUsize,
@@ -590,7 +595,13 @@ impl Default for DirtySsboIndex {
             host_lands: AtomicU64::new(0),
             has_pending_syncs: AtomicBool::new(false),
             has_pending_overlays: AtomicBool::new(false),
-            pending_overlay_cid_mask: AtomicU64::new(0),
+            pending_overlay_single_cid: AtomicU64::new(0),
+            pending_overlay_bloom: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
             undelivered_overlay_runs: AtomicUsize::new(0),
             next_overlay_patch_seq: AtomicU64::new(1),
             has_read_history: AtomicBool::new(false),
@@ -740,9 +751,36 @@ impl DirtySsboIndex {
             && self.entry_va_bloom.may_overlap_range(va, len)
     }
 
+    const OVERLAY_SINGLE_NONE: u64 = 0;
+    const OVERLAY_SINGLE_MULTI: u64 = u64::MAX;
+
     #[inline]
-    const fn overlay_cid_bit(content_id: u64) -> u64 {
-        1_u64 << (content_id & 63)
+    const fn overlay_bloom_pos(content_id: u64) -> ((usize, u64), (usize, u64)) {
+        let b1 = (content_id as usize) & 255;
+        let b2 = ((content_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize) & 255;
+        ((b1 >> 6, 1_u64 << (b1 & 63)), (b2 >> 6, 1_u64 << (b2 & 63)))
+    }
+
+    /// Marks `content_id` as having pending CPU overlays (caller MUST hold `self.records`).
+    #[inline]
+    fn mark_pending_overlay_cid(&self, content_id: u64) {
+        let ((w1, m1), (w2, m2)) = Self::overlay_bloom_pos(content_id);
+        self.pending_overlay_bloom[w1].fetch_or(m1, Ordering::Release);
+        self.pending_overlay_bloom[w2].fetch_or(m2, Ordering::Release);
+        let prev = self.pending_overlay_single_cid.load(Ordering::Relaxed);
+        let next = if content_id == Self::OVERLAY_SINGLE_NONE
+            || content_id == Self::OVERLAY_SINGLE_MULTI
+        {
+            Self::OVERLAY_SINGLE_MULTI
+        } else if prev == Self::OVERLAY_SINGLE_NONE || prev == content_id {
+            content_id
+        } else {
+            Self::OVERLAY_SINGLE_MULTI
+        };
+        if next != prev {
+            self.pending_overlay_single_cid
+                .store(next, Ordering::Release);
+        }
     }
 
     #[inline]
@@ -777,23 +815,42 @@ impl DirtySsboIndex {
     /// After overlays were taken or records changed structurally. Those that are added update the
     /// flag, bit, and `undelivered_overlay_runs` on their own.
     fn publish_overlays(&self, records: &DirtyRecords) {
-        let mut mask = 0_u64;
+        let mut bloom = [0_u64; 4];
+        let mut single = Self::OVERLAY_SINGLE_NONE;
+        let mut any_pending = false;
         let mut total_undelivered = 0_usize;
         if self.undelivered_overlay_runs.load(Ordering::Acquire) != 0
             || self.has_pending_overlays.load(Ordering::Acquire)
         {
             for r in records.iter() {
                 if !r.pending_overlays.is_empty() {
-                    mask |= Self::overlay_cid_bit(r.content_id);
+                    any_pending = true;
+                    let cid = r.content_id;
+                    let ((w1, m1), (w2, m2)) = Self::overlay_bloom_pos(cid);
+                    bloom[w1] |= m1;
+                    bloom[w2] |= m2;
+                    single = if cid == Self::OVERLAY_SINGLE_NONE
+                        || cid == Self::OVERLAY_SINGLE_MULTI
+                    {
+                        Self::OVERLAY_SINGLE_MULTI
+                    } else if single == Self::OVERLAY_SINGLE_NONE || single == cid {
+                        cid
+                    } else {
+                        Self::OVERLAY_SINGLE_MULTI
+                    };
                 }
                 total_undelivered = total_undelivered.saturating_add(r.total_overlay_runs());
             }
         }
         self.undelivered_overlay_runs
             .store(total_undelivered, Ordering::Release);
-        self.pending_overlay_cid_mask.store(mask, Ordering::Release);
+        for (dst, &bits) in self.pending_overlay_bloom.iter().zip(bloom.iter()) {
+            dst.store(bits, Ordering::Release);
+        }
+        self.pending_overlay_single_cid
+            .store(single, Ordering::Release);
         self.has_pending_overlays
-            .store(mask != 0, Ordering::Release);
+            .store(any_pending, Ordering::Release);
         self.debug_assert_undelivered_runs(records);
     }
 
@@ -836,10 +893,16 @@ impl DirtySsboIndex {
 
     #[inline]
     pub(super) fn has_pending_overlays_for(&self, content_id: u64) -> bool {
-        self.has_pending_overlays.load(Ordering::Acquire)
-            && (self.pending_overlay_cid_mask.load(Ordering::Acquire)
-                & Self::overlay_cid_bit(content_id))
-                != 0
+        if !self.has_pending_overlays.load(Ordering::Acquire) {
+            return false;
+        }
+        let single = self.pending_overlay_single_cid.load(Ordering::Acquire);
+        if single != Self::OVERLAY_SINGLE_NONE && single != Self::OVERLAY_SINGLE_MULTI {
+            return single == content_id;
+        }
+        let ((w1, m1), (w2, m2)) = Self::overlay_bloom_pos(content_id);
+        (self.pending_overlay_bloom[w1].load(Ordering::Acquire) & m1) != 0
+            && (self.pending_overlay_bloom[w2].load(Ordering::Acquire) & m2) != 0
     }
 
     pub(super) fn read_history_gen(&self) -> u64 {
@@ -1124,8 +1187,7 @@ impl DirtySsboIndex {
                         return false;
                     }
                 }
-                self.pending_overlay_cid_mask
-                    .fetch_or(Self::overlay_cid_bit(content_id), Ordering::Release);
+                self.mark_pending_overlay_cid(content_id);
                 self.has_pending_overlays.store(true, Ordering::Release);
                 self.overlay_hits.fetch_add(1, Ordering::Relaxed);
                 self.debug_assert_undelivered_runs(&guard);
@@ -1184,7 +1246,7 @@ impl DirtySsboIndex {
         if staged.is_empty() {
             return true;
         }
-        let mut added_mask = 0_u64;
+        let mut added_any = false;
         let mut stale_piece: Option<u64> = None;
         for (content_id, rel_off, chunk) in staged {
             let Some(record) = guard.get_mut(content_id) else {
@@ -1205,7 +1267,8 @@ impl DirtySsboIndex {
                     }
                 }
             }
-            added_mask |= Self::overlay_cid_bit(content_id);
+            self.mark_pending_overlay_cid(content_id);
+            added_any = true;
             let before = record.total_overlay_runs();
             let overlays = &mut record.pending_overlays;
             // Coalesce sequential appends or exact-range overwrites against the last 4 entries
@@ -1226,9 +1289,7 @@ impl DirtySsboIndex {
             self.adjust_undelivered_overlay_runs(before, after);
         }
         if let Some(piece) = stale_piece {
-            if added_mask != 0 {
-                self.pending_overlay_cid_mask
-                    .fetch_or(added_mask, Ordering::Release);
+            if added_any {
                 self.has_pending_overlays.store(true, Ordering::Release);
             }
             self.debug_assert_undelivered_runs(&guard);
@@ -1237,8 +1298,6 @@ impl DirtySsboIndex {
             self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        self.pending_overlay_cid_mask
-            .fetch_or(added_mask, Ordering::Release);
         self.has_pending_overlays.store(true, Ordering::Release);
         self.overlay_hits.fetch_add(1, Ordering::Relaxed);
         self.debug_assert_undelivered_runs(&guard);

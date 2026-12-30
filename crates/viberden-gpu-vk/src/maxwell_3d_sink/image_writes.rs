@@ -1120,6 +1120,10 @@ impl SharedImageWrites {
         images_seq: u64,
     ) {
         let end = pa.saturating_add(len);
+        let page_start = |a: u64| a & !0xFFF_u64;
+        let page_end = |e: u64| e.checked_add(0xFFF).map_or(u64::MAX, |v| v & !0xFFF_u64);
+        let pa_pg_start = page_start(pa);
+        let pa_pg_end = page_end(end);
         if let Some(last) = runs.last_mut()
             && last.op_seq > images_seq
             && pa >= last.start
@@ -1135,6 +1139,88 @@ impl SharedImageWrites {
             run.op_seq > images_seq && pa >= run.start && end <= run.end
         }) {
             contained.op_seq = op_seq;
+            last_atomic.store(op_seq, Ordering::Release);
+            return;
+        }
+        // Fast extension check: extending an existing live run within its already-published 4 KiB
+        // page span never changes page-aligned bbox, page bloom, or exact report pages.
+        let continued = if let Some(last) = runs.last_mut()
+            && last.op_seq > images_seq
+            && pa <= last.end.saturating_add(REPORT_GAP)
+            && last.start <= end.saturating_add(REPORT_GAP)
+        {
+            Some(last)
+        } else {
+            runs.iter_mut().rev().find(|run| {
+                run.op_seq > images_seq
+                    && pa <= run.end.saturating_add(REPORT_GAP)
+                    && run.start <= end.saturating_add(REPORT_GAP)
+            })
+        };
+        if let Some(run) = continued {
+            let old_pg_start = page_start(run.start);
+            let old_pg_end = page_end(run.end);
+            run.op_seq = op_seq;
+            run.start = run.start.min(pa);
+            run.end = run.end.max(end);
+            if pa_pg_start >= old_pg_start && pa_pg_end <= old_pg_end {
+                last_atomic.store(op_seq, Ordering::Release);
+                return;
+            }
+            let cur_min = min_pa_atomic.load(Ordering::Relaxed);
+            let cur_max = max_pa_atomic.load(Ordering::Relaxed);
+            let cur_bloom = [
+                page_bloom[0].load(Ordering::Relaxed),
+                page_bloom[1].load(Ordering::Relaxed),
+                page_bloom[2].load(Ordering::Relaxed),
+                page_bloom[3].load(Ordering::Relaxed),
+            ];
+            let cur_exact_count = usize::try_from(exact_count_atomic.load(Ordering::Relaxed))
+                .unwrap_or(REPORT_EXACT_PAGES + 1);
+            let mut cur_exact = [0_u64; REPORT_EXACT_PAGES];
+            for (dst, src) in cur_exact
+                .iter_mut()
+                .zip(exact_pages_atomic.iter())
+                .take(cur_exact_count.min(REPORT_EXACT_PAGES))
+            {
+                *dst = src.load(Ordering::Relaxed);
+            }
+            // Only the newly appended `[pa, end)` pages can add bits to bloom/exact.
+            let m = Self::report_page_mask(pa, end);
+            let mut ex_n = cur_exact_count;
+            let mut ex = cur_exact;
+            Self::add_exact_report_pages(&mut ex, &mut ex_n, pa, end);
+            let new_min = cur_min.min(pa_pg_start);
+            let new_max = cur_max.max(pa_pg_end);
+            let new_bloom = [
+                cur_bloom[0] | m[0],
+                cur_bloom[1] | m[1],
+                cur_bloom[2] | m[2],
+                cur_bloom[3] | m[3],
+            ];
+            let exact_changed = ex_n != cur_exact_count
+                || ex[..ex_n.min(REPORT_EXACT_PAGES)]
+                    != cur_exact[..cur_exact_count.min(REPORT_EXACT_PAGES)];
+            if new_min != cur_min || new_max != cur_max || new_bloom != cur_bloom || exact_changed {
+                let s = bbox_seq.load(Ordering::Relaxed);
+                bbox_seq.store(s.wrapping_add(1), Ordering::Release);
+                std::sync::atomic::fence(Ordering::Release);
+                min_pa_atomic.store(new_min, Ordering::Relaxed);
+                max_pa_atomic.store(new_max, Ordering::Relaxed);
+                page_bloom[0].store(new_bloom[0], Ordering::Relaxed);
+                page_bloom[1].store(new_bloom[1], Ordering::Relaxed);
+                page_bloom[2].store(new_bloom[2], Ordering::Relaxed);
+                page_bloom[3].store(new_bloom[3], Ordering::Relaxed);
+                exact_count_atomic.store(ex_n as u64, Ordering::Relaxed);
+                for (dst, &val) in exact_pages_atomic
+                    .iter()
+                    .zip(ex.iter())
+                    .take(ex_n.min(REPORT_EXACT_PAGES))
+                {
+                    dst.store(val, Ordering::Relaxed);
+                }
+                bbox_seq.store(s.wrapping_add(2), Ordering::Release);
+            }
             last_atomic.store(op_seq, Ordering::Release);
             return;
         }
@@ -1156,41 +1242,7 @@ impl SharedImageWrites {
         {
             *dst = src.load(Ordering::Relaxed);
         }
-        let continued = if let Some(last) = runs.last_mut()
-            && last.op_seq > images_seq
-            && pa <= last.end.saturating_add(REPORT_GAP)
-            && last.start <= end.saturating_add(REPORT_GAP)
-        {
-            Some(last)
-        } else {
-            runs.iter_mut().rev().find(|run| {
-                run.op_seq > images_seq
-                    && pa <= run.end.saturating_add(REPORT_GAP)
-                    && run.start <= end.saturating_add(REPORT_GAP)
-            })
-        };
-        let (new_min, new_max, new_bloom, new_exact_count, new_exact) = if let Some(run) = continued
-        {
-            run.op_seq = op_seq;
-            run.start = run.start.min(pa);
-            run.end = run.end.max(end);
-            let m = Self::report_page_mask(run.start, run.end);
-            let mut ex_n = cur_exact_count;
-            let mut ex = cur_exact;
-            Self::add_exact_report_pages(&mut ex, &mut ex_n, run.start, run.end);
-            (
-                cur_min.min(run.start),
-                cur_max.max(run.end),
-                [
-                    cur_bloom[0] | m[0],
-                    cur_bloom[1] | m[1],
-                    cur_bloom[2] | m[2],
-                    cur_bloom[3] | m[3],
-                ],
-                ex_n,
-                ex,
-            )
-        } else if runs.len() >= *prune_at {
+        let (new_min, new_max, new_bloom, new_exact_count, new_exact) = if runs.len() >= *prune_at {
             let before_len = runs.len();
             runs.retain(|run| run.op_seq > images_seq);
             let pruned = runs.len() < before_len;
@@ -1207,8 +1259,8 @@ impl SharedImageWrites {
                 let mut ex_n = 0_usize;
                 let mut ex = [0_u64; REPORT_EXACT_PAGES];
                 for r in runs.iter() {
-                    mn = mn.min(r.start);
-                    mx = mx.max(r.end);
+                    mn = mn.min(page_start(r.start));
+                    mx = mx.max(page_end(r.end));
                     let m = Self::report_page_mask(r.start, r.end);
                     b[0] |= m[0];
                     b[1] |= m[1];
@@ -1223,8 +1275,8 @@ impl SharedImageWrites {
                 let mut ex = cur_exact;
                 Self::add_exact_report_pages(&mut ex, &mut ex_n, pa, end);
                 (
-                    cur_min.min(pa),
-                    cur_max.max(end),
+                    cur_min.min(pa_pg_start),
+                    cur_max.max(pa_pg_end),
                     [
                         cur_bloom[0] | m[0],
                         cur_bloom[1] | m[1],
@@ -1246,8 +1298,8 @@ impl SharedImageWrites {
             let mut ex = cur_exact;
             Self::add_exact_report_pages(&mut ex, &mut ex_n, pa, end);
             (
-                cur_min.min(pa),
-                cur_max.max(end),
+                cur_min.min(pa_pg_start),
+                cur_max.max(pa_pg_end),
                 [
                     cur_bloom[0] | m[0],
                     cur_bloom[1] | m[1],

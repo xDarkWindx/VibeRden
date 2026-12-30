@@ -8734,57 +8734,30 @@ impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
             .physical_page_non_inline_write_epoch(phys >> 12)
     }
 
-    fn page_non_inline_epochs_for(&self, phys: u64, len: u64, out: &mut [u64; 4]) -> u8 {
-        if len == 0 {
-            return 0;
-        }
+    fn page_non_inline_epochs_for(&self, phys: u64, len: u64, out_fines: &mut [u32; 16]) -> (u32, u8) {
         let Some(guard) = self.guards.first() else {
-            return 0;
+            return (0, 0);
         };
-        let p0 = phys >> 12;
-        let p1 = phys.saturating_add(len.saturating_sub(1)) >> 12;
-        let host = guard.host();
-        if p0 == p1 {
-            let Some(ep) = host.physical_page_non_inline_write_epoch(p0) else {
-                return 0;
-            };
-            out[0] = ep;
-            return 1;
-        }
-        if p1 > p0.saturating_add(3) {
-            return 0;
-        }
-        let count = usize::try_from(p1.saturating_sub(p0).saturating_add(1)).unwrap_or(0);
-        for (i, dst) in out.iter_mut().take(count).enumerate() {
-            let Some(ep) = host.physical_page_non_inline_write_epoch(p0.saturating_add(i as u64))
-            else {
-                return 0;
-            };
-            *dst = ep;
-        }
-        u8::try_from(count).unwrap_or(0)
+        guard
+            .host()
+            .capture_non_inline_page_epochs(phys, len, out_fines)
     }
 
-    fn page_non_inline_epochs_match(&self, phys: u64, epochs: &[u64]) -> bool {
+    fn page_non_inline_epochs_match(&self, phys: u64, wide: u32, fines: &[u32]) -> bool {
         let Some(guard) = self.guards.first() else {
             return false;
         };
-        let host = guard.host();
-        let p0 = phys >> 12;
-        if let &[exp] = epochs {
-            return host.physical_page_non_inline_write_epoch(p0) == Some(exp);
-        }
-        epochs.iter().enumerate().all(|(i, &exp)| {
-            host.physical_page_non_inline_write_epoch(p0.saturating_add(i as u64)) == Some(exp)
-        })
+        guard
+            .host()
+            .non_inline_page_epochs_match(phys, wide, fines)
     }
 
     fn writes_told(&self) -> u64 {
-        (self.guards.first()).map_or(0, |guard| guard.host().settled_write_epoch())
+        (self.guards.first()).map_or(0, |guard| guard.host().settled_non_inline_write_epoch())
     }
 
     fn writes_begun(&self) -> u64 {
-        (self.guards.first()).map_or(0, |guard| guard.host().begun_write_epoch())
+        (self.guards.first()).map_or(0, |guard| guard.host().begun_non_inline_write_epoch())
     }
 
     fn gpu_has_newer(&self, phys: u64, len: u64) -> bool {
@@ -8810,55 +8783,10 @@ impl ConstantsMemory for CliFrontReadBridge<'_, '_, '_> {
             .ok()
     }
 
-    fn page_stamps_for(&self, phys: u64, len: u64, out: &mut [u64; 4]) -> u8 {
-        if len == 0 {
-            return 0;
-        }
-        let Some(guard) = self.guards.first() else {
-            return 0;
-        };
-        let p0 = phys >> 12;
-        let p1 = phys.saturating_add(len.saturating_sub(1)) >> 12;
-        let host = guard.host();
-        if p0 == p1 {
-            let Some(st) = host.physical_page_stamp(p0) else {
-                return 0;
-            };
-            if (st & viberden_memory_model::PAGE_STAMP_GPU_DIRTY_BIT) != 0 {
-                return 0;
-            }
-            out[0] = st;
-            return 1;
-        }
-        if p1 > p0.saturating_add(3) {
-            return 0;
-        }
-        let count = usize::try_from(p1.saturating_sub(p0).saturating_add(1)).unwrap_or(0);
-        for (i, dst) in out.iter_mut().take(count).enumerate() {
-            let Some(st) = host.physical_page_stamp(p0.saturating_add(i as u64)) else {
-                return 0;
-            };
-            if (st & viberden_memory_model::PAGE_STAMP_GPU_DIRTY_BIT) != 0 {
-                return 0;
-            }
-            *dst = st;
-        }
-        u8::try_from(count).unwrap_or(0)
-    }
-
-    fn page_stamps_match(&self, phys: u64, stamps: &[u64]) -> bool {
-        let Some(guard) = self.guards.first() else {
-            return false;
-        };
-        let host = guard.host();
-        let p0 = phys >> 12;
-        if let &[exp] = stamps {
-            return host.physical_page_stamp(p0) == Some(exp);
-        }
-        stamps
-            .iter()
-            .enumerate()
-            .all(|(i, &exp)| host.physical_page_stamp(p0.saturating_add(i as u64)) == Some(exp))
+    fn all_pages_gpu_clean(&self, phys: u64, len: u64) -> bool {
+        self.guards
+            .first()
+            .is_some_and(|guard| guard.host().all_pages_gpu_clean(phys, len))
     }
 }
 
@@ -11168,20 +11096,15 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let Some(primary) = self.inner.guards.first() else {
             return Ok(None);
         };
-        let mut dirty_indices = [0_usize; MAX_BATCH];
-        if let Ok(Some(dirty_count)) = primary
-            .try_write_physical_gpu_inline_cbuf_batch::<MAX_BATCH, _>(
+        if let Ok(true) = primary
+            .try_write_physical_gpu_inline_cbuf_disjoint_dirty::<MAX_BATCH, _>(
                 dirty_pw_slice,
-                false,
-                &mut dirty_indices,
                 || primary.host().translator().invalidation_epoch() == host_inval,
             )
         {
             let mut out_n = 0_usize;
-            for &idx in dirty_indices.get(..dirty_count).unwrap_or(&[]) {
-                if let Some(&(pa, slice)) = dirty_pw_slice.get(idx)
-                    && let Some(slot) = out_written_phys.get_mut(out_n)
-                {
+            for &(pa, slice) in dirty_pw_slice {
+                if let Some(slot) = out_written_phys.get_mut(out_n) {
                     *slot = (pa.get(), slice);
                     out_n = out_n.saturating_add(1);
                 }
@@ -11948,29 +11871,14 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 *dst = ConstantsAheadCheck::Clean;
                 continue;
             }
-            if f.page_stamp_count > 0
+            if f.ni_page_count > 0
                 && let Some(p) = primary
             {
-                let p0 = f.phys >> 12;
-                let host = p.host();
-                let is_ni = (f.page_stamp_count & FoundConstants::PAGE_STAMP_NON_INLINE_FLAG) != 0;
-                let count = usize::from(
-                    f.page_stamp_count & !FoundConstants::PAGE_STAMP_NON_INLINE_FLAG,
-                )
-                .min(f.page_stamps.len());
-                let matched = f.page_stamps.get(..count).is_some_and(|stamps| {
-                    if is_ni {
-                        stamps.iter().enumerate().all(|(i, &exp)| {
-                            host.physical_page_non_inline_write_epoch(p0.saturating_add(i as u64))
-                                == Some(exp)
-                        })
-                    } else {
-                        stamps.iter().enumerate().all(|(i, &exp)| {
-                            host.physical_page_stamp(p0.saturating_add(i as u64)) == Some(exp)
-                        })
-                    }
-                });
-                if matched {
+                let count = usize::from(f.ni_page_count).min(f.ni_page_fines.len());
+                if f.ni_page_fines.get(..count).is_some_and(|fines| {
+                    p.host()
+                        .non_inline_page_epochs_match(f.phys, f.ni_wide_epoch, fines)
+                }) {
                     *dst = ConstantsAheadCheck::Clean;
                     continue;
                 }
@@ -12010,11 +11918,11 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 .ok()
                 .and_then(|l| f.bytes.get(..l));
             if let (Some(p), Some(b)) = (primary, bytes) {
-                let begun = p.host().begun_write_epoch();
+                let begun = p.host().begun_non_inline_write_epoch();
                 if p.bytes_equal_physical(GuestPAddr::new(f.phys), b).ok() == Some(true) {
                     if can_cache
                         && let Some(ep) = cur_ep
-                        && p.host().settled_write_epoch() == begun
+                        && p.host().settled_non_inline_write_epoch() == begun
                         && p.host().physical_region_non_inline_write_epoch(region) == Some(ep)
                         && let Some(ref mut s) = scratch
                     {

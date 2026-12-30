@@ -169,23 +169,14 @@ pub struct FoundConstants {
     pub phys: u64,
     /// Writes to that part of the memory before the bytes were read.
     pub writes: u64,
-    /// Up to 4 clean 4 KiB stamps covering `[phys, phys + read)`:
-    /// - when `page_stamp_count & Self::PAGE_STAMP_NON_INLINE_FLAG == 0`: `PageStampMirror`
-    ///   stamps captured on `NoOverlap`;
-    /// - when `page_stamp_count & Self::PAGE_STAMP_NON_INLINE_FLAG != 0`: per-4 KiB-page
-    ///   non-inline write epochs (`FullShadow`/`PartialShadow` or post-`note_inline`), allowing
-    ///   `gpu-back` to skip `bytes_equal_physical` on 2 MiB region collisions even when inline
-    ///   writes are active on the page.
-    pub page_stamps: [u64; 4],
-    /// Lower bits (`& !PAGE_STAMP_NON_INLINE_FLAG`) give valid entry count (`0..=4`); `0`
-    /// disables the per-page fast path.
-    pub page_stamp_count: u8,
-}
-
-impl FoundConstants {
-    /// Flag bit in `page_stamp_count` indicating `page_stamps` holds per-4 KiB-page non-inline
-    /// write epochs rather than `PageStampMirror` stamps.
-    pub const PAGE_STAMP_NON_INLINE_FLAG: u8 = 0x80;
+    /// Shared 2 MiB wide non-inline write epoch paired with `ni_page_fines[..ni_page_count]`.
+    pub ni_wide_epoch: u32,
+    /// Per-4 KiB-page fine non-inline write epochs covering `[phys, phys + read)` (up to 16 pages =
+    /// 64 KiB, covering the full hardware constant buffer limit), immune to inline cbuf writes so
+    /// `gpu-back` skips `bytes_equal_physical` on 2 MiB region collisions.
+    pub ni_page_fines: [u32; 16],
+    /// Number of valid entries in `ni_page_fines` (`0..=16`); `0` disables the per-page fast path.
+    pub ni_page_count: u8,
 }
 
 /// What the front has for one draw.
@@ -431,15 +422,16 @@ pub trait ConstantsMemory {
         self.writes_around(phys)
     }
 
-    /// Captures up to 4 per-4 KiB-page non-inline write epochs covering `[phys, phys + len)`.
-    /// Returns the page count (`1..=4`) on success or `0` if empty, `> 4` pages, or unsupported.
-    fn page_non_inline_epochs_for(&self, _phys: u64, _len: u64, _out: &mut [u64; 4]) -> u8 {
-        0
+    /// Captures the shared 2 MiB wide epoch and up to 16 per-4 KiB-page fine non-inline write
+    /// epochs covering `[phys, phys + len)`. Returns `(wide, count)` with `count == 0` if empty,
+    /// `> 16` pages, crossing a 2 MiB region boundary, or unsupported.
+    fn page_non_inline_epochs_for(&self, _phys: u64, _len: u64, _out_fines: &mut [u32; 16]) -> (u32, u8) {
+        (0, 0)
     }
 
-    /// Returns `true` iff all `epochs.len()` 4 KiB pages starting at `phys >> 12` still have the
-    /// exact saved per-page non-inline write epochs.
-    fn page_non_inline_epochs_match(&self, _phys: u64, _epochs: &[u64]) -> bool {
+    /// Returns `true` iff the 2 MiB wide epoch and all `fines` bucket epochs for pages starting at
+    /// `phys >> 12` still match live non-inline write epochs.
+    fn page_non_inline_epochs_match(&self, _phys: u64, _wide: u32, _fines: &[u32]) -> bool {
         false
     }
 
@@ -471,16 +463,10 @@ pub trait ConstantsMemory {
         None
     }
 
-    /// Captures up to 4 clean (non-GPU-dirty) 4 KiB page stamps covering `[phys, phys + len)`.
-    /// Returns the page count (`1..=4`) on success or `0` if empty, `> 4` pages, unsupported, or
-    /// any page has `PAGE_STAMP_GPU_DIRTY_BIT` set.
-    fn page_stamps_for(&self, _phys: u64, _len: u64, _out: &mut [u64; 4]) -> u8 {
-        0
-    }
-
-    /// Returns `true` iff all `stamps.len()` 4 KiB pages starting at `phys >> 12` still have the
-    /// exact saved `PageStampMirror` stamps.
-    fn page_stamps_match(&self, _phys: u64, _stamps: &[u64]) -> bool {
+    /// Returns `true` iff every 4 KiB page covering `[phys, phys + len)` (up to 16 pages) has
+    /// `PAGE_STAMP_GPU_DIRTY_BIT` clear in `PageStampMirror`, allowing `gpu_has_newer` to be
+    /// skipped on `gpu-front` (`gpu-back` still verifies authoritatively).
+    fn all_pages_gpu_clean(&self, _phys: u64, _len: u64) -> bool {
         false
     }
 }
@@ -497,9 +483,8 @@ struct KeptWindow {
     /// When it was read: the submit and the count of writes.
     submit: u64,
     writes: u64,
-    page_stamps: [u64; 4],
-    page_stamp_count: u8,
-    ni_page_epochs: [u64; 4],
+    ni_wide_epoch: u32,
+    ni_page_fines: [u32; 16],
     ni_page_count: u8,
     /// The bytes at this place of the stream, and zeros past those that are from memory.
     now: Vec<u8>,
@@ -900,7 +885,8 @@ impl PendingWrites {
         len: u64,
         done: u64,
         writes: u64,
-        ni_page_epochs: &[u64; 4],
+        ni_wide_epoch: u32,
+        ni_page_fines: &[u32; 16],
         ni_page_count: u8,
         memory: &impl ConstantsMemory,
     ) -> ShadowQuery {
@@ -941,9 +927,9 @@ impl PendingWrites {
             let page_writes = if ni_page_count > 0
                 && let Ok(idx) = usize::try_from(page.wrapping_sub(p0))
                 && idx < usize::from(ni_page_count)
-                && let Some(&ep) = ni_page_epochs.get(idx)
+                && let Some(&fine) = ni_page_fines.get(idx)
             {
-                ep
+                (u64::from(ni_wide_epoch) << 32) | u64::from(fine)
             } else {
                 match memory.page_writes_around(page << PAGE_SHIFT) {
                     Some(ep) if ep != u64::MAX => ep,
@@ -1062,7 +1048,8 @@ impl PendingWrites {
         &self,
         phys: u64,
         done: u64,
-        ni_page_epochs: &[u64; 4],
+        ni_wide_epoch: u32,
+        ni_page_fines: &[u32; 16],
         ni_page_count: u8,
         memory: &impl ConstantsMemory,
         dst: &mut [u8],
@@ -1091,9 +1078,9 @@ impl PendingWrites {
                 let page_writes = if ni_page_count > 0
                     && let Ok(idx) = usize::try_from(page.wrapping_sub(p0))
                     && idx < usize::from(ni_page_count)
-                    && let Some(&ep) = ni_page_epochs.get(idx)
+                    && let Some(&fine) = ni_page_fines.get(idx)
                 {
-                    ep
+                    (u64::from(ni_wide_epoch) << 32) | u64::from(fine)
                 } else {
                     memory
                         .page_writes_around(page << PAGE_SHIFT)
@@ -1403,39 +1390,11 @@ impl TrackerState {
                     && let Some(indices) = self.by_page.get(&(phys >> PAGE_SHIFT))
                 {
                     for &copy_idx in indices {
-                        if let Some(copy) = self.copies.get_mut(copy_idx as usize) {
-                            if copy.page_stamp_count > 0 {
-                                // Lazily capture per-page non-inline epochs before clearing
-                                // `page_stamp_count`, proving via `page_stamps_match` +
-                                // `writes_begun == told` that no write occurred since `read()`.
-                                let count =
-                                    usize::from(copy.page_stamp_count).min(copy.page_stamps.len());
-                                let told = memory.writes_told();
-                                let mut ni_eps = [0_u64; 4];
-                                let ni_cnt = memory.page_non_inline_epochs_for(
-                                    copy.phys,
-                                    u64::from(copy.key.read),
-                                    &mut ni_eps,
-                                );
-                                let stamps_still_ok = ni_cnt > 0
-                                    && copy
-                                        .page_stamps
-                                        .get(..count)
-                                        .is_some_and(|s| memory.page_stamps_match(copy.phys, s))
-                                    && memory.writes_begun() == told;
-                                if stamps_still_ok {
-                                    copy.ni_page_epochs = ni_eps;
-                                    copy.ni_page_count = ni_cnt;
-                                } else {
-                                    copy.ni_page_count = 0;
-                                }
-                                copy.page_stamp_count = 0;
-                                copy.handed_found = None;
-                            }
-                            if overlay(&mut copy.now, copy.phys, copy.key.read, phys, part) {
-                                copy.changed = true;
-                                copy.handed_found = None;
-                            }
+                        if let Some(copy) = self.copies.get_mut(copy_idx as usize)
+                            && overlay(&mut copy.now, copy.phys, copy.key.read, phys, part)
+                        {
+                            copy.changed = true;
+                            copy.handed_found = None;
                         }
                     }
                 }
@@ -1626,24 +1585,19 @@ impl TrackerState {
                 }
                 true
             } else {
-                let matched = if copy.page_stamp_count > 0 {
-                    let count = usize::from(copy.page_stamp_count).min(copy.page_stamps.len());
-                    copy.page_stamps
-                        .get(..count)
-                        .is_some_and(|stamps| memory.page_stamps_match(copy.phys, stamps))
-                } else if copy.ni_page_count > 0 {
-                    let count = usize::from(copy.ni_page_count).min(copy.ni_page_epochs.len());
-                    copy.ni_page_epochs.get(..count).is_some_and(|epochs| {
-                        memory.page_non_inline_epochs_match(copy.phys, epochs)
+                let matched = if copy.ni_page_count > 0 {
+                    let count = usize::from(copy.ni_page_count).min(copy.ni_page_fines.len());
+                    copy.ni_page_fines.get(..count).is_some_and(|fines| {
+                        memory.page_non_inline_epochs_match(copy.phys, copy.ni_wide_epoch, fines)
                     })
                 } else {
                     false
                 };
                 if matched && let Some(w) = writes_now {
                     // `writes_now` was loaded before the per-page check, and `HostMemory` updates
-                    // both `page_stamp_mirror` and `non_inline_page_buckets`/`wide` before
-                    // `non_inline_region_write_epochs`: refreshing `copy.writes` turns subsequent
-                    // draws on both `gpu-front` and `gpu-back` into O(1) region-epoch hits.
+                    // `non_inline_page_buckets`/`wide` before `non_inline_region_write_epochs`:
+                    // refreshing `copy.writes` turns subsequent draws on both `gpu-front` and
+                    // `gpu-back` into O(1) region-epoch hits.
                     copy.writes = w;
                     copy.handed_found = None;
                 }
@@ -1669,25 +1623,18 @@ impl TrackerState {
                 bytes_rebuilt = true;
             }
         }
-        let (page_stamps, page_stamp_count) = if copy.page_stamp_count > 0 {
-            (copy.page_stamps, copy.page_stamp_count)
-        } else if copy.ni_page_count > 0 {
-            (
-                copy.ni_page_epochs,
-                FoundConstants::PAGE_STAMP_NON_INLINE_FLAG | copy.ni_page_count,
-            )
-        } else {
-            ([0; 4], 0)
-        };
+        let ni_wide = copy.ni_wide_epoch;
+        let ni_fines = copy.ni_page_fines;
+        let ni_count = copy.ni_page_count;
         if !bytes_rebuilt
             && let Some(ref arc) = copy.handed_found
             && arc.writes == copy.writes
-            && arc.page_stamp_count == page_stamp_count
-            && {
-                let n = usize::from(page_stamp_count & !FoundConstants::PAGE_STAMP_NON_INLINE_FLAG)
-                    .min(page_stamps.len());
-                arc.page_stamps.get(..n) == page_stamps.get(..n)
-            }
+            && arc.ni_page_count == ni_count
+            && (ni_count == 0
+                || (arc.ni_wide_epoch == ni_wide && {
+                    let n = usize::from(ni_count).min(ni_fines.len());
+                    arc.ni_page_fines.get(..n) == ni_fines.get(..n)
+                }))
         {
             return Some(Arc::clone(arc));
         }
@@ -1696,8 +1643,9 @@ impl TrackerState {
             && let Some(inner) = Arc::get_mut(arc)
         {
             inner.writes = copy.writes;
-            inner.page_stamps = page_stamps;
-            inner.page_stamp_count = page_stamp_count;
+            inner.ni_wide_epoch = ni_wide;
+            inner.ni_page_fines = ni_fines;
+            inner.ni_page_count = ni_count;
             return Some(Arc::clone(arc));
         }
         let (bytes, id) = copy.handed.as_ref()?;
@@ -1708,8 +1656,9 @@ impl TrackerState {
             read: key.read,
             phys: copy.phys,
             writes: copy.writes,
-            page_stamps,
-            page_stamp_count,
+            ni_wide_epoch: ni_wide,
+            ni_page_fines: ni_fines,
+            ni_page_count: ni_count,
         });
         copy.handed_found = Some(Arc::clone(&arc));
         Some(arc)
@@ -1743,9 +1692,8 @@ impl TrackerState {
             phys,
             submit: self.submit.wrapping_sub(1),
             writes: 0,
-            page_stamps: [0; 4],
-            page_stamp_count: 0,
-            ni_page_epochs: [0; 4],
+            ni_wide_epoch: 0,
+            ni_page_fines: [0; 16],
             ni_page_count: 0,
             now: vec![0; usize::try_from(key.len).ok()?],
             handed: None,
@@ -1775,30 +1723,30 @@ impl TrackerState {
         let told = memory.writes_told();
         let writes = memory.writes_around(phys)?;
         *last_region = (phys >> PART_SHIFT, Some(writes));
+        let mut ni_page_fines = [0_u32; 16];
+        let (ni_wide_epoch, ni_page_count) =
+            memory.page_non_inline_epochs_for(phys, len, &mut ni_page_fines);
         if memory.writes_begun() != told {
             self.front_counters.being_written =
                 self.front_counters.being_written.saturating_add(1);
             return None;
         }
-        // `page_stamps_for` returns `1..=4` iff every covered page has `PAGE_STAMP_GPU_DIRTY_BIT`
-        // clear, so clean 1..=4-page windows skip `gpu_has_newer` (dirty surface/SSBO bbox+bloom+
-        // lock probes); `gpu-back` always re-checks authoritatively in `verify_constants_ahead_batch`.
-        let mut page_stamps = [0u64; 4];
-        let page_stamp_count = memory.page_stamps_for(phys, len, &mut page_stamps);
-        if page_stamp_count == 0 && memory.gpu_has_newer(phys, len) {
+        // `all_pages_gpu_clean` checks `PAGE_STAMP_GPU_DIRTY_BIT == 0` across 1..=16 pages so
+        // clean windows skip `gpu_has_newer`; `gpu-back` still verifies authoritatively.
+        if !memory.all_pages_gpu_clean(phys, len) && memory.gpu_has_newer(phys, len) {
             self.front_counters.gpu_has_newer =
                 self.front_counters.gpu_has_newer.saturating_add(1);
             return None;
         }
-        let empty_ni = [0_u64; 4];
         let mut done = *cached_done.get_or_insert_with(|| shared.done.load(Ordering::Acquire));
         let mut q = self.pending.try_shadow_query(
             phys,
             len,
             done,
             writes,
-            &empty_ni,
-            0,
+            ni_wide_epoch,
+            &ni_page_fines,
+            ni_page_count,
             memory,
         );
         if matches!(q, ShadowQuery::Fallback(_) | ShadowQuery::OrderUnknown) {
@@ -1811,8 +1759,9 @@ impl TrackerState {
                     len,
                     done,
                     writes,
-                    &empty_ni,
-                    0,
+                    ni_wide_epoch,
+                    &ni_page_fines,
+                    ni_page_count,
                     memory,
                 );
             }
@@ -1823,13 +1772,6 @@ impl TrackerState {
             ShadowQuery::NoOverlap => {
                 self.front_counters.shadow_no_ovl =
                     self.front_counters.shadow_no_ovl.saturating_add(1);
-                let mut ni_page_epochs = [0_u64; 4];
-                let ni_page_count = if page_stamp_count == 0 {
-                    let cnt = memory.page_non_inline_epochs_for(phys, len, &mut ni_page_epochs);
-                    if memory.writes_begun() == told { cnt } else { 0 }
-                } else {
-                    0
-                };
                 if let Some(changed) = memory.read_constants_if_changed(phys, now) {
                     self.front_counters.read = self.front_counters.read.saturating_add(1);
                     if changed {
@@ -1837,9 +1779,8 @@ impl TrackerState {
                     }
                     copy.submit = self.submit;
                     copy.writes = writes;
-                    copy.page_stamps = page_stamps;
-                    copy.page_stamp_count = page_stamp_count;
-                    copy.ni_page_epochs = ni_page_epochs;
+                    copy.ni_wide_epoch = ni_wide_epoch;
+                    copy.ni_page_fines = ni_page_fines;
                     copy.ni_page_count = ni_page_count;
                     return Some(());
                 }
@@ -1856,41 +1797,28 @@ impl TrackerState {
                 }
                 copy.submit = self.submit;
                 copy.writes = writes;
-                copy.page_stamps = page_stamps;
-                copy.page_stamp_count = page_stamp_count;
-                copy.ni_page_epochs = ni_page_epochs;
+                copy.ni_wide_epoch = ni_wide_epoch;
+                copy.ni_page_fines = ni_page_fines;
                 copy.ni_page_count = ni_page_count;
                 return Some(());
             }
             ShadowQuery::FullShadow => {
                 self.front_counters.shadow_full =
                     self.front_counters.shadow_full.saturating_add(1);
-                let mut ni_page_epochs = [0_u64; 4];
-                let mut ni_page_count =
-                    memory.page_non_inline_epochs_for(phys, len, &mut ni_page_epochs);
-                if memory.writes_begun() != told {
-                    ni_page_count = 0;
-                }
                 self.front_counters.read = self.front_counters.read.saturating_add(1);
                 if self.pending.copy_full_shadow_into(phys, now) {
                     copy.changed = true;
                 }
                 copy.submit = self.submit;
                 copy.writes = writes;
-                copy.page_stamp_count = 0;
-                copy.ni_page_epochs = ni_page_epochs;
+                copy.ni_wide_epoch = ni_wide_epoch;
+                copy.ni_page_fines = ni_page_fines;
                 copy.ni_page_count = ni_page_count;
                 return Some(());
             }
             ShadowQuery::PartialShadow => {
                 self.front_counters.shadow_part =
                     self.front_counters.shadow_part.saturating_add(1);
-                let mut ni_page_epochs = [0_u64; 4];
-                let mut ni_page_count =
-                    memory.page_non_inline_epochs_for(phys, len, &mut ni_page_epochs);
-                if memory.writes_begun() != told {
-                    ni_page_count = 0;
-                }
                 self.scratch.resize(read, 0);
                 if !memory.read_constants(phys, &mut self.scratch) {
                     self.front_counters.not_in_one_piece =
@@ -1900,7 +1828,8 @@ impl TrackerState {
                 self.pending.overlay_partial_shadow_into(
                     phys,
                     done,
-                    &ni_page_epochs,
+                    ni_wide_epoch,
+                    &ni_page_fines,
                     ni_page_count,
                     memory,
                     &mut self.scratch,
@@ -1912,8 +1841,8 @@ impl TrackerState {
                 }
                 copy.submit = self.submit;
                 copy.writes = writes;
-                copy.page_stamp_count = 0;
-                copy.ni_page_epochs = ni_page_epochs;
+                copy.ni_wide_epoch = ni_wide_epoch;
+                copy.ni_page_fines = ni_page_fines;
                 copy.ni_page_count = ni_page_count;
                 return Some(());
             }

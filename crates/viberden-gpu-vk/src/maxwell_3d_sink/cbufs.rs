@@ -3214,7 +3214,7 @@ fn fetch_stage_cbufs_cached(
     cpu_read_cbuf_mask: u32,
     stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
     native_root_tables: Option<&NativeRootTables>,
-    epochs: CbufEpochSnapshot,
+    epochs: &mut Option<CbufEpochSnapshot>,
     bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
     mut resident_ubo_ctx: Option<ResidentUboCtx<'_>>,
@@ -3346,13 +3346,16 @@ fn fetch_stage_cbufs_cached(
         let is_cpu_read = 1u32
             .checked_shl(cbuf.binding)
             .is_none_or(|bit| (cpu_read_cbuf_mask & bit) != 0);
+        let ep = *epochs.get_or_insert_with(|| {
+            CbufEpochSnapshot::capture(bus, &cbuf_cache.dirty_ssbos)
+        });
         let mut known_overlaps_dirty: Option<bool> = None;
         if !is_cpu_read
             && read_usize == len_usize
             && len_usize >= 16
             && let Some((ssbo_cache, dirty_surfaces, out_res_ubos)) = resident_ubo_ctx.as_mut()
         {
-            let overlaps = epochs.may_overlap_dirty_ssbo(bound.address.get(), read_usize as u64)
+            let overlaps = ep.may_overlap_dirty_ssbo(bound.address.get(), read_usize as u64)
                 && cbuf_cache.overlaps_dirty_va(bound.address.get(), read_usize as u64);
             known_overlaps_dirty = Some(overlaps);
             if overlaps
@@ -3371,7 +3374,7 @@ fn fetch_stage_cbufs_cached(
             bound.address,
             read_usize,
             len_usize,
-            epochs,
+            ep,
             known_overlaps_dirty,
             bus,
         )?;
@@ -3597,9 +3600,13 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         out_res_ubos.clear();
     }
     let root_tables = cmd.native_root_tables.as_deref();
-    let epochs = CbufEpochSnapshot::capture(bus, &cbuf_cache.dirty_ssbos);
+    let mut epochs: Option<CbufEpochSnapshot> = None;
     let mut given = ahead.map(|(ahead, shared)| {
-        let mapping = (epochs.gmmu, epochs.host);
+        let mapping = if let Some((g, h)) = bus.mapping_invalidation_epoch() {
+            (Some(g), Some(h))
+        } else {
+            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+        };
         GivenConstants::new(ahead, shared, mapping, cbuf_cache.zero_past_range, &*bus)
     });
     fetch_stage_cbufs_cached(
@@ -3611,7 +3618,7 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         vs_cpu_read_mask,
         &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
         root_tables,
-        epochs,
+        &mut epochs,
         bus,
         cbuf_cache,
         resident_ubo_ctx
@@ -3635,7 +3642,7 @@ pub(super) fn fetch_all_draw_cbufs_cached(
                 stage_cpu_mask,
                 stage_const_buffers(cmd, bg_stage),
                 root_tables,
-                epochs,
+                &mut epochs,
                 bus,
                 cbuf_cache,
                 resident_ubo_ctx
@@ -3656,7 +3663,7 @@ pub(super) fn fetch_all_draw_cbufs_cached(
         fs_cpu_read_mask,
         &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
         root_tables,
-        epochs,
+        &mut epochs,
         bus,
         cbuf_cache,
         resident_ubo_ctx,

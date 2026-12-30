@@ -354,8 +354,9 @@ mod tests {
             read: 20,
             phys: PHYS,
             writes: 4,
-            page_stamps: [0; 4],
-            page_stamp_count: 0,
+            ni_wide_epoch: 0,
+            ni_page_fines: [0; 16],
+            ni_page_count: 0,
         };
         let needs = DrawConstantNeeds {
             windows: windows.to_vec(),

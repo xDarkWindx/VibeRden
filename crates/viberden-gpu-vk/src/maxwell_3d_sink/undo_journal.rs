@@ -17,8 +17,9 @@ use viberden_gpu_core::maxwell::GpuExecError;
 pub(super) const DEFAULT_UNDO_JOURNAL_MAX_ENTRIES: usize = 65_536;
 /// Default maximum buffered pre-write bytes before `DataStage` waits for `ImageStage` to prune.
 pub(super) const DEFAULT_UNDO_JOURNAL_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Number of `u64` words in the 512-bit 4 KiB-page bucket bitmask.
-const BUCKET_WORDS: usize = 8;
+/// Number of `u64` words in the 4096-bit 4 KiB-page bucket bitmask (low false-positive contention
+/// between `DataStage` inline writes and `ImageStage` reads).
+const BUCKET_WORDS: usize = 64;
 const BUCKET_COUNT: usize = BUCKET_WORDS * 64;
 /// Entries spanning more than this many 4 KiB pages flip `has_wide` instead of walking buckets.
 const MAX_BUCKET_PAGES_PER_ENTRY: u64 = 64;
@@ -27,7 +28,7 @@ const MIN_COMPACT_ARENA_BYTES: usize = 1_048_576;
 
 #[inline]
 const fn page_bucket(pg: u64) -> usize {
-    ((pg ^ (pg >> 9)) & 511) as usize
+    ((pg ^ (pg >> 12)) & 4095) as usize
 }
 
 #[inline]
@@ -136,12 +137,14 @@ struct UndoJournalInner {
 pub struct UndoWriteScratch {
     bytes: Vec<u8>,
     meta: Vec<(u64, usize, usize)>,
+    prebuilt_bytes: usize,
 }
 
 impl UndoWriteScratch {
     /// Resets prebuilt scratch buffers before staging a candidate batch of writes.
     pub fn prebuilt_begin(&mut self, max_bytes: usize, max_entries: usize) {
         self.meta.clear();
+        self.prebuilt_bytes = 0;
         if self.meta.capacity() < max_entries {
             self.meta.reserve(max_entries);
         }
@@ -175,6 +178,7 @@ impl UndoWriteScratch {
         }
         self.meta.push((pa, len, start));
         *offset = end;
+        self.prebuilt_bytes = end;
         Some(true)
     }
 }
@@ -195,6 +199,7 @@ pub struct UndoJournalDiag {
 pub struct UndoJournal {
     // Lock-free fast-reject page-bucket bitmask and capacity watermarks.
     active_count: AtomicUsize,
+    front_op_seq: AtomicU64,
     live_bytes_atomic: AtomicUsize,
     disconnected_atomic: AtomicBool,
     waiting_count: AtomicUsize,
@@ -235,6 +240,7 @@ impl UndoJournal {
         let max_bytes = max_bytes.max(1);
         Self {
             active_count: AtomicUsize::new(0),
+            front_op_seq: AtomicU64::new(u64::MAX),
             live_bytes_atomic: AtomicUsize::new(0),
             disconnected_atomic: AtomicBool::new(false),
             waiting_count: AtomicUsize::new(0),
@@ -450,14 +456,19 @@ impl UndoJournal {
         mut before_wait: impl FnMut(),
         mut after_wait: impl FnMut(),
     ) -> Result<(), GpuExecError> {
-        let mut needed_entries = 0_usize;
-        let mut needed_bytes = 0_usize;
-        for &(_, len) in writes {
-            if len > 0 {
-                needed_entries = needed_entries.saturating_add(1);
-                needed_bytes = needed_bytes.saturating_add(len);
+        let (needed_entries, needed_bytes) = if prebuilt {
+            (scratch.meta.len(), scratch.prebuilt_bytes)
+        } else {
+            let mut ne = 0_usize;
+            let mut nb = 0_usize;
+            for &(_, len) in writes {
+                if len > 0 {
+                    ne = ne.saturating_add(1);
+                    nb = nb.saturating_add(len);
+                }
             }
-        }
+            (ne, nb)
+        };
         if needed_entries == 0 {
             return Ok(());
         }
@@ -613,11 +624,14 @@ impl UndoJournal {
         }
         self.live_bytes_atomic
             .store(guard.live_bytes, Ordering::Release);
+        self.front_op_seq.store(
+            guard.entries.front().map_or(u64::MAX, |e| e.op_seq),
+            Ordering::Release,
+        );
         self.active_count
             .store(guard.entries.len(), Ordering::Release);
         self.records_pushed
             .fetch_add(needed_entries as u64, Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Release);
         Ok(())
     }
 
@@ -797,7 +811,7 @@ impl UndoJournal {
 
     /// Removes all entries with `entry.op_seq <= images_seq` and wakes any waiting `DataStage`.
     pub fn prune_up_to(&self, images_seq: u64) {
-        if self.active_count.load(Ordering::Acquire) == 0 {
+        if self.front_op_seq.load(Ordering::Acquire) > images_seq {
             return;
         }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -830,6 +844,10 @@ impl UndoJournal {
         }
         self.live_bytes_atomic
             .store(guard.live_bytes, Ordering::Release);
+        self.front_op_seq.store(
+            guard.entries.front().map_or(u64::MAX, |e| e.op_seq),
+            Ordering::Release,
+        );
         self.active_count
             .store(guard.entries.len(), Ordering::Release);
         Self::maybe_compact(&mut guard);

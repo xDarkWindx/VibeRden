@@ -1458,9 +1458,12 @@ pub struct HostMemory<T, L> {
     /// `ReadTrapMode::Verify` compares what is read, which only the holder of the gate can do.
     has_verified_reads: bool,
     /// [`Self::begun_write_epoch`] and [`Self::settled_write_epoch`] have the writes under the
-    /// gate, of which one ends before the next begins, and these the others.
+    /// gate, of which one ends before the next begins, and these the others (split into inline vs
+    /// non-inline so `constants_ahead` does not spuriously reject draws during inline cbuf writes).
     begun_ungated_write_epoch: AtomicU64,
     settled_ungated_write_epoch: AtomicU64,
+    begun_ungated_ni_write_epoch: AtomicU64,
+    settled_ungated_ni_write_epoch: AtomicU64,
 }
 
 /// RAII wrapper around the `SessionCoherenceGate` guard guaranteeing that any dirty
@@ -1728,6 +1731,8 @@ impl<T, L> HostMemory<T, L> {
             has_verified_reads: config.read_trap_mode == ReadTrapMode::Verify,
             begun_ungated_write_epoch: AtomicU64::new(0),
             settled_ungated_write_epoch: AtomicU64::new(0),
+            begun_ungated_ni_write_epoch: AtomicU64::new(0),
+            settled_ungated_ni_write_epoch: AtomicU64::new(0),
         })
     }
 
@@ -1993,7 +1998,9 @@ impl<T, L> HostMemory<T, L> {
     #[must_use]
     pub fn begun_write_epoch(&self) -> u64 {
         let gated = self.begun_write_epoch.load(Ordering::Acquire);
-        gated.wrapping_add(self.begun_ungated_write_epoch.load(Ordering::Acquire))
+        gated
+            .wrapping_add(self.begun_ungated_write_epoch.load(Ordering::Acquire))
+            .wrapping_add(self.begun_ungated_ni_write_epoch.load(Ordering::Acquire))
     }
 
     /// How many of the writes of [`Self::begun_write_epoch`] all epochs tell of. Neither part of
@@ -2002,7 +2009,24 @@ impl<T, L> HostMemory<T, L> {
     #[must_use]
     pub fn settled_write_epoch(&self) -> u64 {
         let gated = self.settled_write_epoch.load(Ordering::Acquire);
-        gated.wrapping_add(self.settled_ungated_write_epoch.load(Ordering::Acquire))
+        gated
+            .wrapping_add(self.settled_ungated_write_epoch.load(Ordering::Acquire))
+            .wrapping_add(self.settled_ungated_ni_write_epoch.load(Ordering::Acquire))
+    }
+
+    /// Like [`Self::begun_write_epoch`], excluding ungated inline constant-buffer batches that
+    /// never modify non-inline region or per-page epochs.
+    #[must_use]
+    pub fn begun_non_inline_write_epoch(&self) -> u64 {
+        let gated = self.begun_write_epoch.load(Ordering::Acquire);
+        gated.wrapping_add(self.begun_ungated_ni_write_epoch.load(Ordering::Acquire))
+    }
+
+    /// Like [`Self::settled_write_epoch`], paired with [`Self::begun_non_inline_write_epoch`].
+    #[must_use]
+    pub fn settled_non_inline_write_epoch(&self) -> u64 {
+        let gated = self.settled_write_epoch.load(Ordering::Acquire);
+        gated.wrapping_add(self.settled_ungated_ni_write_epoch.load(Ordering::Acquire))
     }
 
     /// Like [`Self::begun_write_epoch`], for
@@ -2093,6 +2117,111 @@ impl<T, L> HostMemory<T, L> {
             .get(bucket)?
             .load(Ordering::Acquire);
         Some((u64::from(wide) << 32) | u64::from(fine))
+    }
+
+    /// Captures the shared 2 MiB wide non-inline epoch and up to 16 per-4 KiB-page fine bucket
+    /// epochs covering `[phys, phys + len)` when all pages lie in one 2 MiB region.
+    #[inline]
+    #[must_use]
+    pub fn capture_non_inline_page_epochs(
+        &self,
+        phys: u64,
+        len: u64,
+        out_fines: &mut [u32; 16],
+    ) -> (u32, u8) {
+        if len == 0 {
+            return (0, 0);
+        }
+        let end = phys.saturating_add(len.saturating_sub(1));
+        let region = match usize::try_from(phys >> REGION_WRITE_EPOCH_SHIFT) {
+            Ok(r) if (phys >> REGION_WRITE_EPOCH_SHIFT) == (end >> REGION_WRITE_EPOCH_SHIFT) => r,
+            _ => return (0, 0),
+        };
+        let Some(wide_slot) = self.non_inline_region_wide_epochs.get(region) else {
+            return (0, 0);
+        };
+        let p0 = phys >> 12;
+        let p1 = end >> 12;
+        let count_u64 = p1.saturating_sub(p0).saturating_add(1);
+        if count_u64 == 0 || count_u64 > 16 {
+            return (0, 0);
+        }
+        let wide = wide_slot.load(Ordering::Acquire);
+        let count = usize::try_from(count_u64).unwrap_or(0);
+        let buckets = &self.non_inline_page_buckets;
+        for (i, dst) in out_fines.iter_mut().take(count).enumerate() {
+            let bucket = usize::try_from(p0.wrapping_add(i as u64)).unwrap_or(0)
+                & NON_INLINE_PAGE_BUCKET_MASK;
+            let Some(slot) = buckets.get(bucket) else {
+                return (0, 0);
+            };
+            *dst = slot.load(Ordering::Acquire);
+        }
+        (wide, u8::try_from(count).unwrap_or(0))
+    }
+
+    /// Returns `true` iff the 2 MiB wide epoch and all `fines` bucket epochs for pages starting at
+    /// `phys >> 12` still match live non-inline epochs.
+    #[inline]
+    #[must_use]
+    pub fn non_inline_page_epochs_match(&self, phys: u64, wide: u32, fines: &[u32]) -> bool {
+        if fines.is_empty() {
+            return false;
+        }
+        let Ok(region) = usize::try_from(phys >> REGION_WRITE_EPOCH_SHIFT) else {
+            return false;
+        };
+        let Some(wide_slot) = self.non_inline_region_wide_epochs.get(region) else {
+            return false;
+        };
+        if wide_slot.load(Ordering::Acquire) != wide {
+            return false;
+        }
+        let p0 = phys >> 12;
+        let buckets = &self.non_inline_page_buckets;
+        if let &[exp] = fines {
+            let bucket = usize::try_from(p0).unwrap_or(0) & NON_INLINE_PAGE_BUCKET_MASK;
+            return buckets
+                .get(bucket)
+                .is_some_and(|slot| slot.load(Ordering::Acquire) == exp);
+        }
+        for (i, &exp) in fines.iter().enumerate() {
+            let bucket = usize::try_from(p0.wrapping_add(i as u64)).unwrap_or(0)
+                & NON_INLINE_PAGE_BUCKET_MASK;
+            if !buckets
+                .get(bucket)
+                .is_some_and(|slot| slot.load(Ordering::Acquire) == exp)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` iff `[phys, phys + len)` spans `1..=16` valid 4 KiB pages and none has
+    /// `PAGE_STAMP_GPU_DIRTY_BIT` set in `PageStampMirror`.
+    #[inline]
+    #[must_use]
+    pub fn all_pages_gpu_clean(&self, phys: u64, len: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let p0 = phys >> 12;
+        let p1 = phys.saturating_add(len.saturating_sub(1)) >> 12;
+        if p1.saturating_sub(p0) >= 16 {
+            return false;
+        }
+        let mut pg = p0;
+        while pg <= p1 {
+            let Some(st) = self.page_stamp_mirror.stamp(pg) else {
+                return false;
+            };
+            if (st & viberden_memory_model::PAGE_STAMP_GPU_DIRTY_BIT) != 0 {
+                return false;
+            }
+            pg = pg.saturating_add(1);
+        }
+        true
     }
 
     #[inline]
@@ -4600,16 +4729,21 @@ impl<T, L> HostMemory<T, L> {
         // Even a write that fails settles what it began, or no epoch would tell of others again.
         let mut result = Ok(true);
         let region_count = self.region_write_epochs.len();
+        let (begun_counter, settled_counter) = if bump_non_inline {
+            (
+                &self.begun_ungated_ni_write_epoch,
+                &self.settled_ungated_ni_write_epoch,
+            )
+        } else {
+            (
+                &self.begun_ungated_write_epoch,
+                &self.settled_ungated_write_epoch,
+            )
+        };
         let mut begun = 0_u64;
-        if region_count > 0 {
-            let write_ops =
-                u64::try_from(writes.iter().filter(|(_, src, ..)| !src.is_empty()).count())
-                    .unwrap_or(1);
-            if write_ops > 0 {
-                self.begun_ungated_write_epoch
-                    .fetch_add(write_ops, Ordering::Release);
-                begun = write_ops;
-            }
+        if region_count > 0 && !writes.is_empty() {
+            begun_counter.fetch_add(1, Ordering::Release);
+            begun = 1;
         }
         let max_region_idx = region_count.saturating_sub(1);
         let mut touched_regions = [usize::MAX; 8];
@@ -4676,8 +4810,7 @@ impl<T, L> HostMemory<T, L> {
         }
         self.write_epoch.fetch_add(1, Ordering::Release);
         if begun > 0 {
-            self.settled_ungated_write_epoch
-                .fetch_add(begun, Ordering::Release);
+            settled_counter.fetch_add(begun, Ordering::Release);
         }
         // Whoever waited for this write finds all of it told of.
         drop(writing);
@@ -4732,6 +4865,70 @@ impl<T, L> HostMemory<T, L> {
             Some(out_dirty_indices),
             verify_mapping,
         )
+    }
+
+    /// Fast path for [`Self::try_write_physical_gpu_inline_cbuf_batch`] when the caller has
+    /// already verified all runs are non-empty, physically disjoint, and dirty against guest DRAM:
+    /// skips redundant aliasing and equal-skip scans on the 99.9% ungated open-pages path.
+    pub fn try_write_physical_gpu_inline_cbuf_disjoint_dirty<
+        const MAX: usize,
+        F: FnMut() -> bool,
+    >(
+        &self,
+        writes: &[(GuestPAddr, &[u8])],
+        origin: WriterId,
+        mut verify_mapping: F,
+    ) -> Result<bool, HostMemoryError> {
+        if writes.is_empty() {
+            return Ok(true);
+        }
+        if writes.len() > MAX {
+            return Ok(false);
+        }
+        if let &[(paddr, src)] = writes {
+            return self
+                .try_write_physical_gpu_inline_inner(
+                    paddr,
+                    src,
+                    origin,
+                    false,
+                    false,
+                    verify_mapping,
+                )
+                .map(|r| r.is_some());
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let nothing: &[u8] = &[];
+        let mut open_writes = [(GuestPAddr::new(0), nothing, 0_u64, 0_u64); MAX];
+        for (dst, &(paddr, src)) in open_writes.iter_mut().zip(writes.iter()) {
+            let len_u64 =
+                u64::try_from(src.len()).map_err(|_| HostMemoryError::PhysicalRangeOverflow {
+                    paddr,
+                    len: ByteLen::new(u64::MAX),
+                })?;
+            let len = ByteLen::new(len_u64);
+            let Some((start_page, end_page)) = page_span_for_range(paddr, len) else {
+                return Err(HostMemoryError::PhysicalRangeOverflow { paddr, len });
+            };
+            *dst = (paddr, src, start_page, end_page);
+        }
+        let open_slice = open_writes.get(..writes.len()).unwrap_or(&[]);
+        if self.write_open_pages(open_slice, false, &mut verify_mapping)? {
+            return Ok(true);
+        }
+        drop(_admission);
+        self.try_write_physical_gpu_inline_batch_inner::<MAX, _>(
+            writes,
+            origin,
+            false,
+            false,
+            None,
+            verify_mapping,
+        )
+        .map(|r| r.is_some())
     }
 
     #[expect(
@@ -7076,6 +7273,24 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
             out_dirty_indices,
             verify_mapping,
         )
+    }
+
+    /// Fast path for [`Self::try_write_physical_gpu_inline_cbuf_batch`] when runs are already
+    /// verified non-empty, physically disjoint, and dirty.
+    pub fn try_write_physical_gpu_inline_cbuf_disjoint_dirty<
+        const MAX: usize,
+        F: FnMut() -> bool,
+    >(
+        &self,
+        writes: &[(GuestPAddr, &[u8])],
+        verify_mapping: F,
+    ) -> Result<bool, HostMemoryError> {
+        self.host
+            .try_write_physical_gpu_inline_cbuf_disjoint_dirty::<MAX, _>(
+                writes,
+                self.writer,
+                verify_mapping,
+            )
     }
 
     /// Translates `[addr, addr + len)` through the session's published page table into ordered

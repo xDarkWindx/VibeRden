@@ -18,7 +18,7 @@ use super::fused_draw::DrawTransient;
 use super::limits::Maxwell3dDeviceLimits;
 use super::perf::Vk3dPerfAtomics;
 use super::pipeline::{Maxwell3dVkPipeline, MergedStageBindings, StageSpirvSet, stage_to_vk_flags};
-use super::ssbos::ResidentSsboBuffers;
+use super::ssbos::{ResidentSsboBuffers, ResolvedResidentSsbo};
 use super::targets::TransientGraphicsStorageImage;
 use super::textures::BoundTextureMap;
 use super::vertex::{
@@ -39,7 +39,7 @@ use crate::{VkBackendError as E, VkHeadlessContext};
 
 const UNIFORM_KEEP_SETS: usize = 4096;
 const UNIFORM_KEEP_MASK: usize = UNIFORM_KEEP_SETS - 1;
-const DESC_FAST_L1_SLOTS: usize = 512;
+const DESC_FAST_L1_SLOTS: usize = 2048;
 const DESC_FAST_L1_MASK: usize = DESC_FAST_L1_SLOTS - 1;
 
 /// Compact 24-byte slot (`192 KiB` total for 8,192 slots — half the prior 384 KiB L2 footprint):
@@ -64,12 +64,11 @@ impl UniformKeepSlot {
 }
 
 /// Persistent cross-frame 2-way set-associative cache (`8,192` slots, `192 KiB`, zero heap churn)
-/// of `UboRingBuffer`-staged constant buffers keyed by `(cbuf_id, size)`, fronted by a 4-slot L1
-/// MRU array (`96 B`) for repeated scene/camera/material cbufs across consecutive draws.
+/// of `UboRingBuffer`-staged constant buffers keyed by `(cbuf_id, size)`, fronted by a 1-slot L0
+/// last-hit (catches same cbuf bound to VS+FS consecutively without thrashing a small MRU scan).
 /// Entries stay valid while `ring_head_abs - pos_abs <= UBO_RING_REUSE_WINDOW`.
 pub(super) struct UniformKeepCache {
-    recent: [UniformKeepSlot; 4],
-    recent_cursor: u8,
+    last: UniformKeepSlot,
     sets: Box<[[UniformKeepSlot; 2]]>,
     clear_gen: u32,
 }
@@ -83,8 +82,7 @@ impl Default for UniformKeepCache {
 impl UniformKeepCache {
     pub(super) fn new() -> Self {
         Self {
-            recent: [UniformKeepSlot::EMPTY; 4],
-            recent_cursor: 0,
+            last: UniformKeepSlot::EMPTY,
             sets: vec![[UniformKeepSlot::EMPTY; 2]; UNIFORM_KEEP_SETS].into_boxed_slice(),
             clear_gen: 1,
         }
@@ -99,7 +97,7 @@ impl UniformKeepCache {
     }
 
     /// Looks up `(cbuf_id, upload_len)`. Returns `Ok((phys_off, pos_abs))` on hit, or `Err(set_idx)`
-    /// on miss so [`Self::insert_at_set_after_miss`] skips rehashing and rescanning `recent`.
+    /// on miss so [`Self::insert_at_set_after_miss`] skips rehashing.
     #[inline(always)]
     pub(super) fn get_or_set_idx(
         &mut self,
@@ -108,16 +106,12 @@ impl UniformKeepCache {
         ring_head_abs: u64,
     ) -> Result<(u64, u64), usize> {
         let cur_gen = self.clear_gen;
-        for slot in &self.recent {
-            if slot.clear_gen == cur_gen
-                && slot.cbuf_id == cbuf_id
-                && slot.upload_len == upload_len
-            {
-                if ring_head_abs.saturating_sub(slot.pos_abs) <= UBO_RING_REUSE_WINDOW {
-                    return Ok((slot.pos_abs & UBO_RING_MASK, slot.pos_abs));
-                }
-                return Err(Self::set_idx(cbuf_id, upload_len));
+        let last = self.last;
+        if last.clear_gen == cur_gen && last.cbuf_id == cbuf_id && last.upload_len == upload_len {
+            if ring_head_abs.saturating_sub(last.pos_abs) <= UBO_RING_REUSE_WINDOW {
+                return Ok((last.pos_abs & UBO_RING_MASK, last.pos_abs));
             }
+            return Err(Self::set_idx(cbuf_id, upload_len));
         }
         let idx = Self::set_idx(cbuf_id, upload_len);
         let pair = &self.sets[idx];
@@ -127,9 +121,7 @@ impl UniformKeepCache {
                 && slot.upload_len == upload_len
             {
                 if ring_head_abs.saturating_sub(slot.pos_abs) <= UBO_RING_REUSE_WINDOW {
-                    let r_idx = usize::from(self.recent_cursor & 3);
-                    self.recent_cursor = self.recent_cursor.wrapping_add(1);
-                    self.recent[r_idx] = *slot;
+                    self.last = *slot;
                     return Ok((slot.pos_abs & UBO_RING_MASK, slot.pos_abs));
                 }
                 return Err(idx);
@@ -153,9 +145,7 @@ impl UniformKeepCache {
             upload_len,
             clear_gen: cur_gen,
         };
-        let r_idx = usize::from(self.recent_cursor & 3);
-        self.recent_cursor = self.recent_cursor.wrapping_add(1);
-        self.recent[r_idx] = entry;
+        self.last = entry;
         let [w0, w1] = &mut self.sets[idx];
         if w0.clear_gen == cur_gen && w0.cbuf_id == cbuf_id && w0.upload_len == upload_len {
             *w0 = entry;
@@ -179,7 +169,7 @@ impl UniformKeepCache {
     pub(super) fn clear(&mut self) {
         self.clear_gen = self.clear_gen.wrapping_add(1);
         if self.clear_gen == 0 {
-            self.recent = [UniformKeepSlot::EMPTY; 4];
+            self.last = UniformKeepSlot::EMPTY;
             self.sets.fill([UniformKeepSlot::EMPTY; 2]);
             self.clear_gen = 1;
         }
@@ -1164,7 +1154,7 @@ fn prepare_ssbo_descriptors_into(
     if out.capacity() < specs.len() {
         out.reserve(specs.len().saturating_sub(out.len()));
     }
-    for spec in specs {
+    for (spec_idx, spec) in specs.iter().enumerate() {
         if has_shared_ssbos
             && let Some(&info) =
                 shared_member_map.get(&(spec.stage.as_u8(), spec.descriptor_binding))
@@ -1172,38 +1162,40 @@ fn prepare_ssbo_descriptors_into(
             out.push((spec.descriptor_binding, info));
             continue;
         }
-        if let Some(zeros) =
-            resident_ssbos.scratch_for_binding(spec.stage, spec.descriptor_binding)?
-        {
-            all_persistent = false;
-            let (buf, offset) = alloc_transient_buffer(
-                ctx,
-                arena,
-                zeros,
-                min_ssbo_offset_align,
-                BufUse::STORAGE_BUFFER,
-                host_flags,
-                transient,
-            )?;
-            let info = vk::DescriptorBufferInfo::default()
-                .buffer(buf)
-                .offset(offset)
-                .range(zeros.len() as u64);
-            out.push((spec.descriptor_binding, info));
-            continue;
-        }
-        if let Some((buffer, offset_u64, len_u64)) = resident_ssbos.resident_for_binding(
+        match resident_ssbos.resolve_resident_binding(
             ctx,
             spec.stage,
             spec.descriptor_binding,
+            spec_idx,
             host_flags,
         )? {
-            let info = vk::DescriptorBufferInfo::default()
-                .buffer(buffer)
-                .offset(offset_u64)
-                .range(len_u64);
-            out.push((spec.descriptor_binding, info));
-            continue;
+            Some(ResolvedResidentSsbo::Buffer(buffer, offset_u64, len_u64)) => {
+                let info = vk::DescriptorBufferInfo::default()
+                    .buffer(buffer)
+                    .offset(offset_u64)
+                    .range(len_u64);
+                out.push((spec.descriptor_binding, info));
+                continue;
+            }
+            Some(ResolvedResidentSsbo::Scratch(zeros)) => {
+                all_persistent = false;
+                let (buf, offset) = alloc_transient_buffer(
+                    ctx,
+                    arena,
+                    zeros,
+                    min_ssbo_offset_align,
+                    BufUse::STORAGE_BUFFER,
+                    host_flags,
+                    transient,
+                )?;
+                let info = vk::DescriptorBufferInfo::default()
+                    .buffer(buf)
+                    .offset(offset)
+                    .range(zeros.len() as u64);
+                out.push((spec.descriptor_binding, info));
+                continue;
+            }
+            None => {}
         }
         let (data, len_u64) =
             validate_ssbo_upload_slice(ssbos, spec.stage, spec.descriptor_binding)?;

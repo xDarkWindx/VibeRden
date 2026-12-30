@@ -222,7 +222,7 @@ pub(crate) static NULL_SSBO_BYTES: [u8; 4096] = [0; 4096];
 /// Tag bit identifying resident geometry (VB/IB) buffers, which are managed exclusively by
 /// `GeomBufferCache` and never LRU-evicted by `ResidentSsboBuffers`.
 const GEOM_CONTENT_ID_BIT: u64 = 1u64 << 62;
-const GEOM_BUF_CACHE_SLOTS: usize = 64;
+const GEOM_BUF_CACHE_SLOTS: usize = 128;
 const GEOM_BUF_CACHE_MASK: usize = GEOM_BUF_CACHE_SLOTS - 1;
 
 /// Whether shaders may write the buffer that a draw takes its vertices or indices from.
@@ -245,7 +245,7 @@ impl Default for GeomBufDirectCache {
 impl GeomBufDirectCache {
     #[inline]
     fn slot_idx(cid: u64) -> usize {
-        let mixed = cid ^ (cid >> 6);
+        let mixed = cid ^ (cid >> 7) ^ (cid >> 14);
         usize::try_from(mixed & (GEOM_BUF_CACHE_MASK as u64)).unwrap_or(0)
     }
 
@@ -366,19 +366,25 @@ impl PendingEagerSsboReadback {
     }
 }
 
+/// Resolved resident SSBO binding for descriptor set 0 preparation.
+pub(super) enum ResolvedResidentSsbo {
+    Scratch(&'static [u8]),
+    Buffer(vk::Buffer, u64, u64),
+}
+
 #[derive(Default)]
 pub(crate) struct ResidentSsboBuffers {
     /// Copies of the upload being recorded, kept only to reuse the allocation.
     copy_scratch: Vec<SsboPatchCopy>,
-    /// Direct `(stage, descriptor_binding) -> (content_id, offset, len)` bindings for resident SSBOs
-    /// whose backing bytes already live in `self.buffers` (avoids cloning `Arc<Vec<u8>>`).
-    pub(super) draw_resident_bindings: FxHashMap<(u8, u32), (u64, u64, usize)>,
-    /// Direct `(stage, cbuf_slot) -> (content_id, offset, len)` bindings for 3D UBOs backed directly
-    /// by a live GPU-dirty resident SSBO `vk::Buffer` (zero GPU-to-CPU landing).
-    draw_resident_ubos: FxHashMap<(u8, u32), (u64, u64, usize)>,
+    /// Flat `(stage, descriptor_binding, content_id, offset, len)` list for resident SSBOs whose
+    /// backing bytes already live in `self.buffers` (avoids per-draw `FxHashMap` hashing/probing).
+    pub(super) draw_resident_bindings: Vec<(u8, u32, u64, u64, usize)>,
+    /// Flat `(stage, cbuf_slot, content_id, offset, len)` list for 3D UBOs backed directly by a
+    /// live GPU-dirty resident SSBO `vk::Buffer` (zero GPU-to-CPU landing).
+    draw_resident_ubos: Vec<(u8, u32, u64, u64, usize)>,
     pub(super) buffers: FxHashMap<u64, ResidentSsboBuffer>,
-    /// L1 direct-mapped cache for hot resident geometry (`GEOM_CONTENT_ID_BIT`) buffers, avoiding
-    /// per-VB/IB `FxHashMap` probes inside `execute_resident_draw_inner`.
+    /// 128-slot direct-mapped L1 cache `(content_id, vk::Buffer, size_bytes)` fronting
+    /// `self.buffers` for both resident SSBOs and geometry buffers.
     geom_buf_cache: GeomBufDirectCache,
     /// Reusable `HOST_CACHED` staging buffer for DMA readbacks of `DEVICE_LOCAL` dirty SSBOs.
     readback_staging: Option<VkBufferEntry>,
@@ -529,7 +535,7 @@ impl ResidentSsboBuffers {
         self.draw_resident_bindings.extend(
             bindings
                 .into_iter()
-                .map(|(st, b, id, offset, len)| ((st.as_u8(), b), (id, offset, len))),
+                .map(|(st, b, id, offset, len)| (st.as_u8(), b, id, offset, len)),
         );
     }
 
@@ -542,7 +548,7 @@ impl ResidentSsboBuffers {
         self.draw_resident_ubos.extend(
             bindings
                 .into_iter()
-                .map(|(st, slot, id, offset, len)| ((st.as_u8(), slot), (id, offset, len))),
+                .map(|(st, slot, id, offset, len)| (st.as_u8(), slot, id, offset, len)),
         );
     }
 
@@ -555,9 +561,10 @@ impl ResidentSsboBuffers {
 
     /// The buffers of guest memory that the draw to come reads as storage or constants.
     pub(super) fn bound_contents(&self) -> impl Iterator<Item = u64> + '_ {
-        (self.draw_resident_bindings.values())
-            .chain(self.draw_resident_ubos.values())
-            .map(|&(content_id, ..)| content_id)
+        self.draw_resident_bindings
+            .iter()
+            .chain(self.draw_resident_ubos.iter())
+            .map(|&(_, _, content_id, ..)| content_id)
             .filter(|&id| id != NULL_SSBO_CONTENT_ID && id != SCRATCH_SSBO_CONTENT_ID)
     }
 
@@ -575,7 +582,12 @@ impl ResidentSsboBuffers {
         if self.draw_resident_ubos.is_empty() {
             return None;
         }
-        self.draw_resident_ubos.get(&(stage.as_u8(), slot)).copied()
+        let st = stage.as_u8();
+        self.draw_resident_ubos
+            .iter()
+            .rev()
+            .find(|&&(s, sl, ..)| s == st && sl == slot)
+            .map(|&(_, _, id, offset, len)| (id, offset, len))
     }
 
     #[inline]
@@ -689,9 +701,7 @@ impl ResidentSsboBuffers {
                     }
                     let uploaded_buf = entry.buffer;
                     self.total_bytes = self.total_bytes.saturating_add(len);
-                    if (*content_id & GEOM_CONTENT_ID_BIT) != 0 {
-                        self.geom_buf_cache.put(*content_id, uploaded_buf, len);
-                    }
+                    self.geom_buf_cache.put(*content_id, uploaded_buf, len);
                     self.buffers.insert(
                         *content_id,
                         ResidentSsboBuffer {
@@ -766,33 +776,43 @@ impl ResidentSsboBuffers {
         }
     }
 
-    /// The zeros to bind for a NULL pointer that the shader may write through, `None` for any other.
-    pub(super) fn scratch_for_binding(
-        &self,
-        stage: ShaderStage,
-        binding: u32,
-    ) -> Res<Option<&'static [u8]>> {
-        match self.draw_resident_bindings.get(&(stage.as_u8(), binding)) {
-            Some(&(SCRATCH_SSBO_CONTENT_ID, _, len)) => (NULL_SSBO_BYTES.get(..len))
-                .filter(|zeros| !zeros.is_empty())
-                .map(Some)
-                .ok_or(E::RecorderStateViolation("ssbo_range_overflow")),
-            _ => Ok(None),
-        }
-    }
-
-    pub(super) fn resident_for_binding(
+    /// Resolves a draw SSBO binding in one lookup (checking `hint_idx` first for O(1) in-order
+    /// hits, then scanning the small flat binding list, and resolving `vk::Buffer` via the L1
+    /// direct-mapped buffer cache before falling back to `self.buffers`).
+    pub(super) fn resolve_resident_binding(
         &mut self,
         ctx: &VkHeadlessContext,
         stage: ShaderStage,
         binding: u32,
+        hint_idx: usize,
         host_flags: Mpf,
-    ) -> Res<Option<(vk::Buffer, u64, u64)>> {
-        let Some(&(content_id, offset_u64, len_usize)) =
-            self.draw_resident_bindings.get(&(stage.as_u8(), binding))
-        else {
+    ) -> Res<Option<ResolvedResidentSsbo>> {
+        if self.draw_resident_bindings.is_empty() {
+            return Ok(None);
+        }
+        let st = stage.as_u8();
+        let found = if let Some(&(s, b, id, off, len)) = self.draw_resident_bindings.get(hint_idx)
+            && s == st
+            && b == binding
+        {
+            Some((id, off, len))
+        } else {
+            self.draw_resident_bindings
+                .iter()
+                .rev()
+                .find(|&&(s, b, ..)| s == st && b == binding)
+                .map(|&(_, _, id, off, len)| (id, off, len))
+        };
+        let Some((content_id, offset_u64, len_usize)) = found else {
             return Ok(None);
         };
+        if content_id == SCRATCH_SSBO_CONTENT_ID {
+            let zeros = NULL_SSBO_BYTES
+                .get(..len_usize)
+                .filter(|z| !z.is_empty())
+                .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
+            return Ok(Some(ResolvedResidentSsbo::Scratch(zeros)));
+        }
         let len_u64 = u64::try_from(len_usize)
             .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
         if len_u64 == 0 || len_u64 > MAX_SSBO_BIND_RANGE {
@@ -801,12 +821,22 @@ impl ResidentSsboBuffers {
         let end_u64 = offset_u64
             .checked_add(len_u64)
             .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
+        if let Some((buf, cap)) = self.geom_buf_cache.get(content_id)
+            && cap >= end_u64
+        {
+            return Ok(Some(ResolvedResidentSsbo::Buffer(buf, offset_u64, len_u64)));
+        }
         let seq = self.seq;
         if let Some(buf) = self.buffers.get_mut(&content_id)
             && buf.entry.size_bytes >= end_u64
         {
             buf.last_used = seq;
-            return Ok(Some((buf.entry.buffer, offset_u64, len_u64)));
+            let vk_buf = buf.entry.buffer;
+            let cap = buf.entry.size_bytes;
+            self.geom_buf_cache.put(content_id, vk_buf, cap);
+            return Ok(Some(ResolvedResidentSsbo::Buffer(
+                vk_buf, offset_u64, len_u64,
+            )));
         }
         if content_id == NULL_SSBO_CONTENT_ID && offset_u64 == 0 {
             let alloc_len = len_u64.max(4096);
@@ -822,6 +852,7 @@ impl ResidentSsboBuffers {
             }
             let buffer = entry.buffer;
             self.total_bytes = self.total_bytes.saturating_add(alloc_len);
+            self.geom_buf_cache.put(content_id, buffer, alloc_len);
             self.buffers.insert(
                 content_id,
                 ResidentSsboBuffer {
@@ -834,7 +865,7 @@ impl ResidentSsboBuffers {
                     last_used: seq,
                 },
             );
-            return Ok(Some((buffer, 0, len_u64)));
+            return Ok(Some(ResolvedResidentSsbo::Buffer(buffer, 0, len_u64)));
         }
         Ok(None)
     }
@@ -846,19 +877,15 @@ impl ResidentSsboBuffers {
         size_bytes: u64,
     ) -> Option<(vk::Buffer, u64, u64)> {
         let end = offset.checked_add(size_bytes)?;
-        if (content_id & GEOM_CONTENT_ID_BIT) != 0
-            && let Some((buf, cap)) = self.geom_buf_cache.get(content_id)
-        {
+        if let Some((buf, cap)) = self.geom_buf_cache.get(content_id) {
             return (cap >= end).then_some((buf, offset, size_bytes));
         }
         let seq = self.seq;
         let buf = self.buffers.get_mut(&content_id)?;
         if buf.entry.size_bytes >= end {
             buf.last_used = seq;
-            if (content_id & GEOM_CONTENT_ID_BIT) != 0 {
-                self.geom_buf_cache
-                    .put(content_id, buf.entry.buffer, buf.entry.size_bytes);
-            }
+            self.geom_buf_cache
+                .put(content_id, buf.entry.buffer, buf.entry.size_bytes);
             Some((buf.entry.buffer, offset, size_bytes))
         } else {
             None
@@ -872,12 +899,20 @@ impl ResidentSsboBuffers {
         len_u64: u64,
         host_flags: Mpf,
     ) -> Res<Option<vk::Buffer>> {
+        if let Some((buf, cap)) = self.geom_buf_cache.get(content_id)
+            && cap >= len_u64
+        {
+            return Ok(Some(buf));
+        }
         let seq = self.seq;
         if let Some(buf) = self.buffers.get_mut(&content_id)
             && buf.entry.size_bytes >= len_u64
         {
             buf.last_used = seq;
-            return Ok(Some(buf.entry.buffer));
+            let vk_buf = buf.entry.buffer;
+            let cap = buf.entry.size_bytes;
+            self.geom_buf_cache.put(content_id, vk_buf, cap);
+            return Ok(Some(vk_buf));
         }
         if content_id == NULL_SSBO_CONTENT_ID {
             let alloc_len = len_u64.max(4096);
@@ -893,6 +928,7 @@ impl ResidentSsboBuffers {
             }
             let buffer = entry.buffer;
             self.total_bytes = self.total_bytes.saturating_add(alloc_len);
+            self.geom_buf_cache.put(content_id, buffer, alloc_len);
             self.buffers.insert(
                 content_id,
                 ResidentSsboBuffer {

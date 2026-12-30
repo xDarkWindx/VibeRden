@@ -628,6 +628,7 @@ impl ImageStage {
                         spans: super::handles::EarlySsboLandSpans::Owned(entry.spans.as_slice()),
                         max_work_seq: u64::MAX,
                         keep_producer: entry.keep_producer,
+                        rearm_ro: false,
                     })
                     .collect();
                 // `commit_ssbo_producer_landing_batch` legitimately returns `false` when an

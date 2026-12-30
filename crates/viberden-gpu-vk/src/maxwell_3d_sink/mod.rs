@@ -112,7 +112,8 @@ pub use dma_blit::DmaBlit;
 pub(crate) use exact_draw::span_to_gpu_range;
 use geometry::GeomBufferCache;
 pub use handles::{
-    CPU_READ, EarlySsboBatchLandCallback, EarlySsboLandCallback, EarlySsboLandItem,
+    CPU_READ, EarlyLandOutcome, EarlySsboBatchLandCallback, EarlySsboLandCallback,
+    EarlySsboLandItem,
     EarlySsboLandSpans, LandedSsbo, LandedSsbos, QueuedFrame, ResidentLandCommitFn,
     ResidentRearmFn, VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle,
 };

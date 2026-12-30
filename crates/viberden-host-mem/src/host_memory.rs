@@ -372,6 +372,16 @@ pub struct SsboProducerLandingBatchItem<'a> {
     pub max_work_seq: Option<WorkSeq>,
 }
 
+/// Outcome of one item inside [`HostMemory::commit_ssbo_producer_landing_batch_with_rearm`].
+#[derive(Debug, Default)]
+pub struct SsboProducerLandingBatchOutcome {
+    /// `true` iff the item landed (not superseded by a newer `work_seq`).
+    pub landed: bool,
+    /// Guest pages transitioned directly from GPU producer to `Armed` (`PAGE_READONLY`) under the
+    /// same coherence gate lock, as `(page, pre_land_epoch, post_land_epoch)`.
+    pub rearmed_stamps: Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
+}
+
 /// Whether guest RAM got the bytes that the GPU holds from copies of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FromCopies {
@@ -3996,6 +4006,33 @@ impl<T, L> HostMemory<T, L> {
         &self,
         items: &[SsboProducerLandingBatchItem<'_>],
     ) -> Result<Vec<bool>, HostMemoryError> {
+        let rearm_flags = vec![false; items.len()];
+        self.commit_ssbo_producer_landing_batch_inner(items, &rearm_flags)
+            .map(|outs| outs.into_iter().map(|o| o.landed).collect())
+    }
+
+    /// Like [`Self::commit_ssbo_producer_landing_batch`], but for items with `rearm_ro[i] == true`
+    /// atomically transitions newly unowned landed pages from `Untracked`/`Quiet` directly to
+    /// `Armed` (`PAGE_READONLY`) inside the same coherence gate lock and `VirtualProtect` batch,
+    /// returning `(page, pre_land_epoch, post_land_epoch)` so `SsboContentCache` can advance its
+    /// stamps without a second `VirtualProtect` or a redundant readback-and-upload round-trip.
+    pub fn commit_ssbo_producer_landing_batch_with_rearm(
+        &self,
+        items: &[SsboProducerLandingBatchItem<'_>],
+        rearm_ro: &[bool],
+    ) -> Result<Vec<SsboProducerLandingBatchOutcome>, HostMemoryError> {
+        self.commit_ssbo_producer_landing_batch_inner(items, rearm_ro)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single ordered batch landing sharing one gate, fastmem sync, optional RO re-arm, and epoch bump"
+    )]
+    fn commit_ssbo_producer_landing_batch_inner(
+        &self,
+        items: &[SsboProducerLandingBatchItem<'_>],
+        rearm_ro: &[bool],
+    ) -> Result<Vec<SsboProducerLandingBatchOutcome>, HostMemoryError> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -4007,7 +4044,7 @@ impl<T, L> HostMemory<T, L> {
         // threads never stall on range validation or Vec allocations.
         let mut prepared_items = Vec::with_capacity(items.len());
         let mut total_non_empty_writes: u64 = 0;
-        for item in items {
+        for (idx, item) in items.iter().enumerate() {
             let mut validated_writes: Vec<(GuestPAddr, ByteLen, &[u8])> =
                 Vec::with_capacity(item.changed_writes.len());
             for &(paddr, bytes) in item.changed_writes {
@@ -4045,14 +4082,15 @@ impl<T, L> HostMemory<T, L> {
             }
             total_non_empty_writes = total_non_empty_writes
                 .saturating_add(u64::try_from(validated_writes.len()).unwrap_or(u64::MAX));
-            prepared_items.push((item, validated_writes, validated_full));
+            let want_rearm = rearm_ro.get(idx).copied().unwrap_or(false);
+            prepared_items.push((item, validated_writes, validated_full, want_rearm));
         }
 
         let mut state = self.lock_gate()?;
         let frame_id = state.current_frame_id;
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
         let max_write_pos = WritePos::submit_end(WorkSeq::new(u64::MAX));
-        let mut results = Vec::with_capacity(items.len());
+        let mut results: Vec<SsboProducerLandingBatchOutcome> = Vec::with_capacity(items.len());
         let mut affected_pages: Vec<PageIndex> = Vec::new();
         let mut cleared_pages: Vec<PageIndex> = Vec::new();
         let mut bumped_ranges: Vec<(GuestPAddr, ByteLen)> = Vec::new();
@@ -4070,9 +4108,12 @@ impl<T, L> HostMemory<T, L> {
         }
 
         let mut apply_res: Result<(), HostMemoryError> = Ok(());
-        for (item, validated_writes, validated_full) in prepared_items {
+        for (item, validated_writes, validated_full, want_rearm) in prepared_items {
             if validated_writes.is_empty() && validated_full.is_empty() {
-                results.push(item.max_work_seq.is_none());
+                results.push(SsboProducerLandingBatchOutcome {
+                    landed: item.max_work_seq.is_none(),
+                    rearmed_stamps: Vec::new(),
+                });
                 continue;
             }
             let owner = ProducerOwner::Image(item.image_handle);
@@ -4108,8 +4149,35 @@ impl<T, L> HostMemory<T, L> {
                     break;
                 }
                 if !any_extent || superseded {
-                    results.push(false);
+                    results.push(SsboProducerLandingBatchOutcome {
+                        landed: false,
+                        rearmed_stamps: Vec::new(),
+                    });
                     continue;
+                }
+            }
+            const MAX_REARM_PAGES_PER_ITEM: usize = 2048;
+            let mut cand_pre: Vec<(PageIndex, ContentEpoch)> = Vec::new();
+            if want_rearm && !validated_full.is_empty() {
+                for &(paddr, byte_len) in &validated_full {
+                    if cand_pre.len() >= MAX_REARM_PAGES_PER_ITEM {
+                        break;
+                    }
+                    if let Some((p0, p1)) = page_span_for_range(paddr, byte_len) {
+                        for raw_pg in p0..p1 {
+                            if cand_pre.len() >= MAX_REARM_PAGES_PER_ITEM {
+                                break;
+                            }
+                            let pg = PageIndex::new(raw_pg);
+                            if let Ok(snap) = state.ledger.page_snapshot(pg) {
+                                cand_pre.push((pg, snap.content_epoch));
+                            }
+                        }
+                    }
+                }
+                if cand_pre.len() > 1 {
+                    cand_pre.sort_unstable_by_key(|&(pg, _)| pg);
+                    cand_pre.dedup_by_key(|(pg, _)| *pg);
                 }
             }
             let mut written: Vec<(GuestPAddr, ByteLen)> = Vec::new();
@@ -4234,8 +4302,46 @@ impl<T, L> HostMemory<T, L> {
             if apply_res.is_err() {
                 break;
             }
+            let mut rearmed_stamps: Vec<(PageIndex, ContentEpoch, ContentEpoch)> = Vec::new();
+            if !cand_pre.is_empty() {
+                let mut rearm_pages: Vec<PageIndex> = Vec::with_capacity(cand_pre.len());
+                let mut kept_pre: Vec<(PageIndex, ContentEpoch)> =
+                    Vec::with_capacity(cand_pre.len());
+                for (pg, pre_ep) in cand_pre {
+                    if let Ok(snap) = state.ledger.page_snapshot(pg)
+                        && matches!(
+                            snap.protection_state,
+                            PageProtectionState::Untracked
+                                | PageProtectionState::Quiet
+                                | PageProtectionState::Armed
+                        )
+                    {
+                        rearm_pages.push(pg);
+                        kept_pre.push((pg, pre_ep));
+                    }
+                }
+                if !rearm_pages.is_empty()
+                    && let Ok(ArmRoPagesOutcome::Armed {
+                        changed_pages,
+                        stamps,
+                    }) = state.ledger.arm_ro_and_snapshot_pages(&rearm_pages, &[])
+                {
+                    affected_pages.extend(changed_pages);
+                    rearmed_stamps.reserve(stamps.len());
+                    for ((pre_pg, pre_ep), (post_pg, post_ep)) in
+                        kept_pre.into_iter().zip(stamps.into_iter())
+                    {
+                        if pre_pg == post_pg {
+                            rearmed_stamps.push((post_pg, pre_ep, post_ep));
+                        }
+                    }
+                }
+            }
             any_landed = true;
-            results.push(true);
+            results.push(SsboProducerLandingBatchOutcome {
+                landed: true,
+                rearmed_stamps,
+            });
         }
 
         // Always sync fastmem protections and epochs if ANY item mutated RAM or ledger.

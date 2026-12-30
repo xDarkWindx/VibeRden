@@ -456,7 +456,7 @@ fn commit_ssbo_landing_to_host_if_work_seq(
 fn commit_ssbo_landings_batch_to_host<'a>(
     host: &CliHostMemory,
     items: &[viberden_gpu_vk::EarlySsboLandItem<'a>],
-) -> Result<Vec<bool>, GpuExecError> {
+) -> Result<Vec<viberden_gpu_vk::EarlyLandOutcome>, GpuExecError> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
@@ -469,6 +469,7 @@ fn commit_ssbo_landings_batch_to_host<'a>(
         full: Vec<(GuestPAddr, ByteLen)>,
         writes: Vec<(GuestPAddr, &'a [u8])>,
         max_ws: WorkSeq,
+        rearm_ro: bool,
     }
     let mut prepared = Vec::with_capacity(items.len());
     for item in items {
@@ -514,6 +515,7 @@ fn commit_ssbo_landings_batch_to_host<'a>(
             full,
             writes,
             max_ws: WorkSeq::new(item.max_work_seq),
+            rearm_ro: item.rearm_ro,
         });
     }
     let batch: Vec<viberden_host_mem::SsboProducerLandingBatchItem<'_>> = prepared
@@ -526,9 +528,18 @@ fn commit_ssbo_landings_batch_to_host<'a>(
             max_work_seq: Some(p.max_ws),
         })
         .collect();
-    match host.commit_ssbo_producer_landing_batch(&batch) {
-        Ok(outcomes) => Ok(outcomes),
-        Err(HostMemoryError::SessionClosing) => Ok(vec![false; items.len()]),
+    let rearm_flags: Vec<bool> = prepared.iter().map(|p| p.rearm_ro).collect();
+    match host.commit_ssbo_producer_landing_batch_with_rearm(&batch, &rearm_flags) {
+        Ok(outcomes) => Ok(outcomes
+            .into_iter()
+            .map(|o| viberden_gpu_vk::EarlyLandOutcome {
+                landed: o.landed,
+                rearmed_stamps: o.rearmed_stamps,
+            })
+            .collect()),
+        Err(HostMemoryError::SessionClosing) => Ok((0..items.len())
+            .map(|_| viberden_gpu_vk::EarlyLandOutcome::default())
+            .collect()),
         Err(_) => Err(GpuExecError::InvalidSurface(
             "commit_ssbo_producer_landing_batch_failed",
         )),
@@ -7608,7 +7619,9 @@ impl CliMaxwellGpuBackend {
                 let host_weak = Arc::downgrade(primary);
                 handle.attach_early_ssbo_batch_lander(Arc::new(move |items| {
                     let Some(host) = host_weak.upgrade() else {
-                        return Ok(vec![false; items.len()]);
+                        return Ok((0..items.len())
+                            .map(|_| viberden_gpu_vk::EarlyLandOutcome::default())
+                            .collect());
                     };
                     commit_ssbo_landings_batch_to_host(&host, items)
                 }));

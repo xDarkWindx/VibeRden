@@ -78,8 +78,9 @@ pub use maxwell_3d_pool::{
     ShaderBuildSnapshot, VramHolders, VramUsageCounters, VramUsageSnapshot,
 };
 pub use maxwell_3d_sink::{
-    ActiveDescPools, CPU_READ, CbufCacheDiag, DataOpSeqGuard, DmaBlit, EarlySsboBatchLandCallback,
-    EarlySsboLandCallback, EarlySsboLandItem, EarlySsboLandSpans, ImageOp, ImageOpSeqGuard,
+    ActiveDescPools, CPU_READ, CbufCacheDiag, DataOpSeqGuard, DmaBlit, EarlyLandOutcome,
+    EarlySsboBatchLandCallback, EarlySsboLandCallback, EarlySsboLandItem, EarlySsboLandSpans,
+    ImageOp, ImageOpSeqGuard,
     ImageWritesInFlight, LandedSsbo, LandedSsbos, MAX_ASTC_DECODED_SURFACE_BYTES,
     MAX_SHADER_CODE_BYTES, QueuedFrame, ShaderDumpTarget, SharedImageWrites, SplitDataStage,
     SplitImageStage, UndoJournal, UndoJournalDiag, UndoWriteScratch, UnknownWriteSrc,

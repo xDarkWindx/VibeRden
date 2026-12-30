@@ -28,7 +28,8 @@ use super::dirty_ssbo::{
 };
 use super::exact_draw::ValidatedDrawContext;
 use super::handles::{
-    EarlySsboBatchLandCallback, EarlySsboLandItem, EarlySsboLandSpans, QueuedFrames,
+    EarlyLandOutcome, EarlySsboBatchLandCallback, EarlySsboLandItem, EarlySsboLandSpans,
+    QueuedFrames,
 };
 use super::residency::SurfaceEpochs;
 use super::shader_code::ShadersWithTables;
@@ -3052,6 +3053,7 @@ impl WorkerState {
             phys_segments: Arc<[(u64, u64, u64)]>,
             masked_runs: Option<Vec<(usize, usize, usize)>>,
             keep_producer: bool,
+            rearm_ro: bool,
         }
         let report_page_span: [(u64, u64); 1] = [(0, REPORT_PAGE_BYTES)];
         let scratch = &mut self.early_land_scratch;
@@ -3194,6 +3196,7 @@ impl WorkerState {
                     phys_segments,
                     masked_runs,
                     keep_producer,
+                    rearm_ro: !keep_producer && !has_mask,
                 });
             }
         }
@@ -3206,6 +3209,7 @@ impl WorkerState {
                     phys_segments,
                     masked_runs: None,
                     keep_producer: false,
+                    rearm_ro: false,
                 });
             }
         }
@@ -3239,10 +3243,11 @@ impl WorkerState {
                     spans,
                     max_work_seq: b.write_seq,
                     keep_producer: b.keep_producer,
+                    rearm_ro: b.rearm_ro,
                 });
             }
             let mut batch_err: Option<String> = None;
-            let outcomes =
+            let mut outcomes =
                 dispatch_early_land_batches(&items, MAX_EARLY_LAND_BATCH_BYTES, |chunk| {
                     perf.early_land_batches.fetch_add(1, Ordering::Relaxed);
                     perf.early_land_items
@@ -3266,23 +3271,43 @@ impl WorkerState {
                 clippy::type_complexity,
                 reason = "spelled out where it is used, and nowhere else"
             )]
-            let finish_items: Vec<(u64, u64, &[(u64, u64)], bool)> = begun
+            let mut finish_items: Vec<(
+                u64,
+                u64,
+                &[(u64, u64)],
+                bool,
+                Vec<(
+                    viberden_types::PageIndex,
+                    viberden_types::ContentEpoch,
+                    viberden_types::ContentEpoch,
+                )>,
+            )> = begun
                 .iter()
                 .enumerate()
                 .map(|(pos, b)| {
-                    let ok = outcomes.get(pos).copied().unwrap_or(false) && !b.keep_producer;
+                    let (landed, rearmed) = match outcomes.get_mut(pos) {
+                        Some(o) => (o.landed, std::mem::take(&mut o.rearmed_stamps)),
+                        None => (false, Vec::new()),
+                    };
+                    let ok = landed && !b.keep_producer;
                     let part: &[(u64, u64)] = match b.kind {
                         BegunKind::Ssbo { idx } => ready_ssbos
                             .get(idx)
                             .map_or(&[], |c| c.part.as_slice()),
                         BegunKind::Report { .. } => &report_page_span,
                     };
-                    (b.content_id, b.write_seq, part, ok)
+                    (
+                        b.content_id,
+                        b.write_seq,
+                        part,
+                        ok,
+                        if ok { rearmed } else { Vec::new() },
+                    )
                 })
                 .collect();
-            dirty_ssbos.finish_early_land_batch(&finish_items);
+            dirty_ssbos.finish_early_land_batch_with_rearm(&mut finish_items);
             for (pos, b) in begun.into_iter().enumerate() {
-                let ok = outcomes.get(pos).copied().unwrap_or(false);
+                let ok = outcomes.get(pos).is_some_and(|o| o.landed);
                 match b.kind {
                     BegunKind::Ssbo { idx } => {
                         if let Some(slot) = scratch.ssbo_ok.get_mut(idx) {
@@ -4371,11 +4396,12 @@ fn dispatch_early_land_batches<F>(
     items: &[EarlySsboLandItem<'_>],
     max_batch_bytes: usize,
     mut land_chunk: F,
-) -> Vec<bool>
+) -> Vec<EarlyLandOutcome>
 where
-    F: FnMut(&[EarlySsboLandItem<'_>]) -> Vec<bool>,
+    F: FnMut(&[EarlySsboLandItem<'_>]) -> Vec<EarlyLandOutcome>,
 {
-    let mut outcomes = vec![false; items.len()];
+    let mut outcomes: Vec<EarlyLandOutcome> =
+        (0..items.len()).map(|_| EarlyLandOutcome::default()).collect();
     let mut start = 0usize;
     while start < items.len() {
         let mut end = start;
@@ -4443,6 +4469,7 @@ mod eager_end_tests {
                 spans: EarlySsboLandSpans::Owned(&s0),
                 max_work_seq: 1,
                 keep_producer: false,
+                rearm_ro: false,
             },
             EarlySsboLandItem {
                 producer_id: 11,
@@ -4450,6 +4477,7 @@ mod eager_end_tests {
                 spans: EarlySsboLandSpans::Owned(&s1),
                 max_work_seq: 2,
                 keep_producer: false,
+                rearm_ro: false,
             },
             EarlySsboLandItem {
                 producer_id: 12,
@@ -4457,6 +4485,7 @@ mod eager_end_tests {
                 spans: EarlySsboLandSpans::Owned(&s2),
                 max_work_seq: 3,
                 keep_producer: false,
+                rearm_ro: false,
             },
             EarlySsboLandItem {
                 producer_id: 13,
@@ -4464,6 +4493,7 @@ mod eager_end_tests {
                 spans: EarlySsboLandSpans::Owned(&s3),
                 max_work_seq: 4,
                 keep_producer: false,
+                rearm_ro: false,
             },
         ];
         let mut chunks: Vec<Vec<u64>> = Vec::new();
@@ -4473,11 +4503,20 @@ mod eager_end_tests {
                 // Simulate short/error return on oversized single item.
                 Vec::new()
             } else {
-                vec![true; chunk.len()]
+                chunk
+                    .iter()
+                    .map(|_| EarlyLandOutcome {
+                        landed: true,
+                        rearmed_stamps: Vec::new(),
+                    })
+                    .collect()
             }
         });
         assert_eq!(chunks, vec![vec![10], vec![11], vec![12], vec![13]]);
-        assert_eq!(outcomes, vec![true, true, false, true]);
+        assert_eq!(
+            outcomes.into_iter().map(|o| o.landed).collect::<Vec<_>>(),
+            vec![true, true, false, true]
+        );
     }
 }
 

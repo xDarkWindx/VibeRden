@@ -285,6 +285,21 @@ pub struct EarlySsboLandItem<'a> {
     pub spans: EarlySsboLandSpans<'a>,
     pub max_work_seq: u64,
     pub keep_producer: bool,
+    /// When `true` (non-report SSBO landing with no active overlays and `!keep_producer`), the
+    /// host may atomically transition newly unowned landed pages to `Armed` (`PAGE_READONLY`)
+    /// inside the same `VirtualProtect` batch and report `(page, pre_land_epoch, post_land_epoch)`.
+    pub rearm_ro: bool,
+}
+
+/// Outcome of one [`EarlySsboLandItem`] returned by [`EarlySsboBatchLandCallback`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EarlyLandOutcome {
+    pub landed: bool,
+    pub rearmed_stamps: Vec<(
+        viberden_types::PageIndex,
+        viberden_types::ContentEpoch,
+        viberden_types::ContentEpoch,
+    )>,
 }
 
 /// Callback invoked by `VulkanWorker` on timeline fence retirement to asynchronously land
@@ -295,8 +310,9 @@ pub type EarlySsboLandCallback = dyn Fn(u64, &[(u64, u64, u64)], &[(usize, Vec<u
 
 /// Batched callback invoked by `VulkanWorker` to commit multiple ready eager SSBO / report
 /// landings under one coherence gate lock and one epoch bump.
-pub type EarlySsboBatchLandCallback =
-    dyn Fn(&[EarlySsboLandItem<'_>]) -> Result<Vec<bool>, GpuExecError> + Send + Sync;
+pub type EarlySsboBatchLandCallback = dyn Fn(&[EarlySsboLandItem<'_>]) -> Result<Vec<EarlyLandOutcome>, GpuExecError>
+    + Send
+    + Sync;
 
 /// Producer id, cache entry base, backing `(va_offset, paddr, len)` segments, changed spans, and
 /// whether the host must keep the `HostMemory` producer extent armed (`docs/architecture.md` §5.4
@@ -421,12 +437,16 @@ impl VkMaxwell3dLandHandle {
                         owned.as_slice()
                     }
                 };
-                out.push(cb(
+                let landed = cb(
                     item.producer_id,
                     item.phys_segments,
                     spans,
                     item.max_work_seq,
-                )?);
+                )?;
+                out.push(EarlyLandOutcome {
+                    landed,
+                    rearmed_stamps: Vec::new(),
+                });
             }
             Ok(out)
         }));

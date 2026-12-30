@@ -565,7 +565,19 @@ pub(super) struct DirtySsboIndex {
         clippy::type_complexity,
         reason = "spelled out where it is used, and nowhere else"
     )]
-    pending_host_syncs: Mutex<Vec<(u64, u64, Vec<usize>, Vec<viberden_types::PageIndex>)>>,
+    pending_host_syncs: Mutex<
+        Vec<(
+            u64,
+            u64,
+            Vec<usize>,
+            Vec<viberden_types::PageIndex>,
+            Vec<(
+                viberden_types::PageIndex,
+                viberden_types::ContentEpoch,
+                viberden_types::ContentEpoch,
+            )>,
+        )>,
+    >,
     /// By the number of the piece (`PIECE_BYTES`), in the memory of the GPU.
     read_history_leases: Mutex<FxHashMap<u64, ReadHistoryLease>>,
 }
@@ -1929,17 +1941,59 @@ impl DirtySsboIndex {
         clippy::type_complexity,
         reason = "spelled out where it is used, and nowhere else"
     )]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     pub(super) fn finish_early_land_batch(&self, items: &[(u64, u64, &[(u64, u64)], bool)]) {
+        let mut wrapped: Vec<_> = items
+            .iter()
+            .map(|&(cid, wseq, part, landed)| (cid, wseq, part, landed, Vec::new()))
+            .collect();
+        self.finish_early_land_batch_with_rearm(&mut wrapped);
+    }
+
+    /// Completes multiple early landings under one lock, clearing `lands_early` for every entry
+    /// (including failed or superseded ones), calling `publish` at most once, and forwarding
+    /// optional atomically re-armed `(page, pre_epoch, post_epoch)` stamps to `SsboContentCache`.
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
+    pub(super) fn finish_early_land_batch_with_rearm(
+        &self,
+        items: &mut [(
+            u64,
+            u64,
+            &[(u64, u64)],
+            bool,
+            Vec<(
+                viberden_types::PageIndex,
+                viberden_types::ContentEpoch,
+                viberden_types::ContentEpoch,
+            )>,
+        )],
+    ) {
         if items.is_empty() {
             return;
         }
-        let mut landed_syncs: Vec<(u64, u64, Vec<usize>, Vec<viberden_types::PageIndex>)> =
-            Vec::new();
+        let mut landed_syncs: Vec<(
+            u64,
+            u64,
+            Vec<usize>,
+            Vec<viberden_types::PageIndex>,
+            Vec<(
+                viberden_types::PageIndex,
+                viberden_types::ContentEpoch,
+                viberden_types::ContentEpoch,
+            )>,
+        )> = Vec::new();
         {
             let mut guard = self.records();
             let mut any_published = false;
             let mut landed_non_report = false;
-            for &(content_id, expected_write_seq, part, landed) in items {
+            for (content_id, expected_write_seq, part, landed, rearmed) in items.iter_mut() {
+                let content_id = *content_id;
+                let expected_write_seq = *expected_write_seq;
+                let part = *part;
+                let landed = *landed;
                 guard.set_lands_early(content_id, false);
                 if landed
                     && (guard.get(content_id))
@@ -1951,7 +2005,8 @@ impl DirtySsboIndex {
                         landed_non_report = true;
                         let regions = regions_from_segments(taken.phys_segments());
                         let pages = pages_from_segments(taken.phys_segments());
-                        landed_syncs.push((taken.entry_base, content_id, regions, pages));
+                        let stamps = std::mem::take(rearmed);
+                        landed_syncs.push((taken.entry_base, content_id, regions, pages, stamps));
                     }
                     any_published = true;
                 }
@@ -1964,8 +2019,14 @@ impl DirtySsboIndex {
             }
         }
         // Push host syncs only AFTER `publish` releases the records lock.
-        for (entry_base, content_id, regions, pages) in landed_syncs {
-            self.push_host_sync_regions(entry_base, content_id, regions, pages);
+        for (entry_base, content_id, regions, pages, rearmed_stamps) in landed_syncs {
+            self.push_host_sync_regions_with_rearm(
+                entry_base,
+                content_id,
+                regions,
+                pages,
+                rearmed_stamps,
+            );
         }
     }
 
@@ -2922,20 +2983,59 @@ impl DirtySsboIndex {
         regions: Vec<usize>,
         pages: Vec<viberden_types::PageIndex>,
     ) {
+        self.push_host_sync_regions_with_rearm(
+            entry_base,
+            content_id,
+            regions,
+            pages,
+            Vec::new(),
+        );
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
+    pub(super) fn push_host_sync_regions_with_rearm(
+        &self,
+        entry_base: u64,
+        content_id: u64,
+        regions: Vec<usize>,
+        pages: Vec<viberden_types::PageIndex>,
+        rearmed_stamps: Vec<(
+            viberden_types::PageIndex,
+            viberden_types::ContentEpoch,
+            viberden_types::ContentEpoch,
+        )>,
+    ) {
         let mut guard = self
             .pending_host_syncs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.push((entry_base, content_id, regions, pages));
+        guard.push((entry_base, content_id, regions, pages, rearmed_stamps));
         // Publish `has_pending_syncs` before advancing `land_gen` so any concurrent reader
         // observing the new `land_gen` cannot cache a clean stamp while missing this sync.
         self.has_pending_syncs.store(true, Ordering::Release);
         self.land_gen.fetch_add(1, Ordering::Release);
     }
 
+    #[expect(
+        clippy::type_complexity,
+        reason = "spelled out where it is used, and nowhere else"
+    )]
     pub(super) fn take_host_syncs(
         &self,
-    ) -> Vec<(u64, u64, Vec<usize>, Vec<viberden_types::PageIndex>)> {
+    ) -> Vec<(
+        u64,
+        u64,
+        Vec<usize>,
+        Vec<viberden_types::PageIndex>,
+        Vec<(
+            viberden_types::PageIndex,
+            viberden_types::ContentEpoch,
+            viberden_types::ContentEpoch,
+        )>,
+    )> {
         if !self.has_pending_syncs.load(Ordering::Acquire) {
             return Vec::new();
         }

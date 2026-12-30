@@ -184,7 +184,9 @@ const GUEST_ADDRESS_SPACE_BITS: u32 = 39;
 const WRITE_LOG_CAPACITY_PER_WRITER: usize = 65_536;
 /// Maximum concurrent writers registered in `HostMemory` (`CpuCore(0)` + `HleService(0)` +
 /// `HleService(1)` for synchronous Maxwell GPU execution).
-const WRITE_LOG_MAX_WRITERS: usize = 16;
+const WRITE_LOG_MAX_WRITERS: usize = 24;
+/// Base `WriterId::HleService` slot for per-core lock-free IPC Step 1 / Step 3 views.
+const CORE_HLE_IPC_WRITER_BASE: u16 = 8;
 /// Dedicated `HostMemory` writer ID for synchronous Maxwell GPU command execution (`Wave 7`).
 const GPU_WRITER_ID: WriterId = WriterId::HleService(1);
 /// Dedicated `HostMemory` writer ID for the asynchronous GPU puller / `GPUBack` thread
@@ -1816,8 +1818,56 @@ impl HostThreadPlacement {
 }
 
 #[cfg(feature = "dynarmic")]
+struct CoreIpcMemoryView<'a> {
+    guard: HostMemoryAccessGuard<'a, PublishedTranslator, DynamicGpuProducerLander>,
+}
+
+#[cfg(feature = "dynarmic")]
+impl GuestMemoryAccess for CoreIpcMemoryView<'_> {
+    fn read_bytes(
+        &mut self,
+        addr: GuestVAddr,
+        dst: &mut [u8],
+    ) -> Result<(), viberden_memory_model::GuestAccessError> {
+        self.guard.read_bytes(addr, dst)
+    }
+
+    fn write_bytes(
+        &mut self,
+        addr: GuestVAddr,
+        _writer: WriterId,
+        src: &[u8],
+    ) -> Result<(), viberden_memory_model::GuestAccessError> {
+        let own_writer = self.guard.writer();
+        self.guard.write_bytes(addr, own_writer, src)
+    }
+
+    fn zero_range(
+        &mut self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        _writer: WriterId,
+    ) -> Result<(), viberden_memory_model::GuestAccessError> {
+        let own_writer = self.guard.writer();
+        self.guard.zero_range(addr, len, own_writer)
+    }
+
+    fn kernel_zero_range(
+        &mut self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        _writer: WriterId,
+        kind: viberden_memory_model::KernelZeroKind,
+    ) -> Result<(), viberden_memory_model::GuestAccessError> {
+        let own_writer = self.guard.writer();
+        self.guard.kernel_zero_range(addr, len, own_writer, kind)
+    }
+}
+
+#[cfg(feature = "dynarmic")]
 struct HostMultiCoreCpuEnv<'a> {
     cpu: HostCpuMemoryAdapter<'a, PublishedTranslator, DynamicGpuProducerLander>,
+    hle_ipc: Option<CoreIpcMemoryView<'a>>,
     clock: Arc<SharedGuestClock>,
     icache_scratch: Vec<PendingIcacheOp>,
     own_interrupts: Option<CpuInterruptHandle>,
@@ -1834,8 +1884,15 @@ impl<'a> HostMultiCoreCpuEnv<'a> {
         worker_affinity_mask: usize,
     ) -> Result<Self, HostMemoryError> {
         let cpu = HostCpuMemoryAdapter::new(host, core_id, 0, cntfrq_el0)?;
+        let hle_ipc = host
+            .open_producer_view(WriterId::HleService(
+                CORE_HLE_IPC_WRITER_BASE.saturating_add(u16::from(core_id)),
+            ))
+            .ok()
+            .map(|guard| CoreIpcMemoryView { guard });
         Ok(Self {
             cpu,
+            hle_ipc,
             clock,
             icache_scratch: Vec::new(),
             own_interrupts: None,
@@ -1989,6 +2046,11 @@ impl MultiCoreCpuEnv for HostMultiCoreCpuEnv<'_> {
             let _ = pin_current_thread_to_mask(self.worker_affinity_mask);
         }
     }
+    fn unlocked_ipc_memory(&mut self) -> Option<&mut dyn GuestMemoryAccess> {
+        self.hle_ipc
+            .as_mut()
+            .map(|view| view as &mut dyn GuestMemoryAccess)
+    }
 }
 
 /// Allocates a [`CliHostMemory`] and registers `WriterId::CpuCore(0)`, `WriterId::HleService(0)`,
@@ -2101,6 +2163,13 @@ fn create_host_memory_with_fastmem_for_cores_bits(
     for core_id in 0..core_n {
         host.register_writer(WriterId::CpuCore(core_id))
             .map_err(|err| format!("failed to register CpuCore({core_id}) writer: {err}"))?;
+        if core_n > 1 {
+            let ipc_slot = CORE_HLE_IPC_WRITER_BASE.saturating_add(u16::from(core_id));
+            host.register_writer(WriterId::HleService(ipc_slot))
+                .map_err(|err| {
+                    format!("failed to register HleService({ipc_slot}) per-core IPC writer: {err}")
+                })?;
+        }
     }
     host.register_writer(WriterId::HleService(0))
         .map_err(|err| format!("failed to register HleService(0) writer: {err}"))?;
@@ -2132,6 +2201,15 @@ fn teardown_host_memory_for_cores(host: &CliHostMemory, cpu_core_count: u8) -> R
     for core_id in 0..core_n {
         host.unregister_writer(WriterId::CpuCore(core_id))
             .map_err(|err| format!("failed to unregister CpuCore({core_id}) writer: {err}"))?;
+        if core_n > 1 {
+            let ipc_slot = CORE_HLE_IPC_WRITER_BASE.saturating_add(u16::from(core_id));
+            host.unregister_writer(WriterId::HleService(ipc_slot))
+                .map_err(|err| {
+                    format!(
+                        "failed to unregister HleService({ipc_slot}) per-core IPC writer: {err}"
+                    )
+                })?;
+        }
     }
     host.unregister_writer(WriterId::HleService(0))
         .map_err(|err| format!("failed to unregister HleService(0) writer: {err}"))?;

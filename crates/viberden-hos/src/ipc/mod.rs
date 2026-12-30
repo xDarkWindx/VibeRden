@@ -1359,6 +1359,549 @@ impl PreparedIpcWriteback {
             svc_result,
         }
     }
+
+    /// Returns `true` when all deferred Step 3 work in this writeback is self-contained (`Arc` /
+    /// owned data + thread-safe guest memory) and can execute outside the global multi-core kernel
+    /// lock (`docs/architecture.md` §5.2).
+    #[must_use]
+    pub fn can_execute_unlocked(&self) -> bool {
+        self.tls_out.is_some()
+            && self.pending_video.is_none()
+            && self.pending_ro.is_none()
+            && self.pending_time_commit.is_none()
+            && self.pending_tmem_reads.is_empty()
+            && self.pending_audio_out_pcm.is_empty()
+            && self
+                .pending_storage_read
+                .as_ref()
+                .is_none_or(|r| !matches!(r.source, StorageReadSource::SdFile { .. }))
+            && self
+                .pending_storage_write
+                .as_ref()
+                .is_none_or(|w| !matches!(w.target, StorageWriteTarget::SdFile { .. }))
+    }
+}
+
+/// Output of lock-free Step 1 [`precopy_ipc_unlocked`] prior to acquiring `KernelLock`.
+#[derive(Debug)]
+pub struct UnlockedPrecopyOk {
+    /// Pre-copied request frame and `X`/`A` buffers.
+    pub precopied: PrecopiedIpcRequest,
+    /// Wire-parser counters to merge into [`IpcRouter`] under `KernelLock`.
+    pub wire_counters: WireCounters,
+    /// Number of host buffer allocations performed during Step 1.
+    pub buffer_allocs: u64,
+}
+
+/// Failure output of lock-free Step 1 [`precopy_ipc_unlocked`].
+#[derive(Debug, Clone, Copy)]
+pub struct UnlockedPrecopyErr {
+    /// Resulting HOS error code if the target session handle is valid.
+    pub rc: ResultCode,
+    /// Wire-parser counters to merge into [`IpcRouter`] under `KernelLock`.
+    pub wire_counters: WireCounters,
+    /// Number of host buffer allocations performed before failing.
+    pub buffer_allocs: u64,
+    /// Whether `buffer_copy_limit_rejections` should be incremented.
+    pub copy_limit_rejected: bool,
+}
+
+/// Result of lock-free Step 3 [`execute_step3_unlocked`] committed under `KernelLock`.
+#[derive(Debug, Clone, Copy)]
+pub enum UnlockedStep3Outcome {
+    /// No reply frame (`tls_out == None`); return `rc` immediately.
+    EarlyReturn(ResultCode),
+    /// Guest RAM write or deferred operation failed; roll back Step 2 kernel mutations.
+    Rollback {
+        /// Error code to return in `W0`.
+        rc: ResultCode,
+        /// Bytes streamed before failure, if any.
+        storage_read_bytes: Option<u64>,
+        /// Bytes written before failure, if any.
+        storage_write_bytes: Option<u64>,
+        /// Whether a partial guest write fault occurred during streaming storage read.
+        partial_write_fault: bool,
+    },
+    /// Reply and output buffers were written to guest memory cleanly.
+    Committed {
+        /// Bytes streamed by `pending_storage_read`, if any.
+        storage_read_bytes: Option<u64>,
+        /// Bytes streamed by `pending_storage_write`, if any.
+        storage_write_bytes: Option<u64>,
+    },
+}
+
+fn check_copy_budget_unlocked(desc_len: usize, running_total: usize) -> Result<usize, ResultCode> {
+    if desc_len > MAX_BUFFER_COPY_BYTES_PER_DESC {
+        return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
+    }
+    let next = running_total
+        .checked_add(desc_len)
+        .ok_or(ResultCode::KERNEL_OUT_OF_MEMORY)?;
+    if next > MAX_BUFFER_COPY_BYTES_TOTAL {
+        return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
+    }
+    Ok(next)
+}
+
+/// Lock-free Step 1 IPC precopy (`IpcRouter::step1_precopy_with_buffer_size`) usable outside the
+/// global multi-core kernel lock with a per-core SPSC [`GuestMemoryAccess`] view.
+pub fn precopy_ipc_unlocked(
+    msg_va: GuestVAddr,
+    buffer_size: usize,
+    hle_mem: &mut dyn GuestMemoryAccess,
+    address_limit: u64,
+) -> Result<UnlockedPrecopyOk, UnlockedPrecopyErr> {
+    let mut wire_counters = WireCounters::default();
+    let mut buffer_allocs = 0_u64;
+    if buffer_size == usize::MAX {
+        return Err(UnlockedPrecopyErr {
+            rc: ResultCode::KERNEL_OUT_OF_MEMORY,
+            wire_counters,
+            buffer_allocs,
+            copy_limit_rejected: true,
+        });
+    }
+    if buffer_size < 8 {
+        return Err(UnlockedPrecopyErr {
+            rc: ResultCode::HIPC_INVALID_MESSAGE,
+            wire_counters,
+            buffer_allocs,
+            copy_limit_rejected: false,
+        });
+    }
+    let frame_read_len = buffer_size.min(MAX_HIPC_WIRE_FRAME_BYTES);
+    let mut tls_in = if frame_read_len == IPC_BUFFER_SIZE {
+        IpcTlsIn::Fixed([0u8; IPC_BUFFER_SIZE])
+    } else {
+        IpcTlsIn::Heap(vec![0u8; frame_read_len])
+    };
+    if hle_mem.read_bytes(msg_va, tls_in.as_mut_slice()).is_err() {
+        return Err(UnlockedPrecopyErr {
+            rc: ResultCode::KERNEL_INVALID_ADDRESS,
+            wire_counters,
+            buffer_allocs,
+            copy_limit_rejected: false,
+        });
+    }
+
+    let descriptors =
+        match wire::preparse_descriptors_slice(&tls_in, address_limit, &mut wire_counters) {
+            Ok(d) => d,
+            Err(err) => {
+                return Err(UnlockedPrecopyErr {
+                    rc: err.to_result_code(),
+                    wire_counters,
+                    buffer_allocs,
+                    copy_limit_rejected: false,
+                });
+            }
+        };
+
+    if descriptors.header.command_type.is_close() {
+        return Ok(UnlockedPrecopyOk {
+            precopied: PrecopiedIpcRequest {
+                tls_in,
+                user_buffer_size: buffer_size,
+                descriptors,
+                buffers_x: Vec::new(),
+                buffers_a: Vec::new(),
+                deferred_buffers_a: Vec::new(),
+            },
+            wire_counters,
+            buffer_allocs,
+        });
+    }
+
+    let mut total_bytes = 0usize;
+    for desc_x in &descriptors.buffers_x {
+        let sz = usize::from(desc_x.size);
+        match check_copy_budget_unlocked(sz, total_bytes) {
+            Ok(next) => total_bytes = next,
+            Err(rc) => {
+                return Err(UnlockedPrecopyErr {
+                    rc,
+                    wire_counters,
+                    buffer_allocs,
+                    copy_limit_rejected: true,
+                });
+            }
+        }
+    }
+
+    let mut a_fits_eager = true;
+    let mut planned_a_sizes: Vec<usize> = Vec::with_capacity(descriptors.buffers_a.len());
+    for desc_a in &descriptors.buffers_a {
+        let fits = usize::try_from(desc_a.size).ok().and_then(|sz| {
+            if sz > MAX_BUFFER_COPY_BYTES_PER_DESC {
+                return None;
+            }
+            let next = total_bytes.checked_add(sz)?;
+            if next > MAX_BUFFER_COPY_BYTES_TOTAL {
+                return None;
+            }
+            Some((sz, next))
+        });
+        if let Some((sz, next)) = fits {
+            total_bytes = next;
+            planned_a_sizes.push(sz);
+        } else {
+            a_fits_eager = false;
+            break;
+        }
+    }
+
+    let mut buffers_x = Vec::with_capacity(descriptors.buffers_x.len());
+    for desc_x in &descriptors.buffers_x {
+        let sz = usize::from(desc_x.size);
+        if sz == 0 {
+            buffers_x.push(Vec::new());
+        } else {
+            buffer_allocs = buffer_allocs.saturating_add(1);
+            let mut data = vec![0u8; sz];
+            if hle_mem
+                .read_bytes(GuestVAddr::new(desc_x.address), &mut data)
+                .is_err()
+            {
+                return Err(UnlockedPrecopyErr {
+                    rc: ResultCode::KERNEL_INVALID_ADDRESS,
+                    wire_counters,
+                    buffer_allocs,
+                    copy_limit_rejected: false,
+                });
+            }
+            buffers_x.push(data);
+        }
+    }
+
+    let mut buffers_a = Vec::with_capacity(descriptors.buffers_a.len());
+    let mut deferred_buffers_a: Vec<(usize, GuestVAddr, usize)> = Vec::new();
+    if a_fits_eager {
+        for (desc_a, sz) in descriptors.buffers_a.iter().zip(planned_a_sizes) {
+            if sz == 0 {
+                buffers_a.push(Vec::new());
+            } else {
+                buffer_allocs = buffer_allocs.saturating_add(1);
+                let mut data = vec![0u8; sz];
+                if hle_mem
+                    .read_bytes(GuestVAddr::new(desc_a.address), &mut data)
+                    .is_err()
+                {
+                    return Err(UnlockedPrecopyErr {
+                        rc: ResultCode::KERNEL_INVALID_ADDRESS,
+                        wire_counters,
+                        buffer_allocs,
+                        copy_limit_rejected: false,
+                    });
+                }
+                buffers_a.push(data);
+            }
+        }
+    } else {
+        for (idx, desc_a) in descriptors.buffers_a.iter().enumerate() {
+            let len = usize::try_from(desc_a.size).unwrap_or(usize::MAX);
+            buffers_a.push(Vec::new());
+            deferred_buffers_a.push((idx, GuestVAddr::new(desc_a.address), len));
+        }
+    }
+
+    Ok(UnlockedPrecopyOk {
+        precopied: PrecopiedIpcRequest {
+            tls_in,
+            user_buffer_size: buffer_size,
+            descriptors,
+            buffers_x,
+            buffers_a,
+            deferred_buffers_a,
+        },
+        wire_counters,
+        buffer_allocs,
+    })
+}
+
+/// Executes self-contained Step 3 operations (GPU/multimedia submit, `audren` DSP render,
+/// `VirtualStorage`/`MountedFile` streaming I/O, and guest `B`/`C`/TLS reply writes) completely
+/// outside the global multi-core kernel lock. Caller must have checked
+/// [`PreparedIpcWriteback::can_execute_unlocked`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "mirrors step3_writeback_or_rollback_inner in exact execution order"
+)]
+pub fn execute_step3_unlocked(
+    tls_va: GuestVAddr,
+    writeback: &mut PreparedIpcWriteback,
+    hle_mem: &mut dyn GuestMemoryAccess,
+) -> UnlockedStep3Outcome {
+    let Some(mut tls_out) = writeback.tls_out.take() else {
+        return UnlockedStep3Outcome::EarlyReturn(writeback.svc_result);
+    };
+
+    let mut patched_out_b: Option<Vec<u8>> = None;
+    let mut patched_out_c: Option<Vec<u8>> = None;
+    if let Some(submit) = &writeback.pending_gpu_submit {
+        match IpcRouter::execute_pending_gpu_submit(
+            submit,
+            writeback,
+            tls_out.len().max(IPC_BUFFER_SIZE),
+        ) {
+            Ok(gpu_wb) => {
+                tls_out = gpu_wb.tls_out;
+                patched_out_b = gpu_wb.out_b;
+                patched_out_c = gpu_wb.out_c;
+            }
+            Err(rc) => {
+                return UnlockedStep3Outcome::Rollback {
+                    rc,
+                    storage_read_bytes: None,
+                    storage_write_bytes: None,
+                    partial_write_fault: false,
+                };
+            }
+        }
+    }
+    if let Some(mm_submit) = &writeback.pending_multimedia_submit {
+        match IpcRouter::execute_pending_multimedia_submit(
+            mm_submit,
+            writeback,
+            hle_mem,
+            tls_out.len().max(IPC_BUFFER_SIZE),
+        ) {
+            Ok(mm_wb) => {
+                tls_out = mm_wb.tls_out;
+                patched_out_b = mm_wb.out_b;
+                patched_out_c = mm_wb.out_c;
+            }
+            Err(rc) => {
+                return UnlockedStep3Outcome::Rollback {
+                    rc,
+                    storage_read_bytes: None,
+                    storage_write_bytes: None,
+                    partial_write_fault: false,
+                };
+            }
+        }
+    }
+    if let Some(audren) = &writeback.pending_audren_update
+        && let Ok(mut core) = audren.core.lock()
+    {
+        let rendered_out = core.update_and_render_frames(
+            &audren.in_buf,
+            audren.out_cap,
+            audren.active,
+            audren.frames_to_render,
+            audren.device_volumes,
+            audren.master_volume,
+            hle_mem,
+            &audren.sink,
+        );
+        if audren.out_is_c {
+            patched_out_c = Some(rendered_out);
+        } else {
+            patched_out_b = Some(rendered_out);
+        }
+    }
+
+    let mut storage_read_bytes: Option<u64> = None;
+    if let Some(read) = &writeback.pending_storage_read {
+        let outcome = match &read.source {
+            StorageReadSource::VirtualStorage(storage) => stream_virtual_storage_read(
+                storage.as_ref(),
+                read.offset,
+                read.dst_va,
+                read.len,
+                hle_mem,
+            ),
+            StorageReadSource::MountedFile {
+                mounted_fs,
+                file_id,
+                now_posix,
+            } => {
+                if let Ok(mut guard) = mounted_fs.lock() {
+                    stream_sd_file_read(
+                        guard.as_mut(),
+                        *file_id,
+                        *now_posix,
+                        read.offset,
+                        read.dst_va,
+                        read.len,
+                        hle_mem,
+                    )
+                } else {
+                    StreamReadOutcome::FsError(ResultCode::KERNEL_INVALID_STATE)
+                }
+            }
+            StorageReadSource::SdFile { .. } => {
+                StreamReadOutcome::FsError(ResultCode::KERNEL_INVALID_STATE)
+            }
+        };
+        let reply_cap = writeback.max_reply_bytes.min(MAX_HIPC_WIRE_FRAME_BYTES);
+        match outcome {
+            StreamReadOutcome::GuestWriteFault => {
+                return UnlockedStep3Outcome::Rollback {
+                    rc: ResultCode::KERNEL_INVALID_ADDRESS,
+                    storage_read_bytes: None,
+                    storage_write_bytes: None,
+                    partial_write_fault: true,
+                };
+            }
+            StreamReadOutcome::FsError(fs_rc) => {
+                match reencode_cmif_reply(fs_rc, &[], read.is_domain, reply_cap) {
+                    Ok(reencoded) => tls_out = reencoded,
+                    Err(rc) => {
+                        return UnlockedStep3Outcome::Rollback {
+                            rc,
+                            storage_read_bytes: None,
+                            storage_write_bytes: None,
+                            partial_write_fault: false,
+                        };
+                    }
+                }
+            }
+            StreamReadOutcome::Completed { bytes_read } => {
+                storage_read_bytes = Some(u64::try_from(bytes_read).unwrap_or(u64::MAX));
+                if read.report_bytes_read {
+                    let reencoded = if let Ok(read_i64) = i64::try_from(bytes_read) {
+                        reencode_cmif_reply(
+                            ResultCode::SUCCESS,
+                            &read_i64.to_le_bytes(),
+                            read.is_domain,
+                            reply_cap,
+                        )
+                    } else {
+                        reencode_cmif_reply(
+                            ResultCode::FS_INVALID_SIZE,
+                            &[],
+                            read.is_domain,
+                            reply_cap,
+                        )
+                    };
+                    match reencoded {
+                        Ok(raw) => tls_out = raw,
+                        Err(rc) => {
+                            return UnlockedStep3Outcome::Rollback {
+                                rc,
+                                storage_read_bytes,
+                                storage_write_bytes: None,
+                                partial_write_fault: false,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut storage_write_bytes: Option<u64> = None;
+    if let Some(write) = &writeback.pending_storage_write {
+        let outcome = match &write.target {
+            StorageWriteTarget::MountedFile {
+                mounted_fs,
+                file_id,
+                now_posix,
+            } => {
+                if let Ok(mut guard) = mounted_fs.lock() {
+                    stream_sd_file_write(
+                        guard.as_mut(),
+                        *file_id,
+                        *now_posix,
+                        write.offset,
+                        write.src_va,
+                        write.len,
+                        write.flush,
+                        hle_mem,
+                    )
+                } else {
+                    StreamWriteOutcome::FsError(ResultCode::KERNEL_INVALID_STATE)
+                }
+            }
+            StorageWriteTarget::SdFile { .. } => {
+                StreamWriteOutcome::FsError(ResultCode::KERNEL_INVALID_STATE)
+            }
+        };
+        let reply_cap = writeback.max_reply_bytes.min(MAX_HIPC_WIRE_FRAME_BYTES);
+        match outcome {
+            StreamWriteOutcome::GuestReadFault => {
+                return UnlockedStep3Outcome::Rollback {
+                    rc: ResultCode::KERNEL_INVALID_ADDRESS,
+                    storage_read_bytes,
+                    storage_write_bytes: None,
+                    partial_write_fault: false,
+                };
+            }
+            StreamWriteOutcome::FsError(fs_rc) => {
+                match reencode_cmif_reply(fs_rc, &[], write.is_domain, reply_cap) {
+                    Ok(reencoded) => tls_out = reencoded,
+                    Err(rc) => {
+                        return UnlockedStep3Outcome::Rollback {
+                            rc,
+                            storage_read_bytes,
+                            storage_write_bytes: None,
+                            partial_write_fault: false,
+                        };
+                    }
+                }
+            }
+            StreamWriteOutcome::Completed { bytes_written } => {
+                storage_write_bytes = Some(u64::try_from(bytes_written).unwrap_or(u64::MAX));
+            }
+        }
+    }
+
+    if tls_out.len() > writeback.max_reply_bytes {
+        return UnlockedStep3Outcome::Rollback {
+            rc: ResultCode::CMIF_INVALID_OUT_RAW_SIZE,
+            storage_read_bytes,
+            storage_write_bytes,
+            partial_write_fault: false,
+        };
+    }
+
+    let mut write_ok = true;
+    let mut first_b_override = patched_out_b.as_deref().into_iter();
+    for (addr, bytes) in &writeback.out_buffers_b {
+        let src = first_b_override.next().unwrap_or(bytes.as_slice());
+        if hle_mem
+            .write_bytes(*addr, WriterId::HleService(0), src)
+            .is_err()
+        {
+            write_ok = false;
+            break;
+        }
+    }
+    if write_ok {
+        let mut recv_ptr_override = patched_out_c.as_deref().into_iter();
+        for (addr, bytes) in &writeback.out_buffers_c {
+            let src = recv_ptr_override.next().unwrap_or(bytes.as_slice());
+            if hle_mem
+                .write_bytes(*addr, WriterId::HleService(0), src)
+                .is_err()
+            {
+                write_ok = false;
+                break;
+            }
+        }
+    }
+    if write_ok
+        && hle_mem
+            .write_bytes(tls_va, WriterId::HleService(0), &tls_out)
+            .is_err()
+    {
+        write_ok = false;
+    }
+
+    if !write_ok {
+        return UnlockedStep3Outcome::Rollback {
+            rc: ResultCode::KERNEL_INVALID_ADDRESS,
+            storage_read_bytes,
+            storage_write_bytes,
+            partial_write_fault: false,
+        };
+    }
+
+    UnlockedStep3Outcome::Committed {
+        storage_read_bytes,
+        storage_write_bytes,
+    }
 }
 
 /// Lock-free seam between the CPU/SVC runner (`viberden-session`) and the pure IPC router.
@@ -1412,6 +1955,51 @@ pub trait IpcBridge {
             hle_mem,
             phys_writer,
         )
+    }
+
+    /// Returns `true` when this bridge supports lock-free Step 1 / Step 3 execution outside the
+    /// global multi-core kernel lock.
+    fn supports_unlocked_step1_and_3(&self) -> bool {
+        false
+    }
+
+    /// Records counters from a failed lock-free Step 1 [`precopy_ipc_unlocked`] once the session
+    /// handle has been validated under `KernelLock`.
+    fn record_unlocked_precopy_err(&mut self, _err: UnlockedPrecopyErr) {}
+
+    /// Runs Step 2 dispatch under `KernelLock` for a request pre-copied by
+    /// [`precopy_ipc_unlocked`], returning the prepared Step 3 writeback.
+    fn dispatch_precopied_sync_request(
+        &mut self,
+        _kernel: &mut KernelState,
+        _caller: KernelObjectHandle,
+        _session: KernelObjectHandle,
+        _precopy: &UnlockedPrecopyOk,
+    ) -> Option<PreparedIpcWriteback> {
+        None
+    }
+
+    /// Commits or rolls back the result of [`execute_step3_unlocked`] under `KernelLock`.
+    fn finish_unlocked_sync_request(
+        &mut self,
+        _kernel: &mut KernelState,
+        _hle_mem: &mut dyn GuestMemoryAccess,
+        _writeback: &PreparedIpcWriteback,
+        _outcome: UnlockedStep3Outcome,
+    ) -> ResultCode {
+        ResultCode::KERNEL_INVALID_STATE
+    }
+
+    /// Runs Step 3 under `KernelLock` for writebacks where `!can_execute_unlocked()`.
+    fn finish_locked_sync_request(
+        &mut self,
+        _kernel: &mut KernelState,
+        _tls_va: GuestVAddr,
+        _hle_mem: &mut dyn GuestMemoryAccess,
+        _phys_writer: &mut dyn PhysicalMemoryWriter,
+        _writeback: PreparedIpcWriteback,
+    ) -> ResultCode {
+        ResultCode::KERNEL_INVALID_STATE
     }
 
     /// Attaches a newly connected named-port `KClientSession` (`SvcEffect::SessionConnected`).
@@ -2411,6 +2999,15 @@ impl IpcRouter {
             return ResultCode::KERNEL_INVALID_ADDRESS;
         }
 
+        self.commit_step3_post_writeback(kernel, hle_mem, writeback)
+    }
+
+    fn commit_step3_post_writeback(
+        &mut self,
+        kernel: &mut KernelState,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        writeback: &PreparedIpcWriteback,
+    ) -> ResultCode {
         // GPU release may satisfy a queued decoder while the guest is waiting for
         // its acquisition. Progress before waking the syncpoint supervisor.
         for i in (0..self.video_waits.len()).rev() {
@@ -2468,6 +3065,22 @@ impl IpcRouter {
         }
 
         writeback.svc_result
+    }
+
+    fn merge_unlocked_wire_counters(&mut self, c: &WireCounters, buffer_allocs: u64) {
+        self.wire_counters.unsupported_w_descriptors = self
+            .wire_counters
+            .unsupported_w_descriptors
+            .saturating_add(c.unsupported_w_descriptors);
+        self.wire_counters.unsupported_inline_c_buffers = self
+            .wire_counters
+            .unsupported_inline_c_buffers
+            .saturating_add(c.unsupported_inline_c_buffers);
+        self.wire_counters.malformed_messages = self
+            .wire_counters
+            .malformed_messages
+            .saturating_add(c.malformed_messages);
+        self.ipc_buffer_allocs = self.ipc_buffer_allocs.saturating_add(buffer_allocs);
     }
 
     fn execute_pending_gpu_submit(
@@ -3831,6 +4444,131 @@ impl IpcBridge for IpcRouter {
         self.step3_writeback_or_rollback_inner(
             kernel,
             message_buffer,
+            hle_mem,
+            Some(phys_writer),
+            tls_out,
+            &writeback,
+        )
+    }
+
+    fn supports_unlocked_step1_and_3(&self) -> bool {
+        true
+    }
+
+    fn record_unlocked_precopy_err(&mut self, err: UnlockedPrecopyErr) {
+        self.merge_unlocked_wire_counters(&err.wire_counters, err.buffer_allocs);
+        if err.copy_limit_rejected {
+            self.ipc_diag.buffer_copy_limit_rejections =
+                self.ipc_diag.buffer_copy_limit_rejections.saturating_add(1);
+        }
+    }
+
+    fn dispatch_precopied_sync_request(
+        &mut self,
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        session: KernelObjectHandle,
+        precopy: &UnlockedPrecopyOk,
+    ) -> Option<PreparedIpcWriteback> {
+        self.merge_unlocked_wire_counters(&precopy.wire_counters, precopy.buffer_allocs);
+        Some(self.step2_dispatch(kernel, caller, session, &precopy.precopied))
+    }
+
+    fn finish_unlocked_sync_request(
+        &mut self,
+        kernel: &mut KernelState,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        writeback: &PreparedIpcWriteback,
+        outcome: UnlockedStep3Outcome,
+    ) -> ResultCode {
+        match outcome {
+            UnlockedStep3Outcome::EarlyReturn(rc) => rc,
+            UnlockedStep3Outcome::Rollback {
+                rc,
+                storage_read_bytes,
+                storage_write_bytes,
+                partial_write_fault,
+            } => {
+                if partial_write_fault {
+                    self.ipc_diag.streaming_partial_write_faults = self
+                        .ipc_diag
+                        .streaming_partial_write_faults
+                        .saturating_add(1);
+                }
+                if let Some(bytes) = storage_read_bytes {
+                    self.ipc_diag.storage_stream_reads =
+                        self.ipc_diag.storage_stream_reads.saturating_add(1);
+                    self.ipc_diag.storage_stream_read_bytes = self
+                        .ipc_diag
+                        .storage_stream_read_bytes
+                        .saturating_add(bytes);
+                    self.ipc_diag.max_storage_read_bytes =
+                        self.ipc_diag.max_storage_read_bytes.max(bytes);
+                    self.ipc_diag.max_out_buffer_b_bytes =
+                        self.ipc_diag.max_out_buffer_b_bytes.max(bytes);
+                }
+                if let Some(bytes) = storage_write_bytes {
+                    self.ipc_diag.storage_stream_writes =
+                        self.ipc_diag.storage_stream_writes.saturating_add(1);
+                    self.ipc_diag.storage_stream_write_bytes = self
+                        .ipc_diag
+                        .storage_stream_write_bytes
+                        .saturating_add(bytes);
+                    self.ipc_diag.max_storage_write_bytes =
+                        self.ipc_diag.max_storage_write_bytes.max(bytes);
+                }
+                self.rollback_writeback(
+                    kernel,
+                    &writeback.created_guest_handles,
+                    &writeback.created_domain_objects,
+                    writeback.converted_domain,
+                );
+                rc
+            }
+            UnlockedStep3Outcome::Committed {
+                storage_read_bytes,
+                storage_write_bytes,
+            } => {
+                if let Some(bytes) = storage_read_bytes {
+                    self.ipc_diag.storage_stream_reads =
+                        self.ipc_diag.storage_stream_reads.saturating_add(1);
+                    self.ipc_diag.storage_stream_read_bytes = self
+                        .ipc_diag
+                        .storage_stream_read_bytes
+                        .saturating_add(bytes);
+                    self.ipc_diag.max_storage_read_bytes =
+                        self.ipc_diag.max_storage_read_bytes.max(bytes);
+                    self.ipc_diag.max_out_buffer_b_bytes =
+                        self.ipc_diag.max_out_buffer_b_bytes.max(bytes);
+                    self.pace_storage_read(kernel, bytes);
+                }
+                if let Some(bytes) = storage_write_bytes {
+                    self.ipc_diag.storage_stream_writes =
+                        self.ipc_diag.storage_stream_writes.saturating_add(1);
+                    self.ipc_diag.storage_stream_write_bytes = self
+                        .ipc_diag
+                        .storage_stream_write_bytes
+                        .saturating_add(bytes);
+                    self.ipc_diag.max_storage_write_bytes =
+                        self.ipc_diag.max_storage_write_bytes.max(bytes);
+                }
+                self.commit_step3_post_writeback(kernel, hle_mem, writeback)
+            }
+        }
+    }
+
+    fn finish_locked_sync_request(
+        &mut self,
+        kernel: &mut KernelState,
+        tls_va: GuestVAddr,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        phys_writer: &mut dyn PhysicalMemoryWriter,
+        mut writeback: PreparedIpcWriteback,
+    ) -> ResultCode {
+        let tls_out = writeback.tls_out.take();
+        self.step3_writeback_or_rollback_inner(
+            kernel,
+            tls_va,
             hle_mem,
             Some(phys_writer),
             tls_out,

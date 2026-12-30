@@ -737,6 +737,9 @@ pub(super) struct StageTexBankMemo {
     /// Last `DirtySsboIndex::mutation_gen()` at which `watched_ranges` was proven disjoint from
     /// all live dirty SSBO spans (`u64::MAX` = unverified).
     clean_dirty_ssbo_gen: u64,
+    /// Last `DirtySsboIndex::dirty_pages_gen()` at which `watched_ranges` was proven disjoint from
+    /// ALL dirty 4 KiB pages (immune to sub-report writes inside already-registered whole pages).
+    clean_dirty_pages_gen: u64,
     /// Normalized physical address ranges of all static textures in `normal_textures`, used to
     /// revalidate `topology_epoch` bumps without evicting the memo when no resident surface
     /// overlaps any static texture.
@@ -1290,10 +1293,13 @@ impl ImageStage {
         let mut raw_watched_desc_words = std::mem::take(&mut self.scratch_raw_watched_desc_words);
         let mut raw_memory = std::mem::take(&mut self.scratch_raw_memory);
         let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
-        let cur_dirty_ssbo_gen = if has_dirty_ssbos {
-            self.dirty_ssbos.mutation_gen()
+        let (cur_dirty_ssbo_gen, cur_dirty_pages_gen) = if has_dirty_ssbos {
+            (
+                self.dirty_ssbos.mutation_gen(),
+                self.dirty_ssbos.dirty_pages_gen(),
+            )
         } else {
-            0
+            (0, 0)
         };
         let use_snap_map_tex = self.cached_mirror_epoch != 0 && surfaces.are_current();
         for (
@@ -1645,20 +1651,33 @@ impl ImageStage {
                     } else {
                         false
                     };
+                let mut ssbo_page_disjoint = false;
                 let ssbo_clean = uploaded_ok
                     && (!has_dirty_ssbos
+                        || m.clean_dirty_pages_gen == cur_dirty_pages_gen
                         || m.clean_dirty_ssbo_gen == cur_dirty_ssbo_gen
-                        || (m.watched_va_min < m.watched_va_max
+                        || if m.watched_va_min < m.watched_va_max
                             && !self.dirty_ssbos.may_overlap_va_lockfree(
                                 m.watched_va_min,
                                 m.watched_va_max.saturating_sub(m.watched_va_min),
-                            ))
-                        || !m.watched_ranges.iter().any(|(va, len)| {
-                            self.dirty_ssbos
-                                .overlaps_exact_va_before(va.get(), len.get(), op_seq)
-                        }));
+                            )
+                        {
+                            ssbo_page_disjoint = true;
+                            true
+                        } else {
+                            let (exact_ovl, any_page_ovl) = self
+                                .dirty_ssbos
+                                .overlaps_exact_or_page_va_before(&m.watched_ranges, op_seq);
+                            if !any_page_ovl {
+                                ssbo_page_disjoint = true;
+                            }
+                            !exact_ovl
+                        });
                 if ssbo_clean && has_dirty_ssbos {
                     m.clean_dirty_ssbo_gen = cur_dirty_ssbo_gen;
+                    if ssbo_page_disjoint {
+                        m.clean_dirty_pages_gen = cur_dirty_pages_gen;
+                    }
                 }
                 let coherent = if ssbo_clean {
                     let validate_tex_ok = |m: &mut StageTexBankMemo,
@@ -2332,6 +2351,7 @@ impl ImageStage {
                     } else {
                         u64::MAX
                     };
+                    let clean_dirty_pages_gen = u64::MAX;
                     let mut normal_tex_phys_vec: Vec<(u64, u64)> = Vec::new();
                     let mut normal_tex_phys_valid = true;
                     for t in &fetched_stage {
@@ -2476,6 +2496,7 @@ impl ImageStage {
                         watched_va_min,
                         watched_va_max,
                         clean_dirty_ssbo_gen,
+                        clean_dirty_pages_gen,
                         normal_tex_phys_ranges,
                         normal_tex_phys_min,
                         normal_tex_phys_max,

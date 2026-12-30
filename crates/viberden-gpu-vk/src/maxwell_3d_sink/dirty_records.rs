@@ -1701,6 +1701,45 @@ impl DirtyRecords {
         })
     }
 
+    /// Batched version of [`Self::any_exact_va_before`] returning `(overlaps_exact, overlaps_any_page)`
+    /// under a single caller lock. When `overlaps_any_page` is `false`, no dirty record at any
+    /// `op_seq` occupies any 4 KiB page intersecting `ranges`, so future sub-report extensions on
+    /// already-registered whole-page reports cannot invalidate the caller.
+    pub(super) fn any_exact_or_page_va_before(
+        &self,
+        ranges: &[(u64, u64)],
+        op_seq: u64,
+    ) -> (bool, bool) {
+        let mut any_page = false;
+        for &(va, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let va_end = va.saturating_add(len);
+            let exact = self.pages_va.any_id_on(&[(va, len)], |id| {
+                any_page = true;
+                let Some(rec) = self.get(id) else {
+                    return false;
+                };
+                if rec.first_op_seq >= op_seq || va_end <= rec.entry_base {
+                    return false;
+                }
+                let rel_start = va.saturating_sub(rec.entry_base);
+                let rel_end = va_end.saturating_sub(rec.entry_base);
+                if rec.last_op_seq() < op_seq || rec.dirty_span_ops.is_empty() {
+                    return sorted_spans_overlap_range(&rec.exact_dirty_spans, rel_start, rel_end);
+                }
+                rec.dirty_span_ops
+                    .iter()
+                    .any(|&(s, e, op)| op < op_seq && s < rel_end && rel_start < e)
+            });
+            if exact {
+                return (true, true);
+            }
+        }
+        (false, any_page)
+    }
+
     /// Returns `true` if any record's exact GPU-written physical spans overlap `phys_ranges`.
     pub(super) fn any_exact_phys_on(&self, phys_ranges: &[(u64, u64)]) -> bool {
         self.pages.any_id_on(phys_ranges, |id| {

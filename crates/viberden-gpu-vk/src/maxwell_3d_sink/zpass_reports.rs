@@ -389,7 +389,7 @@ impl ImageStage {
             if self.zpass_reports.should_advance_work_seq(
                 page,
                 false,
-                added.landing.is_some(),
+                added.early_landing,
                 self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire),
             ) {
                 if added.whole_page_registered {

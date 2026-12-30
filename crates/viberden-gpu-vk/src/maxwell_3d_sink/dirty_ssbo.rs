@@ -76,7 +76,9 @@ pub(super) struct AddedReport {
     pub(super) whole_page_registered: bool,
     /// Newly added byte-exact physical ranges (stack-allocated on monotonic sub-report appends).
     pub(super) new_phys: AddedReportPhys,
-    /// [`AddedSpans::landing`].
+    /// Whether an async early landing is currently active on this report page.
+    pub(super) early_landing: bool,
+    /// [`AddedSpans::landing`] (populated only for non-whole-page records).
     pub(super) landing: Option<Arc<[(u64, u64)]>>,
 }
 
@@ -490,6 +492,9 @@ pub(super) struct DirtySsboIndex {
     pub(super) count: AtomicU64,
     /// Bumped on every insertion, span growth, report addition, removal/landing, restore, or clear.
     pub(super) mutation_gen: AtomicU64,
+    /// Bumped whenever dirty 4 KiB page membership or non-whole-page exact spans change, but NOT
+    /// when a `whole_page_registered` ZPass sub-report extends within its already-registered page.
+    pub(super) dirty_pages_gen: AtomicU64,
     /// Bumped ONLY on removals/landings (`publish`), early-land start (`begin_early_land`),
     /// restores, or clears — never on monotonic span/report additions (`insert_dirty_spans`,
     /// `grow`, `try_insert_report`). Safe for `local_dirty_ssbo_spans` (monotonic subset) and
@@ -565,6 +570,7 @@ impl Default for DirtySsboIndex {
         Self {
             count: AtomicU64::new(0),
             mutation_gen: AtomicU64::new(1),
+            dirty_pages_gen: AtomicU64::new(1),
             inval_gen: AtomicU64::new(1),
             non_report_inval_gen: AtomicU64::new(1),
             land_gen: AtomicU64::new(1),
@@ -635,6 +641,7 @@ impl DirtySsboIndex {
     /// `entry_va_bloom`).
     fn publish_inner(&self, records: &DirtyRecords, affect_non_report: bool) {
         self.mutation_gen.fetch_add(1, Ordering::Release);
+        self.dirty_pages_gen.fetch_add(1, Ordering::Release);
         self.inval_gen.fetch_add(1, Ordering::Release);
         if affect_non_report {
             self.non_report_inval_gen.fetch_add(1, Ordering::Release);
@@ -1293,6 +1300,11 @@ impl DirtySsboIndex {
         self.mutation_gen.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub(super) fn dirty_pages_gen(&self) -> u64 {
+        self.dirty_pages_gen.load(Ordering::Acquire)
+    }
+
     #[cfg(test)]
     pub(super) fn inval_gen(&self) -> u64 {
         self.inval_gen.load(Ordering::Acquire)
@@ -1559,13 +1571,12 @@ impl DirtySsboIndex {
         let grown = records.extend(content_id, spans, exact_spans, segments)?;
         let record = records.get(content_id)?;
         let whole_page_registered = record.whole_page_registered;
-        let landing = record
-            .lands_early()
-            .then(|| Arc::clone(record.exact_phys_ranges()));
+        let early_landing = record.lands_early();
+        let landing = early_landing.then(|| Arc::clone(record.exact_phys_ranges()));
         // Whoever changes it holds the lock on the records, as here.
         let before = self.mutation_gen();
         let after = if grown.any {
-            self.next_mutation_gen()
+            self.next_mutation_and_pages_gen()
         } else {
             before
         };
@@ -1575,6 +1586,7 @@ impl DirtySsboIndex {
             allow_whole_page: false,
             whole_page_registered,
             new_phys: AddedReportPhys::Multi(grown.new_phys),
+            early_landing,
             landing,
         };
         Some((added, (before, after)))
@@ -1996,7 +2008,7 @@ impl DirtySsboIndex {
             held,
             new_phys,
             landing: None,
-            index_gens: (before, self.next_mutation_gen()),
+            index_gens: (before, self.next_mutation_and_pages_gen()),
             inval_gen,
             last_op_seq,
         }
@@ -2034,6 +2046,11 @@ impl DirtySsboIndex {
         self.mutation_gen
             .fetch_add(1, Ordering::Release)
             .wrapping_add(1)
+    }
+
+    fn next_mutation_and_pages_gen(&self) -> u64 {
+        self.dirty_pages_gen.fetch_add(1, Ordering::Release);
+        self.next_mutation_gen()
     }
 
     /// Single-lock fast path combining page ownership check, overlay trimming, and report growth.
@@ -2091,7 +2108,8 @@ impl DirtySsboIndex {
                 allow_whole_page: false,
                 whole_page_registered: true,
                 new_phys: AddedReportPhys::Empty,
-                landing: early_landing.then(|| Arc::from([(frame, REPORT_PAGE_BYTES)])),
+                early_landing,
+                landing: None,
             });
         }
         if guard.pages().any_other_on(&page_range, content_id) {
@@ -2114,7 +2132,7 @@ impl DirtySsboIndex {
             }
             let new_phys = guard.extend_report_exact_span(content_id, span)?;
             if !new_phys.is_empty() {
-                let _ = self.next_mutation_gen();
+                let _ = self.next_mutation_and_pages_gen();
             }
             let landing = early_landing.then(|| {
                 guard.get(content_id).map_or_else(
@@ -2127,6 +2145,7 @@ impl DirtySsboIndex {
                 allow_whole_page: false,
                 whole_page_registered: false,
                 new_phys,
+                early_landing,
                 landing,
             });
         }
@@ -2155,6 +2174,7 @@ impl DirtySsboIndex {
             allow_whole_page,
             whole_page_registered: false,
             new_phys: AddedReportPhys::Multi(added.new_phys),
+            early_landing: added.landing.is_some(),
             landing: added.landing,
         })
     }
@@ -2237,6 +2257,45 @@ impl DirtySsboIndex {
     /// Whether the GPU wrote bytes of this range strictly before command `op_seq`.
     pub(super) fn overlaps_exact_va_before(&self, va: u64, len: u64, op_seq: u64) -> bool {
         self.may_overlap_va_lockfree(va, len) && self.records().any_exact_va_before(va, len, op_seq)
+    }
+
+    /// Batched version of [`Self::overlaps_exact_va_before`] returning `(overlaps_exact, overlaps_any_page)`
+    /// with lock-free per-range pre-filtering and at most ONE mutex acquisition across `ranges`.
+    pub(super) fn overlaps_exact_or_page_va_before(
+        &self,
+        ranges: &[(viberden_types::GpuVAddr, viberden_types::ByteLen)],
+        op_seq: u64,
+    ) -> (bool, bool) {
+        let mut stack_cands = [(0_u64, 0_u64); 16];
+        let mut stack_len = 0_usize;
+        let mut heap_cands: Vec<(u64, u64)> = Vec::new();
+        for &(va, len) in ranges {
+            let va_u64 = va.get();
+            let len_u64 = len.get();
+            if len_u64 == 0 || !self.may_overlap_va_lockfree(va_u64, len_u64) {
+                continue;
+            }
+            if heap_cands.is_empty()
+                && let Some(slot) = stack_cands.get_mut(stack_len)
+            {
+                *slot = (va_u64, len_u64);
+                stack_len = stack_len.saturating_add(1);
+            } else {
+                if heap_cands.is_empty() {
+                    heap_cands.extend_from_slice(stack_cands.get(..stack_len).unwrap_or(&[]));
+                }
+                heap_cands.push((va_u64, len_u64));
+            }
+        }
+        let cands: &[(u64, u64)] = if heap_cands.is_empty() {
+            stack_cands.get(..stack_len).unwrap_or(&[])
+        } else {
+            heap_cands.as_slice()
+        };
+        if cands.is_empty() {
+            return (false, false);
+        }
+        self.records().any_exact_or_page_va_before(cands, op_seq)
     }
 
     /// Start and buffer of the only record on the pages of this range, and whether the GPU wrote all

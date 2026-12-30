@@ -369,31 +369,26 @@ impl Maxwell3dVkSession {
     ) -> Res<vk::Sampler> {
         self.sampler_seq = self.sampler_seq.saturating_add(1);
         let seq = self.sampler_seq;
-        // 8-slot MRU L1 front-end avoids hashing the ~60-byte `Maxwell3dSamplerConfig` in
-        // `sampler_cache` on every texture bind; only syncs `last_used` into `sampler_cache` when
-        // near `MAX_RESIDENT_SAMPLERS` eviction pressure so LRU eviction remains exact.
-        for pos in 0..self.sampler_l1.len() {
-            if let Some((cached_cfg, sampler)) = self.sampler_l1[pos]
-                && cached_cfg == cfg
+        // 32-slot direct-mapped L1 cache: O(1) lookup with zero `rotate_right` / `memmove`.
+        // Only syncs `last_used` into `sampler_cache` when near `MAX_RESIDENT_SAMPLERS` eviction
+        // pressure so LRU eviction remains exact.
+        let h = super::hash_sampler_config(&cfg);
+        let slot_idx = (h as usize) & (super::SAMPLER_L1_SLOTS - 1);
+        if let Some((cached_h, cached_cfg, sampler)) = self.sampler_l1[slot_idx]
+            && cached_h == h
+            && cached_cfg == cfg
+        {
+            if self.sampler_cache.len() >= MAX_RESIDENT_SAMPLERS.saturating_sub(64)
+                && let Some(entry) = self.sampler_cache.get_mut(&cfg)
             {
-                if pos > 0
-                    && let Some(prefix) = self.sampler_l1.get_mut(..=pos)
-                {
-                    prefix.rotate_right(1);
-                }
-                if self.sampler_cache.len() >= MAX_RESIDENT_SAMPLERS.saturating_sub(64)
-                    && let Some(entry) = self.sampler_cache.get_mut(&cfg)
-                {
-                    entry.last_used = seq;
-                }
-                return Ok(sampler);
+                entry.last_used = seq;
             }
+            return Ok(sampler);
         }
         if let Some(entry) = self.sampler_cache.get_mut(&cfg) {
             entry.last_used = seq;
             let sampler = entry.sampler;
-            self.sampler_l1.rotate_right(1);
-            self.sampler_l1[0] = Some((cfg, sampler));
+            self.sampler_l1[slot_idx] = Some((h, cfg, sampler));
             return Ok(sampler);
         }
         let in_heap: FxHashSet<vk::Sampler> = (self.bindless_heap.as_ref())
@@ -443,8 +438,7 @@ impl Maxwell3dVkSession {
                 last_used: seq,
             },
         );
-        self.sampler_l1.rotate_right(1);
-        self.sampler_l1[0] = Some((cfg, sampler));
+        self.sampler_l1[slot_idx] = Some((h, cfg, sampler));
         Ok(sampler)
     }
 
@@ -488,12 +482,32 @@ impl Maxwell3dVkSession {
         );
         for evict_key in victims {
             if let Some(removed) = self.resident_textures.remove(&evict_key) {
+                self.unindex_resident_texture_key(&evict_key);
                 self.resident_texture_bytes = self
                     .resident_texture_bytes
                     .saturating_sub(removed.image.byte_size);
                 self.resident_texture_evict_gen = self.resident_texture_evict_gen.wrapping_add(1);
                 retired.push(removed.image);
             }
+        }
+    }
+
+    #[inline]
+    fn index_resident_texture_key(&mut self, key: ResidentTextureKey) {
+        self.resident_keys_by_content_id
+            .entry(key.content_id)
+            .and_modify(|list| list.push(key))
+            .or_insert(super::ResidentTexKeyList::One(key));
+    }
+
+    #[inline]
+    fn unindex_resident_texture_key(&mut self, key: &ResidentTextureKey) {
+        let remove_entry = self
+            .resident_keys_by_content_id
+            .get_mut(&key.content_id)
+            .is_some_and(|list| list.remove(key));
+        if remove_entry {
+            self.resident_keys_by_content_id.remove(&key.content_id);
         }
     }
 
@@ -505,18 +519,30 @@ impl Maxwell3dVkSession {
         if content_ids.is_empty() {
             return;
         }
-        let id_set: FxHashSet<u64> = content_ids.iter().copied().collect();
-        self.texel_buffers.forget(
-            |content_id| id_set.contains(&content_id),
-            &mut self.pending_transient.compute_texel_buffers,
-        );
-        let keys: Vec<ResidentTextureKey> = self
-            .resident_textures
-            .iter()
-            .filter(|(k, _)| id_set.contains(&k.content_id))
-            .map(|(k, _)| *k)
-            .collect();
-        self.evict_resident_textures(&keys, retired);
+        if content_ids.len() <= 4 {
+            self.texel_buffers.forget(
+                |content_id| content_ids.contains(&content_id),
+                &mut self.pending_transient.compute_texel_buffers,
+            );
+        } else {
+            let id_set: FxHashSet<u64> = content_ids.iter().copied().collect();
+            self.texel_buffers.forget(
+                |content_id| id_set.contains(&content_id),
+                &mut self.pending_transient.compute_texel_buffers,
+            );
+        }
+        let mut keys: Vec<ResidentTextureKey> = Vec::with_capacity(content_ids.len());
+        for &cid in content_ids {
+            if let Some(list) = self.resident_keys_by_content_id.remove(&cid) {
+                match list {
+                    super::ResidentTexKeyList::One(k) => keys.push(k),
+                    super::ResidentTexKeyList::Many(v) => keys.extend(v),
+                }
+            }
+        }
+        if !keys.is_empty() {
+            self.evict_resident_textures(&keys, retired);
+        }
     }
 
     /// Takes the images of `keys` out of the cache and out of the slots that they are bound to.
@@ -539,6 +565,7 @@ impl Maxwell3dVkSession {
         let mut large_images: Option<FxHashSet<vk::Image>> = None;
         for key in keys {
             if let Some(removed) = self.resident_textures.remove(key) {
+                self.unindex_resident_texture_key(key);
                 self.resident_texture_bytes = self
                     .resident_texture_bytes
                     .saturating_sub(removed.image.byte_size);
@@ -801,6 +828,7 @@ impl Maxwell3dVkSession {
         retired: &mut Vec<ResidentTextureImage>,
     ) {
         if let Some(prev) = self.resident_textures.remove(&key) {
+            self.unindex_resident_texture_key(&key);
             self.resident_texture_bytes = self
                 .resident_texture_bytes
                 .saturating_sub(prev.image.byte_size);
@@ -818,6 +846,7 @@ impl Maxwell3dVkSession {
                 last_used: seq,
             },
         );
+        self.index_resident_texture_key(key);
     }
 
     pub(crate) fn upload_texture_with_content_id(

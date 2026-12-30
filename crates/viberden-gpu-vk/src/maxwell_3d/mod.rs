@@ -420,7 +420,55 @@ const fn finished_err() -> E {
 
 const LOCAL_PIPE_FAST_SLOTS: usize = 1024;
 const LOCAL_PIPE_FAST_MASK: usize = LOCAL_PIPE_FAST_SLOTS - 1;
-const SAMPLER_L1_SLOTS: usize = 8;
+const SAMPLER_L1_SLOTS: usize = 32;
+
+/// Compact per-`content_id` list of resident texture keys so content-ID evictions are O(1)
+/// instead of scanning every entry in `resident_textures`.
+pub(super) enum ResidentTexKeyList {
+    One(ResidentTextureKey),
+    Many(Vec<ResidentTextureKey>),
+}
+
+impl ResidentTexKeyList {
+    #[inline]
+    pub(super) fn push(&mut self, key: ResidentTextureKey) {
+        match self {
+            Self::One(existing) => {
+                if *existing != key {
+                    let prev = *existing;
+                    *self = Self::Many(vec![prev, key]);
+                }
+            }
+            Self::Many(v) => {
+                if !v.contains(&key) {
+                    v.push(key);
+                }
+            }
+        }
+    }
+
+    /// Removes `key`, returning `true` when the list becomes empty.
+    #[inline]
+    pub(super) fn remove(&mut self, key: &ResidentTextureKey) -> bool {
+        match self {
+            Self::One(existing) => existing == key,
+            Self::Many(v) => {
+                if let Some(pos) = v.iter().position(|k| k == key) {
+                    v.swap_remove(pos);
+                }
+                v.is_empty()
+            }
+        }
+    }
+}
+
+#[inline]
+pub(super) fn hash_sampler_config(cfg: &Maxwell3dSamplerConfig) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::resident_surfaces::FxHasher::default();
+    cfg.hash(&mut h);
+    h.finish()
+}
 
 #[derive(Clone, Copy)]
 struct LocalPipeFastSlot {
@@ -511,6 +559,7 @@ pub struct Maxwell3dVkSession {
     bindless_heap_writes: u64,
     bindless_heap_flushes: u64,
     resident_textures: FxHashMap<ResidentTextureKey, ResidentTextureEntry>,
+    resident_keys_by_content_id: FxHashMap<u64, ResidentTexKeyList>,
     pub(crate) resident_ssbos: ResidentSsboBuffers,
     cpu_copies: cpu_copies::CpuCopiesInFlight,
     ready_rest_copies: FxHashMap<u64, hand_over::ReadyRestCopy>,
@@ -530,7 +579,7 @@ pub struct Maxwell3dVkSession {
     compute_state: ResidentComputeState,
     unkeyed_texture_seq: u64,
     sampler_cache: FxHashMap<Maxwell3dSamplerConfig, SamplerCacheEntry>,
-    sampler_l1: [Option<(Maxwell3dSamplerConfig, vk::Sampler)>; SAMPLER_L1_SLOTS],
+    sampler_l1: Box<[Option<(u64, Maxwell3dSamplerConfig, vk::Sampler)>; SAMPLER_L1_SLOTS]>,
     sampler_seq: u64,
     rt_upload_staging: Vec<Option<VkBufferEntry>>,
     rt_readback_staging: Vec<Option<VkBufferEntry>>,
@@ -785,6 +834,7 @@ impl Maxwell3dVkSession {
             bindless_heap_writes: 0,
             bindless_heap_flushes: 0,
             resident_textures: FxHashMap::default(),
+            resident_keys_by_content_id: FxHashMap::default(),
             resident_ssbos: ResidentSsboBuffers::default(),
             cpu_copies: cpu_copies::CpuCopiesInFlight::default(),
             ready_rest_copies: FxHashMap::default(),
@@ -803,7 +853,7 @@ impl Maxwell3dVkSession {
             compute_state: ResidentComputeState::default(),
             unkeyed_texture_seq: 0,
             sampler_cache: FxHashMap::default(),
-            sampler_l1: [None; SAMPLER_L1_SLOTS],
+            sampler_l1: Box::new([None; SAMPLER_L1_SLOTS]),
             sampler_seq: 0,
             rt_upload_staging: Vec::new(),
             rt_readback_staging: Vec::new(),
@@ -1260,6 +1310,7 @@ impl Maxwell3dVkSession {
             buf.destroy(ctx);
         }
         self.resident_texture_bytes = 0;
+        self.resident_keys_by_content_id.clear();
         self.deferred_rests.clear();
         self.deferred_origin_order.clear();
         self.deferred_origin_bytes = 0;

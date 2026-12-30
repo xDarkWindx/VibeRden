@@ -711,24 +711,36 @@ impl Maxwell3dVkSession {
                                 padded.as_slice()
                             };
                             let size = u64::try_from(src.len()).unwrap_or(16);
-                            let (vk_buf, offset) = if *cbuf_id != 0
-                                && let Some((buf, off, pos_abs)) = self.uniform_keep_cache.get(
-                                    *cbuf_id,
-                                    size,
-                                    self.ubo_ring.head_abs(),
-                                )
+                            let size_u32 = u32::try_from(size).ok();
+                            let miss_set = if *cbuf_id != 0
+                                && let Some(slen) = size_u32
                             {
-                                self.ubo_ring.note_reuse(pos_abs);
-                                (buf, off)
-                            } else if let Some((buf, off, pos_abs)) = self.ubo_ring.stage_ubo(
-                                ctx,
-                                src,
-                                ubo_ring_align,
-                                ubo_ring_safe_end,
-                            ) {
-                                if *cbuf_id != 0 {
+                                match self.uniform_keep_cache.get_or_set_idx(
+                                    *cbuf_id,
+                                    slen,
+                                    self.ubo_ring.head_abs(),
+                                ) {
+                                    Ok((off, pos_abs)) => {
+                                        let buf = self.ubo_ring.vk_buffer();
+                                        if buf != vk::Buffer::null() {
+                                            self.ubo_ring.note_reuse(pos_abs);
+                                            ubo_descs.push((*binding, buf, off, size));
+                                            continue;
+                                        }
+                                        None
+                                    }
+                                    Err(set_idx) => Some((set_idx, slen)),
+                                }
+                            } else {
+                                None
+                            };
+                            let (vk_buf, offset) = if let Some((buf, off, pos_abs)) = self
+                                .ubo_ring
+                                .stage_ubo(ctx, src, ubo_ring_align, ubo_ring_safe_end)
+                            {
+                                if let Some((set_idx, slen)) = miss_set {
                                     self.uniform_keep_cache
-                                        .insert(*cbuf_id, size, (buf, off, pos_abs));
+                                        .insert_at_set_after_miss(set_idx, *cbuf_id, slen, pos_abs);
                                 }
                                 (buf, off)
                             } else {

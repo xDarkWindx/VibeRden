@@ -16,8 +16,10 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// Batches in a row that leave a piece alone before it is given back.
 const IDLE_BATCHES: u32 = 256;
 
-/// Size of the single persistent circular UBO ring buffer (`64 MiB`).
-const UBO_RING_BYTES: u64 = 64 * 1024 * 1024;
+/// Size of the single persistent circular UBO ring buffer (`64 MiB`, power of two).
+pub(crate) const UBO_RING_BYTES: u64 = 64 * 1024 * 1024;
+/// Bitmask converting an absolute UBO ring byte offset into its physical ring offset.
+pub(crate) const UBO_RING_MASK: u64 = UBO_RING_BYTES - 1;
 
 #[inline(always)]
 const fn align_up_u64(val: u64, align: u64) -> Option<u64> {
@@ -108,6 +110,7 @@ impl UboRingBuffer {
 
     /// Stages `bytes` into the circular ring if `[aligned_abs, end_abs) <= safe_end_abs`.
     /// Returns `Some((vk_buffer, phys_offset, aligned_abs))`, or `None` to fall back to `UploadArena`.
+    #[inline]
     pub(crate) fn stage_ubo(
         &mut self,
         ctx: &VkHeadlessContext,
@@ -115,8 +118,8 @@ impl UboRingBuffer {
         align: u64,
         safe_end_abs: u64,
     ) -> Option<(vk::Buffer, u64, u64)> {
-        let len = u64::try_from(bytes.len()).ok()?;
-        if len == 0 || len > self.size_bytes / 4 {
+        let len = bytes.len() as u64;
+        if len == 0 || len > UBO_RING_REUSE_WINDOW {
             return None;
         }
         if self.buffer.is_none() {
@@ -124,26 +127,24 @@ impl UboRingBuffer {
                 .bitor(vk::BufferUsageFlags::STORAGE_BUFFER)
                 .bitor(vk::BufferUsageFlags::TRANSFER_SRC);
             let memory = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-            self.buffer = VkBufferEntry::create(ctx, self.size_bytes, usage, memory, false).ok();
+            self.buffer = VkBufferEntry::create(ctx, UBO_RING_BYTES, usage, memory, false).ok();
         }
         let buf = self.buffer.as_ref()?;
         let mut aligned_abs = align_up_u64(self.head_abs, align)?;
-        let mut phys_off = if self.size_bytes.is_power_of_two() {
-            aligned_abs & (self.size_bytes - 1)
-        } else {
-            aligned_abs % self.size_bytes
-        };
-        if phys_off.checked_add(len)? > self.size_bytes {
+        let mut phys_off = aligned_abs & UBO_RING_MASK;
+        if phys_off.checked_add(len)? > UBO_RING_BYTES {
             aligned_abs = aligned_abs
                 .checked_sub(phys_off)?
-                .checked_add(self.size_bytes)?;
+                .checked_add(UBO_RING_BYTES)?;
             phys_off = 0;
         }
         let end_abs = aligned_abs.checked_add(len)?;
         if end_abs > safe_end_abs {
             return None;
         }
-        buf.write_host_at(phys_off, bytes).ok()?;
+        if !buf.write_host_at_fast(phys_off, bytes) {
+            return None;
+        }
         let vk_buf = buf.buffer;
         self.head_abs = end_abs;
         self.note_reuse(aligned_abs);

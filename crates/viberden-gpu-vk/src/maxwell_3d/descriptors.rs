@@ -34,22 +34,43 @@ use crate::kepler_compute_sink::{
 use crate::maxwell_3d_state::{Tex2dBindingSpec, tex_target_to_vk_types};
 use crate::resident_surfaces::{FxHashMap, FxHashSet};
 use crate::resources::{VkBufferEntry, dev_handles};
-use crate::upload_arena::{UBO_RING_REUSE_WINDOW, UboRingBuffer, UploadArena};
+use crate::upload_arena::{UBO_RING_MASK, UBO_RING_REUSE_WINDOW, UboRingBuffer, UploadArena};
 use crate::{VkBackendError as E, VkHeadlessContext};
 
 const UNIFORM_KEEP_SETS: usize = 4096;
 const UNIFORM_KEEP_MASK: usize = UNIFORM_KEEP_SETS - 1;
+const DESC_FAST_L1_SLOTS: usize = 512;
+const DESC_FAST_L1_MASK: usize = DESC_FAST_L1_SLOTS - 1;
 
-type UniformKeepDirectSlot = (u64, u64, vk::Buffer, u64, u64, u32);
+/// Compact 24-byte slot (`192 KiB` total for 8,192 slots — half the prior 384 KiB L2 footprint):
+/// `(cbuf_id, pos_abs, upload_len, clear_gen)`. Because every entry lives in the single persistent
+/// power-of-two `UboRingBuffer`, `vk::Buffer` is `ring.vk_buffer()` and physical offset is
+/// `pos_abs & UBO_RING_MASK`.
+#[derive(Clone, Copy)]
+struct UniformKeepSlot {
+    cbuf_id: u64,
+    pos_abs: u64,
+    upload_len: u32,
+    clear_gen: u32,
+}
 
-/// Persistent cross-frame 2-way set-associative cache (`8,192` slots, zero heap churn) of
-/// `UboRingBuffer`-staged constant buffers keyed by `(cbuf_id, size)`, fronted by an 8-slot L1
-/// MRU array for repeated scene/camera/material cbufs across consecutive draws.
+impl UniformKeepSlot {
+    const EMPTY: Self = Self {
+        cbuf_id: 0,
+        pos_abs: 0,
+        upload_len: 0,
+        clear_gen: 0,
+    };
+}
+
+/// Persistent cross-frame 2-way set-associative cache (`8,192` slots, `192 KiB`, zero heap churn)
+/// of `UboRingBuffer`-staged constant buffers keyed by `(cbuf_id, size)`, fronted by a 4-slot L1
+/// MRU array (`96 B`) for repeated scene/camera/material cbufs across consecutive draws.
 /// Entries stay valid while `ring_head_abs - pos_abs <= UBO_RING_REUSE_WINDOW`.
 pub(super) struct UniformKeepCache {
-    recent: [UniformKeepDirectSlot; 8],
+    recent: [UniformKeepSlot; 4],
     recent_cursor: u8,
-    sets: Box<[[UniformKeepDirectSlot; 2]]>,
+    sets: Box<[[UniformKeepSlot; 2]]>,
     clear_gen: u32,
 }
 
@@ -61,104 +82,94 @@ impl Default for UniformKeepCache {
 
 impl UniformKeepCache {
     pub(super) fn new() -> Self {
-        let empty = (0, 0, vk::Buffer::null(), 0, 0, 0);
         Self {
-            recent: [empty; 8],
+            recent: [UniformKeepSlot::EMPTY; 4],
             recent_cursor: 0,
-            sets: vec![[empty; 2]; UNIFORM_KEEP_SETS].into_boxed_slice(),
+            sets: vec![[UniformKeepSlot::EMPTY; 2]; UNIFORM_KEEP_SETS].into_boxed_slice(),
             clear_gen: 1,
         }
     }
 
-    #[inline]
-    fn set_idx(cbuf_id: u64, upload_u64: u64) -> usize {
+    #[inline(always)]
+    const fn set_idx(cbuf_id: u64, upload_len: u32) -> usize {
         let h = cbuf_id
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ upload_u64.wrapping_mul(0x517C_C1B7_2722_0A95);
-        usize::try_from((h >> 52) & (UNIFORM_KEEP_MASK as u64)).unwrap_or(0)
+            ^ (upload_len as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+        ((h >> 52) as usize) & UNIFORM_KEEP_MASK
     }
 
+    /// Looks up `(cbuf_id, upload_len)`. Returns `Ok((phys_off, pos_abs))` on hit, or `Err(set_idx)`
+    /// on miss so [`Self::insert_at_set_after_miss`] skips rehashing and rescanning `recent`.
     #[inline(always)]
-    pub(super) fn get(
+    pub(super) fn get_or_set_idx(
         &mut self,
         cbuf_id: u64,
-        upload_u64: u64,
+        upload_len: u32,
         ring_head_abs: u64,
-    ) -> Option<(vk::Buffer, u64, u64)> {
+    ) -> Result<(u64, u64), usize> {
         let cur_gen = self.clear_gen;
-        for &(id, len, buf, off, pos_abs, slot_gen) in &self.recent {
-            if slot_gen == cur_gen && id == cbuf_id && len == upload_u64 {
-                return (ring_head_abs.saturating_sub(pos_abs) <= UBO_RING_REUSE_WINDOW)
-                    .then_some((buf, off, pos_abs));
-            }
-        }
-        let idx = Self::set_idx(cbuf_id, upload_u64);
-        let pair = self.sets.get(idx)?;
-        for &(id, len, buf, off, pos_abs, slot_gen) in pair {
-            if slot_gen == cur_gen && id == cbuf_id && len == upload_u64 {
-                if ring_head_abs.saturating_sub(pos_abs) <= UBO_RING_REUSE_WINDOW {
-                    let r_idx = usize::from(self.recent_cursor & 7);
-                    self.recent_cursor = self.recent_cursor.wrapping_add(1);
-                    if let Some(slot) = self.recent.get_mut(r_idx) {
-                        *slot = (id, len, buf, off, pos_abs, cur_gen);
-                    }
-                    return Some((buf, off, pos_abs));
+        for slot in &self.recent {
+            if slot.clear_gen == cur_gen
+                && slot.cbuf_id == cbuf_id
+                && slot.upload_len == upload_len
+            {
+                if ring_head_abs.saturating_sub(slot.pos_abs) <= UBO_RING_REUSE_WINDOW {
+                    return Ok((slot.pos_abs & UBO_RING_MASK, slot.pos_abs));
                 }
-                return None;
+                return Err(Self::set_idx(cbuf_id, upload_len));
             }
         }
-        None
+        let idx = Self::set_idx(cbuf_id, upload_len);
+        let pair = &self.sets[idx];
+        for slot in pair {
+            if slot.clear_gen == cur_gen
+                && slot.cbuf_id == cbuf_id
+                && slot.upload_len == upload_len
+            {
+                if ring_head_abs.saturating_sub(slot.pos_abs) <= UBO_RING_REUSE_WINDOW {
+                    let r_idx = usize::from(self.recent_cursor & 3);
+                    self.recent_cursor = self.recent_cursor.wrapping_add(1);
+                    self.recent[r_idx] = *slot;
+                    return Ok((slot.pos_abs & UBO_RING_MASK, slot.pos_abs));
+                }
+                return Err(idx);
+            }
+        }
+        Err(idx)
     }
 
     #[inline(always)]
-    pub(super) fn insert(
+    pub(super) fn insert_at_set_after_miss(
         &mut self,
+        idx: usize,
         cbuf_id: u64,
-        upload_u64: u64,
-        triple: (vk::Buffer, u64, u64),
+        upload_len: u32,
+        pos_abs: u64,
     ) {
         let cur_gen = self.clear_gen;
-        let entry = (
+        let entry = UniformKeepSlot {
             cbuf_id,
-            upload_u64,
-            triple.0,
-            triple.1,
-            triple.2,
-            cur_gen,
-        );
-        let mut updated_recent = false;
-        for slot in &mut self.recent {
-            if slot.5 == cur_gen && slot.0 == cbuf_id && slot.1 == upload_u64 {
-                *slot = entry;
-                updated_recent = true;
-                break;
-            }
-        }
-        if !updated_recent {
-            let r_idx = usize::from(self.recent_cursor & 7);
-            self.recent_cursor = self.recent_cursor.wrapping_add(1);
-            if let Some(slot) = self.recent.get_mut(r_idx) {
-                *slot = entry;
-            }
-        }
-        let idx = Self::set_idx(cbuf_id, upload_u64);
-        let Some(pair) = self.sets.get_mut(idx) else {
-            return;
+            pos_abs,
+            upload_len,
+            clear_gen: cur_gen,
         };
-        let [w0, w1] = pair;
-        if w0.5 == cur_gen && w0.0 == cbuf_id && w0.1 == upload_u64 {
+        let r_idx = usize::from(self.recent_cursor & 3);
+        self.recent_cursor = self.recent_cursor.wrapping_add(1);
+        self.recent[r_idx] = entry;
+        let [w0, w1] = &mut self.sets[idx];
+        if w0.clear_gen == cur_gen && w0.cbuf_id == cbuf_id && w0.upload_len == upload_len {
             *w0 = entry;
             return;
         }
-        if w1.5 == cur_gen && w1.0 == cbuf_id && w1.1 == upload_u64 {
+        if w1.clear_gen == cur_gen && w1.cbuf_id == cbuf_id && w1.upload_len == upload_len {
             *w1 = entry;
             return;
         }
-        if w0.5 != cur_gen {
+        if w0.clear_gen != cur_gen {
             *w0 = entry;
-        } else if w1.5 != cur_gen {
+        } else if w1.clear_gen != cur_gen {
             *w1 = entry;
-        } else if w0.4 <= w1.4 {
+        } else if w0.pos_abs <= w1.pos_abs {
             *w0 = entry;
         } else {
             *w1 = entry;
@@ -168,9 +179,8 @@ impl UniformKeepCache {
     pub(super) fn clear(&mut self) {
         self.clear_gen = self.clear_gen.wrapping_add(1);
         if self.clear_gen == 0 {
-            let empty = (0, 0, vk::Buffer::null(), 0, 0, 0);
-            self.recent = [empty; 8];
-            self.sets.fill([empty; 2]);
+            self.recent = [UniformKeepSlot::EMPTY; 4];
+            self.sets.fill([UniformKeepSlot::EMPTY; 2]);
             self.clear_gen = 1;
         }
     }
@@ -1745,12 +1755,14 @@ impl Drop for LocalDescPersHits {
 /// Zero-copy set 0 descriptor-set cache: hashes and validates directly against raw descriptor
 /// info slices on hits, storing only the active buffer/image descriptor keys in flat arenas so
 /// each slab entry is 40 bytes instead of 1.6 KiB.
-#[derive(Default)]
 pub(super) struct DescSetCache {
     slab: Vec<DescSetSlabEntry>,
     buf_pool: Vec<BufferKey>,
     img_pool: Vec<ImageKey>,
     buckets: FxHashMap<u64, u32>,
+    /// 512-slot (`8 KiB`) direct-mapped L1 hash table `(hash, slab_idx + 1)` fronting `buckets`
+    /// to avoid hashbrown double-hashing and control-byte probing on hot hits.
+    fast_l1: Box<[(u64, u32)]>,
     /// 4-slot L0 MRU of recently matched slab indices stored as `idx + 1` (`0` = empty).
     recent_idx_plus1: [u32; 4],
     recent_cursor: u8,
@@ -1766,12 +1778,31 @@ pub(super) struct DescSetCache {
     last_by_layout: FxHashMap<u64, u32>,
 }
 
+impl Default for DescSetCache {
+    fn default() -> Self {
+        Self {
+            slab: Vec::new(),
+            buf_pool: Vec::new(),
+            img_pool: Vec::new(),
+            buckets: FxHashMap::default(),
+            fast_l1: vec![(0, 0); DESC_FAST_L1_SLOTS].into_boxed_slice(),
+            recent_idx_plus1: [0; 4],
+            recent_cursor: 0,
+            local_pers_hits: LocalDescPersHits::default(),
+            referenced_handles: FxHashSet::default(),
+            handle_to_entries: FxHashMap::default(),
+            last_by_layout: FxHashMap::default(),
+        }
+    }
+}
+
 impl DescSetCache {
     pub(super) fn clear(&mut self) {
         self.slab.clear();
         self.buf_pool.clear();
         self.img_pool.clear();
         self.buckets.clear();
+        self.fast_l1.fill((0, 0));
         self.recent_idx_plus1 = [0; 4];
         self.recent_cursor = 0;
         self.referenced_handles.clear();
@@ -1944,6 +1975,28 @@ impl DescSetCache {
             image_infos,
             storage_img_infos,
         );
+        let l1_slot = (hash as usize) & DESC_FAST_L1_MASK;
+        let (l1_hash, l1_tag) = self.fast_l1[l1_slot];
+        if l1_tag != 0 && l1_hash == hash {
+            let idx = (l1_tag - 1) as usize;
+            if let Some(entry) = self.slab.get(idx)
+                && entry.set != vk::DescriptorSet::null()
+                && Self::matches_entry(
+                    &self.buf_pool,
+                    &self.img_pool,
+                    entry,
+                    set_layout_raw,
+                    buffer_infos,
+                    ssbo_infos,
+                    image_infos,
+                    storage_img_infos,
+                )
+            {
+                let set = entry.set;
+                self.push_recent(idx);
+                return Ok(set);
+            }
+        }
         let mut cur = self.buckets.get(&hash).copied();
         while let Some(idx_u32) = cur {
             let idx = idx_u32 as usize;
@@ -1964,6 +2017,7 @@ impl DescSetCache {
                 )
             {
                 let set = entry.set;
+                self.fast_l1[l1_slot] = (hash, idx_u32.saturating_add(1));
                 self.push_recent(idx);
                 return Ok(set);
             }
@@ -2030,6 +2084,7 @@ impl DescSetCache {
             .extend(image_infos.iter().chain(storage_img_infos).map(image_key));
         let prev_head = self.buckets.insert(hash, idx_u32);
         let idx = self.slab.len();
+        self.fast_l1[(hash as usize) & DESC_FAST_L1_MASK] = (hash, idx_u32.saturating_add(1));
         self.slab.push(DescSetSlabEntry {
             hash,
             set_layout_raw: vk::Handle::as_raw(set_layout),
@@ -2288,23 +2343,35 @@ pub(super) fn prepare_descriptors(
                                   all_ubos_persistent: &mut bool|
      -> Res<(vk::Buffer, u64)> {
         if let Some((ring, safe_end_abs)) = ubo_ring.as_mut() {
-            if cbuf_id != 0
+            let upload_u32 = u32::try_from(upload_u64).ok();
+            let miss_set = if cbuf_id != 0
+                && let Some(ulen) = upload_u32
                 && let Some(cache) = uniform_keep_cache.as_deref_mut()
-                && let Some((buf, off, pos_abs)) = cache.get(cbuf_id, upload_u64, ring.head_abs())
             {
-                ring.note_reuse(pos_abs);
-                return Ok((buf, off));
-            }
+                match cache.get_or_set_idx(cbuf_id, ulen, ring.head_abs()) {
+                    Ok((off, pos_abs)) => {
+                        let buf = ring.vk_buffer();
+                        if buf != vk::Buffer::null() {
+                            ring.note_reuse(pos_abs);
+                            return Ok((buf, off));
+                        }
+                        None
+                    }
+                    Err(set_idx) => Some((set_idx, ulen)),
+                }
+            } else {
+                None
+            };
             let upload_slice = data
                 .get(..upload_usize)
                 .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
             if let Some((buf, off, pos_abs)) =
                 ring.stage_ubo(ctx, upload_slice, cbuf_align, *safe_end_abs)
             {
-                if cbuf_id != 0
+                if let Some((set_idx, ulen)) = miss_set
                     && let Some(cache) = uniform_keep_cache.as_deref_mut()
                 {
-                    cache.insert(cbuf_id, upload_u64, (buf, off, pos_abs));
+                    cache.insert_at_set_after_miss(set_idx, cbuf_id, ulen, pos_abs);
                 }
                 return Ok((buf, off));
             }

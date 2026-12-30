@@ -680,6 +680,38 @@ impl VkBufferEntry {
         Ok(())
     }
 
+    /// Hot-path counterpart of [`Self::write_host_at`] returning `bool` so callers like
+    /// `UboRingBuffer::stage_ubo` avoid error-`String` drop/unwind landing pads on every UBO copy.
+    #[inline(always)]
+    pub(crate) fn write_host_at_fast(&self, offset: u64, bytes: &[u8]) -> bool {
+        if !self.host_coherent {
+            return false;
+        }
+        let Some(base) = self.mapped_ptr else {
+            return false;
+        };
+        let len_u64 = bytes.len() as u64;
+        let Some(end) = offset.checked_add(len_u64) else {
+            return false;
+        };
+        if end > self.size_bytes {
+            return false;
+        }
+        if bytes.is_empty() {
+            return true;
+        }
+        let Ok(off_usize) = usize::try_from(offset) else {
+            return false;
+        };
+        // SAFETY: `offset + bytes.len() <= self.size_bytes`, so `base.as_ptr().add(off_usize)`
+        // stays within the persistently mapped host-coherent allocation.
+        let dst = unsafe { base.as_ptr().add(off_usize) };
+        // SAFETY: `dst` covers `bytes.len()` writable host-coherent bytes, does not overlap
+        // `bytes`, and no GPU work accesses `[offset..offset + bytes.len())` concurrently.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        true
+    }
+
     pub(crate) fn write_host(&self, _ctx: &VkHeadlessContext, bytes: &[u8]) -> Res<()> {
         self.write_host_at(0, bytes)
     }

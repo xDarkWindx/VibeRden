@@ -47,7 +47,7 @@ const fn destroyed_err() -> E {
     vk_err("context_destroyed", vk::Result::ERROR_DEVICE_LOST)
 }
 
-fn load_vulkan_entry() -> Result<ash::Entry, E> {
+pub(crate) fn load_vulkan_entry() -> Result<ash::Entry, E> {
     static VULKAN_ENTRY: OnceLock<ash::Entry> = OnceLock::new();
     if let Some(entry) = VULKAN_ENTRY.get() {
         return Ok(entry.clone());

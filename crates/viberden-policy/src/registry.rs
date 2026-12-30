@@ -221,6 +221,25 @@ const VIDEO_DECODE_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+const GPU_CLOCK_EXACT: PolicyModeSpec = PolicyModeSpec::exact("driver");
+const GPU_CLOCK_SPEC: PolicySpec = PolicySpec {
+    name: "gpu_clock",
+    modes: &[
+        GPU_CLOCK_EXACT,
+        PolicyModeSpec::relaxed(
+            "held",
+            "keeps a small dispatch running on the card while the game sends work, so that the driver does not lower its clock between two bursts; the card draws more power",
+            None,
+            false,
+        ),
+    ],
+    default_mode: "driver",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 const UNGATED_INLINE_WRITES_EXACT: PolicyModeSpec = PolicyModeSpec::exact("off");
 const UNGATED_INLINE_WRITES_SPEC: PolicySpec = PolicySpec {
     name: "ungated_inline_writes",
@@ -1893,6 +1912,8 @@ define_policy_ids! {
     UngatedInlineWrites => (ungated_inline_writes, UNGATED_INLINE_WRITES_SPEC, UNGATED_INLINE_WRITES_EXACT),
     /// Where the movies of a game are decoded (`call | ahead`, §8.4.1).
     VideoDecode => (video_decode, VIDEO_DECODE_SPEC, VIDEO_DECODE_EXACT),
+    /// Who sets the clock of the card while a game runs (`driver | held`, §8.6).
+    GpuClock => (gpu_clock, GPU_CLOCK_SPEC, GPU_CLOCK_EXACT),
     /// GPU read-trap strategy and shadow-map verification (§7.2).
     ReadTrap => (read_trap, READ_TRAP_SPEC, READ_TRAP_EXACT),
     /// Behavior when encountering an unknown shader opcode (§8.3, enters shader cache key).

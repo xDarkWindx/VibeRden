@@ -8,6 +8,7 @@ pub(crate) mod astc_gpu;
 pub(crate) mod bindless_heap;
 pub(crate) mod by_address;
 pub(crate) mod cache_budget;
+pub(crate) mod clock_hold;
 pub(crate) mod cmd_ops;
 pub mod context;
 pub(crate) mod context_probe;
@@ -44,6 +45,7 @@ use std::{error::Error, fmt};
 use viberden_gpu_core::PixelFormat;
 use viberden_shader::ShaderError;
 
+pub use clock_hold::clock_hold_outcome;
 pub use context::{
     HeadlessSurfaceKind, ValidationReport, VkAdapterSummary, VkHeadlessConfig, VkHeadlessContext,
     probe_selected_gpu_summary,

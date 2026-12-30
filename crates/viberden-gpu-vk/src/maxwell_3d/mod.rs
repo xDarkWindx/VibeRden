@@ -347,6 +347,8 @@ pub struct Maxwell3dSessionConfig {
     pub use_general_resident_layout: bool,
     /// GPU timestamp profiling request.
     pub gpu_profile: GpuProfileConfig,
+    /// Keep the clock of the card up while submissions arrive (`gpu_clock=held`).
+    pub hold_clock: bool,
 }
 
 impl Maxwell3dSessionConfig {
@@ -380,6 +382,7 @@ impl Maxwell3dSessionConfig {
             residency_mode: GpuResidencyMode::Exact,
             use_general_resident_layout: false,
             gpu_profile: GpuProfileConfig::default(),
+            hold_clock: policies.mode_name(viberden_policy::PolicyId::GpuClock) == "held",
         }
     }
 
@@ -564,6 +567,7 @@ pub struct Maxwell3dVkSession {
     batch_retained_pipelines: FxHashSet<vk::Pipeline>,
     pending_ops: u32,
     last_submit_at: Option<std::time::Instant>,
+    clock_hold: Option<crate::clock_hold::ClockHold>,
     in_flight_batches: std::collections::VecDeque<InFlightBatch>,
     free_cbs: Vec<vk::CommandBuffer>,
     free_desc_pools: Vec<vk::DescriptorPool>,
@@ -749,6 +753,14 @@ impl Maxwell3dVkSession {
             .handles()
             .map_or(0, VkContextHandles::device_local_bytes);
         let image_bytes = recent_pool::image_bytes_to_keep(device_local_bytes);
+        let clock_hold = if config.hold_clock {
+            let h = context.handles()?;
+            // SAFETY: `physical_device` belongs to the live `instance`.
+            let card = unsafe { h.instance.get_physical_device_properties(h.physical_device) };
+            crate::clock_hold::ClockHold::start(card)
+        } else {
+            None
+        };
         Ok(Self {
             context: Some(context),
             swapchain: None,
@@ -828,6 +840,7 @@ impl Maxwell3dVkSession {
             batch_retained_pipelines: FxHashSet::default(),
             pending_ops: 0,
             last_submit_at: None,
+            clock_hold,
             in_flight_batches: std::collections::VecDeque::new(),
             free_cbs: Vec::new(),
             free_desc_pools: Vec::new(),

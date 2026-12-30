@@ -1102,6 +1102,9 @@ impl Maxwell3dVkSession {
             .map_err(|e| vk_err("vkQueueSubmit", e))?;
         self.fence_seq = next_fence;
         self.last_submit_at = Some(std::time::Instant::now());
+        if let Some(clock) = &self.clock_hold {
+            clock.note_submit();
+        }
         self.seal_zpass_of_submission(cb, next_fence);
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
         if let Some(counter) = self.perf.vk_submits_by_cause.get(cause as usize) {

@@ -372,7 +372,7 @@ pub type ImageProducerMark<'a> = (u64, &'a [(u64, u64)], bool);
 pub type ImageProducerTrim<'a> = (u64, &'a [(u64, u64)]);
 
 /// Outcome for one page processed by [`GpuMemoryBus::diff_hot_physical_pages_batch`].
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotPageDiffOutcome {
     /// Not yet checked.
     Pending,
@@ -380,8 +380,13 @@ pub enum HotPageDiffOutcome {
     Skipped,
     /// Guest RAM bytes matched `shadow` (unchanged).
     Unchanged,
-    /// `shadow` was updated in place; `(rel_off, changed_bytes)` covers the modified subrange.
-    Changed(usize, Vec<u8>),
+    /// `shadow` was updated in place; the modified subrange starts at `rel_off` inside the page,
+    /// and its bytes live at `out_data[data_off..data_off + data_len]`.
+    Changed {
+        rel_off: usize,
+        data_off: u32,
+        data_len: u32,
+    },
 }
 
 /// Input/output entry for [`GpuMemoryBus::diff_hot_physical_pages_batch`].
@@ -623,6 +628,7 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         _phys_min: u64,
         _phys_max: u64,
         _items: &mut [HotPageDiffItem<'_>],
+        _out_data: &mut Vec<u8>,
     ) -> bool {
         false
     }

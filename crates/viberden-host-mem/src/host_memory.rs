@@ -7400,6 +7400,29 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
             .diff_physical_into_shadow(paddr, shadow, scratch_tail)
     }
 
+    /// Prefetches the leading cache lines of physical guest DRAM at `paddr` and `shadow`.
+    #[inline]
+    pub fn prefetch_physical_and_shadow(&self, paddr: GuestPAddr, shadow: &[u8]) {
+        self.host
+            .device_memory
+            .prefetch_physical_and_shadow(paddr, shadow);
+    }
+
+    /// Zero-allocation physical page diff directly into `shadow` and `out_data` (see
+    /// [`DeviceMemory::diff_physical_into_shadow_packed`]).
+    #[inline]
+    pub fn diff_physical_into_shadow_packed(
+        &self,
+        paddr: GuestPAddr,
+        shadow: &mut [u8],
+        scratch_tail: &mut [u8; 4096],
+        out_data: &mut Vec<u8>,
+    ) -> Result<Option<(usize, u32, u32)>, HostMemoryError> {
+        self.host
+            .device_memory
+            .diff_physical_into_shadow_packed(paddr, shadow, scratch_tail, out_data)
+    }
+
     /// Direct-physical GPU inline write with optional `CbEqualSkip` (see
     /// [`HostMemory::try_write_physical_gpu_inline`]).
     pub fn try_write_physical_gpu_inline<F: FnMut() -> bool>(

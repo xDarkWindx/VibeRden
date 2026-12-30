@@ -118,7 +118,8 @@ impl ZPassGpuEvaluator {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             .bitor(vk::BufferUsageFlags::TRANSFER_DST)
             .bitor(vk::BufferUsageFlags::TRANSFER_SRC)
-            .bitor(vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT);
+            .bitor(vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT)
+            .bitor(vk::BufferUsageFlags::INDIRECT_BUFFER);
         let state_buf = VkBufferEntry::create(
             ctx,
             STATE_BUF_BYTES,
@@ -368,6 +369,7 @@ impl ZPassGpuEvaluator {
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(
                 vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT
+                    .bitor(vk::AccessFlags::INDIRECT_COMMAND_READ)
                     .bitor(vk::AccessFlags::SHADER_READ)
                     .bitor(vk::AccessFlags::SHADER_WRITE),
             )
@@ -382,6 +384,7 @@ impl ZPassGpuEvaluator {
                 cb,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT
+                    .bitor(vk::PipelineStageFlags::DRAW_INDIRECT)
                     .bitor(vk::PipelineStageFlags::COMPUTE_SHADER),
                 vk::DependencyFlags::empty(),
                 &[],

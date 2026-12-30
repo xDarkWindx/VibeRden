@@ -89,6 +89,7 @@ pub(crate) struct VkContextHandles {
     pub(crate) transform_feedback: Option<ash::ext::transform_feedback::Device>,
     pub(crate) mesh_shader: Option<ash::ext::mesh_shader::Device>,
     pub(crate) conditional_rendering: Option<ash::ext::conditional_rendering::Device>,
+    pub(crate) has_draw_indirect_count: bool,
     pub(crate) queue: vk::Queue,
     pub(crate) command_pool: vk::CommandPool,
     pub(crate) command_buffer: vk::CommandBuffer,
@@ -402,6 +403,7 @@ fn create_instance_and_surface(
         transform_feedback: None,
         mesh_shader: None,
         conditional_rendering: None,
+        has_draw_indirect_count: false,
         queue: vk::Queue::null(),
         command_pool: vk::CommandPool::null(),
         command_buffer: vk::CommandBuffer::null(),
@@ -780,6 +782,7 @@ struct ProbedOptionalFeatures {
     patch_list_restart: bool,
     conditional_rendering: bool,
     memory_budget: bool,
+    draw_indirect_count: bool,
     max_compute_workgroup_subgroups: u32,
 }
 
@@ -970,6 +973,7 @@ fn probe_optional_ssbo_atomic_features(
             && allow_features.contains(LogicalDeviceFeatureFlags::PATCH_LIST_RESTART),
         conditional_rendering: conditional_rendering_ok,
         memory_budget: has_memory_budget_ext,
+        draw_indirect_count: vk12.draw_indirect_count == vk::TRUE,
         max_compute_workgroup_subgroups: props_subgroup_ctrl.max_compute_workgroup_subgroups,
     })
 }
@@ -1024,6 +1028,7 @@ fn init_logical_device(
         append_unique_ext(&mut final_exts, EXT_MEMORY_BUDGET);
     }
     h.has_memory_budget = opt.memory_budget;
+    h.has_draw_indirect_count = opt.draw_indirect_count;
     let e_cs = to_cstrings(&final_exts)?;
     let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
     let prio = [1.0_f32];
@@ -1099,6 +1104,7 @@ fn init_logical_device(
         .timeline_semaphore(true)
         // Every Vulkan 1.2 device has it.
         .host_query_reset(true)
+        .draw_indirect_count(opt.draw_indirect_count)
         .shader_float16(opt.shader_float16)
         .shader_buffer_int64_atomics(opt.shader_buffer_i64_atomics)
         .sampler_mirror_clamp_to_edge(opt.sampler_mirror_clamp_to_edge)

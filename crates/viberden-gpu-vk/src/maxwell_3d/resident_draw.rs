@@ -55,7 +55,8 @@ use super::descriptors::{
     record_storage_images_upload,
 };
 use super::fused_draw::{
-    DrawTransient, FusedTexUpload, check_mesh_groups, record_draw_invocation_cached,
+    DrawTransient, FusedTexUpload, MESH_DRAW_BYTES, check_mesh_groups,
+    record_draw_invocation_cached, record_mesh_draw_if,
 };
 use super::perf::Vk3dPerfAtomics;
 use super::pipeline::{
@@ -75,6 +76,7 @@ use super::zpass_counter::{
 use super::{COLOR_LAYERS, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, Res, finished_err};
 use crate::VkBackendError as E;
 use crate::bindless_heap::HEAP_BIND_STAGE;
+use crate::maxwell_3d::DrawKind;
 use crate::maxwell_3d_state::{
     BlendState, BoundTextureSlot, DEPTH_LAYERS, DepthBiasMode, MaxwellDepthFormat, STENCIL_LAYERS,
     resolve_host_depth_vk_format,
@@ -217,6 +219,48 @@ impl ActivePassFastKey {
 }
 
 impl Maxwell3dVkSession {
+    /// Runs a mesh draw that the card leaves out when it finds 0 at `count`.
+    fn draw_mesh_if(
+        &mut self,
+        mesh_dev: &ash::ext::mesh_shader::Device,
+        cb: vk::CommandBuffer,
+        kind: DrawKind<'_>,
+        count: (vk::Buffer, u64),
+        transient: &mut DrawTransient,
+    ) -> Res<()> {
+        let DrawKind::Arrays {
+            vertex_count: groups,
+            indirect_slot,
+            ..
+        } = kind
+        else {
+            return Err(E::RecorderStateViolation("mesh_draw_with_index_buffer"));
+        };
+        let arguments = if let Some(slot) = indirect_slot {
+            (self.list_slots.mesh_draw_arguments(slot))
+                .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?
+        } else {
+            let mut bytes = [0; MESH_DRAW_BYTES];
+            for (four, word) in bytes.chunks_exact_mut(4).zip([groups, 1, 1]) {
+                four.copy_from_slice(&word.to_le_bytes());
+            }
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+            let usage = BufUse::INDIRECT_BUFFER;
+            alloc_transient_buffer(
+                ctx,
+                &mut self.upload_arena,
+                &bytes,
+                4,
+                usage,
+                host,
+                transient,
+            )?
+        };
+        record_mesh_draw_if(mesh_dev, cb, arguments, count);
+        Ok(())
+    }
+
     /// Returns `true` when no render pass is open or `req` definitely switches render targets so
     /// flushing `pending_cb` before recording `req` breaks zero active render passes.
     #[inline]
@@ -2191,37 +2235,50 @@ impl Maxwell3dVkSession {
                             .ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
                         cmd_begin_xfb(tfb, cb, xfb);
                     }
-                    let pred_active =
-                        if let Some(GpuCondState::GpuPredicate { buffer, offset }) = cond_state {
-                            if let Some(ref cond) = cond_dev {
-                                let info = vk::ConditionalRenderingBeginInfoEXT::default()
-                                    .buffer(buffer)
-                                    .offset(offset);
-                                // SAFETY: `cb` is inside the active render pass, `buffer` has
-                                // `CONDITIONAL_RENDERING_EXT` usage, `offset` is 4-byte aligned,
-                                // and `cmd_end_conditional_rendering_ext` runs right after the draw.
-                                unsafe { (cond.fp().cmd_begin_conditional_rendering_ext)(cb, &info) };
-                                record_gpu_cond_draw_predicated();
-                                true
-                            } else {
-                                false
-                            }
+                    let mut mesh_draw_if = None;
+                    let pred_active = if let Some(GpuCondState::GpuPredicate { buffer, offset }) =
+                        cond_state
+                    {
+                        if p.is_mesh
+                            && let Some(ctx) = self.context.as_ref()
+                            && dev_handles(ctx)?.0.has_draw_indirect_count
+                        {
+                            mesh_draw_if = Some((buffer, offset));
+                            record_gpu_cond_draw_predicated();
+                            false
+                        } else if let Some(ref cond) = cond_dev {
+                            let info = vk::ConditionalRenderingBeginInfoEXT::default()
+                                .buffer(buffer)
+                                .offset(offset);
+                            // SAFETY: `cb` is inside the active render pass, `buffer` has
+                            // `CONDITIONAL_RENDERING_EXT` usage, `offset` is 4-byte aligned,
+                            // and `cmd_end_conditional_rendering_ext` runs right after the draw.
+                            unsafe { (cond.fp().cmd_begin_conditional_rendering_ext)(cb, &info) };
+                            record_gpu_cond_draw_predicated();
+                            true
                         } else {
                             false
-                        };
-                    let draw_inv_res = record_draw_invocation_cached(
-                        &dev,
-                        cb,
-                        p,
-                        req.kind,
-                        transient,
-                        Some(&mut self.bound_ib),
-                        mesh_dev.as_ref(),
-                        Some(&self.list_slots),
-                    );
-                    if pred_active
-                        && let Some(ref cond) = cond_dev
-                    {
+                        }
+                    } else {
+                        false
+                    };
+                    let draw_inv_res = if let Some(count) = mesh_draw_if {
+                        let mesh_dev = (mesh_dev.as_ref())
+                            .ok_or(E::UnsupportedDeviceFeature("VK_EXT_mesh_shader"))?;
+                        self.draw_mesh_if(mesh_dev, cb, req.kind, count, transient)
+                    } else {
+                        record_draw_invocation_cached(
+                            &dev,
+                            cb,
+                            p,
+                            req.kind,
+                            transient,
+                            Some(&mut self.bound_ib),
+                            mesh_dev.as_ref(),
+                            Some(&self.list_slots),
+                        )
+                    };
+                    if pred_active && let Some(ref cond) = cond_dev {
                         // SAFETY: Paired with `cmd_begin_conditional_rendering_ext` in the same pass.
                         unsafe { (cond.fp().cmd_end_conditional_rendering_ext)(cb) };
                     }

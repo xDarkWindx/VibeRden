@@ -267,6 +267,77 @@ impl ImageStage {
         Ok(())
     }
 
+    /// Marks `marks` and discards `discards` atomically under one coherence gate lock when more
+    /// than one ledger mutation is needed, preserving `mark_written` / `discard_written` side
+    /// effects.
+    pub(super) fn mark_and_discard_written_batch(
+        &mut self,
+        marks: &[(u64, std::sync::Arc<[(u64, u64)]>)],
+        discards: &[u64],
+        work_seqs: &mut super::data_stage::ImageWorkSeqBudget,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if marks.is_empty() && discards.is_empty() {
+            return Ok(());
+        }
+        if discards.is_empty() && marks.len() == 1 {
+            if let Some((img_id, phys)) = marks.first() {
+                let work_seq = work_seqs.next()?;
+                self.mark_written(*img_id, phys, work_seq, bus)?;
+            }
+            return Ok(());
+        }
+        if marks.is_empty() {
+            let _ = bus.discard_gpu_image_producers_batch(discards);
+            if !self.drawn_for_cpu.drawn.is_empty() {
+                self.drawn_for_cpu
+                    .drawn
+                    .retain(|&(id, ..)| !discards.contains(&id));
+            }
+            return Ok(());
+        }
+        let work_seq = work_seqs.next()?;
+        let mut stack_marks: [(u64, &[(u64, u64)], bool); 12] = [(0, &[], true); 12];
+        let mut heap_marks: Vec<(u64, &[(u64, u64)], bool)> = Vec::new();
+        let mark_slice: &[(u64, &[(u64, u64)], bool)] = if marks.len() <= stack_marks.len() {
+            for (slot, (img_id, phys)) in stack_marks.iter_mut().zip(marks.iter()) {
+                *slot = (*img_id, phys.as_ref(), true);
+            }
+            stack_marks.get(..marks.len()).unwrap_or(&[])
+        } else {
+            heap_marks.extend(
+                marks
+                    .iter()
+                    .map(|(img_id, phys)| (*img_id, phys.as_ref(), true)),
+            );
+            heap_marks.as_slice()
+        };
+        bus.mark_and_trim_gpu_image_producers_batch(mark_slice, &[], discards, work_seq)?;
+        let check_ssbos = self.dirty_ssbos.count() > 0;
+        let mut overlapped_ssbo = false;
+        for (img_id, phys) in marks {
+            if check_ssbos && self.dirty_ssbos.overlaps_phys(phys) {
+                if self.perf.timing_enabled() {
+                    self.perf
+                        .d2i_img_on_dirty_ssbo_rt
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                overlapped_ssbo = true;
+            }
+            self.note_written(*img_id, phys, work_seq);
+        }
+        if overlapped_ssbo {
+            self.dirty_ssbo_surface_overlap_gen
+                .fetch_add(1, Ordering::Release);
+        }
+        if !discards.is_empty() && !self.drawn_for_cpu.drawn.is_empty() {
+            self.drawn_for_cpu
+                .drawn
+                .retain(|&(id, ..)| !discards.contains(&id));
+        }
+        Ok(())
+    }
+
     /// Remembers to copy `image_id` for the CPU, if it reads the images at this place.
     pub(super) fn note_written(
         &mut self,

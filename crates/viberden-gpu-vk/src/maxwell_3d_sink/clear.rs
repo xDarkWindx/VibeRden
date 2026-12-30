@@ -681,13 +681,13 @@ impl ImageStage {
     pub(super) fn resident_clear_surfaces(
         &mut self,
         cmd: &Maxwell3dClearSnapshot,
-        rt_opt: Option<Maxwell3dRenderTarget>,
+        mut rt_opt: Option<Maxwell3dRenderTarget>,
         format_opt: Option<MaxwellRtFormat>,
-        pre_color_key: Option<TargetSurface>,
+        mut pre_color_key: Option<TargetSurface>,
         any_ds: bool,
         rect: crate::maxwell_3d::Maxwell3dScissor,
-        is_full_rect: bool,
-        target: ActiveSessionKey,
+        mut is_full_rect: bool,
+        mut target: ActiveSessionKey,
         mut snapshots: SurfaceList,
         mut work_seqs: super::data_stage::ImageWorkSeqBudget,
         t_rclear: Option<std::time::Instant>,
@@ -695,27 +695,151 @@ impl ImageStage {
     ) -> Result<(), GpuExecError> {
         let clear_depth = cmd.clear_z.then_some(cmd.clear_depth);
         let clear_stencil = cmd.clear_s.then_some(cmd.clear_stencil.to_le_bytes()[0]);
-        let pre_zeta_key = if any_ds {
+        let (mut pre_zeta_key, pre_zeta_has_stencil, mut zeta_opt) = if any_ds {
             let zeta = cmd
                 .zeta
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
             let zfmt = decode_supported_zeta_format(zeta.format)?;
             let host_depth_fmt = map_zeta_host_depth(zfmt)?;
-            Some(build_zeta_resident_key(
-                &zeta,
-                host_depth_fmt,
-                DrawnLayers::First,
-                &mut self.phys_range_cache,
-                bus,
-            )?)
+            (
+                Some(build_zeta_resident_key(
+                    &zeta,
+                    host_depth_fmt,
+                    DrawnLayers::First,
+                    &mut self.phys_range_cache,
+                    bus,
+                )?),
+                zfmt.has_stencil(),
+                Some(zeta),
+            )
         } else {
-            None
+            (None, false, None)
         };
+
+        // Self-verifying exact scissor width for BlockLinear clears whose register width is padded
+        // to a 64-byte GOB pitch boundary while the clear scissor and subsequent draws use the
+        // logical width. Identical GOB row pitch guarantees bit-identical physical ranges.
+        if is_full_rect {
+            if !self.clear_exact_pending.is_empty() {
+                if let (Some(rt), Some(csurf)) = (rt_opt, pre_color_key.as_ref()) {
+                    self.verify_clear_exact_surface(
+                        rt.address.get(),
+                        csurf.key.width,
+                        csurf.key.height,
+                    );
+                }
+                if let Some(zeta) = zeta_opt {
+                    self.verify_clear_exact_surface(zeta.address.get(), zeta.width, zeta.height);
+                }
+            }
+        } else if self.config.residency_mode != GpuResidencyMode::Verify
+            && rect.x == 0
+            && rect.y == 0
+            && rect.width > 0
+            && (pre_color_key.is_some() || pre_zeta_key.is_some())
+        {
+            let (orig_w, orig_h) = if let Some(csurf) = pre_color_key.as_ref() {
+                (csurf.key.width, csurf.key.height)
+            } else if let Some(zsurf) = pre_zeta_key.as_ref() {
+                (zsurf.key.width, zsurf.key.height)
+            } else {
+                (0, 0)
+            };
+            if rect.width < orig_w && rect.height == orig_h {
+                let color_elig = match (pre_color_key.as_ref(), rt_opt) {
+                    (Some(csurf), Some(rt)) => {
+                        let bpp = u64::from(csurf.key.bpp_bytes);
+                        matches!(rt.layout, Maxwell3dSurfaceLayout::BlockLinear { .. })
+                            && !rt.is_volume
+                            && rt.depth <= 1
+                            && cmd.layer == 0
+                            && bpp > 0
+                            && u64::from(rect.width).saturating_mul(bpp).div_ceil(64)
+                                == u64::from(orig_w).saturating_mul(bpp).div_ceil(64)
+                            && !self.clear_exact_unsafe.contains(&rt.address.get())
+                    }
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                let zeta_elig = match (pre_zeta_key.as_ref(), zeta_opt) {
+                    (Some(zsurf), Some(zeta)) => {
+                        let zbpp = u64::from(zsurf.key.bpp_bytes);
+                        cmd.clear_z
+                            && matches!(zeta.layout, Maxwell3dSurfaceLayout::BlockLinear { .. })
+                            && zeta.width == orig_w
+                            && zeta.height == orig_h
+                            && zeta.depth <= 1
+                            && cmd.layer == 0
+                            && zbpp > 0
+                            && u64::from(rect.width).saturating_mul(zbpp).div_ceil(64)
+                                == u64::from(zeta.width).saturating_mul(zbpp).div_ceil(64)
+                            && !self.clear_exact_unsafe.contains(&zeta.address.get())
+                    }
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if color_elig && zeta_elig {
+                    let surfaces = self.mirror.surfaces(&snapshots);
+                    let color_unshrunk_exists = pre_color_key.as_ref().is_some_and(|csurf| {
+                        surfaces
+                            .get(&csurf.key)
+                            .is_some_and(|s| !self.clear_only_surface_ids.contains(&s.image_id))
+                    });
+                    let zeta_unshrunk_exists = pre_zeta_key.as_ref().is_some_and(|zsurf| {
+                        surfaces
+                            .get(&zsurf.key)
+                            .is_some_and(|s| !self.clear_only_surface_ids.contains(&s.image_id))
+                    });
+                    if color_unshrunk_exists || zeta_unshrunk_exists {
+                        if color_unshrunk_exists && let Some(rt) = rt_opt {
+                            self.mark_clear_exact_unsafe(rt.address.get());
+                        }
+                        if zeta_unshrunk_exists && let Some(zeta) = zeta_opt {
+                            self.mark_clear_exact_unsafe(zeta.address.get());
+                        }
+                    } else {
+                        if self.clear_exact_pending.len() >= 1024 {
+                            self.clear_exact_pending.clear();
+                        }
+                        if let (Some(csurf), Some(rt)) = (pre_color_key.as_mut(), rt_opt.as_mut()) {
+                            rt.width = rect.width;
+                            csurf.key.width = rect.width;
+                            if let crate::resident_surfaces::ResidentSurfacePackingMeta::Color {
+                                rt: ref mut pack_rt,
+                                ..
+                            } = csurf.packing
+                            {
+                                pack_rt.width = rect.width;
+                            }
+                            self.clear_exact_pending
+                                .insert(rt.address.get(), (rect.width, orig_h));
+                        }
+                        if let (Some(zsurf), Some(zeta)) =
+                            (pre_zeta_key.as_mut(), zeta_opt.as_mut())
+                        {
+                            zeta.width = rect.width;
+                            zsurf.key.width = rect.width;
+                            if let crate::resident_surfaces::ResidentSurfacePackingMeta::DepthStencil {
+                                zeta: ref mut pack_zeta,
+                                ..
+                            } = zsurf.packing
+                            {
+                                pack_zeta.width = rect.width;
+                            }
+                            self.clear_exact_pending
+                                .insert(zeta.address.get(), (rect.width, orig_h));
+                        }
+                        is_full_rect = true;
+                        target.width = rect.width;
+                    }
+                }
+            }
+        }
+
         let full_zeta_clear = is_full_rect
             && clear_depth.is_some()
-            && pre_zeta_key.as_ref().is_some_and(|surface| {
-                surface.key.zeta_guest_format == Some(0x0A) || clear_stencil.is_some()
-            });
+            && pre_zeta_key.is_some()
+            && (!pre_zeta_has_stencil || clear_stencil.is_some());
         // Bringing a buffer to memory that is cleared as a whole would be for nobody, and make early
         // copies bring it after each later write.
         let t_drop = self.perf.start_timer();
@@ -872,8 +996,7 @@ impl ImageStage {
                 packing,
                 ..
             } = surface;
-            let zeta = cmd
-                .zeta
+            let zeta = zeta_opt
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
             let zfmt = decode_supported_zeta_format(zeta.format)?;
             let host_depth_fmt = map_zeta_host_depth(zfmt)?;
@@ -1129,20 +1252,36 @@ impl ImageStage {
                     .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
             }
             let t_mw2 = self.perf.start_timer();
-            for (img_id, phys) in &newly_dirty_producers {
-                if let Err(err) = work_seqs
-                    .next()
-                    .and_then(|work_seq| self.mark_written(*img_id, phys, work_seq, bus))
-                {
-                    self.dirty_surfaces.cancel_pre_mark(pre_seq);
-                    self.cached_mirror_epoch = 0;
-                    return Err(err);
+            let mut stack_discards = [0_u64; 16];
+            let mut heap_discards: Vec<u64> = Vec::new();
+            let mut discard_len = 0usize;
+            for &old_id in &superseded_image_ids {
+                if color_id_opt != Some(old_id) && zeta_id_opt != Some(old_id) {
+                    if let Some(slot) = stack_discards.get_mut(discard_len) {
+                        *slot = old_id;
+                        discard_len += 1;
+                    } else {
+                        if heap_discards.is_empty() {
+                            heap_discards.extend_from_slice(&stack_discards);
+                        }
+                        heap_discards.push(old_id);
+                    }
                 }
             }
-            for old_id in &superseded_image_ids {
-                if color_id_opt != Some(*old_id) && zeta_id_opt != Some(*old_id) {
-                    let _ = bus.discard_gpu_image_producer(*old_id);
-                }
+            let discards: &[u64] = if heap_discards.is_empty() {
+                stack_discards.get(..discard_len).unwrap_or(&[])
+            } else {
+                heap_discards.as_slice()
+            };
+            if let Err(err) = self.mark_and_discard_written_batch(
+                &newly_dirty_producers,
+                discards,
+                &mut work_seqs,
+                bus,
+            ) {
+                self.dirty_surfaces.cancel_pre_mark(pre_seq);
+                self.cached_mirror_epoch = 0;
+                return Err(err);
             }
             Vk3dPerfAtomics::add_ns_opt(&CLEAR_DIAG_MARK_NS, t_mw2);
             CLEAR_DIAG_OPT_ASYNC.fetch_add(1, Ordering::Relaxed);

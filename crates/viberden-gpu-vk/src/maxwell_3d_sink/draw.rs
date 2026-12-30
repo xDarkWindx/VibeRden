@@ -982,6 +982,16 @@ impl ImageStage {
 
         let zeta_opt = if need_ds { cmd.zeta } else { None };
         let depth_fmt_opt = if need_ds { Some(depth_format) } else { None };
+        if !self.clear_exact_pending.is_empty() {
+            for rt in ctx.rts.iter().flatten() {
+                let actual_w = super::surface_io::rt_pixel_width_and_format(rt)
+                    .map_or(rt.width, |(pw, _)| pw);
+                self.verify_clear_exact_surface(rt.address.get(), actual_w, rt.height);
+            }
+            if let Some(zeta) = zeta_opt {
+                self.verify_clear_exact_surface(zeta.address.get(), zeta.width, zeta.height);
+            }
+        }
         let rt_zeta_memo_key = if !is_verify_mode
             && cur_gmmu_for_memo.is_some()
             && cur_mirror_for_memo != 0
@@ -4858,17 +4868,17 @@ impl ImageStage {
                     let pre_seq = self.next_pre_mark_seq();
                     self.dirty_surfaces
                         .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
-                    for (img_id, phys) in &newly_dirty_producers {
-                        if let Err(err) = work_seqs
-                            .next()
-                            .and_then(|work_seq| self.mark_written(*img_id, phys, work_seq, bus))
-                        {
-                            self.dirty_surfaces.cancel_pre_mark(pre_seq);
-                            self.cached_mirror_epoch = 0;
-                            self.scratch_rt_keys = rt_keys;
-                            recycled.fetched_ssbos = Some(fetched_ssbos);
-                            return Err(err);
-                        }
+                    if let Err(err) = self.mark_and_discard_written_batch(
+                        &newly_dirty_producers,
+                        &[],
+                        &mut work_seqs,
+                        bus,
+                    ) {
+                        self.dirty_surfaces.cancel_pre_mark(pre_seq);
+                        self.cached_mirror_epoch = 0;
+                        self.scratch_rt_keys = rt_keys;
+                        recycled.fetched_ssbos = Some(fetched_ssbos);
+                        return Err(err);
                     }
                     let (expected_surface_count, expected_dirty_count) =
                         self.apply_optimistic_surface_updates(added_snaps, &[], false);

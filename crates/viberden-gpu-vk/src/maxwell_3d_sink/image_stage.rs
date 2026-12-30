@@ -108,6 +108,10 @@ pub(super) struct ImageStage {
     pub(super) image_alias_on_gpu: bool,
     /// Resident color surface IDs created solely by clears and never drawn/blitted/compute-written.
     pub(super) clear_only_surface_ids: FxHashSet<u64>,
+    /// Self-verifying `clear_exact` pending check: `gpu_va -> (shrunk_width, height)`.
+    pub(super) clear_exact_pending: FxHashMap<u64, (u32, u32)>,
+    /// Addresses where a draw/clear/blit used a different size after `clear_exact`, disabling it.
+    pub(super) clear_exact_unsafe: FxHashSet<u64>,
     /// Bounded recent physical ranges filled via `vkCmdFillBuffer` (for bounce-back diagnostics).
     pub(super) ssbo_filled_ranges: Vec<(u64, u64)>,
     pub(super) synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
@@ -274,6 +278,23 @@ impl ImageStage {
         self.shared_next_image_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    #[inline]
+    pub(super) fn mark_clear_exact_unsafe(&mut self, gpu_va: u64) {
+        if self.clear_exact_unsafe.len() >= 4096 {
+            self.clear_exact_unsafe.clear();
+        }
+        self.clear_exact_unsafe.insert(gpu_va);
+    }
+
+    #[inline]
+    pub(super) fn verify_clear_exact_surface(&mut self, gpu_va: u64, width: u32, height: u32) {
+        if let Some((exp_w, exp_h)) = self.clear_exact_pending.remove(&gpu_va)
+            && (width != exp_w || height != exp_h)
+        {
+            self.mark_clear_exact_unsafe(gpu_va);
+        }
+    }
+
     /// Returns whether `vk_format`'s linear storage-image alias supports `STORAGE_IMAGE` on the
     /// live Vulkan device (`None` if the format wasn't pre-queried at session open).
     pub(super) fn lookup_color_supports_storage(
@@ -381,6 +402,7 @@ impl ImageStage {
     pub(super) fn on_worker_error(&mut self, msg: String) {
         self.last_vk_error = Some(msg);
         self.cached_bindless_heap = None;
+        self.clear_exact_pending.clear();
         self.last_rt_zeta = None;
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();
@@ -692,6 +714,7 @@ impl ImageStage {
         self.mirror = SurfaceMirror::default();
         self.partial_clean_watches.clear();
         self.cached_bindless_heap = None;
+        self.clear_exact_pending.clear();
         self.last_rt_zeta = None;
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();

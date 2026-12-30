@@ -505,6 +505,10 @@ impl ImageStage {
     ) -> Result<bool, GpuExecError> {
         let same_guest_format = src_vk_format == dst_vk_format;
         let is_verify_blit = self.config.residency_mode == GpuResidencyMode::Verify;
+        if !self.clear_exact_pending.is_empty() {
+            self.verify_clear_exact_surface(op.src.address.get(), op.src.width, op.src.height);
+            self.verify_clear_exact_surface(op.dst.address.get(), op.dst.width, op.dst.height);
+        }
         self.perf.rblit_image_path.fetch_add(1, Ordering::Relaxed);
         let dst_full_overwrite = dst_offsets[0].x == 0
             && dst_offsets[0].y == 0

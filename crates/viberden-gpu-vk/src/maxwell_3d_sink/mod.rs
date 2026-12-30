@@ -486,6 +486,8 @@ impl VkMaxwell3dSink {
             device_caps_synced: false,
             image_alias_on_gpu,
             clear_only_surface_ids: FxHashSet::default(),
+            clear_exact_pending: FxHashMap::default(),
+            clear_exact_unsafe: FxHashSet::default(),
             ssbo_filled_ranges: Vec::new(),
             synced_device_caps: Arc::new(Mutex::new(None)),
             synced_compute_limits: Arc::new(Mutex::new(None)),

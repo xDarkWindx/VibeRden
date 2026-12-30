@@ -146,6 +146,29 @@ impl ShaderDiskCache {
         shader
     }
 
+    /// Hands the SPIR-V of every shader of earlier runs to `show`, in the order of the file, until
+    /// it returns `false`. A record that does not read is left for [`Self::load`] to deal with.
+    pub(crate) fn each_module(&self, mut show: impl FnMut(&[u32]) -> bool) {
+        let mut places: Vec<Place> = {
+            let places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+            places.values().copied().flatten().collect()
+        };
+        places.sort_unstable_by_key(|place| place.at);
+        for place in places {
+            let shader = self.read(place).and_then(|body| {
+                let (len, rest) = body.split_first_chunk()?;
+                let bytecode = usize::try_from(u32::from_le_bytes(*len)).ok()?;
+                TranslateResult::from_saved(rest.get(bytecode..)?)
+            });
+            if let Some(shader) = shader
+                && validate_spirv_structure(&shader.spirv).is_ok()
+                && !show(&shader.spirv)
+            {
+                return;
+            }
+        }
+    }
+
     fn read(&self, place: Place) -> Option<Vec<u8>> {
         let mut bytes = vec![0; usize::try_from(place.len).ok()?];
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);

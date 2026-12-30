@@ -7513,6 +7513,8 @@ impl KeptShaders {
                     longest_us / 1000
                 );
             }
+            let (ahead, took_us) = viberden_gpu_vk::shaders_ahead_outcome();
+            let _ = write!(line, " shown_ahead={ahead}/{}ms", took_us / 1000);
         }
         if let Some(vram) = self
             .builds
@@ -7603,6 +7605,7 @@ impl CliMaxwellGpuBackend {
             resolution_scale,
             pipeline_cache_path: verified_cache_path,
             shader_builds: Arc::default(),
+            known_shaders: shader_cache.clone(),
             window_present,
             turing_gob_swap,
             gpu_profile: viberden_policy::read_env_gpu_profile(),

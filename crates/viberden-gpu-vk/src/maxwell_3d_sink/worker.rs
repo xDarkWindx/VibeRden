@@ -1571,6 +1571,9 @@ impl WorkerState {
             session_cfg.shader_builds = Arc::clone(&self.config.shader_builds);
             session_cfg.gpu_profile = self.config.gpu_profile.clone();
             let mut session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
+            if let Some(known) = self.config.known_shaders.as_ref() {
+                session.show_shaders_ahead(Arc::clone(known))?;
+            }
             session.set_perf_atomics(Arc::clone(&self.perf));
             session.set_shared_image_id(Arc::clone(&self.shared_next_image_id));
             if let Some(wp) = self.config.window_present.as_ref() {

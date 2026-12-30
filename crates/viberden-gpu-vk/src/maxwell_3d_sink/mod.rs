@@ -243,6 +243,9 @@ pub struct VkMaxwell3dSinkConfig {
     pub window_present: Option<VkMaxwell3dWindowPresentConfig>,
     /// Counts shader pipeline builds of every session this sink opens.
     pub shader_builds: Arc<ShaderBuildCounters>,
+    /// Shaders of earlier runs, which the driver is shown before a draw needs them. Part of the
+    /// configuration because a sink that presents to a window opens its device at once.
+    pub known_shaders: Option<Arc<ShaderDiskCache>>,
     /// Live per-process `DEVICE_LOCAL` VRAM usage published by the Vulkan worker.
     pub vram_usage: Arc<crate::VramUsageCounters>,
     /// What the data stage and the front tell each other about constants.
@@ -265,6 +268,7 @@ impl Default for VkMaxwell3dSinkConfig {
             residency_mode: GpuResidencyMode::Exact,
             window_present: None,
             shader_builds: Arc::default(),
+            known_shaders: None,
             vram_usage: Arc::default(),
             constants: Arc::default(),
             turing_gob_swap: false,

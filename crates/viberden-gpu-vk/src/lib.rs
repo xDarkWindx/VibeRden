@@ -31,6 +31,7 @@ pub(crate) mod resources;
 pub mod seams;
 pub mod shader_disk_cache;
 pub mod shaders;
+pub(crate) mod shaders_ahead;
 pub(crate) mod shared_list;
 pub(crate) mod spans;
 pub(crate) mod surface_bytes;
@@ -128,6 +129,7 @@ pub use shaders::{
     PRESENT_LANCZOS_FRAG_SPV, PRESENT_SCALEFORCE_FRAG_SPV, PRESENT_SMAA_FRAG_SPV,
     PresentShaderKind, QUAD_FRAG_SPV, QUAD_VERT_SPV, SPIRV_MAGIC, validate_spirv_words,
 };
+pub use shaders_ahead::shaders_ahead_outcome;
 pub use swapchain::PresentModeSelection;
 pub use window_presenter::{
     PresentedScreenshot, SwapchainPresentConfig, SwapchainPresentStats, VkSwapchainPresenter,

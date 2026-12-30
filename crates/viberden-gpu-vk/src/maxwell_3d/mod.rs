@@ -74,6 +74,7 @@ use crate::resident_surfaces::{
     FxHashMap, FxHashSet, ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfaceTable,
 };
 use crate::resources::{VkBufferEntry, dev_handles};
+use crate::shaders_ahead::ShadersAhead;
 use crate::upload_arena::{UboRingBuffer, UploadArena};
 use crate::window_presenter::WindowSwapchainCore;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
@@ -568,6 +569,8 @@ pub struct Maxwell3dVkSession {
     pending_ops: u32,
     last_submit_at: Option<std::time::Instant>,
     clock_hold: Option<crate::clock_hold::ClockHold>,
+    /// Uses the device, so it ends before that goes.
+    shaders_ahead: Option<ShadersAhead>,
     in_flight_batches: std::collections::VecDeque<InFlightBatch>,
     free_cbs: Vec<vk::CommandBuffer>,
     free_desc_pools: Vec<vk::DescriptorPool>,
@@ -841,6 +844,7 @@ impl Maxwell3dVkSession {
             pending_ops: 0,
             last_submit_at: None,
             clock_hold,
+            shaders_ahead: None,
             in_flight_batches: std::collections::VecDeque::new(),
             free_cbs: Vec::new(),
             free_desc_pools: Vec::new(),
@@ -1080,6 +1084,14 @@ impl Maxwell3dVkSession {
         self.pool.prefetch(req)
     }
 
+    /// Shows the driver the shaders of earlier runs on a thread of their own.
+    pub(crate) fn show_shaders_ahead(&mut self, known: Arc<crate::ShaderDiskCache>) -> Res<()> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let dev = Arc::clone(dev_handles(ctx)?.1);
+        self.shaders_ahead = ShadersAhead::start(dev, known);
+        Ok(())
+    }
+
     /// Returns the physical-device identity (`vendor_id`, `device_id`, `pipeline_cache_uuid`)
     /// used to validate persisted disk `VkPipelineCache` blobs.
     pub fn pipeline_cache_identity(&self) -> Res<PipelineCacheIdentity> {
@@ -1110,6 +1122,7 @@ impl Maxwell3dVkSession {
     }
 
     fn destroy_child_handles(&mut self) -> WaitOutcome {
+        self.shaders_ahead = None;
         let _ = self.flush_pending_batch();
         // Strictly join all background compile workers BEFORE touching any Vulkan handles.
         self.pool.shutdown_workers();

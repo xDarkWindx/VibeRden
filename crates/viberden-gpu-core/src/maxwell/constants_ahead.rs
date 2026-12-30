@@ -46,7 +46,14 @@ impl ConstBytes {
     /// The most bytes that need no allocation.
     pub const INLINE: usize = 64;
 
+    /// Empty zero-length inline value (zero allocation, used to replace owned buffers in place).
+    pub const EMPTY: Self = Self::Inline {
+        len: 0,
+        data: [0; Self::INLINE],
+    };
+
     /// A copy of `slice`.
+    #[inline]
     #[must_use]
     pub fn from_slice(slice: &[u8]) -> Self {
         if slice.len() <= Self::INLINE
@@ -61,18 +68,39 @@ impl ConstBytes {
         Self::Shared(Arc::from(slice))
     }
 
-    /// The bytes.
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
+    #[inline(always)]
+    fn as_slice_leaf(&self) -> &[u8] {
         match self {
             Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
             Self::Shared(arc) => arc.as_ref(),
-            Self::Found(arc) => arc.bytes.as_slice(),
+            Self::Found(arc) => Self::as_slice_nested(&arc.bytes),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn as_slice_nested(inner: &Self) -> &[u8] {
+        match inner {
+            Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
+            Self::Shared(arc) => arc.as_ref(),
+            Self::Found(arc) => Self::as_slice_nested(&arc.bytes),
+        }
+    }
+
+    /// The bytes.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Found(arc) => arc.bytes.as_slice_leaf(),
+            Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
+            Self::Shared(arc) => arc.as_ref(),
         }
     }
 }
 
 impl AsRef<[u8]> for ConstBytes {
+    #[inline]
     fn as_ref(&self) -> &[u8] {
         self.as_slice()
     }
@@ -81,6 +109,7 @@ impl AsRef<[u8]> for ConstBytes {
 impl std::ops::Deref for ConstBytes {
     type Target = [u8];
 
+    #[inline]
     fn deref(&self) -> &[u8] {
         self.as_slice()
     }
@@ -108,6 +137,7 @@ impl ConstantWindow {
     /// Bytes to read from a buffer that the guest bound with `size`, and bytes that the shader is
     /// given, which are zero past those. `is_zero_past_range` tells that the host gives zeros past
     /// the range of a descriptor by itself.
+    #[inline]
     #[must_use]
     pub fn lens(self, size: u32, is_zero_past_range: bool) -> (u32, u32) {
         if self.whole {

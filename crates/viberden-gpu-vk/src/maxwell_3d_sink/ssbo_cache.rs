@@ -312,32 +312,41 @@ struct NewWindowWatch {
 impl NewWindowWatch {
     fn begin(plan: &NewWindow, bus: &mut dyn GpuMemoryBus) -> Result<Self, GpuExecError> {
         let (base, len) = (GpuVAddr::new(plan.base), ByteLen::new(plan.len));
-        let writes_seen = WritesSeen::now(bus);
-        let write_epoch = bus
-            .region_write_epoch_for_gpu_range(base, len)
-            .or_else(|| bus.global_write_epoch());
-        let mapping = if plan.end.is_cap() {
-            effective_mapping_epochs(bus)
-        } else {
-            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
-        };
-        let armed = bus.armed_invalidation_epoch();
-        let _arm_site = SsboArmSiteGuard::enter(SSBO_ARM_SITE_NEW_WIN);
-        let stamps = match bus.arm_ro_gpu_range(base, len) {
-            Ok(stamps) => stamps,
-            Err(GpuExecError::UnmappedGpuVa { .. }) => None,
-            Err(err) => return Err(err),
-        };
-        let regions = stamps.as_deref().map_or(ArmedRegionEpochs::NONE, |st| {
-            ArmedRegionEpochs::capture(bus, st).read_since(writes_seen, bus)
-        });
-        Ok(Self {
-            write_epoch,
-            mapping,
-            armed,
-            stamps,
-            regions,
-        })
+        let mut forgot_once = false;
+        loop {
+            let writes_seen = WritesSeen::now(bus);
+            let write_epoch = bus
+                .region_write_epoch_for_gpu_range(base, len)
+                .or_else(|| bus.global_write_epoch());
+            let mapping = if plan.end.is_cap() {
+                effective_mapping_epochs(bus)
+            } else {
+                (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+            };
+            let armed = bus.armed_invalidation_epoch();
+            let _arm_site = SsboArmSiteGuard::enter(SSBO_ARM_SITE_NEW_WIN);
+            let stamps = match bus.arm_ro_gpu_range(base, len) {
+                Ok(stamps) => stamps,
+                Err(GpuExecError::UnmappedGpuVa { .. }) => None,
+                Err(err) => return Err(err),
+            };
+            if stamps.is_none() && !forgot_once {
+                forgot_once = true;
+                if bus.forget_leftovers(base, len)? {
+                    continue;
+                }
+            }
+            let regions = stamps.as_deref().map_or(ArmedRegionEpochs::NONE, |st| {
+                ArmedRegionEpochs::capture(bus, st).read_since(writes_seen, bus)
+            });
+            return Ok(Self {
+                write_epoch,
+                mapping,
+                armed,
+                stamps,
+                regions,
+            });
+        }
     }
 }
 

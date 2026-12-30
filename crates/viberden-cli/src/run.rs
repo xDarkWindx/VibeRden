@@ -10552,9 +10552,23 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         if check_forget_leftovers && is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
             forget_leftovers_on(self.inner.guards, h, phys_ranges)?;
         }
-        let land_surf = h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(phys_ranges);
+        let mut land_surf =
+            h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(phys_ranges);
         let land_ssbo =
             h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(phys_ranges);
+        // Before synchronously landing any dirty resident surface, catch `ImageStage` up to
+        // `prev_emitted_op`: a later queued draw/clear/hand-over on another part of the same
+        // surface may trim it into a forgettable leftover (avoiding a multi-MiB readback under
+        // `image_to_buffer=forget`) or bump `producer_gen` concurrently while `PackedSurface::new`
+        // packs bytes on CPU (causing `CheckProducerGen` to discard the landing and leave the
+        // surface dirty).
+        if land_surf && self.prev_emitted_op > self.images_op_progress.consumed_seq() {
+            self.wait_images_dropping_gate(self.prev_emitted_op)?;
+            if check_forget_leftovers && is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
+                forget_leftovers_on(self.inner.guards, h, phys_ranges)?;
+            }
+            land_surf = h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(phys_ranges);
+        }
         if land_ssbo {
             self.flush_image_batch()?;
             let had_gate = self.take_gate();

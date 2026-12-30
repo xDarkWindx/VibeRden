@@ -2,6 +2,8 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use ash::vk;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
@@ -1034,8 +1036,11 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
 fn create_shader_module(dev: &ash::Device, words: &[u32]) -> Res<vk::ShaderModule> {
     validate_spirv_words(words)?;
     let info = vk::ShaderModuleCreateInfo::default().code(words);
+    let since = Instant::now();
     // SAFETY: `dev` is live and `words` is a validated aligned SPIR-V 1.3 slice.
-    unsafe { dev.create_shader_module(&info, None) }.map_err(|e| vk_err("vkCreateShaderModule", e))
+    let made = unsafe { dev.create_shader_module(&info, None) };
+    note_driver_time(DriverWork::Module, since);
+    made.map_err(|e| vk_err("vkCreateShaderModule", e))
 }
 
 pub(crate) struct CompilePipelineInputs<'a> {
@@ -2019,12 +2024,14 @@ fn build_graphics_pipeline(
     if eval_mod.is_some() {
         gp = gp.tessellation_state(&tess_state);
     }
+    let since = Instant::now();
     // SAFETY: `dev` has `dynamicRendering` enabled, `vk_pipeline_cache` is internally synchronized
     // per Vulkan 1.3 spec, and all referenced slices/structs live across `vkCreateGraphicsPipelines`.
     let pipes = unsafe {
         dev.create_graphics_pipelines(vk_pipeline_cache, std::slice::from_ref(&gp), None)
-    }
-    .map_err(|(_, e)| vk_err("vkCreateGraphicsPipelines", e))?;
+    };
+    note_driver_time(DriverWork::GraphicsPipeline, since);
+    let pipes = pipes.map_err(|(_, e)| vk_err("vkCreateGraphicsPipelines", e))?;
     let pipe = pipes.first().copied().ok_or_else(|| {
         vk_err(
             "vkCreateGraphicsPipelines",
@@ -2032,6 +2039,34 @@ fn build_graphics_pipeline(
         )
     })?;
     Ok((pipe, came_from_cache(feedback)))
+}
+
+/// What the driver is asked for on the way to a pipeline.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DriverWork {
+    Module,
+    ComputePipeline,
+    GraphicsPipeline,
+}
+
+/// `[count, microseconds, longest]` for each [`DriverWork`].
+static DRIVER_TIMES: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+pub(crate) fn note_driver_time(work: DriverWork, since: Instant) {
+    let took = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if let Some([count, sum, longest]) = DRIVER_TIMES.get(work as usize) {
+        count.fetch_add(1, Ordering::Relaxed);
+        sum.fetch_add(took, Ordering::Relaxed);
+        longest.fetch_max(took, Ordering::Relaxed);
+    }
+}
+
+/// `[count, microseconds, longest]` for shader modules, compute and graphics pipelines.
+#[must_use]
+pub fn global_driver_times() -> [[u64; 3]; 3] {
+    DRIVER_TIMES
+        .each_ref()
+        .map(|work| work.each_ref().map(|n| n.load(Ordering::Relaxed)))
 }
 
 /// Whether the driver took a pipeline from the cache it was given. One that does not tell counts

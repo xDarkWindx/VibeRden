@@ -120,12 +120,12 @@ pub(crate) use perf::{SubmitCause, Vk3dPerfAtomics};
 use pipeline::create_vk_pipeline_cache;
 pub use pipeline::{
     AsyncPipelineCompileMode, Maxwell3dPipelineKey, Maxwell3dTessellationStages,
-    Maxwell3dVkPipeline, PipelineCompileRequest,
+    Maxwell3dVkPipeline, PipelineCompileRequest, global_driver_times,
 };
 pub(crate) use pipeline::{
-    CompilePipelineInputs, blend_state_uses_dual_source, came_from_cache,
+    CompilePipelineInputs, DriverWork, blend_state_uses_dual_source, came_from_cache,
     compile_maxwell_pipeline_unlocked, compute_pipeline_key_with_depth_policy,
-    compute_pipeline_key_with_depth_policy_and_digests, translate_config_for_rts,
+    compute_pipeline_key_with_depth_policy_and_digests, note_driver_time, translate_config_for_rts,
     with_pretranslated_draw_stages,
 };
 use pipeline_cache_saver::PipelineCacheSaver;

@@ -38,8 +38,8 @@ use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context::{ValidationReport, VkHeadlessConfig, VkHeadlessContext};
 use crate::maxwell_3d::{
-    GuestLevel, Maxwell3dDeviceLimits, MipChainSlice, came_from_cache,
-    validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps,
+    DriverWork, GuestLevel, Maxwell3dDeviceLimits, MipChainSlice, came_from_cache,
+    note_driver_time, validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps,
 };
 #[cfg(test)]
 use crate::maxwell_3d_sink::fetch_maxwell_sass_bundles;
@@ -3192,8 +3192,11 @@ pub(crate) fn create_compute_pipeline(
         }
     };
     let sm_info = vk::ShaderModuleCreateInfo::default().code(spirv);
+    let since = std::time::Instant::now();
     // SAFETY: `spirv` passed `validate_spirv_words` and `dev` is live.
-    let module = match unsafe { dev.create_shader_module(&sm_info, None) } {
+    let made = unsafe { dev.create_shader_module(&sm_info, None) };
+    note_driver_time(DriverWork::Module, since);
+    let module = match made {
         Ok(m) => m,
         Err(e) => {
             // SAFETY: Roll back `pipeline_layout` and descriptor set layouts on error.
@@ -3223,9 +3226,11 @@ pub(crate) fn create_compute_pipeline(
         .stage(stage)
         .layout(pipeline_layout)
         .push_next(&mut told);
+    let since = std::time::Instant::now();
     // SAFETY: `dev`, `module`, `pipeline_layout`, `told`, and `req_sg_info` (when chained) live
     // across the call.
     let create_res = unsafe { dev.create_compute_pipelines(pipeline_cache, &[cp_info], None) };
+    note_driver_time(DriverWork::ComputePipeline, since);
     // SAFETY: Shader module is no longer needed after `vkCreateComputePipelines` returns.
     unsafe { dev.destroy_shader_module(module, None) };
     match create_res {

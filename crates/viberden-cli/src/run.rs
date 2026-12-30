@@ -7501,6 +7501,18 @@ impl KeptShaders {
                 " pipelines_built={} pipelines_reused={}",
                 builds.built, builds.reused
             );
+            let names = ["modules", "compute_pipelines", "graphics_pipelines"];
+            for (name, [count, sum_us, longest_us]) in names
+                .into_iter()
+                .zip(viberden_gpu_vk::global_driver_times())
+            {
+                let _ = write!(
+                    line,
+                    " {name}={count}/{}ms/longest:{}ms",
+                    sum_us / 1000,
+                    longest_us / 1000
+                );
+            }
         }
         if let Some(vram) = self
             .builds

@@ -2075,8 +2075,13 @@ const fn pack_pipe_misc(
     topology: Maxwell3dTopology,
     emulated_d24: bool,
     depth_format: Option<MaxwellDepthFormat>,
-) -> u32 {
-    let topo_code: u32 = match topology {
+    norm_depth: DepthState,
+    stencil_enable: bool,
+    rasterizer_state: &RasterizerState,
+    eff_poly: PolygonMode,
+    has_alpha_test: bool,
+) -> u64 {
+    let topo_code: u64 = match topology {
         Maxwell3dTopology::PointList => 0,
         Maxwell3dTopology::LineList => 1,
         Maxwell3dTopology::LineStrip => 2,
@@ -2087,24 +2092,46 @@ const fn pack_pipe_misc(
         Maxwell3dTopology::MeshGroups { task: false } => 7,
         Maxwell3dTopology::MeshGroups { task: true } => 8,
     };
-    let depth_code: u32 = match depth_format {
+    let depth_code: u64 = match depth_format {
         None => 0,
         Some(MaxwellDepthFormat::D32SfloatS8Uint) => 1,
         Some(MaxwellDepthFormat::D24UnormS8Uint) => 2,
     };
-    ((fmt_len as u32) & 0xFF)
+    let depth_cmp: u64 = norm_depth.compare_op as u64;
+    let cull: u64 = rasterizer_state.cull_mode as u64;
+    let front: u64 = rasterizer_state.front_face as u64;
+    let poly: u64 = eff_poly as u64;
+    let dbias: u64 = rasterizer_state.depth_bias_mode as u64;
+    let prestart: u64 = rasterizer_state.primitive_restart_mode as u64;
+    let flags: u64 = (emulated_d24 as u64)
+        | ((norm_depth.test_enable as u64) << 1)
+        | ((norm_depth.write_enable as u64) << 2)
+        | ((norm_depth.bounds_test_enable as u64) << 3)
+        | ((stencil_enable as u64) << 4)
+        | ((has_alpha_test as u64) << 5)
+        | ((rasterizer_state.depth_clamp_enable as u64) << 6)
+        | ((rasterizer_state.rasterizer_discard_enable as u64) << 7)
+        | ((rasterizer_state.y_negate as u64) << 8)
+        | ((rasterizer_state.alpha_to_coverage as u64) << 9);
+    ((fmt_len as u64) & 0xFF)
         | (topo_code << 8)
-        | (if emulated_d24 { 1_u32 << 16 } else { 0 })
-        | (depth_code << 24)
+        | (depth_code << 12)
+        | (depth_cmp << 16)
+        | (cull << 20)
+        | (front << 22)
+        | (poly << 24)
+        | (dbias << 26)
+        | (prestart << 27)
+        | (flags << 32)
 }
 
 #[inline(always)]
-const fn pipe_fast_slot_idx(preamble_id: u64, formats_packed: u64, misc_packed: u32) -> usize {
+const fn pipe_fast_slot_idx(preamble_id: u64, formats_packed: u64, misc_packed: u64) -> usize {
     let h = preamble_id
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ formats_packed.wrapping_mul(0x517C_C1B7_2722_0A95)
-        ^ (misc_packed as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    ((h >> 57) as usize) & super::LOCAL_PIPE_FAST_MASK
+        ^ misc_packed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h >> 54) as usize) & super::LOCAL_PIPE_FAST_MASK
 }
 
 impl Maxwell3dVkSession {
@@ -2236,7 +2263,17 @@ impl Maxwell3dVkSession {
             preamble_id != 0 && tessellation.is_none() && gs_bytecode.is_none() && xfb.is_none();
         let (fast_formats_packed, fast_misc_packed, fast_idx) = if fast_eligible {
             let fp = pack_target_formats(target_formats);
-            let mp = pack_pipe_misc(fmt_len, topology, emulated_d24, depth_format);
+            let mp = pack_pipe_misc(
+                fmt_len,
+                topology,
+                emulated_d24,
+                depth_format,
+                norm_depth,
+                norm_stencil.enable,
+                rasterizer_state,
+                eff_poly,
+                eff_alpha.is_some(),
+            );
             let idx = pipe_fast_slot_idx(preamble_id, fp, mp);
             if self.pool.pipelines_evicted() == self.local_pipe_evicted_seen {
                 let slot = self.local_pipe_fast[idx];

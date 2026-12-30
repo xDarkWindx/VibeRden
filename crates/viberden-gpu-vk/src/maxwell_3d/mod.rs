@@ -415,7 +415,7 @@ const fn finished_err() -> E {
     vk_err("maxwell_session_finished", vk::Result::ERROR_DEVICE_LOST)
 }
 
-const LOCAL_PIPE_FAST_SLOTS: usize = 128;
+const LOCAL_PIPE_FAST_SLOTS: usize = 1024;
 const LOCAL_PIPE_FAST_MASK: usize = LOCAL_PIPE_FAST_SLOTS - 1;
 const SAMPLER_L1_SLOTS: usize = 8;
 
@@ -423,7 +423,7 @@ const SAMPLER_L1_SLOTS: usize = 8;
 struct LocalPipeFastSlot {
     preamble_id: u64,
     formats_packed: u64,
-    misc_packed: u32,
+    misc_packed: u64,
     slab_idx: u32,
 }
 
@@ -601,7 +601,7 @@ pub struct Maxwell3dVkSession {
     /// with precomputed digests (cleared before `pool.destroy_cached_pipelines` and on eviction).
     local_pipeline_slab: Vec<LocalPipelineCacheEntry>,
     local_pipeline_cache: FxHashMap<u64, Vec<usize>>,
-    local_pipe_fast: [LocalPipeFastSlot; LOCAL_PIPE_FAST_SLOTS],
+    local_pipe_fast: Box<[LocalPipeFastSlot; LOCAL_PIPE_FAST_SLOTS]>,
     last_local_pipelines: [usize; 8],
     local_pipe_count: usize,
     local_pipe_hits: u64,
@@ -861,7 +861,7 @@ impl Maxwell3dVkSession {
             shader_builds: Arc::clone(&config.shader_builds),
             local_pipeline_slab: Vec::new(),
             local_pipeline_cache: FxHashMap::default(),
-            local_pipe_fast: [LocalPipeFastSlot::EMPTY; LOCAL_PIPE_FAST_SLOTS],
+            local_pipe_fast: Box::new([LocalPipeFastSlot::EMPTY; LOCAL_PIPE_FAST_SLOTS]),
             last_local_pipelines: [usize::MAX; 8],
             local_pipe_count: 0,
             local_pipe_hits: 0,

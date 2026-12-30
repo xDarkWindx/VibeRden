@@ -4,6 +4,7 @@
 //! clears, draws, and RT-as-texture reads, keyed by canonical physical backing ranges so aliased
 //! GPU VAs and sRGB/UNORM format views share the same backing `VkImage`.
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -1777,6 +1778,9 @@ impl ResidentSurfaceEntry {
     }
 }
 
+const SURFACE_ID_CACHE_SLOTS: usize = 512;
+const SURFACE_ID_CACHE_MASK: usize = SURFACE_ID_CACHE_SLOTS - 1;
+
 /// LRU-bounded table of resident Color RT and Depth/Stencil ZETA surfaces backed by a
 /// generational [`SlotMap`] for O(1) handle-indexed hot-path access (`docs/architecture.md` §4.3).
 pub(crate) struct ResidentSurfaceTable {
@@ -1785,9 +1789,11 @@ pub(crate) struct ResidentSurfaceTable {
     pub(crate) held: HeldSurfaces,
     key_to_handle: FxHashMap<ResidentSurfaceKey, ImageHandle>,
     by_image: FxHashMap<u64, ImageHandle>,
-    /// 64-entry direct-mapped cache `(image_id, handle)` fronting `by_image` for O(1) lookups in
+    /// 512-entry direct-mapped cache `(image_id, handle)` fronting `by_image` for O(1) lookups in
     /// `find_with_id` when `ImageStage` passes optimistic `image_id` without a `SlotMap` handle.
-    id_cache: [Option<(u64, ImageHandle)>; 64],
+    /// Self-populates on `by_image` hit so long-lived targets are never permanently evicted by
+    /// monotonically increasing transient `image_id`s.
+    id_cache: Box<[Cell<Option<(u64, ImageHandle)>>; SURFACE_ID_CACHE_SLOTS]>,
     on_memory: ByAddress<ImageHandle>,
     /// Those that hold bytes guest memory lacks.
     drawn: ByAddress<ImageHandle>,
@@ -1839,7 +1845,7 @@ impl ResidentSurfaceTable {
             held: HeldSurfaces::default(),
             key_to_handle: FxHashMap::default(),
             by_image: FxHashMap::default(),
-            id_cache: [None; 64],
+            id_cache: Box::new(std::array::from_fn(|_| Cell::new(None))),
             on_memory: ByAddress::default(),
             drawn: ByAddress::default(),
             drawn_non_leftovers: ByAddress::default(),
@@ -2116,7 +2122,8 @@ impl ResidentSurfaceTable {
             {
                 return Some(h);
             }
-            if let Some((cached_id, h)) = self.id_cache[(id as usize) & 63]
+            let cache_slot = &self.id_cache[(id as usize) & SURFACE_ID_CACHE_MASK];
+            if let Some((cached_id, h)) = cache_slot.get()
                 && cached_id == id
                 && self
                     .slots
@@ -2131,6 +2138,7 @@ impl ResidentSurfaceTable {
                     .get(h)
                     .is_ok_and(|e| !e.is_partial() && e.image_id == id)
             {
+                cache_slot.set(Some((id, h)));
                 return Some(h);
             }
         }
@@ -2298,9 +2306,9 @@ impl ResidentSurfaceTable {
             self.key_to_handle.remove(&entry.key);
         }
         self.by_image.remove(&entry.image_id);
-        let cache_slot = &mut self.id_cache[(entry.image_id as usize) & 63];
-        if cache_slot.is_some_and(|(cid, _)| cid == entry.image_id) {
-            *cache_slot = None;
+        let cache_slot = &self.id_cache[(entry.image_id as usize) & SURFACE_ID_CACHE_MASK];
+        if cache_slot.get().is_some_and(|(cid, _)| cid == entry.image_id) {
+            cache_slot.set(None);
         }
         self.on_memory.remove(handle, &rows);
         if entry.content.dirty_on_gpu {
@@ -2588,7 +2596,7 @@ impl ResidentSurfaceTable {
         }
         self.total_bytes = self.total_bytes.saturating_add(footprint);
         self.by_image.insert(image_id, handle);
-        self.id_cache[(image_id as usize) & 63] = Some((image_id, handle));
+        self.id_cache[(image_id as usize) & SURFACE_ID_CACHE_MASK].set(Some((image_id, handle)));
         let rows = key.rows();
         self.on_memory.add(handle, &rows);
         if is_drawn {
@@ -2631,7 +2639,9 @@ impl ResidentSurfaceTable {
     pub(crate) fn destroy(&mut self, dev: &ash::Device) {
         let had_entries = !self.by_image.is_empty();
         let handles: Vec<ImageHandle> = self.by_image.drain().map(|(_, h)| h).collect();
-        self.id_cache = [None; 64];
+        for slot in self.id_cache.iter() {
+            slot.set(None);
+        }
         for h in handles {
             if let Ok(entry) = self.slots.remove(h) {
                 entry.destroy(dev);

@@ -818,6 +818,8 @@ impl ShaderBytecodeCache {
         let Some(region_write_epoch) = bus.region_write_epoch_for_gpu_range(gpu_va, len) else {
             return;
         };
+        let _arm_site =
+            super::ssbo_cache::SsboArmSiteGuard::enter(super::ssbo_cache::ARM_RO_SITE_SHADER);
         let page_stamps: Arc<[(PageIndex, ContentEpoch)]> = bus
             .arm_ro_gpu_range(gpu_va, len)
             .ok()
@@ -1067,6 +1069,9 @@ impl ShaderBytecodeCache {
                     break;
                 };
                 if require_armed {
+                    let _arm_site = super::ssbo_cache::SsboArmSiteGuard::enter(
+                        super::ssbo_cache::ARM_RO_SITE_SHADER,
+                    );
                     let armed_ok = bus
                         .arm_ro_gpu_range(va, len)
                         .ok()

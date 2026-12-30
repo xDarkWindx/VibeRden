@@ -334,14 +334,14 @@ fn narrow_whole_page_reports_on_guards(
     }
 }
 
-static ARM_RO_SITE_CALLS: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
-static ARM_RO_SITE_PAGES: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static ARM_RO_SITE_CALLS: [std::sync::atomic::AtomicU64; 13] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static ARM_RO_SITE_PAGES: [std::sync::atomic::AtomicU64; 13] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 13];
 
 #[inline]
 fn record_arm_ro_site(pages: u64) {
-    let idx = usize::from(viberden_gpu_vk::current_ssbo_arm_site()).min(5);
+    let idx = usize::from(viberden_gpu_vk::current_ssbo_arm_site()).min(12);
     if let Some(c) = ARM_RO_SITE_CALLS.get(idx) {
         c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -350,8 +350,8 @@ fn record_arm_ro_site(pages: u64) {
     }
 }
 
-fn snapshot_arm_ro_sites() -> [(u64, u64); 6] {
-    let mut out = [(0_u64, 0_u64); 6];
+fn snapshot_arm_ro_sites() -> [(u64, u64); 13] {
+    let mut out = [(0_u64, 0_u64); 13];
     for (idx, slot) in out.iter_mut().enumerate() {
         let c = ARM_RO_SITE_CALLS
             .get(idx)
@@ -27115,12 +27115,16 @@ fn finish_run_session_artifacts(
             .saturating_add(vk_perf.first_pa_draw_fd200);
         if read8_total != 0 {
             writer.write_config_line(&format!(
-                "[Stop] compute_read8_diag: same={} diff={} ssbo_rb_early=(ready={} inflight={} absent={}) pa_4096x113={:#x} pa_draw_fd200={:#x}",
+                "[Stop] compute_read8_diag: same={} diff={} ssbo_rb_early=(ready={} inflight={} absent={}(nosh:{} noask:{} unsub:{} span:{})) pa_4096x113={:#x} pa_draw_fd200={:#x}",
                 vk_perf.compute_ptr8_same,
                 vk_perf.compute_ptr8_diff,
                 vk_perf.ssbo_rb_early_ready,
                 vk_perf.ssbo_rb_early_inflight,
                 vk_perf.ssbo_rb_early_absent,
+                vk_perf.ssbo_rb_early_absent_no_shadow,
+                vk_perf.ssbo_rb_early_absent_not_asked,
+                vk_perf.ssbo_rb_early_absent_unsubmitted,
+                vk_perf.ssbo_rb_early_absent_span_miss,
                 vk_perf.first_pa_4096x113,
                 vk_perf.first_pa_draw_fd200,
             ))?;
@@ -27199,7 +27203,7 @@ fn finish_run_session_artifacts(
         if sp[0] > 0 || sp[1] > 0 || sp[2] > 0 || sp[3] > 0 || sp[5] > 0 || sp[6] > 0 || sp[10] > 0
         {
             writer.write_config_line(&format!(
-                "[Stop] ssbo_probe_diag: fast_ro={} fast_stamp={} dirty_fast={} dirty_ref={}/{:.1}ms ro_clean={}(hot:{} gmmu:{} oth:{}) hot_why=(surf:{} sub:{} inl:{} ni:{}) patch={}/{:.1}ms hot_ms={:.1} host_upg={} miss={} ev=(lru:{} inv:{} join:{}) no_stamps={}",
+                "[Stop] ssbo_probe_diag: fast_ro={} fast_stamp={} dirty_fast={} dirty_ref={}/{:.1}ms ro_clean={}(hot:{} gmmu:{} oth:{}) hot_why=(surf:{} sub:{}(new:{} same:{} unchk:{}) inl:{} ni:{}) patch={}/{:.1}ms hot_ms={:.1} host_upg={} miss={} ev=(lru:{} inv:{} join:{}) no_stamps={}",
                 sp[0],
                 sp[1],
                 sp[2],
@@ -27211,6 +27215,9 @@ fn finish_run_session_artifacts(
                 sp[18],
                 sp[19],
                 sp[20],
+                sp[23],
+                sp[24],
+                sp[25],
                 sp[21],
                 sp[22],
                 sp[6],
@@ -27295,8 +27302,9 @@ fn finish_run_session_artifacts(
             }
             let arm_sites = snapshot_arm_ro_sites();
             if arm_sites.iter().any(|&(c, _)| c > 0) {
-                const NAMES: [&str; 6] = [
+                const NAMES: [&str; 13] = [
                     "other", "ssbo_new", "ssbo_dref", "ssbo_inc", "ssbo_bulk", "ssbo_cool",
+                    "geom", "tex", "cbuf", "heap", "draw", "shader", "desc",
                 ];
                 let mut aparts: Vec<String> = Vec::new();
                 for (name, &(calls, pages)) in NAMES.iter().zip(arm_sites.iter()) {

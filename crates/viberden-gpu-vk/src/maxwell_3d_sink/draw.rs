@@ -569,6 +569,8 @@ fn try_rearm_desc_pages(
         Vec::with_capacity(tex_page_stamps.len().saturating_add(desc_pages.len()));
     fresh_stamps.extend_from_slice(tex_page_stamps);
     for page_va in desc_pages {
+        let _arm_site =
+            super::ssbo_cache::SsboArmSiteGuard::enter(super::ssbo_cache::ARM_RO_SITE_DRAW);
         match bus.arm_ro_gpu_range(GpuVAddr::new(page_va), ByteLen::new(0x1000)) {
             Ok(Some(stamps)) if !stamps.is_empty() => {
                 let page_ep = stamps
@@ -3180,6 +3182,9 @@ impl ImageStage {
                             cmd.tic_pool.address,
                             ByteLen::new(tic_bytes),
                         );
+                        let _arm_site = super::ssbo_cache::SsboArmSiteGuard::enter(
+                            super::ssbo_cache::ARM_RO_SITE_DRAW,
+                        );
                         let stamps: Arc<[(PageIndex, ContentEpoch)]> = bus
                             .arm_ro_gpu_range(cmd.tic_pool.address, ByteLen::new(tic_bytes))
                             .ok()
@@ -3193,6 +3198,9 @@ impl ImageStage {
                         let ep = bus.region_write_epoch_for_gpu_range(
                             cmd.tsc_pool.address,
                             ByteLen::new(tsc_bytes),
+                        );
+                        let _arm_site = super::ssbo_cache::SsboArmSiteGuard::enter(
+                            super::ssbo_cache::ARM_RO_SITE_DRAW,
                         );
                         let stamps: Arc<[(PageIndex, ContentEpoch)]> = bus
                             .arm_ro_gpu_range(cmd.tsc_pool.address, ByteLen::new(tsc_bytes))

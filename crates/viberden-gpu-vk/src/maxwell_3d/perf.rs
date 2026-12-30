@@ -199,6 +199,10 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) ssbo_rb_early_ready: AtomicU64,
     pub(crate) ssbo_rb_early_inflight: AtomicU64,
     pub(crate) ssbo_rb_early_absent: AtomicU64,
+    pub(crate) ssbo_rb_early_absent_no_shadow: AtomicU64,
+    pub(crate) ssbo_rb_early_absent_not_asked: AtomicU64,
+    pub(crate) ssbo_rb_early_absent_unsubmitted: AtomicU64,
+    pub(crate) ssbo_rb_early_absent_span_miss: AtomicU64,
     pub(crate) compute_ptr8_same: AtomicU64,
     pub(crate) compute_ptr8_diff: AtomicU64,
     pub(crate) first_pa_4096x113: AtomicU64,
@@ -543,6 +547,18 @@ impl Vk3dPerfAtomics {
             ssbo_rb_early_ready: self.ssbo_rb_early_ready.load(Ordering::Relaxed),
             ssbo_rb_early_inflight: self.ssbo_rb_early_inflight.load(Ordering::Relaxed),
             ssbo_rb_early_absent: self.ssbo_rb_early_absent.load(Ordering::Relaxed),
+            ssbo_rb_early_absent_no_shadow: self
+                .ssbo_rb_early_absent_no_shadow
+                .load(Ordering::Relaxed),
+            ssbo_rb_early_absent_not_asked: self
+                .ssbo_rb_early_absent_not_asked
+                .load(Ordering::Relaxed),
+            ssbo_rb_early_absent_unsubmitted: self
+                .ssbo_rb_early_absent_unsubmitted
+                .load(Ordering::Relaxed),
+            ssbo_rb_early_absent_span_miss: self
+                .ssbo_rb_early_absent_span_miss
+                .load(Ordering::Relaxed),
             compute_ptr8_same: self.compute_ptr8_same.load(Ordering::Relaxed),
             compute_ptr8_diff: self.compute_ptr8_diff.load(Ordering::Relaxed),
             first_pa_4096x113: self.first_pa_4096x113.load(Ordering::Relaxed),
@@ -745,6 +761,10 @@ pub struct Vk3dPerfSnapshot {
     pub ssbo_rb_early_ready: u64,
     pub ssbo_rb_early_inflight: u64,
     pub ssbo_rb_early_absent: u64,
+    pub ssbo_rb_early_absent_no_shadow: u64,
+    pub ssbo_rb_early_absent_not_asked: u64,
+    pub ssbo_rb_early_absent_unsubmitted: u64,
+    pub ssbo_rb_early_absent_span_miss: u64,
     pub compute_ptr8_same: u64,
     pub compute_ptr8_diff: u64,
     pub first_pa_4096x113: u64,

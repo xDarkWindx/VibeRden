@@ -865,6 +865,11 @@ impl DirtySsboIndex {
         self.frame_seq.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    pub(super) fn observed_submits_per_frame(&self) -> u64 {
+        self.observed_submits_per_frame.load(Ordering::Relaxed)
+    }
+
     fn initial_lease_submits(&self) -> u64 {
         self.observed_submits_per_frame
             .load(Ordering::Relaxed)
@@ -875,7 +880,7 @@ impl DirtySsboIndex {
     fn max_lease_submits(&self) -> u64 {
         self.observed_submits_per_frame
             .load(Ordering::Relaxed)
-            .saturating_mul(128)
+            .saturating_mul(512)
             .max(READ_HISTORY_MAX_LEASE_SUBMITS)
     }
 

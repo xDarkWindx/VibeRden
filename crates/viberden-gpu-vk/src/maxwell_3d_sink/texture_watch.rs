@@ -28,6 +28,8 @@ pub(super) fn watch_before_read(
         None
     };
     let mut stamps = Vec::new();
+    let _arm_site =
+        super::ssbo_cache::SsboArmSiteGuard::enter(super::ssbo_cache::ARM_RO_SITE_TEX);
     for &(address, len) in pieces {
         if let Ok(Some(pages)) = bus.arm_ro_gpu_range(address, len) {
             stamps.extend(pages);
@@ -86,6 +88,8 @@ impl TextureWatch {
         let writes_seen = WritesSeen::now(bus);
         let write_epoch = write_epoch(address, len, bus);
         let (gmmu_epoch, host_epoch) = effective_mapping_epochs(bus);
+        let _arm_site =
+            super::ssbo_cache::SsboArmSiteGuard::enter(super::ssbo_cache::ARM_RO_SITE_TEX);
         let stamps = match bus.arm_ro_gpu_range(address, len) {
             Err(GpuExecError::UnmappedGpuVa { .. }) if is_sparse => {
                 return Self::of_parts(address, footprint, writes_seen, bus);
@@ -114,6 +118,8 @@ impl TextureWatch {
             return Ok(None);
         };
         let mut stamps = Vec::new();
+        let _arm_site =
+            super::ssbo_cache::SsboArmSiteGuard::enter(super::ssbo_cache::ARM_RO_SITE_TEX);
         let follows = |a: &MappedPart, b: &MappedPart| a.va.saturating_add(a.len) == b.va;
         for together in parts.chunk_by(follows) {
             let start = together.first().map_or(0, |part| part.va);

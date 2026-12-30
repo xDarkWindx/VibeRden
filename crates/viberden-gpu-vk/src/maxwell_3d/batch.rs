@@ -625,6 +625,11 @@ impl Maxwell3dVkSession {
         self.pending_ops
     }
 
+    /// Returns `true` when the open command buffer is currently inside an active Vulkan render pass.
+    pub(crate) const fn has_active_render_pass(&self) -> bool {
+        self.active_render_pass.is_some()
+    }
+
     /// Returns `true` when at least one dirty history-predicted SSBO has not yet had its current
     /// `write_gen` submitted with an eager DMA readback copy (regardless of whether `pending_cb`
     /// is currently open).

@@ -1552,6 +1552,47 @@ impl Maxwell3dVkSession {
         self.perf
             .ssbo_rb_early_absent
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut no_shadow = false;
+            let mut not_asked = false;
+            let mut unsubmitted = false;
+            let mut span_miss = false;
+            for &(cid, _, start, end, _) in &jobs {
+                let Some(buf) = self.resident_ssbos.buffers.get(&cid) else {
+                    continue;
+                };
+                if buf.shadow.is_none() {
+                    no_shadow = true;
+                } else if buf.early_part.is_empty() {
+                    not_asked = true;
+                } else if let Some(early) = self.resident_ssbos.eager_readbacks.get(&cid) {
+                    if !early.is_current(buf) {
+                        unsubmitted = true;
+                    } else if early.place_of(start, end).is_none() {
+                        span_miss = true;
+                    }
+                } else {
+                    unsubmitted = true;
+                }
+            }
+            if no_shadow {
+                self.perf
+                    .ssbo_rb_early_absent_no_shadow
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if not_asked {
+                self.perf
+                    .ssbo_rb_early_absent_not_asked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if unsubmitted {
+                self.perf
+                    .ssbo_rb_early_absent_unsubmitted
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if span_miss {
+                self.perf
+                    .ssbo_rb_early_absent_span_miss
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         // An early copy that a later write made worthless is not waited for.
         for &(cid, ..) in &jobs {
             let ssbos = &mut self.resident_ssbos;

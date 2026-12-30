@@ -1364,8 +1364,8 @@ fn subtract_overlay_spans_from_runs(
 }
 
 #[inline]
-const fn should_submit_eager_end(pending_ops: u32) -> bool {
-    pending_ops >= EAGER_END_SUBMIT_MIN_OPS
+const fn should_submit_eager_end(pending_ops: u32, in_render_pass: bool) -> bool {
+    !in_render_pass || pending_ops >= EAGER_END_SUBMIT_MIN_OPS
 }
 
 impl WorkerState {
@@ -3998,7 +3998,10 @@ impl WorkerState {
             }
             WorkerMsg::EndSubmitEagerLand => {
                 if let Some(session) = self.session.as_mut()
-                    && should_submit_eager_end(session.pending_ops())
+                    && should_submit_eager_end(
+                        session.pending_ops(),
+                        session.has_active_render_pass(),
+                    )
                 {
                     if let Err(err) = session
                         .submit_if_eager_ssbo_pending(crate::maxwell_3d::SubmitCause::EagerEnd)
@@ -4344,11 +4347,17 @@ mod eager_end_tests {
 
     #[test]
     fn eager_end_coalesces_small_batches_and_flushes_at_threshold() {
-        assert!(!should_submit_eager_end(0));
-        assert!(!should_submit_eager_end(1));
-        assert!(!should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS - 1));
-        assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS));
-        assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS + 100));
+        // Outside an active render pass, submit eager readbacks immediately at submit end so
+        // small compute-only submits do not stall the guest CPU on synchronous readbacks.
+        assert!(should_submit_eager_end(0, false));
+        assert!(should_submit_eager_end(1, false));
+        assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS - 1, false));
+        // Inside an active render pass, avoid mid-pass splits until the op threshold is reached.
+        assert!(!should_submit_eager_end(0, true));
+        assert!(!should_submit_eager_end(1, true));
+        assert!(!should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS - 1, true));
+        assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS, true));
+        assert!(should_submit_eager_end(EAGER_END_SUBMIT_MIN_OPS + 100, true));
     }
 
     #[test]

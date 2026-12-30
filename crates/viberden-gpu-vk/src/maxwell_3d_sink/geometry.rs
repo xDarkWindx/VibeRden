@@ -872,6 +872,10 @@ impl GeomBufferCache {
                                                 );
                                                 let span_len =
                                                     ByteLen::new(e.saturating_sub(s) as u64);
+                                                let _arm_site =
+                                                    super::ssbo_cache::SsboArmSiteGuard::enter(
+                                                        super::ssbo_cache::ARM_RO_SITE_GEOM,
+                                                    );
                                                 if let Ok(Some(st)) =
                                                     bus.arm_ro_gpu_range(span_va, span_len)
                                                 {
@@ -1060,6 +1064,9 @@ impl GeomBufferCache {
                                 }
                                 if !patched {
                                     let pre_arm_armed = bus.armed_invalidation_epoch();
+                                    let _arm_site = super::ssbo_cache::SsboArmSiteGuard::enter(
+                                        super::ssbo_cache::ARM_RO_SITE_GEOM,
+                                    );
                                     let new_stamps = bus
                                         .arm_ro_gpu_range(base, full_len_bl)
                                         .ok()
@@ -1428,6 +1435,8 @@ impl GeomBufferCache {
         let _ = self.remove_entry(gpu_va);
         let writes_seen = WritesSeen::now(bus);
         let pre_arm_armed = bus.armed_invalidation_epoch();
+        let _arm_site =
+            super::ssbo_cache::SsboArmSiteGuard::enter(super::ssbo_cache::ARM_RO_SITE_GEOM);
         let page_stamps = bus
             .arm_ro_gpu_range(GpuVAddr::new(gpu_va), ByteLen::new(promote_len))
             .ok()

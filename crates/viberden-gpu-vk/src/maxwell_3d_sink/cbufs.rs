@@ -1894,6 +1894,9 @@ impl CbufReadCache {
                     let pre_arm_reg_armed = entry
                         .phys_region_idx
                         .and_then(|r| bus.physical_region_armed_invalidation_epoch(r));
+                    let _arm_site = super::ssbo_cache::SsboArmSiteGuard::enter(
+                        super::ssbo_cache::ARM_RO_SITE_CBUF,
+                    );
                     match bus.arm_ro_gpu_range(address, ByteLen::new(arm_len as u64)) {
                         Ok(Some(stamps)) if !stamps.is_empty() => {
                             self.diag.arm_ok = self.diag.arm_ok.saturating_add(1);

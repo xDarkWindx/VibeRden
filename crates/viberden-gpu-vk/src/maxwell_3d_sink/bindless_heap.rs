@@ -513,6 +513,8 @@ impl PoolWatch {
         let writes_seen = WritesSeen::now(bus);
         let armed = bus.armed_invalidation_epoch();
         let len = ByteLen::new(held.len() as u64);
+        let _arm_site =
+            super::ssbo_cache::SsboArmSiteGuard::enter(super::ssbo_cache::ARM_RO_SITE_HEAP);
         let stamps = match bus.arm_ro_gpu_range(pool.address, len) {
             Ok(Some(stamps)) if !stamps.is_empty() => stamps,
             _ => {

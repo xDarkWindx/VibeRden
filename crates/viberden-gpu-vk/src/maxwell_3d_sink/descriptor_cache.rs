@@ -369,6 +369,8 @@ impl DescriptorPoolCache {
         }
         let writes_seen = WritesSeen::now(bus);
         let armed_ep = bus.armed_invalidation_epoch();
+        let _arm_site =
+            super::ssbo_cache::SsboArmSiteGuard::enter(super::ssbo_cache::ARM_RO_SITE_DESC);
         let stamps = bus
             .arm_ro_gpu_range(GpuVAddr::new(page_va), ByteLen::new(4096))
             .ok()??;

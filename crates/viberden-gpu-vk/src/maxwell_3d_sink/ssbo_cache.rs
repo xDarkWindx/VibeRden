@@ -71,20 +71,33 @@ static SSBO_SELF_MARK_FAIL_PART: AtomicU64 = AtomicU64::new(0);
 static SSBO_SELF_MARK_FAIL_PRE: AtomicU64 = AtomicU64::new(0);
 static SSBO_DREF_WHY_LO: AtomicU64 = AtomicU64::new(0);
 static SSBO_DREF_PARTIAL_N: AtomicU64 = AtomicU64::new(0);
-static CURRENT_SSBO_ARM_SITE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static SSBO_HOT_SUB_NEW: AtomicU64 = AtomicU64::new(0);
+static SSBO_HOT_SUB_SAME: AtomicU64 = AtomicU64::new(0);
+static SSBO_HOT_SUB_UNCHK: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static CURRENT_ARM_RO_SITE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 const SSBO_ARM_SITE_NEW_WIN: u8 = 1;
 const SSBO_ARM_SITE_DREF: u8 = 2;
 const SSBO_ARM_SITE_PATCH_INC: u8 = 3;
 const SSBO_ARM_SITE_BULK: u8 = 4;
 const SSBO_ARM_SITE_HOT_COOL: u8 = 5;
+pub(super) const ARM_RO_SITE_GEOM: u8 = 6;
+pub(super) const ARM_RO_SITE_TEX: u8 = 7;
+pub(super) const ARM_RO_SITE_CBUF: u8 = 8;
+pub(super) const ARM_RO_SITE_HEAP: u8 = 9;
+pub(super) const ARM_RO_SITE_DRAW: u8 = 10;
+pub(super) const ARM_RO_SITE_SHADER: u8 = 11;
+pub(super) const ARM_RO_SITE_DESC: u8 = 12;
 
-struct SsboArmSiteGuard(u8);
+pub(super) struct SsboArmSiteGuard(u8);
 
 impl SsboArmSiteGuard {
     #[inline]
-    fn enter(site: u8) -> Self {
-        let prev = CURRENT_SSBO_ARM_SITE.swap(site, Ordering::Relaxed);
+    pub(super) fn enter(site: u8) -> Self {
+        let prev = CURRENT_ARM_RO_SITE.with(|c| c.replace(site));
         Self(prev)
     }
 }
@@ -92,14 +105,16 @@ impl SsboArmSiteGuard {
 impl Drop for SsboArmSiteGuard {
     #[inline]
     fn drop(&mut self) {
-        CURRENT_SSBO_ARM_SITE.store(self.0, Ordering::Relaxed);
+        let prev = self.0;
+        CURRENT_ARM_RO_SITE.with(|c| c.set(prev));
     }
 }
 
-/// Returns the active SSBO RO-arming call site tag (`0=other, 1=new_win, 2=dref, 3=patch_inc, 4=bulk, 5=hot_cool`).
+/// Returns the active RO-arming call site tag for the current thread
+/// (`0=other, 1=ssbo_new, 2=ssbo_dref, 3=ssbo_inc, 4=ssbo_bulk, 5=ssbo_cool, 6=geom, 7=tex, 8=cbuf, 9=heap, 10=draw, 11=shader`).
 #[must_use]
 pub fn current_ssbo_arm_site() -> u8 {
-    CURRENT_SSBO_ARM_SITE.load(Ordering::Relaxed)
+    CURRENT_ARM_RO_SITE.with(std::cell::Cell::get)
 }
 
 /// Returns SSBO patch & dirty-ref sub-phase breakdown counters.
@@ -131,7 +146,7 @@ pub fn global_ssbo_patch_diag() -> [u64; 20] {
 
 /// Returns SSBO probe breakdown counters and nanosecond totals.
 #[must_use]
-pub fn global_ssbo_probe_diag() -> [u64; 23] {
+pub fn global_ssbo_probe_diag() -> [u64; 26] {
     [
         SSBO_P_FAST_RO.load(Ordering::Relaxed),
         SSBO_P_FAST_STAMP.load(Ordering::Relaxed),
@@ -156,6 +171,9 @@ pub fn global_ssbo_probe_diag() -> [u64; 23] {
         SSBO_HOT_WHY_SUB.load(Ordering::Relaxed),
         SSBO_HOT_WHY_INL.load(Ordering::Relaxed),
         SSBO_HOT_WHY_NI.load(Ordering::Relaxed),
+        SSBO_HOT_SUB_NEW.load(Ordering::Relaxed),
+        SSBO_HOT_SUB_SAME.load(Ordering::Relaxed),
+        SSBO_HOT_SUB_UNCHK.load(Ordering::Relaxed),
     ]
 }
 
@@ -372,6 +390,21 @@ impl SsboHotPage {
         Some(self.is_behind || *live != *self.shadow)
     }
 
+    /// Non-landing variant of [`Self::read_if_changed`] used when speculatively batch-syncing
+    /// unasked hot pages at submit start: never falls back to `bus.read_gpu`, so sibling GPU
+    /// producers or in-flight image writes are never forced to land.
+    #[inline]
+    fn read_if_changed_non_landing(
+        &self,
+        live: &mut [u8],
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<bool> {
+        if self.is_behind {
+            return None;
+        }
+        bus.read_physical_if_changed(self.phys_addr, &self.shadow, live)
+    }
+
     /// The offset and the bytes to send to the buffer, which has all of `live` after that.
     fn take_change(&mut self, live: &[u8]) -> Option<(usize, Vec<u8>)> {
         if std::mem::take(&mut self.is_behind) {
@@ -391,24 +424,45 @@ impl SsboHotPage {
         bus: &mut dyn GpuMemoryBus,
     ) -> bool {
         let mut is_known = true;
+        let mut stack_buf = [0u8; 4096];
         for &(start, end) in parts {
             let Ok(len) = usize::try_from(end.saturating_sub(start)) else {
                 continue;
             };
+            if len == 0 || len > stack_buf.len() {
+                continue;
+            }
             let at = usize::try_from(start).unwrap_or(usize::MAX);
-            let shadow = self.shadow.get_mut(at.saturating_sub(self.va_off)..);
-            let Some(shadow) = shadow.and_then(|shadow| shadow.get_mut(..len)) else {
+            let rel_in_hot = at.saturating_sub(self.va_off);
+            let Some(shadow) = self.shadow.get_mut(rel_in_hot..rel_in_hot.saturating_add(len))
+            else {
                 continue;
             };
-            let mut live = vec![0; len];
+            let Some(live) = stack_buf.get_mut(..len) else {
+                continue;
+            };
+            if !self.is_behind {
+                let part_phys = self.phys_addr.saturating_add(rel_in_hot as u64);
+                match bus.read_physical_if_changed(part_phys, shadow, live) {
+                    Some(false) => continue,
+                    Some(true) => {
+                        if let Some((offset, bytes)) = diff_hot_page_and_update_shadow(shadow, live)
+                        {
+                            patches.push((start.saturating_add(offset as u64), bytes));
+                        }
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             let va = GpuVAddr::new(entry_base.saturating_add(start));
-            if bus.read_gpu(va, &mut live).is_err() {
+            if bus.read_gpu(va, live).is_err() {
                 is_known = false;
             } else if self.is_behind {
                 // The rest of the page is not compared here, so it stays behind.
-                shadow.copy_from_slice(&live);
-                patches.push((start, live));
-            } else if let Some((offset, bytes)) = diff_hot_page_and_update_shadow(shadow, &live) {
+                shadow.copy_from_slice(live);
+                patches.push((start, live.to_vec()));
+            } else if let Some((offset, bytes)) = diff_hot_page_and_update_shadow(shadow, live) {
                 patches.push((start.saturating_add(offset as u64), bytes));
             }
         }
@@ -1576,34 +1630,41 @@ impl SsboContentCache {
 
     /// Makes hot pages that a drawn surface has now, and that nobody asks for, pages left out.
     /// Reading them at every submission would bring the surface back from the card each time.
+    /// Returns `true` when zero drawn hot pages remain in `entry.hot_pages` (so `hot_surfaces_checked_gen`
+    /// can be cached for all subsequent `asked` ranges until `surfaces.generation()` changes).
     fn leave_out_drawn_hot_pages(
         &mut self,
         entry_base: u64,
         asked: &Range<usize>,
         surfaces: &DirtySurfaceIndex,
         bus: &dyn GpuMemoryBus,
-    ) {
+    ) -> bool {
         let mut hot = std::mem::take(&mut self.scratch_hot_pages_buf);
         hot.clear();
         {
             let Some(entry) = self.entries.get(&entry_base) else {
                 self.scratch_hot_pages_buf = hot;
-                return;
+                return true;
             };
             hot.extend(entry.hot_pages.iter().map(|h| h.page));
         }
         let mut drawn = surfaces.drawn_pages(&hot);
         self.scratch_hot_pages_buf = hot;
         let Some(entry) = self.entries.get_mut(&entry_base) else {
-            return;
+            return true;
         };
-        if drawn.is_empty() || !entry.find_phys_runs(entry_base, &mut self.scratch_phys_runs, bus) {
-            return;
+        if drawn.is_empty() {
+            return true;
         }
+        if !entry.find_phys_runs(entry_base, &mut self.scratch_phys_runs, bus) {
+            return false;
+        }
+        let drawn_before = drawn.len();
         let runs = &entry.phys_runs_by_pa;
         drawn.retain(|&page| !is_asked(page, asked, runs));
+        let all_left_out = drawn.len() == drawn_before;
         if drawn.is_empty() {
-            return;
+            return false;
         }
         entry.left_out.add(&drawn, runs);
         let stays_hot = |page: &PageIndex| drawn.binary_search(page).is_err();
@@ -1630,6 +1691,22 @@ impl SsboContentCache {
             &mut entry.hot_non_inline_region_epochs,
         );
         self.rebuild_hot_pages_bloom();
+        all_left_out
+    }
+
+    #[inline]
+    fn hot_page_demote_clean_submits(&self) -> u16 {
+        if self.dirty_ssbos.frame_seq() == 0 {
+            return SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS;
+        }
+        // Hold hot pages for ~300 frames (~10s at 30 FPS / ~5s at 60 FPS) so workloads with high
+        // submit rates (~1000 submits/s) do not cool and re-fault hot pages every second.
+        let target = self
+            .dirty_ssbos
+            .observed_submits_per_frame()
+            .saturating_mul(300)
+            .clamp(u64::from(SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS), 32_768);
+        u16::try_from(target).unwrap_or(32_768)
     }
 
     /// Synchronizes `hot_pages` (left `ReadWrite` under `page_rewatch=learned`) once per GPFIFO
@@ -1657,9 +1734,11 @@ impl SsboContentCache {
                     && surfaces.is_some_and(|s| s.generation() != e.hot_surfaces_checked_gen)
             });
         if need_surface_check && let Some(surfaces) = surfaces {
-            self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus);
-            if let Some(entry) = self.entries.get_mut(&entry_base) {
-                entry.hot_surfaces_checked_gen = surfaces.generation();
+            let surf_gen = surfaces.generation();
+            if self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus)
+                && let Some(entry) = self.entries.get_mut(&entry_base)
+            {
+                entry.hot_surfaces_checked_gen = surf_gen;
             }
         }
         let cur_land_gen = self.dirty_ssbos.land_gen.load(Ordering::Acquire);
@@ -1705,9 +1784,11 @@ impl SsboContentCache {
                 .get(&entry_base)
                 .is_some_and(|e| e.hot_surfaces_checked_gen != surfaces.generation())
         {
-            self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus);
-            if let Some(entry) = self.entries.get_mut(&entry_base) {
-                entry.hot_surfaces_checked_gen = surfaces.generation();
+            let surf_gen = surfaces.generation();
+            if self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus)
+                && let Some(entry) = self.entries.get_mut(&entry_base)
+            {
+                entry.hot_surfaces_checked_gen = surf_gen;
             }
         }
         let (is_new_submit, content_id, dirty_hot_only) = {
@@ -1867,16 +1948,29 @@ impl SsboContentCache {
                 (true, entry.content_id, None)
             }
         };
-        let dirty_hot_only = if same_submit_check && let Some(surfaces) = surfaces {
+        let dirty_hot_only = if same_submit_check
+            && let Some(surfaces) = surfaces
+            && surfaces.count() > 0
+            && self
+                .entries
+                .get(&entry_base)
+                .is_some_and(|e| e.hot_surfaces_checked_gen != surfaces.generation())
+        {
             let had_count = self
                 .entries
                 .get(&entry_base)
                 .map_or(0, |e| e.hot_pages.len());
-            self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus);
+            let surf_gen = surfaces.generation();
+            let all_checked = self.leave_out_drawn_hot_pages(entry_base, asked, surfaces, bus);
             let now_count = self
                 .entries
-                .get(&entry_base)
-                .map_or(0, |e| e.hot_pages.len());
+                .get_mut(&entry_base)
+                .map_or(0, |e| {
+                    if all_checked {
+                        e.hot_surfaces_checked_gen = surf_gen;
+                    }
+                    e.hot_pages.len()
+                });
             if now_count == had_count {
                 dirty_hot_only
             } else {
@@ -1905,6 +1999,7 @@ impl SsboContentCache {
         let mut unchecked: Vec<usize> = Vec::new();
         let mut tmp = [0u8; 4096];
         let mut need_rebuild_regions = false;
+        let demote_clean_submits = self.hot_page_demote_clean_submits();
         if let Some(entry) = self.entries.get_mut(&entry_base) {
             if let Some(only_indices) = dirty_hot_only {
                 for &idx in &only_indices {
@@ -1927,7 +2022,15 @@ impl SsboContentCache {
                             continue;
                         }
                         if beside != [(start, end)] {
-                            cooled.push((idx, beside));
+                            // Keep the hot page in place and diff only the non-GPU-written `beside`
+                            // bytes instead of cooling/re-arming RO and triggering a VEH-fault
+                            // re-promotion loop on every compute pass.
+                            if hot.compare_parts(entry_base, &beside, &mut patches, bus) {
+                                hot.clean_submits = 0;
+                                written_covered_unchecked.push(idx);
+                            } else {
+                                unchecked.push(idx);
+                            }
                             continue;
                         }
                     }
@@ -1951,6 +2054,74 @@ impl SsboContentCache {
                     hot.checked_submit_seq = cur_submit_seq;
                 }
                 self.scratch_hot_dirty = only_indices;
+            } else if is_new_submit && entry.hot_pages.len() <= 256 {
+                // Batch-sync all RAM-backed hot pages once on the first touch of a new submit so
+                // every changed page coalesces into a single `ResidentSsboUpdate::Patch` (avoiding
+                // per-draw mid-render-pass `Patch` splits and `same`-submit `ro_clean` misses).
+                // Unasked pages use strictly non-landing `read_physical_if_changed` and are left
+                // unchecked (never force-landed) if behind a GPU producer or in-flight image write.
+                for idx in 0..entry.hot_pages.len() {
+                    let Some(hot) = entry.hot_pages.get_mut(idx) else {
+                        continue;
+                    };
+                    if hot.len == 0 || hot.len > tmp.len() {
+                        continue;
+                    }
+                    let hot_end = hot.va_off.saturating_add(hot.len);
+                    let is_asked_page = !(asked.end <= hot.va_off || asked.start >= hot_end);
+                    let va = entry_base.saturating_add(hot.va_off as u64);
+                    let (start, end) = hot.span();
+                    if spans_overlap_interval(&written, start, end) {
+                        let beside = spans::without(&[(start, end)], &written);
+                        if beside.is_empty() {
+                            written_covered_unchecked.push(idx);
+                            continue;
+                        }
+                        if beside != [(start, end)] {
+                            if !is_asked_page {
+                                continue;
+                            }
+                            if hot.compare_parts(entry_base, &beside, &mut patches, bus) {
+                                hot.clean_submits = 0;
+                                written_covered_unchecked.push(idx);
+                            } else {
+                                unchecked.push(idx);
+                            }
+                            continue;
+                        }
+                    }
+                    let Some(tmp_slice) = tmp.get_mut(..hot.len) else {
+                        continue;
+                    };
+                    let changed_opt = if is_asked_page {
+                        hot.read_if_changed(GpuVAddr::new(va), tmp_slice, bus)
+                    } else {
+                        hot.read_if_changed_non_landing(tmp_slice, bus)
+                    };
+                    let Some(changed) = changed_opt else {
+                        if is_asked_page {
+                            unchecked.push(idx);
+                        }
+                        continue;
+                    };
+                    if changed {
+                        hot.clean_submits = 0;
+                        if let Some((rel, bytes)) = hot.take_change(tmp_slice) {
+                            let abs_off = hot.va_off.saturating_add(rel);
+                            patches.push((abs_off as u64, bytes));
+                        }
+                        hot.checked_submit_seq = cur_submit_seq;
+                    } else {
+                        hot.checked_submit_seq = cur_submit_seq;
+                        if hot.last_clean_submit_seq != cur_submit_seq {
+                            hot.last_clean_submit_seq = cur_submit_seq;
+                            hot.clean_submits = hot.clean_submits.saturating_add(1);
+                            if hot.clean_submits >= demote_clean_submits {
+                                cooled.push((idx, vec![(start, end)]));
+                            }
+                        }
+                    }
+                }
             } else {
                 let va_lo = entry
                     .hot_by_va
@@ -1988,7 +2159,12 @@ impl SsboContentCache {
                             continue;
                         }
                         if beside != [(start, end)] {
-                            cooled.push((idx, beside));
+                            if hot.compare_parts(entry_base, &beside, &mut patches, bus) {
+                                hot.clean_submits = 0;
+                                written_covered_unchecked.push(idx);
+                            } else {
+                                unchecked.push(idx);
+                            }
                             continue;
                         }
                     }
@@ -2012,7 +2188,7 @@ impl SsboContentCache {
                         if is_new_submit && hot.last_clean_submit_seq != cur_submit_seq {
                             hot.last_clean_submit_seq = cur_submit_seq;
                             hot.clean_submits = hot.clean_submits.saturating_add(1);
-                            if hot.clean_submits >= SSBO_HOT_PAGE_DEMOTE_CLEAN_SUBMITS {
+                            if hot.clean_submits >= demote_clean_submits {
                                 cooled.push((idx, vec![(start, end)]));
                             }
                         }
@@ -2062,6 +2238,7 @@ impl SsboContentCache {
                 let Some(hot) = entry.hot_pages.get_mut(idx) else {
                     continue;
                 };
+                let pre_cool_armed = bus.armed_invalidation_epoch();
                 let mut stamps = Vec::new();
                 let mut is_tracked = true;
                 for &(start, end) in &parts {
@@ -2098,11 +2275,22 @@ impl SsboContentCache {
                     }
                 }
                 entry.bump_meta_rev();
-                entry.armed_invalidation_epoch = None;
-                if let Ok(reg) = usize::try_from(hot.page.get() >> 9) {
-                    entry.region_epochs.invalidate_regions(&[reg]);
-                } else {
-                    entry.region_epochs = ArmedRegionEpochs::NONE;
+                // Arming an unarmed hot page RO does not invalidate any armed page; preserve
+                // `armed_invalidation_epoch` and `region_epochs` whenever no concurrent armed
+                // invalidation occurred during cooling (`compare_parts` already captured any
+                // pre-arm writes, and any post-arm write bumps `armed_invalidation_epoch`).
+                let post_cool_armed = bus.armed_invalidation_epoch();
+                let clean_across_cool = pre_cool_armed.is_some()
+                    && post_cool_armed == pre_cool_armed
+                    && (entry.armed_invalidation_epoch == pre_cool_armed
+                        || (!entry.region_epochs.is_empty() && entry.region_epochs.is_valid(bus)));
+                if !clean_across_cool {
+                    entry.armed_invalidation_epoch = None;
+                    if let Ok(reg) = usize::try_from(hot.page.get() >> 9) {
+                        entry.region_epochs.invalidate_regions(&[reg]);
+                    } else {
+                        entry.region_epochs = ArmedRegionEpochs::NONE;
+                    }
                 }
                 need_rebuild_regions = true;
             }
@@ -2267,14 +2455,36 @@ impl SsboContentCache {
         // Align the cached window base downward (up to 4 MiB, bounded so at least half the 16 MiB
         // window remains past `aligned_base`) so dynamic ring/pool offsets in any order share one
         // backing `VkBuffer` and incremental 4 KiB page tracker instead of cloning 16 MiB windows.
-        let base = probe_ssbo_aligned_start(
-            aligned_base,
-            min_aligned,
-            wanted,
-            min_offset_align,
-            dirty_surfaces,
-            bus,
-        );
+        // Avoid speculative 4 MiB downward alignment when the binding's required span itself
+        // overlaps a dirty resident surface or in-flight `ImageStage` write (otherwise a small
+        // surface-backed binding gets wrapped in a multi-MiB window that stalls Rule 2 and fails
+        // RO arming).
+        let req_on_surface = (dirty_surfaces.is_some_and(|d| d.count() > 0)
+            || bus.has_in_flight_image_writes())
+            && {
+                let mut req_phys = Vec::new();
+                bus.resolve_gpu_physical_ranges(
+                    GpuVAddr::new(aligned_base),
+                    ByteLen::new(min_aligned),
+                    &mut req_phys,
+                )
+                .is_ok()
+                    && !req_phys.is_empty()
+                    && (dirty_surfaces.is_some_and(|d| d.overlaps(&req_phys))
+                        || bus.overlaps_in_flight_image_write(&req_phys))
+            };
+        let base = if req_on_surface {
+            aligned_base
+        } else {
+            probe_ssbo_aligned_start(
+                aligned_base,
+                min_aligned,
+                wanted,
+                min_offset_align,
+                dirty_surfaces,
+                bus,
+            )
+        };
         // So has a shorter window that starts there and is replaced.
         let host_cached = need_host_cached
             || (self.entries.get(&base)).is_some_and(|replaced| replaced.host_cached);
@@ -2283,7 +2493,7 @@ impl SsboContentCache {
         let wanted = wanted.saturating_add(prefix);
         // Discover the mapped extent without copying guest bytes when the bus exposes GMMU ranges,
         // then snapshot epochs/stamps before the single `bus.read_gpu` (`[D3]`).
-        let Some((len, end)) =
+        let Some((mut len, mut end)) =
             probe_contiguous_mapped_len(base, min_bytes, wanted, dirty_surfaces, bus)?
         else {
             let (bytes, cap_hit) = probe_contiguous_mapped_ssbo_fallback(base, min_bytes, bus)?;
@@ -2297,6 +2507,13 @@ impl SsboContentCache {
                 bytes: Some(bytes),
             });
         };
+        if req_on_surface && reach.end.is_some() {
+            let exact_len = min_bytes.max(wanted).saturating_add(3) & !3;
+            if len > exact_len {
+                len = exact_len;
+                end = WindowEnd::DrawnSurface;
+            }
+        }
         let joined = self.plan_join(
             (base, len),
             host_cached,
@@ -2700,7 +2917,13 @@ impl SsboContentCache {
                 }
                 (removed_any_hot || stamps_updated, removed_any_hot)
             } else if !reg_transitions.is_empty() {
-                let (regs_updated, all_regs_matched) = if bad_regs.is_empty() {
+                let regions_empty = entry.region_epochs.is_empty();
+                let (regs_updated, all_regs_matched) = if regions_empty {
+                    // Entries spanning >8 regions (or with cleared region epochs) track global
+                    // `armed_invalidation_epoch` directly; accept `pre_armed -> post_armed` when
+                    // no partial boundary failed and no intervening invalidation occurred.
+                    (false, entry.armed_invalidation_epoch == Some(pre_armed))
+                } else if bad_regs.is_empty() {
                     entry.region_epochs.advance_exact_transitions(reg_transitions)
                 } else {
                     let clean: Vec<(usize, u64, u64)> = reg_transitions
@@ -2712,6 +2935,7 @@ impl SsboContentCache {
                     (upd, false)
                 };
                 let prev_armed_ep = entry.armed_invalidation_epoch;
+                let mut armed_advanced = false;
                 if bad_regs.is_empty()
                     && all_regs_matched
                     && entry.armed_invalidation_epoch == Some(pre_armed)
@@ -2720,6 +2944,7 @@ impl SsboContentCache {
                     let cur_begun = bus.begun_armed_invalidation_epoch();
                     if cur_armed == Some(post_armed) && cur_begun == Some(post_armed) {
                         entry.armed_invalidation_epoch = Some(post_armed);
+                        armed_advanced = true;
                     } else {
                         // Keep cleanly-advanced `entry.region_epochs`; only clear global fast epoch.
                         entry.armed_invalidation_epoch = None;
@@ -2729,7 +2954,7 @@ impl SsboContentCache {
                 }
                 if !non_hot_partials_ok {
                     SSBO_SELF_MARK_FAIL_PART.fetch_add(1, Ordering::Relaxed);
-                } else if all_regs_matched {
+                } else if (!regions_empty && all_regs_matched) || armed_advanced {
                     SSBO_SELF_MARK_OK.fetch_add(1, Ordering::Relaxed);
                 } else {
                     SSBO_SELF_MARK_FAIL_PRE.fetch_add(1, Ordering::Relaxed);
@@ -3223,6 +3448,22 @@ impl SsboContentCache {
             if fully_covered_by_dirty {
                 if entry.left_out.overlaps(&asked) {
                     return None;
+                }
+                entry.last_used = seq;
+                let cid = entry.content_id;
+                self.flush_pending_cpu_overlays_for(entry_base, cid);
+                return Some((cid, rel_off));
+            }
+            let has_all = !entry.left_out.overlaps(&asked);
+            let cur_armed = bus.armed_invalidation_epoch();
+            let armed_clean = entry.armed_invalidation_epoch.is_some()
+                && cur_armed == entry.armed_invalidation_epoch;
+            let clean_ok = has_all
+                && (armed_clean
+                    || (!entry.region_epochs.is_empty() && entry.region_epochs.is_valid(bus)));
+            if clean_ok && !entry.hot_overlaps(&asked) {
+                if !armed_clean && cur_armed.is_some() && !entry.page_stamps.is_empty() {
+                    entry.armed_invalidation_epoch = cur_armed;
                 }
                 entry.last_used = seq;
                 let cid = entry.content_id;
@@ -3975,6 +4216,13 @@ impl SsboContentCache {
                         SSBO_HOT_WHY_SURF.fetch_add(1, Ordering::Relaxed);
                     } else if !asked_hot_checked {
                         SSBO_HOT_WHY_SUB.fetch_add(1, Ordering::Relaxed);
+                        if entry.hot_regions_submit_seq != self.submit_seq {
+                            SSBO_HOT_SUB_NEW.fetch_add(1, Ordering::Relaxed);
+                        } else if entry.hot_global_write_epoch == u64::MAX {
+                            SSBO_HOT_SUB_UNCHK.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            SSBO_HOT_SUB_SAME.fetch_add(1, Ordering::Relaxed);
+                        }
                     } else if !inline_clean {
                         SSBO_HOT_WHY_INL.fetch_add(1, Ordering::Relaxed);
                     } else {

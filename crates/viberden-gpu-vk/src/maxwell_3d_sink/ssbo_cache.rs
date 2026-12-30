@@ -811,6 +811,8 @@ pub(crate) struct SsboContentCache {
     pub(super) scratch_hot_post_results: Vec<(usize, bool, u8)>,
     pub(super) scratch_hot_behind: Vec<(usize, bool)>,
     pub(super) scratch_hot_sel: Vec<usize>,
+    pub(super) scratch_hot_packed_spans: Vec<(u64, u32, u32)>,
+    pub(super) scratch_hot_packed_data: Vec<u8>,
     pub(super) scratch_hot_tmp: Box<[u8; 4096]>,
     /// L0 last-hit window `(entry_base, entry_len, end, slab_slot)` and O(1) direct-mapped lookup
     /// cache `(entry_base, entry_len, end, slab_slot, clear_gen)` checked before `BTreeMap::range`.
@@ -1433,6 +1435,8 @@ impl Default for SsboContentCache {
             scratch_hot_post_results: Vec::new(),
             scratch_hot_behind: Vec::new(),
             scratch_hot_sel: Vec::new(),
+            scratch_hot_packed_spans: Vec::new(),
+            scratch_hot_packed_data: Vec::new(),
             scratch_hot_tmp: Box::new([0u8; 4096]),
             last_entry: NO_WINDOW,
             lookup_cache: vec![(0, 0, WindowEnd::Unmapped, usize::MAX, 0); SSBO_LOOKUP_CACHE_SLOTS]
@@ -2310,8 +2314,10 @@ impl SsboContentCache {
         } else {
             dirty_hot_only
         };
-        let mut packed_spans: Vec<(u64, u32, u32)> = Vec::new();
-        let mut packed_data: Vec<u8> = Vec::new();
+        let mut packed_spans = std::mem::take(&mut self.scratch_hot_packed_spans);
+        packed_spans.clear();
+        let mut packed_data = std::mem::take(&mut self.scratch_hot_packed_data);
+        packed_data.clear();
         // Pages to track by their stamps again, and the parts of them that memory has.
         let mut cooled: Vec<(usize, Vec<(u64, u64)>)> = Vec::new();
         let entry_is_gpu_dirty = self
@@ -2324,6 +2330,7 @@ impl SsboContentCache {
         if entry_is_gpu_dirty {
             self.dirty_ssbos.copy_written_of_into(content_id, &mut written);
         }
+        let has_written = !written.is_empty();
         let mut written_covered_unchecked = std::mem::take(&mut self.scratch_hot_written_covered);
         written_covered_unchecked.clear();
         let mut unchecked = std::mem::take(&mut self.scratch_hot_unchecked);
@@ -2348,8 +2355,7 @@ impl SsboContentCache {
                 let mut phys_min = u64::MAX;
                 let mut phys_max = 0_u64;
                 {
-                    let mut batch_items: Vec<HotPageDiffItem<'_>> =
-                        Vec::with_capacity(only_indices.len());
+                    let mut batch_items: Vec<HotPageDiffItem<'_>> = Vec::new();
                     let mut slice = entry.hot_pages.as_mut_slice();
                     let mut base_i = 0_usize;
                     for &idx in &only_indices {
@@ -2370,39 +2376,44 @@ impl SsboContentCache {
                         }
                         let hot_end = hot.va_off.saturating_add(hot.len);
                         let is_asked_page = !(asked.end <= hot.va_off || asked.start >= hot_end);
-                        let (start, end) = hot.span();
-                        if spans_overlap_interval(&written, start, end) {
-                            if spans::covers(&written, (start, end)) {
-                                written_covered_unchecked.push(idx);
-                                continue;
-                            }
-                            let beside = spans::without(&[(start, end)], &written);
-                            if beside.is_empty() {
-                                written_covered_unchecked.push(idx);
-                                continue;
-                            }
-                            if beside != [(start, end)] {
-                                if !is_asked_page {
+                        if has_written {
+                            let (start, end) = hot.span();
+                            if spans_overlap_interval(&written, start, end) {
+                                if spans::covers(&written, (start, end)) {
+                                    written_covered_unchecked.push(idx);
                                     continue;
                                 }
-                                if hot.compare_parts_packed(
-                                    entry_base,
-                                    &beside,
-                                    &mut packed_spans,
-                                    &mut packed_data,
-                                    bus,
-                                ) {
-                                    hot.clean_submits = 0;
+                                let beside = spans::without(&[(start, end)], &written);
+                                if beside.is_empty() {
                                     written_covered_unchecked.push(idx);
-                                } else {
-                                    unchecked.push(idx);
+                                    continue;
                                 }
-                                continue;
+                                if beside != [(start, end)] {
+                                    if !is_asked_page {
+                                        continue;
+                                    }
+                                    if hot.compare_parts_packed(
+                                        entry_base,
+                                        &beside,
+                                        &mut packed_spans,
+                                        &mut packed_data,
+                                        bus,
+                                    ) {
+                                        hot.clean_submits = 0;
+                                        written_covered_unchecked.push(idx);
+                                    } else {
+                                        unchecked.push(idx);
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         if hot.is_behind {
                             behind_pages.push((idx, is_asked_page));
                             continue;
+                        }
+                        if batch_items.is_empty() {
+                            batch_items.reserve(only_indices.len());
                         }
                         phys_min = phys_min.min(hot.phys_addr);
                         phys_max = phys_max.max(hot.phys_addr.saturating_add(hot.len as u64));
@@ -2499,47 +2510,52 @@ impl SsboContentCache {
                 let phys_min = entry.hot_phys_min;
                 let phys_max = entry.hot_phys_max;
                 {
-                    let mut batch_items: Vec<HotPageDiffItem<'_>> =
-                        Vec::with_capacity(entry.hot_pages.len());
+                    let mut batch_items: Vec<HotPageDiffItem<'_>> = Vec::new();
+                    let hot_len = entry.hot_pages.len();
                     for (idx, hot) in entry.hot_pages.iter_mut().enumerate() {
                         if hot.len == 0 || hot.len > tmp.len() {
                             continue;
                         }
                         let hot_end = hot.va_off.saturating_add(hot.len);
                         let is_asked_page = !(asked.end <= hot.va_off || asked.start >= hot_end);
-                        let (start, end) = hot.span();
-                        if spans_overlap_interval(&written, start, end) {
-                            if spans::covers(&written, (start, end)) {
-                                written_covered_unchecked.push(idx);
-                                continue;
-                            }
-                            let beside = spans::without(&[(start, end)], &written);
-                            if beside.is_empty() {
-                                written_covered_unchecked.push(idx);
-                                continue;
-                            }
-                            if beside != [(start, end)] {
-                                if !is_asked_page {
+                        if has_written {
+                            let (start, end) = hot.span();
+                            if spans_overlap_interval(&written, start, end) {
+                                if spans::covers(&written, (start, end)) {
+                                    written_covered_unchecked.push(idx);
                                     continue;
                                 }
-                                if hot.compare_parts_packed(
-                                    entry_base,
-                                    &beside,
-                                    &mut packed_spans,
-                                    &mut packed_data,
-                                    bus,
-                                ) {
-                                    hot.clean_submits = 0;
+                                let beside = spans::without(&[(start, end)], &written);
+                                if beside.is_empty() {
                                     written_covered_unchecked.push(idx);
-                                } else {
-                                    unchecked.push(idx);
+                                    continue;
                                 }
-                                continue;
+                                if beside != [(start, end)] {
+                                    if !is_asked_page {
+                                        continue;
+                                    }
+                                    if hot.compare_parts_packed(
+                                        entry_base,
+                                        &beside,
+                                        &mut packed_spans,
+                                        &mut packed_data,
+                                        bus,
+                                    ) {
+                                        hot.clean_submits = 0;
+                                        written_covered_unchecked.push(idx);
+                                    } else {
+                                        unchecked.push(idx);
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         if hot.is_behind {
                             behind_pages.push((idx, is_asked_page));
                             continue;
+                        }
+                        if batch_items.is_empty() {
+                            batch_items.reserve(hot_len);
                         }
                         batch_meta.push((idx, is_asked_page, hot.va_off));
                         batch_items.push(HotPageDiffItem {
@@ -2675,8 +2691,7 @@ impl SsboContentCache {
                 let mut phys_min = u64::MAX;
                 let mut phys_max = 0_u64;
                 {
-                    let mut batch_items: Vec<HotPageDiffItem<'_>> =
-                        Vec::with_capacity(sel_indices.len());
+                    let mut batch_items: Vec<HotPageDiffItem<'_>> = Vec::new();
                     let mut slice = entry.hot_pages.as_mut_slice();
                     let mut base_i = 0_usize;
                     for &idx in &sel_indices {
@@ -2702,36 +2717,41 @@ impl SsboContentCache {
                         if !is_new_submit && hot.checked_submit_seq == cur_submit_seq {
                             continue;
                         }
-                        let (start, end) = hot.span();
-                        if spans_overlap_interval(&written, start, end) {
-                            if spans::covers(&written, (start, end)) {
-                                written_covered_unchecked.push(idx);
-                                continue;
-                            }
-                            let beside = spans::without(&[(start, end)], &written);
-                            if beside.is_empty() {
-                                written_covered_unchecked.push(idx);
-                                continue;
-                            }
-                            if beside != [(start, end)] {
-                                if hot.compare_parts_packed(
-                                    entry_base,
-                                    &beside,
-                                    &mut packed_spans,
-                                    &mut packed_data,
-                                    bus,
-                                ) {
-                                    hot.clean_submits = 0;
+                        if has_written {
+                            let (start, end) = hot.span();
+                            if spans_overlap_interval(&written, start, end) {
+                                if spans::covers(&written, (start, end)) {
                                     written_covered_unchecked.push(idx);
-                                } else {
-                                    unchecked.push(idx);
+                                    continue;
                                 }
-                                continue;
+                                let beside = spans::without(&[(start, end)], &written);
+                                if beside.is_empty() {
+                                    written_covered_unchecked.push(idx);
+                                    continue;
+                                }
+                                if beside != [(start, end)] {
+                                    if hot.compare_parts_packed(
+                                        entry_base,
+                                        &beside,
+                                        &mut packed_spans,
+                                        &mut packed_data,
+                                        bus,
+                                    ) {
+                                        hot.clean_submits = 0;
+                                        written_covered_unchecked.push(idx);
+                                    } else {
+                                        unchecked.push(idx);
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         if hot.is_behind {
                             behind_pages.push((idx, true));
                             continue;
+                        }
+                        if batch_items.is_empty() {
+                            batch_items.reserve(sel_indices.len());
                         }
                         phys_min = phys_min.min(hot.phys_addr);
                         phys_max = phys_max.max(hot.phys_addr.saturating_add(hot.len as u64));
@@ -2980,6 +3000,12 @@ impl SsboContentCache {
                 spans: packed_spans,
                 data: packed_data,
             });
+        } else {
+            if packed_data.capacity() > 256 * 1024 {
+                packed_data.shrink_to(64 * 1024);
+            }
+            self.scratch_hot_packed_spans = packed_spans;
+            self.scratch_hot_packed_data = packed_data;
         }
     }
 

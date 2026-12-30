@@ -418,6 +418,18 @@ pub trait FrontReadBridge: ConstantsMemory {
     }
 }
 
+/// 512-slot × 128 KiB physical-block `max_seq` filter (4 KiB, L1-resident) fronting
+/// `QueuedWrites::dma_phys_intervals` so disjoint pushbuffer/QMD reads reject in O(1) without
+/// scanning the interval list.
+#[derive(Debug)]
+struct DmaBlockMaxSeq(Box<[u64; 512]>);
+
+impl Default for DmaBlockMaxSeq {
+    fn default() -> Self {
+        Self(Box::new([0; 512]))
+    }
+}
+
 /// What the queue writes into one address space, for reads of commands and of what dispatches are
 /// described by. Kept from one submit to the next.
 #[derive(Debug, Default)]
@@ -431,10 +443,16 @@ struct QueuedWrites {
     /// Last queued write of each 256-byte piece of memory, by position in the queue.
     inline_pieces: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<PieceHasher>>,
     inline_runs_overflow_seq: u64,
-    /// Last queued DMA/I2M write to each 4 KiB physical page (`pa >> 12`), by position in the queue.
-    /// Keyed by physical page so distinct GPU VAs aliasing the same physical RAM still collide.
-    dma_phys_pages: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<PieceHasher>>,
-    /// Highest `op_seq` currently recorded in `dma_phys_pages`.
+    /// Coalesced page-aligned physical intervals `(p0, p1_inclusive, op_seq)` of queued DMA/I2M
+    /// and image-stage writes in monotonically non-decreasing `op_seq` order.
+    /// Replaces per-4KiB-page `HashMap` expansion so large clears/draws/I2Ms record in O(1).
+    dma_phys_intervals: Vec<(u64, u64, u64)>,
+    /// Per-128 KiB physical block upper-bound `op_seq` for O(1) negative rejection in
+    /// `latest_dma_phys_overlap_seq`.
+    dma_block_max_seq: DmaBlockMaxSeq,
+    /// Highest `op_seq` of a range exceeding `DMA_WIDE_BLOCK_LIMIT` blocks (bypasses block filter).
+    dma_wide_max_seq: u64,
+    /// Highest `op_seq` currently recorded in `dma_phys_intervals`.
     dma_phys_max_seq: u64,
     /// Reusable scratch buffer for non-blocking physical range translation.
     phys_scratch: Vec<(u64, u64)>,
@@ -470,6 +488,18 @@ impl QueuedWrites {
     /// Pieces kept at most.
     const MAX_PIECES: usize = 262_144;
 
+    /// Maximum tracked DMA/I2M physical intervals before pruning/fallback.
+    const MAX_DMA_PHYS_INTERVALS: usize = 4096;
+    /// Physical block size for the L1-hot O(1) rejection filter (128 KiB).
+    const DMA_BLOCK_SHIFT: u32 = 17;
+    /// Maximum 128 KiB blocks marked per range (16 MiB) before bumping `dma_wide_max_seq`.
+    const DMA_WIDE_BLOCK_LIMIT: u64 = 128;
+
+    #[inline]
+    fn dma_block_slot(block: u64) -> usize {
+        usize::try_from((block ^ (block >> 9)) & 511).unwrap_or(0)
+    }
+
     fn reset_for(&mut self, as_id: u64, base_seq: u64) {
         self.initialized = true;
         self.last_as_id = as_id;
@@ -479,7 +509,9 @@ impl QueuedWrites {
         self.last_dma_write_kind = 0;
         self.inline_pieces.clear();
         self.inline_runs_overflow_seq = base_seq;
-        self.dma_phys_pages.clear();
+        self.dma_phys_intervals.clear();
+        self.dma_block_max_seq.0.fill(base_seq);
+        self.dma_wide_max_seq = base_seq;
         self.dma_phys_max_seq = base_seq;
     }
 
@@ -529,25 +561,20 @@ impl QueuedWrites {
     }
 
     fn record_dma_phys_ranges(&mut self, ranges: &[(u64, u64)], op_seq: u64, consumed: u64) -> bool {
-        let mut total_pages = 0_u64;
-        for &(pa, len) in ranges {
-            if len == 0 {
-                continue;
+        let mut any = false;
+        if self.dma_phys_intervals.len().saturating_add(ranges.len())
+            >= Self::MAX_DMA_PHYS_INTERVALS
+        {
+            let keep_from = self
+                .dma_phys_intervals
+                .partition_point(|&(_, _, seq)| seq <= consumed);
+            if keep_from > 0 {
+                let _ = self.dma_phys_intervals.drain(..keep_from);
             }
-            let p0 = pa >> 12;
-            let p1 = pa.saturating_add(len.saturating_sub(1)) >> 12;
-            total_pages = total_pages.saturating_add(p1.saturating_sub(p0).saturating_add(1));
-            if total_pages > Self::MAX_PIECES_OF_A_WRITE {
-                return false;
-            }
-        }
-        if total_pages == 0 {
-            return true;
-        }
-        if self.dma_phys_pages.len() >= Self::PRUNE_AT {
-            self.dma_phys_pages.retain(|_, seq| *seq > consumed);
-            if self.dma_phys_pages.len() >= Self::MAX_PIECES {
-                self.dma_phys_pages.clear();
+            if self.dma_phys_intervals.len().saturating_add(ranges.len())
+                >= Self::MAX_DMA_PHYS_INTERVALS
+            {
+                self.dma_phys_intervals.clear();
                 return false;
             }
         }
@@ -555,37 +582,96 @@ impl QueuedWrites {
             if len == 0 {
                 continue;
             }
-            let p0 = pa >> 12;
-            let p1 = pa.saturating_add(len.saturating_sub(1)) >> 12;
-            for pg in p0..=p1 {
-                let _ = self.dma_phys_pages.insert(pg, op_seq);
+            any = true;
+            let last_byte = pa.saturating_add(len.saturating_sub(1));
+            let b0 = pa >> Self::DMA_BLOCK_SHIFT;
+            let b1 = last_byte >> Self::DMA_BLOCK_SHIFT;
+            if b1.saturating_sub(b0) < Self::DMA_WIDE_BLOCK_LIMIT {
+                for b in b0..=b1 {
+                    if let Some(slot) = self.dma_block_max_seq.0.get_mut(Self::dma_block_slot(b)) {
+                        *slot = (*slot).max(op_seq);
+                    }
+                }
+            } else {
+                self.dma_wide_max_seq = self.dma_wide_max_seq.max(op_seq);
             }
+            let p0 = pa >> 12;
+            let p1 = last_byte >> 12;
+            if let Some(last) = self.dma_phys_intervals.last_mut() {
+                if last.0 == p0 && last.1 == p1 {
+                    last.2 = last.2.max(op_seq);
+                    continue;
+                }
+                if last.2 == op_seq
+                    && p0 <= last.1.saturating_add(1)
+                    && last.0 <= p1.saturating_add(1)
+                {
+                    last.0 = last.0.min(p0);
+                    last.1 = last.1.max(p1);
+                    continue;
+                }
+            }
+            self.dma_phys_intervals.push((p0, p1, op_seq));
         }
-        self.dma_phys_max_seq = self.dma_phys_max_seq.max(op_seq);
+        if any {
+            self.dma_phys_max_seq = self.dma_phys_max_seq.max(op_seq);
+        }
         true
     }
 
     fn latest_dma_phys_overlap_seq(&self, ranges: &[(u64, u64)], consumed: u64) -> u64 {
-        if consumed >= self.dma_phys_max_seq {
+        if consumed >= self.dma_phys_max_seq || self.dma_phys_intervals.is_empty() {
             return 0;
         }
-        let mut best = 0_u64;
-        for &(pa, len) in ranges {
-            if len == 0 {
-                continue;
+        if consumed >= self.dma_wide_max_seq {
+            let mut maybe_hit = false;
+            'filter: for &(pa, len) in ranges {
+                if len == 0 {
+                    continue;
+                }
+                let last_byte = pa.saturating_add(len.saturating_sub(1));
+                let b0 = pa >> Self::DMA_BLOCK_SHIFT;
+                let b1 = last_byte >> Self::DMA_BLOCK_SHIFT;
+                if b1.saturating_sub(b0) >= Self::DMA_WIDE_BLOCK_LIMIT {
+                    maybe_hit = true;
+                    break 'filter;
+                }
+                for b in b0..=b1 {
+                    if self
+                        .dma_block_max_seq
+                        .0
+                        .get(Self::dma_block_slot(b))
+                        .copied()
+                        .unwrap_or(0)
+                        > consumed
+                    {
+                        maybe_hit = true;
+                        break 'filter;
+                    }
+                }
             }
-            let p0 = pa >> 12;
-            let p1 = pa.saturating_add(len.saturating_sub(1)) >> 12;
-            for pg in p0..=p1 {
-                if let Some(&seq) = self.dma_phys_pages.get(&pg)
-                    && seq > consumed
-                    && seq > best
-                {
-                    best = seq;
+            if !maybe_hit {
+                return 0;
+            }
+        }
+        // `dma_phys_intervals` is ordered by monotonically non-decreasing `op_seq`, so scanning
+        // in reverse finds the exact maximum overlapping `op_seq` on the very first hit.
+        for &(ip0, ip1, seq) in self.dma_phys_intervals.iter().rev() {
+            if seq <= consumed {
+                break;
+            }
+            for &(pa, len) in ranges {
+                if len == 0 {
+                    continue;
+                }
+                let p0 = pa >> 12;
+                let p1 = pa.saturating_add(len.saturating_sub(1)) >> 12;
+                if p0 <= ip1 && ip0 <= p1 {
+                    return seq;
                 }
             }
         }
-        best
+        0
     }
 
     fn latest_inline_only_overlap_seq(&self, start: u64, len: u64, consumed: u64) -> u64 {

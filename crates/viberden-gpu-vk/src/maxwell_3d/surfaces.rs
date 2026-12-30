@@ -1067,331 +1067,452 @@ impl Maxwell3dVkSession {
         self.readback_resident_surface_by_image_id(image_id)
     }
 
+    fn ensure_surface_readback_staging(&mut self, required_bytes: u64) -> Res<vk::Buffer> {
+        let needed = required_bytes.max(16);
+        if let Some(ref buf) = self.surface_readback_staging
+            && buf.size_bytes >= needed
+        {
+            return Ok(buf.buffer);
+        }
+        let alloc_size = if needed > (64 << 20) {
+            needed
+        } else {
+            needed.max(4 << 20).next_power_of_two()
+        };
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        if let Some(old) = self.surface_readback_staging.take() {
+            // `surface_readback_staging` is only used inside synchronous `submit_and_wait`
+            // readbacks, so no GPU command buffer references `old` here.
+            old.destroy(ctx);
+        }
+        let buf = VkBufferEntry::create_readback(ctx, alloc_size, BufUse::TRANSFER_DST)?;
+        let handle = buf.buffer;
+        self.surface_readback_staging = Some(buf);
+        Ok(handle)
+    }
+
+    fn take_ready_rest_copy_bytes(
+        &mut self,
+        image_id: u64,
+        is_depth_stencil: bool,
+        producer_gen: u64,
+        origin: crate::resident_surfaces::SurfaceOrigin,
+    ) -> Res<Option<ResidentSurfaceReadbackBytes>> {
+        if is_depth_stencil {
+            return Ok(None);
+        }
+        if let Some(ready) = self.ready_rest_copies.remove(&image_id) {
+            if ready.producer_gen == producer_gen {
+                match ready.fence {
+                    None => {
+                        self.perf
+                            .rest_copy_hit_pending
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(f) = self.submit_pending_batch_async_inner(
+                            super::ssbos::EagerSkip::None,
+                            super::perf::SubmitCause::SurfRb,
+                        )? {
+                            self.wait_for_early_copies(f.get())?;
+                        }
+                    }
+                    Some(f) => {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let (h, dev) = dev_handles(ctx)?;
+                        // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+                        let completed =
+                            unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
+                                .unwrap_or(0);
+                        if completed >= f {
+                            self.perf
+                                .rest_copy_hit_done
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            self.perf
+                                .rest_copy_hit_wait
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            self.wait_for_early_copies(f)?;
+                        }
+                    }
+                }
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let bytes = ready.staging.read_host(ctx, ready.byte_len)?;
+                if self.ready_rest_staging_pool.len()
+                    < super::hand_over::MAX_READY_REST_STAGING_POOL
+                {
+                    self.ready_rest_staging_pool.push(ready.staging);
+                } else {
+                    ready.staging.destroy(ctx);
+                }
+                return Ok(Some((bytes, None)));
+            }
+            // Stale producer_gen: defer destruction safely behind the next batch fence.
+            self.pending_transient.owned_buffers.push(ready.staging);
+        } else if origin == crate::resident_surfaces::SurfaceOrigin::Leftover {
+            self.perf
+                .rest_copy_miss
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(None)
+    }
+
     #[expect(
         clippy::too_many_lines,
-        reason = "reads back color or depth+stencil resident surface via HOST_CACHED staging"
+        reason = "batches multiple resident surface readbacks into one staging buffer and submit"
     )]
+    fn readback_resident_surfaces_batch(
+        &mut self,
+        image_ids: &[u64],
+    ) -> Res<Vec<Option<ResidentSurfaceReadbackBytes>>> {
+        struct GpuReadbackJob {
+            slot: usize,
+            image_id: u64,
+            image: vk::Image,
+            old_layout: Lay,
+            base_format: vk::Format,
+            packing_meta: ResidentSurfacePackingMeta,
+            is_depth_stencil: bool,
+            width: u32,
+            height: u32,
+            depth: u32,
+            layers: u32,
+            image_has_stencil: bool,
+            primary_offset: u64,
+            primary_len: u64,
+            stencil_slice: Option<(u64, u64)>,
+        }
+
+        let mut results: Vec<Option<ResidentSurfaceReadbackBytes>> = vec![None; image_ids.len()];
+        let mut jobs: Vec<GpuReadbackJob> = Vec::with_capacity(image_ids.len());
+        let mut staging_cursor: u64 = 0;
+
+        for (slot, &image_id) in image_ids.iter().enumerate() {
+            if !self.deferred_rests.is_empty()
+                && self
+                    .resident_surfaces
+                    .find_by_image_id(image_id)
+                    .is_some_and(|e| e.deferred_leftover)
+            {
+                self.materialize_deferred_leftover_by_id(image_id)?;
+            }
+            let Some((
+                is_depth_stencil,
+                image,
+                old_layout,
+                base_format,
+                packing_meta,
+                width,
+                height,
+                depth,
+                layers,
+                bpp,
+                producer_gen,
+                origin,
+            )) = self.resident_surfaces.find_by_image_id(image_id).map(|e| {
+                (
+                    e.key.is_depth_stencil,
+                    e.image,
+                    e.current_layout,
+                    e.base_format,
+                    e.packing_meta.clone(),
+                    e.key.width,
+                    e.key.height,
+                    e.key.depth.max(1),
+                    e.key.array_layers.max(1),
+                    e.key.bpp_bytes,
+                    e.content.producer_gen(),
+                    e.origin,
+                )
+            })
+            else {
+                continue;
+            };
+            if let Some(ready_bytes) =
+                self.take_ready_rest_copy_bytes(image_id, is_depth_stencil, producer_gen, origin)?
+            {
+                if let Some(dst) = results.get_mut(slot) {
+                    *dst = Some(ready_bytes);
+                }
+                continue;
+            }
+            if is_depth_stencil {
+                let image_has_stencil = base_format != vk::Format::D32_SFLOAT;
+                let need_stencil = image_has_stencil && guest_zeta_needs_stencil(&packing_meta);
+                let d_u64 = u64::from(width)
+                    .checked_mul(u64::from(height))
+                    .and_then(|px| px.checked_mul(u64::from(layers)))
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or_else(|| {
+                        E::ReadbackError(String::from("depth_readback_size_overflow"))
+                    })?;
+                let primary_offset = staging_cursor.checked_next_multiple_of(16).ok_or_else(
+                    || E::ReadbackError(String::from("depth_readback_size_overflow")),
+                )?;
+                staging_cursor = primary_offset.checked_add(d_u64).ok_or_else(|| {
+                    E::ReadbackError(String::from("depth_readback_size_overflow"))
+                })?;
+                let stencil_slice = if need_stencil {
+                    let s_u64 = d_u64.wrapping_shr(2);
+                    let s_off = staging_cursor.checked_next_multiple_of(16).ok_or_else(|| {
+                        E::ReadbackError(String::from("depth_readback_size_overflow"))
+                    })?;
+                    staging_cursor = s_off.checked_add(s_u64).ok_or_else(|| {
+                        E::ReadbackError(String::from("depth_readback_size_overflow"))
+                    })?;
+                    Some((s_off, s_u64))
+                } else {
+                    None
+                };
+                jobs.push(GpuReadbackJob {
+                    slot,
+                    image_id,
+                    image,
+                    old_layout,
+                    base_format,
+                    packing_meta,
+                    is_depth_stencil: true,
+                    width,
+                    height,
+                    depth: 1,
+                    layers,
+                    image_has_stencil,
+                    primary_offset,
+                    primary_len: d_u64,
+                    stencil_slice,
+                });
+            } else {
+                let rb_u64 = u64::from(width)
+                    .checked_mul(u64::from(height))
+                    .and_then(|px| px.checked_mul(u64::from(depth)))
+                    .and_then(|px| px.checked_mul(u64::from(layers)))
+                    .and_then(|px| px.checked_mul(u64::from(bpp)))
+                    .ok_or_else(|| E::ReadbackError(String::from("readback_size_overflow")))?;
+                let primary_offset = staging_cursor
+                    .checked_next_multiple_of(16)
+                    .ok_or_else(|| E::ReadbackError(String::from("readback_size_overflow")))?;
+                staging_cursor = primary_offset
+                    .checked_add(rb_u64)
+                    .ok_or_else(|| E::ReadbackError(String::from("readback_size_overflow")))?;
+                jobs.push(GpuReadbackJob {
+                    slot,
+                    image_id,
+                    image,
+                    old_layout,
+                    base_format,
+                    packing_meta,
+                    is_depth_stencil: false,
+                    width,
+                    height,
+                    depth,
+                    layers,
+                    image_has_stencil: false,
+                    primary_offset,
+                    primary_len: rb_u64,
+                    stencil_slice: None,
+                });
+            }
+        }
+
+        if jobs.is_empty() {
+            return Ok(results);
+        }
+
+        let total_usize = usize::try_from(staging_cursor)
+            .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
+        let staging_buf = self.ensure_surface_readback_staging(staging_cursor)?;
+        let read_src_layout = if self.use_general_resident_layout {
+            Lay::GENERAL
+        } else {
+            Lay::TRANSFER_SRC_OPTIMAL
+        };
+        let cb = self.begin_command_buffer()?;
+        let copy_res = (|| -> Res<()> {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            for job in &jobs {
+                if job.is_depth_stencil {
+                    let aspect = if job.image_has_stencil {
+                        vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                    } else {
+                        vk::ImageAspectFlags::DEPTH
+                    };
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        job.image,
+                        aspect,
+                        job.old_layout,
+                        read_src_layout,
+                    );
+                    let d_copy = [vk::BufferImageCopy::default()
+                        .buffer_offset(job.primary_offset)
+                        .image_subresource(DEPTH_LAYERS.layer_count(job.layers))
+                        .image_extent(vk::Extent3D {
+                            width: job.width,
+                            height: job.height,
+                            depth: 1,
+                        })];
+                    // SAFETY: `job.image` is in `read_src_layout` and `staging_buf` fits
+                    // `[job.primary_offset .. job.primary_offset + job.primary_len)`.
+                    unsafe {
+                        dev.cmd_copy_image_to_buffer(
+                            cb,
+                            job.image,
+                            read_src_layout,
+                            staging_buf,
+                            &d_copy,
+                        );
+                    }
+                    if let Some((s_off, _)) = job.stencil_slice {
+                        let s_copy = [vk::BufferImageCopy::default()
+                            .buffer_offset(s_off)
+                            .image_subresource(STENCIL_LAYERS.layer_count(job.layers))
+                            .image_extent(vk::Extent3D {
+                                width: job.width,
+                                height: job.height,
+                                depth: 1,
+                            })];
+                        // SAFETY: `job.image` is in `read_src_layout` and `staging_buf` fits the
+                        // stencil slice at `s_off`.
+                        unsafe {
+                            dev.cmd_copy_image_to_buffer(
+                                cb,
+                                job.image,
+                                read_src_layout,
+                                staging_buf,
+                                &s_copy,
+                            );
+                        }
+                    }
+                } else {
+                    cmd_resident_surface_barrier_layers(
+                        dev,
+                        cb,
+                        job.image,
+                        vk::ImageAspectFlags::COLOR,
+                        job.layers,
+                        job.old_layout,
+                        read_src_layout,
+                    );
+                    let copy = [vk::BufferImageCopy::default()
+                        .buffer_offset(job.primary_offset)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: job.layers,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: job.width,
+                            height: job.height,
+                            depth: job.depth,
+                        })];
+                    // SAFETY: `job.image` is in `read_src_layout` and `staging_buf` fits
+                    // `[job.primary_offset .. job.primary_offset + job.primary_len)`.
+                    unsafe {
+                        dev.cmd_copy_image_to_buffer(
+                            cb,
+                            job.image,
+                            read_src_layout,
+                            staging_buf,
+                            &copy,
+                        );
+                    }
+                }
+            }
+            let post_bar = [make_readback_host_barrier(staging_buf, staging_cursor)];
+            // SAFETY: Makes all batched transfer writes visible to host read.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    Stg::TRANSFER,
+                    Stg::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &post_bar,
+                    &[],
+                );
+            }
+            Ok(())
+        })();
+        copy_res.and_then(|()| {
+            self.submit_and_wait_with_cause(cb, super::perf::SubmitCause::SurfRb)
+        })?;
+
+        for job in &jobs {
+            if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(job.image_id) {
+                entry.current_layout = read_src_layout;
+            }
+        }
+        let mapped = self
+            .surface_readback_staging
+            .as_ref()
+            .ok_or_else(finished_err)?
+            .mapped_slice(total_usize)?;
+
+        for job in jobs {
+            let p_off = usize::try_from(job.primary_offset)
+                .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
+            let p_len = usize::try_from(job.primary_len)
+                .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
+            let p_end = p_off
+                .checked_add(p_len)
+                .ok_or_else(|| E::ReadbackError(String::from("readback_size_overflow")))?;
+            let mut primary = mapped
+                .get(p_off..p_end)
+                .ok_or_else(|| E::ReadbackError(String::from("read_exceeds_buffer")))?
+                .to_vec();
+            if job.is_depth_stencil
+                && let ResidentSurfacePackingMeta::DepthStencil { zeta, .. } = job.packing_meta
+                && let Some(zfmt) = MaxwellZetaFormat::from_raw(zeta.format)
+                && matches!(
+                    zfmt,
+                    MaxwellZetaFormat::Z24UnormS8Uint
+                        | MaxwellZetaFormat::S8Z24Unorm
+                        | MaxwellZetaFormat::X8Z24Unorm
+                        | MaxwellZetaFormat::V8Z24Unorm
+                )
+            {
+                if job.base_format == vk::Format::D32_SFLOAT_S8_UINT {
+                    decode_f32_le_to_u24_le(&mut primary);
+                } else {
+                    for chunk in primary.as_chunks_mut::<4>().0 {
+                        if let Some(alpha) = chunk.get_mut(3) {
+                            *alpha = 0;
+                        }
+                    }
+                }
+            }
+            let stencil = match job.stencil_slice {
+                Some((s_off_u64, s_len_u64)) => {
+                    let s_off = usize::try_from(s_off_u64)
+                        .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
+                    let s_len = usize::try_from(s_len_u64)
+                        .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
+                    let s_end = s_off
+                        .checked_add(s_len)
+                        .ok_or_else(|| E::ReadbackError(String::from("readback_size_overflow")))?;
+                    Some(
+                        mapped
+                            .get(s_off..s_end)
+                            .ok_or_else(|| E::ReadbackError(String::from("read_exceeds_buffer")))?
+                            .to_vec(),
+                    )
+                }
+                None => None,
+            };
+            if let Some(dst) = results.get_mut(job.slot) {
+                *dst = Some((primary, stencil));
+            }
+        }
+        Ok(results)
+    }
+
     pub(crate) fn readback_resident_surface_by_image_id(
         &mut self,
         image_id: u64,
     ) -> Res<Option<ResidentSurfaceReadbackBytes>> {
-        if !self.deferred_rests.is_empty()
-            && self
-                .resident_surfaces
-                .find_by_image_id(image_id)
-                .is_some_and(|e| e.deferred_leftover)
-        {
-            self.materialize_deferred_leftover_by_id(image_id)?;
-        }
-        let Some((
-            key,
-            image,
-            old_layout,
-            base_format,
-            packing_meta,
-            width,
-            height,
-            bpp,
-            producer_gen,
-            origin,
-        )) = self.resident_surfaces.find_by_image_id(image_id).map(|e| {
-            (
-                e.key.clone(),
-                e.image,
-                e.current_layout,
-                e.base_format,
-                e.packing_meta.clone(),
-                e.key.width,
-                e.key.height,
-                e.key.bpp_bytes,
-                e.content.producer_gen(),
-                e.origin,
-            )
-        })
-        else {
-            return Ok(None);
-        };
-        if !key.is_depth_stencil {
-            if let Some(ready) = self.ready_rest_copies.remove(&image_id) {
-                if ready.producer_gen == producer_gen {
-                    match ready.fence {
-                        None => {
-                            self.perf
-                                .rest_copy_hit_pending
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if let Some(f) = self.submit_pending_batch_async_inner(
-                                super::ssbos::EagerSkip::None,
-                                super::perf::SubmitCause::SurfRb,
-                            )? {
-                                self.wait_for_early_copies(f.get())?;
-                            }
-                        }
-                        Some(f) => {
-                            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                            let (h, dev) = dev_handles(ctx)?;
-                            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
-                            let completed =
-                                unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
-                                    .unwrap_or(0);
-                            if completed >= f {
-                                self.perf
-                                    .rest_copy_hit_done
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            } else {
-                                self.perf
-                                    .rest_copy_hit_wait
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                self.wait_for_early_copies(f)?;
-                            }
-                        }
-                    }
-                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                    let bytes = ready.staging.read_host(ctx, ready.byte_len)?;
-                    if self.ready_rest_staging_pool.len()
-                        < super::hand_over::MAX_READY_REST_STAGING_POOL
-                    {
-                        self.ready_rest_staging_pool.push(ready.staging);
-                    } else {
-                        ready.staging.destroy(ctx);
-                    }
-                    return Ok(Some((bytes, None)));
-                }
-                // Stale producer_gen: defer destruction safely behind the next batch fence.
-                self.pending_transient.owned_buffers.push(ready.staging);
-            } else if origin == crate::resident_surfaces::SurfaceOrigin::Leftover {
-                self.perf
-                    .rest_copy_miss
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-
-        let (primary, stencil) = if key.is_depth_stencil {
-            let has_stencil = base_format != vk::Format::D32_SFLOAT;
-            let aspect = if has_stencil {
-                vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
-            } else {
-                vk::ImageAspectFlags::DEPTH
-            };
-            let layers = key.array_layers.max(1);
-            let d_u64 = u64::from(width)
-                .checked_mul(u64::from(height))
-                .and_then(|px| px.checked_mul(u64::from(layers)))
-                .and_then(|px| px.checked_mul(4))
-                .ok_or_else(|| E::ReadbackError(String::from("depth_readback_size_overflow")))?;
-            let d_usize = usize::try_from(d_u64)
-                .map_err(|_| E::ReadbackError(String::from("depth_readback_size_overflow")))?;
-            let d_staging = {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                VkBufferEntry::create_readback(ctx, d_u64, BufUse::TRANSFER_DST)?
-            };
-            let s_u64 = d_u64.wrapping_shr(2);
-            let s_usize = usize::try_from(s_u64).unwrap_or(0);
-            let s_staging = if has_stencil {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                Some(VkBufferEntry::create_readback(
-                    ctx,
-                    s_u64,
-                    BufUse::TRANSFER_DST,
-                )?)
-            } else {
-                None
-            };
-            let cb = self.begin_command_buffer()?;
-            let copy_res = (|| -> Res<()> {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let (_, dev) = dev_handles(ctx)?;
-                let read_src_layout = if self.use_general_resident_layout {
-                    Lay::GENERAL
-                } else {
-                    Lay::TRANSFER_SRC_OPTIMAL
-                };
-                cmd_resident_surface_barrier(dev, cb, image, aspect, old_layout, read_src_layout);
-                let d_copy = [vk::BufferImageCopy::default()
-                    .image_subresource(DEPTH_LAYERS.layer_count(layers))
-                    .image_extent(vk::Extent3D {
-                        width,
-                        height,
-                        depth: 1,
-                    })];
-                // SAFETY: `image` is in `read_src_layout` (`GENERAL` or `TRANSFER_SRC_OPTIMAL`) and `d_staging` fits `d_u64`.
-                unsafe {
-                    dev.cmd_copy_image_to_buffer(
-                        cb,
-                        image,
-                        read_src_layout,
-                        d_staging.buffer,
-                        &d_copy,
-                    );
-                }
-                let mut post_bars = vec![make_readback_host_barrier(d_staging.buffer, d_u64)];
-                if let Some(ref ss) = s_staging {
-                    let s_copy = [vk::BufferImageCopy::default()
-                        .image_subresource(STENCIL_LAYERS.layer_count(layers))
-                        .image_extent(vk::Extent3D {
-                            width,
-                            height,
-                            depth: 1,
-                        })];
-                    // SAFETY: `image` is in `read_src_layout` (`GENERAL` or `TRANSFER_SRC_OPTIMAL`) and `ss` fits `s_u64`.
-                    unsafe {
-                        dev.cmd_copy_image_to_buffer(
-                            cb,
-                            image,
-                            read_src_layout,
-                            ss.buffer,
-                            &s_copy,
-                        );
-                    }
-                    post_bars.push(make_readback_host_barrier(ss.buffer, s_u64));
-                }
-                // SAFETY: Makes transfer writes visible to host read.
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cb,
-                        Stg::TRANSFER,
-                        Stg::HOST,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &post_bars,
-                        &[],
-                    );
-                }
-                Ok(())
-            })();
-            let read_res = match copy_res.and_then(|()| {
-                self.submit_and_wait_with_cause(cb, super::perf::SubmitCause::SurfRb)
-            }) {
-                Ok(()) => {
-                    if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id) {
-                        entry.current_layout = if self.use_general_resident_layout {
-                            Lay::GENERAL
-                        } else {
-                            Lay::TRANSFER_SRC_OPTIMAL
-                        };
-                    }
-                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                    let mut depth_bytes = d_staging.read_host(ctx, d_usize)?;
-                    if let ResidentSurfacePackingMeta::DepthStencil { zeta, .. } = packing_meta
-                        && let Some(zfmt) = MaxwellZetaFormat::from_raw(zeta.format)
-                        && matches!(
-                            zfmt,
-                            MaxwellZetaFormat::Z24UnormS8Uint
-                                | MaxwellZetaFormat::S8Z24Unorm
-                                | MaxwellZetaFormat::X8Z24Unorm
-                                | MaxwellZetaFormat::V8Z24Unorm
-                        )
-                    {
-                        if base_format == vk::Format::D32_SFLOAT_S8_UINT {
-                            decode_f32_le_to_u24_le(&mut depth_bytes);
-                        } else {
-                            for chunk in depth_bytes.as_chunks_mut::<4>().0 {
-                                if let Some(alpha) = chunk.get_mut(3) {
-                                    *alpha = 0;
-                                }
-                            }
-                        }
-                    }
-                    let stencil_bytes = match s_staging {
-                        Some(ref ss) => Some(ss.read_host(ctx, s_usize)?),
-                        None => None,
-                    };
-                    Ok((depth_bytes, stencil_bytes))
-                }
-                Err(e) => Err(e),
-            };
-            if let Some(ctx) = self.context.as_ref() {
-                d_staging.destroy(ctx);
-                if let Some(ss) = s_staging {
-                    ss.destroy(ctx);
-                }
-            }
-            read_res?
-        } else {
-            let layers = key.array_layers.max(1);
-            let depth = key.depth.max(1);
-            let rb_u64 = u64::from(width)
-                .checked_mul(u64::from(height))
-                .and_then(|px| px.checked_mul(u64::from(depth)))
-                .and_then(|px| px.checked_mul(u64::from(layers)))
-                .and_then(|px| px.checked_mul(u64::from(bpp)))
-                .ok_or_else(|| E::ReadbackError(String::from("readback_size_overflow")))?;
-            let rb_usize = usize::try_from(rb_u64)
-                .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
-            let staging = {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                VkBufferEntry::create_readback(ctx, rb_u64, BufUse::TRANSFER_DST)?
-            };
-            let cb = self.begin_command_buffer()?;
-            let copy_res = (|| -> Res<()> {
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let (_, dev) = dev_handles(ctx)?;
-                let read_src_layout = if self.use_general_resident_layout {
-                    Lay::GENERAL
-                } else {
-                    Lay::TRANSFER_SRC_OPTIMAL
-                };
-                cmd_resident_surface_barrier_layers(
-                    dev,
-                    cb,
-                    image,
-                    vk::ImageAspectFlags::COLOR,
-                    layers,
-                    old_layout,
-                    read_src_layout,
-                );
-                let copy = [vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: layers,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width,
-                        height,
-                        depth,
-                    })];
-                // SAFETY: `image` is in `read_src_layout` (`GENERAL` or `TRANSFER_SRC_OPTIMAL`) and `staging` fits `rb_u64`.
-                unsafe {
-                    dev.cmd_copy_image_to_buffer(cb, image, read_src_layout, staging.buffer, &copy);
-                }
-                let post_bar = [make_readback_host_barrier(staging.buffer, rb_u64)];
-                // SAFETY: Makes transfer write visible to host read.
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cb,
-                        Stg::TRANSFER,
-                        Stg::HOST,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &post_bar,
-                        &[],
-                    );
-                }
-                Ok(())
-            })();
-            let read_res = match copy_res.and_then(|()| {
-                self.submit_and_wait_with_cause(cb, super::perf::SubmitCause::SurfRb)
-            }) {
-                Ok(()) => {
-                    if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id) {
-                        entry.current_layout = if self.use_general_resident_layout {
-                            Lay::GENERAL
-                        } else {
-                            Lay::TRANSFER_SRC_OPTIMAL
-                        };
-                    }
-                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                    staging.read_host(ctx, rb_usize)
-                }
-                Err(e) => Err(e),
-            };
-            if let Some(ctx) = self.context.as_ref() {
-                staging.destroy(ctx);
-            }
-            (read_res?, None)
-        };
-        Ok(Some((primary, stencil)))
+        let mut batch = self.readback_resident_surfaces_batch(&[image_id])?;
+        Ok(batch.pop().flatten())
     }
 
     pub(crate) fn readback_dirty_resident_surfaces(
@@ -1399,7 +1520,11 @@ impl Maxwell3dVkSession {
         phys_ranges: Option<&[(u64, u64)]>,
     ) -> Res<Vec<DirtySurfaceReadback>> {
         let image_ids = self.resident_surfaces.find_dirty_image_ids(phys_ranges);
-        let mut out = Vec::with_capacity(image_ids.len());
+        if image_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut meta = Vec::with_capacity(image_ids.len());
+        let mut live_ids = Vec::with_capacity(image_ids.len());
         for image_id in image_ids {
             let Some((key, owned_rows, producer_gen, packing_meta, origin)) =
                 self.resident_surfaces.find_by_image_id(image_id).map(|e| {
@@ -1434,9 +1559,15 @@ impl Maxwell3dVkSession {
                     }
                 }
             }
-            if let Some((color_or_depth_bytes, stencil_bytes)) =
-                self.readback_resident_surface_by_image_id(image_id)?
-            {
+            live_ids.push(image_id);
+            meta.push((image_id, key, owned_rows, producer_gen, packing_meta, origin));
+        }
+        let readbacks = self.readback_resident_surfaces_batch(&live_ids)?;
+        let mut out = Vec::with_capacity(meta.len());
+        for ((image_id, key, owned_rows, producer_gen, packing_meta, origin), rb_opt) in
+            meta.into_iter().zip(readbacks)
+        {
+            if let Some((color_or_depth_bytes, stencil_bytes)) = rb_opt {
                 out.push(DirtySurfaceReadback {
                     key,
                     owned_rows,
@@ -1450,6 +1581,15 @@ impl Maxwell3dVkSession {
             }
         }
         Ok(out)
+    }
+}
+
+fn guest_zeta_needs_stencil(packing_meta: &ResidentSurfacePackingMeta) -> bool {
+    match packing_meta {
+        ResidentSurfacePackingMeta::DepthStencil { zeta, .. } => {
+            MaxwellZetaFormat::from_raw(zeta.format).is_none_or(MaxwellZetaFormat::has_stencil)
+        }
+        _ => true,
     }
 }
 

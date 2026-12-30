@@ -587,6 +587,7 @@ pub struct Maxwell3dVkSession {
     depth_readback_staging: Option<VkBufferEntry>,
     stencil_upload_staging: Option<VkBufferEntry>,
     stencil_readback_staging: Option<VkBufferEntry>,
+    surface_readback_staging: Option<VkBufferEntry>,
     upload_arena: UploadArena,
     ubo_ring: UboRingBuffer,
     reusable_desc_pool: vk::DescriptorPool,
@@ -861,6 +862,7 @@ impl Maxwell3dVkSession {
             depth_readback_staging: None,
             stencil_upload_staging: None,
             stencil_readback_staging: None,
+            surface_readback_staging: None,
             upload_arena: UploadArena::default(),
             ubo_ring: UboRingBuffer::new(),
             reusable_desc_pool,
@@ -1341,6 +1343,9 @@ impl Maxwell3dVkSession {
             buf.destroy(ctx);
         }
         if let Some(buf) = self.stencil_readback_staging.take() {
+            buf.destroy(ctx);
+        }
+        if let Some(buf) = self.surface_readback_staging.take() {
             buf.destroy(ctx);
         }
         if let Some(depth) = self.depth_target.take() {

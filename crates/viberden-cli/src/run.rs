@@ -14655,7 +14655,7 @@ impl AsyncGpuPipelineBackend {
                                                             timing_enabled: data_perf_timing,
                                                             blit2d_ns: 0,
                                                         };
-                                                        let exec_res = back_exec.execute_op(
+                                                        let exec_res = back_exec.execute_op_typed(
                                                             other,
                                                             &mut data_bus,
                                                             &mut data_sink_3d,
@@ -15128,7 +15128,7 @@ impl AsyncGpuPipelineBackend {
                                                         viberden_frame_trace::Kind::Op,
                                                         op.kind_name(),
                                                     );
-                                                    if let Err(err) = back_exec.execute_op(
+                                                    if let Err(err) = back_exec.execute_op_typed(
                                                         op,
                                                         &mut bus,
                                                         &mut sink_3d,

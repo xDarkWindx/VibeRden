@@ -759,24 +759,29 @@ fn update_draw_snapshot_common_in_place(
     dst.rt0 = state.render_target_slots.first().copied().flatten();
     std::mem::swap(&mut dst.render_targets, &mut state.render_target_slots);
     dst.zeta = state.zeta;
-    dst.viewport = Maxwell3dViewportSnapshot {
-        scale: [
-            f32::from_bits(state.viewport_scale_bits[0]) * across,
-            f32::from_bits(state.viewport_scale_bits[1]) * down,
-            f32::from_bits(state.viewport_scale_bits[2]),
-        ],
-        translate: [
-            f32::from_bits(state.viewport_translate_bits[0]) * across,
-            f32::from_bits(state.viewport_translate_bits[1]) * down,
-            f32::from_bits(state.viewport_translate_bits[2]),
-        ],
-        clip: state.viewport.on_sample_grid(msaa_mode),
-    };
+    if prev_gens.viewport_scissor_gen != new_gens.viewport_scissor_gen
+        || new_gens.viewport_scissor_gen == 0
+        || dst.msaa_mode != msaa_mode
+    {
+        dst.viewport = Maxwell3dViewportSnapshot {
+            scale: [
+                f32::from_bits(state.viewport_scale_bits[0]) * across,
+                f32::from_bits(state.viewport_scale_bits[1]) * down,
+                f32::from_bits(state.viewport_scale_bits[2]),
+            ],
+            translate: [
+                f32::from_bits(state.viewport_translate_bits[0]) * across,
+                f32::from_bits(state.viewport_translate_bits[1]) * down,
+                f32::from_bits(state.viewport_translate_bits[2]),
+            ],
+            clip: state.viewport.on_sample_grid(msaa_mode),
+        };
+        dst.scissor = state.scissor.on_sample_grid(msaa_mode);
+    }
     dst.viewport_swizzle_raw = state.viewport_swizzle_raw;
     dst.attribute_skip_mask = state.attribute_skip_mask;
     dst.viewport_scale_offset_enable = state.viewport_scale_offset_enable;
     dst.depth_mode_minus_one_to_one = state.depth_mode_minus_one_to_one;
-    dst.scissor = state.scissor.on_sample_grid(msaa_mode);
     dst.depth_state = if state.zeta.is_some() {
         state.depth_state
     } else {

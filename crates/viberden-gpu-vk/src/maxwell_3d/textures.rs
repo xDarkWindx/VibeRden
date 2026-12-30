@@ -714,7 +714,7 @@ impl Maxwell3dVkSession {
                     aspect: upload.aspect,
                     mip_levels: upload.mip_levels,
                     array_layers: upload.array_layers,
-                    mip_regions: upload.mip_regions.clone(),
+                    mip_regions: Arc::from(upload.mip_regions),
                     astc_gpu_block_dims: upload.astc_gpu_block_dims,
                 });
             }
@@ -966,7 +966,7 @@ impl Maxwell3dVkSession {
                 view_layers: array_layers,
                 mip_levels: 1,
                 swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
-                mip_regions: Arc::from([Maxwell3dMipCopyRegion {
+                mip_regions: &[Maxwell3dMipCopyRegion {
                     mip_level: 0,
                     width: 1,
                     height: 1,
@@ -974,7 +974,7 @@ impl Maxwell3dVkSession {
                     buffer_offset: 0,
                     buffer_row_length: 0,
                     buffer_image_height: 0,
-                }]),
+                }],
                 data: &data,
                 sampler: Maxwell3dSamplerConfig::default(),
                 astc_gpu_block_dims: None,

@@ -120,6 +120,33 @@ impl DrawTransient {
     }
 
     pub(super) fn merge_from(&mut self, other: &mut Self) {
+        other.ib = None;
+        // Fast path for the 97%+ of steady-state resident draws that produce zero per-draw
+        // transient resources: one branchless OR across lengths replaces 21 `Vec::append` calls.
+        let any_vec = other.vbs.len()
+            | other.owned_buffers.len()
+            | other.pooled_depth_to_r32_bufs.len()
+            | other.compute_ubo_bufs.len()
+            | other.compute_ssbo_bufs.len()
+            | other.compute_transient_images.len()
+            | other.compute_texel_buffers.len()
+            | other.buffer_views.len()
+            | other.ssbos.len()
+            | other.storage_images.len()
+            | other.tex_stagings.len()
+            | other.retired_textures.len()
+            | other.pending_textures.len()
+            | other.transient_textures.len()
+            | other.feedback_images.len()
+            | other.pooled_feedback_images.len()
+            | other.retired_surfaces.len()
+            | other.dropped_images.len()
+            | other.retained_pipelines.len()
+            | other.retired_samplers.len()
+            | other.extra_desc_pools.len();
+        if any_vec == 0 && other.desc_pool == vk::DescriptorPool::null() && other.xfb.is_none() {
+            return;
+        }
         self.vbs.append(&mut other.vbs);
         self.owned_buffers.append(&mut other.owned_buffers);
         self.pooled_depth_to_r32_bufs
@@ -154,7 +181,6 @@ impl DrawTransient {
         if other.xfb.is_some() {
             self.xfb = other.xfb.take();
         }
-        other.ib = None;
     }
 
     pub(super) fn destroy_contents(&mut self, ctx: &VkHeadlessContext) {
@@ -2155,7 +2181,7 @@ impl Maxwell3dVkSession {
                 aspect: upload.aspect,
                 mip_levels: upload.mip_levels,
                 array_layers: upload.array_layers,
-                mip_regions: upload.mip_regions.clone(),
+                mip_regions: Arc::from(upload.mip_regions),
                 astc_gpu_block_dims: upload.astc_gpu_block_dims,
             });
         }

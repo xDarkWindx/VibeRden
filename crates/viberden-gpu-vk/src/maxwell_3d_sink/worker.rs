@@ -1295,6 +1295,8 @@ pub(super) struct WorkerState {
     pub(super) last_vram_sample: Option<Instant>,
     /// Last time mid-burst eager early-land completion was polled while busy.
     pub(super) last_early_land_poll: Option<Instant>,
+    /// Modulo counter throttling rare per-draw diagnostic atomic mirrors on `vk-worker`.
+    pub(super) draw_diag_tick: u32,
 }
 
 pub(super) fn session_needs_recreate_for_samples(
@@ -1329,7 +1331,7 @@ fn make_tex(tex: &DecodedTexture2d) -> (ShaderStage, u32, Maxwell3dTextureUpload
             view_layers: tex.view_layers,
             mip_levels: tex.mip_levels,
             swizzle: tex.swizzle,
-            mip_regions: tex.mip_regions.clone(),
+            mip_regions: &tex.mip_regions,
             data: &tex.pixels,
             astc_gpu_block_dims: tex.astc_gpu_block_dims,
             sampler: tex.sampler,
@@ -1701,7 +1703,7 @@ impl WorkerState {
                         view_layers: tex.view_layers,
                         mip_levels: tex.mip_levels,
                         swizzle: tex.swizzle,
-                        mip_regions: tex.mip_regions.clone(),
+                        mip_regions: &tex.mip_regions,
                         data: &tex.pixels,
                         astc_gpu_block_dims: tex.astc_gpu_block_dims,
                         sampler: tex.sampler,
@@ -1966,10 +1968,7 @@ impl WorkerState {
         let tex_2: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 2];
         let tex_3: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 3];
         let tex_4: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 4];
-        let tex_5: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 5];
-        let tex_6: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 6];
-        let tex_7: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 7];
-        let tex_8: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 8];
+        let mut tex_8: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 8];
         let tex_heap: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)>;
         let textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)] = match total_norm_tex
         {
@@ -2013,103 +2012,17 @@ impl WorkerState {
                     &[]
                 }
             }
-            5 => {
-                if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                ) {
-                    tex_5 = [
-                        make_tex(t0),
-                        make_tex(t1),
-                        make_tex(t2),
-                        make_tex(t3),
-                        make_tex(t4),
-                    ];
-                    &tex_5
-                } else {
-                    &[]
-                }
-            }
-            6 => {
-                if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) = (
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                ) {
-                    tex_6 = [
-                        make_tex(t0),
-                        make_tex(t1),
-                        make_tex(t2),
-                        make_tex(t3),
-                        make_tex(t4),
-                        make_tex(t5),
-                    ];
-                    &tex_6
-                } else {
-                    &[]
-                }
-            }
-            7 => {
-                if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5), Some(t6)) = (
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                ) {
-                    tex_7 = [
-                        make_tex(t0),
-                        make_tex(t1),
-                        make_tex(t2),
-                        make_tex(t3),
-                        make_tex(t4),
-                        make_tex(t5),
-                        make_tex(t6),
-                    ];
-                    &tex_7
-                } else {
-                    &[]
-                }
-            }
-            8 => {
-                if let (
-                    Some(t0),
-                    Some(t1),
-                    Some(t2),
-                    Some(t3),
-                    Some(t4),
-                    Some(t5),
-                    Some(t6),
-                    Some(t7),
-                ) = (
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                    tex_iter.next(),
-                ) {
-                    tex_8 = [
-                        make_tex(t0),
-                        make_tex(t1),
-                        make_tex(t2),
-                        make_tex(t3),
-                        make_tex(t4),
-                        make_tex(t5),
-                        make_tex(t6),
-                        make_tex(t7),
-                    ];
-                    &tex_8
+            5..=8 => {
+                if let Some(first) = tex_iter.next() {
+                    tex_8 = [make_tex(first); 8];
+                    let mut n = 1usize;
+                    for t in tex_iter {
+                        if let Some(slot) = tex_8.get_mut(n) {
+                            *slot = make_tex(t);
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    tex_8.get(..n).unwrap_or(&tex_8)
                 } else {
                     &[]
                 }
@@ -2134,6 +2047,20 @@ impl WorkerState {
         res
     }
 
+    #[cold]
+    #[inline(never)]
+    fn collect_inline_ssbos<'a>(
+        ssbos: &'a [(ShaderStage, u32, WorkerSsboSlice)],
+    ) -> Vec<(ShaderStage, u32, &'a [u8])> {
+        let mut out = Vec::new();
+        for (stage, binding, slice) in ssbos {
+            if let WorkerSsboSlice::Inline(bytes) = slice {
+                out.push((*stage, *binding, &bytes[..]));
+            }
+        }
+        out
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "builds the session request from one draw message"
@@ -2144,18 +2071,34 @@ impl WorkerState {
         textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
         force_flush: bool,
     ) -> Result<ResidentDrawOutput, VkBackendError> {
+        let diag_tick = self.draw_diag_tick;
+        self.draw_diag_tick = diag_tick.wrapping_add(1);
         let session = self.ensure_session_resident(&req.target)?;
-        let mut cbuf_stack: [(ShaderStage, u32, &[u8]); 16] = [(ShaderStage::Vertex, 0, &[]); 16];
+        let mut cbuf_4: [(ShaderStage, u32, &[u8]); 4];
+        let mut cbuf_16: [(ShaderStage, u32, &[u8]); 16];
         let cbuf_heap: Vec<(ShaderStage, u32, &[u8])>;
-        let cbuf_refs: &[(ShaderStage, u32, &[u8])] = if req.cbufs.len() <= 16 {
+        let cbuf_refs: &[(ShaderStage, u32, &[u8])] = if req.cbufs.is_empty() {
+            &[]
+        } else if req.cbufs.len() <= 4 {
+            cbuf_4 = [(ShaderStage::Vertex, 0, &[]); 4];
             let mut n = 0usize;
             for (st, slot, bytes) in &req.cbufs {
-                if let Some(dst) = cbuf_stack.get_mut(n) {
+                if let Some(dst) = cbuf_4.get_mut(n) {
                     *dst = (*st, *slot, bytes.as_slice());
                     n = n.saturating_add(1);
                 }
             }
-            cbuf_stack.get(..n).unwrap_or(&[])
+            cbuf_4.get(..n).unwrap_or(&[])
+        } else if req.cbufs.len() <= 16 {
+            cbuf_16 = [(ShaderStage::Vertex, 0, &[]); 16];
+            let mut n = 0usize;
+            for (st, slot, bytes) in &req.cbufs {
+                if let Some(dst) = cbuf_16.get_mut(n) {
+                    *dst = (*st, *slot, bytes.as_slice());
+                    n = n.saturating_add(1);
+                }
+            }
+            cbuf_16.get(..n).unwrap_or(&[])
         } else {
             cbuf_heap = req
                 .cbufs
@@ -2164,11 +2107,12 @@ impl WorkerState {
                 .collect();
             &cbuf_heap
         };
-        let mut vb_stack: [(u32, &[u8]); 8] = [(0, &[]); 8];
+        let mut vb_stack: [(u32, &[u8]); 8];
         let vb_heap: Vec<(u32, &[u8])>;
         let vb_refs: &[(u32, &[u8])] = if req.vertex_buffers.is_empty() {
             &[]
         } else if req.vertex_buffers.len() <= 8 {
+            vb_stack = [(0, &[]); 8];
             let mut n = 0usize;
             for (binding, bytes) in &req.vertex_buffers {
                 if let Some(dst) = vb_stack.get_mut(n) {
@@ -2240,40 +2184,36 @@ impl WorkerState {
                 .resident_ssbos
                 .note_resident_ubos(req.resident_ubos.iter().copied());
         }
-        let mut ssbo_stack: [(ShaderStage, u32, &[u8]); 16] = [(ShaderStage::Vertex, 0, &[]); 16];
-        let mut ssbo_heap: Vec<(ShaderStage, u32, &[u8])> = Vec::new();
+        let ssbo_heap: Vec<(ShaderStage, u32, &[u8])>;
         let ssbo_refs: &[(ShaderStage, u32, &[u8])] = if req.ssbos.is_empty() {
             &[]
         } else {
-            session
-                .resident_ssbos
-                .note_resident_bindings(req.ssbos.iter().filter_map(|(stage, binding, slice)| {
-                    match slice {
-                        WorkerSsboSlice::Resident {
-                            content_id,
-                            offset,
-                            len,
-                        } => Some((*stage, *binding, *content_id, *offset, *len)),
-                        WorkerSsboSlice::Inline(_) => None,
-                    }
-                }));
-            let mut n = 0usize;
+            session.resident_ssbos.begin_resident_bindings();
+            let mut has_inline = false;
             for (stage, binding, slice) in &req.ssbos {
-                if let WorkerSsboSlice::Inline(bytes) = slice {
-                    if let Some(slot) = ssbo_stack.get_mut(n) {
-                        *slot = (*stage, *binding, &bytes[..]);
-                    } else {
-                        if ssbo_heap.is_empty() {
-                            ssbo_heap.extend_from_slice(&ssbo_stack);
-                        }
-                        ssbo_heap.push((*stage, *binding, &bytes[..]));
+                match slice {
+                    WorkerSsboSlice::Resident {
+                        content_id,
+                        offset,
+                        len,
+                    } => {
+                        session.resident_ssbos.push_resident_binding(
+                            *stage,
+                            *binding,
+                            *content_id,
+                            *offset,
+                            *len,
+                        );
                     }
-                    n = n.saturating_add(1);
+                    WorkerSsboSlice::Inline(_) => {
+                        has_inline = true;
+                    }
                 }
             }
-            if ssbo_heap.is_empty() {
-                ssbo_stack.get(..n).unwrap_or(&ssbo_stack)
+            if !has_inline {
+                &[]
             } else {
+                ssbo_heap = Self::collect_inline_ssbos(&req.ssbos);
                 &ssbo_heap
             }
         };
@@ -2380,26 +2320,28 @@ impl WorkerState {
             },
             force_flush,
         )?;
-        let pipelines_evicted = session.pipelines_evicted();
-        let ssbo_dirty = session.ssbo_conservative_dirty_bytes();
-        let oob_draws = session.oob_vertex_index_draws();
-        let emulated_d24 = zeta_depth_fmt.is_some_and(|df| {
-            df == MaxwellDepthFormat::D24UnormS8Uint
-                && !session.device_limits().d24_unorm_s8_supported
-        });
-        if self.pipelines_evicted.load(Ordering::Relaxed) != pipelines_evicted {
-            self.pipelines_evicted
-                .store(pipelines_evicted, Ordering::Relaxed);
+        if force_flush || (diag_tick & 63) == 0 {
+            let pipelines_evicted = session.pipelines_evicted();
+            let ssbo_dirty = session.ssbo_conservative_dirty_bytes();
+            let oob_draws = session.oob_vertex_index_draws();
+            let emulated_d24 = zeta_depth_fmt.is_some_and(|df| {
+                df == MaxwellDepthFormat::D24UnormS8Uint
+                    && !session.device_limits().d24_unorm_s8_supported
+            });
+            if self.pipelines_evicted.load(Ordering::Relaxed) != pipelines_evicted {
+                self.pipelines_evicted
+                    .store(pipelines_evicted, Ordering::Relaxed);
+            }
+            if self.ssbo_conservative_dirty_bytes.load(Ordering::Relaxed) != ssbo_dirty {
+                self.ssbo_conservative_dirty_bytes
+                    .store(ssbo_dirty, Ordering::Relaxed);
+            }
+            if self.oob_vertex_index_draws.load(Ordering::Relaxed) != oob_draws {
+                self.oob_vertex_index_draws
+                    .store(oob_draws, Ordering::Relaxed);
+            }
+            self.sync_depth_diagnostics(Some(emulated_d24));
         }
-        if self.ssbo_conservative_dirty_bytes.load(Ordering::Relaxed) != ssbo_dirty {
-            self.ssbo_conservative_dirty_bytes
-                .store(ssbo_dirty, Ordering::Relaxed);
-        }
-        if self.oob_vertex_index_draws.load(Ordering::Relaxed) != oob_draws {
-            self.oob_vertex_index_draws
-                .store(oob_draws, Ordering::Relaxed);
-        }
-        self.sync_depth_diagnostics(Some(emulated_d24));
         Ok(out)
     }
 
@@ -2655,7 +2597,30 @@ impl WorkerState {
         );
     }
 
+    fn sync_session_draw_diagnostics(&self) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let pipelines_evicted = session.pipelines_evicted();
+        if self.pipelines_evicted.load(Ordering::Relaxed) != pipelines_evicted {
+            self.pipelines_evicted
+                .store(pipelines_evicted, Ordering::Relaxed);
+        }
+        let ssbo_dirty = session.ssbo_conservative_dirty_bytes();
+        if self.ssbo_conservative_dirty_bytes.load(Ordering::Relaxed) != ssbo_dirty {
+            self.ssbo_conservative_dirty_bytes
+                .store(ssbo_dirty, Ordering::Relaxed);
+        }
+        let oob_draws = session.oob_vertex_index_draws();
+        if self.oob_vertex_index_draws.load(Ordering::Relaxed) != oob_draws {
+            self.oob_vertex_index_draws
+                .store(oob_draws, Ordering::Relaxed);
+        }
+        self.sync_depth_diagnostics(None);
+    }
+
     fn handle_shutdown(&mut self) -> Result<ValidationReport, VkBackendError> {
+        self.sync_session_draw_diagnostics();
         self.close_rdc_capture();
         self.save_pipeline_cache_if_configured();
         self.sync_swapchain_stats();
@@ -2679,6 +2644,7 @@ impl WorkerState {
             Some(s) => s.flush_pending_batch(),
             None => Ok(()),
         };
+        self.sync_session_draw_diagnostics();
         self.finish_resident_op(
             before_rev,
             before_topo_rev,
@@ -3805,7 +3771,7 @@ impl WorkerState {
                                 view_layers: tex.view_layers,
                                 mip_levels: tex.mip_levels,
                                 swizzle: tex.swizzle,
-                                mip_regions: tex.mip_regions.clone(),
+                                mip_regions: &tex.mip_regions,
                                 data: &tex.pixels,
                                 astc_gpu_block_dims: tex.astc_gpu_block_dims,
                                 sampler: tex.sampler,

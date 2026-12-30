@@ -294,7 +294,7 @@ pub(super) fn heap_texture_uploads(
                         view_layers: tex.view_layers,
                         mip_levels: tex.mip_levels,
                         swizzle: tex.swizzle,
-                        mip_regions: tex.mip_regions.clone(),
+                        mip_regions: &tex.mip_regions,
                         data: &tex.pixels,
                         astc_gpu_block_dims: tex.astc_gpu_block_dims,
                         sampler: tex.sampler,

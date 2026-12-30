@@ -632,7 +632,7 @@ impl Maxwell3dVkSession {
                     is_bc: is_bc_vk_format(tex.vk_format),
                     aspect: tex.aspect,
                     swizzle: tex.swizzle,
-                    mip_regions: tex.mip_regions.clone(),
+                    mip_regions: &tex.mip_regions,
                     data: &tex.pixels,
                     sampler: tex.sampler,
                     astc_gpu_block_dims: None,

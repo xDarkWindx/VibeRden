@@ -526,12 +526,31 @@ impl ResidentSsboBuffers {
         self.total_bytes
     }
 
+    #[inline]
+    pub(crate) fn begin_resident_bindings(&mut self) {
+        self.seq = self.seq.saturating_add(1);
+        self.draw_resident_bindings.clear();
+    }
+
+    #[inline]
+    pub(crate) fn push_resident_binding(
+        &mut self,
+        stage: ShaderStage,
+        binding: u32,
+        content_id: u64,
+        offset: u64,
+        len: usize,
+    ) {
+        self.draw_resident_bindings
+            .push((stage.as_u8(), binding, content_id, offset, len));
+    }
+
+    #[cfg(test)]
     pub(crate) fn note_resident_bindings(
         &mut self,
         bindings: impl IntoIterator<Item = (ShaderStage, u32, u64, u64, usize)>,
     ) {
-        self.seq = self.seq.saturating_add(1);
-        self.draw_resident_bindings.clear();
+        self.begin_resident_bindings();
         self.draw_resident_bindings.extend(
             bindings
                 .into_iter()

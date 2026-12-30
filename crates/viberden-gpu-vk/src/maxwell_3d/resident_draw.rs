@@ -161,6 +161,11 @@ pub(super) struct ResidentDrawScratch {
     ubo_gpu_copies: Vec<(vk::Buffer, u64, vk::Buffer, u64)>,
     /// The buffers of guest memory that the draw reads.
     read_buffers: Vec<u64>,
+    /// Reusable batch arrays for `vkCmdBindVertexBuffers2` coalescing (avoids 384-byte stack
+    /// zero-initialization on every draw).
+    vb_run_bufs: [vk::Buffer; 16],
+    vb_run_offs: [u64; 16],
+    vb_run_sizes: [u64; 16],
 }
 
 impl ResidentDrawScratch {
@@ -267,9 +272,14 @@ impl Maxwell3dVkSession {
                 self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::BatchCap)?;
             }
         }
-        let mut transient =
-            std::mem::replace(&mut self.draw_transient_scratch, DrawTransient::empty());
-        let mut scratch = std::mem::take(&mut self.resident_draw_scratch);
+        let mut transient = self
+            .draw_transient_scratch
+            .take()
+            .unwrap_or_else(|| Box::new(DrawTransient::empty()));
+        let mut scratch = self
+            .resident_draw_scratch
+            .take()
+            .unwrap_or_else(|| Box::new(ResidentDrawScratch::default()));
         scratch.clear();
         let mut tex_uploads = std::mem::take(&mut scratch.tex_uploads);
         // Always apply main-thread cache evictions and resident SSBO/geom updates before any
@@ -287,11 +297,11 @@ impl Maxwell3dVkSession {
             let apply_res = self.upload_resident_ssbos(req.ssbo_updates);
             if let Err(e) = apply_res {
                 let _ = self.flush_pending_batch();
-                self.retire(std::mem::replace(&mut transient, DrawTransient::empty()));
+                self.retire(std::mem::replace(&mut *transient, DrawTransient::empty()));
                 self.batch_retained_pipelines.clear();
                 scratch.tex_uploads = tex_uploads;
-                self.resident_draw_scratch = scratch;
-                self.draw_transient_scratch = transient;
+                self.resident_draw_scratch = Some(scratch);
+                self.draw_transient_scratch = Some(transient);
                 return Err(e);
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ssbo_ns, t_ss_upd);
@@ -348,7 +358,7 @@ impl Maxwell3dVkSession {
             self.uniform_keep_cache.clear();
             self.desc_set_cache.clear();
             self.retire_persistent_desc_pool();
-            self.retire(std::mem::replace(&mut transient, DrawTransient::empty()));
+            self.retire(std::mem::replace(&mut *transient, DrawTransient::empty()));
             self.batch_retained_pipelines.clear();
             let t_ret = self.perf.start_timer();
             let live: FxHashSet<vk::Image> = self
@@ -369,8 +379,8 @@ impl Maxwell3dVkSession {
         tex_uploads.clear();
         scratch.tex_uploads = tex_uploads;
         scratch.clear();
-        self.resident_draw_scratch = scratch;
-        self.draw_transient_scratch = transient;
+        self.resident_draw_scratch = Some(scratch);
+        self.draw_transient_scratch = Some(transient);
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_draw_ns, t_draw);
         res
     }
@@ -1206,6 +1216,11 @@ impl Maxwell3dVkSession {
             None
         };
         let ubo_gpu_copies = &scratch.ubo_gpu_copies;
+        let has_writable_resources = (!transient.ssbos.is_empty()
+            && transient.ssbos.iter().any(|(_, w, ..)| *w))
+            || (!transient.storage_images.is_empty()
+                && transient.storage_images.iter().any(|s| s.writable))
+            || transient.xfb.as_ref().is_some_and(XfbCapture::is_read_back);
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_desc_ns, t_desc);
 
         let t_rec = self.perf.start_timer();
@@ -2098,12 +2113,10 @@ impl Maxwell3dVkSession {
                     }
                 }
                 // Coalesce contiguous dirty vertex-buffer bindings into batched
-                // `vkCmdBindVertexBuffers2` calls (typically 1 call per draw instead of 1 per VB).
+                // `vkCmdBindVertexBuffers2` calls (typically 1 call per draw instead of 1 per VB),
+                // reusing arrays in `scratch` so draws do not zero-init 384 bytes on the stack.
                 let mut run_first: u32 = 0;
                 let mut run_len: usize = 0;
-                let mut run_bufs = [vk::Buffer::null(); 16];
-                let mut run_offs = [0u64; 16];
-                let mut run_sizes = [0u64; 16];
                 let flush_vb_run = |first: u32,
                                     len: usize,
                                     bufs: &[vk::Buffer; 16],
@@ -2133,16 +2146,22 @@ impl Maxwell3dVkSession {
                         && (binding != run_first.saturating_add(u32::try_from(run_len).unwrap_or(u32::MAX))
                             || run_len >= 16)
                     {
-                        flush_vb_run(run_first, run_len, &run_bufs, &run_offs, &run_sizes);
+                        flush_vb_run(
+                            run_first,
+                            run_len,
+                            &scratch.vb_run_bufs,
+                            &scratch.vb_run_offs,
+                            &scratch.vb_run_sizes,
+                        );
                         run_len = 0;
                     }
                     if run_len == 0 {
                         run_first = binding;
                     }
                     if let (Some(sb), Some(so), Some(ss)) = (
-                        run_bufs.get_mut(run_len),
-                        run_offs.get_mut(run_len),
-                        run_sizes.get_mut(run_len),
+                        scratch.vb_run_bufs.get_mut(run_len),
+                        scratch.vb_run_offs.get_mut(run_len),
+                        scratch.vb_run_sizes.get_mut(run_len),
                     ) {
                         *sb = buf;
                         *so = offset;
@@ -2150,7 +2169,13 @@ impl Maxwell3dVkSession {
                         run_len = run_len.saturating_add(1);
                     }
                 }
-                flush_vb_run(run_first, run_len, &run_bufs, &run_offs, &run_sizes);
+                flush_vb_run(
+                    run_first,
+                    run_len,
+                    &scratch.vb_run_bufs,
+                    &scratch.vb_run_offs,
+                    &scratch.vb_run_sizes,
+                );
                 let cond_state = if req.cond_seq != 0 {
                     self.zpass.cond_state(req.cond_seq)
                 } else {
@@ -2207,10 +2232,7 @@ impl Maxwell3dVkSession {
                         cmd_end_xfb(tfb, cb, xfb);
                     }
                     draw_inv_res?;
-                    let has_writable_draw_res = transient.ssbos.iter().any(|(_, w, ..)| *w)
-                        || transient.storage_images.iter().any(|s| s.writable)
-                        || transient.xfb.as_ref().is_some_and(XfbCapture::is_read_back);
-                    if has_writable_draw_res {
+                    if has_writable_resources {
                         self.end_active_render_pass(&dev, cb);
                         cmd_ssbo_write_barrier_if_needed(&dev, cb, &transient.ssbos);
                         record_storage_images_readback(&dev, cb, &transient.storage_images);
@@ -2270,9 +2292,6 @@ impl Maxwell3dVkSession {
             }
             self.resident_ssbos.ask_early_copies(req.early_copies);
         }
-        let has_writable_resources = transient.ssbos.iter().any(|(_, w, ..)| *w)
-            || transient.storage_images.iter().any(|s| s.writable)
-            || transient.xfb.as_ref().is_some_and(XfbCapture::is_read_back);
         let can_defer =
             self.can_defer_current_op(force_flush, has_writable_resources, transient.desc_pool);
         let (ssbo_readbacks, storage_image_readbacks, xfb_readbacks) = if can_defer {

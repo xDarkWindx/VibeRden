@@ -1054,7 +1054,7 @@ pub struct Maxwell3dMipCopyRegion {
 }
 
 /// Generalized Maxwell texture upload descriptor (1D/2D/3D/Array/Cube, mipmaps, BC1–BC7, swizzle).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Maxwell3dTextureUpload<'a> {
     pub vk_format: vk::Format,
     pub is_bc: bool,
@@ -1069,7 +1069,7 @@ pub struct Maxwell3dTextureUpload<'a> {
     pub view_layers: u32,
     pub mip_levels: u32,
     pub swizzle: [vk::ComponentSwizzle; 4],
-    pub mip_regions: std::sync::Arc<[Maxwell3dMipCopyRegion]>,
+    pub mip_regions: &'a [Maxwell3dMipCopyRegion],
     pub data: &'a [u8],
     pub sampler: Maxwell3dSamplerConfig,
     /// When `Some((block_w, block_h))`, `data` holds linear deswizzled 16-byte ASTC blocks to be

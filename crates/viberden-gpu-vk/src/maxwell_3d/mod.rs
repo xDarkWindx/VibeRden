@@ -415,6 +415,27 @@ const fn finished_err() -> E {
     vk_err("maxwell_session_finished", vk::Result::ERROR_DEVICE_LOST)
 }
 
+const LOCAL_PIPE_FAST_SLOTS: usize = 128;
+const LOCAL_PIPE_FAST_MASK: usize = LOCAL_PIPE_FAST_SLOTS - 1;
+const SAMPLER_L1_SLOTS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct LocalPipeFastSlot {
+    preamble_id: u64,
+    formats_packed: u64,
+    misc_packed: u32,
+    slab_idx: u32,
+}
+
+impl LocalPipeFastSlot {
+    const EMPTY: Self = Self {
+        preamble_id: 0,
+        formats_packed: 0,
+        misc_packed: 0,
+        slab_idx: u32::MAX,
+    };
+}
+
 struct LocalPipelineCacheEntry {
     vs_digest: ShaderBytecodeDigest,
     tcs_digest: Option<ShaderBytecodeDigest>,
@@ -432,6 +453,7 @@ struct LocalPipelineCacheEntry {
     blend_states: [BlendState; MAX_COLOR_ATTACHMENTS],
     blend_state_len: u8,
     rasterizer_state: RasterizerState,
+    rast_masks_zero: bool,
     xfb: Option<Arc<viberden_shader::XfbConfig>>,
     pipe: Arc<Maxwell3dVkPipeline>,
 }
@@ -499,11 +521,13 @@ pub struct Maxwell3dVkSession {
     resident_tex_l1: Box<[Option<ResidentTexL1Entry>]>,
     texel_buffers: ResidentTexelBuffers,
     resident_surfaces: ResidentSurfaceTable,
-    format_blend_cache: FxHashMap<vk::Format, bool>,
+    /// Direct lookup table indexed by `(rt_format as u32) - 0xC0`: `0=unknown, 1=false, 2=true`.
+    rt_format_blend_support: [u8; 64],
     format_features: FxHashMap<vk::Format, vk::FormatFeatureFlags>,
     compute_state: ResidentComputeState,
     unkeyed_texture_seq: u64,
     sampler_cache: FxHashMap<Maxwell3dSamplerConfig, SamplerCacheEntry>,
+    sampler_l1: [Option<(Maxwell3dSamplerConfig, vk::Sampler)>; SAMPLER_L1_SLOTS],
     sampler_seq: u64,
     rt_upload_staging: Vec<Option<VkBufferEntry>>,
     rt_readback_staging: Vec<Option<VkBufferEntry>>,
@@ -576,6 +600,7 @@ pub struct Maxwell3dVkSession {
     /// with precomputed digests (cleared before `pool.destroy_cached_pipelines` and on eviction).
     local_pipeline_slab: Vec<LocalPipelineCacheEntry>,
     local_pipeline_cache: FxHashMap<u64, Vec<usize>>,
+    local_pipe_fast: [LocalPipeFastSlot; LOCAL_PIPE_FAST_SLOTS],
     last_local_pipelines: [usize; 8],
     local_pipe_count: usize,
     local_pipe_hits: u64,
@@ -713,8 +738,11 @@ impl Maxwell3dVkSession {
             &mut d24_emulated_via_d32_count,
             &mut depth_fallback_logs,
         );
-        let mut format_blend_cache = FxHashMap::default();
-        format_blend_cache.insert(target.vk_format, target.supports_blend);
+        let mut rt_format_blend_support = [0_u8; 64];
+        let rt_idx = (target.rt_format as u32).wrapping_sub(0xC0) as usize;
+        if let Some(slot) = rt_format_blend_support.get_mut(rt_idx) {
+            *slot = if target.supports_blend { 2 } else { 1 };
+        }
         let device_local_bytes = context
             .handles()
             .map_or(0, VkContextHandles::device_local_bytes);
@@ -756,11 +784,12 @@ impl Maxwell3dVkSession {
             resident_tex_l1: vec![None; RESIDENT_TEX_L1_SLOTS].into_boxed_slice(),
             texel_buffers: ResidentTexelBuffers::default(),
             resident_surfaces: ResidentSurfaceTable::from_device_local(device_local_bytes),
-            format_blend_cache,
+            rt_format_blend_support,
             format_features: FxHashMap::default(),
             compute_state: ResidentComputeState::default(),
             unkeyed_texture_seq: 0,
             sampler_cache: FxHashMap::default(),
+            sampler_l1: [None; SAMPLER_L1_SLOTS],
             sampler_seq: 0,
             rt_upload_staging: Vec::new(),
             rt_readback_staging: Vec::new(),
@@ -829,6 +858,7 @@ impl Maxwell3dVkSession {
             shader_builds: Arc::clone(&config.shader_builds),
             local_pipeline_slab: Vec::new(),
             local_pipeline_cache: FxHashMap::default(),
+            local_pipe_fast: [LocalPipeFastSlot::EMPTY; LOCAL_PIPE_FAST_SLOTS],
             last_local_pipelines: [usize::MAX; 8],
             local_pipe_count: 0,
             local_pipe_hits: 0,
@@ -1090,6 +1120,7 @@ impl Maxwell3dVkSession {
         }
         self.local_pipeline_cache.clear();
         self.local_pipeline_slab.clear();
+        self.local_pipe_fast.fill(LocalPipeFastSlot::EMPTY);
         self.last_local_pipelines = [usize::MAX; 8];
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);
@@ -1217,6 +1248,7 @@ impl Maxwell3dVkSession {
             slot.entry.destroy(dev);
         }
         self.resident_surfaces.destroy(dev);
+        self.sampler_l1.fill(None);
         for (_, entry) in std::mem::take(&mut self.sampler_cache) {
             // SAFETY: Device is idle and all command buffers referencing `sampler` have completed.
             unsafe { dev.destroy_sampler(entry.sampler, None) };

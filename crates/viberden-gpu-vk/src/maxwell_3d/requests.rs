@@ -393,6 +393,8 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) cached_max_index: MaxIndexScan,
     pub(crate) xfb_config: Option<&'a Arc<XfbConfig>>,
     pub(crate) xfb_buffers: &'a [XfbBufferTarget],
+    /// Monotonic ID of the immutable `CachedDrawPreamblePayload` (`0` when uncached or blends overridden).
+    pub(crate) preamble_id: u64,
     /// Monotonic deferred GPU conditional rendering predicate (`0` = unconditional).
     pub(crate) cond_seq: u64,
     pub(crate) kind: DrawKind<'a>,

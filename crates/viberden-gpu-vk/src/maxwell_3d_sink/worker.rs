@@ -410,9 +410,16 @@ pub(super) const INLINE_CBUF_CAP: usize = CbufData::INLINE;
 
 pub(crate) use viberden_gpu_core::maxwell::ConstBytes as CbufData;
 
+static NEXT_DRAW_PREAMBLE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn alloc_draw_preamble_id() -> u64 {
+    NEXT_DRAW_PREAMBLE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Immutable shaders + vertex layout + blend states shared across consecutive draws hitting
 /// [`LastDrawPreambleCache`], collapsing per-draw shader/layout/blend clones & swaps into one `Arc`.
 pub(super) struct CachedDrawPreamblePayload {
+    pub(super) preamble_id: u64,
     pub(super) vs_key: Option<ShaderCacheKey>,
     pub(super) vs_tr: Arc<TranslateResult>,
     pub(super) vs_bytecode: Arc<[u8]>,
@@ -2275,6 +2282,10 @@ impl WorkerState {
                 req.fs_pretranslated.as_ref().map(|(k, tr)| (k, tr)),
             )
         };
+        let preamble_id = match req.cached_preamble.as_ref() {
+            Some(p) if req.blend_states.is_empty() => p.preamble_id,
+            _ => 0,
+        };
         let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
         let out = session.execute_resident_draw(
             &ResidentDrawRequest {
@@ -2308,6 +2319,7 @@ impl WorkerState {
                 cached_max_index: req.cached_max_index,
                 xfb_config: req.xfb_config.as_ref(),
                 xfb_buffers: &req.xfb_buffers,
+                preamble_id,
                 cond_seq: req.cond_seq,
                 kind,
             },

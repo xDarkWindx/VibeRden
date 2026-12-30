@@ -2058,18 +2058,73 @@ pub(super) fn create_vk_pipeline_cache(
         .map_err(|e| vk_err("vkCreatePipelineCache", e))
 }
 
+#[inline(always)]
+fn pack_target_formats(target_formats: &[Option<(MaxwellRtFormat, bool)>]) -> u64 {
+    let mut packed = 0_u64;
+    for (idx, opt) in target_formats.iter().enumerate() {
+        if let Some((fmt, _)) = opt {
+            packed |= u64::from(*fmt as u8) << (idx * 8);
+        }
+    }
+    packed
+}
+
+#[inline(always)]
+const fn pack_pipe_misc(
+    fmt_len: usize,
+    topology: Maxwell3dTopology,
+    emulated_d24: bool,
+    depth_format: Option<MaxwellDepthFormat>,
+) -> u32 {
+    let topo_code: u32 = match topology {
+        Maxwell3dTopology::PointList => 0,
+        Maxwell3dTopology::LineList => 1,
+        Maxwell3dTopology::LineStrip => 2,
+        Maxwell3dTopology::TriangleList => 3,
+        Maxwell3dTopology::TriangleStrip => 4,
+        Maxwell3dTopology::TriangleFan => 5,
+        Maxwell3dTopology::Patches => 6,
+        Maxwell3dTopology::MeshGroups { task: false } => 7,
+        Maxwell3dTopology::MeshGroups { task: true } => 8,
+    };
+    let depth_code: u32 = match depth_format {
+        None => 0,
+        Some(MaxwellDepthFormat::D32SfloatS8Uint) => 1,
+        Some(MaxwellDepthFormat::D24UnormS8Uint) => 2,
+    };
+    ((fmt_len as u32) & 0xFF)
+        | (topo_code << 8)
+        | (if emulated_d24 { 1_u32 << 16 } else { 0 })
+        | (depth_code << 24)
+}
+
+#[inline(always)]
+const fn pipe_fast_slot_idx(preamble_id: u64, formats_packed: u64, misc_packed: u32) -> usize {
+    let h = preamble_id
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ formats_packed.wrapping_mul(0x517C_C1B7_2722_0A95)
+        ^ (misc_packed as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h >> 57) as usize) & super::LOCAL_PIPE_FAST_MASK
+}
+
 impl Maxwell3dVkSession {
+    #[inline(always)]
     pub(super) fn cached_rt_format_supports_blend(
         &mut self,
         rt_format: MaxwellRtFormat,
     ) -> Res<bool> {
-        let vk_format = map_rt_format_to_vk(rt_format);
-        if let Some(&supports_blend) = self.format_blend_cache.get(&vk_format) {
-            return Ok(supports_blend);
+        let idx = (rt_format as u32).wrapping_sub(0xC0) as usize;
+        if let Some(&cached) = self.rt_format_blend_support.get(idx)
+            && cached != 0
+        {
+            return Ok(cached == 2);
         }
+        let vk_format = map_rt_format_to_vk(rt_format);
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let supports_blend = verify_color_target_format_supported(ctx, vk_format)?;
-        self.format_blend_cache.insert(vk_format, supports_blend);
+        if let Some(slot) = self.rt_format_blend_support.get_mut(idx) {
+            *slot = if supports_blend { 2 } else { 1 };
+        }
         Ok(supports_blend)
     }
 
@@ -2147,6 +2202,7 @@ impl Maxwell3dVkSession {
         blend_states: &[BlendState],
         rasterizer_state: &RasterizerState,
         xfb: Option<&Arc<XfbConfig>>,
+        preamble_id: u64,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         let _ = self.context.as_ref().ok_or_else(finished_err)?;
         if target_formats.is_empty() {
@@ -2166,9 +2222,56 @@ impl Maxwell3dVkSession {
         let (depth_state, stencil_state) = depth_tests_of(depth_format, depth_state, stencil_state);
         // The limits are not in the key, so a pipeline already built says nothing about them.
         validate_depth_bounds(depth_state, &self.device_limits)?;
+        let fmt_len = target_formats.len();
+        let norm_depth = depth_state.normalized_for_key();
+        let norm_stencil = stencil_state.normalized_for_key();
+        let eff_poly = effective_polygon_mode(topology, rasterizer_state.polygon_mode);
+        let eff_alpha = canonical_alpha_test(rasterizer_state.alpha_test);
+
+        // Ultra-fast direct-mapped L1 hit keyed by `preamble_id` (unique per immutable
+        // `CachedDrawPreamblePayload` carrying `(vs_digest, fs_digest, vertex_layout, blend_states)`):
+        // avoids blend normalization, 320-byte `RasterizerState` copies, 8-slot MRU scans, and
+        // FxHashMap hashing on consecutive draws.
+        let fast_eligible =
+            preamble_id != 0 && tessellation.is_none() && gs_bytecode.is_none() && xfb.is_none();
+        let (fast_formats_packed, fast_misc_packed, fast_idx) = if fast_eligible {
+            let fp = pack_target_formats(target_formats);
+            let mp = pack_pipe_misc(fmt_len, topology, emulated_d24, depth_format);
+            let idx = pipe_fast_slot_idx(preamble_id, fp, mp);
+            if self.pool.pipelines_evicted() == self.local_pipe_evicted_seen {
+                let slot = self.local_pipe_fast[idx];
+                if slot.preamble_id == preamble_id
+                    && slot.formats_packed == fp
+                    && slot.misc_packed == mp
+                    && let Some(e) = self.local_pipeline_slab.get(slot.slab_idx as usize)
+                    && e.depth_state == norm_depth
+                    && e.stencil_state == norm_stencil
+                    && rasterizer_state.eq_normalized(
+                        &e.rasterizer_state,
+                        e.rast_masks_zero,
+                        eff_poly,
+                        eff_alpha,
+                    )
+                {
+                    let pipe_out = Arc::clone(&e.pipe);
+                    self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
+                    record_d24_early_z_unquantized_fallback(
+                        emulated_d24,
+                        depth_state,
+                        rasterizer_state,
+                        &mut self.d24_early_z_unquantized_fallback_count,
+                        &mut self.depth_fallback_logs,
+                    );
+                    return Ok(pipe_out);
+                }
+            }
+            (fp, mp, idx)
+        } else {
+            (0, 0, 0)
+        };
+
         let mut formats_arr = [None; MAX_COLOR_ATTACHMENTS];
         let mut norm_blends_arr = [BlendState::default(); MAX_COLOR_ATTACHMENTS];
-        let fmt_len = target_formats.len();
         for (idx, (&target, &blend)) in target_formats.iter().zip(blend_states.iter()).enumerate() {
             if let Some((rt_format, supports_blend)) = target {
                 validate_rt_blend_support(blend.enable, rt_format, supports_blend)?;
@@ -2212,18 +2315,12 @@ impl Maxwell3dVkSession {
             if cur_evicted != self.local_pipe_evicted_seen {
                 self.local_pipeline_cache.clear();
                 self.local_pipeline_slab.clear();
+                self.local_pipe_fast.fill(super::LocalPipeFastSlot::EMPTY);
                 self.last_local_pipelines = [usize::MAX; 8];
                 self.local_pipe_count = 0;
                 self.local_pipe_evicted_seen = cur_evicted;
             }
-            let norm_depth = depth_state.normalized_for_key();
-            let norm_stencil = stencil_state.normalized_for_key();
-            let norm_rast = RasterizerState {
-                polygon_mode: effective_polygon_mode(topology, rasterizer_state.polygon_mode),
-                alpha_test: canonical_alpha_test(rasterizer_state.alpha_test),
-                ..*rasterizer_state
-            };
-            let mut mru_hit: Option<(usize, Arc<Maxwell3dVkPipeline>)> = None;
+            let mut mru_hit: Option<(usize, usize, Arc<Maxwell3dVkPipeline>)> = None;
             for (pos, &cand_idx) in self.last_local_pipelines.iter().enumerate() {
                 if cand_idx == usize::MAX {
                     break;
@@ -2243,19 +2340,32 @@ impl Maxwell3dVkSession {
                     && e.emulated_d24 == emulated_d24
                     && usize::from(e.blend_state_len) == fmt_len
                     && e.blend_states.get(..fmt_len) == Some(norm_blends)
-                    && e.rasterizer_state == norm_rast
+                    && rasterizer_state.eq_normalized(
+                        &e.rasterizer_state,
+                        e.rast_masks_zero,
+                        eff_poly,
+                        eff_alpha,
+                    )
                     && e.vertex_layout == *vertex_layout
                     && xfb_matches(&e.xfb, xfb)
                 {
-                    mru_hit = Some((pos, Arc::clone(&e.pipe)));
+                    mru_hit = Some((pos, cand_idx, Arc::clone(&e.pipe)));
                     break;
                 }
             }
-            if let Some((pos, pipe_out)) = mru_hit {
+            if let Some((pos, cand_idx, pipe_out)) = mru_hit {
                 if pos > 0
                     && let Some(prefix) = self.last_local_pipelines.get_mut(..=pos)
                 {
                     prefix.rotate_right(1);
+                }
+                if fast_eligible && let Ok(slab_u32) = u32::try_from(cand_idx) {
+                    self.local_pipe_fast[fast_idx] = super::LocalPipeFastSlot {
+                        preamble_id,
+                        formats_packed: fast_formats_packed,
+                        misc_packed: fast_misc_packed,
+                        slab_idx: slab_u32,
+                    };
                 }
                 self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
                 record_d24_early_z_unquantized_fallback(
@@ -2283,7 +2393,7 @@ impl Maxwell3dVkSession {
                 norm_depth.hash(&mut h);
                 norm_stencil.hash(&mut h);
                 norm_blends.hash(&mut h);
-                norm_rast.hash(&mut h);
+                rasterizer_state.hash_normalized(&mut h, eff_poly, eff_alpha);
                 xfb.is_some().hash(&mut h);
                 h.finish()
             };
@@ -2304,7 +2414,12 @@ impl Maxwell3dVkSession {
                         && e.stencil_state == norm_stencil
                         && usize::from(e.blend_state_len) == fmt_len
                         && e.blend_states.get(..fmt_len) == Some(norm_blends)
-                        && e.rasterizer_state == norm_rast
+                        && rasterizer_state.eq_normalized(
+                            &e.rasterizer_state,
+                            e.rast_masks_zero,
+                            eff_poly,
+                            eff_alpha,
+                        )
                         && e.vertex_layout == *vertex_layout
                         && xfb_matches(&e.xfb, xfb))
                     .then(|| (idx, Arc::clone(&e.pipe)))
@@ -2312,6 +2427,14 @@ impl Maxwell3dVkSession {
             {
                 self.last_local_pipelines.rotate_right(1);
                 self.last_local_pipelines[0] = hit_idx;
+                if fast_eligible && let Ok(slab_u32) = u32::try_from(hit_idx) {
+                    self.local_pipe_fast[fast_idx] = super::LocalPipeFastSlot {
+                        preamble_id,
+                        formats_packed: fast_formats_packed,
+                        misc_packed: fast_misc_packed,
+                        slab_idx: slab_u32,
+                    };
+                }
                 self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
                 record_d24_early_z_unquantized_fallback(
                     emulated_d24,
@@ -2322,6 +2445,11 @@ impl Maxwell3dVkSession {
                 );
                 return Ok(pipe_out);
             }
+            let norm_rast = RasterizerState {
+                polygon_mode: eff_poly,
+                alpha_test: eff_alpha,
+                ..*rasterizer_state
+            };
             Some((
                 hash,
                 vs_d,
@@ -2376,11 +2504,13 @@ impl Maxwell3dVkSession {
             if self.local_pipe_count >= MAX_LOCAL_PIPE_CACHE_ENTRIES {
                 self.local_pipeline_cache.clear();
                 self.local_pipeline_slab.clear();
+                self.local_pipe_fast.fill(super::LocalPipeFastSlot::EMPTY);
                 self.last_local_pipelines = [usize::MAX; 8];
                 self.local_pipe_count = 0;
             }
             if let Ok(len_u8) = u8::try_from(fmt_len) {
                 let slab_idx = self.local_pipeline_slab.len();
+                let rast_masks_zero = norm_rast.tex_masks_all_zero();
                 self.local_pipeline_slab.push(LocalPipelineCacheEntry {
                     vs_digest: vs_d,
                     tcs_digest: tcs_d,
@@ -2398,11 +2528,20 @@ impl Maxwell3dVkSession {
                     blend_states: norm_blends_arr,
                     blend_state_len: len_u8,
                     rasterizer_state: norm_rast,
+                    rast_masks_zero,
                     xfb: xfb.cloned(),
                     pipe: Arc::clone(&pipe),
                 });
                 self.last_local_pipelines.rotate_right(1);
                 self.last_local_pipelines[0] = slab_idx;
+                if fast_eligible && let Ok(slab_u32) = u32::try_from(slab_idx) {
+                    self.local_pipe_fast[fast_idx] = super::LocalPipeFastSlot {
+                        preamble_id,
+                        formats_packed: fast_formats_packed,
+                        misc_packed: fast_misc_packed,
+                        slab_idx: slab_u32,
+                    };
+                }
                 self.local_pipeline_cache
                     .entry(hash)
                     .or_default()
@@ -2504,6 +2643,7 @@ impl Maxwell3dVkSession {
             blend_states,
             rasterizer_state,
             xfb,
+            0,
         )
     }
 }

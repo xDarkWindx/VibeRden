@@ -909,6 +909,7 @@ impl Maxwell3dVkSession {
                 blend_states,
                 &req.desc.rasterizer_state,
                 req.xfb_config,
+                req.preamble_id,
             )?;
             let eff_vp = effective_vk_viewport_for_depth_clamp(
                 vk_vp,

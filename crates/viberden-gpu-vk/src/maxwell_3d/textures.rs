@@ -370,9 +370,32 @@ impl Maxwell3dVkSession {
     ) -> Res<vk::Sampler> {
         self.sampler_seq = self.sampler_seq.saturating_add(1);
         let seq = self.sampler_seq;
+        // 8-slot MRU L1 front-end avoids hashing the ~60-byte `Maxwell3dSamplerConfig` in
+        // `sampler_cache` on every texture bind; only syncs `last_used` into `sampler_cache` when
+        // near `MAX_RESIDENT_SAMPLERS` eviction pressure so LRU eviction remains exact.
+        for pos in 0..self.sampler_l1.len() {
+            if let Some((cached_cfg, sampler)) = self.sampler_l1[pos]
+                && cached_cfg == cfg
+            {
+                if pos > 0
+                    && let Some(prefix) = self.sampler_l1.get_mut(..=pos)
+                {
+                    prefix.rotate_right(1);
+                }
+                if self.sampler_cache.len() >= MAX_RESIDENT_SAMPLERS.saturating_sub(64)
+                    && let Some(entry) = self.sampler_cache.get_mut(&cfg)
+                {
+                    entry.last_used = seq;
+                }
+                return Ok(sampler);
+            }
+        }
         if let Some(entry) = self.sampler_cache.get_mut(&cfg) {
             entry.last_used = seq;
-            return Ok(entry.sampler);
+            let sampler = entry.sampler;
+            self.sampler_l1.rotate_right(1);
+            self.sampler_l1[0] = Some((cfg, sampler));
+            return Ok(sampler);
         }
         let in_heap: HashSet<vk::Sampler> = (self.bindless_heap.as_ref())
             .filter(|_| self.sampler_cache.len() >= MAX_RESIDENT_SAMPLERS)
@@ -390,6 +413,7 @@ impl Maxwell3dVkSession {
                 .map(|(k, _)| *k)
         {
             if let Some(removed) = self.sampler_cache.remove(&evict_key) {
+                self.sampler_l1.fill(None);
                 self.retire(DrawTransient {
                     retired_samplers: vec![removed.sampler],
                     ..DrawTransient::empty()
@@ -420,6 +444,8 @@ impl Maxwell3dVkSession {
                 last_used: seq,
             },
         );
+        self.sampler_l1.rotate_right(1);
+        self.sampler_l1[0] = Some((cfg, sampler));
         Ok(sampler)
     }
 

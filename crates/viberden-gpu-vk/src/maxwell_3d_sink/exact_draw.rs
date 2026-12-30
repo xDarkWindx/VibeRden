@@ -2065,9 +2065,11 @@ impl super::data_stage::DataStage {
                 let sh_mesh_primitive_header = sh_mru.mesh_primitive_header;
                 let with_tables = sh_mru.with_tables.clone();
                 let stream_attr_ends = compute_stream_attr_ends(&vertex_layout)?;
+                let preamble_id = super::worker::alloc_draw_preamble_id();
                 let payload = if let Some(mut arc) = self.take_recycled_preamble_arc()
                     && let Some(p) = Arc::get_mut(&mut arc)
                 {
+                    p.preamble_id = preamble_id;
                     p.vs_key = vs_key;
                     p.vs_tr = vs_tr;
                     p.vs_bytecode = vs_bytecode;
@@ -2088,6 +2090,7 @@ impl super::data_stage::DataStage {
                     arc
                 } else {
                     Arc::new(CachedDrawPreamblePayload {
+                        preamble_id,
                         vs_key,
                         vs_tr,
                         vs_bytecode,

@@ -318,6 +318,144 @@ pub struct RasterizerState {
     pub shader_isa: ShaderIsa,
 }
 
+impl RasterizerState {
+    /// Returns `true` when all 15 per-stage `u128` texture-attribute bitmasks are zero (the
+    /// common case on ~99% of draws), letting pipeline lookup compare/hash in ~3 ns instead of
+    /// scanning 240 bytes of zeros.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn tex_masks_all_zero(&self) -> bool {
+        (self.vs_unnormalized_tex_mask
+            | self.tcs_unnormalized_tex_mask
+            | self.tes_unnormalized_tex_mask
+            | self.gs_unnormalized_tex_mask
+            | self.fs_unnormalized_tex_mask
+            | self.vs_uint_tex_mask
+            | self.vs_sint_tex_mask
+            | self.fs_uint_tex_mask
+            | self.fs_sint_tex_mask
+            | self.vs_sampled_buffer_tex_mask
+            | self.tcs_sampled_buffer_tex_mask
+            | self.tes_sampled_buffer_tex_mask
+            | self.gs_sampled_buffer_tex_mask
+            | self.fs_sampled_buffer_tex_mask)
+            == 0
+    }
+
+    /// Compares `self` (with normalized `eff_poly` and `eff_alpha`) against an already-normalized
+    /// cached `RasterizerState` without copying the ~320-byte struct onto the stack.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn eq_normalized(
+        &self,
+        cached_norm: &Self,
+        cached_masks_zero: bool,
+        eff_poly: PolygonMode,
+        eff_alpha: Option<viberden_shader::AlphaTestConfig>,
+    ) -> bool {
+        if self.cull_mode != cached_norm.cull_mode
+            || self.front_face != cached_norm.front_face
+            || eff_poly != cached_norm.polygon_mode
+            || self.depth_bias_mode != cached_norm.depth_bias_mode
+            || self.primitive_restart_mode != cached_norm.primitive_restart_mode
+            || self.depth_clamp_enable != cached_norm.depth_clamp_enable
+            || self.rasterizer_discard_enable != cached_norm.rasterizer_discard_enable
+            || self.sample_grid != cached_norm.sample_grid
+            || self.tex_sample_grid != cached_norm.tex_sample_grid
+            || self.alpha_to_coverage != cached_norm.alpha_to_coverage
+            || self.y_negate != cached_norm.y_negate
+            || self.mandated_early_z != cached_norm.mandated_early_z
+            || self.invert_point_coord_y != cached_norm.invert_point_coord_y
+            || self.convert_depth_mode_minus_one_to_one
+                != cached_norm.convert_depth_mode_minus_one_to_one
+            || self.user_clip_enable != cached_norm.user_clip_enable
+            || self.shader_isa != cached_norm.shader_isa
+            || eff_alpha != cached_norm.alpha_test
+            || self.fixed_point_size_bits != cached_norm.fixed_point_size_bits
+            || self.logic_op != cached_norm.logic_op
+            || self.lower_left_frag_coord_height_bits
+                != cached_norm.lower_left_frag_coord_height_bits
+            || self.viewport_swizzle != cached_norm.viewport_swizzle
+            || self.patch_control_points != cached_norm.patch_control_points
+            || self.geometry_passthrough != cached_norm.geometry_passthrough
+        {
+            return false;
+        }
+        if cached_masks_zero {
+            self.tex_masks_all_zero()
+        } else {
+            self.vs_unnormalized_tex_mask == cached_norm.vs_unnormalized_tex_mask
+                && self.tcs_unnormalized_tex_mask == cached_norm.tcs_unnormalized_tex_mask
+                && self.tes_unnormalized_tex_mask == cached_norm.tes_unnormalized_tex_mask
+                && self.gs_unnormalized_tex_mask == cached_norm.gs_unnormalized_tex_mask
+                && self.fs_unnormalized_tex_mask == cached_norm.fs_unnormalized_tex_mask
+                && self.vs_uint_tex_mask == cached_norm.vs_uint_tex_mask
+                && self.vs_sint_tex_mask == cached_norm.vs_sint_tex_mask
+                && self.fs_uint_tex_mask == cached_norm.fs_uint_tex_mask
+                && self.fs_sint_tex_mask == cached_norm.fs_sint_tex_mask
+                && self.vs_sampled_buffer_tex_mask == cached_norm.vs_sampled_buffer_tex_mask
+                && self.tcs_sampled_buffer_tex_mask == cached_norm.tcs_sampled_buffer_tex_mask
+                && self.tes_sampled_buffer_tex_mask == cached_norm.tes_sampled_buffer_tex_mask
+                && self.gs_sampled_buffer_tex_mask == cached_norm.gs_sampled_buffer_tex_mask
+                && self.fs_sampled_buffer_tex_mask == cached_norm.fs_sampled_buffer_tex_mask
+        }
+    }
+
+    /// Hashes `self` (with normalized `eff_poly` and `eff_alpha`) without copying the ~320-byte
+    /// struct and collapsing all-zero `u128` texture bitmasks into a single zero tag byte.
+    #[inline]
+    pub(crate) fn hash_normalized<H: std::hash::Hasher>(
+        &self,
+        h: &mut H,
+        eff_poly: PolygonMode,
+        eff_alpha: Option<viberden_shader::AlphaTestConfig>,
+    ) {
+        use std::hash::Hash as _;
+        self.cull_mode.hash(h);
+        self.front_face.hash(h);
+        self.fixed_point_size_bits.hash(h);
+        self.rasterizer_discard_enable.hash(h);
+        self.invert_point_coord_y.hash(h);
+        eff_alpha.hash(h);
+        self.viewport_swizzle.hash(h);
+        self.convert_depth_mode_minus_one_to_one.hash(h);
+        eff_poly.hash(h);
+        self.depth_bias_mode.hash(h);
+        self.primitive_restart_mode.hash(h);
+        self.logic_op.hash(h);
+        self.depth_clamp_enable.hash(h);
+        self.lower_left_frag_coord_height_bits.hash(h);
+        self.sample_grid.hash(h);
+        self.tex_sample_grid.hash(h);
+        self.alpha_to_coverage.hash(h);
+        self.y_negate.hash(h);
+        self.mandated_early_z.hash(h);
+        self.user_clip_enable.hash(h);
+        self.geometry_passthrough.hash(h);
+        self.patch_control_points.hash(h);
+        self.shader_isa.hash(h);
+        if self.tex_masks_all_zero() {
+            0_u8.hash(h);
+        } else {
+            1_u8.hash(h);
+            self.vs_unnormalized_tex_mask.hash(h);
+            self.tcs_unnormalized_tex_mask.hash(h);
+            self.tes_unnormalized_tex_mask.hash(h);
+            self.gs_unnormalized_tex_mask.hash(h);
+            self.fs_unnormalized_tex_mask.hash(h);
+            self.vs_uint_tex_mask.hash(h);
+            self.vs_sint_tex_mask.hash(h);
+            self.fs_uint_tex_mask.hash(h);
+            self.fs_sint_tex_mask.hash(h);
+            self.vs_sampled_buffer_tex_mask.hash(h);
+            self.tcs_sampled_buffer_tex_mask.hash(h);
+            self.tes_sampled_buffer_tex_mask.hash(h);
+            self.gs_sampled_buffer_tex_mask.hash(h);
+            self.fs_sampled_buffer_tex_mask.hash(h);
+        }
+    }
+}
+
 /// Depth comparison operator for [`DepthState`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompareOp {

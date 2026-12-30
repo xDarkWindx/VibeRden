@@ -1339,6 +1339,8 @@ pub(super) struct PreparedSet0 {
     dyn_offsets: [u32; MAX_DYNAMIC_UBOS],
     pub(super) allocated_from_reusable: bool,
     pub(super) allocated_from_persistent: bool,
+    /// The persistent pool gave no set, and this one comes from another pool.
+    pub(super) persistent_pool_refused: bool,
 }
 
 impl PartialEq for PreparedSet0 {
@@ -2582,6 +2584,7 @@ pub(super) fn prepare_descriptors(
         && ubo_gpu_copies.as_deref().is_none_or(Vec::is_empty)
         && persistent_pool != vk::DescriptorPool::null()
         && persistent_desc_cache.is_some();
+    let mut persistent_pool_refused = false;
     if use_persistent && let Some(cache) = persistent_desc_cache.as_deref_mut() {
         let cache_hash = match cache.get_hit_or_compute_hash(
             pipe.descriptor_set_layout,
@@ -2601,6 +2604,7 @@ pub(super) fn prepare_descriptors(
                     dyn_offsets,
                     allocated_from_reusable: false,
                     allocated_from_persistent: false,
+                    persistent_pool_refused,
                 }));
             }
             Err(hash) => {
@@ -2615,21 +2619,18 @@ pub(super) fn prepare_descriptors(
                 hash
             }
         };
-        let res = allocate_and_write_set0_descriptor_set(
-            dev,
-            pipe,
-            buffer_infos,
-            ssbo_infos,
-            image_infos,
-            &texel_buf_infos,
-            &storage_img_infos,
-            persistent_pool,
-            transient,
-        );
-        let allocated_from_persistent = transient.desc_pool == vk::DescriptorPool::null();
-        if let Ok(set) = &res
-            && allocated_from_persistent
-        {
+        // A driver may run out of a pool long before the number of sets that rotates it.
+        if let Some(set) = try_allocate_set(dev, persistent_pool, pipe.descriptor_set_layout) {
+            write_set0_descriptor_set(
+                dev,
+                pipe,
+                buffer_infos,
+                ssbo_infos,
+                image_infos,
+                &texel_buf_infos,
+                &storage_img_infos,
+                set,
+            );
             let ring_buf = ubo_ring
                 .as_ref()
                 .map_or(vk::Buffer::null(), |(r, _)| r.vk_buffer());
@@ -2641,22 +2642,21 @@ pub(super) fn prepare_descriptors(
                 image_infos,
                 &storage_img_infos,
                 ring_buf,
-                *set,
+                set,
             );
-        }
-        let res = res.map(|set| {
-            Some(PreparedSet0 {
+            if let (Some(p), Some(t)) = (perf, t_dset) {
+                Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
+            }
+            return Ok(Some(PreparedSet0 {
                 set,
                 dyn_offset_count,
                 dyn_offsets,
                 allocated_from_reusable: false,
-                allocated_from_persistent,
-            })
-        });
-        if let (Some(p), Some(t)) = (perf, t_dset) {
-            Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
+                allocated_from_persistent: true,
+                persistent_pool_refused: false,
+            }));
         }
-        return res;
+        persistent_pool_refused = true;
     }
     if !allow_persistent_desc {
         DESC_NP_ALLOW.fetch_add(1, Ordering::Relaxed);
@@ -2706,6 +2706,7 @@ pub(super) fn prepare_descriptors(
                     dyn_offsets,
                     allocated_from_reusable: false,
                     allocated_from_persistent: false,
+                    persistent_pool_refused,
                 }));
             }
             Err(hash) => {
@@ -2753,6 +2754,7 @@ pub(super) fn prepare_descriptors(
             dyn_offsets,
             allocated_from_reusable,
             allocated_from_persistent: false,
+            persistent_pool_refused,
         })
     });
     if let (Some(p), Some(t)) = (perf, t_dset) {
@@ -2781,24 +2783,7 @@ fn allocate_and_write_set0_descriptor_set(
     transient: &mut DrawTransient,
 ) -> Res<vk::DescriptorSet> {
     let set_layouts = [pipe.descriptor_set_layout];
-    let reusable_set = if reusable_pool == vk::DescriptorPool::null() {
-        None
-    } else {
-        let alloc_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(reusable_pool)
-            .set_layouts(&set_layouts);
-        let mut set = vk::DescriptorSet::null();
-        // SAFETY: `dev`, `reusable_pool`, and `pipe.descriptor_set_layout` are valid handles and
-        // `alloc_info.descriptor_set_count == 1`, so writing one handle into `set` is sound.
-        let alloc_res = unsafe {
-            (dev.fp_v1_0().allocate_descriptor_sets)(
-                dev.handle(),
-                &raw const alloc_info,
-                &raw mut set,
-            )
-        };
-        (alloc_res == vk::Result::SUCCESS).then_some(set)
-    };
+    let reusable_set = try_allocate_set(dev, reusable_pool, pipe.descriptor_set_layout);
 
     let ubo_desc_type = cbuf_desc_type(pipe.use_dynamic_ubos, false);
     let desc_set = if let Some(set) = reusable_set {
@@ -2882,6 +2867,58 @@ fn allocate_and_write_set0_descriptor_set(
         })?
     };
 
+    write_set0_descriptor_set(
+        dev,
+        pipe,
+        buffer_infos,
+        ssbo_infos,
+        image_infos,
+        texel_buf_infos,
+        storage_img_infos,
+        desc_set,
+    );
+    Ok(desc_set)
+}
+
+/// One set from `pool`, or `None` when the pool has no room for it.
+pub(super) fn try_allocate_set(
+    dev: &ash::Device,
+    pool: vk::DescriptorPool,
+    layout: vk::DescriptorSetLayout,
+) -> Option<vk::DescriptorSet> {
+    if pool == vk::DescriptorPool::null() {
+        return None;
+    }
+    let alloc_info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(std::slice::from_ref(&layout));
+    let mut set = vk::DescriptorSet::null();
+    // SAFETY: `dev`, `pool`, and `layout` are valid handles and
+    // `alloc_info.descriptor_set_count == 1`, so writing one handle into `set` is sound.
+    let alloc_res = unsafe {
+        (dev.fp_v1_0().allocate_descriptor_sets)(
+            dev.handle(),
+            &raw const alloc_info,
+            &raw mut set,
+        )
+    };
+    (alloc_res == vk::Result::SUCCESS && set != vk::DescriptorSet::null()).then_some(set)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one list of descriptors per kind of binding"
+)]
+fn write_set0_descriptor_set(
+    dev: &ash::Device,
+    pipe: &Maxwell3dVkPipeline,
+    buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+    ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+    image_infos: &[(u32, vk::DescriptorImageInfo)],
+    texel_buf_infos: &[(u32, vk::BufferView)],
+    storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+    desc_set: vk::DescriptorSet,
+) {
     let total_writes = buffer_infos
         .len()
         .saturating_add(ssbo_infos.len())
@@ -2960,7 +2997,6 @@ fn allocate_and_write_set0_descriptor_set(
         // SAFETY: `desc_set`, buffers, and image views/samplers are valid and idle.
         unsafe { dev.update_descriptor_sets(&writes, &[]) };
     }
-    Ok(desc_set)
 }
 
 /// Binds the bindless heap at set 1 when `pipe` reads it.

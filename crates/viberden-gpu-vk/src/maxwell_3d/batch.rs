@@ -46,6 +46,7 @@ pub(super) struct InFlightBatch {
 const MIN_BATCH_UPLOAD_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REUSABLE_DESC_POOL_ALLOCS_BEFORE_ROTATE: u32 = 6144;
 pub(super) const MAX_PERSISTENT_DESC_POOL_ALLOCS_BEFORE_ROTATE: u32 = 65_536;
+const MIN_PERSISTENT_DESC_POOL_ALLOCS_OF_A_FULL_ONE: u32 = 1024;
 
 pub(super) type PendingCoherenceCommit = (
     ResidentSurfaceKey,
@@ -413,6 +414,15 @@ impl Maxwell3dVkSession {
                 continue;
             }
             return Ok(safe_end);
+        }
+    }
+
+    /// Changes the persistent pool after it refused a set, which a driver that counts bytes does
+    /// long before [`MAX_PERSISTENT_DESC_POOL_ALLOCS_BEFORE_ROTATE`]. A pool that gave only a few
+    /// sets is not full: a new one would refuse the same set, as every pool does after a device loss.
+    pub(super) fn retire_full_persistent_desc_pool(&mut self) {
+        if self.persistent_desc_pool_allocs >= MIN_PERSISTENT_DESC_POOL_ALLOCS_OF_A_FULL_ONE {
+            self.retire_persistent_desc_pool();
         }
     }
 

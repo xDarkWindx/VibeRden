@@ -432,6 +432,10 @@ pub(super) struct DescPageStrikeState {
     pub(super) strikes: u8,
     pub(super) last_epoch: ContentEpoch,
     pub(super) last_frame: u64,
+    /// Last validated RO-armed `(page, epoch, gmmu_gen, host_epoch)` for this descriptor page so
+    /// sibling draw memos sharing the same TIC/TSC page reuse it lock-free without calling
+    /// `bus.arm_ro_gpu_range` (`HostMemory::lock_gate`).
+    pub(super) armed_stamp: Option<(PageIndex, ContentEpoch, Option<u64>, Option<u64>)>,
 }
 
 fn desc_pages_cooldown_ready_frame(
@@ -566,11 +570,23 @@ fn try_rearm_desc_pages(
     }
     let pre_rearm_writes = WritesSeen::now(bus);
     let pre_rearm_armed = bus.armed_invalidation_epoch();
+    let cur_gmmu = bus.gmmu_mapping_generation();
+    let cur_host = bus.host_mapping_epoch();
     let mut fresh_stamps: Vec<(PageIndex, ContentEpoch)> =
         Vec::with_capacity(tex_page_stamps.len().saturating_add(desc_pages.len()));
     let mut desc_stamps: Vec<(PageIndex, ContentEpoch)> = Vec::with_capacity(desc_pages.len());
     fresh_stamps.extend_from_slice(tex_page_stamps);
     for page_va in desc_pages {
+        if let Some(state) = desc_page_strikes.get(&page_va)
+            && let Some((pg, ep, s_gmmu, s_host)) = state.armed_stamp
+            && s_gmmu == cur_gmmu
+            && s_host == cur_host
+            && bus.validate_gpu_page_epochs(&[(pg, ep)])
+        {
+            desc_stamps.push((pg, ep));
+            fresh_stamps.push((pg, ep));
+            continue;
+        }
         let _arm_site =
             super::ssbo_cache::SsboArmSiteGuard::enter(super::ssbo_cache::ARM_RO_SITE_DRAW);
         match bus.arm_ro_gpu_range(GpuVAddr::new(page_va), ByteLen::new(0x1000)) {
@@ -580,6 +596,10 @@ fn try_rearm_desc_pages(
                     .map(|&(_, ep)| ep)
                     .max()
                     .unwrap_or(ContentEpoch::ZERO);
+                let single_stamp = match stamps.as_slice() {
+                    &[(pg, ep)] => Some((pg, ep, cur_gmmu, cur_host)),
+                    _ => None,
+                };
                 if let Some(state) = desc_page_strikes.get_mut(&page_va) {
                     if state.last_epoch != page_ep {
                         state.strikes = state
@@ -589,6 +609,7 @@ fn try_rearm_desc_pages(
                         state.last_epoch = page_ep;
                         state.last_frame = cur_frame;
                     }
+                    state.armed_stamp = single_stamp;
                 } else {
                     desc_page_strikes.insert(
                         page_va,
@@ -596,6 +617,7 @@ fn try_rearm_desc_pages(
                             strikes: 1,
                             last_epoch: page_ep,
                             last_frame: cur_frame,
+                            armed_stamp: single_stamp,
                         },
                     );
                 }
@@ -609,6 +631,7 @@ fn try_rearm_desc_pages(
                         strikes: u8::MAX,
                         last_epoch: ContentEpoch::ZERO,
                         last_frame: cur_frame,
+                        armed_stamp: None,
                     },
                 );
                 *desc_arm_blocked = true;

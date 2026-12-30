@@ -3462,10 +3462,13 @@ impl MaxwellFrontExecutor {
                         base.ahead = sink.take_recycled_constants_ahead();
                     }
                     let _ = sink.push_op(BackOp::DrawBase(base))?;
-                    if !self.maxwell_3d.has_recycled_draw_base()
-                        && let Some(recycled) = sink.take_recycled_draw_base()
-                    {
-                        self.maxwell_3d.push_recycled_draw_base(recycled);
+                    if !self.maxwell_3d.has_recycled_draw_base() {
+                        for _ in 0..16 {
+                            let Some(recycled) = sink.take_recycled_draw_base() else {
+                                break;
+                            };
+                            self.maxwell_3d.push_precleared_draw_base(recycled);
+                        }
                     }
                 }
                 Front3dOp::DrawDelta(mut delta) => {
@@ -3477,10 +3480,13 @@ impl MaxwellFrontExecutor {
                         delta.ahead = sink.take_recycled_constants_ahead();
                     }
                     let _ = sink.push_op(BackOp::DrawDelta(delta))?;
-                    if !self.maxwell_3d.has_recycled_draw_delta()
-                        && let Some(recycled) = sink.take_recycled_draw_delta()
-                    {
-                        self.maxwell_3d.push_recycled_draw_delta(recycled);
+                    if !self.maxwell_3d.has_recycled_draw_delta() {
+                        for _ in 0..16 {
+                            let Some(recycled) = sink.take_recycled_draw_delta() else {
+                                break;
+                            };
+                            self.maxwell_3d.push_precleared_draw_delta(recycled);
+                        }
                     }
                 }
                 Front3dOp::ReleaseListSlot { slot } => {

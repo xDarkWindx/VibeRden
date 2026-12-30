@@ -3112,16 +3112,25 @@ impl Maxwell3dEngine {
 
     /// Returns a cleared [`BackDrawBase`] allocation back to `GPUFront`'s pool.
     pub(crate) fn push_recycled_draw_base(&mut self, mut base: Box<BackDrawBase>) {
-        if self.draw_base_pool.len() < 32 {
+        if self.draw_base_pool.len() < 128 {
             base.clear_for_recycle();
             self.draw_base_pool.push(base);
         }
     }
 
-    /// Returns a cleared [`BackDrawDelta`] allocation back to `GPUFront`'s pool.
-    pub(crate) fn push_recycled_draw_delta(&mut self, mut delta: Box<BackDrawDelta>) {
-        if self.draw_delta_pool.len() < 32 {
-            delta.clear_for_recycle();
+    /// Returns a [`BackDrawBase`] that `FrontRecyclePools` already cleared, avoiding touching cold
+    /// cross-core cache lines until `capture_front_draw` pops it.
+    #[inline]
+    pub(crate) fn push_precleared_draw_base(&mut self, base: Box<BackDrawBase>) {
+        if self.draw_base_pool.len() < 128 {
+            self.draw_base_pool.push(base);
+        }
+    }
+
+    /// Returns a [`BackDrawDelta`] that `FrontRecyclePools` already cleared.
+    #[inline]
+    pub(crate) fn push_precleared_draw_delta(&mut self, delta: Box<BackDrawDelta>) {
+        if self.draw_delta_pool.len() < 128 {
             self.draw_delta_pool.push(delta);
         }
     }

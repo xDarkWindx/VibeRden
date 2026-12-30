@@ -1012,6 +1012,7 @@ impl SplitDataStage {
         }
         self.data.cbuf_read_cache.on_inline_cbuf_writes(writes);
         self.data.ssbo_content_cache.on_inline_cbuf_writes(writes);
+        self.data.geom_buffer_cache.on_inline_cbuf_writes(writes);
         for &(pa, bytes) in writes {
             if bytes.is_empty() {
                 continue;

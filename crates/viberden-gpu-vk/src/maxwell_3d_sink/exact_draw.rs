@@ -698,6 +698,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         self.data.cbuf_read_cache.on_inline_cbuf_writes(writes);
         self.image.image_inline_page_epochs.record_writes(writes);
         self.data.ssbo_content_cache.on_inline_cbuf_writes(writes);
+        self.data.geom_buffer_cache.on_inline_cbuf_writes(writes);
     }
 
     fn notify_i2m_writes(&mut self, writes: &[(u64, u64)]) {

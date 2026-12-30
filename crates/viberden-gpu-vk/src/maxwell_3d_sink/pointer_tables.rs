@@ -8,7 +8,7 @@ use viberden_types::{ByteLen, GpuVAddr};
 use super::ssbos::declared_size;
 
 /// Largest table read. The table is read again at every use.
-pub(super) const MAX_TABLE_BYTES: u64 = 64 * 1024;
+pub(super) const MAX_TABLE_BYTES: u64 = 1024 * 1024;
 
 /// Guest memory that holds what all the pointers of a table lead to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +80,7 @@ pub(super) fn find_memory(
     })?;
     if size > MAX_TABLE_BYTES {
         return Err(GpuExecError::UnsupportedOp {
-            op: "pointer_table_over_64kib",
+            op: "pointer_table_over_1mib",
         });
     }
     let mut bytes = vec![0u8; usize::try_from(size).unwrap_or(0)];
@@ -91,14 +91,23 @@ pub(super) fn find_memory(
     }
     // An entry the program does not use can be a leftover, or not a pointer at all.
     let mut found = Vec::new();
+    let mut last_page: Option<(u64, bool)> = None;
     let mut mapped = |pointer: u64| {
-        let pointer = GpuVAddr::new(pointer);
-        found.clear();
-        match bus.resolve_gpu_physical_ranges(pointer, ByteLen::new(4), &mut found) {
-            // A bus that knows no physical addresses.
-            Ok(()) if found.is_empty() => bus.read_gpu(pointer, &mut [0u8; 4]).is_ok(),
-            resolved => resolved.is_ok(),
+        let page = pointer & !0xFFF;
+        if let Some((p, ok)) = last_page
+            && p == page
+        {
+            return ok;
         }
+        let va = GpuVAddr::new(pointer);
+        found.clear();
+        let ok = match bus.resolve_gpu_physical_ranges(va, ByteLen::new(4), &mut found) {
+            // A bus that knows no physical addresses.
+            Ok(()) if found.is_empty() => bus.read_gpu(va, &mut [0u8; 4]).is_ok(),
+            resolved => resolved.is_ok(),
+        };
+        last_page = Some((page, ok));
+        ok
     };
     let bounds = table
         .pointers(&bytes)

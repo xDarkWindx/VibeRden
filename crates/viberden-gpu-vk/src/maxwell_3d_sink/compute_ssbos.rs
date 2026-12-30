@@ -38,7 +38,10 @@ pub fn global_cp_ssbo_diag() -> (u64, u64, u64, u64, u64, u64, u64) {
 
 use super::pointer_tables::TableMemories;
 use super::ssbo_cache::{BindingReach, SsboContentCache, SsboEpochSnapshot};
-use super::ssbos::{LocatedSsbo, SsboWritebackEntry, StageSsboAcc, locate_ssbo, mapped_or_null};
+use super::ssbos::{
+    LocatedSsbo, SsboWritebackEntry, StageSsboAcc, locate_ssbo, mapped_or_null,
+    probe_sparse_pointer_table_ssbo,
+};
 use crate::kepler_compute_sink::{
     FetchedComputeSsbos, coalesce_overlapping_compute_ssbos_resident,
 };
@@ -247,6 +250,18 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
             if lookup.cache.misses != misses_before {
                 ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
             }
+            let probed = match probed {
+                Err(GpuExecError::UnmappedGpuVa { .. })
+                    if matches!(
+                        viberden_shader::PointerTable::unpack(ssbo.cbuf_byte_offset),
+                        Some((_, viberden_shader::TablePart::Memory))
+                    ) =>
+                {
+                    probe_sparse_pointer_table_ssbo(aligned_base, min_aligned, bus)
+                        .map(|bytes| (bytes, false))
+                }
+                other => other,
+            };
             let Some((mut bytes, cap_hit)) =
                 mapped_or_null(probed, ssbo, aligned_base, bus, Some(lookup.perf))?
             else {

@@ -591,6 +591,37 @@ pub(super) fn backing_ranges_overlap(
     Ok(sorted_end_ranges_overlap(&left, &right))
 }
 
+/// Resolves backing ranges for `[gpu_va, gpu_va + len)`, falling back to [`mapped_parts`] when a
+/// sparse range (e.g. a [`viberden_shader::PointerTable`] spanning multiple non-contiguous
+/// allocations) contains unmapped holes between valid pages.
+pub(super) fn resolve_backing_ranges_sparse_ok(
+    gpu_va: GpuVAddr,
+    len: u64,
+    bus: &dyn GpuMemoryBus,
+    out: &mut Vec<(u64, u64)>,
+) -> Result<(), GpuExecError> {
+    match bus.resolve_backing_ranges(gpu_va, len, out) {
+        Ok(()) => Ok(()),
+        Err(err @ GpuExecError::UnmappedGpuVa { .. }) => {
+            let Some(parts) = mapped_parts(gpu_va, len, bus) else {
+                return Err(err);
+            };
+            if parts.is_empty() {
+                return Err(err);
+            }
+            out.clear();
+            let mut seg = Vec::new();
+            for part in parts {
+                seg.clear();
+                bus.resolve_backing_ranges(GpuVAddr::new(part.va), part.len, &mut seg)?;
+                out.extend_from_slice(&seg);
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn gpu_ranges_alias(
     a: viberden_gpu_core::GpuVAddrRange,
     b: viberden_gpu_core::GpuVAddrRange,
@@ -598,8 +629,8 @@ pub(crate) fn gpu_ranges_alias(
 ) -> Result<bool, GpuExecError> {
     let mut a_ranges = Vec::new();
     let mut b_ranges = Vec::new();
-    bus.resolve_backing_ranges(a.gpu_va(), a.len().get(), &mut a_ranges)?;
-    bus.resolve_backing_ranges(b.gpu_va(), b.len().get(), &mut b_ranges)?;
+    resolve_backing_ranges_sparse_ok(a.gpu_va(), a.len().get(), bus, &mut a_ranges)?;
+    resolve_backing_ranges_sparse_ok(b.gpu_va(), b.len().get(), bus, &mut b_ranges)?;
     backing_ranges_overlap(&a_ranges, &b_ranges)
 }
 

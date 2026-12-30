@@ -644,13 +644,20 @@ impl Maxwell3dVkSession {
     }
 
     /// Submits `pending_cb` asynchronously when the worker is about to block waiting for messages
-    /// and either an eager SSBO readback is pending or enough non-render-pass ops accumulated.
+    /// and either an eager SSBO readback is pending (after a short coalescing floor so micro-bubbles
+    /// in the worker queue don't fracture batches) or enough non-render-pass ops accumulated.
     pub(crate) fn maybe_submit_idle_batch(&mut self) -> Res<()> {
+        const IDLE_EAGER_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_micros(500);
         if self.pending_cb.is_none() {
             return Ok(());
         }
         if self.has_pending_eager_ssbo_readbacks() {
-            self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
+            if self
+                .last_submit_at
+                .is_none_or(|t| t.elapsed() >= IDLE_EAGER_MIN_INTERVAL)
+            {
+                self.submit_pending_batch_async_with_cause(SubmitCause::IdleEager)?;
+            }
         } else if self.pending_ops >= 256 && self.active_render_pass.is_none() {
             self.submit_pending_batch_async_with_cause(SubmitCause::IdleOps)?;
         }

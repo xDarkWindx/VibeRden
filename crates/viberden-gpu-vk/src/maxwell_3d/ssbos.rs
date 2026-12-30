@@ -328,9 +328,41 @@ impl PendingEagerSsboReadback {
 
     /// Whether another early copy of `buffer` would have nothing that this one lacks.
     fn is_enough(&self, buffer: &ResidentSsboBuffer) -> bool {
-        let has = |&(start, end): &(usize, usize)| self.place_of(start, end).is_some();
-        self.is_current(buffer)
-            && (self.plan.part == buffer.early_part || buffer.early_spans().iter().all(has))
+        if !self.is_current(buffer) {
+            return false;
+        }
+        if self.plan.part == buffer.early_part {
+            return true;
+        }
+        if buffer.early_part.is_empty() || buffer.shadow.is_none() || buffer.dirty_spans.is_empty() {
+            return true;
+        }
+        // Zero-alloc two-pointer intersection of sorted `dirty_spans` and sorted `early_part`.
+        let mut di = 0_usize;
+        let mut pi = 0_usize;
+        while let (Some(&(ds, de)), Some(&(ps, pe))) =
+            (buffer.dirty_spans.get(di), buffer.early_part.get(pi))
+        {
+            let ps = usize::try_from(ps).unwrap_or(usize::MAX);
+            let pe = usize::try_from(pe).unwrap_or(usize::MAX);
+            if de <= ps {
+                di += 1;
+            } else if pe <= ds {
+                pi += 1;
+            } else {
+                let s = ds.max(ps);
+                let e = de.min(pe);
+                if s < e && self.place_of(s, e).is_none() {
+                    return false;
+                }
+                if de <= pe {
+                    di += 1;
+                } else {
+                    pi += 1;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -414,8 +446,31 @@ impl ResidentSsboBuffer {
         })
     }
 
+    /// Zero-alloc check of whether any dirty span overlaps sorted `part`.
+    #[inline]
+    fn has_dirty_overlap(&self, part: &[(u64, u64)]) -> bool {
+        if self.dirty_spans.is_empty() || part.is_empty() {
+            return false;
+        }
+        let mut di = 0_usize;
+        let mut pi = 0_usize;
+        while let (Some(&(ds, de)), Some(&(ps, pe))) = (self.dirty_spans.get(di), part.get(pi)) {
+            let ps = usize::try_from(ps).unwrap_or(usize::MAX);
+            let pe = usize::try_from(pe).unwrap_or(usize::MAX);
+            if de <= ps {
+                di += 1;
+            } else if pe <= ds {
+                pi += 1;
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
     fn wants_early_copy(&self) -> bool {
-        !self.early_spans().is_empty()
+        self.shadow.is_some() && self.has_dirty_overlap(&self.early_part)
     }
 
     /// Adds to `out` what the GPU changed of the bytes from `start` on, which are `live` now.
@@ -1086,7 +1141,7 @@ impl Maxwell3dVkSession {
             let is_fresh = self.resident_ssbos.buffers.get(&cid).is_some_and(|buf| {
                 eager.is_current(buf)
                     && buf.shadow.is_some()
-                    && !buf.dirty_on(&eager.plan.part).is_empty()
+                    && buf.has_dirty_overlap(&eager.plan.part)
             });
             if !is_fresh {
                 eager.refused = true;
@@ -1214,7 +1269,7 @@ impl Maxwell3dVkSession {
             let is_fresh = self.resident_ssbos.buffers.get(&cid).is_some_and(|buf| {
                 eager.is_current(buf)
                     && buf.shadow.is_some()
-                    && !buf.dirty_on(&eager.plan.part).is_empty()
+                    && buf.has_dirty_overlap(&eager.plan.part)
             });
             let mut is_done = !is_fresh;
             if is_fresh

@@ -1771,7 +1771,6 @@ impl ImageStage {
                         }
                         false
                     };
-                    let writes_seen = WritesSeen::now(bus);
                     let all_armed = !m.desc_pages_volatile
                         && (m.armed_invalidation_epoch.is_some() || cur_armed_tex.is_none());
                     let same_submit = m.submit_seq == self.submit_seq;
@@ -1827,6 +1826,7 @@ impl ImageStage {
                             m.inline_page_seq = cur_inline_seq_tex;
                             true
                         } else {
+                            let writes_seen = WritesSeen::now(bus);
                             self.perf
                                 .tex_memo_slow_coherent
                                 .fetch_add(1, Ordering::Relaxed);
@@ -1916,10 +1916,16 @@ impl ImageStage {
                         true
                     } else if !m.watched_page_stamps.is_empty()
                         && all_armed
-                        && bus.validate_gpu_page_epochs(&m.watched_page_stamps)
+                        && {
+                            let writes_seen = WritesSeen::now(bus);
+                            let ok = bus.validate_gpu_page_epochs(&m.watched_page_stamps);
+                            if ok {
+                                m.watched_armed_region_epochs.follow(writes_seen, bus);
+                                m.watched_region_epochs.follow(writes_seen, bus);
+                            }
+                            ok
+                        }
                     {
-                        m.watched_armed_region_epochs.follow(writes_seen, bus);
-                        m.watched_region_epochs.follow(writes_seen, bus);
                         m.global_write_epoch = cg;
                         m.non_inline_write_epoch = cur_non_inline_tex;
                         m.inline_page_seq = cur_inline_seq_tex;
@@ -1933,6 +1939,7 @@ impl ImageStage {
                         true
                     } else if m.desc_words_valid && validate_tex_ok(m, &mut self.texture_cache, bus)
                     {
+                        let writes_seen = WritesSeen::now(bus);
                         if can_trust_epochs
                             && ((!m.desc_region_epochs.is_empty()
                                 && m.desc_region_epochs.is_valid(bus))

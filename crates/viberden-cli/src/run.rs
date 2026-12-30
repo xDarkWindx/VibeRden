@@ -12035,6 +12035,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
 
         let mut scratch = None;
         let mut scratch_attempted = false;
+        let mut last_reg: (usize, Option<u64>) = (usize::MAX, None);
         let mut reg_cache: [(usize, Option<u64>); 4] = [(usize::MAX, None); 4];
         let mut reg_cache_next = 0_usize;
         for (opt_f, dst) in found.iter().zip(out.iter_mut()) {
@@ -12065,13 +12066,17 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 *dst = ConstantsAheadCheck::Changed;
                 continue;
             };
-            let cur_ep = if let Some(&(_, ep)) = reg_cache.iter().find(|&&(r, _)| r == region) {
+            let cur_ep = if last_reg.0 == region {
+                last_reg.1
+            } else if let Some(&(_, ep)) = reg_cache.iter().find(|&&(r, _)| r == region) {
+                last_reg = (region, ep);
                 ep
             } else {
                 let ep = primary
                     .and_then(|p| p.host().physical_region_non_inline_write_epoch(region));
                 reg_cache[reg_cache_next] = (region, ep);
                 reg_cache_next = (reg_cache_next + 1) & 3;
+                last_reg = (region, ep);
                 ep
             };
             if cur_ep == Some(f.writes) {

@@ -5003,6 +5003,8 @@ impl MaxwellBackExecutor {
                             vertex_count,
                         } => update_draw_arrays_snapshot_in_place(
                             &mut cached.snap,
+                            cached.gens,
+                            base.gens,
                             first_vertex,
                             vertex_count,
                             &mut base.state,
@@ -5014,6 +5016,8 @@ impl MaxwellBackExecutor {
                             index_buffer,
                         } => update_draw_indexed_snapshot_in_place(
                             &mut cached.snap,
+                            cached.gens,
+                            base.gens,
                             first_index,
                             index_count,
                             index_format_bytes,

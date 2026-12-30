@@ -23727,6 +23727,7 @@ fn settle_policies(args: &RunArgs, policies: &mut PolicySet) -> Result<(), Strin
             | PolicyId::GpuDataImage
             | PolicyId::ListIndirect
             | PolicyId::VideoDecode
+            | PolicyId::GpuClock
             | PolicyId::UngatedInlineWrites => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
             PolicyId::CpuAccuracy => {

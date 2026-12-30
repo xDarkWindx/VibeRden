@@ -486,13 +486,50 @@ fn commit_ssbo_landings_batch_to_host<'a>(
                 .collect()
         };
         let mut writes: Vec<(GuestPAddr, &'a [u8])> = Vec::new();
+        let segs = item.phys_segments;
+        let segs_sorted = segs.windows(2).all(|w| w[0].0 <= w[1].0);
+        let mut seg_cursor = 0usize;
         item.spans.for_each(|off, data| {
-            if data.is_empty() {
+            if data.is_empty() || segs.is_empty() {
                 return;
             }
             let mut cur_off = off as u64;
             let mut rem: &[u8] = data;
-            for &(seg_start, seg_paddr, seg_len) in item.phys_segments {
+            if segs_sorted {
+                if seg_cursor >= segs.len()
+                    || segs[seg_cursor].0 > cur_off
+                    || segs[seg_cursor]
+                        .0
+                        .saturating_add(segs[seg_cursor].2)
+                        <= cur_off
+                {
+                    seg_cursor =
+                        segs.partition_point(|&(s, _, l)| s.saturating_add(l) <= cur_off);
+                }
+                while seg_cursor < segs.len() && !rem.is_empty() {
+                    let (seg_start, seg_paddr, seg_len) = segs[seg_cursor];
+                    if cur_off < seg_start {
+                        break;
+                    }
+                    let seg_end = seg_start.saturating_add(seg_len);
+                    if cur_off < seg_end {
+                        let in_seg = cur_off.saturating_sub(seg_start);
+                        let avail = usize::try_from(seg_len.saturating_sub(in_seg))
+                            .unwrap_or(usize::MAX);
+                        let (head, tail) = rem.split_at(avail.min(rem.len()));
+                        if !head.is_empty() {
+                            writes.push((GuestPAddr::new(seg_paddr.saturating_add(in_seg)), head));
+                            cur_off = cur_off.saturating_add(head.len() as u64);
+                            rem = tail;
+                        }
+                    }
+                    if cur_off >= seg_end {
+                        seg_cursor = seg_cursor.saturating_add(1);
+                    }
+                }
+                return;
+            }
+            for &(seg_start, seg_paddr, seg_len) in segs {
                 let seg_end = seg_start.saturating_add(seg_len);
                 if cur_off >= seg_start && cur_off < seg_end && !rem.is_empty() {
                     let in_seg = cur_off.saturating_sub(seg_start);

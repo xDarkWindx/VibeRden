@@ -218,9 +218,17 @@ pub(super) fn for_each_segment_slice(
     data: &[u8],
     mut f: impl FnMut(u64, &[u8]),
 ) {
+    if data.is_empty() || segments.is_empty() {
+        return;
+    }
     let mut cur_off = entry_off;
     let mut rem = data;
-    for &(seg_start, seg_pa, seg_len) in segments {
+    let start_idx = if segments.len() > 8 && segments.windows(2).all(|w| w[0].0 <= w[1].0) {
+        segments.partition_point(|&(s, _, l)| s.saturating_add(l) <= cur_off)
+    } else {
+        0
+    };
+    for &(seg_start, seg_pa, seg_len) in segments.get(start_idx..).unwrap_or(segments) {
         if rem.is_empty() {
             break;
         }

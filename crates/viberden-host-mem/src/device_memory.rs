@@ -444,6 +444,167 @@ impl DeviceMemory {
         Ok(Some((diff_at.saturating_add(first_rel), changed.to_vec())))
     }
 
+    /// Prefetches the leading cache lines of guest DRAM at `paddr` and `shadow` into L1/L2 to
+    /// hide memory latency when scanning scattered 4 KiB hot pages in a batch.
+    #[inline]
+    pub(crate) fn prefetch_physical_and_shadow(&self, paddr: GuestPAddr, shadow: &[u8]) {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        {
+            let Ok(start) = usize::try_from(paddr.get()) else {
+                return;
+            };
+            let backing = self.atomic_slice();
+            if start.saturating_add(shadow.len()) <= backing.len() && !shadow.is_empty() {
+                // SAFETY: `_mm_prefetch` is a non-faulting hint; `start + off < backing.len()`
+                // and `off < shadow.len()` are bounds-checked above.
+                unsafe {
+                    let src_ptr = backing.as_ptr().add(start).cast::<i8>();
+                    let sh_ptr = shadow.as_ptr().cast::<i8>();
+                    core::arch::x86_64::_mm_prefetch(src_ptr, core::arch::x86_64::_MM_HINT_T0);
+                    core::arch::x86_64::_mm_prefetch(sh_ptr, core::arch::x86_64::_MM_HINT_T0);
+                    if shadow.len() > 64 {
+                        core::arch::x86_64::_mm_prefetch(
+                            src_ptr.add(64),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                        core::arch::x86_64::_mm_prefetch(
+                            sh_ptr.add(64),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                    if shadow.len() > 128 {
+                        core::arch::x86_64::_mm_prefetch(
+                            src_ptr.add(128),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                        core::arch::x86_64::_mm_prefetch(
+                            sh_ptr.add(128),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                    if shadow.len() > 192 {
+                        core::arch::x86_64::_mm_prefetch(
+                            src_ptr.add(192),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                        core::arch::x86_64::_mm_prefetch(
+                            sh_ptr.add(192),
+                            core::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+        {
+            let _ = (paddr, shadow);
+        }
+    }
+
+    /// Zero-allocation variant of [`Self::diff_physical_into_shadow`]: narrows both ends with
+    /// forward/reverse SIMD scans before copying into `scratch_tail`, updates `shadow` in place,
+    /// and appends the minimal changed bytes directly into `out_data`, returning
+    /// `Ok(Some((first_off, data_off, data_len)))`.
+    pub(crate) fn diff_physical_into_shadow_packed(
+        &self,
+        paddr: GuestPAddr,
+        shadow: &mut [u8],
+        scratch_tail: &mut [u8; 4096],
+        out_data: &mut Vec<u8>,
+    ) -> Result<Option<(usize, u32, u32)>, HostMemoryError> {
+        let byte_len = shadow.len();
+        if byte_len == 0 {
+            return Ok(None);
+        }
+        if byte_len > scratch_tail.len() {
+            return Err(HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(u64::try_from(byte_len).unwrap_or(u64::MAX)),
+            });
+        }
+        let len = ByteLen::new(u64::try_from(byte_len).unwrap_or(u64::MAX));
+        let (start, end) = self.validate_physical_range(paddr, len)?;
+        let Some(src) = self.atomic_slice().get(start..end) else {
+            return Err(HostMemoryError::PhysicalRangeOverflow { paddr, len });
+        };
+        // SAFETY: `src` is a validated `start..end` subslice of `self.atomic_slice()` with
+        // length `byte_len`, and `shadow` is a live disjoint slice of the same length.
+        let diff_at =
+            unsafe { atomic_first_diff_chunk_backing(src.as_ptr(), shadow.as_ptr(), byte_len) };
+        if diff_at >= byte_len {
+            return Ok(None);
+        }
+        // SAFETY: `diff_at < byte_len`, `src` and `shadow` are valid for `byte_len` bytes.
+        let last_chunk_end = unsafe {
+            atomic_last_diff_chunk_backing(src.as_ptr(), shadow.as_ptr(), diff_at, byte_len)
+        };
+        if last_chunk_end <= diff_at {
+            return Ok(None);
+        }
+        let window_len = last_chunk_end.saturating_sub(diff_at);
+        let Some(live_win) = scratch_tail.get_mut(..window_len) else {
+            return Ok(None);
+        };
+        // SAFETY: `diff_at + window_len == last_chunk_end <= byte_len`, and `src`/`live_win` are
+        // disjoint and valid for `window_len` bytes.
+        let from = unsafe { src.as_ptr().add(diff_at) };
+        // SAFETY: `from` and `live_win` are valid, disjoint, and cover `window_len` bytes.
+        unsafe { atomic_copy_from_backing(from, live_win.as_mut_ptr(), window_len) };
+        let Some(shadow_win) = shadow.get_mut(diff_at..last_chunk_end) else {
+            return Ok(None);
+        };
+        const BLOCK: usize = 32;
+        let first_rel = {
+            let (old, new) = (
+                shadow_win.as_chunks::<BLOCK>().0,
+                live_win.as_chunks::<BLOCK>().0,
+            );
+            let equal = old.iter().zip(new).take_while(|(o, n)| o == n);
+            let start_off = equal.count().saturating_mul(BLOCK);
+            let mut rest = shadow_win.iter().zip(live_win.iter()).skip(start_off);
+            let Some(pos) = rest.position(|(o, n)| o != n) else {
+                return Ok(None);
+            };
+            start_off.saturating_add(pos)
+        };
+        let last_rel = {
+            let (old, new) = (
+                shadow_win.as_rchunks::<BLOCK>().1,
+                live_win.as_rchunks::<BLOCK>().1,
+            );
+            let behind = old
+                .iter()
+                .rev()
+                .zip(new.iter().rev())
+                .take_while(|(o, n)| o == n)
+                .count();
+            let end_off = window_len.saturating_sub(behind.saturating_mul(BLOCK));
+            let mut rest = shadow_win.iter().zip(live_win.iter()).take(end_off);
+            let Some(pos) = rest.rposition(|(o, n)| o != n) else {
+                return Ok(None);
+            };
+            pos.saturating_add(1)
+        };
+        let Some(changed) = live_win.get(first_rel..last_rel) else {
+            return Ok(None);
+        };
+        let Some(dst_shadow) = shadow_win.get_mut(first_rel..last_rel) else {
+            return Ok(None);
+        };
+        dst_shadow.copy_from_slice(changed);
+        let Ok(data_off) = u32::try_from(out_data.len()) else {
+            return Err(HostMemoryError::PhysicalRangeOverflow { paddr, len });
+        };
+        let Ok(data_len) = u32::try_from(changed.len()) else {
+            return Err(HostMemoryError::PhysicalRangeOverflow { paddr, len });
+        };
+        if out_data.capacity() == 0 {
+            out_data.reserve(changed.len().max(4096));
+        }
+        out_data.extend_from_slice(changed);
+        Ok(Some((diff_at.saturating_add(first_rel), data_off, data_len)))
+    }
+
     fn is_page_dirty_usize(&self, page: usize) -> bool {
         let word_idx = page.wrapping_shr(6);
         let bit_idx = u32::try_from(page & 63).unwrap_or(0);
@@ -1446,6 +1607,89 @@ unsafe fn compare_exchange_unaligned(
 /// - `dst` must be valid for writing `len` bytes and uniquely owned by the caller.
 /// - `src` and `dst` must be non-null and must not overlap.
 /// - No `&mut [u8]` reference may exist over `DeviceMemory` backing.
+/// Scans backward from `len` down to `start` and returns a chunk-aligned upper bound `end` in
+/// `start..=len` such that every byte in `end..len` matched between `src` and `exp`.
+///
+/// # Safety
+///
+/// - `start <= len`.
+/// - `src` must be valid for reading `len` `AtomicU8` bytes (`start..end` validated by
+///   `validate_physical_range`).
+/// - `exp` must be valid for reading `len` bytes.
+unsafe fn atomic_last_diff_chunk_backing(
+    src: *const AtomicU8,
+    exp: *const u8,
+    start: usize,
+    len: usize,
+) -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(miri)))]
+    {
+        // SAFETY: `start <= len`; `src` and `exp` are valid for `len` bytes. Every reverse load
+        // checks `cnt >= 128` or `cnt >= 32` before indexing `[ptr - 128..ptr]` or `[ptr - 32..ptr]`.
+        let mut rem = len.saturating_sub(start);
+        unsafe {
+            let src_end = src.cast::<u8>().add(len);
+            let exp_end = exp.add(len);
+            core::arch::asm!(
+                "21:",
+                "cmp {cnt}, 128",
+                "jb 2f",
+                "vmovdqu {y0}, ymmword ptr [{src} - 32]",
+                "vmovdqu {y1}, ymmword ptr [{exp} - 32]",
+                "vpcmpeqb {y0}, {y0}, {y1}",
+                "vmovdqu {y1}, ymmword ptr [{src} - 64]",
+                "vmovdqu {y2}, ymmword ptr [{exp} - 64]",
+                "vpcmpeqb {y1}, {y1}, {y2}",
+                "vpand {y0}, {y0}, {y1}",
+                "vmovdqu {y1}, ymmword ptr [{src} - 96]",
+                "vmovdqu {y2}, ymmword ptr [{exp} - 96]",
+                "vpcmpeqb {y1}, {y1}, {y2}",
+                "vpand {y0}, {y0}, {y1}",
+                "vmovdqu {y1}, ymmword ptr [{src} - 128]",
+                "vmovdqu {y2}, ymmword ptr [{exp} - 128]",
+                "vpcmpeqb {y1}, {y1}, {y2}",
+                "vpand {y0}, {y0}, {y1}",
+                "vpmovmskb {a:e}, {y0}",
+                "cmp {a:e}, -1",
+                "jne 2f",
+                "sub {src}, 128",
+                "sub {exp}, 128",
+                "sub {cnt}, 128",
+                "jmp 21b",
+                "2:",
+                "cmp {cnt}, 32",
+                "jb 8f",
+                "vmovdqu {y0}, ymmword ptr [{src} - 32]",
+                "vmovdqu {y1}, ymmword ptr [{exp} - 32]",
+                "vpcmpeqb {y0}, {y0}, {y1}",
+                "vpmovmskb {a:e}, {y0}",
+                "cmp {a:e}, -1",
+                "jne 8f",
+                "sub {src}, 32",
+                "sub {exp}, 32",
+                "sub {cnt}, 32",
+                "jmp 2b",
+                "8:",
+                src = inout(reg) src_end => _,
+                exp = inout(reg) exp_end => _,
+                cnt = inout(reg) rem,
+                a = out(reg) _,
+                y0 = out(ymm_reg) _,
+                y1 = out(ymm_reg) _,
+                y2 = out(ymm_reg) _,
+                options(nostack, readonly),
+            );
+        }
+        start.saturating_add(rem)
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", not(miri))))]
+    {
+        let _ = (src, exp, start);
+        len
+    }
+}
+
 unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usize) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if len == 2 {

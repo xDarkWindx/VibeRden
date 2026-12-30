@@ -372,7 +372,7 @@ pub type ImageProducerMark<'a> = (u64, &'a [(u64, u64)], bool);
 pub type ImageProducerTrim<'a> = (u64, &'a [(u64, u64)]);
 
 /// Outcome for one page processed by [`GpuMemoryBus::diff_hot_physical_pages_batch`].
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotPageDiffOutcome {
     /// Not yet checked.
     Pending,
@@ -380,8 +380,13 @@ pub enum HotPageDiffOutcome {
     Skipped,
     /// Guest RAM bytes matched `shadow` (unchanged).
     Unchanged,
-    /// `shadow` was updated in place; `(rel_off, changed_bytes)` covers the modified subrange.
-    Changed(usize, Vec<u8>),
+    /// `shadow` was updated in place; the modified subrange starts at `rel_off` inside the page,
+    /// and its bytes live at `out_data[data_off..data_off + data_len]`.
+    Changed {
+        rel_off: usize,
+        data_off: u32,
+        data_len: u32,
+    },
 }
 
 /// Input/output entry for [`GpuMemoryBus::diff_hot_physical_pages_batch`].
@@ -623,6 +628,7 @@ pub trait GpuMemoryBus: GpuMemoryReader {
         _phys_min: u64,
         _phys_max: u64,
         _items: &mut [HotPageDiffItem<'_>],
+        _out_data: &mut Vec<u8>,
     ) -> bool {
         false
     }
@@ -1165,9 +1171,27 @@ impl Fermi2dBlitSink for FailClosedFermi2dSink {
 }
 
 /// Counts a finished 3D operation. A failed one ends the submission unless the sink takes the loss.
-fn count_or_skip(
+trait AsDynBus: GpuMemoryBus {
+    fn as_dyn_bus(&mut self) -> &mut dyn GpuMemoryBus;
+}
+
+impl<T: GpuMemoryBus> AsDynBus for T {
+    #[inline(always)]
+    fn as_dyn_bus(&mut self) -> &mut dyn GpuMemoryBus {
+        self
+    }
+}
+
+impl AsDynBus for dyn GpuMemoryBus + '_ {
+    #[inline(always)]
+    fn as_dyn_bus(&mut self) -> &mut dyn GpuMemoryBus {
+        self
+    }
+}
+
+fn count_or_skip<S3: Maxwell3dDrawSink + ?Sized>(
     done: Result<(), GpuExecError>,
-    sink: &mut dyn Maxwell3dDrawSink,
+    sink: &mut S3,
     counter: &mut u64,
 ) -> Result<(), GpuExecError> {
     match done {
@@ -1508,25 +1532,25 @@ impl PendingCbufWrite {
     }
 }
 
-fn flush_cbuf_batch_to_bus(
+fn flush_cbuf_batch_to_bus<B: GpuMemoryBus + ?Sized, S3: Maxwell3dDrawSink + ?Sized>(
     batch: &InlineCbufBatch,
-    bus: &mut dyn GpuMemoryBus,
-    sink_3d: &mut dyn Maxwell3dDrawSink,
+    bus: &mut B,
+    sink_3d: &mut S3,
 ) -> Result<(), GpuExecError> {
     // Most batches have a few runs, and clearing room for all of them costs more than those.
     match batch.runs.len() {
         0 => Ok(()),
-        1..=4 => write_cbuf_runs::<4>(batch, bus, sink_3d),
-        5..=16 => write_cbuf_runs::<16>(batch, bus, sink_3d),
-        _ => write_cbuf_runs::<MAX_PENDING_CBUF_RUNS>(batch, bus, sink_3d),
+        1..=4 => write_cbuf_runs::<4, _, _>(batch, bus, sink_3d),
+        5..=16 => write_cbuf_runs::<16, _, _>(batch, bus, sink_3d),
+        _ => write_cbuf_runs::<MAX_PENDING_CBUF_RUNS, _, _>(batch, bus, sink_3d),
     }
 }
 
 /// Writes the first `MAX` runs of a batch.
-fn write_cbuf_runs<const MAX: usize>(
+fn write_cbuf_runs<const MAX: usize, B: GpuMemoryBus + ?Sized, S3: Maxwell3dDrawSink + ?Sized>(
     batch: &InlineCbufBatch,
-    bus: &mut dyn GpuMemoryBus,
-    sink_3d: &mut dyn Maxwell3dDrawSink,
+    bus: &mut B,
+    sink_3d: &mut S3,
 ) -> Result<(), GpuExecError> {
     let mut writes = [(GpuVAddr::new(0), &[][..]); MAX];
     let mut n = 0_usize;
@@ -4961,8 +4985,38 @@ impl MaxwellBackExecutor {
         }
     }
 
+    /// Executes a single [`BackOp`] against statically-typed `bus` and sinks, devirtualizing and
+    /// inlining the hot 3D/cbuf/render-condition paths while outlining colder ops.
+    #[inline]
+    pub fn execute_op_typed<B, S3, SC, S2>(
+        &mut self,
+        op: BackOp,
+        bus: &mut B,
+        sink_3d: &mut S3,
+        compute_sink: Option<&mut SC>,
+        sink_2d: Option<&mut S2>,
+        stats: &mut SubmitStats,
+    ) -> Result<(), GpuExecError>
+    where
+        B: GpuMemoryBus,
+        S3: Maxwell3dDrawSink,
+        SC: KeplerComputeSink,
+        S2: Fermi2dBlitSink,
+    {
+        match self.execute_hot_op(op, bus, sink_3d, stats)? {
+            None => Ok(()),
+            Some(cold_op) => self.execute_op_cold(
+                cold_op,
+                bus,
+                sink_3d,
+                compute_sink.map(|s| s as &mut dyn KeplerComputeSink),
+                sink_2d.map(|s| s as &mut dyn Fermi2dBlitSink),
+                stats,
+            ),
+        }
+    }
+
     /// Executes a single [`BackOp`] against `bus` and the connected engine sinks.
-    #[expect(clippy::too_many_lines, reason = "one arm per BackOp variant")]
     pub fn execute_op(
         &mut self,
         op: BackOp,
@@ -4972,6 +5026,26 @@ impl MaxwellBackExecutor {
         sink_2d: Option<&mut dyn Fermi2dBlitSink>,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
+        match self.execute_hot_op(op, bus, sink_3d, stats)? {
+            None => Ok(()),
+            Some(cold_op) => {
+                self.execute_op_cold(cold_op, bus, sink_3d, compute_sink, sink_2d, stats)
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "hot-path BackOp dispatch kept together for monomorphization and L1i locality"
+    )]
+    #[inline]
+    fn execute_hot_op<B: AsDynBus + ?Sized, S3: Maxwell3dDrawSink + ?Sized>(
+        &mut self,
+        op: BackOp,
+        bus: &mut B,
+        sink_3d: &mut S3,
+        stats: &mut SubmitStats,
+    ) -> Result<Option<BackOp>, GpuExecError> {
         match op {
             BackOp::InlineCbufBatch(batch) => {
                 self.last_op_tag = "3d_cbuf_update";
@@ -4984,7 +5058,8 @@ impl MaxwellBackExecutor {
                         .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
                 self.recycle_cbuf_batch_box(batch);
-                res
+                res?;
+                Ok(None)
             }
 
             BackOp::DrawBase(mut base) => {
@@ -5074,7 +5149,7 @@ impl MaxwellBackExecutor {
                                 BackRenderCondition::Known(false) => {
                                     self.recycle_draw_base_box(base);
                                     stats.draws_culled = stats.draws_culled.saturating_add(1);
-                                    return Ok(());
+                                    return Ok(None);
                                 }
                                 BackRenderCondition::Known(true) => 0,
                                 BackRenderCondition::GpuDeferred { cond_seq, .. } => cond_seq,
@@ -5090,7 +5165,7 @@ impl MaxwellBackExecutor {
                                         &cached.snap,
                                         state_epoch,
                                         draw_cond_seq,
-                                        bus,
+                                        bus.as_dyn_bus(),
                                     )
                                 })
                         } else {
@@ -5115,7 +5190,8 @@ impl MaxwellBackExecutor {
                         .m3d_op_ns
                         .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
-                res
+                res?;
+                Ok(None)
             }
 
             BackOp::DrawDelta(mut delta) => {
@@ -5277,7 +5353,7 @@ impl MaxwellBackExecutor {
                         BackRenderCondition::Known(false) => {
                             self.recycle_draw_delta_box(delta);
                             stats.draws_culled = stats.draws_culled.saturating_add(1);
-                            return Ok(());
+                            return Ok(None);
                         }
                         BackRenderCondition::Known(true) => 0,
                         BackRenderCondition::GpuDeferred { cond_seq, .. } => cond_seq,
@@ -5292,7 +5368,7 @@ impl MaxwellBackExecutor {
                             snap,
                             state_epoch,
                             draw_cond_seq,
-                            bus,
+                            bus.as_dyn_bus(),
                         )
                     });
                 self.recycle_draw_delta_box(delta);
@@ -5302,7 +5378,8 @@ impl MaxwellBackExecutor {
                         .m3d_op_ns
                         .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
-                res
+                res?;
+                Ok(None)
             }
 
             BackOp::RenderCondition { addr, test } => {
@@ -5351,8 +5428,78 @@ impl MaxwellBackExecutor {
                         .render_condition_ns
                         .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
-                Ok(())
+                Ok(None)
             }
+
+            BackOp::Barrier3d { method } => {
+                self.last_op_tag = "3d_barrier";
+                bus.note_exec_op_tag("");
+                let t_3o = self.timing_enabled.then(std::time::Instant::now);
+                let res = sink_3d.barrier(method);
+                if let Some(t) = t_3o {
+                    let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(ns);
+                    stats.back_sem_ns = stats.back_sem_ns.saturating_add(ns);
+                }
+                res?;
+                Ok(None)
+            }
+
+            BackOp::ZPassCounter { channel, op } => {
+                self.last_op_tag = "3d_zpass_counter";
+                bus.note_exec_op_tag("");
+                let t_rep = self.timing_enabled.then(std::time::Instant::now);
+                let res = match op {
+                    Maxwell3dZPassCounterOp::Enable(enabled) => {
+                        self.zpass_counter = enabled.then_some(channel);
+                        Ok(())
+                    }
+                    Maxwell3dZPassCounterOp::Clear => sink_3d.clear_zpass_counter(channel),
+                };
+                if let Some(t) = t_rep {
+                    stats.back_rep_ns = stats
+                        .back_rep_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
+                res?;
+                Ok(None)
+            }
+
+            BackOp::CpuMemorySync => {
+                bus.note_exec_op_tag("");
+                let t_sem = self.timing_enabled.then(std::time::Instant::now);
+                sink_3d.on_cpu_memory_sync();
+                if let Some(t) = t_sem {
+                    stats.back_sem_ns = stats
+                        .back_sem_ns
+                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
+                Ok(None)
+            }
+
+            cold_op => Ok(Some(cold_op)),
+        }
+    }
+
+    #[inline(never)]
+    #[expect(clippy::too_many_lines, reason = "one arm per colder BackOp variant")]
+    fn execute_op_cold(
+        &mut self,
+        op: BackOp,
+        bus: &mut dyn GpuMemoryBus,
+        sink_3d: &mut dyn Maxwell3dDrawSink,
+        compute_sink: Option<&mut dyn KeplerComputeSink>,
+        sink_2d: Option<&mut dyn Fermi2dBlitSink>,
+        stats: &mut SubmitStats,
+    ) -> Result<(), GpuExecError> {
+        match op {
+            BackOp::InlineCbufBatch(_)
+            | BackOp::DrawBase(_)
+            | BackOp::DrawDelta(_)
+            | BackOp::RenderCondition { .. }
+            | BackOp::Barrier3d { .. }
+            | BackOp::ZPassCounter { .. }
+            | BackOp::CpuMemorySync => Ok(()),
 
             BackOp::ClearSurface { clear, conditional } => {
                 self.last_op_tag = "3d_clear";
@@ -5368,19 +5515,6 @@ impl MaxwellBackExecutor {
                     stats.m3d_op_ns = stats
                         .m3d_op_ns
                         .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                }
-                res
-            }
-
-            BackOp::Barrier3d { method } => {
-                self.last_op_tag = "3d_barrier";
-                bus.note_exec_op_tag("");
-                let t_3o = self.timing_enabled.then(std::time::Instant::now);
-                let res = sink_3d.barrier(method);
-                if let Some(t) = t_3o {
-                    let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(ns);
-                    stats.back_sem_ns = stats.back_sem_ns.saturating_add(ns);
                 }
                 res
             }
@@ -5443,25 +5577,6 @@ impl MaxwellBackExecutor {
                 Ok(())
             }
 
-            BackOp::ZPassCounter { channel, op } => {
-                self.last_op_tag = "3d_zpass_counter";
-                bus.note_exec_op_tag("");
-                let t_rep = self.timing_enabled.then(std::time::Instant::now);
-                let res = match op {
-                    Maxwell3dZPassCounterOp::Enable(enabled) => {
-                        self.zpass_counter = enabled.then_some(channel);
-                        Ok(())
-                    }
-                    Maxwell3dZPassCounterOp::Clear => sink_3d.clear_zpass_counter(channel),
-                };
-                if let Some(t) = t_rep {
-                    stats.back_rep_ns = stats
-                        .back_rep_ns
-                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                }
-                res
-            }
-
             BackOp::CounterReport {
                 channel,
                 counter,
@@ -5517,18 +5632,6 @@ impl MaxwellBackExecutor {
                     stats.back_sem_ns = stats.back_sem_ns.saturating_add(ns);
                 }
                 res
-            }
-
-            BackOp::CpuMemorySync => {
-                bus.note_exec_op_tag("");
-                let t_sem = self.timing_enabled.then(std::time::Instant::now);
-                sink_3d.on_cpu_memory_sync();
-                if let Some(t) = t_sem {
-                    stats.back_sem_ns = stats
-                        .back_sem_ns
-                        .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                }
-                Ok(())
             }
 
             BackOp::I2mUpload {

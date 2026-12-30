@@ -469,6 +469,14 @@ pub(crate) enum ResidentSsboUpdate {
         /// acknowledged once `VulkanWorker` has recorded the buffer copy into the batch.
         overlay_patch_seq: Option<u64>,
     },
+    /// Flat-packed multi-span patch with a single shared backing byte buffer (zero per-page
+    /// heap allocation on `DataStage` and a single transient staging slice on `VulkanWorker`).
+    PatchPacked {
+        content_id: u64,
+        /// `(dst_off, data_off, data_len)` slices into `data`.
+        spans: Vec<(u64, u32, u32)>,
+        data: Vec<u8>,
+    },
     Evict {
         content_id: u64,
     },

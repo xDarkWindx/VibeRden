@@ -565,7 +565,7 @@ pub struct Maxwell3dVkSession {
     bound_vbs: [Option<(vk::Buffer, u64, u64)>; 16],
     bound_ib: Option<(vk::Buffer, u64, vk::IndexType)>,
     pending_transient: DrawTransient,
-    draw_transient_scratch: DrawTransient,
+    draw_transient_scratch: Option<Box<DrawTransient>>,
     batch_retained_pipelines: FxHashSet<vk::Pipeline>,
     pending_ops: u32,
     last_submit_at: Option<std::time::Instant>,
@@ -625,7 +625,7 @@ pub struct Maxwell3dVkSession {
     oob_vertex_index_draws: u64,
     ssbo_conservative_dirty_bytes: u64,
     depth_fallback_logs: Vec<String>,
-    resident_draw_scratch: ResidentDrawScratch,
+    resident_draw_scratch: Option<Box<ResidentDrawScratch>>,
     resident_compute_scratch: ResidentComputeScratch,
     list_slots: ListSlotBuffer,
     blend_constants: [f32; 4],
@@ -842,7 +842,7 @@ impl Maxwell3dVkSession {
             bound_vbs: [None; 16],
             bound_ib: None,
             pending_transient: DrawTransient::empty(),
-            draw_transient_scratch: DrawTransient::empty(),
+            draw_transient_scratch: Some(Box::new(DrawTransient::empty())),
             batch_retained_pipelines: FxHashSet::default(),
             pending_ops: 0,
             last_submit_at: None,
@@ -897,7 +897,7 @@ impl Maxwell3dVkSession {
             oob_vertex_index_draws: 0,
             ssbo_conservative_dirty_bytes: 0,
             depth_fallback_logs,
-            resident_draw_scratch: ResidentDrawScratch::default(),
+            resident_draw_scratch: Some(Box::new(ResidentDrawScratch::default())),
             resident_compute_scratch: ResidentComputeScratch::default(),
             list_slots: ListSlotBuffer::default(),
             blend_constants: [0.0; 4],
@@ -1146,7 +1146,9 @@ impl Maxwell3dVkSession {
             std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
         leftover_transient.destroy(ctx);
         self.batch_retained_pipelines.clear();
-        self.draw_transient_scratch.destroy_contents(ctx);
+        if let Some(ref mut scratch) = self.draw_transient_scratch {
+            scratch.destroy_contents(ctx);
+        }
         let Ok((_, dev)) = dev_handles(ctx) else {
             return WaitOutcome::Completed;
         };

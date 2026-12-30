@@ -815,6 +815,7 @@ impl Maxwell3dVkSession {
             if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id) {
                 entry.image = image;
                 entry.memory = memory;
+                entry.last_view = None;
                 entry.views = views;
                 entry.current_layout = Lay::UNDEFINED;
                 entry.deferred_leftover = false;
@@ -888,6 +889,7 @@ impl Maxwell3dVkSession {
                     base_format,
                     supports_storage,
                     current_layout: Lay::UNDEFINED,
+                    last_view: None,
                     views,
                     content: SurfaceContent::default(),
                     image_id: 0,
@@ -918,6 +920,7 @@ impl Maxwell3dVkSession {
             if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id) {
                 entry.image = image;
                 entry.memory = memory;
+                entry.last_view = None;
                 entry.views = views;
                 entry.current_layout = Lay::UNDEFINED;
                 entry.deferred_leftover = false;
@@ -1431,6 +1434,7 @@ impl Maxwell3dVkSession {
                 base_format: rest_key.canonical_format,
                 supports_storage,
                 current_layout: Lay::UNDEFINED,
+                last_view: None,
                 views: FxHashMap::default(),
                 content: SurfaceContent::default(),
                 image_id: *rest_id,

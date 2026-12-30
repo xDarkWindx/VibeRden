@@ -108,10 +108,21 @@ impl UboRingBuffer {
         self.batch_min_ref_abs.take()
     }
 
-    /// Stages `bytes` into the circular ring if `[aligned_abs, end_abs) <= safe_end_abs`.
+    #[cold]
+    #[inline(never)]
+    fn ensure_buffer(&mut self, ctx: &VkHeadlessContext) {
+        let usage = vk::BufferUsageFlags::UNIFORM_BUFFER
+            .bitor(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .bitor(vk::BufferUsageFlags::TRANSFER_SRC);
+        let memory = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        self.buffer = VkBufferEntry::create(ctx, UBO_RING_BYTES, usage, memory, false).ok();
+    }
+
+    /// Stages `bytes` into the circular ring if `[aligned_abs, end_abs) <= safe_end_abs` without
+    /// updating `batch_min_ref_abs` (caller folds the minimum position once per draw).
     /// Returns `Some((vk_buffer, phys_offset, aligned_abs))`, or `None` to fall back to `UploadArena`.
     #[inline]
-    pub(crate) fn stage_ubo(
+    pub(crate) fn stage_ubo_no_reuse(
         &mut self,
         ctx: &VkHeadlessContext,
         bytes: &[u8],
@@ -123,11 +134,7 @@ impl UboRingBuffer {
             return None;
         }
         if self.buffer.is_none() {
-            let usage = vk::BufferUsageFlags::UNIFORM_BUFFER
-                .bitor(vk::BufferUsageFlags::STORAGE_BUFFER)
-                .bitor(vk::BufferUsageFlags::TRANSFER_SRC);
-            let memory = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-            self.buffer = VkBufferEntry::create(ctx, UBO_RING_BYTES, usage, memory, false).ok();
+            self.ensure_buffer(ctx);
         }
         let buf = self.buffer.as_ref()?;
         let mut aligned_abs = align_up_u64(self.head_abs, align)?;
@@ -147,6 +154,21 @@ impl UboRingBuffer {
         }
         let vk_buf = buf.buffer;
         self.head_abs = end_abs;
+        Some((vk_buf, phys_off, aligned_abs))
+    }
+
+    /// Stages `bytes` into the circular ring if `[aligned_abs, end_abs) <= safe_end_abs`.
+    /// Returns `Some((vk_buffer, phys_offset, aligned_abs))`, or `None` to fall back to `UploadArena`.
+    #[inline]
+    pub(crate) fn stage_ubo(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        bytes: &[u8],
+        align: u64,
+        safe_end_abs: u64,
+    ) -> Option<(vk::Buffer, u64, u64)> {
+        let (vk_buf, phys_off, aligned_abs) =
+            self.stage_ubo_no_reuse(ctx, bytes, align, safe_end_abs)?;
         self.note_reuse(aligned_abs);
         Some((vk_buf, phys_off, aligned_abs))
     }

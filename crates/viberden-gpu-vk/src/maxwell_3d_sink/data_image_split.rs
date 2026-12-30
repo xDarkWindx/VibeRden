@@ -1339,12 +1339,10 @@ impl SplitDataStage {
                 }
                 // Check if any graphics shader binds a writable storage image.
                 let has_writable_si = match &op.inputs {
-                    ResidentDrawInputs::Owned {
-                        vs: (_, vs_tr, _, _),
-                        fs: (_, fs_tr, _, _),
-                        opt_stages,
-                        ..
-                    } => {
+                    ResidentDrawInputs::Owned(owned) => {
+                        let (_, vs_tr, _, _) = &owned.vs;
+                        let (_, fs_tr, _, _) = &owned.fs;
+                        let opt_stages = &owned.opt_stages;
                         vs_tr.resources.storage_images.iter().any(|si| si.writable)
                             || fs_tr.resources.storage_images.iter().any(|si| si.writable)
                             || opt_stages.as_ref().is_some_and(|o| {
@@ -1376,21 +1374,18 @@ impl SplitDataStage {
                     let mut si_phys = std::mem::take(&mut self.scratch_img_write_ranges);
                     si_phys.clear();
                     let resolved = match &op.inputs {
-                        ResidentDrawInputs::Owned {
-                            vs: (_, vs_tr, _, _),
-                            fs: (_, fs_tr, _, _),
-                            opt_stages,
-                            ..
-                        } => super::storage_images::resolve_graphics_written_storage_images_phys(
-                            &vs_tr.resources.storage_images,
-                            &fs_tr.resources.storage_images,
-                            opt_stages.as_ref(),
-                            cmd,
-                            ext_si_formats,
-                            &mut self.data.phys_range_cache,
-                            bus,
-                            &mut si_phys,
-                        ),
+                        ResidentDrawInputs::Owned(owned) => {
+                            super::storage_images::resolve_graphics_written_storage_images_phys(
+                                &owned.vs.1.resources.storage_images,
+                                &owned.fs.1.resources.storage_images,
+                                owned.opt_stages.as_ref(),
+                                cmd,
+                                ext_si_formats,
+                                &mut self.data.phys_range_cache,
+                                bus,
+                                &mut si_phys,
+                            )
+                        }
                         ResidentDrawInputs::Cached { payload, .. } => {
                             super::storage_images::resolve_graphics_written_storage_images_phys(
                                 &payload.vs_tr.resources.storage_images,

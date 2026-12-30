@@ -396,9 +396,20 @@ impl ConstantsShared {
         format!("{}{}", self.counters, first.concat())
     }
 
-    fn needs_of(&self, programs: u32) -> Option<Arc<DrawConstantNeeds>> {
+    #[cold]
+    #[inline(never)]
+    fn sync_needs_into(&self, dst: &mut Vec<Option<Arc<DrawConstantNeeds>>>) {
         let all = self.needs.lock().unwrap_or_else(PoisonError::into_inner);
-        all.get(usize::try_from(programs).ok()?)?.clone()
+        if dst.len() < all.len() {
+            dst.resize(all.len(), None);
+        }
+        for (slot, src) in dst.iter_mut().zip(all.iter()) {
+            match (slot.as_ref(), src.as_ref()) {
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+                (None, None) => {}
+                _ => slot.clone_from(src),
+            }
+        }
     }
 }
 
@@ -1197,9 +1208,6 @@ struct LastDraw {
     bound: Box<Bound>,
     bound_gen: u64,
     programs: Option<u32>,
-    needs: Option<Arc<DrawConstantNeeds>>,
-    /// [`ConstantsShared::needs_told`] at the last look for `needs`.
-    needs_told: u64,
     /// Which copy each window had.
     copies: Vec<u32>,
 }
@@ -1263,8 +1271,12 @@ struct TrackerState {
     /// Bumped only when `note_inline` cannot resolve a batch run's single physical address.
     unknown_inline_gen: u64,
     next_id: u64,
-    programs: HashMap<Programs, u32>,
-    draws: Vec<LastDraw>,
+    programs: FastMap<Programs, u32>,
+    last_program: Option<(Programs, u32)>,
+    /// Front-local lock-free mirror of `ConstantsShared::needs`, refreshed only when
+    /// `ConstantsShared::needs_told` advances (never on steady-state shader program switches).
+    local_needs: Vec<Option<Arc<DrawConstantNeeds>>>,
+    local_needs_told: u64,
     copies: Vec<KeptWindow>,
     copied_bytes: usize,
     by_key: FastMap<WindowKey, u32>,
@@ -1281,6 +1293,10 @@ struct TrackerState {
 #[derive(Debug, Default)]
 pub struct ConstantsTracker {
     shared: Option<Arc<ConstantsShared>>,
+    /// Per-channel draw binding state split from `state` so `look_up` borrows `&mut LastDraw`
+    /// directly across `state.find` with zero stack-hoist copy and zero `Vec` take/restore.
+    last_draw: Option<(u64, usize)>,
+    draws: Vec<LastDraw>,
     state: TrackerState,
 }
 
@@ -1306,6 +1322,8 @@ impl ConstantsTracker {
     pub fn new(shared: Arc<ConstantsShared>) -> Self {
         Self {
             shared: (shared.mode() != ConstantsAheadMode::Off).then_some(shared),
+            last_draw: None,
+            draws: Vec::new(),
             state: TrackerState {
                 next_id: Self::FIRST_ID,
                 ..TrackerState::default()
@@ -1354,15 +1372,44 @@ impl ConstantsTracker {
         let Some(shared) = self.shared.as_deref() else {
             return;
         };
-        let programs = Programs::of(&base.state);
-        let at = self.state.bind(
-            base.state_epoch >> 40,
-            programs,
-            &base.state.const_buffers,
-            base.gens.const_buffers_gen,
-        );
+        let known = Programs::of(&base.state);
+        let programs = self.state.resolve_program(known);
+        let executor = base.state_epoch >> 40;
+        let at = if let Some((cached_ex, idx)) = self.last_draw
+            && cached_ex == executor
+            && self.draws.get(idx).is_some_and(|d| d.executor == executor)
+        {
+            idx
+        } else if let Some(idx) = self.draws.iter().position(|draw| draw.executor == executor) {
+            self.last_draw = Some((executor, idx));
+            idx
+        } else {
+            if self.draws.len() >= Self::MAX_CHANNELS {
+                self.draws.clear();
+                self.last_draw = None;
+            }
+            self.draws.push(LastDraw {
+                executor,
+                bound: Box::new([[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]),
+                bound_gen: 0,
+                programs: None,
+                copies: Vec::new(),
+            });
+            let idx = self.draws.len().saturating_sub(1);
+            self.last_draw = Some((executor, idx));
+            idx
+        };
+        let Some(draw) = self.draws.get_mut(at) else {
+            return;
+        };
+        let const_buffers_gen = base.gens.const_buffers_gen;
+        if const_buffers_gen == 0 || draw.bound_gen != const_buffers_gen {
+            *draw.bound = base.state.const_buffers;
+            draw.bound_gen = const_buffers_gen;
+        }
+        draw.programs = programs;
         self.state
-            .look_up(at, base.state_epoch, &mut base.ahead, shared, memory);
+            .look_up(draw, base.state_epoch, &mut base.ahead, shared, memory);
     }
 
     /// The constants of a draw that tells the difference to the last one.
@@ -1371,29 +1418,43 @@ impl ConstantsTracker {
             return;
         };
         let executor = delta.state_epoch >> 40;
-        let Some(at) = self
-            .state
-            .draws
-            .iter()
-            .position(|draw| draw.executor == executor)
-        else {
+        let at = if let Some((cached_ex, idx)) = self.last_draw
+            && cached_ex == executor
+            && self
+                .draws
+                .get(idx)
+                .is_some_and(|draw| draw.executor == executor)
+        {
+            Some(idx)
+        } else {
+            let found = self
+                .draws
+                .iter()
+                .position(|draw| draw.executor == executor);
+            if let Some(idx) = found {
+                self.last_draw = Some((executor, idx));
+            }
+            found
+        };
+        let Some(at) = at else {
             delta.ahead = None;
             return;
         };
-        if let Some(draw) = self.state.draws.get_mut(at) {
-            if !delta.const_buffer_updates.is_empty() {
-                for &(stage, slot, binding) in &delta.const_buffer_updates {
-                    if let Some(slot) = (draw.bound.get_mut(usize::from(stage)))
-                        .and_then(|slots| slots.get_mut(usize::from(slot)))
-                    {
-                        *slot = binding;
-                    }
+        let Some(draw) = self.draws.get_mut(at) else {
+            return;
+        };
+        if !delta.const_buffer_updates.is_empty() {
+            for &(stage, slot, binding) in &delta.const_buffer_updates {
+                if let Some(slot) = (draw.bound.get_mut(usize::from(stage)))
+                    .and_then(|slots| slots.get_mut(usize::from(slot)))
+                {
+                    *slot = binding;
                 }
-                draw.bound_gen = delta.gens.const_buffers_gen;
             }
+            draw.bound_gen = delta.gens.const_buffers_gen;
         }
         self.state
-            .look_up(at, delta.state_epoch, &mut delta.ahead, shared, memory);
+            .look_up(draw, delta.state_epoch, &mut delta.ahead, shared, memory);
     }
 }
 
@@ -1456,16 +1517,16 @@ impl TrackerState {
         }
     }
 
-    /// Notes what a channel draws with from now on. Returns its place in `draws`.
-    fn bind(
-        &mut self,
-        executor: u64,
-        known: Programs,
-        bound: &Bound,
-        const_buffers_gen: u64,
-    ) -> usize {
+    /// Resolves `known` to its dense program index (using 1-slot L0 cache before `FastMap`).
+    #[inline]
+    fn resolve_program(&mut self, known: Programs) -> Option<u32> {
+        if let Some((last_known, last_id)) = self.last_program
+            && last_known == known
+        {
+            return Some(last_id);
+        }
         let next = u32::try_from(self.programs.len()).unwrap_or(u32::MAX);
-        let programs = match self.programs.get(&known) {
+        let id = match self.programs.get(&known) {
             Some(&number) => Some(number),
             None if self.programs.len() < ConstantsTracker::MAX_PROGRAMS => {
                 self.programs.insert(known, next);
@@ -1473,56 +1534,29 @@ impl TrackerState {
             }
             None => None,
         };
-        let at = self.draws.iter().position(|draw| draw.executor == executor);
-        let at = at.unwrap_or_else(|| {
-            if self.draws.len() >= ConstantsTracker::MAX_CHANNELS {
-                self.draws.clear();
-            }
-            self.draws.push(LastDraw {
-                executor,
-                bound: Box::new([[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]),
-                bound_gen: 0,
-                programs: None,
-                needs: None,
-                needs_told: 0,
-                copies: Vec::new(),
-            });
-            self.draws.len().saturating_sub(1)
-        });
-        if let Some(draw) = self.draws.get_mut(at) {
-            if const_buffers_gen == 0 || draw.bound_gen != const_buffers_gen {
-                *draw.bound = *bound;
-                draw.bound_gen = const_buffers_gen;
-            }
-            if draw.programs != programs {
-                draw.programs = programs;
-                draw.needs = None;
-                draw.needs_told = 0;
-            }
+        if let Some(num) = id {
+            self.last_program = Some((known, num));
         }
-        at
+        id
     }
 
     fn look_up(
         &mut self,
-        draw_at: usize,
+        draw: &mut LastDraw,
         state_epoch: u64,
         out: &mut Option<Box<ConstantsAhead>>,
         shared: &ConstantsShared,
         memory: &mut impl ConstantsMemory,
     ) {
-        let Some(draw) = self.draws.get_mut(draw_at) else {
-            return;
-        };
         // Without a number the next draw cannot say which one it differs from.
         let Some(programs) = draw.programs.filter(|_| state_epoch != 0) else {
             *out = None;
             return;
         };
         let told = shared.needs_told.load(Ordering::Acquire);
-        if draw.needs_told != told {
-            draw.needs = shared.needs_of(programs);
-            draw.needs_told = told;
+        if self.local_needs_told != told {
+            shared.sync_needs_into(&mut self.local_needs);
+            self.local_needs_told = told;
         }
         let ahead = out.get_or_insert_default();
         ahead.programs = programs;
@@ -1530,31 +1564,24 @@ impl TrackerState {
         if !ahead.found.is_empty() {
             ahead.found.clear();
         }
-        match (&mut ahead.needs, &draw.needs) {
+        let local_src = self
+            .local_needs
+            .get(programs as usize)
+            .and_then(Option::as_ref);
+        match (&mut ahead.needs, local_src) {
             (Some(cur), Some(want)) if Arc::ptr_eq(cur, want) => {}
-            (dst, src) => dst.clone_from(src),
+            (dst, Some(want)) => *dst = Some(Arc::clone(want)),
+            (dst, None) => *dst = None,
         }
         let Some(needs) = ahead.needs.as_deref() else {
             self.front_counters.needs_unknown =
                 self.front_counters.needs_unknown.saturating_add(1);
             return;
         };
-        ahead.found.reserve(needs.windows.len());
-        let mut copies = std::mem::take(&mut draw.copies);
-        copies.resize(needs.windows.len(), u32::MAX);
-        // Hoist bound `(va, size)` pairs onto the stack for the common `<= 16` window case so the
-        // inner loop avoids repeated `self.draws` / 2D-array bounds checks.
-        let mut hoisted_bounds = [None; 16];
-        let use_hoisted = needs.windows.len() <= hoisted_bounds.len();
-        if use_hoisted {
-            for (dst, window) in hoisted_bounds.iter_mut().zip(needs.windows.iter()) {
-                *dst = draw
-                    .bound
-                    .get(usize::from(window.group))
-                    .and_then(|slots| slots.get(usize::from(window.slot)).copied().flatten())
-                    .filter(|b| b.address.get() != 0 && b.size > 0)
-                    .map(|b| (b.address.get(), b.size));
-            }
+        let win_len = needs.windows.len();
+        ahead.found.reserve(win_len);
+        if draw.copies.len() != win_len {
+            draw.copies.resize(win_len, u32::MAX);
         }
         if self.copies_mapping != ahead.mapping {
             if !self.copies.is_empty() || !self.by_key.is_empty() {
@@ -1564,21 +1591,22 @@ impl TrackerState {
         }
         let mut last_region: (u64, Option<u64>, Option<u64>) = (u64::MAX, None, None);
         let mut cached_done: Option<u64> = None;
-        for (idx, (window, copy)) in needs.windows.iter().zip(&mut copies).enumerate() {
-            let bound = if use_hoisted {
-                hoisted_bounds.get(idx).copied().flatten()
-            } else {
-                self.draws
-                    .get(draw_at)
-                    .and_then(|draw| draw.bound.get(usize::from(window.group)))
-                    .and_then(|slots| slots.get(usize::from(window.slot)).copied().flatten())
-                    .filter(|bound| bound.address.get() != 0 && bound.size > 0)
-                    .map(|b| (b.address.get(), b.size))
-            };
-            self.front_counters.looked = self.front_counters.looked.saturating_add(1);
-            let found = bound.and_then(|(va, size)| {
-                let (read, len) = window.lens(size, needs.is_zero_past_range);
-                let key = WindowKey { va, read, len };
+        self.front_counters.looked = self.front_counters.looked.saturating_add(win_len as u64);
+        let bound_ref = &*draw.bound;
+        let zero_past = needs.is_zero_past_range;
+        for (window, copy) in needs.windows.iter().zip(&mut draw.copies) {
+            let found = if let Some(b) = bound_ref
+                .get(usize::from(window.group))
+                .and_then(|slots| slots.get(usize::from(window.slot)).copied().flatten())
+                && b.address.get() != 0
+                && b.size > 0
+            {
+                let (read, len) = window.lens(b.size, zero_past);
+                let key = WindowKey {
+                    va: b.address.get(),
+                    read,
+                    len,
+                };
                 self.find(
                     key,
                     copy,
@@ -1587,15 +1615,12 @@ impl TrackerState {
                     shared,
                     memory,
                 )
-            });
-            if bound.is_none() {
+            } else {
                 self.front_counters.not_in_one_piece =
                     self.front_counters.not_in_one_piece.saturating_add(1);
-            }
+                None
+            };
             ahead.found.push(found);
-        }
-        if let Some(draw) = self.draws.get_mut(draw_at) {
-            draw.copies = copies;
         }
     }
 
@@ -1614,8 +1639,29 @@ impl TrackerState {
         shared: &ConstantsShared,
         memory: &mut impl ConstantsMemory,
     ) -> Option<Arc<FoundConstants>> {
-        let is_last = |copy: &KeptWindow| copy.key == key;
-        if !self.copies.get(*at as usize).is_some_and(is_last) {
+        // Ultra-fast single-lookup hit path for the dominant case (`*at` matches, same submit,
+        // region epoch clean, cached `handed_found` ready): avoids double `self.copies` indexing.
+        if let Some(copy) = self.copies.get(*at as usize)
+            && copy.key == key
+        {
+            if copy.submit == self.submit
+                && !copy.changed
+                && let Some(ref arc) = copy.handed_found
+            {
+                let reg = copy.phys >> PART_SHIFT;
+                let writes_now = if last_region.0 == reg {
+                    last_region.1
+                } else {
+                    let w = memory.writes_around(copy.phys);
+                    *last_region = (reg, w, None);
+                    w
+                };
+                if writes_now == Some(copy.writes) {
+                    self.front_counters.kept = self.front_counters.kept.saturating_add(1);
+                    return Some(Arc::clone(arc));
+                }
+            }
+        } else {
             *at = match self.by_key.get(&key) {
                 Some(&Self::NOT_IN_ONE_PIECE) => {
                     self.front_counters.not_in_one_piece =

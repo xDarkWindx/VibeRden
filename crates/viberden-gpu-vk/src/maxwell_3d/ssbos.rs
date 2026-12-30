@@ -526,12 +526,31 @@ impl ResidentSsboBuffers {
         self.total_bytes
     }
 
+    #[inline]
+    pub(crate) fn begin_resident_bindings(&mut self) {
+        self.seq = self.seq.saturating_add(1);
+        self.draw_resident_bindings.clear();
+    }
+
+    #[inline]
+    pub(crate) fn push_resident_binding(
+        &mut self,
+        stage: ShaderStage,
+        binding: u32,
+        content_id: u64,
+        offset: u64,
+        len: usize,
+    ) {
+        self.draw_resident_bindings
+            .push((stage.as_u8(), binding, content_id, offset, len));
+    }
+
+    #[cfg(test)]
     pub(crate) fn note_resident_bindings(
         &mut self,
         bindings: impl IntoIterator<Item = (ShaderStage, u32, u64, u64, usize)>,
     ) {
-        self.seq = self.seq.saturating_add(1);
-        self.draw_resident_bindings.clear();
+        self.begin_resident_bindings();
         self.draw_resident_bindings.extend(
             bindings
                 .into_iter()
@@ -761,6 +780,66 @@ impl ResidentSsboBuffers {
                     }
                     if let Some(patch_seq) = *overlay_patch_seq {
                         staged_overlay_acks.push((*content_id, patch_seq));
+                    }
+                }
+                ResidentSsboUpdate::PatchPacked {
+                    content_id,
+                    spans,
+                    data,
+                } => {
+                    let Some(buf) = self.buffers.get_mut(content_id) else {
+                        continue;
+                    };
+                    if spans.is_empty() || data.is_empty() {
+                        continue;
+                    }
+                    buf.last_used = seq;
+                    buf.write_gen = buf.write_gen.wrapping_add(1);
+                    let dst_buf = buf.entry.buffer;
+                    let dst_size = buf.entry.size_bytes;
+                    let (src_buf, src_base_off) = alloc_transient_buffer(
+                        ctx,
+                        arena,
+                        data,
+                        4,
+                        BufUse::TRANSFER_SRC,
+                        host_flags,
+                        transient,
+                    )?;
+                    for &(dst_off, data_off, data_len) in spans {
+                        let size = u64::from(data_len);
+                        if size == 0 || dst_off.saturating_add(size) > dst_size {
+                            continue;
+                        }
+                        let d_start = data_off as usize;
+                        let d_end = d_start.saturating_add(data_len as usize);
+                        let Some(patch_bytes) = data.get(d_start..d_end) else {
+                            continue;
+                        };
+                        if let Some(ref mut shadow) = buf.shadow
+                            && let Ok(off_u) = usize::try_from(dst_off)
+                            && let Some(dst_slice) =
+                                shadow.get_mut(off_u..off_u.saturating_add(patch_bytes.len()))
+                        {
+                            dst_slice.copy_from_slice(patch_bytes);
+                        }
+                        let src_off = src_base_off.saturating_add(u64::from(data_off));
+                        if let Some(prev) = copies.last_mut()
+                            && prev.dst_buf == dst_buf
+                            && prev.src_buf == src_buf
+                            && prev.dst_off.saturating_add(prev.size) == dst_off
+                            && prev.src_off.saturating_add(prev.size) == src_off
+                        {
+                            prev.size = prev.size.saturating_add(size);
+                        } else {
+                            copies.push(SsboPatchCopy {
+                                src_buf,
+                                src_off,
+                                dst_buf,
+                                dst_off,
+                                size,
+                            });
+                        }
                     }
                 }
             }

@@ -22,6 +22,10 @@ const BUFFER_BYTES: u64 = 2 * 1024 * 1024;
 const GROUPS: u32 = 64;
 /// The card may slow down when the game has not sent anything for this long.
 const QUIET: Duration = Duration::from_millis(100);
+/// Minimum cadence between keep-awake dispatches. GPU clock-down idle thresholds are tens of
+/// milliseconds on desktop/mobile drivers, so pacing at ~250 Hz holds boost clocks while avoiding
+/// 5,000 submits/s of WDDM kernel lock contention and CPU burn.
+const PACE: Duration = Duration::from_millis(4);
 const FENCE_TIMEOUT_NS: u64 = 1_000_000_000;
 
 /// How the last hold went, for the summary of the session.
@@ -142,10 +146,19 @@ impl Keeper {
         // SAFETY: `physical` belongs to `self.instance`.
         let families =
             unsafe { (self.instance).get_physical_device_queue_family_properties(physical) };
+        // Prefer a dedicated async-compute queue family (`COMPUTE && !GRAPHICS`) when available so
+        // keep-awake dispatches do not preempt the game's graphics context on NVIDIA/AMD desktop
+        // drivers; fall back to `GRAPHICS | COMPUTE` on single-family GPUs (e.g. Adreno 600+).
         let family = families
             .iter()
             .position(|f| {
-                (f.queue_flags).contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                f.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                    && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+            })
+            .or_else(|| {
+                families.iter().position(|f| {
+                    (f.queue_flags).contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                })
             })
             .and_then(|i| u32::try_from(i).ok())
             .ok_or(E::RecorderStateViolation("clock_hold_queue_not_found"))?;
@@ -285,6 +298,9 @@ impl Keeper {
                     .map_err(|r| vk_err("vkResetFences(clock_hold)", r))?;
             }
             rounds = rounds.saturating_add(1);
+            if !stop.load(Ordering::Acquire) {
+                thread::park_timeout(PACE);
+            }
         }
         Ok(rounds)
     }

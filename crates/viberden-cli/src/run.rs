@@ -11770,7 +11770,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
 
     fn verify_constants_ahead_batch(
         &self,
-        found: &[Option<FoundConstants>],
+        found: &[Option<Arc<FoundConstants>>],
         out: &mut [ConstantsAheadCheck],
     ) -> bool {
         let consumed = self.images_op_progress.consumed_seq();

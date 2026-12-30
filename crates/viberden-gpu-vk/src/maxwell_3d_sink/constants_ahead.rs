@@ -1,6 +1,7 @@
 //! What the data stage does with the constants that the front looked up for it
 //! ([`viberden_gpu_core::maxwell::ConstantsTracker`]): it takes the bytes that are still right.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use viberden_gpu_core::maxwell::{
@@ -115,7 +116,7 @@ impl<'a> GivenConstants<'a> {
         window: ConstantWindow,
         bound: Option<(u64, u32)>,
         bus: &dyn GpuMemoryBus,
-    ) -> Option<FoundConstants> {
+    ) -> Option<Arc<FoundConstants>> {
         let at = self.at;
         self.at = at.saturating_add(1);
         if !self.needs_match {
@@ -364,7 +365,7 @@ mod tests {
             programs: 0,
             needs: Some(needs.into()),
             mapping: (5, 6),
-            found: vec![Some(found); windows.len()],
+            found: vec![Some(Arc::new(found)); windows.len()],
         }
     }
 
@@ -417,7 +418,7 @@ mod tests {
         assert!(!takes(|case| case.is_zero_past_range = true));
         assert!(!takes(|case| case.bound = Some((VA, 24))));
         let cut = |case: &mut Case| {
-            let found = case.ahead.found[0].as_mut().unwrap();
+            let found = Arc::make_mut(case.ahead.found[0].as_mut().unwrap());
             found.bytes = ConstBytes::from_slice(&[3; 20]);
         };
         assert!(!takes(cut));

@@ -3307,8 +3307,9 @@ fn fetch_stage_cbufs_cached(
                 if given.verifies() {
                     expected = Some(found);
                 } else {
-                    out.push((stage, cbuf.binding, found.bytes));
-                    out_ids.push(found.id);
+                    let id = found.id;
+                    out.push((stage, cbuf.binding, CbufData::Found(found)));
+                    out_ids.push(id);
                     continue;
                 }
             }

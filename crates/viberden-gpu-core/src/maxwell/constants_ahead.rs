@@ -8,6 +8,7 @@
 //! and otherwise reads them as it does without all this.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -36,6 +37,9 @@ pub enum ConstBytes {
     },
     /// Many bytes.
     Shared(Arc<[u8]>),
+    /// Bytes borrowed directly from a cached front-end [`FoundConstants`] snapshot with zero copy
+    /// and zero extra refcount traffic between `GPUFront`, `GPUBack`, and `vk-worker`.
+    Found(Arc<FoundConstants>),
 }
 
 impl ConstBytes {
@@ -63,6 +67,7 @@ impl ConstBytes {
         match self {
             Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
             Self::Shared(arc) => arc.as_ref(),
+            Self::Found(arc) => arc.bytes.as_slice(),
         }
     }
 }
@@ -193,7 +198,7 @@ pub struct ConstantsAhead {
     /// Which mapping the addresses went through: that of the GPU, and that of the guest.
     pub mapping: (u64, u64),
     /// One for each window of `needs`. `None` where the data stage has to look.
-    pub found: Vec<Option<FoundConstants>>,
+    pub found: Vec<Option<Arc<FoundConstants>>>,
 }
 
 /// Result of verifying one front-looked-up constant window on `GPUBack`.
@@ -500,6 +505,8 @@ struct KeptWindow {
     now: Vec<u8>,
     /// What the last draw got, with its number.
     handed: Option<(ConstBytes, u64)>,
+    /// Cached ready-to-clone snapshot for zero-copy reuse across draws and unchanged re-reads.
+    handed_found: Option<Arc<FoundConstants>>,
     /// Whether `now` may differ from that.
     changed: bool,
 }
@@ -766,19 +773,16 @@ impl PendingWrites {
             let take = room.min(bytes.len());
             let (part, more) = bytes.split_at(take);
             let cur_unknown_gen = self.unknown_gen;
-            let recycled = if self.shadow_pages.contains_key(&page) {
-                None
-            } else {
-                Some(
-                    self.free_shadow_pages
+            let sp = match self.shadow_pages.entry(page) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let recycled = self
+                        .free_shadow_pages
                         .pop()
-                        .unwrap_or_else(ShadowPage::new_zeroed),
-                )
+                        .unwrap_or_else(ShadowPage::new_zeroed);
+                    entry.insert(recycled)
+                }
             };
-            let sp = self
-                .shadow_pages
-                .entry(page)
-                .or_insert_with(|| recycled.unwrap_or_else(ShadowPage::new_zeroed));
             if sp.max_seq <= done || sp.unknown_gen != cur_unknown_gen {
                 sp.line_max_seq = [0; 64];
                 sp.line_latest_min_seq = [0; 64];
@@ -1395,16 +1399,44 @@ impl TrackerState {
                 let page_end = ((phys >> PAGE_SHIFT).wrapping_add(1)) << PAGE_SHIFT;
                 let room = usize::try_from(page_end.wrapping_sub(phys)).unwrap_or(usize::MAX);
                 let (part, more) = rest.split_at(room.min(rest.len()));
-                for &copy in self
-                    .by_page
-                    .get(&(phys >> PAGE_SHIFT))
-                    .into_iter()
-                    .flatten()
+                if !self.by_page.is_empty()
+                    && let Some(indices) = self.by_page.get(&(phys >> PAGE_SHIFT))
                 {
-                    if let Some(copy) = self.copies.get_mut(copy as usize) {
-                        copy.page_stamp_count = 0;
-                        copy.changed |=
-                            overlay(&mut copy.now, copy.phys, copy.key.read, phys, part);
+                    for &copy_idx in indices {
+                        if let Some(copy) = self.copies.get_mut(copy_idx as usize) {
+                            if copy.page_stamp_count > 0 {
+                                // Lazily capture per-page non-inline epochs before clearing
+                                // `page_stamp_count`, proving via `page_stamps_match` +
+                                // `writes_begun == told` that no write occurred since `read()`.
+                                let count =
+                                    usize::from(copy.page_stamp_count).min(copy.page_stamps.len());
+                                let told = memory.writes_told();
+                                let mut ni_eps = [0_u64; 4];
+                                let ni_cnt = memory.page_non_inline_epochs_for(
+                                    copy.phys,
+                                    u64::from(copy.key.read),
+                                    &mut ni_eps,
+                                );
+                                let stamps_still_ok = ni_cnt > 0
+                                    && copy
+                                        .page_stamps
+                                        .get(..count)
+                                        .is_some_and(|s| memory.page_stamps_match(copy.phys, s))
+                                    && memory.writes_begun() == told;
+                                if stamps_still_ok {
+                                    copy.ni_page_epochs = ni_eps;
+                                    copy.ni_page_count = ni_cnt;
+                                } else {
+                                    copy.ni_page_count = 0;
+                                }
+                                copy.page_stamp_count = 0;
+                                copy.handed_found = None;
+                            }
+                            if overlay(&mut copy.now, copy.phys, copy.key.read, phys, part) {
+                                copy.changed = true;
+                                copy.handed_found = None;
+                            }
+                        }
                     }
                 }
                 self.pending
@@ -1562,7 +1594,7 @@ impl TrackerState {
         cached_done: &mut Option<u64>,
         shared: &ConstantsShared,
         memory: &mut impl ConstantsMemory,
-    ) -> Option<FoundConstants> {
+    ) -> Option<Arc<FoundConstants>> {
         let is_last = |copy: &KeptWindow| copy.key == key;
         if !self.copies.get(*at as usize).is_some_and(is_last) {
             *at = match self.by_key.get(&key) {
@@ -1586,6 +1618,12 @@ impl TrackerState {
                 w
             };
             if writes_now == Some(copy.writes) {
+                if !copy.changed
+                    && let Some(ref arc) = copy.handed_found
+                {
+                    self.front_counters.kept = self.front_counters.kept.saturating_add(1);
+                    return Some(Arc::clone(arc));
+                }
                 true
             } else {
                 let matched = if copy.page_stamp_count > 0 {
@@ -1607,6 +1645,7 @@ impl TrackerState {
                     // `non_inline_region_write_epochs`: refreshing `copy.writes` turns subsequent
                     // draws on both `gpu-front` and `gpu-back` into O(1) region-epoch hits.
                     copy.writes = w;
+                    copy.handed_found = None;
                 }
                 matched
             }
@@ -1619,15 +1658,17 @@ impl TrackerState {
             self.read(*at, last_region, cached_done, shared, memory)?;
         }
         let copy = self.copies.get_mut(*at as usize)?;
+        let mut bytes_rebuilt = false;
         if copy.changed || copy.handed.is_none() {
             copy.changed = false;
             let is_same = |(bytes, _): &(ConstBytes, u64)| bytes.as_slice() == copy.now;
             if !copy.handed.as_ref().is_some_and(is_same) {
                 self.next_id = self.next_id.wrapping_add(1);
                 copy.handed = Some((ConstBytes::from_slice(&copy.now), self.next_id));
+                copy.handed_found = None;
+                bytes_rebuilt = true;
             }
         }
-        let (bytes, id) = copy.handed.as_ref()?;
         let (page_stamps, page_stamp_count) = if copy.page_stamp_count > 0 {
             (copy.page_stamps, copy.page_stamp_count)
         } else if copy.ni_page_count > 0 {
@@ -1638,7 +1679,29 @@ impl TrackerState {
         } else {
             ([0; 4], 0)
         };
-        Some(FoundConstants {
+        if !bytes_rebuilt
+            && let Some(ref arc) = copy.handed_found
+            && arc.writes == copy.writes
+            && arc.page_stamp_count == page_stamp_count
+            && {
+                let n = usize::from(page_stamp_count & !FoundConstants::PAGE_STAMP_NON_INLINE_FLAG)
+                    .min(page_stamps.len());
+                arc.page_stamps.get(..n) == page_stamps.get(..n)
+            }
+        {
+            return Some(Arc::clone(arc));
+        }
+        if !bytes_rebuilt
+            && let Some(ref mut arc) = copy.handed_found
+            && let Some(inner) = Arc::get_mut(arc)
+        {
+            inner.writes = copy.writes;
+            inner.page_stamps = page_stamps;
+            inner.page_stamp_count = page_stamp_count;
+            return Some(Arc::clone(arc));
+        }
+        let (bytes, id) = copy.handed.as_ref()?;
+        let arc = Arc::new(FoundConstants {
             bytes: bytes.clone(),
             id: *id,
             va: key.va,
@@ -1647,7 +1710,9 @@ impl TrackerState {
             writes: copy.writes,
             page_stamps,
             page_stamp_count,
-        })
+        });
+        copy.handed_found = Some(Arc::clone(&arc));
+        Some(arc)
     }
 
     /// A copy that is yet to be read.
@@ -1684,6 +1749,7 @@ impl TrackerState {
             ni_page_count: 0,
             now: vec![0; usize::try_from(key.len).ok()?],
             handed: None,
+            handed_found: None,
             changed: true,
         });
         self.by_key.insert(key, number);
@@ -1708,27 +1774,31 @@ impl TrackerState {
         // Whoever counts a write later than this look has the data stage refuse the bytes.
         let told = memory.writes_told();
         let writes = memory.writes_around(phys)?;
-        let mut ni_page_epochs = [0_u64; 4];
-        let ni_page_count = memory.page_non_inline_epochs_for(phys, len, &mut ni_page_epochs);
         *last_region = (phys >> PART_SHIFT, Some(writes));
         if memory.writes_begun() != told {
             self.front_counters.being_written =
                 self.front_counters.being_written.saturating_add(1);
             return None;
         }
-        if memory.gpu_has_newer(phys, len) {
+        // `page_stamps_for` returns `1..=4` iff every covered page has `PAGE_STAMP_GPU_DIRTY_BIT`
+        // clear, so clean 1..=4-page windows skip `gpu_has_newer` (dirty surface/SSBO bbox+bloom+
+        // lock probes); `gpu-back` always re-checks authoritatively in `verify_constants_ahead_batch`.
+        let mut page_stamps = [0u64; 4];
+        let page_stamp_count = memory.page_stamps_for(phys, len, &mut page_stamps);
+        if page_stamp_count == 0 && memory.gpu_has_newer(phys, len) {
             self.front_counters.gpu_has_newer =
                 self.front_counters.gpu_has_newer.saturating_add(1);
             return None;
         }
+        let empty_ni = [0_u64; 4];
         let mut done = *cached_done.get_or_insert_with(|| shared.done.load(Ordering::Acquire));
         let mut q = self.pending.try_shadow_query(
             phys,
             len,
             done,
             writes,
-            &ni_page_epochs,
-            ni_page_count,
+            &empty_ni,
+            0,
             memory,
         );
         if matches!(q, ShadowQuery::Fallback(_) | ShadowQuery::OrderUnknown) {
@@ -1741,8 +1811,8 @@ impl TrackerState {
                     len,
                     done,
                     writes,
-                    &ni_page_epochs,
-                    ni_page_count,
+                    &empty_ni,
+                    0,
                     memory,
                 );
             }
@@ -1753,8 +1823,13 @@ impl TrackerState {
             ShadowQuery::NoOverlap => {
                 self.front_counters.shadow_no_ovl =
                     self.front_counters.shadow_no_ovl.saturating_add(1);
-                let mut page_stamps = [0u64; 4];
-                let page_stamp_count = memory.page_stamps_for(phys, len, &mut page_stamps);
+                let mut ni_page_epochs = [0_u64; 4];
+                let ni_page_count = if page_stamp_count == 0 {
+                    let cnt = memory.page_non_inline_epochs_for(phys, len, &mut ni_page_epochs);
+                    if memory.writes_begun() == told { cnt } else { 0 }
+                } else {
+                    0
+                };
                 if let Some(changed) = memory.read_constants_if_changed(phys, now) {
                     self.front_counters.read = self.front_counters.read.saturating_add(1);
                     if changed {
@@ -1790,6 +1865,12 @@ impl TrackerState {
             ShadowQuery::FullShadow => {
                 self.front_counters.shadow_full =
                     self.front_counters.shadow_full.saturating_add(1);
+                let mut ni_page_epochs = [0_u64; 4];
+                let mut ni_page_count =
+                    memory.page_non_inline_epochs_for(phys, len, &mut ni_page_epochs);
+                if memory.writes_begun() != told {
+                    ni_page_count = 0;
+                }
                 self.front_counters.read = self.front_counters.read.saturating_add(1);
                 if self.pending.copy_full_shadow_into(phys, now) {
                     copy.changed = true;
@@ -1804,6 +1885,12 @@ impl TrackerState {
             ShadowQuery::PartialShadow => {
                 self.front_counters.shadow_part =
                     self.front_counters.shadow_part.saturating_add(1);
+                let mut ni_page_epochs = [0_u64; 4];
+                let mut ni_page_count =
+                    memory.page_non_inline_epochs_for(phys, len, &mut ni_page_epochs);
+                if memory.writes_begun() != told {
+                    ni_page_count = 0;
+                }
                 self.scratch.resize(read, 0);
                 if !memory.read_constants(phys, &mut self.scratch) {
                     self.front_counters.not_in_one_piece =
@@ -1990,7 +2077,7 @@ mod tests {
             out
         }
 
-        fn window(&mut self) -> Option<FoundConstants> {
+        fn window(&mut self) -> Option<Arc<FoundConstants>> {
             let ahead = self.look().unwrap();
             assert_eq!(ahead.found.len(), 1);
             ahead.found[0].clone()

@@ -619,7 +619,7 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     /// one call. Returns `true` when `out[..found.len().min(out.len())]` was populated.
     fn verify_constants_ahead_batch(
         &self,
-        _found: &[Option<super::FoundConstants>],
+        _found: &[Option<Arc<super::FoundConstants>>],
         _out: &mut [super::ConstantsAheadCheck],
     ) -> bool {
         false

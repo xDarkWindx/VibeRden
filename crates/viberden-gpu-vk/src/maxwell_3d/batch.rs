@@ -28,7 +28,7 @@ use crate::resident_surfaces::{ResidentSurfaceEntry, ResidentSurfaceKey};
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::upload_arena::UploadArena;
 
-pub(super) const SOFT_BATCHED_RESIDENT_OPS: u32 = 256;
+pub(super) const SOFT_BATCHED_RESIDENT_OPS: u32 = 1024;
 pub(super) const MAX_BATCHED_RESIDENT_OPS: u32 = 4096;
 const MAX_IN_FLIGHT_BATCHES: usize = 64;
 pub(super) const MAX_EAGER_STAGING_POOL: usize = 8;
@@ -657,7 +657,7 @@ impl Maxwell3dVkSession {
     /// and either an eager SSBO readback is pending (after a short coalescing floor so micro-bubbles
     /// in the worker queue don't fracture batches) or enough non-render-pass ops accumulated.
     pub(crate) fn maybe_submit_idle_batch(&mut self) -> Res<()> {
-        const IDLE_EAGER_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_micros(500);
+        const IDLE_EAGER_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_micros(1000);
         if self.pending_cb.is_none() {
             return Ok(());
         }

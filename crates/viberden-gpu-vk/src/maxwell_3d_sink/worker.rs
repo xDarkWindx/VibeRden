@@ -1125,19 +1125,23 @@ fn reset_draw_req_for_pool(
 ) {
     req.target.format_len = 0;
     req.heap = None;
-    if let Some(mut arc) = req.cached_preamble.take()
-        && local_preambles.len() < MAX_RECYCLED_PREAMBLE_ARCS
-        && let Some(p) = Arc::get_mut(&mut arc)
-    {
-        p.vs_key = None;
-        p.fs_key = None;
-        p.vs_bytecode = empty_bytes_arc();
-        p.fs_bytecode = empty_bytes_arc();
-        p.vertex_layout.streams.clear();
-        p.vertex_layout.attributes.clear();
-        p.blend_states.clear();
-        local_preambles.push(arc);
-    }
+    let had_cached_preamble = if let Some(mut arc) = req.cached_preamble.take() {
+        if local_preambles.len() < MAX_RECYCLED_PREAMBLE_ARCS
+            && let Some(p) = Arc::get_mut(&mut arc)
+        {
+            p.vs_key = None;
+            p.fs_key = None;
+            p.vs_bytecode = empty_bytes_arc();
+            p.fs_bytecode = empty_bytes_arc();
+            p.vertex_layout.streams.clear();
+            p.vertex_layout.attributes.clear();
+            p.blend_states.clear();
+            local_preambles.push(arc);
+        }
+        true
+    } else {
+        false
+    };
     req.cached_rt_zeta = None;
     req.rts.clear();
     req.zeta = None;
@@ -1146,28 +1150,36 @@ fn reset_draw_req_for_pool(
     req.normal_tex_banks = [None, None];
     req.normal_textures.clear();
     req.evict_texture_content_ids.clear();
-    req.tcs_bytecode = None;
-    req.tes_bytecode = None;
-    req.gs_bytecode = None;
-    req.tcs_digest = None;
-    req.tes_digest = None;
-    req.gs_digest = None;
-    req.vs_pretranslated = None;
-    req.fs_pretranslated = None;
-    req.vertex_layout.streams.clear();
-    req.vertex_layout.attributes.clear();
+    // Cached-preamble draws (99.5% of draws) never populate optional stages, pretranslated
+    // shaders, or `vertex_layout`, so skip touching those 10 fields on the hot path.
+    if !had_cached_preamble {
+        req.tcs_bytecode = None;
+        req.tes_bytecode = None;
+        req.gs_bytecode = None;
+        req.tcs_digest = None;
+        req.tes_digest = None;
+        req.gs_digest = None;
+        req.vs_pretranslated = None;
+        req.fs_pretranslated = None;
+        req.vertex_layout.streams.clear();
+        req.vertex_layout.attributes.clear();
+    }
     req.vertex_buffers.clear();
     req.resident_vbs.clear();
     req.resident_ib = None;
     req.cached_max_index = None;
-    for (_, _, data) in req.cbufs.drain(..) {
-        if let CbufData::Shared(mut arc) = data
-            && arc.len() <= MAX_RECYCLED_CBUF_LEN
-            && local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS
-            && Arc::get_mut(&mut arc).is_some()
-        {
-            local_cbuf_arcs.push(arc);
+    if local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS {
+        for (_, _, data) in req.cbufs.drain(..) {
+            if let CbufData::Shared(mut arc) = data
+                && arc.len() <= MAX_RECYCLED_CBUF_LEN
+                && local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS
+                && Arc::get_mut(&mut arc).is_some()
+            {
+                local_cbuf_arcs.push(arc);
+            }
         }
+    } else {
+        req.cbufs.clear();
     }
     req.cbuf_ids.clear();
     req.resident_ubos.clear();

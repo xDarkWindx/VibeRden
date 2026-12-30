@@ -651,6 +651,10 @@ pub(super) struct SsboContentEntry {
     /// `DirtySurfaceIndex::generation()` when `leave_out_drawn_hot_pages` last checked
     /// `DirtySurfaceIndex` (`u64::MAX` when unchecked).
     hot_surfaces_checked_gen: u64,
+    /// `DirtySsboIndex::land_gen` when one or more `hot_pages` were skipped as 100% covered by
+    /// this entry's own GPU writes (`written_covered`). Valid until a landing bumps `land_gen`
+    /// or the next submit starts.
+    hot_written_covered_land_gen: Option<u64>,
     /// Inclusive start of the window-relative VA envelope covering all `hot_pages` (`usize::MAX` when empty).
     hot_va_min: usize,
     /// Exclusive end of the window-relative VA envelope covering all `hot_pages` (`0` when empty).
@@ -1052,6 +1056,7 @@ impl SsboContentEntry {
         self.hot_checked_submit_seq = 0;
         self.hot_regions_submit_seq = 0;
         self.hot_surfaces_checked_gen = u64::MAX;
+        self.hot_written_covered_land_gen = None;
         self.recompute_hot_va_bounds();
     }
 
@@ -1069,6 +1074,7 @@ impl SsboContentEntry {
         self.hot_checked_submit_seq = 0;
         self.hot_regions_submit_seq = 0;
         self.hot_surfaces_checked_gen = u64::MAX;
+        self.hot_written_covered_land_gen = None;
         self.hot_va_min = usize::MAX;
         self.hot_va_max = 0;
         self.hot_va_spans.clear();
@@ -1193,6 +1199,43 @@ fn bump_ssbo_ro_hit(local_ro_hits: &mut u64, perf: Option<&Vk3dPerfAtomics>) {
     }
 }
 
+#[inline]
+fn sorted_phys_runs_overlap(
+    runs: &[(u64, u64, u64)],
+    sorted_pa_len: &[(u64, u64)],
+    mask_min: u64,
+    mask_max: u64,
+) -> bool {
+    let mut i = runs.partition_point(|&(pa, len, _)| pa.saturating_add(len) <= mask_min);
+    let mut j = 0_usize;
+    while let (Some(&(r_pa, r_len, _)), Some(&(s_pa, s_len))) =
+        (runs.get(i), sorted_pa_len.get(j))
+    {
+        if r_pa >= mask_max {
+            return false;
+        }
+        if r_len == 0 {
+            i = i.saturating_add(1);
+            continue;
+        }
+        if s_len == 0 {
+            j = j.saturating_add(1);
+            continue;
+        }
+        let r_end = r_pa.saturating_add(r_len);
+        let s_end = s_pa.saturating_add(s_len);
+        if r_pa < s_end && s_pa < r_end {
+            return true;
+        }
+        if r_end <= s_pa {
+            i = i.saturating_add(1);
+        } else {
+            j = j.saturating_add(1);
+        }
+    }
+    false
+}
+
 impl SsboContentCache {
     /// Monotonic counter bumped whenever an SSBO window is inserted into `phys_index`.
     #[inline]
@@ -1283,13 +1326,8 @@ impl SsboContentCache {
                 if last_end <= mask.0 || mask.1 <= first_pa {
                     continue;
                 }
-                if !entry.phys_runs_by_pa.iter().any(|&(pa, len, _)| {
-                    super::image_writes::sorted_ranges_overlap(
-                        sorted_pa_len,
-                        pa,
-                        pa.saturating_add(len),
-                    )
-                }) {
+                if !sorted_phys_runs_overlap(&entry.phys_runs_by_pa, sorted_pa_len, mask.0, mask.1)
+                {
                     continue;
                 }
                 overlapping_pages.clear();
@@ -1314,14 +1352,26 @@ impl SsboContentCache {
                     }
                 }
                 let stamps_len = overlapping_pages.len();
-                for hp in &entry.hot_pages {
-                    let pa0 = hp.page.get() << 12;
-                    let pa1 = pa0.saturating_add(0x1000);
-                    if pa1 > mask.0
-                        && pa0 < mask.1
-                        && super::image_writes::sorted_ranges_overlap(sorted_pa_len, pa0, pa1)
-                    {
-                        overlapping_pages.push(hp.page);
+                if !entry.hot_page_stamps.is_empty()
+                    && entry.hot_phys_max > mask.0
+                    && entry.hot_phys_min < mask.1
+                {
+                    let hot_lo_pg = mask.0 >> 12;
+                    let hot_hi_pg = mask.1.saturating_add(0xFFF) >> 12;
+                    let lo = entry
+                        .hot_page_stamps
+                        .partition_point(|&(p, _)| p.get() < hot_lo_pg);
+                    if let Some(tail) = entry.hot_page_stamps.get(lo..) {
+                        for &(pg, _) in tail {
+                            if pg.get() >= hot_hi_pg {
+                                break;
+                            }
+                            let pa0 = pg.get() << 12;
+                            let pa1 = pa0.saturating_add(0x1000);
+                            if super::image_writes::sorted_ranges_overlap(sorted_pa_len, pa0, pa1) {
+                                overlapping_pages.push(pg);
+                            }
+                        }
                     }
                 }
                 if overlapping_pages.is_empty() {
@@ -1378,13 +1428,7 @@ impl SsboContentCache {
                 if last_end <= mask.0 || mask.1 <= first_pa {
                     false
                 } else {
-                    entry.phys_runs_by_pa.iter().any(|&(pa, len, _)| {
-                        super::image_writes::sorted_ranges_overlap(
-                            sorted_pa_len,
-                            pa,
-                            pa.saturating_add(len),
-                        )
-                    })
+                    sorted_phys_runs_overlap(&entry.phys_runs_by_pa, sorted_pa_len, mask.0, mask.1)
                 }
             } else if !entry.phys_ranges_cached.is_empty() {
                 entry.phys_ranges_cached.iter().any(|&(pa, len)| {
@@ -1618,7 +1662,16 @@ impl SsboContentCache {
                 entry.hot_surfaces_checked_gen = surfaces.generation();
             }
         }
+        let cur_land_gen = self.dirty_ssbos.land_gen.load(Ordering::Acquire);
         let was_checked = self.entries.get_mut(&entry_base).is_none_or(|entry| {
+            if entry
+                .hot_written_covered_land_gen
+                .is_some_and(|g| g != cur_land_gen)
+            {
+                entry.hot_written_covered_land_gen = None;
+                entry.hot_checked_submit_seq = 0;
+                entry.hot_regions_submit_seq = 0;
+            }
             !entry.hot_overlaps(asked)
                 || ((entry.hot_checked_submit_seq == cur_submit_seq
                     || (entry.hot_regions_submit_seq == cur_submit_seq
@@ -1772,6 +1825,7 @@ impl SsboContentCache {
                     hp.checked_submit_seq = 0;
                 }
                 entry.hot_checked_submit_seq = 0;
+                entry.hot_written_covered_land_gen = None;
                 let mut refreshed_in_place = !entry.hot_region_epochs.is_empty()
                     && !entry.hot_non_inline_region_epochs.is_empty();
                 if refreshed_in_place {
@@ -1841,6 +1895,7 @@ impl SsboContentCache {
             .entries
             .get(&entry_base)
             .is_some_and(|entry| entry.gpu_dirty);
+        let pre_written_land_gen = self.dirty_ssbos.land_gen.load(Ordering::Acquire);
         let written = if entry_is_gpu_dirty {
             self.dirty_ssbos.written_of(content_id)
         } else {
@@ -1966,7 +2021,7 @@ impl SsboContentCache {
             }
             // The window ends inside this page and the GPU still owes bytes to the rest of it. More of
             // them, now in the window too, would not move the epochs of a page that waits already.
-            if entry.has_subpage_hot {
+            if entry.has_subpage_hot && self.dirty_ssbos.count() > 0 {
                 for (idx, hot) in entry.hot_pages.iter().enumerate() {
                     let page = [(hot.page.get().wrapping_shl(12), 0x1000)];
                     if hot.len < 0x1000 && self.dirty_ssbos.overlaps_record_pages(&page) {
@@ -1974,10 +2029,22 @@ impl SsboContentCache {
                     }
                 }
             }
-            // The buffer of this window has newer bytes than memory in the other pages. The stamps
-            // above already count what was written there as seen, so take that back: the next draw
-            // looks again.
-            for &idx in written_covered_unchecked.iter().chain(unchecked.iter()) {
+            // Pages 100% covered by this window's own GPU writes remain covered for the rest of
+            // this submit until a landing bumps `dirty_ssbos.land_gen`; keep `stamp.1 = ZERO` so
+            // any post-landing or next-submit check re-reads them, while marking `checked_submit_seq`
+            // so subsequent draws in this submit don't re-enter `refresh_hot_pages_if_needed`.
+            if !written_covered_unchecked.is_empty() {
+                for &idx in &written_covered_unchecked {
+                    if let Some(stamp) = entry.hot_page_stamps.get_mut(idx) {
+                        stamp.1 = ContentEpoch::ZERO;
+                    }
+                    if let Some(hp) = entry.hot_pages.get_mut(idx) {
+                        hp.checked_submit_seq = cur_submit_seq;
+                    }
+                }
+                entry.hot_written_covered_land_gen = Some(pre_written_land_gen);
+            }
+            for &idx in &unchecked {
                 if let Some(stamp) = entry.hot_page_stamps.get_mut(idx) {
                     stamp.1 = ContentEpoch::ZERO;
                 }
@@ -2733,6 +2800,10 @@ impl SsboContentCache {
         if let Some(entry) = self.window_of(entry_base, content_id) {
             entry.gpu_dirty = false;
             entry.region_epochs = ArmedRegionEpochs::NONE;
+            if entry.hot_written_covered_land_gen.take().is_some() {
+                entry.hot_checked_submit_seq = 0;
+                entry.hot_regions_submit_seq = 0;
+            }
             if entry.armed_invalidation_epoch.take().is_some() {
                 entry.bump_meta_header_rev();
             }
@@ -3253,6 +3324,7 @@ impl SsboContentCache {
         entry.hot_checked_submit_seq = 0;
         entry.hot_regions_submit_seq = 0;
         entry.hot_surfaces_checked_gen = u64::MAX;
+        entry.hot_written_covered_land_gen = None;
         for h in &mut entry.hot_pages {
             h.checked_submit_seq = 0;
             h.is_behind = true;
@@ -3585,6 +3657,14 @@ impl SsboContentCache {
             } else {
                 false
             };
+            if entry
+                .hot_written_covered_land_gen
+                .is_some_and(|g| g != cur_dirty_ssbo_land_gen)
+            {
+                entry.hot_written_covered_land_gen = None;
+                entry.hot_checked_submit_seq = 0;
+                entry.hot_regions_submit_seq = 0;
+            }
             let asked_hot_checked = !hot_overlaps_asked
                 || entry.hot_checked_submit_seq == self.submit_seq
                 || (entry.hot_regions_submit_seq == self.submit_seq
@@ -4873,6 +4953,8 @@ impl SsboContentCache {
                 hot_checked_submit_seq: 0,
                 hot_regions_submit_seq: 0,
                 hot_surfaces_checked_gen: u64::MAX,
+            hot_written_covered_land_gen: None,
+                hot_written_covered_land_gen: None,
                 hot_va_min: usize::MAX,
                 hot_va_max: 0,
                 hot_va_spans: Vec::new(),
@@ -5103,6 +5185,7 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: cache.submit_seq,
             hot_regions_submit_seq: cache.submit_seq,
             hot_surfaces_checked_gen: u64::MAX,
+            hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 4096,
             recently_landed_pages: Vec::new(),
@@ -5217,6 +5300,7 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: 0,
             hot_regions_submit_seq: 0,
             hot_surfaces_checked_gen: u64::MAX,
+            hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 4096,
             recently_landed_pages: Vec::new(),
@@ -5359,6 +5443,7 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: 0,
             hot_regions_submit_seq: 0,
             hot_surfaces_checked_gen: u64::MAX,
+            hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 8192,
             recently_landed_pages: Vec::new(),
@@ -5471,6 +5556,7 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: cache.submit_seq,
             hot_regions_submit_seq: cache.submit_seq,
             hot_surfaces_checked_gen: u64::MAX,
+            hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 4096,
             recently_landed_pages: Vec::new(),
@@ -5570,6 +5656,7 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: cache.submit_seq,
             hot_regions_submit_seq: cache.submit_seq,
             hot_surfaces_checked_gen: u64::MAX,
+            hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 4096,
             recently_landed_pages: Vec::new(),
@@ -5697,6 +5784,7 @@ mod ssbo_fastpath_tests {
             hot_checked_submit_seq: cache.submit_seq,
             hot_regions_submit_seq: cache.submit_seq,
             hot_surfaces_checked_gen: u64::MAX,
+            hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 4096,
             recently_landed_pages: Vec::new(),
@@ -8841,6 +8929,7 @@ mod hot_page_tests {
             hot_checked_submit_seq: 0,
             hot_regions_submit_seq: 0,
             hot_surfaces_checked_gen: u64::MAX,
+            hot_written_covered_land_gen: None,
             hot_va_min: usize::MAX,
             hot_va_max: 0,
             recently_landed_pages: Vec::new(),
@@ -9027,6 +9116,7 @@ mod hot_page_tests {
             hot_checked_submit_seq: cache.submit_seq,
             hot_regions_submit_seq: cache.submit_seq,
             hot_surfaces_checked_gen: u64::MAX,
+            hot_written_covered_land_gen: None,
             hot_va_min: 0,
             hot_va_max: 0x1000,
             recently_landed_pages: Vec::new(),
@@ -9254,6 +9344,7 @@ mod hot_page_tests {
             hot_checked_submit_seq: 0,
             hot_regions_submit_seq: 0,
             hot_surfaces_checked_gen: u64::MAX,
+            hot_written_covered_land_gen: None,
             hot_va_min: usize::MAX,
             hot_va_max: 0,
             recently_landed_pages: Vec::new(),

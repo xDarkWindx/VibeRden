@@ -910,15 +910,24 @@ pub struct SharedImageWrites {
     report_min_pa: AtomicU64,
     report_max_pa: AtomicU64,
     report_page_bloom: [AtomicU64; PHYS_MASK_WORDS],
+    report_exact_count: AtomicU64,
+    report_exact_pages: [AtomicU64; REPORT_EXACT_PAGES],
     last_unknown_report: AtomicU64,
     unknown_report_bbox_seq: AtomicU64,
     unknown_report_min_pa: AtomicU64,
     unknown_report_max_pa: AtomicU64,
     unknown_report_page_bloom: [AtomicU64; PHYS_MASK_WORDS],
+    unknown_report_exact_count: AtomicU64,
+    unknown_report_exact_pages: [AtomicU64; REPORT_EXACT_PAGES],
     wait_cause_unknown: AtomicU64,
     wait_cause_report: AtomicU64,
     wait_cause_range: AtomicU64,
 }
+
+/// Exact lock-free active 4 KiB report-page capacity before falling back to the 256-bit bloom.
+/// Games typically keep 1-4 active report pages, so this avoids bloom saturation on >= 256 KiB
+/// SSBO/texture checks and eliminates false-positive `report_runs` mutex acquisitions.
+const REPORT_EXACT_PAGES: usize = 8;
 
 #[derive(Debug)]
 struct ReportRunsInner {
@@ -1007,6 +1016,8 @@ impl SharedImageWrites {
                 AtomicU64::new(0),
                 AtomicU64::new(0),
             ],
+            report_exact_count: AtomicU64::new(0),
+            report_exact_pages: std::array::from_fn(|_| AtomicU64::new(0)),
             last_unknown_report: AtomicU64::new(0),
             unknown_report_bbox_seq: AtomicU64::new(0),
             unknown_report_min_pa: AtomicU64::new(u64::MAX),
@@ -1017,6 +1028,8 @@ impl SharedImageWrites {
                 AtomicU64::new(0),
                 AtomicU64::new(0),
             ],
+            unknown_report_exact_count: AtomicU64::new(0),
+            unknown_report_exact_pages: std::array::from_fn(|_| AtomicU64::new(0)),
             wait_cause_unknown: AtomicU64::new(0),
             wait_cause_report: AtomicU64::new(0),
             wait_cause_range: AtomicU64::new(0),
@@ -1055,9 +1068,41 @@ impl SharedImageWrites {
         mask
     }
 
+    #[inline]
+    fn add_exact_report_pages(
+        pages: &mut [u64; REPORT_EXACT_PAGES],
+        count: &mut usize,
+        start: u64,
+        end: u64,
+    ) {
+        if *count > REPORT_EXACT_PAGES || start >= end {
+            return;
+        }
+        let p0 = start >> 12;
+        let p1 = end.saturating_sub(1) >> 12;
+        if p1.saturating_sub(p0) >= REPORT_EXACT_PAGES as u64 {
+            *count = REPORT_EXACT_PAGES + 1;
+            return;
+        }
+        let mut p = p0;
+        while p <= p1 {
+            let n = (*count).min(REPORT_EXACT_PAGES);
+            if !pages[..n].contains(&p) {
+                if n < REPORT_EXACT_PAGES {
+                    pages[n] = p;
+                    *count = n + 1;
+                } else {
+                    *count = REPORT_EXACT_PAGES + 1;
+                    return;
+                }
+            }
+            p = p.saturating_add(1);
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        reason = "updates one ReportRun list and publishes its lock-free atomic bbox+bloom under the caller's lock"
+        reason = "updates one ReportRun list and publishes its lock-free atomic bbox+bloom+exact pages under the caller's lock"
     )]
     fn push_report_run_unlocked(
         runs: &mut Vec<ReportRun>,
@@ -1067,6 +1112,8 @@ impl SharedImageWrites {
         min_pa_atomic: &AtomicU64,
         max_pa_atomic: &AtomicU64,
         page_bloom: &[AtomicU64; PHYS_MASK_WORDS],
+        exact_count_atomic: &AtomicU64,
+        exact_pages_atomic: &[AtomicU64; REPORT_EXACT_PAGES],
         op_seq: u64,
         pa: u64,
         len: u64,
@@ -1090,6 +1137,16 @@ impl SharedImageWrites {
             page_bloom[2].load(Ordering::Relaxed),
             page_bloom[3].load(Ordering::Relaxed),
         ];
+        let cur_exact_count = usize::try_from(exact_count_atomic.load(Ordering::Relaxed))
+            .unwrap_or(REPORT_EXACT_PAGES + 1);
+        let mut cur_exact = [0_u64; REPORT_EXACT_PAGES];
+        for (dst, src) in cur_exact
+            .iter_mut()
+            .zip(exact_pages_atomic.iter())
+            .take(cur_exact_count.min(REPORT_EXACT_PAGES))
+        {
+            *dst = src.load(Ordering::Relaxed);
+        }
         let continued = if let Some(last) = runs.last_mut()
             && last.op_seq > images_seq
             && pa <= last.end.saturating_add(REPORT_GAP)
@@ -1103,11 +1160,15 @@ impl SharedImageWrites {
                     && run.start <= end.saturating_add(REPORT_GAP)
             })
         };
-        let (new_min, new_max, new_bloom) = if let Some(run) = continued {
+        let (new_min, new_max, new_bloom, new_exact_count, new_exact) = if let Some(run) = continued
+        {
             run.op_seq = op_seq;
             run.start = run.start.min(pa);
             run.end = run.end.max(end);
             let m = Self::report_page_mask(run.start, run.end);
+            let mut ex_n = cur_exact_count;
+            let mut ex = cur_exact;
+            Self::add_exact_report_pages(&mut ex, &mut ex_n, run.start, run.end);
             (
                 cur_min.min(run.start),
                 cur_max.max(run.end),
@@ -1117,6 +1178,8 @@ impl SharedImageWrites {
                     cur_bloom[2] | m[2],
                     cur_bloom[3] | m[3],
                 ],
+                ex_n,
+                ex,
             )
         } else if runs.len() >= *prune_at {
             let before_len = runs.len();
@@ -1132,6 +1195,8 @@ impl SharedImageWrites {
                 let mut mn = u64::MAX;
                 let mut mx = 0_u64;
                 let mut b = [0_u64; PHYS_MASK_WORDS];
+                let mut ex_n = 0_usize;
+                let mut ex = [0_u64; REPORT_EXACT_PAGES];
                 for r in runs.iter() {
                     mn = mn.min(r.start);
                     mx = mx.max(r.end);
@@ -1140,10 +1205,14 @@ impl SharedImageWrites {
                     b[1] |= m[1];
                     b[2] |= m[2];
                     b[3] |= m[3];
+                    Self::add_exact_report_pages(&mut ex, &mut ex_n, r.start, r.end);
                 }
-                (mn, mx, b)
+                (mn, mx, b, ex_n, ex)
             } else {
                 let m = Self::report_page_mask(pa, end);
+                let mut ex_n = cur_exact_count;
+                let mut ex = cur_exact;
+                Self::add_exact_report_pages(&mut ex, &mut ex_n, pa, end);
                 (
                     cur_min.min(pa),
                     cur_max.max(end),
@@ -1153,6 +1222,8 @@ impl SharedImageWrites {
                         cur_bloom[2] | m[2],
                         cur_bloom[3] | m[3],
                     ],
+                    ex_n,
+                    ex,
                 )
             }
         } else {
@@ -1162,6 +1233,9 @@ impl SharedImageWrites {
                 end,
             });
             let m = Self::report_page_mask(pa, end);
+            let mut ex_n = cur_exact_count;
+            let mut ex = cur_exact;
+            Self::add_exact_report_pages(&mut ex, &mut ex_n, pa, end);
             (
                 cur_min.min(pa),
                 cur_max.max(end),
@@ -1171,10 +1245,16 @@ impl SharedImageWrites {
                     cur_bloom[2] | m[2],
                     cur_bloom[3] | m[3],
                 ],
+                ex_n,
+                ex,
             )
         };
-        if new_min != cur_min || new_max != cur_max || new_bloom != cur_bloom {
-            // Seqlock-protected bounding-box + 4 KiB page bloom publish (portable x86-64 / AArch64).
+        let exact_changed = new_exact_count != cur_exact_count
+            || new_exact[..new_exact_count.min(REPORT_EXACT_PAGES)]
+                != cur_exact[..cur_exact_count.min(REPORT_EXACT_PAGES)];
+        if new_min != cur_min || new_max != cur_max || new_bloom != cur_bloom || exact_changed {
+            // Seqlock-protected bounding-box + 4 KiB page bloom + exact page table publish
+            // (portable x86-64 / AArch64).
             let s = bbox_seq.load(Ordering::Relaxed);
             bbox_seq.store(s.wrapping_add(1), Ordering::Release);
             std::sync::atomic::fence(Ordering::Release);
@@ -1184,6 +1264,14 @@ impl SharedImageWrites {
             page_bloom[1].store(new_bloom[1], Ordering::Relaxed);
             page_bloom[2].store(new_bloom[2], Ordering::Relaxed);
             page_bloom[3].store(new_bloom[3], Ordering::Relaxed);
+            exact_count_atomic.store(new_exact_count as u64, Ordering::Relaxed);
+            for (dst, &val) in exact_pages_atomic
+                .iter()
+                .zip(new_exact.iter())
+                .take(new_exact_count.min(REPORT_EXACT_PAGES))
+            {
+                dst.store(val, Ordering::Relaxed);
+            }
             bbox_seq.store(s.wrapping_add(2), Ordering::Release);
         }
         last_atomic.store(op_seq, Ordering::Release);
@@ -1195,6 +1283,8 @@ impl SharedImageWrites {
         min_pa_atomic: &AtomicU64,
         max_pa_atomic: &AtomicU64,
         page_bloom: &[AtomicU64; PHYS_MASK_WORDS],
+        exact_count_atomic: &AtomicU64,
+        exact_pages_atomic: &[AtomicU64; REPORT_EXACT_PAGES],
         phys_ranges: &[(u64, u64)],
     ) -> bool {
         let s1 = bbox_seq.load(Ordering::Acquire);
@@ -1203,15 +1293,45 @@ impl SharedImageWrites {
         }
         let mn = min_pa_atomic.load(Ordering::Relaxed);
         let mx = max_pa_atomic.load(Ordering::Relaxed);
-        let b0 = page_bloom[0].load(Ordering::Relaxed);
-        let b1 = page_bloom[1].load(Ordering::Relaxed);
-        let b2 = page_bloom[2].load(Ordering::Relaxed);
-        let b3 = page_bloom[3].load(Ordering::Relaxed);
+        let ex_n = usize::try_from(exact_count_atomic.load(Ordering::Relaxed))
+            .unwrap_or(REPORT_EXACT_PAGES + 1);
+        let mut ex = [0_u64; REPORT_EXACT_PAGES];
+        let (b0, b1, b2, b3) = if ex_n <= REPORT_EXACT_PAGES {
+            for (dst, src) in ex.iter_mut().zip(exact_pages_atomic.iter()).take(ex_n) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+            (0, 0, 0, 0)
+        } else {
+            (
+                page_bloom[0].load(Ordering::Relaxed),
+                page_bloom[1].load(Ordering::Relaxed),
+                page_bloom[2].load(Ordering::Relaxed),
+                page_bloom[3].load(Ordering::Relaxed),
+            )
+        };
         std::sync::atomic::fence(Ordering::Acquire);
         if bbox_seq.load(Ordering::Relaxed) != s1 {
             return false;
         }
-        if mn >= mx {
+        if mn >= mx || ex_n == 0 {
+            return true;
+        }
+        if ex_n <= REPORT_EXACT_PAGES {
+            let active = &ex[..ex_n];
+            for &(pa, len) in phys_ranges {
+                if len == 0 {
+                    continue;
+                }
+                let end = pa.saturating_add(len);
+                if pa >= mx || mn >= end {
+                    continue;
+                }
+                let p0 = pa >> 12;
+                let p1 = end.saturating_sub(1) >> 12;
+                if active.iter().any(|&rp| rp >= p0 && rp <= p1) {
+                    return false;
+                }
+            }
             return true;
         }
         let mut any_hit = false;
@@ -1261,6 +1381,8 @@ impl SharedImageWrites {
             &self.report_min_pa,
             &self.report_max_pa,
             &self.report_page_bloom,
+            &self.report_exact_count,
+            &self.report_exact_pages,
             op_seq,
             pa,
             len,
@@ -1275,6 +1397,8 @@ impl SharedImageWrites {
                 &self.unknown_report_min_pa,
                 &self.unknown_report_max_pa,
                 &self.unknown_report_page_bloom,
+                &self.unknown_report_exact_count,
+                &self.unknown_report_exact_pages,
                 op_seq,
                 pa,
                 len,
@@ -1294,6 +1418,8 @@ impl SharedImageWrites {
             &self.report_min_pa,
             &self.report_max_pa,
             &self.report_page_bloom,
+            &self.report_exact_count,
+            &self.report_exact_pages,
             phys_ranges,
         ) {
             return None;
@@ -1320,6 +1446,8 @@ impl SharedImageWrites {
             &self.unknown_report_min_pa,
             &self.unknown_report_max_pa,
             &self.unknown_report_page_bloom,
+            &self.unknown_report_exact_count,
+            &self.unknown_report_exact_pages,
             phys_ranges,
         ) {
             return None;

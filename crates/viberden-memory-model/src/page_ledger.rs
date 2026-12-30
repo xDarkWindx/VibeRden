@@ -4313,6 +4313,20 @@ impl PageLedger {
         start_page: PageIndex,
         end_page: PageIndex,
     ) -> Vec<PageIndex> {
+        self.open_left_closed_run(start_page, end_page, 0, false)
+    }
+
+    /// Like [`Self::open_left_closed`], also coalescing up to `max_extra_guest_pages` contiguous
+    /// `left_closed` host-page neighbors matching the target protection state into one batch so
+    /// streaming CPU accesses over a landed buffer take 1 fastmem fault + `VirtualProtect` syscall
+    /// instead of one per host page.
+    pub fn open_left_closed_run(
+        &mut self,
+        start_page: PageIndex,
+        end_page: PageIndex,
+        max_extra_guest_pages: u64,
+        require_quiet_neighbors: bool,
+    ) -> Vec<PageIndex> {
         let per_host_page = self.host_page_size.guest_pages_per_host_page().max(1);
         let start =
             (self.host_page_size.host_page_of(start_page).get()).saturating_mul(per_host_page);
@@ -4320,8 +4334,64 @@ impl PageLedger {
             .get()
             .next_multiple_of(per_host_page)
             .min(self.total_guest_pages);
-        let mut opened = Vec::new();
+        let mut first_closed_state: Option<PageProtectionState> = None;
         for page in (start..end).map(PageIndex::new) {
+            if let Some(rec) = self.read_record_ref(page)
+                && rec.left_closed
+            {
+                first_closed_state = Some(rec.protection_state);
+                break;
+            }
+        }
+        let Some(first_state) = first_closed_state else {
+            return Vec::new();
+        };
+        let mut run_start = start;
+        let mut run_end = end;
+        if max_extra_guest_pages > 0 {
+            let neighbor_state = if require_quiet_neighbors {
+                PageProtectionState::Quiet
+            } else {
+                first_state
+            };
+            let host_page_matches = |ledger: &Self, hp_start: u64| -> bool {
+                let hp_end = hp_start
+                    .saturating_add(per_host_page)
+                    .min(ledger.total_guest_pages);
+                if hp_start >= hp_end {
+                    return false;
+                }
+                (hp_start..hp_end).all(|p| {
+                    ledger
+                        .read_record_ref(PageIndex::new(p))
+                        .is_some_and(|rec| rec.left_closed && rec.protection_state == neighbor_state)
+                })
+            };
+            let back_budget = 8_u64.max(per_host_page).min(max_extra_guest_pages);
+            let min_start = start.saturating_sub(back_budget);
+            while run_start >= per_host_page {
+                let prev = run_start.saturating_sub(per_host_page);
+                if prev < min_start || !host_page_matches(self, prev) {
+                    break;
+                }
+                run_start = prev;
+            }
+            let fwd_limit = end
+                .saturating_add(max_extra_guest_pages)
+                .min(self.total_guest_pages);
+            while run_end < fwd_limit {
+                if !host_page_matches(self, run_end) {
+                    break;
+                }
+                run_end = run_end
+                    .saturating_add(per_host_page)
+                    .min(self.total_guest_pages);
+            }
+        }
+        let mut opened = Vec::with_capacity(
+            usize::try_from(run_end.saturating_sub(run_start)).unwrap_or(0),
+        );
+        for page in (run_start..run_end).map(PageIndex::new) {
             if self
                 .read_record_ref(page)
                 .is_some_and(|rec| rec.left_closed)
@@ -4329,11 +4399,14 @@ impl PageLedger {
             {
                 rec.left_closed = false;
                 opened.push(page);
-                self.mark_stamp_mirror_dirty_range(page.get(), page.get().saturating_add(1));
             }
         }
         if !opened.is_empty() {
-            let _ = self.recompute_host_page_range(start_page, end_page);
+            self.mark_stamp_mirror_dirty_range(run_start, run_end);
+            let _ = self.recompute_host_page_range(
+                PageIndex::new(run_start),
+                PageIndex::new(run_end),
+            );
         }
         opened
     }

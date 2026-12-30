@@ -5833,8 +5833,12 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             let Some((start, end)) = page_span_for_range(seg.paddr, seg.len) else {
                 continue;
             };
-            let opened =
-                (state.ledger).open_left_closed(PageIndex::new(start), PageIndex::new(end));
+            let opened = (state.ledger).open_left_closed_run(
+                PageIndex::new(start),
+                PageIndex::new(end),
+                64,
+                false,
+            );
             if opened.is_empty() {
                 continue;
             }
@@ -6485,7 +6489,12 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             let mut opened = if !overlaid
                 && let Some((s, e)) = page_span_for_range(seg.paddr, seg.len)
             {
-                let opened = (state.ledger).open_left_closed(PageIndex::new(s), PageIndex::new(e));
+                let opened = (state.ledger).open_left_closed_run(
+                    PageIndex::new(s),
+                    PageIndex::new(e),
+                    64,
+                    true,
+                );
                 if !opened.is_empty() {
                     self.pages_opened_for_cpu
                         .fetch_add(opened.len() as u64, Ordering::Relaxed);
@@ -6527,8 +6536,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 // syscall (`NoAccess -> ReadWrite`) instead of `NoAccess -> ReadOnly -> ReadWrite`.
                 if !protection_batch.is_empty()
                     && let Some((s, e)) = page_span_for_range(seg.paddr, seg.len)
-                    && (opened.len() != usize::try_from(e.saturating_sub(s)).unwrap_or(usize::MAX)
-                        || opened.first().map(|p| p.get()) != Some(s))
+                    && !(opened.first().is_some_and(|p| p.get() <= s)
+                        && opened.last().is_some_and(|p| p.get().saturating_add(1) >= e))
                 {
                     opened.extend((s..e).map(PageIndex::new));
                     opened.sort_unstable();

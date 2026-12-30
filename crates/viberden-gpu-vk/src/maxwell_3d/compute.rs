@@ -755,6 +755,7 @@ impl Maxwell3dVkSession {
         let mut dyn_offset_count = 0u8;
         let mut desc_set_already_written = false;
         let mut retire_persistent_now = false;
+        let mut persistent_pool_refused = false;
         let setup_res: Res<(vk::DescriptorPool, vk::DescriptorSet)> = (|| {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
@@ -1474,6 +1475,7 @@ impl Maxwell3dVkSession {
                                 desc_set_already_written = true;
                                 return Ok((vk::DescriptorPool::null(), set));
                             }
+                            persistent_pool_refused = true;
                         }
                     }
                 }
@@ -2353,6 +2355,8 @@ impl Maxwell3dVkSession {
 
         if retire_persistent_now {
             self.retire_persistent_desc_pool();
+        } else if persistent_pool_refused {
+            self.retire_full_persistent_desc_pool();
         }
         // 5. Defer into the active pending batch whenever no writable inline SSBOs or writable
         //    inline storage images exist: read-only inline sampled/storage images and buffers are

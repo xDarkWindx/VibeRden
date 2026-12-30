@@ -1073,6 +1073,13 @@ impl Maxwell3dVkSession {
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
             let ubo_offset_align = self.device_limits.effective_ubo_offset_align();
             let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
+            // Before this draw takes a set: the pool is reset when the commands that are recorded
+            // by now are done, and they do not include this draw.
+            if self.persistent_desc_pool_allocs
+                >= super::batch::MAX_PERSISTENT_DESC_POOL_ALLOCS_BEFORE_ROTATE
+            {
+                self.retire_persistent_desc_pool();
+            }
             let reusable_pool = self.reusable_desc_pool;
             let persistent_pool = self.persistent_desc_pool;
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -1179,15 +1186,10 @@ impl Maxwell3dVkSession {
             if ps.as_ref().is_some_and(|p| p.allocated_from_reusable) {
                 self.reusable_desc_pool_allocs = self.reusable_desc_pool_allocs.saturating_add(1);
             }
-            let retire_persistent_now = if ps.as_ref().is_some_and(|p| p.allocated_from_persistent)
-            {
+            if ps.as_ref().is_some_and(|p| p.allocated_from_persistent) {
                 self.persistent_desc_pool_allocs =
                     self.persistent_desc_pool_allocs.saturating_add(1);
-                self.persistent_desc_pool_allocs
-                    >= super::batch::MAX_PERSISTENT_DESC_POOL_ALLOCS_BEFORE_ROTATE
-            } else {
-                false
-            };
+            }
             self.resident_ssbos.clear_resident_ubos();
             if !req.xfb_buffers.is_empty() {
                 if !self.device_limits.transform_feedback {
@@ -1195,8 +1197,8 @@ impl Maxwell3dVkSession {
                 }
                 transient.xfb = prepare_xfb(ctx, req.xfb_buffers, &mut self.resident_ssbos)?;
             }
-            if retire_persistent_now {
-                self.retire_persistent_desc_pool();
+            if ps.as_ref().is_some_and(|p| p.persistent_pool_refused) {
+                self.retire_full_persistent_desc_pool();
             }
             ps
         } else {

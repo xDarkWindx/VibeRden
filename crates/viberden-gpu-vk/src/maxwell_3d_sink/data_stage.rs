@@ -625,9 +625,12 @@ impl DataStage {
         let (mut kind, resident_ib, cached_max_index, mut vertex_end) =
             resolve_worker_draw_kind_cached(
                 cmd,
+                vertex_layout_ref,
                 geom_epochs,
                 has_dirty_ssbos_geom,
+                Some(&self.dirty_surfaces),
                 &mut self.geom_buffer_cache,
+                &mut self.ssbo_content_cache,
                 allow_resident_geom,
                 host_restart,
                 bus,

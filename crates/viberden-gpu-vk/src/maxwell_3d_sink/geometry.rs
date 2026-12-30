@@ -2175,13 +2175,17 @@ fn expand_emulated_topology_draw_kind(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "covers indexed and direct draws with and without a resident buffer"
+    clippy::too_many_arguments,
+    reason = "covers indexed and direct draws with resident geometry or dirty-SSBO index buffers"
 )]
 pub(super) fn resolve_worker_draw_kind_cached(
     cmd: &Maxwell3dDrawSnapshot,
+    vertex_layout: &Maxwell3dVertexLayout,
     epochs: GeomEpochSnapshot,
     has_dirty_ssbos: bool,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
     geom_cache: &mut GeomBufferCache,
+    ssbo_cache: &mut SsboContentCache,
     allow_resident: bool,
     host_restart: ListRestart,
     bus: &mut dyn GpuMemoryBus,
@@ -2233,6 +2237,51 @@ pub(super) fn resolve_worker_draw_kind_cached(
         && ib.count > 0
         && needed <= clamped_len
     {
+        let slice_va = ib.gpu_va.get().saturating_add(start_byte);
+        let may_overlap_dirty_ib = has_dirty_ssbos
+            && epochs.may_overlap_dirty_ssbo(slice_va, slice_bytes)
+            && geom_cache.dirty_ssbos.overlaps_va(slice_va, slice_bytes);
+        if may_overlap_dirty_ib {
+            // Without CPU-scanning the GPU-written index buffer we cannot tighten `vertex_end`, so
+            // bind the dirty SSBO directly when every active per-vertex stream is reasonably
+            // bounded (either non-volatile within `GEOM_CACHE_MAX_SINGLE_BYTES` or <= 1 MiB).
+            let vbs_bounded = vertex_layout.streams.iter().all(|stream_layout| {
+                if !matches!(stream_layout.input_rate, Maxwell3dVertexInputRate::Vertex) {
+                    return true;
+                }
+                cmd.vertex_streams
+                    .iter()
+                    .find(|s| u32::from(s.index) == stream_layout.binding)
+                    .is_none_or(|s| {
+                        let limit = s.range.len().get();
+                        limit <= GEOM_CACHE_MAX_SINGLE_BYTES
+                            && (limit <= 1024 * 1024
+                                || !geom_cache.is_volatile(s.gpu_va.get()))
+                    })
+            });
+            if vbs_bounded
+                && let Some((cid, rel_off)) = ssbo_cache.try_bind_dirty_ssbo_as_vb(
+                    slice_va,
+                    slice_bytes,
+                    dirty_surfaces,
+                    bus,
+                )
+                && rel_off.is_multiple_of(elem_bytes)
+            {
+                return Ok((
+                    WorkerDrawKind::Indexed {
+                        indices: Vec::new(),
+                        index_type,
+                        index_count: ib.count,
+                        first_index: ib.first,
+                        vertex_offset: cmd.base_vertex,
+                    },
+                    Some((cid, rel_off, slice_bytes)),
+                    None,
+                    u64::MAX,
+                ));
+            }
+        }
         if let Some((cid, rel_off, max_idx)) = geom_cache.try_get_ib_memo(
             ib.gpu_va.get(),
             clamped_len,

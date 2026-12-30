@@ -212,12 +212,52 @@ impl ActivePassFastKey {
 }
 
 impl Maxwell3dVkSession {
+    /// Returns `true` when no render pass is open or `req` definitely switches render targets so
+    /// flushing `pending_cb` before recording `req` breaks zero active render passes.
+    #[inline]
+    fn draw_switches_render_pass(&self, req: &ResidentDrawRequest<'_>) -> bool {
+        if self.active_render_pass.is_none() {
+            return true;
+        }
+        let Some(fast) = self.active_pass_fast else {
+            return false;
+        };
+        if req.rts.len() != usize::from(fast.rt_count) {
+            return true;
+        }
+        for (opt_rt, opt_fast) in req.rts.iter().zip(fast.rts.iter()) {
+            match (opt_rt, opt_fast) {
+                (None, None) => {}
+                (Some(rt), Some((fh, ff))) => {
+                    if rt.handle.is_some_and(|h| h != *fh) || rt.vk_format != *ff {
+                        return true;
+                    }
+                }
+                _ => return true,
+            }
+        }
+        match (req.zeta, fast.zeta) {
+            (None, None) => false,
+            (Some(z), Some((zh, _))) => z.handle.is_some_and(|h| h != zh),
+            _ => true,
+        }
+    }
+
     pub(crate) fn execute_resident_draw(
         &mut self,
         req: &ResidentDrawRequest<'_>,
         force_flush: bool,
     ) -> Res<ResidentDrawOutput> {
         let t_draw = self.perf.start_timer();
+        if self.pending_cb.is_some() {
+            if self.active_render_pass.is_none() && self.has_unsubmitted_eager_ssbo_readbacks() {
+                self.submit_if_eager_ssbo_pending(super::perf::SubmitCause::EagerEnd)?;
+            } else if self.pending_ops >= super::batch::SOFT_BATCHED_RESIDENT_OPS
+                && self.draw_switches_render_pass(req)
+            {
+                self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::BatchCap)?;
+            }
+        }
         let mut transient =
             std::mem::replace(&mut self.draw_transient_scratch, DrawTransient::empty());
         let mut scratch = std::mem::take(&mut self.resident_draw_scratch);

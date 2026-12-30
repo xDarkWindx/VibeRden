@@ -3508,6 +3508,13 @@ impl WorkerState {
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_draw(&mut req, false);
                 self.ack_applied_overlay_patches();
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(Maxwell3dVkSession::has_pending_eager_readbacks)
+                {
+                    self.eager_land_armed = true;
+                }
                 let is_err = res.is_err();
                 if let Err(err) = res {
                     let mut slot = self
@@ -3644,6 +3651,13 @@ impl WorkerState {
                     .ensure_session_resident(&target)
                     .and_then(|session| session.execute_resident_compute_dispatch(&req));
                 self.ack_applied_overlay_patches();
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(Maxwell3dVkSession::has_pending_eager_readbacks)
+                {
+                    self.eager_land_armed = true;
+                }
                 let is_err = res.is_err();
                 if let Err(err) = res {
                     let mut slot = self
@@ -4028,7 +4042,12 @@ impl WorkerState {
                         break;
                     }
                 }
-                if self.eager_land_armed {
+                if self.eager_land_armed
+                    || (self.has_early_ssbo_lander.load(Ordering::Relaxed)
+                        && self.session.as_ref().is_some_and(|s| {
+                            s.has_zpass_news() || s.min_pending_zpass_fence().is_some()
+                        }))
+                {
                     self.drain_completed_eager_ssbos_throttled();
                 }
                 self.finish_cpu_copies();

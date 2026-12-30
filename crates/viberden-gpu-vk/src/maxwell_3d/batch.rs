@@ -28,7 +28,7 @@ use crate::resident_surfaces::{ResidentSurfaceEntry, ResidentSurfaceKey};
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::upload_arena::UploadArena;
 
-pub(super) const SOFT_BATCHED_RESIDENT_OPS: u32 = 2048;
+pub(super) const SOFT_BATCHED_RESIDENT_OPS: u32 = 128;
 pub(super) const MAX_BATCHED_RESIDENT_OPS: u32 = 4096;
 const MAX_IN_FLIGHT_BATCHES: usize = 64;
 pub(super) const MAX_EAGER_STAGING_POOL: usize = 8;

@@ -286,7 +286,8 @@ fn create_buffer(ctx: &VkHeadlessContext, size: u64) -> Option<VkBufferEntry> {
         .bitor(vk::BufferUsageFlags::VERTEX_BUFFER)
         .bitor(vk::BufferUsageFlags::INDEX_BUFFER)
         .bitor(vk::BufferUsageFlags::UNIFORM_BUFFER)
-        .bitor(vk::BufferUsageFlags::STORAGE_BUFFER);
+        .bitor(vk::BufferUsageFlags::STORAGE_BUFFER)
+        .bitor(vk::BufferUsageFlags::INDIRECT_BUFFER);
     let memory = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
     VkBufferEntry::create(ctx, size, usage, memory, false).ok()
 }

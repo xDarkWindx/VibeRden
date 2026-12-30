@@ -301,6 +301,36 @@ fn record_draw_invocation(
     })
 }
 
+/// Bytes of `VkDrawMeshTasksIndirectCommandEXT`.
+pub(super) const MESH_DRAW_BYTES: usize = 12;
+
+/// Runs a mesh draw whose `count` the card finds at 0 or not. `arguments` and `count` are a buffer
+/// that can hold indirect commands, and where in it.
+///
+/// `VK_EXT_conditional_rendering` says the same, but AMD's driver runs the task program on another
+/// queue than the rest of the draw, and a draw that a condition leaves out can hang the next one
+/// (Radeon RX 9070 XT, 26.11.2).
+pub(super) fn record_mesh_draw_if(
+    mesh_dev: &ash::ext::mesh_shader::Device,
+    cb: vk::CommandBuffer,
+    arguments: (vk::Buffer, u64),
+    count: (vk::Buffer, u64),
+) {
+    // SAFETY: `drawIndirectCount` is enabled, `arguments` holds one command, `count` a word that a
+    // barrier made visible to `DRAW_INDIRECT`, and pipeline and descriptors are bound.
+    unsafe {
+        mesh_dev.cmd_draw_mesh_tasks_indirect_count(
+            cb,
+            arguments.0,
+            arguments.1,
+            count.0,
+            count.1,
+            1,
+            MESH_DRAW_BYTES as u32,
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "draws direct, indexed, mesh, or SL-5 indirect from bound pipeline state"

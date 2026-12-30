@@ -89,6 +89,26 @@ pub(super) struct ValidatedDrawContext {
     pub(super) zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
 }
 
+/// Stores a prepared draw into `out_resident` without invoking `drop_glue<Option<PreparedResidentDraw>>`
+/// on the hot `None` path.
+#[inline]
+fn set_resident_draw(out_resident: &mut Option<PreparedResidentDraw>, draw: PreparedResidentDraw) {
+    if out_resident.is_none() {
+        *out_resident = Some(draw);
+    } else {
+        replace_resident_draw_cold(out_resident, draw);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn replace_resident_draw_cold(
+    out_resident: &mut Option<PreparedResidentDraw>,
+    draw: PreparedResidentDraw,
+) {
+    *out_resident = Some(draw);
+}
+
 /// Prepared resident draw ready for [`super::image_stage::ImageStage::resident_draw`].
 pub(super) struct PreparedResidentDraw {
     pub(super) cmd: super::data_stage::PreparedDrawImageCmd,
@@ -1591,32 +1611,35 @@ impl super::data_stage::DataStage {
                     let inv_pc_c = cached.invert_point_coord_y;
                     let alpha_c = cached.alpha_test;
                     self.keep_draw_preamble(cached);
-                    *out_resident = Some(PreparedResidentDraw {
-                        cmd: img_cmd,
-                        ctx: ctx_arc,
-                        topology,
-                        viewport: viewport_c,
-                        scissor: scissor_c,
-                        depth_state: depth_state_c,
-                        stencil_state: stencil_state_c,
-                        inputs: ResidentDrawInputs::Cached {
-                            payload: payload_arc,
-                            blend_override,
-                            base_rasterizer_state: base_rs_c,
-                            depth_bias: depth_bias_c,
+                    set_resident_draw(
+                        out_resident,
+                        PreparedResidentDraw {
+                            cmd: img_cmd,
+                            ctx: ctx_arc,
+                            topology,
+                            viewport: viewport_c,
+                            scissor: scissor_c,
+                            depth_state: depth_state_c,
+                            stencil_state: stencil_state_c,
+                            inputs: ResidentDrawInputs::Cached {
+                                payload: payload_arc,
+                                blend_override,
+                                base_rasterizer_state: base_rs_c,
+                                depth_bias: depth_bias_c,
+                            },
+                            lower_left_frag_coord_height_bits: ll_h_c,
+                            fixed_point_size_bits: fp_c,
+                            invert_point_coord_y: inv_pc_c,
+                            alpha_test: alpha_c,
+                            cbufs,
+                            fetched_ssbos,
+                            geom,
+                            ext_si_formats,
+                            xfb_config: None,
+                            xfb_targets: Vec::new(),
+                            cond_seq: 0,
                         },
-                        lower_left_frag_coord_height_bits: ll_h_c,
-                        fixed_point_size_bits: fp_c,
-                        invert_point_coord_y: inv_pc_c,
-                        alpha_test: alpha_c,
-                        cbufs,
-                        fetched_ssbos,
-                        geom,
-                        ext_si_formats,
-                        xfb_config: None,
-                        xfb_targets: Vec::new(),
-                        cond_seq: 0,
-                    });
+                    );
                     return Ok(PreparedDrawOutcome::Resident);
                 }
                 if let Some(bo) = blend_override {
@@ -2386,32 +2409,35 @@ impl super::data_stage::DataStage {
                 let inv_pc_c = cached.invert_point_coord_y;
                 let alpha_c = cached.alpha_test;
                 self.keep_draw_preamble(cached);
-                *out_resident = Some(PreparedResidentDraw {
-                    cmd: img_cmd,
-                    ctx: ctx_arc,
-                    topology,
-                    viewport: viewport_c,
-                    scissor: scissor_c,
-                    depth_state: depth_state_c,
-                    stencil_state: stencil_state_c,
-                    inputs: ResidentDrawInputs::Cached {
-                        payload: payload_for_draw,
-                        blend_override: None,
-                        base_rasterizer_state: base_rs_c,
-                        depth_bias: depth_bias_c,
+                set_resident_draw(
+                    out_resident,
+                    PreparedResidentDraw {
+                        cmd: img_cmd,
+                        ctx: ctx_arc,
+                        topology,
+                        viewport: viewport_c,
+                        scissor: scissor_c,
+                        depth_state: depth_state_c,
+                        stencil_state: stencil_state_c,
+                        inputs: ResidentDrawInputs::Cached {
+                            payload: payload_for_draw,
+                            blend_override: None,
+                            base_rasterizer_state: base_rs_c,
+                            depth_bias: depth_bias_c,
+                        },
+                        lower_left_frag_coord_height_bits: ll_h_c,
+                        fixed_point_size_bits: fp_c,
+                        invert_point_coord_y: inv_pc_c,
+                        alpha_test: alpha_c,
+                        cbufs,
+                        fetched_ssbos,
+                        geom,
+                        ext_si_formats,
+                        xfb_config: None,
+                        xfb_targets: Vec::new(),
+                        cond_seq: 0,
                     },
-                    lower_left_frag_coord_height_bits: ll_h_c,
-                    fixed_point_size_bits: fp_c,
-                    invert_point_coord_y: inv_pc_c,
-                    alpha_test: alpha_c,
-                    cbufs,
-                    fetched_ssbos,
-                    geom,
-                    ext_si_formats,
-                    xfb_config: None,
-                    xfb_targets: Vec::new(),
-                    cond_seq: 0,
-                });
+                );
                 return Ok(PreparedDrawOutcome::Resident);
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
@@ -2506,35 +2532,40 @@ impl super::data_stage::DataStage {
                     || !fs_tr.resources.storage_images.is_empty(),
             );
             let stencil_state = ctx.stencil_state;
-            *out_resident = Some(PreparedResidentDraw {
-                cmd: img_cmd,
-                ctx: Arc::new(ctx),
-                topology,
-                viewport,
-                scissor,
-                depth_state,
-                stencil_state,
-                inputs: ResidentDrawInputs::Owned {
-                    blend_states,
-                    vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
-                    fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
-                    opt_stages,
-                    vertex_layout,
-                    base_rasterizer_state,
-                    depth_bias,
+            set_resident_draw(
+                out_resident,
+                PreparedResidentDraw {
+                    cmd: img_cmd,
+                    ctx: Arc::new(ctx),
+                    topology,
+                    viewport,
+                    scissor,
+                    depth_state,
+                    stencil_state,
+                    inputs: ResidentDrawInputs::Owned(Box::new(
+                        super::worker::OwnedResidentDrawInputs {
+                            blend_states,
+                            vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
+                            fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
+                            opt_stages,
+                            vertex_layout,
+                            base_rasterizer_state,
+                            depth_bias,
+                        },
+                    )),
+                    lower_left_frag_coord_height_bits,
+                    fixed_point_size_bits,
+                    invert_point_coord_y,
+                    alpha_test,
+                    cbufs,
+                    fetched_ssbos,
+                    geom,
+                    ext_si_formats,
+                    xfb_config,
+                    xfb_targets,
+                    cond_seq: 0,
                 },
-                lower_left_frag_coord_height_bits,
-                fixed_point_size_bits,
-                invert_point_coord_y,
-                alpha_test,
-                cbufs,
-                fetched_ssbos,
-                geom,
-                ext_si_formats,
-                xfb_config,
-                xfb_targets,
-                cond_seq: 0,
-            });
+            );
             return Ok(PreparedDrawOutcome::Resident);
         }
         Ok(PreparedDrawOutcome::Exact(Box::new(PreparedExactDraw {

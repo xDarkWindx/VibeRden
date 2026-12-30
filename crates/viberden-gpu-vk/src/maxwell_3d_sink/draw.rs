@@ -913,19 +913,13 @@ impl ImageStage {
             _vertex_layout_ref,
             _precomputed_attr_ends,
         ): DrawStageRefs<'_> = match &inputs {
-            ResidentDrawInputs::Owned {
-                vs: (vk, vt, _, _),
-                fs: (fk, ft, _, _),
-                opt_stages,
-                vertex_layout,
-                ..
-            } => (
-                vk.as_ref(),
-                vt.as_ref(),
-                fk.as_ref(),
-                ft.as_ref(),
-                opt_stages.as_ref(),
-                vertex_layout,
+            ResidentDrawInputs::Owned(owned) => (
+                owned.vs.0.as_ref(),
+                owned.vs.1.as_ref(),
+                owned.fs.0.as_ref(),
+                owned.fs.1.as_ref(),
+                owned.opt_stages.as_ref(),
+                &owned.vertex_layout,
                 None,
             ),
             ResidentDrawInputs::Cached { payload, .. } => (
@@ -3756,12 +3750,8 @@ impl ImageStage {
                 base_rasterizer_state,
                 depth_bias,
                 ..
-            }
-            | ResidentDrawInputs::Owned {
-                base_rasterizer_state,
-                depth_bias,
-                ..
             } => (*base_rasterizer_state, *depth_bias),
+            ResidentDrawInputs::Owned(owned) => (owned.base_rasterizer_state, owned.depth_bias),
         };
         let (mut vs_unnorm, mut fs_unnorm) = if normal_textures.is_empty() {
             (vs_bank.unnorm_mask, fs_bank.unnorm_mask)
@@ -4287,19 +4277,16 @@ impl ImageStage {
         let xfb_buffers: Vec<XfbBufferTarget> =
             xfb_targets.iter().map(CaptureTarget::bound).collect();
         let verify_req = if is_verify {
-            let ResidentDrawInputs::Owned {
-                blend_states: ref v_blends,
-                vs: (ref v_vs_key, ref v_vs_tr, ref v_vs_bc, _),
-                fs: (ref v_fs_key, ref v_fs_tr, ref v_fs_bc, _),
-                opt_stages: ref v_opt_stages,
-                vertex_layout: ref v_vlayout,
-                ..
-            } = inputs
-            else {
+            let ResidentDrawInputs::Owned(ref owned) = inputs else {
                 return Err(GpuExecError::InvalidSurface(
                     "maxwell3d_verify_cached_preamble",
                 ));
             };
+            let v_blends = &owned.blend_states;
+            let (ref v_vs_key, ref v_vs_tr, ref v_vs_bc, _) = owned.vs;
+            let (ref v_fs_key, ref v_fs_tr, ref v_fs_bc, _) = owned.fs;
+            let v_opt_stages = &owned.opt_stages;
+            let v_vlayout = &owned.vertex_layout;
             let (v_tcs_bc, v_tes_bc, v_gs_bc) = v_opt_stages
                 .as_ref()
                 .map_or((None, None, None), OptionalDrawStages::bytecodes);
@@ -4499,14 +4486,15 @@ impl ImageStage {
                         req.blend_states.clear();
                     }
                 }
-                ResidentDrawInputs::Owned {
-                    mut blend_states,
-                    vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
-                    fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
-                    opt_stages,
-                    mut vertex_layout,
-                    ..
-                } => {
+                ResidentDrawInputs::Owned(owned) => {
+                    let super::worker::OwnedResidentDrawInputs {
+                        mut blend_states,
+                        vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
+                        fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
+                        opt_stages,
+                        mut vertex_layout,
+                        ..
+                    } = *owned;
                     let (tcs_bc, tes_bc, gs_bc) = opt_stages
                         .as_ref()
                         .map_or((None, None, None), OptionalDrawStages::bytecodes);
@@ -4617,14 +4605,15 @@ impl ImageStage {
                     Maxwell3dVertexLayout::default(),
                     blend_override.unwrap_or_default(),
                 ),
-                ResidentDrawInputs::Owned {
-                    blend_states,
-                    vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
-                    fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
-                    opt_stages,
-                    vertex_layout,
-                    ..
-                } => {
+                ResidentDrawInputs::Owned(owned) => {
+                    let super::worker::OwnedResidentDrawInputs {
+                        blend_states,
+                        vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
+                        fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
+                        opt_stages,
+                        vertex_layout,
+                        ..
+                    } = *owned;
                     let (tcs_bc, tes_bc, gs_bc) = opt_stages
                         .as_ref()
                         .map_or((None, None, None), OptionalDrawStages::bytecodes);

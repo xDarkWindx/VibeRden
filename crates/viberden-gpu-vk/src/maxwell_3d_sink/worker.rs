@@ -538,20 +538,20 @@ impl OptionalDrawStages {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a box would allocate on the path of every draw"
-)]
+/// Cold-path owned draw inputs boxed inside [`ResidentDrawInputs::Owned`] so the 99.5%-hit
+/// [`ResidentDrawInputs::Cached`] variant stays compact inside `PreparedResidentDraw`.
+pub(super) struct OwnedResidentDrawInputs {
+    pub(super) blend_states: Vec<BlendState>,
+    pub(super) vs: CachedStageTranslation,
+    pub(super) fs: CachedStageTranslation,
+    pub(super) opt_stages: Option<OptionalDrawStages>,
+    pub(super) vertex_layout: Maxwell3dVertexLayout,
+    pub(super) base_rasterizer_state: RasterizerState,
+    pub(super) depth_bias: DepthBiasParams,
+}
+
 pub(super) enum ResidentDrawInputs {
-    Owned {
-        blend_states: Vec<BlendState>,
-        vs: CachedStageTranslation,
-        fs: CachedStageTranslation,
-        opt_stages: Option<OptionalDrawStages>,
-        vertex_layout: Maxwell3dVertexLayout,
-        base_rasterizer_state: RasterizerState,
-        depth_bias: DepthBiasParams,
-    },
+    Owned(Box<OwnedResidentDrawInputs>),
     Cached {
         payload: Arc<CachedDrawPreamblePayload>,
         blend_override: Option<Vec<BlendState>>,

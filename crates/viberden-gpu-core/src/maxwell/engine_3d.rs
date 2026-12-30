@@ -381,6 +381,7 @@ pub struct NativeRootTables {
     tables: [[u32; Self::WORDS_PER_TABLE]; Self::COUNT],
     generations: [u64; Self::COUNT],
     overall_gen: u64,
+    owner_exec_id: u64,
     selected: usize,
     offset: usize,
 }
@@ -424,6 +425,7 @@ impl NativeRootTables {
             tables: [[0_u32; Self::WORDS_PER_TABLE]; Self::COUNT],
             generations: [0_u64; Self::COUNT],
             overall_gen: 0,
+            owner_exec_id: 0,
             selected: 0,
             offset: 0,
         }
@@ -519,14 +521,14 @@ impl NativeRootTables {
         prev_offset: usize,
         undo: &[(usize, usize, u32, u64)],
     ) {
-        for &(bank, word_idx, prev_val, prev_gen) in undo.iter().rev() {
+        for &(bank, word_idx, prev_val, _prev_gen) in undo.iter().rev() {
             if let Some(table) = self.tables.get_mut(bank)
                 && let Some(dst) = table.get_mut(word_idx)
             {
                 *dst = prev_val;
             }
             if let Some(gen_slot) = self.generations.get_mut(bank) {
-                *gen_slot = prev_gen;
+                *gen_slot = gen_slot.wrapping_add(1);
             }
         }
         if !undo.is_empty() {
@@ -538,6 +540,11 @@ impl NativeRootTables {
 
     /// Incrementally copies only banks whose monotonic generation counter differs from `src`.
     pub(crate) fn sync_from(&mut self, src: &Self) {
+        if self.overall_gen == src.overall_gen && self.overall_gen != u64::MAX {
+            self.selected = src.selected;
+            self.offset = src.offset;
+            return;
+        }
         let ours = self.generations.iter_mut().zip(&mut self.tables);
         let theirs = src.generations.iter().zip(&src.tables);
         for ((generation, table), (src_generation, src_table)) in ours.zip(theirs) {
@@ -551,12 +558,24 @@ impl NativeRootTables {
         self.offset = src.offset;
     }
 
+    /// Incrementally syncs from `src` when `self` was last populated by `exec_id` (`!= 0`), or
+    /// performs a full copy and stamps `owner_exec_id` otherwise.
+    pub(crate) fn sync_from_exec(&mut self, src: &Self, exec_id: u64) {
+        if exec_id != 0 && self.owner_exec_id == exec_id {
+            self.sync_from(src);
+        } else {
+            self.copy_from(src);
+            self.owner_exec_id = exec_id;
+        }
+    }
+
     /// Unconditionally copies all 8 root tables and generations from `src` (safe across untagged
     /// cross-channel pool recycling and macro rollbacks).
     pub(crate) fn copy_from(&mut self, src: &Self) {
         self.tables = src.tables;
         self.generations = src.generations;
         self.overall_gen = src.overall_gen;
+        self.owner_exec_id = src.owner_exec_id;
         self.selected = src.selected;
         self.offset = src.offset;
     }
@@ -611,6 +630,7 @@ impl NativeRootTables {
         if let Some(gen_slot) = self.generations.get_mut(idx) {
             *gen_slot = generation;
         }
+        self.overall_gen = u64::MAX;
         self.overall_gen = self.overall_gen.wrapping_add(1);
     }
 
@@ -2675,6 +2695,7 @@ pub struct Maxwell3dEngine {
     root_tables_pool: Option<Box<NativeRootTables>>,
     fast_draw_capture: bool,
     const_buffers_gen: u64,
+    const_buffers_stage_gens: [u64; NUM_BIND_GROUP_STAGES],
     const_buffers_dirty_mask: u128,
     const_buffers:
         [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
@@ -2822,6 +2843,7 @@ impl Maxwell3dEngine {
             root_tables_pool: None,
             fast_draw_capture: false,
             const_buffers_gen: 1,
+            const_buffers_stage_gens: [1; NUM_BIND_GROUP_STAGES],
             const_buffers_dirty_mask: 0,
             const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
             list_slots: None,
@@ -5928,6 +5950,9 @@ impl Maxwell3dEngine {
 
     #[inline]
     fn mark_const_buffer_dirty(&mut self, stage: usize, slot: usize) {
+        if let Some(g) = self.const_buffers_stage_gens.get_mut(stage) {
+            *g = self.const_buffers_gen;
+        }
         let bit = stage.saturating_mul(MAX_CONST_BUFFER_SLOTS).saturating_add(slot);
         if bit < 128 {
             self.const_buffers_dirty_mask |= 1_u128 << bit;
@@ -6566,24 +6591,32 @@ impl Maxwell3dEngine {
         let prev_fast = self.fast_draw_capture;
         self.fast_draw_capture = true;
         let mut base = if let Some(mut pooled_base) = self.draw_base_pool.pop() {
-            let skip_cbufs = self.exec_id != 0
+            let same_exec = self.exec_id != 0 && pooled_base.cached_exec_id == self.exec_id;
+            let skip_cbufs = same_exec
                 && self.const_buffers_gen != 0
-                && pooled_base.cached_exec_id == self.exec_id
                 && pooled_base.cached_cbuf_gen == self.const_buffers_gen;
+            let prev_stage_gens = if same_exec {
+                Some(&pooled_base.cached_cbuf_stage_gens)
+            } else {
+                None
+            };
             let cap_res = self.capture_draw_state_into_mut(
                 topology,
                 &mut pooled_base.state,
                 true,
                 skip_cbufs,
+                prev_stage_gens,
             );
             self.fast_draw_capture = prev_fast;
             if let Err(err) = cap_res {
                 pooled_base.cached_cbuf_gen = 0;
+                pooled_base.cached_cbuf_stage_gens = [0; NUM_BIND_GROUP_STAGES];
                 self.push_recycled_draw_base(pooled_base);
                 return Err(err);
             }
             pooled_base.cached_exec_id = self.exec_id;
             pooled_base.cached_cbuf_gen = self.const_buffers_gen;
+            pooled_base.cached_cbuf_stage_gens = self.const_buffers_stage_gens;
             pooled_base
         } else {
             let state_res = self.capture_draw_state_full_boxed(topology, true);
@@ -6606,6 +6639,7 @@ impl Maxwell3dEngine {
                 state,
                 cached_exec_id: self.exec_id,
                 cached_cbuf_gen: self.const_buffers_gen,
+                cached_cbuf_stage_gens: self.const_buffers_stage_gens,
                 ahead: None,
             })
         };
@@ -6915,6 +6949,7 @@ impl Maxwell3dEngine {
         dst: &mut Maxwell3dDrawState,
         untagged_pool: bool,
         skip_const_buffers: bool,
+        cached_cbuf_stage_gens: Option<&[u64; NUM_BIND_GROUP_STAGES]>,
     ) -> Result<(), MaxwellFrontError> {
         let base_instance = self
             .regs
@@ -6948,7 +6983,7 @@ impl Maxwell3dEngine {
                     .unwrap_or_else(|| Box::new(NativeRootTables::new()))
             });
             if untagged_pool {
-                (*rt_box).copy_from(&self.native_root_tables);
+                (*rt_box).sync_from_exec(&self.native_root_tables, self.exec_id);
             } else {
                 (*rt_box).sync_from(&self.native_root_tables);
             }
@@ -7016,7 +7051,22 @@ impl Maxwell3dEngine {
             );
         }
         if !skip_const_buffers {
-            *dst.const_buffers = self.const_buffers;
+            if let Some(prev_gens) = cached_cbuf_stage_gens {
+                for (stage_idx, ((dst_stage, src_stage), (&prev_g, &cur_g))) in dst
+                    .const_buffers
+                    .iter_mut()
+                    .zip(self.const_buffers.iter())
+                    .zip(prev_gens.iter().zip(self.const_buffers_stage_gens.iter()))
+                    .enumerate()
+                {
+                    let _ = stage_idx;
+                    if prev_g != cur_g || cur_g == 0 {
+                        *dst_stage = *src_stage;
+                    }
+                }
+            } else {
+                *dst.const_buffers = self.const_buffers;
+            }
         }
         dst.base_vertex = self
             .regs

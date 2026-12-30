@@ -87,6 +87,8 @@ pub struct BackDrawBase {
     pub cached_exec_id: u64,
     /// `const_buffers_gen` of `cached_exec_id` when `state.const_buffers` was last copied (`0` = unknown).
     pub cached_cbuf_gen: u64,
+    /// Per-stage `const_buffers` generations of `cached_exec_id` currently held in `state.const_buffers`.
+    pub cached_cbuf_stage_gens: [u64; super::NUM_BIND_GROUP_STAGES],
     /// Constants of the draw that the front looked up.
     pub ahead: Option<Box<ConstantsAhead>>,
 }

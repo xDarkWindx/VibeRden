@@ -2366,6 +2366,8 @@ fn offset_signed_va(base: GpuVAddr, pitch: i32, line: u32) -> Result<GpuVAddr, G
 #[derive(Debug)]
 struct CachedDrawSnap {
     gens: DrawStateGens,
+    cbuf_exec_id: u64,
+    cbuf_stage_gens: [u64; super::NUM_BIND_GROUP_STAGES],
     snap: Box<super::Maxwell3dDrawSnapshot>,
 }
 
@@ -5205,6 +5207,11 @@ impl MaxwellBackExecutor {
                     .map(|()| {
                         if cbufs_swapped {
                             // `base.state.const_buffers` now holds `cached`'s previous table.
+                            std::mem::swap(&mut cached.cbuf_exec_id, &mut base.cached_exec_id);
+                            std::mem::swap(
+                                &mut cached.cbuf_stage_gens,
+                                &mut base.cached_cbuf_stage_gens,
+                            );
                             base.cached_cbuf_gen = 0;
                         }
                         cached.gens = base.gens;
@@ -5233,9 +5240,15 @@ impl MaxwellBackExecutor {
                         ),
                     }
                     .map(|snap| {
+                        let cbuf_exec_id = base.cached_exec_id;
+                        let cbuf_stage_gens = base.cached_cbuf_stage_gens;
+                        base.cached_exec_id = 0;
                         base.cached_cbuf_gen = 0;
+                        base.cached_cbuf_stage_gens = [0; super::NUM_BIND_GROUP_STAGES];
                         self.cached_draw_snap = Some(CachedDrawSnap {
                             gens: base.gens,
+                            cbuf_exec_id,
+                            cbuf_stage_gens,
                             snap: Box::new(snap),
                         });
                     })
@@ -5427,10 +5440,14 @@ impl MaxwellBackExecutor {
                 }
                 if !delta.const_buffer_updates.is_empty() {
                     for &(stage_u8, slot_u8, binding) in &delta.const_buffer_updates {
-                        if let Some(stage_slots) = snap.const_buffers.get_mut(usize::from(stage_u8))
+                        let stage_idx = usize::from(stage_u8);
+                        if let Some(stage_slots) = snap.const_buffers.get_mut(stage_idx)
                             && let Some(slot_ref) = stage_slots.get_mut(usize::from(slot_u8))
                         {
                             *slot_ref = binding;
+                        }
+                        if let Some(g) = cached.cbuf_stage_gens.get_mut(stage_idx) {
+                            *g = 0;
                         }
                     }
                     cached.gens.const_buffers_gen = delta.gens.const_buffers_gen;

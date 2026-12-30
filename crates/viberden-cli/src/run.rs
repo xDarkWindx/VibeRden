@@ -2617,6 +2617,7 @@ struct SharedBackRecycle {
     draw_deltas: Vec<Box<BackDrawDelta>>,
     cbuf_batches: Vec<Box<InlineCbufBatch>>,
     constants_ahead: Vec<Box<viberden_gpu_core::maxwell::ConstantsAhead>>,
+    compute_runs: Vec<Box<viberden_gpu_core::maxwell::ComputeMethodRun>>,
 }
 
 impl SharedBackRecycle {
@@ -2625,6 +2626,7 @@ impl SharedBackRecycle {
     const MAX_DRAW_DELTAS: usize = 1024;
     const MAX_CBUF_BATCHES: usize = 1024;
     const MAX_CONSTANTS_AHEAD: usize = 512;
+    const MAX_COMPUTE_RUNS: usize = 256;
 
     fn drain_from_executor(&mut self, back_exec: &mut MaxwellBackExecutor) {
         back_exec.drain_recycled_into(
@@ -2632,6 +2634,7 @@ impl SharedBackRecycle {
             &mut self.draw_deltas,
             &mut self.cbuf_batches,
             &mut self.constants_ahead,
+            &mut self.compute_runs,
         );
         if self.draw_bases.len() > Self::MAX_DRAW_BASES {
             self.draw_bases.truncate(Self::MAX_DRAW_BASES);
@@ -2644,6 +2647,9 @@ impl SharedBackRecycle {
         }
         if self.constants_ahead.len() > Self::MAX_CONSTANTS_AHEAD {
             self.constants_ahead.truncate(Self::MAX_CONSTANTS_AHEAD);
+        }
+        if self.compute_runs.len() > Self::MAX_COMPUTE_RUNS {
+            self.compute_runs.truncate(Self::MAX_COMPUTE_RUNS);
         }
     }
 
@@ -9206,6 +9212,7 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                 &mut g.draw_deltas,
                 &mut g.cbuf_batches,
                 &mut g.constants_ahead,
+                &mut g.compute_runs,
             );
         }
     }

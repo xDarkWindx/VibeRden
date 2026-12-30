@@ -219,7 +219,7 @@ impl PreparedDrawImageCmd {
     pub(super) fn from_snapshot(cmd: &Maxwell3dDrawSnapshot, need_extra: bool) -> Self {
         let extra_bindings = need_extra.then(|| {
             Box::new(DrawImageExtraBindings {
-                const_buffers: cmd.const_buffers,
+                const_buffers: *cmd.const_buffers,
                 native_root_tables: cmd.native_root_tables.clone(),
             })
         });

@@ -36,8 +36,8 @@ mod render_condition;
 
 pub use acquire_waiters::AcquireWaiters;
 pub use back_op::{
-    AcquireCheck, BackDrawBase, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, DrawStateGens,
-    InlineCbufBatch, RootTableBankUpdate,
+    AcquireCheck, BackDrawBase, BackDrawDelta, BackDrawKind, BackOp, BackOpSink, ComputeMethodRun,
+    DrawStateGens, InlineCbufBatch, RootTableBankUpdate,
 };
 pub use constants_ahead::{
     ConstBytes, ConstantWindow, ConstantsAhead, ConstantsAheadCheck, ConstantsMemory,

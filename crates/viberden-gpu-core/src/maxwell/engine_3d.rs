@@ -1535,9 +1535,10 @@ pub struct Maxwell3dDrawState {
     pub vertex_streams: Vec<Maxwell3dVertexStream>,
     /// Active vertex attribute formats (`VERTEX_ATTRIB_FORMAT[0..32]`).
     pub vertex_attribs: Vec<Maxwell3dVertexAttrib>,
-    /// Bound per-stage constant buffer slots (`[stage][0..18]`).
+    /// Bound per-stage constant buffer slots (`[stage][0..18]`), boxed for O(1) pointer swap
+    /// into `Maxwell3dDrawSnapshot` on `GPUBack`.
     pub const_buffers:
-        [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
+        Box<[[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]>,
     /// Texture header (TIC) pool.
     pub tic_pool: Maxwell3dDescriptorPool,
     /// Texture sampler (TSC) pool.
@@ -6632,24 +6633,72 @@ impl Maxwell3dEngine {
         } else {
             ([0_u64; NativeRootTables::COUNT], 0)
         };
+        let dirty_cb_mask = self.const_buffers_dirty_mask;
         self.const_buffers_dirty_mask = 0;
-        self.last_front_draw = Some(LastFrontDrawState {
-            draw_state_gen: final_draw_gen,
-            draw_state_hash: cur_draw_hash,
-            state_epoch,
-            const_buffers_gen: self.const_buffers_gen,
-            vertex_stream_range_gen: cur_vs_gen,
-            blend_state_gen: cur_blend_gen,
-            cull_bias_gen: cur_cull_bias_gen,
-            viewport_scissor_gen: cur_vp_sc_gen,
-            depth_stencil_gen: cur_ds_gen,
-            ampere_mode: self.ampere_mode,
-            vs_meta_len,
-            vs_meta,
-            const_buffers: self.const_buffers,
-            root_table_gens,
-            root_table_overall_gen,
-        });
+        if let Some(ref mut last) = self.last_front_draw {
+            last.draw_state_gen = final_draw_gen;
+            last.draw_state_hash = cur_draw_hash;
+            last.state_epoch = state_epoch;
+            last.vertex_stream_range_gen = cur_vs_gen;
+            last.blend_state_gen = cur_blend_gen;
+            last.cull_bias_gen = cur_cull_bias_gen;
+            last.viewport_scissor_gen = cur_vp_sc_gen;
+            last.depth_stencil_gen = cur_ds_gen;
+            last.ampere_mode = self.ampere_mode;
+            last.vs_meta_len = vs_meta_len;
+            if let (Some(dst_m), Some(src_m)) =
+                (last.vs_meta.get_mut(..vs_meta_len), vs_meta.get(..vs_meta_len))
+            {
+                dst_m.copy_from_slice(src_m);
+            }
+            if last.const_buffers_gen != self.const_buffers_gen {
+                if dirty_cb_mask != 0 {
+                    let mut mask = dirty_cb_mask;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let stage_idx = bit / MAX_CONST_BUFFER_SLOTS;
+                        let slot_idx = bit % MAX_CONST_BUFFER_SLOTS;
+                        if let Some(src_slot) = self
+                            .const_buffers
+                            .get(stage_idx)
+                            .and_then(|s| s.get(slot_idx))
+                            && let Some(dst_slot) = last
+                                .const_buffers
+                                .get_mut(stage_idx)
+                                .and_then(|s| s.get_mut(slot_idx))
+                        {
+                            *dst_slot = *src_slot;
+                        }
+                    }
+                } else {
+                    last.const_buffers = self.const_buffers;
+                }
+                last.const_buffers_gen = self.const_buffers_gen;
+            }
+            if self.ampere_mode && last.root_table_overall_gen != root_table_overall_gen {
+                last.root_table_gens = root_table_gens;
+                last.root_table_overall_gen = root_table_overall_gen;
+            }
+        } else {
+            self.last_front_draw = Some(LastFrontDrawState {
+                draw_state_gen: final_draw_gen,
+                draw_state_hash: cur_draw_hash,
+                state_epoch,
+                const_buffers_gen: self.const_buffers_gen,
+                vertex_stream_range_gen: cur_vs_gen,
+                blend_state_gen: cur_blend_gen,
+                cull_bias_gen: cur_cull_bias_gen,
+                viewport_scissor_gen: cur_vp_sc_gen,
+                depth_stencil_gen: cur_ds_gen,
+                ampere_mode: self.ampere_mode,
+                vs_meta_len,
+                vs_meta,
+                const_buffers: self.const_buffers,
+                root_table_gens,
+                root_table_overall_gen,
+            });
+        }
 
         base.gens = gens;
         base.state_epoch = state_epoch;
@@ -6780,7 +6829,7 @@ impl Maxwell3dEngine {
                         cached.state.stencil_state = st;
                     }
                     if cached.const_buffers_gen != self.const_buffers_gen {
-                        cached.state.const_buffers = self.const_buffers;
+                        *cached.state.const_buffers = self.const_buffers;
                     }
                     if self.ampere_mode {
                         let rt_box = cached.state.native_root_tables.get_or_insert_with(|| {
@@ -6958,7 +7007,7 @@ impl Maxwell3dEngine {
             );
         }
         if !skip_const_buffers {
-            dst.const_buffers = self.const_buffers;
+            *dst.const_buffers = self.const_buffers;
         }
         dst.base_vertex = self
             .regs
@@ -7218,7 +7267,7 @@ impl Maxwell3dEngine {
             vertex_buffers,
             vertex_streams,
             vertex_attribs,
-            const_buffers: self.const_buffers,
+            const_buffers: Box::new(self.const_buffers),
             tic_pool: header_pool,
             tsc_pool: sampler_pool,
             program_region,

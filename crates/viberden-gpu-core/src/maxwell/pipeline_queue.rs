@@ -760,6 +760,11 @@ pub struct FrontRecyclePools {
         reason = "recycled ConstantsAhead boxes keep found Vec capacities intact across DrawBases"
     )]
     constants_ahead: Vec<Box<super::ConstantsAhead>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "recycled ComputeMethodRun boxes keep writes Vec capacities warm across bursts"
+    )]
+    compute_runs: Vec<Box<super::ComputeMethodRun>>,
     writes: QueuedWrites,
     /// What the queue does to semaphores of every address space.
     releases: QueuedReleases,
@@ -778,6 +783,7 @@ impl FrontRecyclePools {
     const MAX_DRAW_DELTAS: usize = 1024;
     const MAX_CBUF_BATCHES: usize = 1024;
     const MAX_CONSTANTS_AHEAD: usize = 512;
+    const MAX_COMPUTE_RUNS: usize = 256;
 
     /// Creates empty pools.
     #[must_use]
@@ -844,6 +850,7 @@ impl FrontRecyclePools {
         draw_deltas: &mut Vec<Box<BackDrawDelta>>,
         cbuf_batches: &mut Vec<Box<InlineCbufBatch>>,
         constants_ahead: &mut Vec<Box<super::ConstantsAhead>>,
+        compute_runs: &mut Vec<Box<super::ComputeMethodRun>>,
     ) {
         for mut batch in op_batches.drain(..) {
             if self.op_batches.len() < Self::MAX_OP_BATCHES {
@@ -875,6 +882,12 @@ impl FrontRecyclePools {
                     ahead.found.clear();
                 }
                 self.constants_ahead.push(ahead);
+            }
+        }
+        for mut run in compute_runs.drain(..) {
+            if self.compute_runs.len() < Self::MAX_COMPUTE_RUNS {
+                run.clear_for_recycle();
+                self.compute_runs.push(run);
             }
         }
     }
@@ -1396,7 +1409,7 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
             if let BackOp::ComputeMethod { dispatch, .. } = &op {
                 let may_write = MaxwellComputeEngine::method_may_write_memory(*dispatch);
                 if let Some(last) = self.pending_ops.last_mut() {
-                    match last.join(op) {
+                    match last.join_pooled(op, &mut self.pools.compute_runs) {
                         Ok(()) => {
                             if may_write {
                                 self.pools.writes.last_unknown_mem_write_seq = *self.seq;

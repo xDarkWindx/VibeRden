@@ -4691,6 +4691,11 @@ pub struct MaxwellBackExecutor {
         reason = "recycled ConstantsAhead boxes keep found Vec capacities intact across DrawBases"
     )]
     free_constants_ahead: Vec<Box<super::ConstantsAhead>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "recycled ComputeMethodRun boxes keep writes Vec capacities warm across bursts"
+    )]
+    free_compute_runs: Vec<Box<super::ComputeMethodRun>>,
 }
 
 impl MaxwellBackExecutor {
@@ -4722,6 +4727,7 @@ impl MaxwellBackExecutor {
             free_draw_deltas: Vec::new(),
             free_cbuf_batches: Vec::new(),
             free_constants_ahead: Vec::new(),
+            free_compute_runs: Vec::new(),
         })
     }
 
@@ -4882,6 +4888,7 @@ impl MaxwellBackExecutor {
         draw_deltas: &mut Vec<Box<BackDrawDelta>>,
         cbuf_batches: &mut Vec<Box<InlineCbufBatch>>,
         constants_ahead: &mut Vec<Box<super::ConstantsAhead>>,
+        compute_runs: &mut Vec<Box<super::ComputeMethodRun>>,
     ) {
         if !self.free_draw_bases.is_empty() {
             draw_bases.append(&mut self.free_draw_bases);
@@ -4894,6 +4901,9 @@ impl MaxwellBackExecutor {
         }
         if !self.free_constants_ahead.is_empty() {
             constants_ahead.append(&mut self.free_constants_ahead);
+        }
+        if !self.free_compute_runs.is_empty() {
+            compute_runs.append(&mut self.free_compute_runs);
         }
     }
 
@@ -4939,6 +4949,13 @@ impl MaxwellBackExecutor {
             ahead.found.clear();
             ahead.needs = None;
             self.free_constants_ahead.push(ahead);
+        }
+    }
+
+    fn recycle_compute_run_box(&mut self, mut run: Box<super::ComputeMethodRun>) {
+        if self.free_compute_runs.len() < 256 {
+            run.clear_for_recycle();
+            self.free_compute_runs.push(run);
         }
     }
 
@@ -5125,6 +5142,8 @@ impl MaxwellBackExecutor {
                 let t_dapp = t_3o;
                 stats.draw_bases = stats.draw_bases.saturating_add(1);
                 let build_res = if let Some(cached) = &mut self.cached_draw_snap {
+                    let cbufs_swapped = cached.gens.const_buffers_gen != base.gens.const_buffers_gen
+                        || base.gens.const_buffers_gen == 0;
                     match base.kind {
                         BackDrawKind::Arrays {
                             first_vertex,
@@ -5154,6 +5173,10 @@ impl MaxwellBackExecutor {
                         ),
                     }
                     .map(|()| {
+                        if cbufs_swapped {
+                            // `base.state.const_buffers` now holds `cached`'s previous table.
+                            base.cached_cbuf_gen = 0;
+                        }
                         cached.gens = base.gens;
                     })
                 } else {
@@ -5180,6 +5203,7 @@ impl MaxwellBackExecutor {
                         ),
                     }
                     .map(|snap| {
+                        base.cached_cbuf_gen = 0;
                         self.cached_draw_snap = Some(CachedDrawSnap {
                             gens: base.gens,
                             snap: Box::new(snap),
@@ -5830,8 +5854,9 @@ impl MaxwellBackExecutor {
                 self.last_op_tag = "compute_method";
                 bus.note_exec_op_tag("compute");
                 let mut compute_sink = compute_sink;
+                let mut run_res = Ok(());
                 for dispatch in run.dispatches() {
-                    self.execute_compute_method(
+                    if let Err(err) = self.execute_compute_method(
                         dispatch,
                         None,
                         false,
@@ -5844,8 +5869,13 @@ impl MaxwellBackExecutor {
                             None => None,
                         },
                         stats,
-                    )?;
+                    ) {
+                        run_res = Err(err);
+                        break;
+                    }
                 }
+                self.recycle_compute_run_box(run);
+                run_res?;
                 self.publish_compute_state_if_needed();
                 Ok(())
             }

@@ -1457,7 +1457,7 @@ impl ConstantsTracker {
         };
         let const_buffers_gen = base.gens.const_buffers_gen;
         if const_buffers_gen == 0 || draw.bound_gen != const_buffers_gen {
-            *draw.bound = base.state.const_buffers;
+            *draw.bound = *base.state.const_buffers;
             draw.bound_gen = const_buffers_gen;
         }
         draw.programs = programs;

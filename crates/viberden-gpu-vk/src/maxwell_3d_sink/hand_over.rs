@@ -130,9 +130,13 @@ impl ImageStage {
         if !self.device_caps_synced || self.worker.is_none() || self.cached_mirror_epoch == 0 {
             return Ok(HandedOver::Refused("no_session"));
         }
-        if self.mirror.get(next.key).is_some() {
-            return Ok(HandedOver::Refused("already_there"));
-        }
+        let clean_same_key_id = match self.mirror.get(next.key) {
+            Some(existing) if existing.dirty_on_gpu => {
+                return Ok(HandedOver::Refused("already_there"));
+            }
+            Some(existing) => Some(existing.image_id),
+            None => None,
+        };
         let (drawn, clean): (Vec<_>, Vec<_>) = self
             .mirror
             .surfaces(snapshots)
@@ -153,14 +157,24 @@ impl ImageStage {
             .chain(&clean)
             .any(|&(image_id, key, _, is_partial, _)| {
                 superseded.contains(&image_id)
-                    || (!is_partial && kept.iter().any(|other| other.key == key))
+                    || (Some(image_id) != clean_same_key_id
+                        && !is_partial
+                        && kept.iter().any(|other| other.key == key))
             })
         {
             return Ok(HandedOver::Refused("in_use"));
         }
         if next.full_overwrite {
             return self.try_trim_in_place(
-                next, format, packing, &drawn, target, snapshots, work_seqs, bus,
+                next,
+                format,
+                packing,
+                clean_same_key_id,
+                &drawn,
+                target,
+                snapshots,
+                work_seqs,
+                bus,
             );
         }
         let sources: Vec<(&ResidentSurfaceKey, &[(u64, u64)])> = drawn
@@ -218,6 +232,9 @@ impl ImageStage {
         // Making an image takes the surfaces under it that guest memory has.
         let surfaces = self.mirror.surfaces(snapshots);
         let mut removed: Vec<u64> = drawn.iter().map(|&(image_id, ..)| image_id).collect();
+        if let Some(clean_id) = clean_same_key_id {
+            removed.push(clean_id);
+        }
         for new in &added {
             removed.extend(surfaces.replaced_by(&new.key));
         }
@@ -348,6 +365,7 @@ impl ImageStage {
         next: &NextSurface<'_>,
         format: TargetFormat,
         packing: &ResidentSurfacePackingMeta,
+        clean_same_key_id: Option<u64>,
         drawn: &[(
             u64,
             &ResidentSurfaceKey,
@@ -417,6 +435,9 @@ impl ImageStage {
         };
 
         let mut removed = removed_drawn.clone();
+        if let Some(clean_id) = clean_same_key_id {
+            removed.push(clean_id);
+        }
         removed.extend(self.mirror.surfaces(snapshots).replaced_by(next.key));
 
         let work_seq = work_seqs.next()?;
@@ -463,6 +484,10 @@ impl ImageStage {
                 &trimmed_sources,
                 unknown_storage,
             );
+        let mut worker_removed_ids = removed_drawn;
+        if let Some(clean_id) = clean_same_key_id {
+            worker_removed_ids.push(clean_id);
+        }
         let sent = self.send_async_worker_msg(WorkerMsg::TrimAndCreateSurfaceAsync {
             target: *target,
             req: Box::new(TrimAndCreateSurfaceReq {
@@ -470,7 +495,7 @@ impl ImageStage {
                 format,
                 packing: packing.clone(),
                 image_id,
-                removed_source_ids: removed_drawn,
+                removed_source_ids: worker_removed_ids,
                 trimmed_sources,
             }),
             optimistic_sync: OptimisticSurfaceSync {

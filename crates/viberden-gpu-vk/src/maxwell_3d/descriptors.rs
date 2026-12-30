@@ -1874,29 +1874,6 @@ impl DescSetCache {
         {
             return false;
         }
-        let b0 = entry.buf_start as usize;
-        let ubo_len = buffer_infos.len();
-        if ubo_len > 0 {
-            let Some(ubo_slots) = buf_pool.get(b0..b0.saturating_add(ubo_len)) else {
-                return false;
-            };
-            for (slot, info) in ubo_slots.iter().zip(buffer_infos.iter()) {
-                if *slot != buffer_key(info) {
-                    return false;
-                }
-            }
-        }
-        if !ssbo_infos.is_empty() {
-            let s0 = b0.saturating_add(ubo_len);
-            let Some(ssbo_slots) = buf_pool.get(s0..b0.saturating_add(total_bufs)) else {
-                return false;
-            };
-            for (slot, info) in ssbo_slots.iter().zip(ssbo_infos.iter()) {
-                if *slot != buffer_key(info) {
-                    return false;
-                }
-            }
-        }
         let i0 = entry.img_start as usize;
         let tex_len = image_infos.len();
         if tex_len > 0 {
@@ -1916,6 +1893,29 @@ impl DescSetCache {
             };
             for (slot, info) in simg_slots.iter().zip(storage_img_infos.iter()) {
                 if *slot != image_key(info) {
+                    return false;
+                }
+            }
+        }
+        let b0 = entry.buf_start as usize;
+        let ubo_len = buffer_infos.len();
+        if !ssbo_infos.is_empty() {
+            let s0 = b0.saturating_add(ubo_len);
+            let Some(ssbo_slots) = buf_pool.get(s0..b0.saturating_add(total_bufs)) else {
+                return false;
+            };
+            for (slot, info) in ssbo_slots.iter().zip(ssbo_infos.iter()) {
+                if *slot != buffer_key(info) {
+                    return false;
+                }
+            }
+        }
+        if ubo_len > 0 {
+            let Some(ubo_slots) = buf_pool.get(b0..b0.saturating_add(ubo_len)) else {
+                return false;
+            };
+            for (slot, info) in ubo_slots.iter().zip(buffer_infos.iter()) {
+                if *slot != buffer_key(info) {
                     return false;
                 }
             }

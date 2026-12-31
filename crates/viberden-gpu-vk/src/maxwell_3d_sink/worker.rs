@@ -1705,6 +1705,92 @@ pub(super) struct EarlyLandScratch {
     finalized_reports: Vec<(u64, bool)>,
 }
 
+type DroppedClearReqs = (
+    Option<Box<WorkerResidentClearColorReq>>,
+    Option<Box<WorkerResidentClearZetaReq>>,
+);
+
+enum WorkerDropBatch {
+    #[expect(clippy::vec_box, reason = "the boxes themselves are recycled")]
+    DrawReqs(Vec<Box<WorkerResidentDrawReq>>),
+    #[expect(clippy::vec_box, reason = "the boxes themselves are recycled")]
+    ComputeReqs(Vec<Box<ResidentComputeReq>>),
+    ClearReqs(Vec<DroppedClearReqs>),
+}
+
+/// Background thread off-loading `Arc` drops, `ResidentSurfaceKey`/`ResidentTexBinding` clears,
+/// and pool returns off the critical `viberden-vk-maxwell3d` Vulkan command-recording thread.
+pub(super) struct WorkerDropHandle {
+    tx: Option<SyncSender<WorkerDropBatch>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WorkerDropHandle {
+    fn spawn(
+        draw_req_pool: DrawReqPool,
+        compute_req_pool: ComputeReqPool,
+        cbuf_arc_pool: CbufArcPool,
+        preamble_arc_pool: PreambleArcPool,
+    ) -> Option<Self> {
+        let (tx, rx) = mpsc::sync_channel::<WorkerDropBatch>(64);
+        let join = std::thread::Builder::new()
+            .name(String::from("viberden-vk-drop"))
+            .spawn(move || {
+                let mut local_cbuf_arcs = Vec::with_capacity(64);
+                let mut local_preambles = Vec::with_capacity(16);
+                while let Ok(batch) = rx.recv() {
+                    match batch {
+                        WorkerDropBatch::DrawReqs(mut reqs) => {
+                            for req in &mut reqs {
+                                reset_draw_req_for_pool(
+                                    req,
+                                    &mut local_cbuf_arcs,
+                                    &mut local_preambles,
+                                );
+                            }
+                            flush_recycled_draw_reqs(&draw_req_pool, &mut reqs);
+                            flush_recycled_cbuf_arcs(&cbuf_arc_pool, &mut local_cbuf_arcs);
+                            flush_recycled_preambles(&preamble_arc_pool, &mut local_preambles);
+                        }
+                        WorkerDropBatch::ComputeReqs(mut reqs) => {
+                            for req in &mut reqs {
+                                reset_compute_req_for_pool(req, &mut local_cbuf_arcs);
+                            }
+                            flush_recycled_compute_reqs(&compute_req_pool, &mut reqs);
+                            flush_recycled_cbuf_arcs(&cbuf_arc_pool, &mut local_cbuf_arcs);
+                        }
+                        WorkerDropBatch::ClearReqs(clears) => {
+                            drop(clears);
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx: Some(tx),
+            join: Some(join),
+        })
+    }
+
+    #[inline]
+    fn try_send(&self, batch: WorkerDropBatch) -> Result<(), WorkerDropBatch> {
+        if let Some(ref tx) = self.tx {
+            tx.try_send(batch).map_err(|e| match e {
+                mpsc::TrySendError::Full(b) | mpsc::TrySendError::Disconnected(b) => b,
+            })
+        } else {
+            Err(batch)
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.tx.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 pub(super) struct WorkerState {
     /// The capture `RenderDoc` is recording, so the end of the session still closes it.
     pub(super) recording: Option<Arc<RdcCapture>>,
@@ -1774,6 +1860,8 @@ pub(super) struct WorkerState {
     pub(super) local_recycled_cbuf_arcs: Vec<Arc<[u8]>>,
     pub(super) preamble_arc_pool: PreambleArcPool,
     pub(super) local_recycled_preambles: Vec<Arc<CachedDrawPreamblePayload>>,
+    pub(super) local_dropped_clears: Vec<DroppedClearReqs>,
+    pub(super) drop_worker: Option<WorkerDropHandle>,
     pub(super) pending_async: Arc<PendingAsyncMsgs>,
     pub(super) urgent_early_land: Arc<UrgentEarlyLandQueue>,
     /// Armed at `EndSubmitEagerLand` so completed eager SSBO copies early-land at submit end
@@ -2803,29 +2891,82 @@ impl WorkerState {
         Ok((cid, zid, dirty_count))
     }
 
-    fn recycle_draw_req_local(&mut self, mut req: Box<WorkerResidentDrawReq>, flush_now: bool) {
-        reset_draw_req_for_pool(
-            &mut req,
-            &mut self.local_recycled_cbuf_arcs,
-            &mut self.local_recycled_preambles,
-        );
-        self.local_recycled_reqs.push(req);
-        if flush_now || self.local_recycled_reqs.len() >= DRAW_REQ_BATCH_XFER {
-            flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);
-            flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
-            flush_recycled_preambles(&self.preamble_arc_pool, &mut self.local_recycled_preambles);
+    fn flush_drop_batches(&mut self) {
+        if !self.local_recycled_reqs.is_empty() {
+            let batch = std::mem::replace(
+                &mut self.local_recycled_reqs,
+                Vec::with_capacity(DRAW_REQ_BATCH_XFER),
+            );
+            let fallback = match self.drop_worker.as_ref() {
+                Some(dw) => dw.try_send(WorkerDropBatch::DrawReqs(batch)).err(),
+                None => Some(WorkerDropBatch::DrawReqs(batch)),
+            };
+            if let Some(WorkerDropBatch::DrawReqs(mut reqs)) = fallback {
+                for req in &mut reqs {
+                    reset_draw_req_for_pool(
+                        req,
+                        &mut self.local_recycled_cbuf_arcs,
+                        &mut self.local_recycled_preambles,
+                    );
+                }
+                flush_recycled_draw_reqs(&self.draw_req_pool, &mut reqs);
+                flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
+                flush_recycled_preambles(
+                    &self.preamble_arc_pool,
+                    &mut self.local_recycled_preambles,
+                );
+            }
+        }
+        if !self.local_recycled_compute_reqs.is_empty() {
+            let batch = std::mem::replace(
+                &mut self.local_recycled_compute_reqs,
+                Vec::with_capacity(COMPUTE_REQ_BATCH_XFER),
+            );
+            let fallback = match self.drop_worker.as_ref() {
+                Some(dw) => dw.try_send(WorkerDropBatch::ComputeReqs(batch)).err(),
+                None => Some(WorkerDropBatch::ComputeReqs(batch)),
+            };
+            if let Some(WorkerDropBatch::ComputeReqs(mut reqs)) = fallback {
+                for req in &mut reqs {
+                    reset_compute_req_for_pool(req, &mut self.local_recycled_cbuf_arcs);
+                }
+                flush_recycled_compute_reqs(&self.compute_req_pool, &mut reqs);
+                flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
+            }
+        }
+        if !self.local_dropped_clears.is_empty() {
+            let batch = std::mem::replace(&mut self.local_dropped_clears, Vec::with_capacity(16));
+            if let Some(dw) = self.drop_worker.as_ref() {
+                let _ = dw.try_send(WorkerDropBatch::ClearReqs(batch));
+            }
         }
     }
 
-    fn recycle_compute_req_local(&mut self, mut req: Box<ResidentComputeReq>, flush_now: bool) {
-        reset_compute_req_for_pool(&mut req, &mut self.local_recycled_cbuf_arcs);
+    fn recycle_draw_req_local(&mut self, req: Box<WorkerResidentDrawReq>, flush_now: bool) {
+        self.local_recycled_reqs.push(req);
+        if flush_now || self.local_recycled_reqs.len() >= DRAW_REQ_BATCH_XFER {
+            self.flush_drop_batches();
+        }
+    }
+
+    fn recycle_compute_req_local(&mut self, req: Box<ResidentComputeReq>, flush_now: bool) {
         self.local_recycled_compute_reqs.push(req);
         if flush_now || self.local_recycled_compute_reqs.len() >= COMPUTE_REQ_BATCH_XFER {
-            flush_recycled_compute_reqs(
-                &self.compute_req_pool,
-                &mut self.local_recycled_compute_reqs,
-            );
-            flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
+            self.flush_drop_batches();
+        }
+    }
+
+    fn defer_drop_clear_local(
+        &mut self,
+        color: Option<Box<WorkerResidentClearColorReq>>,
+        zeta: Option<Box<WorkerResidentClearZetaReq>>,
+    ) {
+        if color.is_none() && zeta.is_none() {
+            return;
+        }
+        self.local_dropped_clears.push((color, zeta));
+        if self.local_dropped_clears.len() >= 16 {
+            self.flush_drop_batches();
         }
     }
 
@@ -4290,13 +4431,7 @@ impl WorkerState {
     fn flush_idle_before_sleep(&mut self) {
         const MIN_IDLE_POLL: Duration = Duration::from_micros(250);
         self.flush_deferred_dirty_publish();
-        flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);
-        flush_recycled_compute_reqs(
-            &self.compute_req_pool,
-            &mut self.local_recycled_compute_reqs,
-        );
-        flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
-        flush_recycled_preambles(&self.preamble_arc_pool, &mut self.local_recycled_preambles);
+        self.flush_drop_batches();
         self.service_urgent_early_lands(None);
         if let Some(session) = self.session.as_mut() {
             if let Err(err) = session.maybe_submit_idle_batch() {
@@ -4407,6 +4542,7 @@ impl WorkerState {
                     None,
                     false,
                 );
+                self.defer_drop_clear_local(color, zeta);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_clear_ns, t0);
                 let _ = reply.send(res);
             }
@@ -4478,6 +4614,7 @@ impl WorkerState {
                     optimistic_sync,
                     true,
                 );
+                self.defer_drop_clear_local(color, zeta);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_clear_ns, t0);
             }
             WorkerMsg::ResidentDrawAsync {
@@ -5161,16 +5298,7 @@ impl WorkerState {
                     self.drain_completed_eager_ssbos_throttled();
                 }
                 self.finish_cpu_copies();
-                flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);
-                flush_recycled_compute_reqs(
-                    &self.compute_req_pool,
-                    &mut self.local_recycled_compute_reqs,
-                );
-                flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
-                flush_recycled_preambles(
-                    &self.preamble_arc_pool,
-                    &mut self.local_recycled_preambles,
-                );
+                self.flush_drop_batches();
                 self.pending_async.recycle_batch(msgs);
                 if !keep_running {
                     return false;
@@ -5204,6 +5332,12 @@ impl WorkerState {
 
     pub(super) fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
         const EAGER_RETIRE_POLL: Duration = Duration::from_micros(250);
+        self.drop_worker = WorkerDropHandle::spawn(
+            Arc::clone(&self.draw_req_pool),
+            Arc::clone(&self.compute_req_pool),
+            Arc::clone(&self.cbuf_arc_pool),
+            Arc::clone(&self.preamble_arc_pool),
+        );
         if self.config.window_present.is_some() {
             const IDLE_REPAINT_POLL: Duration = Duration::from_millis(50);
             'win_loop: loop {
@@ -5293,6 +5427,10 @@ impl WorkerState {
             let _ = session.finish();
         }
         self.urgent_early_land.drain_all_done();
+        self.flush_drop_batches();
+        if let Some(mut dw) = self.drop_worker.take() {
+            dw.shutdown();
+        }
     }
 }
 
@@ -5384,7 +5522,7 @@ impl PendingAsyncMsgs {
             return;
         }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.free_report_batches.len() < 16 {
+        if guard.free_report_batches.len() < 64 {
             guard.free_report_batches.push(batch);
         }
     }
@@ -5412,7 +5550,7 @@ impl PendingAsyncMsgs {
             let mut v = guard
                 .free_report_batches
                 .pop()
-                .unwrap_or_else(|| Vec::with_capacity(64));
+                .unwrap_or_else(|| Vec::with_capacity(256));
             v.push((value, target));
             guard.msgs.push(WorkerMsg::ZPassReportBatch(v));
             let len = guard.msgs.len();

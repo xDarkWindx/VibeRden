@@ -699,6 +699,8 @@ impl ImageStage {
                         local_recycled_cbuf_arcs: Vec::with_capacity(64),
                         preamble_arc_pool: worker_preamble_arc_pool,
                         local_recycled_preambles: Vec::with_capacity(16),
+                        local_dropped_clears: Vec::with_capacity(16),
+                        drop_worker: None,
                         pending_async: worker_pending_async,
                         urgent_early_land: worker_urgent_early_land,
                         eager_land_armed: false,

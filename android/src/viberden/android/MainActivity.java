@@ -1,7 +1,9 @@
 package viberden.android;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.app.ApplicationExitInfo;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -356,6 +358,7 @@ public final class MainActivity extends Activity {
                         Files.copy(log.toPath(), out);
                     }
                 }
+                out.write(endsOfApp().getBytes(StandardCharsets.UTF_8));
                 Process messages = new ProcessBuilder("logcat", "-d", "VibeRden:V", "*:E")
                     .redirectErrorStream(true)
                     .start();
@@ -368,6 +371,22 @@ public final class MainActivity extends Activity {
             String text = said;
             runOnUiThread(() -> tell(text));
         });
+    }
+
+    /**
+     * How the last runs of the app ended, by Android's account. A game that ends with the app leaves
+     * a log that just stops.
+     */
+    private String endsOfApp() {
+        StringBuilder lines = new StringBuilder("== app\n");
+        for (ApplicationExitInfo end : getSystemService(ActivityManager.class)
+                .getHistoricalProcessExitReasons(null, 0, 5)) {
+            lines.append(String.format(Locale.ROOT,
+                "ended %tFT%<tT reason=%d status=%d importance=%d pss_mib=%d %s\n",
+                end.getTimestamp(), end.getReason(), end.getStatus(), end.getImportance(),
+                end.getPss() / 1024, end.getDescription()));
+        }
+        return lines.toString();
     }
 
     private void tell(String text) {

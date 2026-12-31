@@ -15,9 +15,15 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
+
+static CBUF_NO_RST: AtomicU64 = AtomicU64::new(0);
+static CBUF_NO_SURF: AtomicU64 = AtomicU64::new(0);
+static CBUF_NO_SSBO: AtomicU64 = AtomicU64::new(0);
+static CBUF_NO_IW: AtomicU64 = AtomicU64::new(0);
+static CBUF_NO_NONE: AtomicU64 = AtomicU64::new(0);
 
 use viberden_cpu_interp::{InterpA32, InterpA64};
 use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
@@ -11297,6 +11303,30 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         self.inner.read_gpu(gpu_va, dst)
     }
 
+    /// Forgets dirty leftover/partial surfaces overlapping `phys_ranges` in strict GPU stream
+    /// order: when an overlapping leftover exists and `ImageStage` still has earlier ops queued
+    /// or running (`prev_emitted_op > consumed_seq`), drains `ImageStage` first because discarding
+    /// a `SurfaceOrigin::Leftover` drops its entire physical extent (which may also be consumed by
+    /// an earlier `ImageStage` hand-over or texture read outside `phys_ranges`).
+    fn forget_leftovers_synced(&mut self, phys_ranges: &[(u64, u64)]) -> Result<bool, GpuExecError> {
+        let Some(h) = self.inner.land_handle else {
+            return Ok(false);
+        };
+        if phys_ranges.is_empty()
+            || !h.forgets_leftovers_enabled()
+            || !h.overlaps_dirty_leftovers(phys_ranges)
+        {
+            return Ok(false);
+        }
+        if self.prev_emitted_op > self.images_op_progress.consumed_seq() {
+            self.wait_images_dropping_gate(self.prev_emitted_op)?;
+            if !h.overlaps_dirty_leftovers(phys_ranges) {
+                return Ok(false);
+            }
+        }
+        forget_leftovers_on(self.inner.guards, h, phys_ranges)
+    }
+
     fn ensure_read_ready_for_phys_inner(
         &mut self,
         phys_ranges: &[(u64, u64)],
@@ -11307,12 +11337,12 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             return Ok(());
         }
         self.wait_rule2_for_phys(phys_ranges, "rd")?;
+        if check_forget_leftovers && is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
+            self.forget_leftovers_synced(phys_ranges)?;
+        }
         let Some(h) = self.inner.land_handle else {
             return Ok(());
         };
-        if check_forget_leftovers && is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
-            forget_leftovers_on(self.inner.guards, h, phys_ranges)?;
-        }
         let mut land_surf =
             h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(phys_ranges);
         let land_ssbo =
@@ -11408,10 +11438,10 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             self.wait_images_dropping_gate(self.prev_emitted_op)?;
         }
         let mut overlaps_dirty_ssbo_after = false;
+        if is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
+            self.forget_leftovers_synced(phys_ranges)?;
+        }
         if let Some(h) = self.inner.land_handle {
-            if is_buffer_access(self.inner.scratch.borrow().exec_op_tag) {
-                forget_leftovers_on(self.inner.guards, h, phys_ranges)?;
-            }
             let land_surf =
                 h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(phys_ranges);
             if land_surf {
@@ -12541,7 +12571,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let not_owed_epoch = if need_ranges && !iw_has_unknown {
             let surf_gen = land_handle.map_or(0, |h| h.dirty_surface_generation());
             let ssbo_gen = if ssbo_active {
-                land_handle.and_then(|h| h.dirty_ssbo_mutation_gen_if_no_in_flight())
+                land_handle.and_then(|h| h.dirty_ssbo_dirty_pages_gen_if_no_in_flight())
             } else {
                 Some(0)
             };
@@ -12555,6 +12585,17 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             scratch_attempted = true;
             if let Some(ref mut s) = scratch {
                 if s.cbuf_not_owed_epoch != cur_epoch {
+                    let prev = s.cbuf_not_owed_epoch;
+                    CBUF_NO_RST.fetch_add(1, Ordering::Relaxed);
+                    if prev.0 != cur_epoch.0 {
+                        CBUF_NO_SURF.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if prev.1 != cur_epoch.1 {
+                        CBUF_NO_SSBO.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if prev.2 != cur_epoch.2 {
+                        CBUF_NO_IW.fetch_add(1, Ordering::Relaxed);
+                    }
                     s.cbuf_not_owed_epoch = cur_epoch;
                     if s.cbuf_not_owed_gen < u32::MAX {
                         s.cbuf_not_owed_gen = s.cbuf_not_owed_gen.wrapping_add(1);
@@ -12565,6 +12606,8 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 }
                 not_owed_gen = s.cbuf_not_owed_gen;
             }
+        } else if need_ranges {
+            CBUF_NO_NONE.fetch_add(1, Ordering::Relaxed);
         }
         let mut batch_ranges = [(0_u64, 0_u64); 32];
         let mut n_ranges = 0_usize;
@@ -12637,16 +12680,32 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             (true, false, false)
         } else if need_ranges && n_ranges > 0 {
             let batch_slice = &batch_ranges[..n_ranges];
+            let iw_hit = if iw_has_unknown {
+                true
+            } else if iw_need_check {
+                // Check whole 4 KiB pages against `image_writes` for the batch filter so pages
+                // cached in `cbuf_not_owed_pages` are guaranteed free of any report/image write
+                // across the entire 4 KiB page (matching `insert_report_with_kind`'s page-cover
+                // fast path); the rare `any_owed` per-item loop still checks exact byte ranges.
+                let mut page_ranges = [(0_u64, 0_u64); 32];
+                for (dst, &(r_pa, r_len)) in page_ranges.iter_mut().zip(batch_slice.iter()) {
+                    let p0 = r_pa & !0xFFF_u64;
+                    let p1_end = r_pa
+                        .saturating_add(r_len.saturating_sub(1))
+                        .saturating_add(0x1000)
+                        & !0xFFF_u64;
+                    *dst = (p0, p1_end.saturating_sub(p0));
+                }
+                self.image_writes
+                    .overlaps_after(&page_ranges[..n_ranges], consumed)
+            } else {
+                false
+            };
             (
-                if iw_has_unknown {
-                    true
-                } else {
-                    iw_need_check && self.image_writes.overlaps_after(batch_slice, consumed)
-                },
+                iw_hit,
                 surf_active && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(batch_slice)),
                 ssbo_active
-                    && land_handle
-                        .is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice)),
+                    && land_handle.is_some_and(|h| h.overlaps_dirty_ssbo_phys_ranges(batch_slice)),
             )
         } else {
             (false, false, false)
@@ -12895,7 +12954,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         if !handle.overlaps_dirty_leftovers(&phys_ranges) {
             return Ok(false);
         }
-        forget_leftovers_on(self.inner.guards, handle, &phys_ranges)
+        self.forget_leftovers_synced(&phys_ranges)
     }
 
     fn forget_leftovers_phys(
@@ -12919,7 +12978,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         if !handle.overlaps_dirty_leftovers(phys_ranges) {
             return Ok(Some(false));
         }
-        forget_leftovers_on(self.inner.guards, handle, phys_ranges).map(Some)
+        self.forget_leftovers_synced(phys_ranges).map(Some)
     }
 
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
@@ -28260,8 +28319,10 @@ fn finish_run_session_artifacts(
             || vk_perf.fast_stat_hits != 0
             || vk_perf.resolve_tic_calls != 0
         {
+            let ta = viberden_gpu_vk::global_tex_memo_abs_diag();
+            let dsm = viberden_gpu_vk::global_draw_ssbo_miss_diag();
             writer.write_config_line(&format!(
-                "[Stop] memo_diag: early_land={}/{} early_land_blk_ovl={} cbuf={}/{} geom={}/{} draw_ssbo={}/{} tex_memo=hit:{} abs:{} base:{} surf:{} ssbo:{} coh:{} slow_res:{} slow_coh:{} fast_res={}/{} fast_stat=hit:{} ep:{} ssbo:{} fp:{} dirty:{} resolve_tic={}",
+                "[Stop] memo_diag: early_land={}/{} early_land_blk_ovl={} cbuf={}/{} geom={}/{} draw_ssbo={}/{}(nw:{} val:{} lo:{} hot:{} src:{} ep:{}) not_owed=(rst:{} surf:{} ssbo:{} iw:{} none:{}) tex_memo=hit:{} abs:{}(s1:{} tw:{} reg:{} ssbo:{} oth:{} ev:{}/clr:{} ins:{}) base:{} surf:{} ssbo:{} coh:{} slow_res:{} slow_coh:{} fast_res={}/{} fast_stat=hit:{} ep:{} ssbo:{} fp:{} dirty:{} resolve_tic={}",
                 vk_perf.early_land_batches,
                 vk_perf.early_land_items,
                 summary.gpu_exec_diag.early_land_blocked_in_flight_overlay,
@@ -28271,8 +28332,27 @@ fn finish_run_session_artifacts(
                 vk_perf.geom_memo_misses,
                 vk_perf.draw_ssbo_memo_hits,
                 vk_perf.draw_ssbo_memo_misses,
+                dsm[0],
+                dsm[1],
+                dsm[2],
+                dsm[3],
+                dsm[4],
+                dsm[5],
+                CBUF_NO_RST.load(Ordering::Relaxed),
+                CBUF_NO_SURF.load(Ordering::Relaxed),
+                CBUF_NO_SSBO.load(Ordering::Relaxed),
+                CBUF_NO_IW.load(Ordering::Relaxed),
+                CBUF_NO_NONE.load(Ordering::Relaxed),
                 vk_perf.tex_memo_hits,
                 vk_perf.tex_memo_miss_absent,
+                ta[0],
+                ta[1],
+                ta[2],
+                ta[3],
+                ta[4],
+                ta[5],
+                ta[6],
+                ta[7],
                 vk_perf.tex_memo_miss_base,
                 vk_perf.tex_memo_miss_surfaces,
                 vk_perf.tex_memo_miss_ssbo,
@@ -28470,13 +28550,25 @@ fn finish_run_session_artifacts(
         let (h_o1, h_owed, h_stat, h_me, h_mw, h_fpv) = viberden_gpu_vk::global_heap_diag();
         if h_o1 > 0 || h_owed > 0 || h_stat > 0 || h_me > 0 || h_mw > 0 {
             let hns = viberden_gpu_vk::global_heap_ns_diag();
+            let hwhy = viberden_gpu_vk::global_heap_slow_why_diag();
             writer.write_config_line(&format!(
-                "[Stop] heap_diag: fast_o1={h_o1} fast_owed={h_owed} slow_static={h_stat} match_empty={h_me} match_work={h_mw} follow_page_val={h_fpv} ms=(st_ok:{:.1} tic:{:.1} tsc:{:.1} wat:{:.1} mat:{:.1})",
+                "[Stop] heap_diag: fast_o1={h_o1} fast_owed={h_owed} slow_static={h_stat} match_empty={h_me} match_work={h_mw} follow_page_val={h_fpv} ms=(st_ok:{:.1} tic:{:.1} tsc:{:.1} wat:{:.1} mat:{:.1}) why=(uw:{} wat:{} tic:{} tsc:{} map:{}) pw=(fok:{} pok:{} punw:{} pwr:{} fwr:{} umax:{})",
                 hns[0] as f64 / 1e6,
                 hns[1] as f64 / 1e6,
                 hns[2] as f64 / 1e6,
                 hns[3] as f64 / 1e6,
                 hns[4] as f64 / 1e6,
+                hwhy[0],
+                hwhy[1],
+                hwhy[2],
+                hwhy[3],
+                hwhy[4],
+                hwhy[5],
+                hwhy[6],
+                hwhy[7],
+                hwhy[8],
+                hwhy[9],
+                hwhy[10],
             ))?;
         }
         let (cp_tex, cp_loc, cp_prb, cp_col, cp_ret, cp_ovl, cp_n) =

@@ -1,6 +1,7 @@
 //! Resident storage buffers and their readback.
 
 use std::ops::BitOr;
+use std::sync::Arc;
 
 use ash::vk;
 use ash::vk::{
@@ -406,6 +407,8 @@ pub(crate) struct ResidentSsboBuffers {
     /// Highest global `overlay_patch_seq` whose `ResidentSsboUpdate::Patch` has been recorded into
     /// a command buffer (or dropped because the target buffer was already evicted).
     last_applied_overlay_patch_seq: u64,
+    /// Highest Puller `write_seq` seen by [`Self::ask_early_copies`].
+    pub(super) max_write_seq: u64,
     total_bytes: u64,
     seq: u64,
 }
@@ -1071,6 +1074,7 @@ impl ResidentSsboBuffers {
     pub(super) fn ask_early_copies(&mut self, copies: &[EarlyCopy]) {
         for copy in copies {
             let EarlyCopy { part, write_seq } = copy;
+            self.max_write_seq = self.max_write_seq.max(*write_seq);
             let Some(buf) = self.buffers.get_mut(&part.content_id) else {
                 continue;
             };
@@ -1748,6 +1752,61 @@ impl Maxwell3dVkSession {
             Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
         }
         Ok(())
+    }
+
+    /// Returns the live Vulkan device and timeline semaphore for off-worker fence waits.
+    #[must_use]
+    pub(crate) fn timeline_wait_handle(&self) -> Option<(Arc<ash::Device>, vk::Semaphore)> {
+        let ctx = self.context.as_ref()?;
+        let (h, dev) = dev_handles(ctx).ok()?;
+        Some((Arc::clone(dev), h.timeline_semaphore))
+    }
+
+    /// Highest Puller `write_seq` processed so far across resident SSBOs and `ZPass` reports.
+    #[must_use]
+    pub(crate) fn max_processed_write_seq(&self) -> u64 {
+        self.resident_ssbos
+            .max_write_seq
+            .max(self.zpass.ledger.max_report_write_seq)
+    }
+
+    /// Non-blocking counterpart of [`Self::finish_early_copies`]: ensures early copies for `parts`
+    /// are submitted and re-armed, returning `Ok(None)` when every required fence has already
+    /// retired on the GPU or `Ok(Some(fence))` so the caller can wait off-worker without stalling
+    /// Vulkan command recording.
+    pub(crate) fn prepare_early_copies_nonblocking(
+        &mut self,
+        parts: Vec<SsboPart>,
+    ) -> Res<Option<u64>> {
+        let (jobs, _) = self.resident_ssbos.collect_dirty_copy_jobs(Some(&parts));
+        if jobs.is_empty() {
+            return Ok(None);
+        }
+        if self.resident_ssbos.early_copies_of(&jobs).is_none() {
+            let asked: Vec<_> = parts
+                .into_iter()
+                .map(|part| EarlyCopy { part, write_seq: 0 })
+                .collect();
+            self.resident_ssbos.ask_early_copies(&asked);
+            let _ = self.acquire_batched_command_buffer()?;
+            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::SsboRb)?;
+        }
+        match self.resident_ssbos.early_copies_of(&jobs) {
+            Some(fence) => {
+                for &(cid, ..) in &jobs {
+                    if let Some(early) = self.resident_ssbos.eager_readbacks.get_mut(&cid) {
+                        early.refused = false;
+                    }
+                }
+                let completed = self.query_completed_timeline()?;
+                if completed >= fence {
+                    Ok(None)
+                } else {
+                    Ok(Some(fence))
+                }
+            }
+            None => Ok(None),
+        }
     }
 
     /// Makes early copies of `parts`, unless there are some, and waits until the GPU made them.

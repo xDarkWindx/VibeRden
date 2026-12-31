@@ -855,7 +855,7 @@ impl SplitDataStage {
         bus: Option<&dyn GpuMemoryBus>,
     ) {
         let meta = phys_mask_for_ranges(phys_ranges);
-        let _ = (self.data.cbuf_read_cache).invalidate_phys_ranges(phys_ranges, meta);
+        let _ = (self.data.cbuf_read_cache).invalidate_phys_ranges_with_sig(sig, phys_ranges, meta);
         let _ = (self.data.ssbo_content_cache).invalidate_phys_ranges_with_sig(
             sig,
             phys_ranges,
@@ -1054,6 +1054,7 @@ impl SplitDataStage {
         self.data.cbuf_read_cache.on_inline_cbuf_writes(writes);
         self.data.ssbo_content_cache.on_inline_cbuf_writes(writes);
         self.data.geom_buffer_cache.on_inline_cbuf_writes(writes);
+        let mut last_pg = u64::MAX;
         for &(pa, bytes) in writes {
             if bytes.is_empty() {
                 continue;
@@ -1061,8 +1062,11 @@ impl SplitDataStage {
             let first = pa >> 12;
             let last = pa.saturating_add(bytes.len() as u64).saturating_sub(1) >> 12;
             for pg in first..=last {
-                if !self.pending_inline_pages.contains(&pg) {
-                    self.pending_inline_pages.push(pg);
+                if pg != last_pg {
+                    last_pg = pg;
+                    if !self.pending_inline_pages.contains(&pg) {
+                        self.pending_inline_pages.push(pg);
+                    }
                 }
             }
         }
@@ -1990,6 +1994,7 @@ impl SplitDataStage {
                 self.data.ssbo_content_cache.try_bind_dirty_ssbo_as_vb(
                     gpu_va.get(),
                     byte_len,
+                    None,
                     Some(&self.data.dirty_surfaces),
                     bus,
                 )

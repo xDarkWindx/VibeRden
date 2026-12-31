@@ -14,6 +14,30 @@ static RT_MISS_PARTIAL_HIT: AtomicU64 = AtomicU64::new(0);
 static RT_MISS_CLEAN_MIRROR_UPD: AtomicU64 = AtomicU64::new(0);
 static RT_MISS_FUT_PROD_PAGES_MAX: AtomicU64 = AtomicU64::new(0);
 
+static TEX_ABS_STRIKE1: AtomicU64 = AtomicU64::new(0);
+static TEX_ABS_TEXEL_WIN: AtomicU64 = AtomicU64::new(0);
+static TEX_ABS_REGIONS: AtomicU64 = AtomicU64::new(0);
+static TEX_ABS_SSBO_OVL: AtomicU64 = AtomicU64::new(0);
+static TEX_ABS_OTHER: AtomicU64 = AtomicU64::new(0);
+static TEX_ABS_EVICTS: AtomicU64 = AtomicU64::new(0);
+static TEX_ABS_EVICT_CLEARS: AtomicU64 = AtomicU64::new(0);
+static TEX_ABS_INSERTED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `[strike1, texel_win, regions, ssbo_ovl, other, evicts, evict_clears, inserted]`.
+#[must_use]
+pub fn global_tex_memo_abs_diag() -> [u64; 8] {
+    [
+        TEX_ABS_STRIKE1.load(Ordering::Relaxed),
+        TEX_ABS_TEXEL_WIN.load(Ordering::Relaxed),
+        TEX_ABS_REGIONS.load(Ordering::Relaxed),
+        TEX_ABS_SSBO_OVL.load(Ordering::Relaxed),
+        TEX_ABS_OTHER.load(Ordering::Relaxed),
+        TEX_ABS_EVICTS.load(Ordering::Relaxed),
+        TEX_ABS_EVICT_CLEARS.load(Ordering::Relaxed),
+        TEX_ABS_INSERTED.load(Ordering::Relaxed),
+    ]
+}
+
 /// Returns `[rt, zeta, arm_empty, partial_ok, partial_fail, partial_hit, clean_mirror_upd,
 /// fut_prod_pages_max]`.
 #[must_use]
@@ -2148,7 +2172,7 @@ impl ImageStage {
                     true
                 } else {
                     let tag = mh.max(1);
-                    let idx = usize::try_from(mh & 16_383).unwrap_or(0);
+                    let idx = usize::try_from(mh & 65_535).unwrap_or(0);
                     if let Some(slot) = bank_seen.get_mut(idx) {
                         if *slot == tag {
                             true
@@ -2164,6 +2188,9 @@ impl ImageStage {
                 false
             };
             let capture_memo = !is_verify_mode && shader_key_opt.is_some() && admit_memo;
+            if !admit_memo && !is_verify_mode && shader_key_opt.is_some() {
+                TEX_ABS_STRIKE1.fetch_add(1, Ordering::Relaxed);
+            }
             let pre_stage_armed = bus.armed_invalidation_epoch();
             let pre_stage_writes = WritesSeen::now(bus);
             let stage_undo_reverts = bus.undo_reverts();
@@ -2646,21 +2673,42 @@ impl ImageStage {
                         && !has_guest_levels
                         && bus.undo_reverts() == stage_undo_reverts
                     {
-                        if bank_memo.len() >= 32_768 && !bank_memo.contains_key(&mh) {
+                        if bank_memo.len() >= 65_536 && !bank_memo.contains_key(&mh) {
+                            TEX_ABS_EVICTS.fetch_add(1, Ordering::Relaxed);
                             bank_memo.retain(|_, v| {
-                                cur_draw_seq.saturating_sub(v.last_used_draw) < 16_384
+                                cur_draw_seq.saturating_sub(v.last_used_draw) < 32_768
                             });
-                            if bank_memo.len() >= 24_576 {
+                            if bank_memo.len() >= 49_152 {
                                 bank_memo.retain(|_, v| {
-                                    cur_draw_seq.saturating_sub(v.last_used_draw) < 4_096
+                                    cur_draw_seq.saturating_sub(v.last_used_draw) < 8_192
                                 });
                             }
-                            if bank_memo.len() >= 28_672 {
+                            if bank_memo.len() >= 61_440 {
+                                TEX_ABS_EVICT_CLEARS.fetch_add(1, Ordering::Relaxed);
                                 bank_memo.clear();
                             }
                         }
                         bank_memo.insert(mh, memo_entry);
+                        TEX_ABS_INSERTED.fetch_add(1, Ordering::Relaxed);
+                    } else if capture_memo {
+                        TEX_ABS_OTHER.fetch_add(1, Ordering::Relaxed);
                     }
+                } else if capture_memo {
+                    if !all_regions_covered {
+                        TEX_ABS_REGIONS.fetch_add(1, Ordering::Relaxed);
+                    } else if has_dirty_ssbos {
+                        TEX_ABS_SSBO_OVL.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        TEX_ABS_OTHER.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            } else if capture_memo {
+                if !memo_textures_ok {
+                    TEX_ABS_TEXEL_WIN.fetch_add(1, Ordering::Relaxed);
+                } else if !all_regions_covered {
+                    TEX_ABS_REGIONS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    TEX_ABS_OTHER.fetch_add(1, Ordering::Relaxed);
                 }
             }
             normal_textures.extend(fetched_stage);

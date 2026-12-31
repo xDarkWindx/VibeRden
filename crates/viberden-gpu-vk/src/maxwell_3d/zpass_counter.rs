@@ -675,6 +675,8 @@ pub(crate) struct ZPassLedger {
     /// evaluation when a report page early-lands between `ImageStage` and `vk-worker`.
     last_landed_reports: FxHashMap<u64, (u64, Vec<(u16, u64)>)>,
     last_landed_order: VecDeque<u64>,
+    /// Highest Puller `write_seq` seen by [`Self::report`].
+    pub(super) max_report_write_seq: u64,
 }
 
 impl ZPassLedger {
@@ -694,6 +696,7 @@ impl ZPassLedger {
     }
 
     pub(crate) fn report(&mut self, value: Maxwell3dReportValue, target: ZPassReportTarget) {
+        self.max_report_write_seq = self.max_report_write_seq.max(target.write_seq);
         let recycled = &mut self.recycled_page_bytes;
         let page = self.pages.entry(target.page).or_insert_with(|| {
             recycled
@@ -1919,6 +1922,60 @@ impl Maxwell3dVkSession {
             self.zpass.clear_gpu_report_page(page);
         }
         Ok(out)
+    }
+
+    /// Non-blocking counterpart of [`Self::finish_zpass_reports`]: submits any unsubmitted reports
+    /// for `ids`, settles already-completed fences, and returns `Ok(Some(fence))` when the caller
+    /// should wait on `fence` off-worker before landing.
+    pub(crate) fn prepare_zpass_reports_nonblocking(
+        &mut self,
+        ids: Option<&[u64]>,
+    ) -> Res<Option<u64>> {
+        if !self.zpass.ledger.waits_for(ids) {
+            return Ok(None);
+        }
+        if self.zpass.ledger.records_report_of(ids) {
+            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::ZpassSync)?;
+            self.seal_zpass_without_batch();
+        }
+        let completed = self.query_completed_timeline()?;
+        if self
+            .min_pending_zpass_fence()
+            .is_some_and(|fence| fence <= completed)
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            self.zpass.settle(dev, completed)?;
+        }
+        if !self.zpass.ledger.waits_for(ids) {
+            return Ok(None);
+        }
+        let Some(&(first_fence, _)) = self.zpass.ledger.submitted.front() else {
+            return Err(E::RecorderStateViolation("zpass_report_never_submitted"));
+        };
+        let target_fence = self
+            .zpass
+            .ledger
+            .submitted
+            .iter()
+            .rev()
+            .find(|(_, events)| {
+                events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        CounterEvent::Report(_, t)
+                            if ids.is_none_or(|wanted| wanted.contains(&t.page))
+                    )
+                })
+            })
+            .map_or(first_fence, |&(f, _)| f);
+        if target_fence <= completed {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            self.zpass.settle(dev, completed)?;
+            return Ok(None);
+        }
+        Ok(Some(target_fence))
     }
 
     /// Waits for the draws that the reports of these pages count.

@@ -952,6 +952,7 @@ pub(crate) struct CbufReadCache {
     pub(super) local_arc_count: usize,
     pub(super) phys_index: super::image_writes::PhysChunkIndex<u32>,
     pub(super) inval_scratch: Vec<u32>,
+    pub(super) inval_sig_cache: [(u64, u64); 64],
     /// Physical 4 KiB pages that suffered RO-arm false-sharing invalidations `(strikes, last_inval_frame)`.
     /// Pages with `>= 2` strikes pause RO-arming for 180 frames (permanent at `>= 6` strikes),
     /// unblocking load-time static pages while keeping truly dynamic pages unarmed.
@@ -983,6 +984,7 @@ impl Default for CbufReadCache {
             local_arc_count: 0,
             phys_index: super::image_writes::PhysChunkIndex::new(),
             inval_scratch: Vec::new(),
+            inval_sig_cache: [(0, 0); 64],
             hot_cbuf_pages: FxHashMap::default(),
             ahead_counters: super::constants_ahead::LocalBackAheadCounters::default(),
             diag: CbufCacheDiag::default(),
@@ -1460,6 +1462,33 @@ impl CbufReadCache {
         }
     }
 
+    /// Cached wrapper over [`Self::invalidate_phys_ranges`] skipping repeated non-overlapping
+    /// physical-range invalidations (e.g. `ZPass` reports or compute writes) while no new cbuf
+    /// slot has been inserted into `phys_index`.
+    #[inline]
+    pub(super) fn invalidate_phys_ranges_with_sig(
+        &mut self,
+        sig: u64,
+        sorted_pa_len: &[(u64, u64)],
+        mask: (u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS]),
+    ) -> bool {
+        let cur_gen = self.phys_index.insert_gen();
+        let slot_idx = if sig != 0 {
+            let idx = usize::try_from(sig.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58).unwrap_or(0);
+            if self.inval_sig_cache[idx] == (sig, cur_gen) {
+                return false;
+            }
+            Some(idx)
+        } else {
+            None
+        };
+        let touched = self.invalidate_phys_ranges(sorted_pa_len, mask);
+        if let Some(idx) = slot_idx {
+            self.inval_sig_cache[idx] = (sig, self.phys_index.insert_gen());
+        }
+        touched
+    }
+
     /// Evicts any alive slab entry whose physical backing overlaps `sorted_pa_len`
     /// (`docs/architecture.md` §5.4 Rule 2).
     pub(super) fn invalidate_phys_ranges(
@@ -1477,9 +1506,13 @@ impl CbufReadCache {
             self.inval_scratch = candidates;
             return false;
         }
-        candidates.sort_unstable();
-        candidates.dedup();
-        let mut to_evict = Vec::new();
+        if candidates.len() > 1 {
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+        let mut evict_stack = [0usize; 16];
+        let mut evict_stack_len = 0usize;
+        let mut evict_overflow: Vec<usize> = Vec::new();
         for &slot_u32 in &candidates {
             let idx = slot_u32 as usize;
             let Some(entry) = self.slab.get(idx) else {
@@ -1525,16 +1558,33 @@ impl CbufReadCache {
                 CbufPhysMapping::ZeroUnmapped => false,
             };
             if hit {
-                to_evict.push(idx);
+                if evict_overflow.is_empty()
+                    && let Some(slot) = evict_stack.get_mut(evict_stack_len)
+                {
+                    *slot = idx;
+                    evict_stack_len = evict_stack_len.saturating_add(1);
+                } else {
+                    if evict_overflow.is_empty() {
+                        evict_overflow
+                            .extend_from_slice(evict_stack.get(..evict_stack_len).unwrap_or(&[]));
+                    }
+                    evict_overflow.push(idx);
+                }
             }
         }
         candidates.clear();
         self.inval_scratch = candidates;
-        if to_evict.is_empty() {
+        if evict_stack_len == 0 && evict_overflow.is_empty() {
             return false;
         }
-        for idx in to_evict {
-            self.evict_slot(idx);
+        if evict_overflow.is_empty() {
+            for &idx in evict_stack.get(..evict_stack_len).unwrap_or(&[]) {
+                self.evict_slot(idx);
+            }
+        } else {
+            for idx in evict_overflow {
+                self.evict_slot(idx);
+            }
         }
         true
     }

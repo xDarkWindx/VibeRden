@@ -131,6 +131,17 @@ pub(super) struct GeomEpochSnapshot {
 
 impl GeomEpochSnapshot {
     #[inline]
+    pub(super) const fn vb_epoch_hints(self) -> super::ssbo_cache::VbEpochHints {
+        super::ssbo_cache::VbEpochHints {
+            gmmu_raw: self.gmmu,
+            host_raw: self.host,
+            armed: self.armed,
+            global: self.global,
+            non_inline: self.non_inline,
+        }
+    }
+
+    #[inline]
     pub(super) fn capture(bus: &dyn GpuMemoryBus, dirty_ssbos: &DirtySsboIndex) -> Self {
         let ep = bus.bus_epoch_snapshot(true);
         let has_dirty_ssbos = dirty_ssbos.count.load(Ordering::Acquire) != 0;
@@ -2630,6 +2641,7 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
                         .try_bind_dirty_ssbo_as_vb_unbounded(
                             stream_va,
                             min_vb_len,
+                            Some(epochs.vb_epoch_hints()),
                             dirty_surfaces,
                             bus,
                         )
@@ -2669,12 +2681,30 @@ pub(super) fn fetch_draw_vertex_buffers_cached_into(
             continue;
         }
         if allow_resident {
-            let may_overlap_dirty = has_dirty_ssbos
-                && epochs.may_overlap_dirty_ssbo(stream_va, len)
-                && geom_cache.dirty_ssbos.overlaps_va(stream_va, len);
+            let may_overlap_window = has_dirty_ssbos && epochs.may_overlap_dirty_ssbo(stream_va, len);
+            let vb_hints = Some(epochs.vb_epoch_hints());
+            if may_overlap_window
+                && let Some((cid, rel_off)) = ssbo_cache.try_bind_dirty_ssbo_as_vb_fast_memo(
+                    stream_va,
+                    len,
+                    vb_hints,
+                    dirty_surfaces,
+                    bus,
+                )
+            {
+                resident_vbs.push((stream_layout.binding, cid, rel_off, len));
+                continue;
+            }
+            let may_overlap_dirty =
+                may_overlap_window && geom_cache.dirty_ssbos.overlaps_va(stream_va, len);
             if may_overlap_dirty
-                && let Some((cid, rel_off)) =
-                    ssbo_cache.try_bind_dirty_ssbo_as_vb(stream_va, len, dirty_surfaces, bus)
+                && let Some((cid, rel_off)) = ssbo_cache.try_bind_dirty_ssbo_as_vb_uncached(
+                    stream_va,
+                    len,
+                    vb_hints,
+                    dirty_surfaces,
+                    bus,
+                )
             {
                 resident_vbs.push((stream_layout.binding, cid, rel_off, len));
                 continue;
@@ -3008,7 +3038,13 @@ pub(super) fn resolve_worker_draw_kind_cached(
                 if has_dirty_ssbos
                     && epochs.may_overlap_dirty_ssbo(ib_va, elem_bytes)
                     && let Some((cid, rel_off, avail)) = ssbo_cache
-                        .try_bind_dirty_ssbo_as_vb_unbounded(ib_va, elem_bytes, dirty_surfaces, bus)
+                        .try_bind_dirty_ssbo_as_vb_unbounded(
+                            ib_va,
+                            elem_bytes,
+                            Some(epochs.vb_epoch_hints()),
+                            dirty_surfaces,
+                            bus,
+                        )
                     && rel_off.is_multiple_of(elem_bytes)
                 {
                     return Ok((
@@ -3118,8 +3154,13 @@ pub(super) fn resolve_worker_draw_kind_cached(
                 ));
             }
             if may_overlap_dirty_ib
-                && let Some((cid, rel_off)) =
-                    ssbo_cache.try_bind_dirty_ssbo_as_vb(ib_va, full_len, dirty_surfaces, bus)
+                && let Some((cid, rel_off)) = ssbo_cache.try_bind_dirty_ssbo_as_vb(
+                    ib_va,
+                    full_len,
+                    Some(epochs.vb_epoch_hints()),
+                    dirty_surfaces,
+                    bus,
+                )
                 && rel_off.is_multiple_of(elem_bytes)
             {
                 return Ok((
@@ -3265,6 +3306,7 @@ pub(super) fn resolve_worker_draw_kind_cached(
                 && let Some((cid, rel_off)) = ssbo_cache.try_bind_dirty_ssbo_as_vb(
                     slice_va,
                     slice_bytes,
+                    Some(epochs.vb_epoch_hints()),
                     dirty_surfaces,
                     bus,
                 )

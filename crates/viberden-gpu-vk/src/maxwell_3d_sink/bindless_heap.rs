@@ -16,6 +16,35 @@ static HEAP_NS_SLOW_TIC: AtomicU64 = AtomicU64::new(0);
 static HEAP_NS_SLOW_TSC: AtomicU64 = AtomicU64::new(0);
 static HEAP_NS_SLOW_WAT: AtomicU64 = AtomicU64::new(0);
 static HEAP_NS_MATCH: AtomicU64 = AtomicU64::new(0);
+static HEAP_WHY_UW: AtomicU64 = AtomicU64::new(0);
+static HEAP_WHY_WAT: AtomicU64 = AtomicU64::new(0);
+static HEAP_WHY_TIC: AtomicU64 = AtomicU64::new(0);
+static HEAP_WHY_TSC: AtomicU64 = AtomicU64::new(0);
+static HEAP_WHY_MAP: AtomicU64 = AtomicU64::new(0);
+static HEAP_PW_FULL_OK: AtomicU64 = AtomicU64::new(0);
+static HEAP_PW_PART_OK: AtomicU64 = AtomicU64::new(0);
+static HEAP_PW_PART_UNW: AtomicU64 = AtomicU64::new(0);
+static HEAP_PW_PART_WR: AtomicU64 = AtomicU64::new(0);
+static HEAP_PW_FULL_WR: AtomicU64 = AtomicU64::new(0);
+static HEAP_PW_UNARMED_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `[uw, wat, tic, tsc, map, full_ok, part_ok, part_unw, part_wr, full_wr, unarmed_max]`.
+#[must_use]
+pub fn global_heap_slow_why_diag() -> [u64; 11] {
+    [
+        HEAP_WHY_UW.load(Ordering::Relaxed),
+        HEAP_WHY_WAT.load(Ordering::Relaxed),
+        HEAP_WHY_TIC.load(Ordering::Relaxed),
+        HEAP_WHY_TSC.load(Ordering::Relaxed),
+        HEAP_WHY_MAP.load(Ordering::Relaxed),
+        HEAP_PW_FULL_OK.load(Ordering::Relaxed),
+        HEAP_PW_PART_OK.load(Ordering::Relaxed),
+        HEAP_PW_PART_UNW.load(Ordering::Relaxed),
+        HEAP_PW_PART_WR.load(Ordering::Relaxed),
+        HEAP_PW_FULL_WR.load(Ordering::Relaxed),
+        HEAP_PW_UNARMED_MAX.load(Ordering::Relaxed),
+    ]
+}
 
 /// Returns nanosecond breakdown `(static_ok_ns, slow_tic_ns, slow_tsc_ns, slow_wat_ns, match_ns)`.
 #[must_use]
@@ -521,10 +550,16 @@ impl PoolWatch {
         let stamps = match bus.arm_ro_gpu_range(pool.address, len) {
             Ok(Some(stamps)) if !stamps.is_empty() => stamps,
             _ => {
-                let Some(base_pa) = phys else {
-                    return WatchBegun::Unwatchable;
-                };
                 if held.len() <= 4096 {
+                    return WatchBegun::Unwatchable;
+                }
+                let mut phys_spans_buf: Vec<(u64, u64)> = Vec::new();
+                if phys.is_none()
+                    && (bus
+                        .resolve_gpu_physical_ranges(pool.address, len, &mut phys_spans_buf)
+                        .is_err()
+                        || phys_spans_buf.is_empty())
+                {
                     return WatchBegun::Unwatchable;
                 }
                 let base_va = pool.address.get();
@@ -536,25 +571,62 @@ impl PoolWatch {
                     && partial.future_producer_stamps.is_empty()
                     && partial.valid_until_op_seq.is_none()
                 {
-                    let base_end = base_pa.saturating_add(held.len() as u64);
                     let mut all_mapped = true;
-                    for pg in &partial.unarmed_volatile {
-                        let pg_start = pg.get().wrapping_shl(12);
-                        let pg_end = pg_start.saturating_add(0x1000);
-                        let slice_start = pg_start.max(base_pa);
-                        let slice_end = pg_end.min(base_end);
-                        if slice_start >= slice_end {
-                            all_mapped = false;
-                            break;
+                    if let Some(base_pa) = phys {
+                        let base_end = base_pa.saturating_add(held.len() as u64);
+                        for pg in &partial.unarmed_volatile {
+                            let pg_start = pg.get().wrapping_shl(12);
+                            let pg_end = pg_start.saturating_add(0x1000);
+                            let slice_start = pg_start.max(base_pa);
+                            let slice_end = pg_end.min(base_end);
+                            if slice_start >= slice_end {
+                                all_mapped = false;
+                                break;
+                            }
+                            if let (Ok(off), Ok(slen)) = (
+                                usize::try_from(slice_start.saturating_sub(base_pa)),
+                                usize::try_from(slice_end.saturating_sub(slice_start)),
+                            ) {
+                                unarmed_pages.push((off, slice_start, slen));
+                            } else {
+                                all_mapped = false;
+                                break;
+                            }
                         }
-                        if let (Ok(off), Ok(slen)) = (
-                            usize::try_from(slice_start.saturating_sub(base_pa)),
-                            usize::try_from(slice_end.saturating_sub(slice_start)),
-                        ) {
-                            unarmed_pages.push((off, slice_start, slen));
-                        } else {
-                            all_mapped = false;
-                            break;
+                    } else {
+                        for pg in &partial.unarmed_volatile {
+                            let pg_start = pg.get().wrapping_shl(12);
+                            let pg_end = pg_start.saturating_add(0x1000);
+                            let mut cur_off = 0_usize;
+                            let mut found_any = false;
+                            for &(span_pa, span_len) in &phys_spans_buf {
+                                let span_end = span_pa.saturating_add(span_len);
+                                let lo = pg_start.max(span_pa);
+                                let hi = pg_end.min(span_end);
+                                if lo < hi {
+                                    let Some(delta) = usize::try_from(lo.saturating_sub(span_pa)).ok()
+                                    else {
+                                        all_mapped = false;
+                                        break;
+                                    };
+                                    let Some(slen) = usize::try_from(hi.saturating_sub(lo)).ok()
+                                    else {
+                                        all_mapped = false;
+                                        break;
+                                    };
+                                    unarmed_pages.push((cur_off.saturating_add(delta), lo, slen));
+                                    found_any = true;
+                                }
+                                let Ok(sl) = usize::try_from(span_len) else {
+                                    all_mapped = false;
+                                    break;
+                                };
+                                cur_off = cur_off.saturating_add(sl);
+                            }
+                            if !all_mapped || !found_any {
+                                all_mapped = false;
+                                break;
+                            }
                         }
                     }
                     if all_mapped {
@@ -565,24 +637,52 @@ impl PoolWatch {
                     }
                 }
                 if !got_partial {
-                    let mut off = 0_usize;
-                    while off < held.len() {
-                        let va = base_va.saturating_add(off as u64);
-                        let to_page_end =
-                            0x1000_usize.saturating_sub(usize::try_from(va & 0xFFF).unwrap_or(0));
-                        let slice_len = to_page_end.min(held.len().saturating_sub(off));
-                        let page_va = GpuVAddr::new(va);
-                        let page_pa = base_pa.saturating_add(off as u64);
-                        match bus.arm_ro_gpu_range(page_va, ByteLen::new(slice_len as u64)) {
-                            Ok(Some(pg_stamps)) if !pg_stamps.is_empty() => {
-                                partial_stamps.extend(pg_stamps);
+                    if let Some(base_pa) = phys {
+                        let mut off = 0_usize;
+                        while off < held.len() {
+                            let va = base_va.saturating_add(off as u64);
+                            let to_page_end = 0x1000_usize
+                                .saturating_sub(usize::try_from(va & 0xFFF).unwrap_or(0));
+                            let slice_len = to_page_end.min(held.len().saturating_sub(off));
+                            let page_va = GpuVAddr::new(va);
+                            let page_pa = base_pa.saturating_add(off as u64);
+                            match bus.arm_ro_gpu_range(page_va, ByteLen::new(slice_len as u64)) {
+                                Ok(Some(pg_stamps)) if !pg_stamps.is_empty() => {
+                                    partial_stamps.extend(pg_stamps);
+                                }
+                                _ => unarmed_pages.push((off, page_pa, slice_len)),
                             }
-                            _ => unarmed_pages.push((off, page_pa, slice_len)),
+                            off = off.saturating_add(slice_len.max(1));
                         }
-                        off = off.saturating_add(slice_len.max(1));
+                    } else {
+                        let mut cur_off = 0_usize;
+                        for &(span_pa, span_len) in &phys_spans_buf {
+                            let mut sub = 0_u64;
+                            while sub < span_len && cur_off < held.len() {
+                                let va = base_va.saturating_add(cur_off as u64);
+                                let to_page_end = 0x1000_u64.saturating_sub(va & 0xFFF);
+                                let step_u64 = to_page_end
+                                    .min(span_len.saturating_sub(sub))
+                                    .min(held.len().saturating_sub(cur_off) as u64);
+                                let Ok(step) = usize::try_from(step_u64) else {
+                                    break;
+                                };
+                                let page_va = GpuVAddr::new(va);
+                                let page_pa = span_pa.saturating_add(sub);
+                                match bus.arm_ro_gpu_range(page_va, ByteLen::new(step_u64)) {
+                                    Ok(Some(pg_stamps)) if !pg_stamps.is_empty() => {
+                                        partial_stamps.extend(pg_stamps);
+                                    }
+                                    _ => unarmed_pages.push((cur_off, page_pa, step)),
+                                }
+                                sub = sub.saturating_add(step_u64.max(1));
+                                cur_off = cur_off.saturating_add(step.max(1));
+                            }
+                        }
                     }
                 }
                 if partial_stamps.is_empty() {
+                    HEAP_PW_PART_UNW.fetch_add(1, Ordering::Relaxed);
                     return WatchBegun::Unwatchable;
                 }
                 let regions =
@@ -592,9 +692,34 @@ impl PoolWatch {
                     unarmed_pages.iter().map(|&(_, pa, len)| (pa, len as u64)),
                 )
                 .read_since(writes_seen, bus);
-                if bus.bytes_equal_physical(base_pa, held) != Some(true) {
+                let bytes_match = if let Some(base_pa) = phys {
+                    bus.bytes_equal_physical(base_pa, held) == Some(true)
+                } else {
+                    let mut off = 0_usize;
+                    let mut ok = true;
+                    for &(span_pa, span_len) in &phys_spans_buf {
+                        let Some(sl) = usize::try_from(span_len).ok() else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(slice) = held.get(off..off.saturating_add(sl)) else {
+                            ok = false;
+                            break;
+                        };
+                        if bus.bytes_equal_physical(span_pa, slice) != Some(true) {
+                            ok = false;
+                            break;
+                        }
+                        off = off.saturating_add(sl);
+                    }
+                    ok && off == held.len()
+                };
+                if !bytes_match {
+                    HEAP_PW_PART_WR.fetch_add(1, Ordering::Relaxed);
                     return WatchBegun::Written;
                 }
+                HEAP_PW_PART_OK.fetch_add(1, Ordering::Relaxed);
+                HEAP_PW_UNARMED_MAX.fetch_max(unarmed_pages.len() as u64, Ordering::Relaxed);
                 return WatchBegun::Watched(Self {
                     stamps: Arc::from(partial_stamps),
                     unarmed_pages,
@@ -613,8 +738,10 @@ impl PoolWatch {
                     .is_ok_and(|len| scratch.get(..len) == Some(held))
             });
         if !is_same {
+            HEAP_PW_FULL_WR.fetch_add(1, Ordering::Relaxed);
             return WatchBegun::Written;
         }
+        HEAP_PW_FULL_OK.fetch_add(1, Ordering::Relaxed);
         WatchBegun::Watched(Self {
             stamps: Arc::from(stamps),
             unarmed_pages: Vec::new(),
@@ -2208,6 +2335,22 @@ impl CachedBindlessHeapState {
                 self.inline_page_seq = cur_inline_seq;
                 true
             } else {
+                if mapping_changed {
+                    HEAP_WHY_MAP.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    if !unarmed_watches_ok {
+                        HEAP_WHY_UW.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !watched_ok {
+                        HEAP_WHY_WAT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !tic_ok {
+                        HEAP_WHY_TIC.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !tsc_ok {
+                        HEAP_WHY_TSC.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 false
             }
         };

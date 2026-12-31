@@ -1175,7 +1175,7 @@ impl SharedImageWrites {
         pa: u64,
         len: u64,
         images_seq: u64,
-    ) {
+    ) -> bool {
         let end = pa.saturating_add(len);
         let page_start = |a: u64| a & !0xFFF_u64;
         let page_end = |e: u64| e.checked_add(0xFFF).map_or(u64::MAX, |v| v & !0xFFF_u64);
@@ -1193,7 +1193,7 @@ impl SharedImageWrites {
             {
                 only.op_seq = op_seq;
                 last_atomic.store(op_seq, Ordering::Release);
-                return;
+                return true;
             }
             runs.clear();
             runs.push(ReportRun {
@@ -1240,7 +1240,7 @@ impl SharedImageWrites {
                 bbox_seq.store(s.wrapping_add(2), Ordering::Release);
             }
             last_atomic.store(op_seq, Ordering::Release);
-            return;
+            return true;
         }
         // O(1) L0 hit: check the last touched run first (catches monotonic/repeated ring writes).
         if let Some(last) = runs.get_mut(meta.last_hit)
@@ -1250,7 +1250,7 @@ impl SharedImageWrites {
         {
             last.op_seq = op_seq;
             last_atomic.store(op_seq, Ordering::Release);
-            return;
+            return false;
         }
         // Maintain `runs` sorted by `start` and disjoint (`prev.end + REPORT_GAP < cur.start`) so
         // scattered/round-robin report buffers resolve in O(log N) instead of O(N) linear scans.
@@ -1272,7 +1272,7 @@ impl SharedImageWrites {
             run.op_seq = op_seq;
             meta.last_hit = idx;
             last_atomic.store(op_seq, Ordering::Release);
-            return;
+            return false;
         }
         let mut merged_start = pa;
         let mut merged_end = end;
@@ -1310,7 +1310,7 @@ impl SharedImageWrites {
         meta.last_hit = idx;
         if cover_pg_ok && !any_stale_dropped {
             last_atomic.store(op_seq, Ordering::Release);
-            return;
+            return false;
         }
         let (new_min, new_max, new_bloom, new_exact_count, new_exact) = if runs.len() >= *prune_at {
             let before_len = runs.len();
@@ -1408,6 +1408,7 @@ impl SharedImageWrites {
             bbox_seq.store(s.wrapping_add(2), Ordering::Release);
         }
         last_atomic.store(op_seq, Ordering::Release);
+        true
     }
 
     #[inline]
@@ -1522,9 +1523,8 @@ impl SharedImageWrites {
             .report_runs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.write_gen.fetch_add(1, Ordering::Release);
         let inner = &mut *guard;
-        Self::push_report_run_unlocked(
+        let all_changed = Self::push_report_run_unlocked(
             &mut inner.all,
             &mut inner.all_prune_at,
             &mut inner.all_meta,
@@ -1540,7 +1540,7 @@ impl SharedImageWrites {
             len,
             images_seq,
         );
-        if !is_known_value {
+        let unk_changed = if !is_known_value {
             Self::push_report_run_unlocked(
                 &mut inner.unknown,
                 &mut inner.unknown_prune_at,
@@ -1556,7 +1556,12 @@ impl SharedImageWrites {
                 pa,
                 len,
                 images_seq,
-            );
+            )
+        } else {
+            false
+        };
+        if all_changed || unk_changed {
+            self.write_gen.fetch_add(1, Ordering::Release);
         }
     }
 

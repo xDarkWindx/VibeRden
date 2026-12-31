@@ -343,6 +343,26 @@ impl ImageStage {
         })
     }
 
+    /// Coalesces a deferred `ZPass` report into the trailing `ZPassReportBatch` inside
+    /// `PendingAsyncMsgs`, avoiding millions of per-report `Box::new` allocations.
+    pub(super) fn send_async_zpass_report(
+        &mut self,
+        value: viberden_gpu_core::Maxwell3dReportValue,
+        target: crate::maxwell_3d::ZPassReportTarget,
+    ) -> Result<(), GpuExecError> {
+        if self.worker.is_none() {
+            let _ = self.ensure_worker()?;
+        }
+        let Some(ref w) = self.worker else {
+            return Err(GpuExecError::InvalidSurface("vk_worker_unavailable"));
+        };
+        self.pending_async
+            .push_zpass_report(value, target, &w.tx)
+            .inspect_err(|_| {
+                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            })
+    }
+
     /// Flushes Data-phase SSBO/geometry updates and early-copy plans in stream order when
     /// `ImageStage` rejects a command before submitting its draw or compute message (Rule 7).
     pub(super) fn flush_buffer_updates(
@@ -610,6 +630,7 @@ impl ImageStage {
             let worker_cbuf_arc_pool = Arc::clone(&self.cbuf_arc_pool);
             let worker_preamble_arc_pool = Arc::clone(&self.preamble_arc_pool);
             let worker_pending_async = Arc::clone(&self.pending_async);
+            let worker_urgent_early_land = Arc::clone(&self.cached_land_handle.urgent_early_land);
             let worker_init_hook = self.worker_thread_init.clone();
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
@@ -676,6 +697,7 @@ impl ImageStage {
                         preamble_arc_pool: worker_preamble_arc_pool,
                         local_recycled_preambles: Vec::with_capacity(16),
                         pending_async: worker_pending_async,
+                        urgent_early_land: worker_urgent_early_land,
                         eager_land_armed: false,
                         last_vram_sample: None,
                         last_early_land_poll: None,

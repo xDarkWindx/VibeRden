@@ -505,6 +505,104 @@ pub(super) struct PrecomputedDrawCbuf {
     pub(super) declared: u32,
 }
 
+/// Direct read-only SSBO pointer source inside a constant buffer or native root table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrecomputedRoSsboSource {
+    CbufWord {
+        slot: u32,
+        hint_idx: u8,
+        byte_offset: u16,
+    },
+    RootWord {
+        bank: u32,
+        word_idx: u8,
+    },
+}
+
+/// Precomputed read-only SSBO binding descriptor for a draw preamble whose SSBO bindings are all
+/// direct read-only descriptors (allowing `DataStage::try_fetch_draw_ro_ssbos_by_windows` to
+/// resolve dynamic per-draw offsets inside cached windows without re-running `fetch_stage_ssbos`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PrecomputedRoSsboBinding {
+    pub(super) stage: ShaderStage,
+    pub(super) binding: u32,
+    pub(super) min_byte_range: u32,
+    pub(super) size_follows: bool,
+    pub(super) is_array: bool,
+    pub(super) source: PrecomputedRoSsboSource,
+}
+
+pub(super) fn build_precomputed_ro_ssbo_plan(
+    vs_tr: &TranslateResult,
+    fs_tr: &TranslateResult,
+    cbuf_plan: &[PrecomputedDrawCbuf],
+    out: &mut Vec<PrecomputedRoSsboBinding>,
+) {
+    out.clear();
+    let total = vs_tr
+        .resources
+        .ssbos
+        .len()
+        .saturating_add(fs_tr.resources.ssbos.len());
+    if total == 0 || total > 16 {
+        return;
+    }
+    for (stage, ssbos) in [
+        (vs_tr.stage, &vs_tr.resources.ssbos),
+        (ShaderStage::Fragment, &fs_tr.resources.ssbos),
+    ] {
+        for ssbo in ssbos {
+            if ssbo.writable
+                || viberden_shader::PointerTable::unpack(ssbo.cbuf_byte_offset).is_some()
+                || viberden_shader::split_table_entry(ssbo.cbuf_byte_offset)
+                    .1
+                    .is_some()
+            {
+                out.clear();
+                return;
+            }
+            let source = if viberden_gpu_core::maxwell::NativeRootTables::is_bank(ssbo.cbuf_binding)
+            {
+                if (ssbo.cbuf_byte_offset & 3) != 0 {
+                    out.clear();
+                    return;
+                }
+                let Ok(word_idx) = u8::try_from(ssbo.cbuf_byte_offset >> 2) else {
+                    out.clear();
+                    return;
+                };
+                PrecomputedRoSsboSource::RootWord {
+                    bank: ssbo.cbuf_binding,
+                    word_idx,
+                }
+            } else {
+                let Ok(byte_offset) = u16::try_from(ssbo.cbuf_byte_offset) else {
+                    out.clear();
+                    return;
+                };
+                let hint_idx = cbuf_plan
+                    .iter()
+                    .position(|c| c.stage == stage && u32::from(c.slot) == ssbo.cbuf_binding)
+                    .and_then(|i| u8::try_from(i).ok())
+                    .unwrap_or(u8::MAX);
+                PrecomputedRoSsboSource::CbufWord {
+                    slot: ssbo.cbuf_binding,
+                    hint_idx,
+                    byte_offset,
+                }
+            };
+            out.push(PrecomputedRoSsboBinding {
+                stage,
+                binding: ssbo.binding,
+                min_byte_range: ssbo.min_byte_range,
+                size_follows: ssbo.size_follows,
+                is_array: ssbo.array.is_some(),
+                source,
+            });
+        }
+    }
+}
+
 pub(super) fn build_precomputed_draw_cbuf_plan(
     vs_tr: &TranslateResult,
     fs_tr: &TranslateResult,
@@ -608,6 +706,7 @@ pub(super) struct CachedDrawPreamblePayload {
     pub(super) blend_states: Vec<BlendState>,
     pub(super) cbuf_plan: Vec<PrecomputedDrawCbuf>,
     pub(super) cbuf_plan_ahead_len: usize,
+    pub(super) ro_ssbo_plan: Vec<PrecomputedRoSsboBinding>,
 }
 
 pub(super) fn compute_stream_attr_ends(
@@ -1044,6 +1143,101 @@ pub(super) struct LandSsbosEarlyMsg {
     pub(super) reply: SyncSender<()>,
 }
 
+/// Reply from [`UrgentEarlyLandQueue`]: either the requested early copies have already been landed
+/// to `HostMemory` (`Done`), or the GPU fence is still in flight and the caller should call
+/// `vkWaitSemaphores` on its own thread so `vk-worker` keeps recording draws without stalling.
+pub(super) enum UrgentLandReply {
+    Done,
+    WaitFence {
+        dev: Arc<ash::Device>,
+        semaphore: vk::Semaphore,
+        fence: u64,
+    },
+}
+
+struct UrgentEarlyLandReq {
+    id: u64,
+    parts: Vec<SsboPart>,
+    min_write_seq: u64,
+    reply: SyncSender<UrgentLandReply>,
+}
+
+/// Priority out-of-band queue allowing faulting guest CPU threads in `wait_for_dirty_ssbos` to
+/// land ready or in-flight early copies without queuing behind hundreds of newer draws in
+/// `vk-worker`'s FIFO channel or blocking `vk-worker` inside `vkWaitSemaphores`.
+pub(super) struct UrgentEarlyLandQueue {
+    pub(super) pending: std::sync::atomic::AtomicU32,
+    next_id: AtomicU64,
+    requests: Mutex<VecDeque<UrgentEarlyLandReq>>,
+    /// Guarded by read-lock during off-worker `vkWaitSemaphores` and write-locked to `false`
+    /// before `Maxwell3dVkSession::finish()` destroys `timeline_semaphore`.
+    pub(super) session_alive: std::sync::RwLock<bool>,
+}
+
+impl Default for UrgentEarlyLandQueue {
+    fn default() -> Self {
+        Self {
+            pending: std::sync::atomic::AtomicU32::new(0),
+            next_id: AtomicU64::new(1),
+            requests: Mutex::new(VecDeque::new()),
+            session_alive: std::sync::RwLock::new(false),
+        }
+    }
+}
+
+impl UrgentEarlyLandQueue {
+    pub(super) fn push(
+        &self,
+        parts: Vec<SsboPart>,
+        min_write_seq: u64,
+        reply: SyncSender<UrgentLandReply>,
+    ) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.push_back(UrgentEarlyLandReq {
+            id,
+            parts,
+            min_write_seq,
+            reply,
+        });
+        self.pending
+            .store(u32::try_from(guard.len()).unwrap_or(u32::MAX), Ordering::Release);
+        id
+    }
+
+    fn take_ready(&self, cur_write_seq: u64, force_req_id: Option<u64>) -> Vec<UrgentEarlyLandReq> {
+        let mut guard = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_empty() {
+            self.pending.store(0, Ordering::Release);
+            return Vec::new();
+        }
+        let mut ready = Vec::new();
+        let mut idx = 0_usize;
+        while idx < guard.len() {
+            let is_ready = guard.get(idx).is_some_and(|req| {
+                req.min_write_seq <= cur_write_seq
+                    || force_req_id.is_some_and(|fid| req.id == fid)
+            });
+            if is_ready && let Some(req) = guard.remove(idx) {
+                ready.push(req);
+            } else {
+                idx = idx.saturating_add(1);
+            }
+        }
+        self.pending
+            .store(u32::try_from(guard.len()).unwrap_or(u32::MAX), Ordering::Release);
+        ready
+    }
+
+    fn drain_all_done(&self) {
+        let mut guard = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(req) = guard.pop_front() {
+            let _ = req.reply.send(UrgentLandReply::Done);
+        }
+        self.pending.store(0, Ordering::Release);
+    }
+}
+
 pub(super) struct MarkSurfaceCleanMsg {
     pub(super) image_id: u64,
     pub(super) expected_producer_gen: u64,
@@ -1154,6 +1348,8 @@ pub(super) enum WorkerMsg {
     /// SL-5: download raw 3-word payloads for `slots` to host memory.
     ReadListSlots(Box<ReadListSlotsMsg>),
     ZPass(ZPassMsg),
+    /// Coalesced batch of deferred `ZPass` reports (avoids per-report `Box::new` allocations).
+    ZPassReportBatch(Vec<(Maxwell3dReportValue, ZPassReportTarget)>),
     FlushPendingBatch {
         reply: SyncSender<Result<(), VkBackendError>>,
     },
@@ -1165,6 +1361,9 @@ pub(super) enum WorkerMsg {
     /// Lands these parts as soon as the GPU wrote them, unless somebody writes to them again. Replies
     /// after that.
     LandSsbosEarly(Box<LandSsbosEarlyMsg>),
+    /// Wakes `vk-worker` (and serves as a FIFO ordering barrier) for a request queued in
+    /// [`UrgentEarlyLandQueue`].
+    WakeUrgentEarlyLand(u64),
     CheckProducerGen {
         image_id: u64,
         reply: SyncSender<Option<u64>>,
@@ -1232,11 +1431,13 @@ impl WorkerMsg {
             Self::CopyResidentSsbo { .. } => "CopyResidentSsbo",
             Self::ReadListSlots { .. } => "ReadListSlots",
             Self::ZPass { .. } => "ZPass",
+            Self::ZPassReportBatch(_) => "ZPassReportBatch",
             Self::FlushPendingBatch { .. } => "FlushPendingBatch",
             Self::ReadbackDirtySurfaces { .. } => "ReadbackDirtySurfaces",
             Self::ApplyBufferUpdates { .. } => "ApplyBufferUpdates",
             Self::ReadbackDirtySsbos { .. } => "ReadbackDirtySsbos",
             Self::LandSsbosEarly { .. } => "LandSsbosEarly",
+            Self::WakeUrgentEarlyLand(_) => "WakeUrgentEarlyLand",
             Self::CheckProducerGen { .. } => "CheckProducerGen",
             Self::MarkSurfaceClean { .. } => "MarkSurfaceClean",
             Self::ReadbackResidentSurface { .. } => "ReadbackResidentSurface",
@@ -1574,6 +1775,7 @@ pub(super) struct WorkerState {
     pub(super) preamble_arc_pool: PreambleArcPool,
     pub(super) local_recycled_preambles: Vec<Arc<CachedDrawPreamblePayload>>,
     pub(super) pending_async: Arc<PendingAsyncMsgs>,
+    pub(super) urgent_early_land: Arc<UrgentEarlyLandQueue>,
     /// Armed at `EndSubmitEagerLand` so completed eager SSBO copies early-land at submit end
     /// rather than ping-ponging `HostMemory` protections mid-submit.
     pub(super) eager_land_armed: bool,
@@ -1604,7 +1806,7 @@ pub(super) fn should_publish_resident_snapshot(
     is_err || session_recreated || after_rev != before_rev
 }
 
-const EAGER_END_SUBMIT_MIN_OPS: u32 = 256;
+const EAGER_END_SUBMIT_MIN_OPS: u32 = 320;
 
 /// Subtracts sorted disjoint `[ov_start, ov_end)` unapplied CPU overlay spans from flat GPU diff
 /// runs `(abs_off, data_off, len)` so early landings preserve newer CPU writes already in RAM.
@@ -1678,14 +1880,15 @@ pub(super) struct HoistDrawSsboScratch {
     kept: Vec<crate::maxwell_3d::ResidentSsboUpdate>,
 }
 
-const MAX_HOIST_LOOKAHEAD: usize = 32;
+const MAX_HOIST_LOOKAHEAD: usize = 64;
 
 /// Records all resident buffer `(content_id, start, end)` read ranges and whole-buffer blocked
-/// `content_id`s (writes, texel buffers, early copies) touched by `req`.
+/// `content_id`s (writes, texel buffers, early copies, direct indirect list slots) touched by `req`.
 fn record_draw_buffer_uses(
     req: &WorkerResidentDrawReq,
     read_ranges: &mut Vec<(u64, u64, u64)>,
     blocked_cids: &mut Vec<u64>,
+    direct_slot_cid: &impl Fn(u32) -> Option<u64>,
 ) {
     let mut block_cid = |cid: u64| {
         if cid != 0 && !blocked_cids.contains(&cid) {
@@ -1736,45 +1939,94 @@ fn record_draw_buffer_uses(
             }
         }
     }
+    match req.kind {
+        WorkerDrawKind::Arrays {
+            indirect_slot: Some(slot),
+            ..
+        }
+        | WorkerDrawKind::Indexed {
+            indirect_slot: Some(slot),
+            ..
+        } => {
+            if let Some(cid) = direct_slot_cid(slot) {
+                block_cid(cid);
+            }
+        }
+        _ => {}
+    }
 }
 
-/// Hoists dependency-safe `ResidentSsboUpdate`s from subsequent consecutive `ResidentDrawAsync`
-/// messages in `msgs[start_idx + 1..]` into `msgs[start_idx]` when `msgs[start_idx]` is already
-/// outside a render pass or already carries `ssbo_updates`, preventing mid-render-pass `supd`
-/// breaks across draws inside the same batch with zero per-call heap allocations.
+#[inline]
+fn is_rp_transparent_snapshot(snap: &SnapshotListWordsAsyncMsg) -> bool {
+    matches!(snap.src, ListSnapshotSrc::InlineWords(_))
+        || (u32::from(snap.count)
+            == viberden_gpu_core::maxwell::list_indirect::INDEXED_DRAW_CALL_WORDS
+            && snap.draw_words.is_none()
+            && matches!(snap.src, ListSnapshotSrc::ResidentSsbo { .. }))
+}
+
+#[inline]
+fn is_rp_transparent_msg(msg: &WorkerMsg) -> bool {
+    match msg {
+        WorkerMsg::ZPassReportBatch(_)
+        | WorkerMsg::ForgetLeftoversAsync(_)
+        | WorkerMsg::ZPass(
+            ZPassMsg::Select(_)
+            | ZPassMsg::SetRenderCondition(_)
+            | ZPassMsg::SetRenderConditionImmediate(..),
+        ) => true,
+        WorkerMsg::SnapshotListWordsAsync(snap) => is_rp_transparent_snapshot(snap),
+        _ => false,
+    }
+}
+
+#[inline]
+fn msg_has_hoistable_ssbo_updates(msg: &WorkerMsg) -> bool {
+    match msg {
+        WorkerMsg::ResidentDrawAsync { req, .. } => !req.ssbo_updates.is_empty(),
+        WorkerMsg::SnapshotListWordsAsync(snap) => {
+            is_rp_transparent_snapshot(snap) && !snap.ssbo_updates.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Hoists dependency-safe `ResidentSsboUpdate`s from subsequent `ResidentDrawAsync` and
+/// RP-transparent `SnapshotListWordsAsync` messages in `msgs[start_idx + 1..]` (skipping
+/// render-pass-transparent `ZPass` reports/conditions/selects, `ForgetLeftoversAsync`, and
+/// zero-copy `SnapshotListWordsAsync` while tracking direct-indexed indirect list slots) into
+/// `msgs[start_idx]` when `msgs[start_idx]` is outside a render pass or already carries
+/// `ssbo_updates`, preventing mid-render-pass `supd` breaks with zero per-call heap allocations.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass dependency-tracked hoisting across draws and RP-transparent list snapshots"
+)]
 fn hoist_batch_draw_ssbo_updates(
     msgs: &mut [WorkerMsg],
     start_idx: usize,
     in_render_pass: bool,
-    has_direct_lists: bool,
+    direct_slot_cid: impl Fn(u32) -> Option<u64>,
     scratch: &mut HoistDrawSsboScratch,
 ) {
-    if has_direct_lists {
-        return;
-    }
-    let Some(WorkerMsg::ResidentDrawAsync { req: first_req, .. }) = msgs.get(start_idx) else {
-        return;
-    };
-    if in_render_pass && first_req.ssbo_updates.is_empty() {
-        return;
-    }
     let is_hoistable_draw = |r: &WorkerResidentDrawReq, target: ActiveSessionKey| {
         r.target == target
             && r.xfb_buffers.is_empty()
             && r.shared_ssbo_groups.is_empty()
-            && !matches!(
-                r.kind,
-                WorkerDrawKind::Arrays {
-                    indirect_slot: Some(_),
-                    ..
-                } | WorkerDrawKind::Indexed {
-                    indirect_slot: Some(_),
-                    ..
-                }
-            )
+            && r.indirect_ubo_patches.is_empty()
     };
-    let first_target = first_req.target;
-    if !is_hoistable_draw(first_req, first_target) {
+    let (first_target, first_has_updates) = match msgs.get(start_idx) {
+        Some(WorkerMsg::ResidentDrawAsync { req, .. }) => {
+            if !is_hoistable_draw(req, req.target) {
+                return;
+            }
+            (req.target, !req.ssbo_updates.is_empty())
+        }
+        Some(WorkerMsg::SnapshotListWordsAsync(snap)) if is_rp_transparent_snapshot(snap) => {
+            (snap.target, !snap.ssbo_updates.is_empty())
+        }
+        _ => return,
+    };
+    if in_render_pass && !first_has_updates {
         return;
     }
     let scan_limit = start_idx
@@ -1783,14 +2035,29 @@ fn hoist_batch_draw_ssbo_updates(
         .min(msgs.len());
     let mut scan_end = start_idx.saturating_add(1);
     let mut any_later_updates = false;
-    while scan_end < scan_limit
-        && let Some(WorkerMsg::ResidentDrawAsync { req, .. }) = msgs.get(scan_end)
-    {
-        if !is_hoistable_draw(req, first_target) {
+    while scan_end < scan_limit {
+        let Some(m) = msgs.get(scan_end) else {
             break;
-        }
-        if !req.ssbo_updates.is_empty() {
-            any_later_updates = true;
+        };
+        match m {
+            WorkerMsg::ResidentDrawAsync { req, .. } => {
+                if !is_hoistable_draw(req, first_target) {
+                    break;
+                }
+                if !req.ssbo_updates.is_empty() {
+                    any_later_updates = true;
+                }
+            }
+            WorkerMsg::SnapshotListWordsAsync(snap) => {
+                if snap.target != first_target || !is_rp_transparent_snapshot(snap) {
+                    break;
+                }
+                if !snap.ssbo_updates.is_empty() {
+                    any_later_updates = true;
+                }
+            }
+            other if is_rp_transparent_msg(other) => {}
+            _ => break,
         }
         scan_end = scan_end.saturating_add(1);
     }
@@ -1801,87 +2068,205 @@ fn hoist_batch_draw_ssbo_updates(
     scratch.blocked_cids.clear();
     scratch.hoisted_cids.clear();
     scratch.hoisted.clear();
-    if let Some(WorkerMsg::ResidentDrawAsync { req: first_req, .. }) = msgs.get(start_idx) {
-        for upd in &first_req.ssbo_updates {
-            if let crate::maxwell_3d::ResidentSsboUpdate::Evict { content_id } = *upd
-                && !scratch.blocked_cids.contains(&content_id)
-            {
-                scratch.blocked_cids.push(content_id);
+    // Track local overrides of `list_slots` set by RP-transparent `SnapshotListWordsAsync` inside
+    // the scanned window so subsequent indirect draws check the updated `content_id`.
+    let mut slot_overrides: [(u32, Option<u64>); 8] = [(u32::MAX, None); 8];
+    let mut slot_override_len = 0_usize;
+    let resolve_slot_cid = |slot: u32, overrides: &[(u32, Option<u64>)]| -> Option<u64> {
+        for &(s, cid) in overrides {
+            if s == slot {
+                return cid;
             }
         }
-        record_draw_buffer_uses(
-            first_req,
-            &mut scratch.read_ranges,
-            &mut scratch.blocked_cids,
-        );
-    }
-    for k in start_idx.saturating_add(1)..scan_end {
-        let Some(WorkerMsg::ResidentDrawAsync { req, .. }) = msgs.get_mut(k) else {
-            break;
-        };
-        if !req.ssbo_updates.is_empty() {
-            scratch.kept.clear();
-            for upd in req.ssbo_updates.drain(..) {
-                let (cid, can_hoist) = match &upd {
-                    crate::maxwell_3d::ResidentSsboUpdate::Evict { content_id }
-                    | crate::maxwell_3d::ResidentSsboUpdate::Upload { content_id, .. } => {
-                        let cid = *content_id;
-                        let safe = !scratch.blocked_cids.contains(&cid)
-                            && !scratch.hoisted_cids.contains(&cid)
-                            && !scratch.read_ranges.iter().any(|&(rcid, ..)| rcid == cid);
-                        (cid, safe)
+        direct_slot_cid(slot)
+    };
+    let record_slot_override = |slot: u32,
+                                new_cid: Option<u64>,
+                                overrides: &mut [(u32, Option<u64>); 8],
+                                len: &mut usize| -> bool {
+        for entry in overrides.iter_mut().take(*len) {
+            if entry.0 == slot {
+                entry.1 = new_cid;
+                return true;
+            }
+        }
+        if *len < overrides.len() {
+            overrides[*len] = (slot, new_cid);
+            *len += 1;
+            true
+        } else {
+            false
+        }
+    };
+    let record_first_evicts = |updates: &[crate::maxwell_3d::ResidentSsboUpdate],
+                               blocked_cids: &mut Vec<u64>| {
+        for upd in updates {
+            if let crate::maxwell_3d::ResidentSsboUpdate::Evict { content_id } = *upd
+                && !blocked_cids.contains(&content_id)
+            {
+                blocked_cids.push(content_id);
+            }
+        }
+    };
+    match msgs.get(start_idx) {
+        Some(WorkerMsg::ResidentDrawAsync { req: first_req, .. }) => {
+            record_first_evicts(&first_req.ssbo_updates, &mut scratch.blocked_cids);
+            record_draw_buffer_uses(
+                first_req,
+                &mut scratch.read_ranges,
+                &mut scratch.blocked_cids,
+                &|slot| resolve_slot_cid(slot, &slot_overrides[..slot_override_len]),
+            );
+        }
+        Some(WorkerMsg::SnapshotListWordsAsync(snap)) => {
+            record_first_evicts(&snap.ssbo_updates, &mut scratch.blocked_cids);
+            match snap.src {
+                ListSnapshotSrc::InlineWords(_) => {
+                    let _ = record_slot_override(
+                        snap.slot,
+                        None,
+                        &mut slot_overrides,
+                        &mut slot_override_len,
+                    );
+                }
+                ListSnapshotSrc::ResidentSsbo { content_id, offset } => {
+                    let word_bytes = u64::from(snap.count).saturating_mul(4);
+                    if content_id != 0 && word_bytes > 0 {
+                        scratch.read_ranges.push((
+                            content_id,
+                            offset,
+                            offset.saturating_add(word_bytes),
+                        ));
                     }
-                    crate::maxwell_3d::ResidentSsboUpdate::Patch {
-                        content_id,
-                        patches,
-                        ..
-                    } => {
-                        let cid = *content_id;
-                        let safe = !scratch.blocked_cids.contains(&cid)
-                            && patches.iter().all(|(off, bytes)| {
-                                let end = off.saturating_add(bytes.len() as u64);
-                                !scratch.read_ranges.iter().any(|&(rcid, rs, re)| {
-                                    rcid == cid && *off < re && rs < end
-                                })
-                            });
-                        (cid, safe)
-                    }
-                    crate::maxwell_3d::ResidentSsboUpdate::PatchPacked {
-                        content_id, spans, ..
-                    } => {
-                        let cid = *content_id;
-                        let safe = !scratch.blocked_cids.contains(&cid)
-                            && spans.iter().all(|&(off, _, len)| {
-                                let end = off.saturating_add(u64::from(len));
-                                !scratch.read_ranges.iter().any(|&(rcid, rs, re)| {
-                                    rcid == cid && off < re && rs < end
-                                })
-                            });
-                        (cid, safe)
-                    }
-                };
-                if can_hoist {
-                    if !scratch.hoisted_cids.contains(&cid) {
-                        scratch.hoisted_cids.push(cid);
-                    }
-                    scratch.hoisted.push(upd);
-                } else {
-                    if !scratch.blocked_cids.contains(&cid) {
-                        scratch.blocked_cids.push(cid);
-                    }
-                    scratch.kept.push(upd);
+                    let _ = record_slot_override(
+                        snap.slot,
+                        Some(content_id),
+                        &mut slot_overrides,
+                        &mut slot_override_len,
+                    );
                 }
             }
-            if !scratch.kept.is_empty() {
-                req.ssbo_updates.append(&mut scratch.kept);
+        }
+        _ => return,
+    }
+    let try_hoist_vec = |updates: &mut Vec<crate::maxwell_3d::ResidentSsboUpdate>,
+                         scratch: &mut HoistDrawSsboScratch| {
+        if updates.is_empty() {
+            return;
+        }
+        scratch.kept.clear();
+        for upd in updates.drain(..) {
+            let (cid, can_hoist) = match &upd {
+                crate::maxwell_3d::ResidentSsboUpdate::Evict { content_id }
+                | crate::maxwell_3d::ResidentSsboUpdate::Upload { content_id, .. } => {
+                    let cid = *content_id;
+                    let safe = !scratch.blocked_cids.contains(&cid)
+                        && !scratch.hoisted_cids.contains(&cid)
+                        && !scratch.read_ranges.iter().any(|&(rcid, ..)| rcid == cid);
+                    (cid, safe)
+                }
+                crate::maxwell_3d::ResidentSsboUpdate::Patch {
+                    content_id,
+                    patches,
+                    ..
+                } => {
+                    let cid = *content_id;
+                    let safe = !scratch.blocked_cids.contains(&cid)
+                        && patches.iter().all(|(off, bytes)| {
+                            let end = off.saturating_add(bytes.len() as u64);
+                            !scratch.read_ranges.iter().any(|&(rcid, rs, re)| {
+                                rcid == cid && *off < re && rs < end
+                            })
+                        });
+                    (cid, safe)
+                }
+                crate::maxwell_3d::ResidentSsboUpdate::PatchPacked {
+                    content_id, spans, ..
+                } => {
+                    let cid = *content_id;
+                    let safe = !scratch.blocked_cids.contains(&cid)
+                        && spans.iter().all(|&(off, _, len)| {
+                            let end = off.saturating_add(u64::from(len));
+                            !scratch.read_ranges.iter().any(|&(rcid, rs, re)| {
+                                rcid == cid && off < re && rs < end
+                            })
+                        });
+                    (cid, safe)
+                }
+            };
+            if can_hoist {
+                if !scratch.hoisted_cids.contains(&cid) {
+                    scratch.hoisted_cids.push(cid);
+                }
+                scratch.hoisted.push(upd);
+            } else {
+                if !scratch.blocked_cids.contains(&cid) {
+                    scratch.blocked_cids.push(cid);
+                }
+                scratch.kept.push(upd);
             }
         }
-        record_draw_buffer_uses(req, &mut scratch.read_ranges, &mut scratch.blocked_cids);
+        if !scratch.kept.is_empty() {
+            updates.append(&mut scratch.kept);
+        }
+    };
+    for k in start_idx.saturating_add(1)..scan_end {
+        let Some(msg) = msgs.get_mut(k) else {
+            break;
+        };
+        match msg {
+            WorkerMsg::ResidentDrawAsync { req, .. } => {
+                try_hoist_vec(&mut req.ssbo_updates, scratch);
+                record_draw_buffer_uses(
+                    req,
+                    &mut scratch.read_ranges,
+                    &mut scratch.blocked_cids,
+                    &|slot| resolve_slot_cid(slot, &slot_overrides[..slot_override_len]),
+                );
+            }
+            WorkerMsg::SnapshotListWordsAsync(snap) => {
+                try_hoist_vec(&mut snap.ssbo_updates, scratch);
+                let ok = match snap.src {
+                    ListSnapshotSrc::InlineWords(_) => record_slot_override(
+                        snap.slot,
+                        None,
+                        &mut slot_overrides,
+                        &mut slot_override_len,
+                    ),
+                    ListSnapshotSrc::ResidentSsbo { content_id, offset } => {
+                        let word_bytes = u64::from(snap.count).saturating_mul(4);
+                        if content_id != 0 && word_bytes > 0 {
+                            scratch.read_ranges.push((
+                                content_id,
+                                offset,
+                                offset.saturating_add(word_bytes),
+                            ));
+                        }
+                        record_slot_override(
+                            snap.slot,
+                            Some(content_id),
+                            &mut slot_overrides,
+                            &mut slot_override_len,
+                        )
+                    }
+                };
+                if !ok {
+                    break;
+                }
+            }
+            _ => {}
+        }
     }
-    if !scratch.hoisted.is_empty()
-        && let Some(WorkerMsg::ResidentDrawAsync { req: first_req, .. }) = msgs.get_mut(start_idx)
-    {
-        first_req.ssbo_updates.append(&mut scratch.hoisted);
+    if !scratch.hoisted.is_empty() {
+        match msgs.get_mut(start_idx) {
+            Some(WorkerMsg::ResidentDrawAsync { req: first_req, .. }) => {
+                first_req.ssbo_updates.append(&mut scratch.hoisted);
+            }
+            Some(WorkerMsg::SnapshotListWordsAsync(snap)) => {
+                snap.ssbo_updates.append(&mut scratch.hoisted);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2014,6 +2399,11 @@ impl WorkerState {
             self.save_pipeline_cache_if_configured();
             self.cpu_copies.drop_copies();
             if let Some(mut old) = self.session.take() {
+                *self
+                    .urgent_early_land
+                    .session_alive
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner) = false;
                 self.zpass_without_session = old.take_zpass_ledger()?;
                 let _ = old.finish()?;
             }
@@ -2130,6 +2520,11 @@ impl WorkerState {
                 .store(session.device_local_bytes(), Ordering::Release);
             session.restore_zpass_ledger(std::mem::take(&mut self.zpass_without_session));
             self.session = Some(session);
+            *self
+                .urgent_early_land
+                .session_alive
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = true;
             self.sync_swapchain_stats();
         }
         if reconfigure {
@@ -2977,9 +3372,17 @@ impl WorkerState {
         self.cpu_copies.drop_copies();
         self.sample_vram();
         let res = match self.session.take() {
-            Some(session) => session.finish(),
+            Some(session) => {
+                *self
+                    .urgent_early_land
+                    .session_alive
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner) = false;
+                session.finish()
+            }
             None => Ok(ValidationReport::default()),
         };
+        self.urgent_early_land.drain_all_done();
         self.mirror_epoch.fetch_add(1, Ordering::Release);
         self.topology_epoch.fetch_add(1, Ordering::Release);
         self.land_epoch.fetch_add(1, Ordering::Release);
@@ -3070,6 +3473,74 @@ impl WorkerState {
         self.sync_resident_batch_flushes();
         self.finish_copies();
         Ok(())
+    }
+
+    fn service_urgent_early_lands(&mut self, force_req_id: Option<u64>) {
+        if self.urgent_early_land.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let cur_wseq = self
+            .session
+            .as_ref()
+            .map_or(0, Maxwell3dVkSession::max_processed_write_seq);
+        let ready = self.urgent_early_land.take_ready(cur_wseq, force_req_id);
+        for req in ready {
+            let reply = self.handle_urgent_early_land(req.parts);
+            let _ = req.reply.send(reply);
+        }
+    }
+
+    fn handle_urgent_early_land(&mut self, parts: Vec<SsboPart>) -> UrgentLandReply {
+        let is_report = |part: &SsboPart| is_report_page_id(part.content_id);
+        let (reports, ssbos): (Vec<_>, Vec<_>) = parts.into_iter().partition(is_report);
+        let mut wait_fence: Option<u64> = None;
+        let mut ssbo_err = None;
+        let mut report_err = None;
+        if let Some(session) = self.session.as_mut() {
+            if !ssbos.is_empty() {
+                match session.prepare_early_copies_nonblocking(ssbos) {
+                    Ok(Some(f)) => {
+                        self.eager_land_armed = true;
+                        wait_fence = Some(wait_fence.map_or(f, |cur| cur.max(f)));
+                    }
+                    Ok(None) => {
+                        self.eager_land_armed = true;
+                    }
+                    Err(err) => ssbo_err = Some(err),
+                }
+            }
+            if !reports.is_empty() {
+                let ids: Vec<u64> = reports.iter().map(|part| part.content_id).collect();
+                match session.prepare_zpass_reports_nonblocking(Some(&ids)) {
+                    Ok(Some(f)) => {
+                        wait_fence = Some(wait_fence.map_or(f, |cur| cur.max(f)));
+                    }
+                    Ok(None) => {}
+                    Err(err) => report_err = Some(err),
+                }
+            }
+        }
+        if let Some(err) = ssbo_err {
+            self.note_async_error(Err(err));
+        }
+        if let Some(err) = report_err {
+            self.note_async_error(Err(err));
+        }
+        self.sync_resident_batch_flushes();
+        if let Some(fence) = wait_fence
+            && let Some((dev, semaphore)) = self
+                .session
+                .as_ref()
+                .and_then(Maxwell3dVkSession::timeline_wait_handle)
+        {
+            return UrgentLandReply::WaitFence {
+                dev,
+                semaphore,
+                fence,
+            };
+        }
+        self.finish_copies();
+        UrgentLandReply::Done
     }
 
     fn handle_zpass(&mut self, msg: ZPassMsg) {
@@ -3764,7 +4235,7 @@ impl WorkerState {
     }
 
     fn drain_completed_eager_ssbos_throttled(&mut self) {
-        const MIN_MID_BURST_POLL: Duration = Duration::from_micros(500);
+        const MIN_MID_BURST_POLL: Duration = Duration::from_micros(250);
         if self
             .last_early_land_poll
             .is_some_and(|at| at.elapsed() < MIN_MID_BURST_POLL)
@@ -3783,6 +4254,7 @@ impl WorkerState {
         );
         flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
         flush_recycled_preambles(&self.preamble_arc_pool, &mut self.local_recycled_preambles);
+        self.service_urgent_early_lands(None);
         if let Some(session) = self.session.as_mut() {
             if let Err(err) = session.maybe_submit_idle_batch() {
                 let mut slot = self
@@ -3807,7 +4279,6 @@ impl WorkerState {
                     || (self.eager_land_armed
                         && s.min_pending_eager_readback_fence()
                             .is_some_and(|f| f <= last))
-                    || s.min_pending_zpass_fence().is_some_and(|f| f <= last)
             });
         if poll_early_now {
             self.land_ready_early_copies_batched();
@@ -4200,6 +4671,29 @@ impl WorkerState {
                 self.handle_zpass(msg);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_zpass_ns, t0);
             }
+            WorkerMsg::ZPassReportBatch(mut batch) => {
+                let t0 = self.perf.start_timer();
+                let mut first_err = None;
+                if let Some(session) = self.session.as_mut() {
+                    for (value, target) in batch.drain(..) {
+                        if let Err(e) = session.write_report(value, target) {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                } else {
+                    for (value, target) in batch.drain(..) {
+                        self.zpass_without_session.report(value, target);
+                    }
+                    self.zpass_without_session.settle_without_draws();
+                }
+                if let Some(e) = first_err {
+                    self.note_async_error(Err(e));
+                }
+                self.pending_async.recycle_report_batch(batch);
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_zpass_ns, t0);
+            }
             WorkerMsg::SnapshotListWordsAsync(b) => {
                 let SnapshotListWordsAsyncMsg {
                     target,
@@ -4370,6 +4864,9 @@ impl WorkerState {
                 self.note_async_error(done);
                 let _ = reply.send(());
             }
+            WorkerMsg::WakeUrgentEarlyLand(req_id) => {
+                self.service_urgent_early_lands(Some(req_id));
+            }
             WorkerMsg::CheckProducerGen { image_id, reply } => {
                 let _ = reply.send(
                     self.session
@@ -4539,17 +5036,17 @@ impl WorkerState {
                 let mut next_ssbo_upd_idx = 0_usize;
                 while idx < msgs.len() {
                     if idx.saturating_add(1) < msgs.len()
-                        && matches!(msgs.get(idx), Some(WorkerMsg::ResidentDrawAsync { .. }))
+                        && matches!(
+                            msgs.get(idx),
+                            Some(WorkerMsg::ResidentDrawAsync { .. })
+                                | Some(WorkerMsg::SnapshotListWordsAsync(_))
+                        )
                     {
                         if next_ssbo_upd_idx <= idx {
                             next_ssbo_upd_idx = idx.saturating_add(1);
                         }
                         while let Some(m) = msgs.get(next_ssbo_upd_idx) {
-                            if matches!(
-                                m,
-                                WorkerMsg::ResidentDrawAsync { req, .. }
-                                    if !req.ssbo_updates.is_empty()
-                            ) {
+                            if msg_has_hoistable_ssbo_updates(m) {
                                 break;
                             }
                             next_ssbo_upd_idx = next_ssbo_upd_idx.saturating_add(1);
@@ -4557,15 +5054,19 @@ impl WorkerState {
                         if next_ssbo_upd_idx < msgs.len()
                             && next_ssbo_upd_idx <= idx.saturating_add(MAX_HOIST_LOOKAHEAD)
                         {
-                            let (in_rp, has_direct) =
-                                self.session.as_ref().map_or((false, false), |s| {
-                                    (s.has_active_render_pass(), s.has_direct_list_slots())
-                                });
+                            let in_rp = self
+                                .session
+                                .as_ref()
+                                .is_some_and(Maxwell3dVkSession::has_active_render_pass);
+                            let session_ref = self.session.as_ref();
                             hoist_batch_draw_ssbo_updates(
                                 &mut msgs,
                                 idx,
                                 in_rp,
-                                has_direct,
+                                |slot| {
+                                    session_ref
+                                        .and_then(|s| s.direct_list_slot_content_id(slot))
+                                },
                                 &mut self.hoist_scratch,
                             );
                         }
@@ -4579,6 +5080,14 @@ impl WorkerState {
                         break;
                     }
                     idx = idx.saturating_add(1);
+                    if (idx & 7) == 0
+                        && self.urgent_early_land.pending.load(Ordering::Relaxed) != 0
+                    {
+                        self.service_urgent_early_lands(None);
+                    }
+                }
+                if self.urgent_early_land.pending.load(Ordering::Relaxed) != 0 {
+                    self.service_urgent_early_lands(None);
                 }
                 msgs.clear();
                 if self.eager_land_armed
@@ -4714,8 +5223,14 @@ impl WorkerState {
         self.cpu_copies.drop_copies();
         self.sample_vram();
         if let Some(session) = self.session.take() {
+            *self
+                .urgent_early_land
+                .session_alive
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = false;
             let _ = session.finish();
         }
+        self.urgent_early_land.drain_all_done();
     }
 }
 
@@ -4744,6 +5259,7 @@ const ASYNC_MSG_BATCH_CAP: usize = 64;
 struct PendingAsyncInner {
     msgs: Vec<WorkerMsg>,
     free_batches: Vec<Vec<WorkerMsg>>,
+    free_report_batches: Vec<Vec<(Maxwell3dReportValue, ZPassReportTarget)>>,
 }
 
 #[derive(Default)]
@@ -4751,10 +5267,103 @@ pub(super) struct PendingAsyncMsgs {
     /// Non-zero whenever `inner.msgs` is non-empty. Updated only on `0 -> 1` and `N -> 0`
     /// transitions inside `inner` so hot draws 2..63 skip a `Release` atomic store.
     pub(super) has_pending: AtomicBool,
+    /// True while a thread holds `send_gate` and is sending a taken batch onto `tx`.
+    /// Set before clearing `has_pending` and cleared after `tx.send` so fast-path callers of
+    /// `flush_with_tx` never overtake an in-flight batch.
+    flushing: AtomicBool,
+    /// Serializes `tx.send` calls with `inner` drains so full-batch flushes and out-of-band
+    /// messages (`ForgetLeftoversAsync`, `QueryResidentSurfaces`, etc.) preserve strict FIFO
+    /// ordering on `vk-worker`. Never acquired by `vk-worker` (lock order: `send_gate -> inner`).
+    send_gate: Mutex<()>,
     inner: Mutex<PendingAsyncInner>,
 }
 
 impl PendingAsyncMsgs {
+    fn send_batch(batch: Vec<WorkerMsg>, tx: &SyncSender<WorkerMsg>) -> Result<(), GpuExecError> {
+        let res = if batch.len() == 1 {
+            if let Some(single) = batch.into_iter().next() {
+                tx.send(single)
+            } else {
+                Ok(())
+            }
+        } else {
+            tx.send(WorkerMsg::Batch(batch))
+        };
+        if res.is_err() {
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        Ok(())
+    }
+
+    fn drain_locked_send_gate(
+        &self,
+        _gate: &std::sync::MutexGuard<'_, ()>,
+        tx: &SyncSender<WorkerMsg>,
+    ) -> Result<(), GpuExecError> {
+        let batch = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.msgs.is_empty() {
+                self.has_pending.store(false, Ordering::Release);
+                return Ok(());
+            }
+            let batch = Self::take_batch_locked(&mut guard);
+            self.flushing.store(true, Ordering::Release);
+            self.has_pending.store(false, Ordering::Release);
+            batch
+        };
+        let res = Self::send_batch(batch, tx);
+        self.flushing.store(false, Ordering::Release);
+        res
+    }
+
+    fn recycle_report_batch(&self, mut batch: Vec<(Maxwell3dReportValue, ZPassReportTarget)>) {
+        batch.clear();
+        if batch.capacity() > 512 {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.free_report_batches.len() < 16 {
+            guard.free_report_batches.push(batch);
+        }
+    }
+
+    pub(super) fn push_zpass_report(
+        &self,
+        value: Maxwell3dReportValue,
+        target: ZPassReportTarget,
+        tx: &SyncSender<WorkerMsg>,
+    ) -> Result<(), GpuExecError> {
+        let should_flush = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(WorkerMsg::ZPassReportBatch(v)) = guard.msgs.last_mut()
+                && v.len() < 256
+            {
+                v.push((value, target));
+                return Ok(());
+            }
+            if guard.msgs.capacity() == 0 {
+                guard.msgs = guard
+                    .free_batches
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(ASYNC_MSG_BATCH_CAP));
+            }
+            let mut v = guard
+                .free_report_batches
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(64));
+            v.push((value, target));
+            guard.msgs.push(WorkerMsg::ZPassReportBatch(v));
+            let len = guard.msgs.len();
+            if len == 1 {
+                self.has_pending.store(true, Ordering::Release);
+            }
+            len >= ASYNC_MSG_BATCH_CAP
+        };
+        if should_flush {
+            self.flush_with_tx(tx)?;
+        }
+        Ok(())
+    }
     fn recycle_batch(&self, mut batch: Vec<WorkerMsg>) {
         batch.clear();
         if batch.capacity() > ASYNC_MSG_BATCH_CAP.saturating_mul(2) {
@@ -4779,7 +5388,7 @@ impl PendingAsyncMsgs {
         msg: WorkerMsg,
         tx: &SyncSender<WorkerMsg>,
     ) -> Result<(), GpuExecError> {
-        let send_batch = {
+        let should_flush = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.msgs.capacity() == 0 {
                 guard.msgs = guard
@@ -4789,68 +5398,55 @@ impl PendingAsyncMsgs {
             }
             guard.msgs.push(msg);
             let len = guard.msgs.len();
-            if len >= ASYNC_MSG_BATCH_CAP {
-                let batch = Self::take_batch_locked(&mut guard);
-                self.has_pending.store(false, Ordering::Release);
-                Some(batch)
-            } else {
-                if len == 1 {
-                    self.has_pending.store(true, Ordering::Release);
-                }
-                None
+            if len == 1 {
+                self.has_pending.store(true, Ordering::Release);
             }
+            len >= ASYNC_MSG_BATCH_CAP
         };
-        if let Some(batch) = send_batch {
-            let res = if batch.len() == 1 {
-                if let Some(single) = batch.into_iter().next() {
-                    tx.send(single)
-                } else {
-                    Ok(())
-                }
-            } else {
-                tx.send(WorkerMsg::Batch(batch))
-            };
-            if res.is_err() {
-                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
-            }
+        if should_flush {
+            self.flush_with_tx(tx)?;
         }
         Ok(())
     }
 
     pub(super) fn flush_with_tx(&self, tx: &SyncSender<WorkerMsg>) -> Result<(), GpuExecError> {
-        if !self.has_pending.load(Ordering::Acquire) {
+        if !self.has_pending.load(Ordering::Acquire) && !self.flushing.load(Ordering::Acquire) {
             return Ok(());
         }
-        let batch = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.msgs.is_empty() {
-                self.has_pending.store(false, Ordering::Release);
-                return Ok(());
-            }
-            let batch = Self::take_batch_locked(&mut guard);
-            self.has_pending.store(false, Ordering::Release);
-            batch
-        };
-        let res = if batch.len() == 1 {
-            if let Some(single) = batch.into_iter().next() {
-                tx.send(single)
-            } else {
-                Ok(())
-            }
-        } else {
-            tx.send(WorkerMsg::Batch(batch))
-        };
-        if res.is_err() {
+        let gate = self
+            .send_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.drain_locked_send_gate(&gate, tx)
+    }
+
+    /// Flushes any pending async batch and sends `msg` atomically under `send_gate`, running
+    /// `pre` immediately before sending `msg` and `post` immediately after a successful send.
+    pub(super) fn flush_and_send_with_hooks<T>(
+        &self,
+        tx: &SyncSender<WorkerMsg>,
+        pre: impl FnOnce() -> T,
+        msg: WorkerMsg,
+        post: impl FnOnce(),
+    ) -> Result<T, GpuExecError> {
+        let gate = self
+            .send_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.drain_locked_send_gate(&gate, tx)?;
+        let out = pre();
+        if tx.send(msg).is_err() {
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        Ok(())
+        post();
+        Ok(out)
     }
 
     pub(super) fn flush_with_shared_tx(
         &self,
         worker_tx: &Mutex<Option<SyncSender<WorkerMsg>>>,
     ) -> Result<(), GpuExecError> {
-        if !self.has_pending.load(Ordering::Acquire) {
+        if !self.has_pending.load(Ordering::Acquire) && !self.flushing.load(Ordering::Acquire) {
             return Ok(());
         }
         let tx = {

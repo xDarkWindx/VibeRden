@@ -5,7 +5,8 @@
 //! value then. A report whose value is already known is written at once, unless its page has
 //! counts waiting: then it waits with them, so that it neither lands the page nor overtakes them.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, RENDER_REPORT_BYTES, RenderTest};
@@ -34,6 +35,59 @@ struct CachedReportPage {
     verified_no_dirty_surface_gen: u64,
 }
 
+/// Per-report-page Dekker lock-free cache for `whole_page_registered` `ZPass` report pages:
+/// when a subsequent report lands on an already-covered 8-byte slot and neither early landing nor
+/// overlays bumped `record_gen`, `ImageStage` advances `write_seq` and `last_op_seq` atomically
+/// without acquiring `DirtySsboIndex::records`.
+struct LocalWholeReportState {
+    record_gen: Arc<AtomicU64>,
+    expected_record_gen: u64,
+    write_seq: Arc<AtomicU64>,
+    last_op_seq: Arc<AtomicU64>,
+    /// 512-bit mask of 8-byte aligned slots within the 4 KiB page already registered in
+    /// `DirtySsboRecord::exact_dirty_spans`.
+    covered_slots8: [u64; 8],
+}
+
+impl LocalWholeReportState {
+    #[inline]
+    fn slot8_range(start: u64, end: u64) -> Option<(usize, usize)> {
+        if start >= end || end > PAGE_BYTES || (start & 7) != 0 || (end & 7) != 0 {
+            return None;
+        }
+        Some(((start >> 3) as usize, (end >> 3) as usize))
+    }
+
+    #[inline]
+    fn covers(&self, start: u64, end: u64) -> bool {
+        let Some((s, e)) = Self::slot8_range(start, end) else {
+            return false;
+        };
+        for slot in s..e {
+            let word = slot >> 6;
+            let bit = 1_u64 << (slot & 63);
+            if (self.covered_slots8.get(word).copied().unwrap_or(0) & bit) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn mark_covered(&mut self, start: u64, end: u64) {
+        let Some((s, e)) = Self::slot8_range(start, end) else {
+            return;
+        };
+        for slot in s..e {
+            let word = slot >> 6;
+            let bit = 1_u64 << (slot & 63);
+            if let Some(w) = self.covered_slots8.get_mut(word) {
+                *w |= bit;
+            }
+        }
+    }
+}
+
 /// Counter page IDs and mapping/overlap caches owned by `ImageStage`.
 #[derive(Default)]
 pub(super) struct ZPassReports {
@@ -41,6 +95,7 @@ pub(super) struct ZPassReports {
     page_overlap_gens: FxHashMap<u64, u64>,
     last_cached: Option<(u64, CachedReportPage)>,
     page_cache: FxHashMap<u64, CachedReportPage>,
+    local_whole: FxHashMap<u64, LocalWholeReportState>,
 }
 
 impl ZPassReports {
@@ -49,6 +104,7 @@ impl ZPassReports {
         self.page_overlap_gens.clear();
         self.last_cached = None;
         self.page_cache.clear();
+        self.local_whole.clear();
     }
 
     #[inline]
@@ -198,9 +254,7 @@ impl ImageStage {
         {
             // The worker may bring it to memory at once, which must know by then whose bytes these
             // are. Whoever finds the page and asks for it waits until these commands are over.
-            return self.send_async_worker_msg(WorkerMsg::ZPass(ZPassMsg::Report(Box::new((
-                value, target,
-            )))));
+            return self.send_async_zpass_report(value, target);
         }
         let counter = match report.value {
             Maxwell3dReportValue::Known(value) => return report.write(u64::from(value), bus),
@@ -345,6 +399,33 @@ impl ImageStage {
             write_seq: work_seq.get(),
             gpu_ticks: bus.gpu_ticks(),
         };
+        // Dekker lock-free fast path for repeated sub-reports on already-covered 8-byte slots of
+        // a `whole_page_registered` report page (paired with `begin_early_land_batch`'s
+        // `bump_record_gen()` + `write_seq_seqcst()` check and `try_record_overlays`).
+        if !self.dirty_ssbos.has_pending_overlays_for(page)
+            && let Some(local) = self.zpass_reports.local_whole.get(&page)
+            && local.covers(start, end)
+            && local.record_gen.load(Ordering::Acquire) == local.expected_record_gen
+        {
+            local.write_seq.store(work_seq.get(), Ordering::SeqCst);
+            if local.record_gen.load(Ordering::SeqCst) == local.expected_record_gen {
+                if op_seq > local.last_op_seq.load(Ordering::Relaxed) {
+                    local.last_op_seq.store(op_seq, Ordering::Release);
+                }
+                self.perf.zpass_sub_whole.fetch_add(1, Ordering::Relaxed);
+                if self.zpass_reports.should_advance_work_seq(
+                    page,
+                    false,
+                    false,
+                    self.dirty_ssbo_surface_overlap_gen.load(Ordering::Acquire),
+                ) {
+                    let producer = ssbo_producer_id(page);
+                    let whole = [(frame, PAGE_BYTES)];
+                    bus.advance_gpu_image_producer_work_seq(producer, &whole, work_seq)?;
+                }
+                return Ok(RegisteredReport::Later(report.value, target));
+            }
+        }
         let Some(added) = self.dirty_ssbos.try_insert_report_with_op(
             page,
             (page_va, frame),
@@ -353,16 +434,34 @@ impl ImageStage {
             must_be_there,
             op_seq,
         ) else {
+            self.zpass_reports.local_whole.remove(&page);
             return Ok(RegisteredReport::AtOnce);
         };
         let producer = ssbo_producer_id(page);
         if added.is_new_record {
+            self.zpass_reports.local_whole.remove(&page);
             if added.allow_whole_page {
                 let exact = (frame.saturating_add(start), end.saturating_sub(start));
                 let whole = bus.mark_report_page_or_exact(producer, frame, exact, work_seq)?;
                 if whole {
                     self.dirty_ssbos.set_whole_page_report(page, true);
                     self.perf.zpass_whole_reg.fetch_add(1, Ordering::Relaxed);
+                    if let Some((record_gen, expected_record_gen, write_seq, last_op_seq)) =
+                        added.lockfree_handles
+                    {
+                        if self.zpass_reports.local_whole.len() >= 1024 {
+                            self.zpass_reports.local_whole.clear();
+                        }
+                        let mut st = LocalWholeReportState {
+                            record_gen,
+                            expected_record_gen,
+                            write_seq,
+                            last_op_seq,
+                            covered_slots8: [0; 8],
+                        };
+                        st.mark_covered(start, end);
+                        self.zpass_reports.local_whole.insert(page, st);
+                    }
                 } else {
                     self.perf
                         .zpass_exact_watched
@@ -382,7 +481,33 @@ impl ImageStage {
         } else {
             if added.whole_page_registered {
                 self.perf.zpass_sub_whole.fetch_add(1, Ordering::Relaxed);
+                if let Some((record_gen, expected_record_gen, write_seq, last_op_seq)) =
+                    added.lockfree_handles
+                {
+                    if let Some(st) = self.zpass_reports.local_whole.get_mut(&page)
+                        && Arc::ptr_eq(&st.record_gen, &record_gen)
+                        && st.expected_record_gen == expected_record_gen
+                    {
+                        st.mark_covered(start, end);
+                    } else {
+                        if self.zpass_reports.local_whole.len() >= 1024 {
+                            self.zpass_reports.local_whole.clear();
+                        }
+                        let mut st = LocalWholeReportState {
+                            record_gen,
+                            expected_record_gen,
+                            write_seq,
+                            last_op_seq,
+                            covered_slots8: [0; 8],
+                        };
+                        st.mark_covered(start, end);
+                        self.zpass_reports.local_whole.insert(page, st);
+                    }
+                } else {
+                    self.zpass_reports.local_whole.remove(&page);
+                }
             } else {
+                self.zpass_reports.local_whole.remove(&page);
                 self.perf.zpass_sub_exact.fetch_add(1, Ordering::Relaxed);
             }
             if !added.whole_page_registered && !added.new_phys.is_empty() {

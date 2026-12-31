@@ -594,6 +594,16 @@ impl DirtySsboRecord {
         let _ = self.dirty_span_ops.splice(splice_start..splice_end, merged);
     }
 
+    /// Lightweight `op_seq` update for `ZPass` report pages (which are skipped by
+    /// `lookup_written_buffer_window` and therefore never query `dirty_span_ops`).
+    #[inline]
+    pub(super) fn note_report_op(&mut self, op_seq: u64) {
+        if self.first_op_seq == 0 || (op_seq != 0 && op_seq < self.first_op_seq) {
+            self.first_op_seq = op_seq;
+        }
+        self.bump_last_op_seq(op_seq);
+    }
+
     /// Stamps `(first_op_seq, last_op_seq)` and records `first_written_op` for any newly covered
     /// bytes in `exact_spans`, preserving earlier `first_written_op` values for existing bytes.
     /// Returns how `written_meta.entry_len` changed so the caller can maintain `entry_va` bounds

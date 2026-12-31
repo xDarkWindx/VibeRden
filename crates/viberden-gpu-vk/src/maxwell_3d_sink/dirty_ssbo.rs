@@ -90,6 +90,10 @@ pub(super) struct AddedReport {
     pub(super) early_landing: bool,
     /// [`AddedSpans::landing`] (populated only for non-whole-page records).
     pub(super) landing: Option<Arc<[(u64, u64)]>>,
+    /// Lock-free Dekker handles populated for `whole_page_registered` records (and new records
+    /// eligible for whole-page registration) so repeated sub-reports on already-covered slots skip
+    /// locking `DirtySsboIndex::records`.
+    pub(super) lockfree_handles: Option<(Arc<AtomicU64>, u64, Arc<AtomicU64>, Arc<AtomicU64>)>,
 }
 
 /// Result of advancing a dirty SSBO record's `write_seq`.
@@ -331,8 +335,8 @@ pub(super) const fn ssbo_producer_id(content_id: u64) -> u64 {
     (0x8000_0000u64 << 32) | (content_id & 0xFFFF_FFFF)
 }
 
-const READ_HISTORY_INITIAL_LEASE_SUBMITS: u64 = 64;
-const READ_HISTORY_MAX_LEASE_SUBMITS: u64 = 512;
+const READ_HISTORY_INITIAL_LEASE_SUBMITS: u64 = 256;
+const READ_HISTORY_MAX_LEASE_SUBMITS: u64 = 4096;
 const READ_HISTORY_PROBE_WINDOW_SUBMITS: u64 = 16;
 
 #[derive(Debug, Clone, Copy)]
@@ -971,14 +975,14 @@ impl DirtySsboIndex {
     fn initial_lease_submits(&self) -> u64 {
         self.observed_submits_per_frame
             .load(Ordering::Relaxed)
-            .saturating_mul(8)
+            .saturating_mul(64)
             .max(READ_HISTORY_INITIAL_LEASE_SUBMITS)
     }
 
     fn max_lease_submits(&self) -> u64 {
         self.observed_submits_per_frame
             .load(Ordering::Relaxed)
-            .saturating_mul(512)
+            .saturating_mul(4096)
             .max(READ_HISTORY_MAX_LEASE_SUBMITS)
     }
 
@@ -1412,6 +1416,20 @@ impl DirtySsboIndex {
         self.dirty_pages_gen.load(Ordering::Acquire)
     }
 
+    /// Returns `Some(dirty_pages_gen)` when no SSBO landing is currently in flight, allowing
+    /// 4 KiB page-granularity not-owed caches to stay valid across sub-page report/SSBO growth.
+    #[inline]
+    pub(super) fn dirty_pages_gen_if_no_in_flight(&self) -> Option<u64> {
+        if self.in_flight.count() != 0 {
+            return None;
+        }
+        let pages_gen = self.dirty_pages_gen.load(Ordering::Acquire);
+        if self.in_flight.count() != 0 {
+            return None;
+        }
+        Some(pages_gen)
+    }
+
     #[cfg(test)]
     pub(super) fn inval_gen(&self) -> u64 {
         self.inval_gen.load(Ordering::Acquire)
@@ -1742,6 +1760,7 @@ impl DirtySsboIndex {
             new_phys: AddedReportPhys::Multi(grown.new_phys),
             early_landing,
             landing,
+            lockfree_handles: None,
         };
         Some((added, (before, after)))
     }
@@ -2311,9 +2330,17 @@ impl DirtySsboIndex {
                 cleared_overlay = rec.pending_overlays.is_empty();
             }
             rec.written_again(write_seq);
-            let _ = rec.note_write_op(op_seq, &[span], None);
+            rec.note_report_op(op_seq);
             let early_landing = rec.lands_early();
             let grew = rec.extend_report_exact_span_inline(span);
+            let lockfree_handles = (!early_landing).then(|| {
+                (
+                    rec.record_gen_handle(),
+                    rec.record_gen(),
+                    rec.write_seq_handle(),
+                    rec.last_op_seq_handle(),
+                )
+            });
             if grew {
                 guard.invalidate_overlay_cache();
                 let _ = self.next_mutation_gen();
@@ -2328,6 +2355,7 @@ impl DirtySsboIndex {
                 new_phys: AddedReportPhys::Empty,
                 early_landing,
                 landing: None,
+                lockfree_handles,
             });
         }
         if guard.pages().any_other_on(&page_range, content_id) {
@@ -2343,7 +2371,7 @@ impl DirtySsboIndex {
                 cleared_overlay = rec.pending_overlays.is_empty();
             }
             rec.written_again(write_seq);
-            let _ = rec.note_write_op(op_seq, &[span], None);
+            rec.note_report_op(op_seq);
             let early_landing = rec.lands_early();
             if cleared_overlay {
                 self.publish_overlays(&guard);
@@ -2365,6 +2393,7 @@ impl DirtySsboIndex {
                 new_phys,
                 early_landing,
                 landing,
+                lockfree_handles: None,
             });
         }
         if require_existing {
@@ -2387,6 +2416,14 @@ impl DirtySsboIndex {
             op_seq,
             None,
         );
+        let lockfree_handles = (allow_whole_page && added.landing.is_none()).then(|| {
+            (
+                added.record_gen,
+                added.record_gen_val,
+                added.write_seq,
+                added.last_op_seq,
+            )
+        });
         Some(AddedReport {
             is_new_record: true,
             allow_whole_page,
@@ -2394,6 +2431,7 @@ impl DirtySsboIndex {
             new_phys: AddedReportPhys::Multi(added.new_phys),
             early_landing: added.landing.is_some(),
             landing: added.landing,
+            lockfree_handles,
         })
     }
 
@@ -2531,6 +2569,67 @@ impl DirtySsboIndex {
                 && end <= record.entry_base.saturating_add(to)
         });
         Some((record.entry_base, id, fully_covered))
+    }
+
+    /// Like [`Self::sole_overlapping_record`], additionally returning a whole-record lock-free
+    /// cache snapshot when `id` is the sole dirty record across `[entry_base .. entry_base + span_end)`
+    /// and has `<= 4` page-dirty spans and `<= 4` exact-dirty spans.
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal tuple returning sole-record match plus inline whole-entry spans for lock-free VB memo"
+    )]
+    pub(super) fn sole_overlapping_record_with_entry_spans(
+        &self,
+        va: u64,
+        len: u64,
+    ) -> Option<(
+        u64,
+        u64,
+        bool,
+        Option<(u64, [(u64, u64); 4], u8, [(u64, u64); 4], u8)>,
+    )> {
+        if !self.may_overlap_va_lockfree(va, len) {
+            return None;
+        }
+        let guard = self.records();
+        let id = guard.pages_va().sole_id_on(&[(va, len)])?;
+        let record = guard.get(id)?;
+        let end = va.saturating_add(len);
+        let exact_spans = record.exact_dirty_spans();
+        let fully_covered = exact_spans.iter().any(|&(from, to)| {
+            record.entry_base.saturating_add(from) <= va
+                && end <= record.entry_base.saturating_add(to)
+        });
+        let dirty_spans = record.dirty_spans();
+        let entry_cache = if !dirty_spans.is_empty()
+            && dirty_spans.len() <= 4
+            && exact_spans.len() <= 4
+            && let Some(&(_, span_end)) = dirty_spans.last()
+            && span_end > 0
+            && guard
+                .pages_va()
+                .sole_id_on(&[(record.entry_base, span_end)])
+                == Some(id)
+        {
+            let mut d_arr = [(0_u64, 0_u64); 4];
+            for (dst, &sp) in d_arr.iter_mut().zip(dirty_spans.iter()) {
+                *dst = sp;
+            }
+            let mut e_arr = [(0_u64, 0_u64); 4];
+            for (dst, &sp) in e_arr.iter_mut().zip(exact_spans.iter()) {
+                *dst = sp;
+            }
+            Some((
+                span_end,
+                d_arr,
+                dirty_spans.len() as u8,
+                e_arr,
+                exact_spans.len() as u8,
+            ))
+        } else {
+            None
+        };
+        Some((record.entry_base, id, fully_covered, entry_cache))
     }
 
     /// Whether the GPU wrote bytes on these pages that are not in guest RAM yet, including those

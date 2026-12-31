@@ -43,6 +43,8 @@ pub(super) struct BoundTextureMap {
     bank_stage: [u8; 2],
     /// Bitmask of slots `0..128` mutated in `bank_stage[i]` since `arm_bank_watch(i, stage)`.
     touched_since_bank: [u128; 2],
+    /// Monotonic generation bumped whenever any descriptor-visible texture slot changes.
+    mut_gen: u64,
 }
 
 impl Default for BoundTextureMap {
@@ -59,7 +61,18 @@ impl BoundTextureMap {
             overflow: FxHashMap::default(),
             bank_stage: [u8::MAX; 2],
             touched_since_bank: [u128::MAX; 2],
+            mut_gen: 1,
         }
+    }
+
+    #[inline]
+    pub(super) const fn mut_gen(&self) -> u64 {
+        self.mut_gen
+    }
+
+    #[inline]
+    fn bump_mut_gen(&mut self) {
+        self.mut_gen = self.mut_gen.wrapping_add(1).max(1);
     }
 
     #[inline]
@@ -127,14 +140,24 @@ impl BoundTextureMap {
         if let Some(idx) = Self::fast_idx(stage, slot) {
             self.mark_slot_mutated(stage, slot);
             let cell = self.fast.get_mut(idx)?;
+            let changed = cell.as_ref().is_none_or(|p| {
+                p.view != val.view
+                    || p.sampler != val.sampler
+                    || p.layout != val.layout
+                    || p.buffer_view != val.buffer_view
+            });
             let prev = cell.replace(val);
             if prev.is_none()
                 && let Ok(idx16) = u16::try_from(idx)
             {
                 self.fast_occupied.push(idx16);
             }
+            if changed {
+                self.bump_mut_gen();
+            }
             prev
         } else {
+            self.bump_mut_gen();
             self.overflow.insert((stage, slot), val)
         }
     }
@@ -148,6 +171,7 @@ impl BoundTextureMap {
         if let Some(idx) = Self::fast_idx(stage, slot) {
             let prev = self.fast.get_mut(idx).and_then(Option::take);
             if prev.is_some() {
+                self.bump_mut_gen();
                 self.mark_slot_mutated(stage, slot);
                 if let Ok(idx16) = u16::try_from(idx)
                     && let Some(pos) = self.fast_occupied.iter().position(|&i| i == idx16)
@@ -157,7 +181,11 @@ impl BoundTextureMap {
             }
             prev
         } else {
-            self.overflow.remove(&(stage, slot))
+            let prev = self.overflow.remove(&(stage, slot));
+            if prev.is_some() {
+                self.bump_mut_gen();
+            }
+            prev
         }
     }
 
@@ -193,11 +221,18 @@ impl BoundTextureMap {
                 false
             }
         });
+        let prev_len = self.fast_occupied.len().saturating_add(self.overflow.len());
         self.touched_since_bank = touched;
         self.overflow.retain(f);
+        if self.fast_occupied.len().saturating_add(self.overflow.len()) != prev_len {
+            self.bump_mut_gen();
+        }
     }
 
     pub(super) fn clear(&mut self) {
+        if !self.fast_occupied.is_empty() || !self.overflow.is_empty() {
+            self.bump_mut_gen();
+        }
         for &idx16 in &self.fast_occupied {
             if let Some(cell) = self.fast.get_mut(usize::from(idx16)) {
                 *cell = None;

@@ -22,6 +22,7 @@ use viberden_hw_spec::maxwell::{
     DmaRemapSwizzle, MaxwellEngineClass, SubmissionMode, ampere_compute_reg, turing_gob_offset,
 };
 use viberden_memory_model::WritePos;
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex, WorkSeq};
 
 use super::{
@@ -2462,12 +2463,14 @@ impl FrontQmdOverlays {
 /// channels in the same TSG on `GPUFront` so cross-channel PCAS dependency signals stay in sync
 /// without draining `GPUBack`.
 #[derive(Debug)]
+#[derive(viberden_state::SaveState)]
 pub struct FrontQmdSchedulerState {
     /// Shadow scheduler state mirrored on `GPUFront`.
     pub sched: NativeQmdScheduler,
     /// `true` while `sched` matches `GPUBack`'s `NativeQmdScheduler` at the front cursor.
     pub current: bool,
     /// Lazily allocated 1,024-slot split tag/payload cache of pending inline/I2M QMD overlays.
+    #[state(skip, reason = "all of it is in memory at a cut")]
     overlays: Option<Box<FrontQmdOverlays>>,
 }
 
@@ -2518,24 +2521,34 @@ impl FrontQmdSchedulerState {
     clippy::struct_excessive_bools,
     reason = "facts of the channel that have nothing to do with each other"
 )]
+#[derive(viberden_state::SaveState)]
+#[state(in_place)]
 pub struct MaxwellFrontExecutor {
+    #[state(skip, reason = "belongs to the session")]
     exec_id: u64,
+    #[state(skip, reason = "belongs to the session")]
     channel: ChannelHandle,
+    #[state(skip, reason = "a setting of the session")]
     limits: GpuExecLimits,
     puller: Puller,
     maxwell_3d: Maxwell3dEngine,
     turing_shared: Arc<Mutex<TuringMmeSharedContext>>,
+    #[state(skip, reason = "counts in this session")]
     turing_version: Arc<AtomicU64>,
+    #[state(skip, reason = "made from the program")]
     compute_turing_snapshot_cache: Option<(u64, Arc<TuringMmeProgramSnapshot>)>,
     compute_in_macro: bool,
     front_compute_regs: Box<[u32]>,
     front_compute_turing_mme: TuringMmeInterpreter,
+    #[state(skip, reason = "room for work")]
     front_compute_overlay: ComputeOverlayScratch,
     front_compute_pending_macro: Option<u16>,
     front_compute_macro_params: Vec<u32>,
+    #[state(skip, reason = "room for work")]
     front_compute_macro_emitted: Vec<MmeEmittedMethod>,
     front_compute_i2m: MaxwellI2mState,
     back_qmd_sched: Option<Arc<Mutex<NativeQmdScheduler>>>,
+    #[state(skip, reason = "belongs to the session")]
     back_compute_state: Option<Arc<SharedFrontComputeState>>,
     front_qmd: Arc<Mutex<FrontQmdSchedulerState>>,
     /// `false` once front compute state (`front_compute_regs` / `front_compute_turing_mme` Data
@@ -2543,28 +2556,47 @@ pub struct MaxwellFrontExecutor {
     /// stream), refusing further carried compute calls so dry-runs never read stale front state.
     front_compute_state_valid: bool,
     native_ampere_seen: bool,
+    #[state(skip, reason = "counts in this session")]
     last_sync_seq: u64,
+    #[state(skip, reason = "only a report")]
     last_op_tag: &'static str,
     /// Set while the channel waits for a semaphore that the CPU or another channel has not
     /// released yet; the hardware puller stalls there, so later work queues behind it.
+    #[state(skip, reason = "a channel that waits is not saved")]
     parked: Option<ParkedWork>,
+    #[state(skip, reason = "belongs to the session")]
     waiters: AcquireWaiters,
+    #[state(skip, reason = "room for work")]
     ops_3d_scratch: Vec<Front3dOp>,
+    #[state(skip, reason = "room for work")]
     decoded_scratch: Vec<MaxwellOp>,
+    #[state(skip, reason = "room for work")]
     single_op_scratch: Vec<MaxwellOp>,
+    #[state(skip, reason = "room for work")]
     raw_bytes_scratch: Vec<u8>,
+    #[state(skip, reason = "room for work")]
     words_scratch: Vec<u32>,
+    #[state(skip, reason = "room for work")]
     work_queue_scratch: VecDeque<QueuedWork>,
+    #[state(skip, reason = "room for work")]
     work_ops_scratch: VecDeque<MaxwellOp>,
+    #[state(skip, reason = "room for work")]
     pending_cbuf_scratch: PendingCbufWrite,
     /// Gates per-op `Instant::now()` profiling timers (`false` when `--stats perf` is off).
+    #[state(skip, reason = "a setting of the session")]
     timing_enabled: bool,
     /// SL-5 shared indirect list slot table (`None` disables SL-5 carrying).
+    #[state(skip, reason = "belongs to the session")]
     list_slots: Option<Arc<ListSlotTable>>,
+    #[state(skip, reason = "settled before")]
     list_compute_front: ComputeListFront,
+    #[state(skip, reason = "room for work")]
     list_emits_scratch: Vec<TaggedWrite>,
+    #[state(skip, reason = "room for work")]
     list_releases_scratch: Vec<u16>,
+    #[state(skip, reason = "settled before")]
     pending_compute_owed_lands: Vec<(GpuVAddr, u16, u8)>,
+    #[state(skip, reason = "settled before")]
     pending_compute_owed_releases: Vec<u16>,
 }
 
@@ -4000,38 +4032,10 @@ impl MaxwellFrontExecutor {
                             Err(slots) => {
                                 emits_buf.clear();
                                 self.list_emits_scratch = emits_buf;
-                                let mut raw =
-                                    vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
-                                if !slots.is_empty() {
-                                    sink.read_list_slots(&slots, &mut raw)?;
-                                }
-                                let mut patches = self.list_compute_front.apply_concretized(
-                                    &slots,
-                                    &raw,
-                                    self.front_compute_turing_mme.data_ram_mut(),
-                                    &mut self.front_compute_regs,
-                                    &mut self.front_compute_macro_params,
-                                    &table,
-                                    &mut carried_releases,
-                                );
-                                if let Some((_, before)) =
-                                    self.front_compute_macro_params.split_last()
-                                {
-                                    patches.macro_params_prefix.extend_from_slice(before);
-                                }
-                                if !patches.dram.is_empty()
-                                    || !patches.regs.is_empty()
-                                    || !patches.macro_params_prefix.is_empty()
-                                {
-                                    let _ = sink.push_op(BackOp::PatchComputeListState(
-                                        Box::new(patches),
-                                    ))?;
-                                }
+                                // The last parameter goes with the call at hand.
+                                self.settle_list_dispatches(&slots, &table, 1, sink)?;
                                 if let Some(&last_param) = self.front_compute_macro_params.last() {
                                     dispatch.argument = last_param;
-                                }
-                                for rel_slot in carried_releases.drain(..) {
-                                    self.push_or_defer_compute_release(rel_slot, sink)?;
                                 }
                             }
                         }
@@ -4457,6 +4461,77 @@ impl MaxwellFrontExecutor {
         Ok(last_seq)
     }
 
+    /// Replaces what stands in for the words of `slots`, here and in the back. The last
+    /// `not_sent` parameters of the macro have not gone to the back yet.
+    fn settle_list_dispatches(
+        &mut self,
+        slots: &[u32],
+        table: &ListSlotTable,
+        not_sent: usize,
+        sink: &mut dyn BackOpSink,
+    ) -> Result<(), GpuExecError> {
+        let mut raw = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
+        if !slots.is_empty() {
+            sink.read_list_slots(slots, &mut raw)?;
+        }
+        let mut releases = Vec::new();
+        let mut patches = self.list_compute_front.apply_concretized(
+            slots,
+            &raw,
+            self.front_compute_turing_mme.data_ram_mut(),
+            &mut self.front_compute_regs,
+            &mut self.front_compute_macro_params,
+            table,
+            &mut releases,
+        );
+        let sent = (self.front_compute_macro_params.len()).saturating_sub(not_sent);
+        if let Some(before) = self.front_compute_macro_params.get(..sent) {
+            patches.macro_params_prefix.extend_from_slice(before);
+        }
+        if !patches.dram.is_empty()
+            || !patches.regs.is_empty()
+            || !patches.macro_params_prefix.is_empty()
+        {
+            let _ = sink.push_op(BackOp::PatchComputeListState(Box::new(patches)))?;
+        }
+        for slot in releases {
+            self.push_or_defer_compute_release(slot, sink)?;
+        }
+        Ok(())
+    }
+
+    /// Replaces everything that stands in for a value that only the back knows, so that the channel
+    /// can go into a save state ([`SaveState`]).
+    pub fn settle<S: BackOpSink>(&mut self, sink: &mut S) -> Result<(), GpuExecError> {
+        if self.list_compute_front.busy()
+            && let Some(table) = self.list_slots.clone()
+        {
+            let slots = self.list_compute_front.collect_concretize_slots();
+            self.settle_list_dispatches(&slots, &table, 0, sink)?;
+        }
+        let _ = self.flush_pending_compute_owed_lands(sink)?;
+        let (mut pending, mut ops) = (PendingCbufWrite::default(), Vec::new());
+        let mut bus = LazyFlushMacroBus::new(sink, &mut pending);
+        self.maxwell_3d.settle(&mut bus, &mut ops)?;
+        for op in ops {
+            if let Front3dOp::ReleaseListSlot { slot } = op {
+                let _ = sink.push_op(BackOp::ReleaseListSlot { slot })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes over a channel from a save state. This one was just opened.
+    pub fn restore_state(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        self.restore(r)?;
+        if !self.front_compute_state_valid
+            && let Some(back) = &self.back_compute_state
+        {
+            back.request_resync();
+        }
+        Ok(())
+    }
+
     fn push_or_defer_compute_release(
         &mut self,
         rel_slot: u16,
@@ -4715,51 +4790,82 @@ enum BackRenderCondition {
     },
 }
 
+/// Only a decided condition goes into a save state ([`MaxwellBackExecutor::decide_render_condition`]).
+impl SaveState for BackRenderCondition {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        match self {
+            Self::Known(paints) => paints.save(w),
+            Self::GpuDeferred { .. } => Err(StateError::Unsupported(
+                "a render condition that is still open".to_owned(),
+            )),
+        }
+    }
+
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        bool::load(r).map(Self::Known)
+    }
+}
+
 /// Pure Layer 1 back-end executor for a single Maxwell/Ampere GPU channel (`GPUBack`).
 ///
 /// Consumes [`BackOp`]s emitted by [`MaxwellFrontExecutor`] in exact stream order against a
 /// write-capable [`GpuMemoryBus`] and Vulkan/reference sinks, owning [`Fermi2dEngine`],
 /// [`MaxwellComputeEngine`], and the per-channel cached base [`Maxwell3dDrawSnapshot`].
 #[derive(Debug)]
+#[derive(viberden_state::SaveState)]
+#[state(in_place)]
 pub struct MaxwellBackExecutor {
+    #[state(skip, reason = "a setting of the session")]
     limits: GpuExecLimits,
     fermi_2d: Fermi2dEngine,
     maxwell_compute: MaxwellComputeEngine,
+    #[state(skip, reason = "sent again with the next draw")]
     cached_draw_snap: Option<CachedDrawSnap>,
     /// Counter the draws of this channel add to, while the guest has it on.
     zpass_counter: Option<ChannelHandle>,
     /// What the last [`BackOp::RenderCondition`] said (or GPU-deferred predicate).
     render_condition: BackRenderCondition,
+    #[state(skip, reason = "belongs to the session")]
     waiters: AcquireWaiters,
+    #[state(skip, reason = "only a report")]
     last_op_tag: &'static str,
+    #[state(skip, reason = "a setting of the session")]
     timing_enabled: bool,
+    #[state(skip, reason = "a setting of the session")]
     queued_mode: bool,
+    #[state(skip, reason = "belongs to the session")]
     list_slots: Option<Arc<ListSlotTable>>,
+    #[state(skip, reason = "belongs to the session")]
     back_compute_state: Option<Arc<SharedFrontComputeState>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled draw-base containers keep inner state/Vec/ahead allocations across channels"
     )]
+    #[state(skip, reason = "room for work")]
     free_draw_bases: Vec<Box<BackDrawBase>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled delta containers keep allocated Vec capacities across channels"
     )]
+    #[state(skip, reason = "room for work")]
     free_draw_deltas: Vec<Box<BackDrawDelta>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled inline cbuf batches keep allocated Vec capacities across draws"
     )]
+    #[state(skip, reason = "room for work")]
     free_cbuf_batches: Vec<Box<InlineCbufBatch>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled ConstantsAhead boxes keep found Vec capacities intact across DrawBases"
     )]
+    #[state(skip, reason = "room for work")]
     free_constants_ahead: Vec<Box<super::ConstantsAhead>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled ComputeMethodRun boxes keep writes Vec capacities warm across bursts"
     )]
+    #[state(skip, reason = "room for work")]
     free_compute_runs: Vec<Box<super::ComputeMethodRun>>,
 }
 
@@ -4827,6 +4933,11 @@ impl MaxwellBackExecutor {
             BackRenderCondition::Known(_) => None,
             BackRenderCondition::GpuDeferred { cond_seq, .. } => Some(cond_seq),
         }
+    }
+
+    /// Takes note of what the GPU decided about the last [`BackOp::RenderCondition`].
+    pub fn decide_render_condition(&mut self, paints: bool) {
+        self.render_condition = BackRenderCondition::Known(paints);
     }
 
     /// Resolves the last [`BackOp::RenderCondition`] to a concrete CPU boolean, settling any

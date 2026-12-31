@@ -88,7 +88,7 @@ pub struct EngineMethodDispatch {
     pub is_last_call: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 struct PendingMethod {
     mode: SubmissionMode,
     subchannel: u8,
@@ -98,13 +98,18 @@ struct PendingMethod {
 }
 
 /// Pure, fragmentation-invariant Maxwell host Puller and GPFIFO command decoder.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
+#[state(in_place)]
 pub struct Puller {
+    #[state(skip, reason = "a setting of the session")]
     limits: PullerLimits,
+    #[state(skip, reason = "only a report")]
     counters: PullerCounters,
     subchannels: [Option<MaxwellEngineClass>; 8],
     pending: Option<PendingMethod>,
+    #[state(skip, reason = "counts in this session")]
     active_work_seq: Option<WorkSeq>,
+    #[state(skip, reason = "counts in this session")]
     next_ordinal: u32,
     semaphore_addr_high: u32,
     semaphore_addr_low: u32,

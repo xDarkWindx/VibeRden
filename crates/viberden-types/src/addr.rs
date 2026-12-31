@@ -34,7 +34,9 @@ pub const WORD_BYTES: u64 = 4;
 
 /// Byte count, distinct from [`WordCount`] and [`PageIndex`].
 #[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, viberden_state::SaveState,
+)]
 pub struct ByteLen(u64);
 
 impl ByteLen {
@@ -118,7 +120,9 @@ impl fmt::Display for ByteLen {
 
 /// Count of 32-bit words (distinct from [`ByteLen`] to prevent word/byte confusion).
 #[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, viberden_state::SaveState,
+)]
 pub struct WordCount(u64);
 
 impl WordCount {
@@ -179,7 +183,9 @@ impl fmt::Display for WordCount {
 
 /// Logical 4 KiB guest page index (distinct from byte addresses and [`HostPageIndex`]).
 #[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, viberden_state::SaveState,
+)]
 pub struct PageIndex(u64);
 
 impl PageIndex {
@@ -319,6 +325,7 @@ macro_rules! define_addr_type {
         $(#[$meta])*
         #[repr(transparent)]
         #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(viberden_state::SaveState)]
         pub struct $name(u64);
 
         impl $name {

@@ -16,7 +16,7 @@ pub const SIMD_COUNT: usize = 32;
 /// Stores the full raw 32-bit value losslessly while exposing typed `NZCV` condition flag
 /// accessors.
 #[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct Pstate(u32);
 
 impl Pstate {
@@ -116,7 +116,7 @@ pub enum FpRoundingMode {
 /// Preserves all raw 32 bits losslessly in [`Self::raw`]. See [`CpuContext::fpcr`] for the
 /// distinction between lossless ABI struct round-trip and backend executable bit masking.
 #[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct Fpcr(u32);
 
 impl Fpcr {
@@ -185,7 +185,7 @@ impl Fpcr {
 /// Preserves all raw 32 bits losslessly in [`Self::raw`] for `viberden-cpu-oracle`
 /// (`docs/architecture.md` §6.2). See [`CpuContext::fpsr`] for backend executable bit masking.
 #[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct Fpsr(u32);
 
 impl Fpsr {
@@ -327,7 +327,7 @@ pub const fn u128_from_le_u64_pair(pair: [u64; 2]) -> u128 {
 /// Shared by `viberden-cpu-interp`, `viberden-cpu-dynarmic`, `viberden-hos`, and
 /// `viberden-cpu-oracle`. Contains strictly architectural AArch64 state with no host-specific
 /// fields.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct CpuContext {
     /// General-purpose registers `X0..X30`.
     pub x: [u64; GPR_COUNT],

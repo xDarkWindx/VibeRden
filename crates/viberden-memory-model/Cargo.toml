@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 viberden-policy = { path = "../viberden-policy" }
+viberden-state = { path = "../viberden-state" }
 viberden-types = { path = "../viberden-types" }
 
 [lints]

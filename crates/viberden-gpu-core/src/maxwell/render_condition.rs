@@ -67,7 +67,7 @@ impl RenderTest {
 }
 
 /// What the front knows about the condition of `RENDER_ENABLE_MODE` `2..=4`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub(crate) enum RenderCondition {
     Known(bool),
     /// `GPUBack` decides when it gets there.

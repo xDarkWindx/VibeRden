@@ -17,7 +17,7 @@ pub const A32_GPR_COUNT: usize = 16;
 pub const A32_EXT_REG_COUNT: usize = 64;
 
 /// `AArch32` Current Program Status Register (`CPSR`) wrapper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct Cpsr(u32);
 
 impl Cpsr {
@@ -143,7 +143,7 @@ impl Default for Cpsr {
 }
 
 /// `AArch32` Floating-Point Status and Control Register (`FPSCR`) wrapper.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct Fpscr(u32);
 
 impl Fpscr {
@@ -188,7 +188,7 @@ impl Fpscr {
 }
 
 /// Complete architectural EL0 register snapshot for an `AArch32` CPU core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct CpuContextA32 {
     /// General-purpose registers `R0..=R15` (`R13 = SP`, `R14 = LR`, `R15 = PC`).
     pub r: [u32; A32_GPR_COUNT],

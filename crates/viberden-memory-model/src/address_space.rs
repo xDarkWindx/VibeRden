@@ -191,7 +191,7 @@ impl Error for AddressSpaceError {}
 ///
 /// Every GMMU/SMMU [`AddressSpace`] in a session shares one [`MappingEpochClock`] so epoch stamps
 /// written to [`crate::PageLedger`] remain strictly monotonic across aliased physical pages.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct MappingEpochClock(Arc<AtomicU64>);
 
 impl Default for MappingEpochClock {

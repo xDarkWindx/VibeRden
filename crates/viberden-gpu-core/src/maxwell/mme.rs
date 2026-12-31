@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
+
 use crate::vrtrace::MacroPosition;
 
 /// Maxwell 3D (`0xB197`) MME instruction RAM capacity in 32-bit words (`0x2000`).
@@ -418,6 +420,39 @@ pub struct MaxwellMmeState {
     compiled: Box<[Option<CompiledMmeMacro>]>,
     instruction_ptr: usize,
     start_address_ptr: usize,
+}
+
+/// The program that the guest loaded. What was compiled from it is made anew.
+impl SaveState for MaxwellMmeState {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        let (ram, positions) = self.export_snapshot();
+        ram.save(w)?;
+        w.put_len(positions.len());
+        for position in positions {
+            position.index.save(w)?;
+            position.start_word.save(w)?;
+        }
+        self.instruction_ptr.save(w)?;
+        self.start_address_ptr.save(w)
+    }
+
+    fn load(_r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        Err(StateError::MissingHost("MaxwellMmeState"))
+    }
+
+    fn restore(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        let ram = Vec::load(r)?;
+        let mut positions = Vec::new();
+        for _ in 0..r.get_len(6)? {
+            let index = SaveState::load(r)?;
+            let start_word = SaveState::load(r)?;
+            positions.push(MacroPosition { index, start_word });
+        }
+        self.import_snapshot(&ram, &positions)
+            .map_err(|_| StateError::Value("macros of the 3D engine"))?;
+        self.instruction_ptr.restore(r)?;
+        self.start_address_ptr.restore(r)
+    }
 }
 
 impl MaxwellMmeState {

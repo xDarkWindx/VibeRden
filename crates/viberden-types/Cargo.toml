@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+viberden-state = { path = "../viberden-state" }
+
 [lints]
 workspace = true
 

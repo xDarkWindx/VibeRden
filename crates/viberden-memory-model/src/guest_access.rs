@@ -199,7 +199,7 @@ impl Error for GuestAccessError {}
 ///
 /// Explicitly excludes alias mapping and permission transitions (`svcMapMemory` / `svcUnmapMemory`),
 /// which MUST only advance `MappingEpoch` and NEVER zero live physical pages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum KernelZeroKind {
     /// Newly allocated physical pages zero-initialized before first exposure to the guest.
     FreshAllocationZero,

@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use viberden_hw_spec::maxwell::MaxwellSpecError;
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 
 use super::{
     LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
@@ -36,6 +37,7 @@ const SHADOW_SCRATCH_BASE: u16 = 0x0D00;
 /// Discriminants match hardware `ShadowRamControl` (`Vibeden/src/video_core/engines/maxwell_3d.h`).
 #[repr(u32)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(viberden_state::SaveState)]
 pub enum ShadowRamControl {
     /// Writes update both shadow RAM and the active register bank (`0`).
     #[default]
@@ -452,6 +454,34 @@ pub(super) fn hash_of_register(idx: usize, value: u32) -> u128 {
     let half = |of: u128| u64::try_from(of & u128::from(u64::MAX)).unwrap_or(0);
     let [low, high] = [half(first), half(turned)];
     wide(low ^ KEYS[2], high ^ KEYS[3]) ^ turned
+}
+
+/// Registers and their shadow. A restored bank counts every register that differs as written, so
+/// whoever keeps something derived from the registers builds it anew.
+impl<const N: usize, const DIRTY_WORDS: usize> SaveState for RegisterBank<N, DIRTY_WORDS> {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.regs.save(w)?;
+        self.shadow.save(w)?;
+        self.shadow_control.save(w)
+    }
+
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        let mut bank = Self::new();
+        bank.restore(r)?;
+        Ok(bank)
+    }
+
+    fn restore(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        let regs = <[u32; N]>::load(r)?;
+        for (idx, (reg, new)) in self.regs.iter_mut().zip(regs).enumerate() {
+            let old = std::mem::replace(reg, new);
+            if old != new {
+                self.changes.note(idx, old, new);
+            }
+        }
+        self.shadow.restore(r)?;
+        self.shadow_control.restore(r)
+    }
 }
 
 impl<const N: usize, const DIRTY_WORDS: usize> Default for RegisterBank<N, DIRTY_WORDS> {

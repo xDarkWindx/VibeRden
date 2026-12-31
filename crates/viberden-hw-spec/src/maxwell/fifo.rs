@@ -113,7 +113,7 @@ impl GpfifoEntry {
 
 /// 3-bit pushbuffer method packet submission mode (`envytools/rnndb/fifo/dma-pusher`).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum SubmissionMode {
     /// Legacy incrementing method packet (`0`).
     IncreasingOld = 0,

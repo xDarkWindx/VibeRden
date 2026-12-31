@@ -20,7 +20,7 @@ pub const QUAD_VERTEX_STRIDE_BYTES: u32 = 24;
 pub const MAX_TARGET_DIMENSION: u32 = 16_384;
 
 /// Validated non-empty GPU virtual address range `[gpu_va, gpu_va + len)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, viberden_state::SaveState)]
 pub struct GpuVAddrRange {
     gpu_va: GpuVAddr,
     len: ByteLen,

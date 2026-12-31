@@ -212,7 +212,8 @@ pub struct Maxwell2dBlitOp {
 }
 
 /// Pure Fermi 2D (`0x902D`) blitter engine owning its `0x258`-word [`RegisterBank`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
+#[state(in_place)]
 pub struct Fermi2dEngine {
     regs: RegisterBank<FERMI_2D_REG_COUNT, FERMI_2D_DIRTY_WORDS>,
 }

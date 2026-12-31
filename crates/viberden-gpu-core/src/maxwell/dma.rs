@@ -208,7 +208,7 @@ pub fn remap_bytes_per_element(remap: DmaRemapControl) -> Result<(u64, u64), Max
 }
 
 /// Destination layout for a completed inline-to-memory (`0xA140`) upload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum I2mLayout {
     /// Pitch-linear destination upload.
     Linear {
@@ -253,7 +253,7 @@ pub struct I2mUploadOp {
     pub bytes: Box<[u8]>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct ActiveI2mUpload {
     dst_va: GpuVAddr,
     layout: I2mLayout,
@@ -264,7 +264,7 @@ struct ActiveI2mUpload {
 
 /// Pure register state and fragmentation-invariant inline upload accumulator for I2M (`0xA140`)
 /// and Maxwell 3D (`0xB197`) inline uploads.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, viberden_state::SaveState)]
 pub struct MaxwellI2mState {
     line_length_in: u32,
     line_count: u32,
@@ -668,7 +668,7 @@ pub(crate) struct DmaLaunchOutcome {
 }
 
 /// Pure register state for Maxwell DMA (`0xB0B5`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct MaxwellDmaState {
     semaphore_addr_high: u32,
     semaphore_addr_low: u32,

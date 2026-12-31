@@ -11,6 +11,7 @@ use viberden_hw_spec::maxwell::{
     MaxwellEngineClass, MaxwellSpecError, SubmissionMode, ampere_3d_reg, i2m_reg,
 };
 use viberden_memory_model::WritePos;
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle};
 
 use crate::pipeline::{
@@ -403,6 +404,29 @@ impl Eq for NativeRootTables {}
 impl Default for NativeRootTables {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl SaveState for NativeRootTables {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.tables.save(w)?;
+        self.selected.save(w)?;
+        self.offset.save(w)
+    }
+
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        let mut tables = Self::new();
+        tables.restore(r)?;
+        Ok(tables)
+    }
+
+    fn restore(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        self.tables.restore(r)?;
+        self.selected.restore(r)?;
+        self.offset.restore(r)?;
+        self.overall_gen = self.overall_gen.saturating_add(1);
+        self.generations = [self.overall_gen; Self::COUNT];
+        Ok(())
     }
 }
 
@@ -817,6 +841,7 @@ pub struct Maxwell3dDescriptorPool {
 
 /// Bound per-stage Maxwell 3D constant buffer slot (`BIND_GROUPS[stage].CONSTANT_BUFFER`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(viberden_state::SaveState)]
 pub struct Maxwell3dConstBufferBinding {
     /// 40-bit base GPU virtual address of the constant buffer.
     pub address: GpuVAddr,
@@ -2650,65 +2675,98 @@ impl Undrawn {
     reason = "each flag is one independent latch of the engine"
 )]
 #[derive(Debug, Clone)]
+#[derive(viberden_state::SaveState)]
+#[state(in_place)]
 pub struct Maxwell3dEngine {
     regs: RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
     mme: MaxwellMmeState,
     turing_mme: TuringMmeInterpreter,
+    #[state(skip, reason = "the front saves it with the group of channels")]
     turing_shared: Arc<Mutex<TuringMmeSharedContext>>,
+    #[state(skip, reason = "the front saves it with the group of channels")]
     turing_version: Arc<AtomicU64>,
+    #[state(skip, reason = "made from the program")]
     turing_snapshot_cache: Option<(u64, Arc<TuringMmeProgramSnapshot>)>,
     ampere_mode: bool,
     native_root_tables: NativeRootTables,
     upload: MaxwellI2mState,
+    #[state(skip, reason = "a setting of the session")]
     max_upload_bytes: usize,
     pending_macro: Option<u16>,
     macro_params: Vec<u32>,
+    #[state(skip, reason = "room for work")]
     macro_emitted_scratch: Vec<MmeEmittedMethod>,
+    #[state(skip, reason = "room for work")]
     macro_carried_releases_scratch: Vec<u16>,
+    #[state(skip, reason = "room for work")]
     macro_reg_undo_scratch: Vec<super::reg_file::RegUndoEntry>,
+    #[state(skip, reason = "room for work")]
     macro_cb_undo_scratch: Vec<(usize, usize, Option<Maxwell3dConstBufferBinding>)>,
+    #[state(skip, reason = "room for work")]
     macro_rt_undo_scratch: Vec<(usize, usize, u32, u64)>,
+    #[state(skip, reason = "room for work")]
     provisional_scratch: ProvisionalRegScratch,
     draw_indexed: bool,
     /// The indices of the next draw come in the pushbuffer.
     draw_inline_indexed: bool,
+    #[state(skip, reason = "only a report")]
     undrawn: Undrawn,
     draw_instance_offset: u32,
     /// What the condition of `RENDER_ENABLE_MODE` `2..=4` said when the mode was written.
     render_condition: RenderCondition,
+    #[state(skip, reason = "none is left at a cut")]
     render_mode_stand_ins: StandIns,
     #[expect(
         clippy::vec_box,
         reason = "the boxes are recycled as they are, moving the large state would defeat the pool"
     )]
+    #[state(skip, reason = "room for work")]
     draw_state_pool: Vec<Box<Maxwell3dDrawState>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled BackDrawBase boxes avoid per-DrawBase outer Box and ahead allocations"
     )]
+    #[state(skip, reason = "room for work")]
     draw_base_pool: Vec<Box<BackDrawBase>>,
     #[expect(
         clippy::vec_box,
         reason = "recycled delta containers retain heap vec capacities across draws"
     )]
+    #[state(skip, reason = "room for work")]
     draw_delta_pool: Vec<Box<BackDrawDelta>>,
+    #[state(skip, reason = "made from the registers")]
     cached_draw_state: Option<CachedDrawState>,
+    #[state(skip, reason = "made from the registers")]
     last_front_draw: Option<LastFrontDrawState>,
+    #[state(skip, reason = "made from the registers")]
     draw_state_numbers: DrawStateNumbers,
+    #[state(skip, reason = "room for work")]
     front_vs_scratch: Vec<Maxwell3dVertexStream>,
+    #[state(skip, reason = "belongs to the session")]
     exec_id: u64,
+    #[state(skip, reason = "none is left at a cut")]
     in_flight_fast_draw: Option<DrawStateGens>,
+    #[state(skip, reason = "none is left at a cut")]
     in_flight_fast_draw_count: u32,
+    #[state(skip, reason = "room for work")]
     root_tables_pool: Option<Box<NativeRootTables>>,
+    #[state(skip, reason = "a setting of the session")]
     fast_draw_capture: bool,
+    #[state(skip, reason = "counts in this session")]
     const_buffers_gen: u64,
+    #[state(skip, reason = "counts in this session")]
     const_buffers_stage_gens: [u64; NUM_BIND_GROUP_STAGES],
+    #[state(skip, reason = "counts in this session")]
     const_buffers_dirty_mask: u128,
     const_buffers:
         [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
+    #[state(skip, reason = "belongs to the session")]
     list_slots: Option<Arc<ListSlotTable>>,
+    #[state(skip, reason = "none is left at a cut")]
     list_draw_front: DrawListFront,
+    #[state(skip, reason = "room for work")]
     list_emits_scratch: Vec<TaggedWrite>,
+    #[state(skip, reason = "room for work")]
     list_releases_scratch: Vec<u16>,
 }
 
@@ -3712,6 +3770,19 @@ impl Maxwell3dEngine {
         )?;
         self.replace_stand_ins(paints);
         Ok(Some(paints))
+    }
+
+    /// Replaces every value that stands in for one that only the back knows, for a save state.
+    pub(crate) fn settle(
+        &mut self,
+        bus: &mut dyn GpuMemoryReader,
+        out: &mut Vec<Front3dOp>,
+    ) -> Result<(), MaxwellFrontError> {
+        let _ = self.settle_render_mode(Some(&mut *bus))?;
+        let mut params = std::mem::take(&mut self.macro_params);
+        let settled = self.settle_list_draw_regs(Some(bus), &mut params, out);
+        self.macro_params = params;
+        settled
     }
 
     fn replace_stand_ins(&mut self, paints: bool) {

@@ -15,6 +15,8 @@ use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
+
 /// Marker domain for GPU/host buffers.
 #[derive(Debug)]
 pub struct BufferDomain;
@@ -536,6 +538,70 @@ impl<D, T> SlotMap<D, T> {
     fn set_slot_generation_for_test(&mut self, index: u32, generation: u32) {
         let slot_idx = usize::try_from(index).unwrap();
         self.generations[slot_idx] = NonZeroU32::new(generation).unwrap();
+    }
+}
+
+impl<D> SaveState for Handle<D> {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        w.put_u32(self.index);
+        w.put_u32(self.generation.get());
+        Ok(())
+    }
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        let (index, generation) = (r.get_u32()?, r.get_u32()?);
+        Self::from_raw_parts(index, generation).ok_or(StateError::Value("handle"))
+    }
+}
+
+/// Every slot keeps its place and its generation: the handles that the guest and the other parts of
+/// the state have are numbers of this map.
+impl<D, T: SaveState> SaveState for SlotMap<D, T> {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.entries.save(w)?;
+        self.generations.save(w)?;
+        self.free_list.save(w)?;
+        w.put_u64(self.retired_slots);
+        Ok(())
+    }
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        let entries = Vec::<Option<T>>::load(r)?;
+        let generations = Vec::<NonZeroU32>::load(r)?;
+        let free_list = Vec::<u32>::load(r)?;
+        let retired_slots = r.get_u64()?;
+        let live = entries.iter().filter(|entry| entry.is_some()).count();
+        let is_free =
+            |&at: &u32| usize::try_from(at).is_ok_and(|at| matches!(entries.get(at), Some(None)));
+        if entries.len() != generations.len() || !free_list.iter().all(is_free) {
+            return Err(StateError::Value("slot map"));
+        }
+        let count = |len| u32::try_from(len).map_err(|_| StateError::Value("slot map"));
+        let live_count = count(live)?;
+        Ok(Self {
+            max_slots: count(entries.len())?.max(1),
+            entries,
+            generations,
+            free_list,
+            live_count,
+            high_water_live: live_count,
+            retired_slots,
+            capacity_rejections: 0,
+            stale_lookups: AtomicU64::new(0),
+            out_of_bounds_lookups: AtomicU64::new(0),
+            _domain: PhantomData,
+        })
+    }
+    /// The limit is a matter of the session, so the map that is there keeps its own.
+    fn restore(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        let loaded = Self::load(r)?;
+        if loaded.entries.len() > usize::try_from(self.max_slots).unwrap_or(usize::MAX) {
+            return Err(StateError::Value("slot map"));
+        }
+        let max_slots = self.max_slots;
+        *self = Self {
+            max_slots,
+            ..loaded
+        };
+        Ok(())
     }
 }
 

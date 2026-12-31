@@ -12,7 +12,7 @@ use super::{MaxwellSpecError, bits_u32, u32_to_u8_masked};
 /// Maxwell / Tegra X1 and Switch 2 / Ampere GPU engine class identifiers
 /// (`cla26f.h`, `clc797.h`, `clc7c0.h`, `clc7b5.h`, `clc56f.h`, `puller.h:30-40`).
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum MaxwellEngineClass {
     /// NV01 host timer engine (`NV01_TIMER`).
     Nv01Timer = 0x0004,
@@ -460,7 +460,7 @@ impl LaunchDma {
 }
 
 /// Decoded block-linear block-size register (`clb0b5.h`, `maxwell_dma.h:45-50`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct DmaBlockSize {
     /// Log2 block width in GOBs (bits `[0..4)`).
     pub width_log2: u8,

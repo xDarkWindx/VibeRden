@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 use viberden_types::GpuVAddr;
 
 use super::mme_turing_hle::{NativeMacroHleId, match_turing_macro, try_run_native_macro_hle};
@@ -669,6 +670,37 @@ impl Default for TuringMmeProgramStore {
     }
 }
 
+/// The program that the guest loaded, as words. The decoded form comes from them.
+impl SaveState for TuringMmeProgramStore {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.code_ram.save(w)?;
+        self.positions.save(w)?;
+        self.write_offset.save(w)?;
+        self.start_address_ptr.save(w)
+    }
+
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        let mut store = Self::new();
+        store.restore(r)?;
+        Ok(store)
+    }
+
+    fn restore(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        let words = Vec::<u32>::load(r)?;
+        if words.len() != self.code_ram.len() {
+            return Err(StateError::Value("macros of the engines of Ampere"));
+        }
+        self.write_offset = 0;
+        for word in words {
+            self.push_instruction_word(word)
+                .map_err(|_| StateError::Value("macros of the engines of Ampere"))?;
+        }
+        self.positions.restore(r)?;
+        self.write_offset.restore(r)?;
+        self.start_address_ptr.restore(r)
+    }
+}
+
 impl TuringMmeProgramStore {
     /// Creates a zeroed Turing MME64 instruction RAM and empty macro table.
     #[must_use]
@@ -825,6 +857,28 @@ impl Default for TuringMmeSharedContext {
     }
 }
 
+impl SaveState for TuringMmeSharedContext {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.graphics.save(w)?;
+        self.compute.save(w)?;
+        self.compute_uploaded.save(w)
+    }
+
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        let mut context = Self::new();
+        context.restore(r)?;
+        Ok(context)
+    }
+
+    fn restore(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        self.graphics.restore(r)?;
+        self.compute.restore(r)?;
+        self.compute_uploaded.restore(r)?;
+        self.version.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+}
+
 impl TuringMmeSharedContext {
     /// Creates a new TSG-scoped shared MME64 context.
     #[must_use]
@@ -926,13 +980,19 @@ pub struct TuringMmeExecReport {
 
 /// Pure Turing/Ampere MME64 interpreter owning per-engine persistent Data RAM (`0xC00` words),
 /// execution limits, and deterministic counters.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
+#[state(in_place)]
 pub struct TuringMmeInterpreter {
+    #[state(skip, reason = "a setting of the session")]
     limits: TuringMmeLimits,
+    #[state(skip, reason = "only a report")]
     counters: TuringMmeCounters,
     dram: Box<[u32]>,
+    #[state(skip, reason = "room for work")]
     dram_undo_scratch: Vec<(usize, u32)>,
+    #[state(skip, reason = "room for work")]
     dma_fifo_scratch: Box<[u32]>,
+    #[state(skip, reason = "room for work")]
     dma_raw_bytes_scratch: Vec<u8>,
 }
 

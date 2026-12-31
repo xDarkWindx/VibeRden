@@ -672,7 +672,7 @@ pub struct NativeQmdSignalOutcome {
     pub dispatches_skipped: u64,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 struct NativeQmdSlotState {
     dependencies: i32,
     deferred: i32,
@@ -687,7 +687,7 @@ struct NativeQmdSlotState {
 /// deferred decrements/increments (`action 7`/`12`), schedule/reload (`action 2`/`3`), all three
 /// semaphore release slots (`words 24, 28, 52`, both store and reduction-add), and dependent QMD
 /// chaining (`word 15`/`16`) with a bounded 256-entry chain cap and bounded address history.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct NativeQmdScheduler {
     max_states: usize,
     states: BTreeMap<u64, NativeQmdSlotState>,
@@ -1049,22 +1049,31 @@ impl SharedFrontComputeState {
 }
 
 /// Pure Kepler/Maxwell Compute (`0xB1C0`) and Ampere Compute (`0xC7C0`) engine.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
+#[state(in_place)]
 pub struct MaxwellComputeEngine {
     regs: RegisterBank<MAXWELL_COMPUTE_REG_COUNT, MAXWELL_COMPUTE_DIRTY_WORDS>,
     native_regs: Box<[u32]>,
     upload: MaxwellI2mState,
     ampere_mode: bool,
     turing_mme: TuringMmeInterpreter,
+    #[state(skip, reason = "saved by the front, which has the same one")]
     turing_shared: Arc<Mutex<TuringMmeSharedContext>>,
+    #[state(skip, reason = "saved by the front, which has the same one")]
     turing_version: Arc<AtomicU64>,
+    #[state(skip, reason = "made from the program")]
     turing_snapshot_cache: Option<(u64, Arc<TuringMmeProgramSnapshot>)>,
+    #[state(skip, reason = "saved by the front, which has the same one")]
     qmd_scheduler: Arc<Mutex<NativeQmdScheduler>>,
+    #[state(skip, reason = "belongs to the session")]
     list_slots: Option<Arc<ListSlotTable>>,
+    #[state(skip, reason = "belongs to the session")]
     waiters: AcquireWaiters,
     pending_macro: Option<u16>,
     macro_params: Vec<u32>,
+    #[state(skip, reason = "room for work")]
     macro_emitted_scratch: Vec<MmeEmittedMethod>,
+    #[state(skip, reason = "room for work")]
     overlay_scratch: ComputeOverlayScratch,
 }
 

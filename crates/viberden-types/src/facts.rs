@@ -16,7 +16,7 @@ pub enum HostRole {
 }
 
 /// Target console platform derived from the loaded title (`docs/architecture.md` §6.3, D3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum Platform {
     /// Nintendo Switch 1 (64-bit bring-up scaffold).
     Switch1,
@@ -26,7 +26,9 @@ pub enum Platform {
 
 /// 64-bit HOS title / program identifier.
 #[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, viberden_state::SaveState,
+)]
 pub struct TitleId(u64);
 
 impl TitleId {
@@ -52,7 +54,7 @@ impl fmt::Display for TitleId {
 /// Distinct writer identity for per-writer `CpuWriteLog` queues (`docs/architecture.md` §7.2, §8.2.1).
 ///
 /// Separates guest CPU cores from HLE service writers so neither shares a lock-free queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, viberden_state::SaveState)]
 pub enum WriterId {
     /// Guest virtual CPU core (`0..4` on Switch 1, `0..6` on Switch 2).
     CpuCore(u8),
@@ -65,6 +67,7 @@ macro_rules! define_u64_fact {
         $(#[$meta])*
         #[repr(transparent)]
         #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(viberden_state::SaveState)]
         pub struct $name(u64);
 
         impl $name {
@@ -208,7 +211,7 @@ pub enum VisibilityState {
 /// The exact half-space distance `2^31` (`0x8000_0000`) is ambiguous and returns `false` from
 /// [`Self::is_after`] and `None` from [`Self::checked_distance`].
 #[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct SerialU32(u32);
 
 impl SerialU32 {

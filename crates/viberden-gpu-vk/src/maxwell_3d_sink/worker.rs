@@ -428,7 +428,7 @@ impl CbufData {
     #[inline]
     #[must_use]
     pub(crate) fn from_found(found: Arc<FoundConstants>) -> Self {
-        let len = u32::try_from(found.bytes.len()).unwrap_or(u32::MAX);
+        let len = found.bytes_len;
         Self::Found(found, len)
     }
 
@@ -1730,13 +1730,28 @@ impl WorkerState {
         self.ensure_session_inner(target, true)
     }
 
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "hot per-draw session pointer lookup")]
     fn ensure_session_resident(
         &mut self,
         target: &ActiveSessionKey,
     ) -> Result<&mut Maxwell3dVkSession, VkBackendError> {
+        if target.format_len > 0
+            && self.config.resolution_scale == ResolutionScale::Native
+            && self.session.as_ref().is_some_and(|s| {
+                !session_needs_recreate_for_samples(s.sample_count(), target.sample_count)
+            })
+        {
+            return self
+                .session
+                .as_mut()
+                .ok_or(VkBackendError::RecorderStateViolation("session_missing"));
+        }
         self.ensure_session_inner(target, false)
     }
 
+    #[cold]
+    #[inline(never)]
     fn ensure_session_inner(
         &mut self,
         target: &ActiveSessionKey,

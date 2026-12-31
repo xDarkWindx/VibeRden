@@ -185,31 +185,38 @@ pub struct DrawConstantNeeds {
 /// - nobody but inline constants wrote to the 2 MiB of memory around `phys` since: the count of
 ///   those writes is still `writes`;
 /// - no program or image of the GPU has newer bytes for it.
+///
+/// `#[repr(C, align(64))]` places `FoundConstants` on a separate 64-byte cache line from
+/// `ArcInner::{strong, weak}` so `Arc::clone`/`Arc::drop` atomics on `gpu-front` and `vk-worker`
+/// never bounce the read-only metadata line read by `gpu-back` on every draw.
+#[repr(C, align(64))]
 #[derive(Debug, Clone)]
 pub struct FoundConstants {
-    /// The bytes, as long as the shader wants them.
-    pub bytes: ConstBytes,
-    /// Two windows with the same number have the same bytes.
-    pub id: u64,
-    /// Where the guest bound them.
-    pub va: u64,
-    /// How many of the bytes are from memory.
-    pub read: u32,
     /// Where they are in the memory of the guest, in one piece.
     pub phys: u64,
     /// Writes to that part of the memory before the bytes were read.
     pub writes: u64,
+    /// Where the guest bound them.
+    pub va: u64,
+    /// Two windows with the same number have the same bytes.
+    pub id: u64,
+    /// How many of the bytes are from memory.
+    pub read: u32,
+    /// Cached `bytes.len()` so `gpu-back` verifies lengths from cache line 1 without touching `bytes`.
+    pub bytes_len: u32,
     /// Shared 2 MiB wide non-inline write epoch paired with `ni_page_fines[..ni_page_count]`.
     pub ni_wide_epoch: u32,
-    /// Per-4 KiB-page fine non-inline write epochs covering `[phys, phys + read)` (up to 16 pages =
-    /// 64 KiB, covering the full hardware constant buffer limit), immune to inline cbuf writes so
-    /// `gpu-back` skips `bytes_equal_physical` on 2 MiB region collisions.
-    pub ni_page_fines: [u32; 16],
     /// Number of valid entries in `ni_page_fines` (`0..=16`); `0` disables the per-page fast path.
     pub ni_page_count: u8,
     /// One-shot hint to `gpu-back` to RO-arm `[va, va + read)` after repeated unchanged cross-submit
     /// reads so subsequent submits skip `read_constants_if_changed` via `armed_reg_epoch`.
     pub request_arm_ro: bool,
+    /// Per-4 KiB-page fine non-inline write epochs covering `[phys, phys + read)` (up to 16 pages =
+    /// 64 KiB, covering the full hardware constant buffer limit), immune to inline cbuf writes so
+    /// `gpu-back` skips `bytes_equal_physical` on 2 MiB region collisions.
+    pub ni_page_fines: [u32; 16],
+    /// The bytes, as long as the shader wants them.
+    pub bytes: ConstBytes,
 }
 
 /// What the front has for one draw.
@@ -1863,17 +1870,19 @@ impl TrackerState {
         if copy.pending_arm_ro {
             copy.pending_arm_ro = false;
             let (bytes, id) = copy.handed.as_ref()?;
+            let bytes_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
             return Some(Arc::new(FoundConstants {
-                bytes: bytes.clone(),
-                id: *id,
-                va: key.va,
-                read: key.read,
                 phys: copy.phys,
                 writes: copy.writes,
+                va: key.va,
+                id: *id,
+                read: key.read,
+                bytes_len,
                 ni_wide_epoch: ni_wide,
-                ni_page_fines: ni_fines,
                 ni_page_count: ni_count,
                 request_arm_ro: true,
+                ni_page_fines: ni_fines,
+                bytes: bytes.clone(),
             }));
         }
         if !bytes_rebuilt
@@ -1899,17 +1908,19 @@ impl TrackerState {
             return Some(Arc::clone(arc));
         }
         let (bytes, id) = copy.handed.as_ref()?;
+        let bytes_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         let arc = Arc::new(FoundConstants {
-            bytes: bytes.clone(),
-            id: *id,
-            va: key.va,
-            read: key.read,
             phys: copy.phys,
             writes: copy.writes,
+            va: key.va,
+            id: *id,
+            read: key.read,
+            bytes_len,
             ni_wide_epoch: ni_wide,
-            ni_page_fines: ni_fines,
             ni_page_count: ni_count,
             request_arm_ro: false,
+            ni_page_fines: ni_fines,
+            bytes: bytes.clone(),
         });
         copy.handed_found = Some(Arc::clone(&arc));
         Some(arc)

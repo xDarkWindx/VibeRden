@@ -456,17 +456,19 @@ impl DataStage {
 
     #[inline]
     pub(super) fn recycle_fetched_ssbos(&mut self, mut fetched: FetchedDrawSsbos) {
-        fetched.slices.clear();
-        fetched.ranges.clear();
-        fetched.range_min_ends.clear();
-        fetched.writebacks.clear();
-        fetched.range_owners.clear();
-        fetched.written.clear();
-        self.scratch_ssbo_acc.slices = fetched.slices;
-        self.scratch_ssbo_acc.ranges = fetched.ranges;
-        self.scratch_ssbo_acc.min_ends = fetched.range_min_ends;
-        self.scratch_ssbo_acc.writebacks = fetched.writebacks;
-        self.scratch_ssbo_owners = fetched.range_owners;
+        macro_rules! keep_larger {
+            ($dst:expr, $src:expr) => {
+                $src.clear();
+                if $src.capacity() > $dst.capacity() {
+                    $dst = $src;
+                }
+            };
+        }
+        keep_larger!(self.scratch_ssbo_acc.slices, fetched.slices);
+        keep_larger!(self.scratch_ssbo_acc.ranges, fetched.ranges);
+        keep_larger!(self.scratch_ssbo_acc.min_ends, fetched.range_min_ends);
+        keep_larger!(self.scratch_ssbo_acc.writebacks, fetched.writebacks);
+        keep_larger!(self.scratch_ssbo_owners, fetched.range_owners);
     }
 
     #[inline(always)]
@@ -518,11 +520,24 @@ impl DataStage {
         {
             self.scratch_vertex_layout = v;
         }
-        if let Some(ref v) = recycled.fetched_ssbos
-            && v.slices.capacity() > self.scratch_ssbo_acc.slices.capacity()
-            && let Some(taken) = recycled.fetched_ssbos.take()
-        {
-            self.recycle_fetched_ssbos(taken);
+        if let Some(ref mut v) = recycled.fetched_ssbos {
+            macro_rules! swap_vec_if_larger {
+                ($dst:expr, $src:expr) => {
+                    if $src.capacity() > $dst.capacity() {
+                        $src.clear();
+                        if $dst.capacity() == 0 {
+                            $dst = std::mem::take(&mut $src);
+                        } else {
+                            std::mem::swap(&mut $dst, &mut $src);
+                        }
+                    }
+                };
+            }
+            swap_vec_if_larger!(self.scratch_ssbo_acc.slices, v.slices);
+            swap_vec_if_larger!(self.scratch_ssbo_acc.ranges, v.ranges);
+            swap_vec_if_larger!(self.scratch_ssbo_acc.min_ends, v.range_min_ends);
+            swap_vec_if_larger!(self.scratch_ssbo_acc.writebacks, v.writebacks);
+            swap_vec_if_larger!(self.scratch_ssbo_owners, v.range_owners);
         }
         swap_if_larger!(self.scratch_early_copies, recycled.early_copies);
     }

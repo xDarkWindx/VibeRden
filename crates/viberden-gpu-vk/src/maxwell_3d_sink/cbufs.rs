@@ -3865,7 +3865,7 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
             }
             .lens(bound.size, zero_past_range)
         };
-        if found.read != exp_read || found.bytes.len() != exp_len as usize {
+        if found.read != exp_read || found.bytes_len != exp_len {
             return false;
         }
     }

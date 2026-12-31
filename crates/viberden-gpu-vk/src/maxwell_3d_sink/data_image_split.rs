@@ -2169,6 +2169,17 @@ impl SplitImageStage {
         }
     }
 
+    /// Flushes any pending async CPU surface copies (`CopyForCpu`) to the Vulkan worker before
+    /// waking guest CPU threads via syncpoints, semaphores, or reports.
+    #[inline]
+    pub fn flush_cpu_copies_if_pending(&mut self) -> Result<(), GpuExecError> {
+        if !self.image.has_drawn_for_cpu() {
+            return Ok(());
+        }
+        self.image.ask_for_cpu_copies()?;
+        self.image.flush_pending_async_msgs_only()
+    }
+
     /// Flushes any buffered recycled draw/compute scratch back to `SplitDataStage` in one batch.
     #[inline]
     pub fn flush_return_batch(&mut self) {
@@ -2508,7 +2519,13 @@ impl SplitImageStage {
                 op_seq,
                 work_seq,
                 report,
-            } => self.image.write_report(&report, work_seq, op_seq, bus),
+            } => {
+                if self.image.has_drawn_for_cpu() {
+                    self.image.ask_for_cpu_copies()?;
+                    self.image.flush_pending_async_msgs_only()?;
+                }
+                self.image.write_report(&report, work_seq, op_seq, bus)
+            }
             ImageOpInner::LinearSsboClear {
                 target,
                 content_id,

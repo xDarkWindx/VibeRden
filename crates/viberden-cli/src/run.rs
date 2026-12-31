@@ -13442,6 +13442,7 @@ impl AsyncGpuPipelineBackend {
                                             } => {
                                                 executed_ops = true;
                                                 if current_error.is_none() {
+                                                    let _ = split_image.flush_cpu_copies_if_pending();
                                                     let _g = viberden_gpu_vk::enter_image_op_seq(
                                                         op_seq,
                                                     );
@@ -13487,6 +13488,7 @@ impl AsyncGpuPipelineBackend {
                                             } => {
                                                 executed_ops = true;
                                                 if current_error.is_none() {
+                                                    let _ = split_image.flush_cpu_copies_if_pending();
                                                     let _g = viberden_gpu_vk::enter_image_op_seq(
                                                         op_seq,
                                                     );
@@ -13544,6 +13546,7 @@ impl AsyncGpuPipelineBackend {
                                             } => {
                                                 executed_ops = true;
                                                 if current_error.is_none() {
+                                                    let _ = split_image.flush_cpu_copies_if_pending();
                                                     let res = with_img_bus!(
                                                         op_seq,
                                                         as_view,
@@ -13579,6 +13582,7 @@ impl AsyncGpuPipelineBackend {
                                                 viberden_frame_trace::point(viberden_frame_trace::Kind::Syncpoint, u64::from(id));
                                                 executed_ops = true;
                                                 if current_error.is_none() {
+                                                    let _ = split_image.flush_cpu_copies_if_pending();
                                                     if current_local.increment_sync(id, 1).is_none()
                                                     {
                                                         current_error = Some((
@@ -13643,6 +13647,9 @@ impl AsyncGpuPipelineBackend {
                                 }
                                 if pending_commit_seq != 0 {
                                     split_image.commit_progress(pending_commit_seq);
+                                }
+                                if current_error.is_none() {
+                                    let _ = split_image.flush_cpu_copies_if_pending();
                                 }
                                 split_image.flush_return_batch();
                                 drop(as_view_opt);

@@ -214,14 +214,14 @@ impl CpuCopies {
         true
     }
 
-    /// Waits for the copy of `image_id` as `written` left it, if it is on its way, and tells whether
-    /// it is there.
+    /// Waits for the copy of `image_id` as `written` (or a newer write that superseded it in the
+    /// page ledger) left it, if it is on its way, and tells whether it is there.
     pub(super) fn wait(&self, image_id: u64, written: WorkSeq) -> bool {
         let of_write = |table: &Table| {
             table
                 .copies
                 .get(&image_id)
-                .filter(|copy| copy.written == written)
+                .filter(|copy| copy.written >= written)
                 .map(|copy| copy.pieces.is_some())
         };
         let (table, _) = self
@@ -385,6 +385,12 @@ impl ImageStage {
             self.mark_written(image_id, &phys_ranges, work_seq, bus)?;
         }
         Ok(())
+    }
+
+    /// Whether any watched CPU-read surface was drawn and has not yet had its async copy asked.
+    #[inline]
+    pub(super) fn has_drawn_for_cpu(&self) -> bool {
+        !self.drawn_for_cpu.drawn.is_empty()
     }
 
     /// Asks for the copies of what this submit has drawn.

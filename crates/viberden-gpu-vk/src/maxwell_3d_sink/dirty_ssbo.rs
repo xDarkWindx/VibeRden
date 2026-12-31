@@ -1393,6 +1393,20 @@ impl DirtySsboIndex {
         self.mutation_gen.load(Ordering::Acquire)
     }
 
+    /// Returns `Some(mutation_gen)` when no async/synchronous SSBO landing is currently in flight,
+    /// allowing `DataGpuMemoryBus` to memoize non-overlapping constant-buffer pages safely.
+    #[inline]
+    pub(super) fn mutation_gen_if_no_in_flight(&self) -> Option<u64> {
+        if self.in_flight.count() != 0 {
+            return None;
+        }
+        let mut_gen = self.mutation_gen.load(Ordering::Acquire);
+        if self.in_flight.count() != 0 {
+            return None;
+        }
+        Some(mut_gen)
+    }
+
     #[inline]
     pub(super) fn dirty_pages_gen(&self) -> u64 {
         self.dirty_pages_gen.load(Ordering::Acquire)

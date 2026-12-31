@@ -2654,6 +2654,11 @@ struct CliBusScratch {
     /// Reusable 4 KiB scratch buffer for `diff_hot_physical_pages_batch` (eliminates per-call
     /// 4 KiB stack zero-initialization on `gpu-back`).
     hot_diff_tail: Box<[u8; 4096]>,
+    /// Epoch triple `(dirty_surface_gen, dirty_ssbo_gen, image_writes_gen)` validating
+    /// `cbuf_not_owed_pages` for O(1) GPU-owed rejection inside `verify_constants_ahead_batch`.
+    cbuf_not_owed_epoch: (u64, u64, u64),
+    cbuf_not_owed_gen: u32,
+    cbuf_not_owed_pages: Box<[(u64, u32); 1024]>,
 }
 
 impl CliBusScratch {
@@ -2716,6 +2721,9 @@ impl Default for CliBusScratch {
             inline_bulk_gen: 1,
             verified_equal_cbufs: Box::new([(0, 0, 0, [0; 4], 0); 1024]),
             hot_diff_tail: Box::new([0u8; 4096]),
+            cbuf_not_owed_epoch: (u64::MAX, u64::MAX, u64::MAX),
+            cbuf_not_owed_gen: 1,
+            cbuf_not_owed_pages: Box::new([(0, 0); 1024]),
         }
     }
 }
@@ -12518,14 +12526,46 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let ni_epochs = primary.map(|p| p.host().non_inline_region_write_epochs_slice());
 
         // Extract hot cache-line-0 metadata `(phys, writes, read, present)` once while coalescing
-        // duplicate/adjacent `(phys, len)` intervals across VS/FS bindings so the 98% `Clean` path
-        // never dereferences `Arc<FoundConstants>` a second time and overlap filters scan 2-3x fewer ranges.
+        // duplicate/adjacent `(phys, len)` intervals across VS/FS bindings. When no unknown image
+        // write or in-flight SSBO land is active, memoize verified not-owed 4 KiB pages in an
+        // L1-resident direct-mapped table keyed by `(dirty_surface_gen, dirty_ssbo_gen, iw_gen)`
+        // so steady-state draws skip all three overlap filters in O(1).
         let mut meta = [(0_u64, 0_u64, 0_u32, false); 32];
         let need_ranges = if iw_has_unknown {
             surf_active || ssbo_active
         } else {
             iw_need_check || surf_active || ssbo_active
         };
+        let mut scratch = None;
+        let mut scratch_attempted = false;
+        let not_owed_epoch = if need_ranges && !iw_has_unknown {
+            let surf_gen = land_handle.map_or(0, |h| h.dirty_surface_generation());
+            let ssbo_gen = if ssbo_active {
+                land_handle.and_then(|h| h.dirty_ssbo_mutation_gen_if_no_in_flight())
+            } else {
+                Some(0)
+            };
+            ssbo_gen.map(|sg| (surf_gen, sg, self.image_writes.write_gen()))
+        } else {
+            None
+        };
+        let mut not_owed_gen = 0_u32;
+        if let Some(cur_epoch) = not_owed_epoch {
+            scratch = self.inner.scratch.try_borrow_mut().ok();
+            scratch_attempted = true;
+            if let Some(ref mut s) = scratch {
+                if s.cbuf_not_owed_epoch != cur_epoch {
+                    s.cbuf_not_owed_epoch = cur_epoch;
+                    if s.cbuf_not_owed_gen < u32::MAX {
+                        s.cbuf_not_owed_gen = s.cbuf_not_owed_gen.wrapping_add(1);
+                    } else {
+                        s.cbuf_not_owed_pages.fill((0, 0));
+                        s.cbuf_not_owed_gen = 1;
+                    }
+                }
+                not_owed_gen = s.cbuf_not_owed_gen;
+            }
+        }
         let mut batch_ranges = [(0_u64, 0_u64); 32];
         let mut n_ranges = 0_usize;
         let mut any_nonzero = false;
@@ -12550,6 +12590,27 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 any_nonzero = true;
                 if need_ranges {
                     let len = u64::from(read);
+                    if not_owed_gen != 0
+                        && let Some(ref s) = scratch
+                    {
+                        let p0 = phys >> 12;
+                        let p1 = phys.saturating_add(len.saturating_sub(1)) >> 12;
+                        if p1.saturating_sub(p0) <= 3 {
+                            let mut all_clean = true;
+                            let mut pg = p0;
+                            while pg <= p1 {
+                                if s.cbuf_not_owed_pages[(pg as usize) & 1023] != (pg, not_owed_gen)
+                                {
+                                    all_clean = false;
+                                    break;
+                                }
+                                pg = pg.saturating_add(1);
+                            }
+                            if all_clean {
+                                continue;
+                            }
+                        }
+                    }
                     // O(1) merge against the previous interval (avoids O(N^2) inner scan per draw).
                     if n_ranges > 0
                         && let Some(end) = phys.checked_add(len)
@@ -12574,7 +12635,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             (false, false, false)
         } else if iw_has_unknown && !need_ranges {
             (true, false, false)
-        } else if need_ranges {
+        } else if need_ranges && n_ranges > 0 {
             let batch_slice = &batch_ranges[..n_ranges];
             (
                 if iw_has_unknown {
@@ -12592,8 +12653,26 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         };
 
         let any_owed = any_iw || any_surf || any_ssbo;
-        let mut scratch = None;
-        let mut scratch_attempted = false;
+        if !any_owed
+            && not_owed_gen != 0
+            && n_ranges > 0
+            && let Some(ref mut s) = scratch
+        {
+            for &(r_pa, r_len) in &batch_ranges[..n_ranges] {
+                if r_len == 0 {
+                    continue;
+                }
+                let p0 = r_pa >> 12;
+                let p1 = r_pa.saturating_add(r_len.saturating_sub(1)) >> 12;
+                if p1.saturating_sub(p0) <= 3 {
+                    let mut pg = p0;
+                    while pg <= p1 {
+                        s.cbuf_not_owed_pages[(pg as usize) & 1023] = (pg, not_owed_gen);
+                        pg = pg.saturating_add(1);
+                    }
+                }
+            }
+        }
         let mut last_reg: (usize, Option<u64>) = (usize::MAX, None);
         for i in 0..n_check {
             if (same_as_prev_mask & (1_u32 << i)) != 0 {

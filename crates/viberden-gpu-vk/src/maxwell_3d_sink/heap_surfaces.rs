@@ -195,28 +195,47 @@ impl SeenSurfaces {
             seen.round == round
         });
         if clean_slices_changed || cur_host != self.last_host_epoch {
-            let mut slices: Vec<&[(viberden_types::PageIndex, viberden_types::ContentEpoch)]> =
-                Vec::new();
             let mut untracked = false;
-            for surface in surfaces.iter() {
-                if !surface.dirty_on_gpu
-                    && self
-                        .by_image
-                        .get(&surface.image_id)
-                        .is_some_and(|s| !s.drawn && s.usable)
-                {
-                    if surface.page_stamps.is_empty() {
+            let mut any_clean_regions = false;
+            for seen in self.by_image.values() {
+                if !seen.drawn && seen.usable {
+                    if seen.region_epochs.is_empty() {
                         untracked = true;
                     } else {
-                        slices.push(&surface.page_stamps);
+                        any_clean_regions = true;
                     }
                 }
             }
             self.has_untracked_clean = untracked;
-            self.clean_regions = if slices.is_empty() {
+            self.clean_regions = if !any_clean_regions {
                 ArmedRegionEpochs::NONE
+            } else if let Some(merged) = ArmedRegionEpochs::merge_from(
+                bus,
+                self.by_image
+                    .values()
+                    .filter(|s| !s.drawn && s.usable && !s.region_epochs.is_empty())
+                    .map(|s| &s.region_epochs),
+            ) {
+                merged
             } else {
-                ArmedRegionEpochs::capture_from_slices(bus, &slices)
+                let mut slices: Vec<&[(viberden_types::PageIndex, viberden_types::ContentEpoch)]> =
+                    Vec::new();
+                for surface in surfaces.iter() {
+                    if !surface.dirty_on_gpu
+                        && !surface.page_stamps.is_empty()
+                        && self
+                            .by_image
+                            .get(&surface.image_id)
+                            .is_some_and(|s| !s.drawn && s.usable)
+                    {
+                        slices.push(&surface.page_stamps);
+                    }
+                }
+                if slices.is_empty() {
+                    ArmedRegionEpochs::NONE
+                } else {
+                    ArmedRegionEpochs::capture_from_slices(bus, &slices)
+                }
             };
         }
         self.last_armed_epoch = cur_armed;

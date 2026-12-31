@@ -322,7 +322,7 @@ fn record_draw_invocation(
     mesh_dev: Option<&ash::ext::mesh_shader::Device>,
 ) -> Res<()> {
     record_counted(dev, cb, transient.zpass_query, || {
-        record_draw_invocation_cached(dev, cb, pipe, kind, transient, None, mesh_dev, None)
+        record_draw_invocation_cached(dev, cb, pipe, kind, transient, None, None, mesh_dev, None)
     })
 }
 
@@ -367,6 +367,7 @@ pub(super) fn record_draw_invocation_cached(
     kind: DrawKind<'_>,
     transient: &DrawTransient,
     bound_ib: Option<&mut Option<(vk::Buffer, u64, vk::IndexType)>>,
+    bound_instance_id_offset: Option<&mut Option<(vk::PipelineLayout, u32)>>,
     mesh_dev: Option<&ash::ext::mesh_shader::Device>,
     list_slots: Option<&super::list_slots::ListSlotBuffer>,
 ) -> Res<()> {
@@ -408,15 +409,26 @@ pub(super) fn record_draw_invocation_cached(
         | DrawKind::Indexed {
             instance_id_offset, ..
         }) = kind;
-        // SAFETY: `cb` is recording and `pipe.pipeline_layout` declares this vertex-stage range.
-        unsafe {
-            dev.cmd_push_constants(
-                cb,
-                pipe.pipeline_layout,
-                vk::ShaderStageFlags::VERTEX,
-                DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.offset,
-                &instance_id_offset.to_ne_bytes(),
-            );
+        let want = (pipe.pipeline_layout, instance_id_offset);
+        let need_push = match bound_instance_id_offset {
+            Some(slot) if *slot == Some(want) => false,
+            Some(slot) => {
+                *slot = Some(want);
+                true
+            }
+            None => true,
+        };
+        if need_push {
+            // SAFETY: `cb` is recording and `pipe.pipeline_layout` declares this vertex-stage range.
+            unsafe {
+                dev.cmd_push_constants(
+                    cb,
+                    pipe.pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    DRAW_INSTANCE_OFFSET_PUSH_CONSTANT.offset,
+                    &instance_id_offset.to_ne_bytes(),
+                );
+            }
         }
     }
     match kind {

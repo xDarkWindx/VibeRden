@@ -1442,7 +1442,7 @@ fn image_key(&(binding, info): &(u32, vk::DescriptorImageInfo)) -> ImageKey {
     )
 }
 
-const DESC_CACHE_MAX_BUFS: usize = 32;
+pub(super) const DESC_CACHE_MAX_BUFS: usize = 32;
 const DESC_CACHE_MAX_IMGS: usize = 24;
 
 #[derive(Clone, Copy, Eq)]
@@ -1816,6 +1816,9 @@ pub(super) struct DescSetCache {
     /// Most recently inserted slab index per `set_layout_raw` (updated on insert only; used for
     /// zero-hit-cost persistent miss diagnostics).
     last_by_layout: FxHashMap<u64, u32>,
+    /// Monotonic generation bumped on every [`Self::clear`] (pool reset/rotation), allowing
+    /// pipeline-cached fixed dynamic-UBO sets to validate in O(1).
+    clear_gen: u64,
 }
 
 impl Default for DescSetCache {
@@ -1831,6 +1834,7 @@ impl Default for DescSetCache {
             referenced_handles: FxHashSet::default(),
             handle_to_entries: FxHashMap::default(),
             last_by_layout: FxHashMap::default(),
+            clear_gen: 1,
         }
     }
 }
@@ -1846,6 +1850,12 @@ impl DescSetCache {
         self.referenced_handles.clear();
         self.handle_to_entries.clear();
         self.last_by_layout.clear();
+        self.clear_gen = self.clear_gen.wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    pub(super) const fn clear_gen(&self) -> u64 {
+        self.clear_gen
     }
 
     #[inline]
@@ -2403,6 +2413,208 @@ pub(super) fn prepare_descriptors(
     let has_resident_ubos = resident_ssbos.has_resident_ubos();
     let has_indirect_ubo_patches =
         indirect_ubo_patch.is_some_and(|(_, _, patches)| !patches.is_empty());
+
+    // Ultra-fast O(1) path for bindless-heap graphics pipelines whose set 0 contains ONLY
+    // fixed-size dynamic UBO bindings: skips `DescriptorBufferInfo` construction, `DescSetCache`
+    // hashing, and `matches_entry` validation entirely once cached on `pipe`.
+    if pipe.fixed_dynamic_ubo_only
+        && allow_persistent_desc
+        && cbufs.len() == pipe.cbuf_bindings.len()
+        && !has_resident_ubos
+        && !has_indirect_ubo_patches
+        && persistent_pool != vk::DescriptorPool::null()
+        && ubo_gpu_copies.as_deref().is_none_or(Vec::is_empty)
+        && let (Some((ring, safe_end_abs)), Some(cache), Some(pdesc)) = (
+            ubo_ring.as_mut(),
+            uniform_keep_cache.as_deref_mut(),
+            persistent_desc_cache.as_deref_mut(),
+        )
+    {
+        let ring_buf = ring.vk_buffer();
+        let ring_raw = vk::Handle::as_raw(ring_buf);
+        let p_gen = pdesc.clear_gen();
+        let cached_set_raw = pipe.fixed_ring_set_raw.load(Ordering::Relaxed);
+        if ring_raw != 0
+            && cached_set_raw != 0
+            && pipe.fixed_ring_buf_raw.load(Ordering::Relaxed) == ring_raw
+            && pipe.fixed_ring_gen.load(Ordering::Relaxed) == p_gen
+            && ring.head_abs().saturating_add(pipe.fixed_ring_max_stage_bytes) <= *safe_end_abs
+        {
+            let safe_end = *safe_end_abs;
+            let mut ring_buf_cur = ring_buf;
+            let mut min_reuse = u64::MAX;
+            let mut order_ok = true;
+            match cbufs {
+                CbufSlices::Owned(owned) => {
+                    for (binding_idx, (spec, (s, sl, data))) in
+                        pipe.cbuf_bindings.iter().zip(owned.iter()).enumerate()
+                    {
+                        if *s != spec.stage || *sl != spec.slot {
+                            order_ok = false;
+                            break;
+                        }
+                        let (upload_u64, upload_usize) = validate_cbuf_upload_range(
+                            data.len(),
+                            spec.min_bytes,
+                            max_uniform_buffer_range,
+                        )?;
+                        let cbuf_id = cbuf_ids.get(binding_idx).copied().unwrap_or(0);
+                        let offset = if cbuf_id != 0
+                            && let Ok(ulen) = u32::try_from(upload_u64)
+                        {
+                            match cache.get_or_set_idx(cbuf_id, ulen, ring.head_abs()) {
+                                Ok((off, pos_abs)) => {
+                                    min_reuse = min_reuse.min(pos_abs);
+                                    off
+                                }
+                                Err(set_idx) => {
+                                    let (_, off) = stage_or_alloc_cbuf_miss(
+                                        ctx,
+                                        arena,
+                                        ring,
+                                        cache,
+                                        &mut ring_buf_cur,
+                                        &mut min_reuse,
+                                        &mut all_ubos_persistent,
+                                        transient,
+                                        data.as_slice(),
+                                        upload_usize,
+                                        cbuf_id,
+                                        Some((set_idx, ulen)),
+                                        cbuf_align,
+                                        safe_end,
+                                        host_flags,
+                                    )?;
+                                    off
+                                }
+                            }
+                        } else {
+                            let miss_set = (cbuf_id != 0)
+                                .then(|| u32::try_from(upload_u64).ok())
+                                .flatten()
+                                .map(|ulen| (UniformKeepCache::set_idx(cbuf_id, ulen), ulen));
+                            let (_, off) = stage_or_alloc_cbuf_miss(
+                                ctx,
+                                arena,
+                                ring,
+                                cache,
+                                &mut ring_buf_cur,
+                                &mut min_reuse,
+                                &mut all_ubos_persistent,
+                                transient,
+                                data.as_slice(),
+                                upload_usize,
+                                cbuf_id,
+                                miss_set,
+                                cbuf_align,
+                                safe_end,
+                                host_flags,
+                            )?;
+                            off
+                        };
+                        push_dynamic_offset(
+                            &mut prep_scratch.dyn_offsets,
+                            &mut dyn_offset_count,
+                            offset,
+                        )?;
+                    }
+                }
+                CbufSlices::Raw(raw) => {
+                    for (binding_idx, (spec, &(s, sl, data))) in
+                        pipe.cbuf_bindings.iter().zip(raw.iter()).enumerate()
+                    {
+                        if s != spec.stage || sl != spec.slot {
+                            order_ok = false;
+                            break;
+                        }
+                        let (upload_u64, upload_usize) = validate_cbuf_upload_range(
+                            data.len(),
+                            spec.min_bytes,
+                            max_uniform_buffer_range,
+                        )?;
+                        let cbuf_id = cbuf_ids.get(binding_idx).copied().unwrap_or(0);
+                        let offset = if cbuf_id != 0
+                            && let Ok(ulen) = u32::try_from(upload_u64)
+                        {
+                            match cache.get_or_set_idx(cbuf_id, ulen, ring.head_abs()) {
+                                Ok((off, pos_abs)) => {
+                                    min_reuse = min_reuse.min(pos_abs);
+                                    off
+                                }
+                                Err(set_idx) => {
+                                    let (_, off) = stage_or_alloc_cbuf_miss(
+                                        ctx,
+                                        arena,
+                                        ring,
+                                        cache,
+                                        &mut ring_buf_cur,
+                                        &mut min_reuse,
+                                        &mut all_ubos_persistent,
+                                        transient,
+                                        data,
+                                        upload_usize,
+                                        cbuf_id,
+                                        Some((set_idx, ulen)),
+                                        cbuf_align,
+                                        safe_end,
+                                        host_flags,
+                                    )?;
+                                    off
+                                }
+                            }
+                        } else {
+                            let miss_set = (cbuf_id != 0)
+                                .then(|| u32::try_from(upload_u64).ok())
+                                .flatten()
+                                .map(|ulen| (UniformKeepCache::set_idx(cbuf_id, ulen), ulen));
+                            let (_, off) = stage_or_alloc_cbuf_miss(
+                                ctx,
+                                arena,
+                                ring,
+                                cache,
+                                &mut ring_buf_cur,
+                                &mut min_reuse,
+                                &mut all_ubos_persistent,
+                                transient,
+                                data,
+                                upload_usize,
+                                cbuf_id,
+                                miss_set,
+                                cbuf_align,
+                                safe_end,
+                                host_flags,
+                            )?;
+                            off
+                        };
+                        push_dynamic_offset(
+                            &mut prep_scratch.dyn_offsets,
+                            &mut dyn_offset_count,
+                            offset,
+                        )?;
+                    }
+                }
+            }
+            if min_reuse != u64::MAX {
+                ring.note_reuse(min_reuse);
+            }
+            if order_ok && all_ubos_persistent && ring_buf_cur == ring_buf {
+                pdesc.bump_pers_hit();
+                if let (Some(p), Some(t)) = (perf, t_cb) {
+                    Vk3dPerfAtomics::add_ns(&p.wk_cb_ns, t);
+                }
+                return Ok(Some(PreparedSet0 {
+                    set: vk::Handle::from_raw(cached_set_raw),
+                    dyn_offset_count,
+                    allocated_from_reusable: false,
+                    allocated_from_persistent: false,
+                    persistent_pool_refused: false,
+                }));
+            }
+            dyn_offset_count = 0;
+            all_ubos_persistent = use_dynamic_ubos || pipe.cbuf_bindings.is_empty();
+        }
+    }
+
     prep_scratch.bufs.clear();
     let mut fast_cbufs_done = false;
     if cbufs.len() == pipe.cbuf_bindings.len()
@@ -2926,6 +3138,22 @@ pub(super) fn prepare_descriptors(
         ) {
             Ok(cached_set) => {
                 cache.bump_pers_hit();
+                if pipe.fixed_dynamic_ubo_only
+                    && !has_resident_ubos
+                    && !has_indirect_ubo_patches
+                    && let Some((ring, _)) = ubo_ring.as_ref()
+                {
+                    let ring_buf = ring.vk_buffer();
+                    let ring_raw = vk::Handle::as_raw(ring_buf);
+                    if ring_raw != 0
+                        && buffer_infos.iter().all(|(_, info)| info.buffer == ring_buf)
+                    {
+                        pipe.fixed_ring_buf_raw.store(ring_raw, Ordering::Relaxed);
+                        pipe.fixed_ring_gen.store(cache.clear_gen(), Ordering::Relaxed);
+                        pipe.fixed_ring_set_raw
+                            .store(vk::Handle::as_raw(cached_set), Ordering::Relaxed);
+                    }
+                }
                 if let (Some(p), Some(t)) = (perf, t_dset) {
                     Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
                 }
@@ -2974,6 +3202,20 @@ pub(super) fn prepare_descriptors(
                 ring_buf,
                 set,
             );
+            if pipe.fixed_dynamic_ubo_only
+                && !has_resident_ubos
+                && !has_indirect_ubo_patches
+            {
+                let ring_raw = vk::Handle::as_raw(ring_buf);
+                if ring_raw != 0
+                    && buffer_infos.iter().all(|(_, info)| info.buffer == ring_buf)
+                {
+                    pipe.fixed_ring_buf_raw.store(ring_raw, Ordering::Relaxed);
+                    pipe.fixed_ring_gen.store(cache.clear_gen(), Ordering::Relaxed);
+                    pipe.fixed_ring_set_raw
+                        .store(vk::Handle::as_raw(set), Ordering::Relaxed);
+                }
+            }
             if let (Some(p), Some(t)) = (perf, t_dset) {
                 Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
             }

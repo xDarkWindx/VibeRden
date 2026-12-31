@@ -139,6 +139,18 @@ pub struct Maxwell3dVkPipeline {
     pub(crate) from_cache: bool,
     /// Drawn with `vkCmdDrawMeshTasksEXT`: the vertex count is the number of workgroups.
     pub(crate) is_mesh: bool,
+    /// True when set 0 has ONLY fixed-size dynamic UBO bindings (no `whole_buffer`, SSBO,
+    /// sampled texture, or storage image bindings in set 0), so its persistent `VkDescriptorSet`
+    /// is invariant across draws once cached on [`Self::fixed_ring_set0`].
+    pub(crate) fixed_dynamic_ubo_only: bool,
+    /// Upper bound on UBO ring bytes staged by one draw of this pipeline (including alignment and
+    /// worst-case ring wrap slop) when [`Self::fixed_dynamic_ubo_only`] is true.
+    pub(crate) fixed_ring_max_stage_bytes: u64,
+    /// Cached `(ubo_ring_buf_raw, persistent_desc_clear_gen, descriptor_set_raw)` for O(1)
+    /// set-0 lookup without constructing `DescriptorBufferInfo` or hashing `DescSetCache`.
+    pub(crate) fixed_ring_buf_raw: std::sync::atomic::AtomicU64,
+    pub(crate) fixed_ring_gen: std::sync::atomic::AtomicU64,
+    pub(crate) fixed_ring_set_raw: std::sync::atomic::AtomicU64,
     /// First and last shader, for the report of a lost device.
     pub(crate) shader_names: [u64; 2],
 }
@@ -1855,6 +1867,23 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         inputs,
     )?;
 
+    let fixed_dynamic_ubo_only = use_dynamic_ubos
+        && !merged.cbuf.is_empty()
+        && merged.cbuf.len() <= super::descriptors::DESC_CACHE_MAX_BUFS
+        && merged.cbuf.iter().all(|c| !c.whole_buffer)
+        && merged.ssbo.is_empty()
+        && merged.tex2d.is_empty()
+        && merged.storage_img.is_empty();
+    let fixed_ring_max_stage_bytes = if fixed_dynamic_ubo_only {
+        merged
+            .cbuf
+            .iter()
+            .fold(65_536_u64, |acc, c| {
+                acc.saturating_add(c.min_bytes).saturating_add(1024)
+            })
+    } else {
+        0
+    };
     Ok(Maxwell3dVkPipeline {
         pipeline,
         pipeline_layout,
@@ -1868,6 +1897,11 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         reads_instance_id,
         from_cache,
         is_mesh,
+        fixed_dynamic_ubo_only,
+        fixed_ring_max_stage_bytes,
+        fixed_ring_buf_raw: std::sync::atomic::AtomicU64::new(0),
+        fixed_ring_gen: std::sync::atomic::AtomicU64::new(0),
+        fixed_ring_set_raw: std::sync::atomic::AtomicU64::new(0),
         shader_names: [
             shader_name(spirv_set.vs),
             spirv_set.fs.map_or(0, shader_name),

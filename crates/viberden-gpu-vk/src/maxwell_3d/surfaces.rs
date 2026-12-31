@@ -278,7 +278,9 @@ impl Maxwell3dVkSession {
         pre_assigned_image_id: Option<u64>,
         origin: crate::resident_surfaces::SurfaceOrigin,
     ) -> Res<Option<ImageHandle>> {
-        let existing_h = self.resident_surfaces.find(key, handle);
+        let existing_h = self
+            .resident_surfaces
+            .find_with_id(key, handle, pre_assigned_image_id);
         if let Some(h) = existing_h {
             if discard_covered_dirty {
                 let covered = self.resident_surfaces.remove_covered_dirty_overlapping(key);
@@ -365,7 +367,7 @@ impl Maxwell3dVkSession {
         image_id: Option<u64>,
         origin: crate::resident_surfaces::SurfaceOrigin,
     ) -> Res<Option<ImageHandle>> {
-        let existing_h = self.resident_surfaces.find(key, handle);
+        let existing_h = self.resident_surfaces.find_with_id(key, handle, image_id);
         if let Some(h) = existing_h {
             if !self.deferred_rests.is_empty()
                 && self
@@ -469,7 +471,9 @@ impl Maxwell3dVkSession {
         protected_handles: &[ImageHandle],
         pre_assigned_image_id: Option<u64>,
     ) -> Res<Option<ImageHandle>> {
-        let existing_h = self.resident_surfaces.find(key, handle);
+        let existing_h = self
+            .resident_surfaces
+            .find_with_id(key, handle, pre_assigned_image_id);
         if let Some(h) = existing_h {
             if discard_covered_dirty {
                 let covered = self.resident_surfaces.remove_covered_dirty_overlapping(key);

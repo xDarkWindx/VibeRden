@@ -140,6 +140,9 @@ struct UndoJournalInner {
     entries: VecDeque<UndoEntry>,
     arena: Vec<u8>,
     arena_head: usize,
+    /// Live written tail inside `arena` (`arena_end <= arena.len()`). Keeping `arena.len()` at
+    /// high-water mark avoids per-batch `Vec::resize(..., 0)` zero-fills on hot inline writes.
+    arena_end: usize,
     live_bytes: usize,
     bucket_counts: Box<[u32; BUCKET_COUNT]>,
     bucket_bits: Box<[u64; BUCKET_WORDS]>,
@@ -297,6 +300,7 @@ impl UndoJournal {
                 entries: VecDeque::new(),
                 arena: Vec::new(),
                 arena_head: 0,
+                arena_end: 0,
                 live_bytes: 0,
                 bucket_counts: Box::new([0_u32; BUCKET_COUNT]),
                 bucket_bits: Box::new([0_u64; BUCKET_WORDS]),
@@ -642,10 +646,20 @@ impl UndoJournal {
         let _ = waited_once;
         Self::maybe_compact(&mut guard);
         let was_empty = guard.entries.is_empty();
-        let base_off = guard.arena.len();
-        guard
-            .arena
-            .extend_from_slice(scratch.bytes.get(..needed_bytes).unwrap_or(&[]));
+        let base_off = guard.arena_end;
+        let Some(new_end) = base_off.checked_add(needed_bytes) else {
+            return Err(GpuExecError::InvalidSurface("undo_arena_overflow"));
+        };
+        if new_end > guard.arena.len() {
+            guard.arena.resize(new_end, 0);
+        }
+        if let (Some(dst), Some(src)) = (
+            guard.arena.get_mut(base_off..new_end),
+            scratch.bytes.get(..needed_bytes),
+        ) {
+            dst.copy_from_slice(src);
+        }
+        guard.arena_end = new_end;
         let mut dirty_words = 0_u64;
         for &(pa, len, rel) in &scratch.meta {
             let entry = UndoEntry {
@@ -937,11 +951,13 @@ impl UndoJournal {
         }
         Self::maybe_compact(&mut guard);
         let was_empty = guard.entries.is_empty();
-        let base_off = guard.arena.len();
+        let base_off = guard.arena_end;
         let Some(arena_end) = base_off.checked_add(total_bytes) else {
             return Ok(None);
         };
-        guard.arena.resize(arena_end, 0);
+        if arena_end > guard.arena.len() {
+            guard.arena.resize(arena_end, 0);
+        }
         let mut cur_off = base_off;
         let mut dirty_n = 0_usize;
         let mut dirty_words = 0_u64;
@@ -1011,7 +1027,7 @@ impl UndoJournal {
                             );
                         }
                     }
-                    guard.arena.truncate(base_off);
+                    guard.arena_end = base_off;
                     if dirty_words != 0 {
                         flush_dirty_bucket_words(
                             &self.active_buckets,
@@ -1024,10 +1040,10 @@ impl UndoJournal {
             }
         }
         if dirty_n == usize::MAX {
-            guard.arena.truncate(base_off);
+            guard.arena_end = base_off;
             return Ok(None);
         }
-        guard.arena.truncate(cur_off);
+        guard.arena_end = cur_off;
         if dirty_n == 0 {
             return Ok(Some(0));
         }
@@ -1141,17 +1157,21 @@ impl UndoJournal {
     }
 
     fn maybe_compact(inner: &mut UndoJournalInner) {
+        const ARENA_WARM_CAP_BYTES: usize = 2 * 1024 * 1024;
         if inner.entries.is_empty() {
-            inner.arena.clear();
+            if inner.arena.len() > ARENA_WARM_CAP_BYTES {
+                inner.arena.truncate(ARENA_WARM_CAP_BYTES);
+            }
             inner.arena_head = 0;
+            inner.arena_end = 0;
             inner.live_bytes = 0;
             return;
         }
-        if inner.arena.len() >= MIN_COMPACT_ARENA_BYTES && inner.arena_head >= inner.arena.len() / 2
-        {
+        if inner.arena_end >= MIN_COMPACT_ARENA_BYTES && inner.arena_head >= inner.arena_end / 2 {
             let drain_bytes = inner.arena_head;
-            if drain_bytes <= inner.arena.len() {
-                inner.arena.drain(..drain_bytes);
+            if drain_bytes <= inner.arena_end && inner.arena_end <= inner.arena.len() {
+                inner.arena.copy_within(drain_bytes..inner.arena_end, 0);
+                inner.arena_end = inner.arena_end.saturating_sub(drain_bytes);
                 for entry in &mut inner.entries {
                     entry.arena_off = entry.arena_off.saturating_sub(drain_bytes);
                 }

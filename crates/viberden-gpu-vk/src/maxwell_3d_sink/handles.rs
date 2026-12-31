@@ -630,6 +630,13 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.count()
     }
 
+    /// Returns `Some(mutation_gen)` when no SSBO landing is currently in flight (lock-free).
+    #[inline]
+    #[must_use]
+    pub fn dirty_ssbo_mutation_gen_if_no_in_flight(&self) -> Option<u64> {
+        self.dirty_ssbos.mutation_gen_if_no_in_flight()
+    }
+
     /// Times a thread waited for another thread to finish landing the bytes it needed.
     #[must_use]
     pub fn ssbo_land_waits(&self) -> u64 {

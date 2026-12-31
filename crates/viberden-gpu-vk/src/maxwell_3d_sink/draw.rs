@@ -1831,15 +1831,19 @@ impl ImageStage {
                                 });
                         if same_submit
                             && m.desc_words_valid
-                            && non_inline_same
                             && !m.desc_region_epochs.is_empty()
                             && tex_armed_clean
-                            && m.desc_region_epochs.inline_clean_since(
-                                &self.image_inline_page_epochs,
-                                m.inline_page_seq,
-                            )
+                            && ((non_inline_same
+                                && m.desc_region_epochs.inline_clean_since(
+                                    &self.image_inline_page_epochs,
+                                    m.inline_page_seq,
+                                ))
+                                || m.desc_region_epochs.is_valid(bus))
                         {
-                            m.global_write_epoch = cg;
+                            if m.global_write_epoch != cg {
+                                m.global_write_epoch = cg;
+                                m.non_inline_write_epoch = cur_non_inline_tex;
+                            }
                             m.inline_page_seq = cur_inline_seq_tex;
                             true
                         } else {
@@ -1847,7 +1851,8 @@ impl ImageStage {
                             self.perf
                                 .tex_memo_slow_coherent
                                 .fetch_add(1, Ordering::Relaxed);
-                            let tex_ok = validate_tex_ok(m, &mut self.texture_cache, bus);
+                            let tex_ok = tex_armed_clean
+                                || validate_tex_ok(m, &mut self.texture_cache, bus);
                             let desc_ok = m.desc_words_valid
                                 && (((same_submit || cur_armed_tex.is_none())
                                     && !m.desc_region_epochs.is_empty()

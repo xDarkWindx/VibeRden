@@ -11501,18 +11501,18 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 return Ok(NonblockingReportRead::MustBlock);
             }
         }
-        let Some(primary) = self.inner.guards.first() else {
-            viberden_gpu_vk::record_gpu_cond_cpu_fallback();
-            return Ok(NonblockingReportRead::MustBlock);
+        // Memory is read after every question about what is still on its way: a report that lands in
+        // between is then either still pending or already in memory, never missed.
+        let guards = &self.inner.guards;
+        let read_memory = |reports: &mut [u8]| {
+            guards.first().is_some_and(|primary| {
+                primary
+                    .read_physical_bytes(GuestPAddr::new(start), reports)
+                    .is_ok()
+                    && Some(primary.host().translator().invalidation_epoch()) == host_inval
+            })
         };
-        if primary
-            .read_physical_bytes(GuestPAddr::new(start), reports)
-            .is_err()
-            || Some(primary.host().translator().invalidation_epoch()) != host_inval
-        {
-            viberden_gpu_vk::record_gpu_cond_cpu_fallback();
-            return Ok(NonblockingReportRead::MustBlock);
-        }
+        let mut known_words = [None::<u32>; 6];
         let mut any_pending_gpu = false;
         let slot_offs: &[usize] = if reports.len() >= 24 { &[0, 16] } else { &[0] };
         // One-shot lock-free bloom/bbox check across `val_spans` skips 2-4x per-word
@@ -11520,9 +11520,14 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let has_in_flight_any = self.image_writes.overlaps_report_after(val_spans, done)
             || self.image_writes.overlaps_non_report_after(val_spans, done);
         if !has_in_flight_any {
-            if self.inner.land_handle.is_some_and(|h| {
+            let pending = self.inner.land_handle.is_some_and(|h| {
                 h.dirty_ssbo_count() > 0 && h.overlaps_dirty_report_exact_phys(val_spans)
-            }) {
+            });
+            if !read_memory(reports) {
+                viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+                return Ok(NonblockingReportRead::MustBlock);
+            }
+            if pending {
                 return Ok(NonblockingReportRead::PendingZPass { pa: start });
             }
             viberden_gpu_vk::record_gpu_cond_cpu_fast();
@@ -11557,9 +11562,9 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                         viberden_gpu_vk::record_gpu_cond_cpu_fallback();
                         return Ok(NonblockingReportRead::MustBlock);
                     }
-                    if let Some(dst) = reports.get_mut(slot_off..slot_off.saturating_add(8)) {
-                        dst[..4].copy_from_slice(&v0.to_le_bytes());
-                        dst[4..8].copy_from_slice(&v1.to_le_bytes());
+                    let words = known_words.iter_mut().skip(slot_off / 4);
+                    for (word, value) in words.zip([v0, v1]) {
+                        *word = Some(value);
                     }
                 }
                 (
@@ -11590,8 +11595,8 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                         viberden_gpu_vk::record_gpu_cond_cpu_fallback();
                         return Ok(NonblockingReportRead::MustBlock);
                     }
-                    if let Some(dst) = reports.get_mut(slot_off..slot_off.saturating_add(4)) {
-                        dst.copy_from_slice(&v0.to_le_bytes());
+                    if let Some(word) = known_words.get_mut(slot_off / 4) {
+                        *word = Some(v0);
                     }
                 }
                 (
@@ -11604,12 +11609,19 @@ impl GpuMemoryReader for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                         viberden_gpu_vk::record_gpu_cond_cpu_fallback();
                         return Ok(NonblockingReportRead::MustBlock);
                     }
-                    if let Some(dst) =
-                        reports.get_mut(slot_off.saturating_add(4)..slot_off.saturating_add(8))
-                    {
-                        dst.copy_from_slice(&v1.to_le_bytes());
+                    if let Some(word) = known_words.get_mut((slot_off / 4).saturating_add(1)) {
+                        *word = Some(v1);
                     }
                 }
+            }
+        }
+        if !read_memory(reports) {
+            viberden_gpu_vk::record_gpu_cond_cpu_fallback();
+            return Ok(NonblockingReportRead::MustBlock);
+        }
+        for (dst, word) in reports.chunks_exact_mut(4).zip(known_words) {
+            if let Some(value) = word {
+                dst.copy_from_slice(&value.to_le_bytes());
             }
         }
         if !any_pending_gpu {

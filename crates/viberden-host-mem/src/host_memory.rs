@@ -1892,19 +1892,17 @@ impl<T, L> HostMemory<T, L> {
                             let g0 = start.checked_div(gran).unwrap_or(0);
                             granule_runs.push((g0, end.div_ceil(gran).saturating_sub(g0)));
                         }
-                        // One call per contiguous run: peeling a multi-GiB view granule by granule
-                        // remaps and reprotects its whole remainder every time (quadratic).
-                        for (first, count) in merge_page_runs(granule_runs) {
-                            let run_va = first.saturating_mul(gran);
-                            let run_len = count.saturating_mul(gran);
-                            if binding.arena.unmap_physical_range(run_va, run_len).is_ok() {
-                                self.fastmem_protection_updates
-                                    .fetch_add(count, Ordering::Relaxed);
-                            } else {
-                                self.fastmem_drain_failures
-                                    .fetch_add(count, Ordering::Relaxed);
-                            }
-                        }
+                        let runs = merge_page_runs(granule_runs);
+                        let granules = runs.iter().map(|(_, count)| *count).sum();
+                        // Every view whole and once: cutting a run out of a multi-GiB view remaps and
+                        // reprotects all of its rest, page by page, which took seconds.
+                        let all = binding.arena.arena_size();
+                        let outcome = if binding.arena.unmap_physical_range(0, all).is_ok() {
+                            &self.fastmem_protection_updates
+                        } else {
+                            &self.fastmem_drain_failures
+                        };
+                        outcome.fetch_add(granules, Ordering::Relaxed);
                         mirror.va_mappings.clear();
                         mirror.pa_to_vas.clear();
                     } else {

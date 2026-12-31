@@ -430,29 +430,271 @@ fn set_process_priority_class(class: u32) -> bool {
     }
 }
 
-/// RAII guard that runs a session one step above ordinary programs.
-///
-/// The guest hands work from one core to another all the time. At the priority of every other
-/// program, each hand-over waits for the turn of whatever keeps the host busy, and a game that
-/// starts in 9 s takes minutes. A priority that the user chose stays as it is.
+/// Opts the calling thread into Windows High QoS (`ThreadPowerThrottling` `EXECUTION_SPEED`
+/// disabled) so the OS scheduler does not demote hot emulator threads to EcoQoS when the window
+/// is unfocused or hidden. Safe no-op on non-Windows targets (Linux / Android).
+pub fn enable_current_thread_high_qos() -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::sync::OnceLock;
+
+        const THREAD_POWER_THROTTLING: u32 = 4;
+        const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+        const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+        #[repr(C)]
+        struct ThreadPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+
+        type SetThreadInformationFn =
+            unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *const c_void;
+        }
+
+        static FN_PTR: OnceLock<Option<SetThreadInformationFn>> = OnceLock::new();
+        let func = *FN_PTR.get_or_init(|| {
+            const KERNEL32: &[u16] = &[
+                b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
+                b'3' as u16, b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+            ];
+            // SAFETY: `KERNEL32` and the procedure name are valid NUL-terminated strings;
+            // `SetThreadInformation` signature matches Win32 `processthreadsapi.h`.
+            unsafe {
+                let hmod = GetModuleHandleW(KERNEL32.as_ptr());
+                if hmod.is_null() {
+                    return None;
+                }
+                let addr = GetProcAddress(hmod, c"SetThreadInformation".as_ptr());
+                if addr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, SetThreadInformationFn>(addr))
+                }
+            }
+        });
+        let Some(set_thread_info) = func else {
+            return false;
+        };
+        let state = ThreadPowerThrottlingState {
+            version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            state_mask: 0,
+        };
+        // SAFETY: `GetCurrentThread` returns a valid pseudo-handle and `state` matches
+        // `THREAD_POWER_THROTTLING_STATE` size/layout.
+        unsafe {
+            set_thread_info(
+                GetCurrentThread(),
+                THREAD_POWER_THROTTLING,
+                (&raw const state).cast::<c_void>(),
+                u32::try_from(std::mem::size_of::<ThreadPowerThrottlingState>()).unwrap_or(0),
+            ) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn set_process_high_qos(on: bool) -> bool {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    type SetProcessInformationFn =
+        unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *const c_void;
+    }
+
+    static FN_PTR: OnceLock<Option<SetProcessInformationFn>> = OnceLock::new();
+    let func = *FN_PTR.get_or_init(|| {
+        const KERNEL32: &[u16] = &[
+            b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
+            b'3' as u16, b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        // SAFETY: `KERNEL32` and procedure name are NUL-terminated; signature matches Win32.
+        unsafe {
+            let hmod = GetModuleHandleW(KERNEL32.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let addr = GetProcAddress(hmod, c"SetProcessInformation".as_ptr());
+            if addr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*const c_void, SetProcessInformationFn>(addr))
+            }
+        }
+    });
+    let Some(set_proc_info) = func else {
+        return false;
+    };
+    let state = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: if on {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+        } else {
+            0
+        },
+        state_mask: 0,
+    };
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle and `state` has exact WDK layout.
+    unsafe {
+        set_proc_info(
+            GetCurrentProcess(),
+            PROCESS_POWER_THROTTLING,
+            (&raw const state).cast::<c_void>(),
+            u32::try_from(std::mem::size_of::<ProcessPowerThrottlingState>()).unwrap_or(0),
+        ) != 0
+    }
+}
+
+#[cfg(windows)]
+fn d3dkmt_gpu_priority_fns() -> Option<(
+    unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> i32,
+    unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32,
+)> {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    type SetGpuPrioFn = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+    type GetGpuPrioFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *const c_void;
+    }
+
+    static FNS: OnceLock<Option<(SetGpuPrioFn, GetGpuPrioFn)>> = OnceLock::new();
+    *FNS.get_or_init(|| {
+        const GDI32: &[u16] = &[
+            b'g' as u16, b'd' as u16, b'i' as u16, b'3' as u16, b'2' as u16, b'.' as u16,
+            b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        // SAFETY: `GDI32` and procedure names are NUL-terminated; signatures match `d3dkmthk.h`.
+        unsafe {
+            let hmod = LoadLibraryW(GDI32.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let set_p = GetProcAddress(hmod, c"D3DKMTSetProcessSchedulingPriorityClass".as_ptr());
+            let get_p = GetProcAddress(hmod, c"D3DKMTGetProcessSchedulingPriorityClass".as_ptr());
+            if set_p.is_null() || get_p.is_null() {
+                None
+            } else {
+                Some((
+                    std::mem::transmute::<*const c_void, SetGpuPrioFn>(set_p),
+                    std::mem::transmute::<*const c_void, GetGpuPrioFn>(get_p),
+                ))
+            }
+        }
+    })
+}
+
+/// RAII guard that runs a session one step above ordinary programs, opts the process out of
+/// Windows background power throttling (EcoQoS / timer coalescing), and requests High WDDM GPU
+/// scheduling priority (`D3DKMTSetProcessSchedulingPriorityClass`) so unfocused/hidden sessions
+/// keep full CPU/GPU scheduling bandwidth.
 #[derive(Debug)]
 pub struct SessionPriorityGuard {
     raised: bool,
+    #[cfg(windows)]
+    qos_raised: bool,
+    #[cfg(windows)]
+    prev_gpu_priority: Option<i32>,
 }
 
 impl SessionPriorityGuard {
     /// Raises the process from normal priority for the lifetime of the returned guard.
     #[must_use]
     pub fn acquire() -> Self {
+        let raised = process_priority_class() == NORMAL_PRIORITY_CLASS
+            && set_process_priority_class(ABOVE_NORMAL_PRIORITY_CLASS);
+        #[cfg(windows)]
+        let qos_raised = set_process_high_qos(true);
+        #[cfg(windows)]
+        let prev_gpu_priority = {
+            // `D3DKMT_SCHEDULINGPRIORITYCLASS`: 2 = Normal, 3 = AboveNormal, 4 = High.
+            const D3DKMT_NORMAL: i32 = 2;
+            const D3DKMT_HIGH: i32 = 4;
+            if let Some((set_fn, get_fn)) = d3dkmt_gpu_priority_fns() {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                }
+                // SAFETY: `GetCurrentProcess` returns the process pseudo-handle; `cur` is valid.
+                let proc_h = unsafe { GetCurrentProcess() };
+                let mut cur: i32 = -1;
+                if unsafe { get_fn(proc_h, &raw mut cur) } == 0 && cur == D3DKMT_NORMAL {
+                    if unsafe { set_fn(proc_h, D3DKMT_HIGH) } == 0 {
+                        Some(cur)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
         Self {
-            raised: process_priority_class() == NORMAL_PRIORITY_CLASS
-                && set_process_priority_class(ABOVE_NORMAL_PRIORITY_CLASS),
+            raised,
+            #[cfg(windows)]
+            qos_raised,
+            #[cfg(windows)]
+            prev_gpu_priority,
         }
     }
 }
 
 impl Drop for SessionPriorityGuard {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(prev) = self.prev_gpu_priority
+                && let Some((set_fn, _)) = d3dkmt_gpu_priority_fns()
+            {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                }
+                // SAFETY: Restores the GPU scheduling priority class saved in `acquire()`.
+                let _ = unsafe { set_fn(GetCurrentProcess(), prev) };
+            }
+            if self.qos_raised {
+                let _ = set_process_high_qos(false);
+            }
+        }
         if self.raised {
             let _ = set_process_priority_class(NORMAL_PRIORITY_CLASS);
         }
@@ -643,10 +885,13 @@ pub fn probe_physical_core_topology() -> PhysicalCoreTopology {
     }
 }
 
-/// Pins the calling thread to `mask` (intersected with the process affinity mask by Windows).
+/// Pins the calling thread to `mask` (intersected with the process affinity mask by Windows) and
+/// opts the thread into Windows High QoS (`ThreadPowerThrottling`) so unfocused/hidden windows do
+/// not throttle hot emulator threads.
 /// Returns `true` if the OS accepted the affinity mask, `false` otherwise or on non-Windows.
 #[must_use]
 pub fn pin_current_thread_to_mask(mask: usize) -> bool {
+    let _ = enable_current_thread_high_qos();
     if mask == 0 {
         return false;
     }

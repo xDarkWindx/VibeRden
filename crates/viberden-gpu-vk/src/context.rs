@@ -791,6 +791,7 @@ struct ProbedOptionalFeatures {
     buffer_marker: bool,
     device_fault: bool,
     draw_indirect_count: bool,
+    global_priority: bool,
     max_compute_workgroup_subgroups: u32,
 }
 
@@ -989,6 +990,9 @@ fn probe_optional_ssbo_atomic_features(
         device_fault: raw_exts
             .iter()
             .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_DEVICE_FAULT),
+        global_priority: raw_exts.iter().any(|e| {
+            cstr_str(e.extension_name_as_c_str()) == "VK_KHR_global_priority"
+        }),
         max_compute_workgroup_subgroups: props_subgroup_ctrl.max_compute_workgroup_subgroups,
     })
 }
@@ -1048,14 +1052,54 @@ fn init_logical_device(
     if opt.device_fault {
         append_unique_ext(&mut final_exts, EXT_DEVICE_FAULT);
     }
+    let use_high_global_priority = if opt.global_priority {
+        // SAFETY: `h.instance` and `pdev` are valid Vulkan 1.3 handles; query queue family
+        // global priorities to confirm `HIGH` is supported on `qfi`.
+        let qf_count = unsafe {
+            h.instance
+                .get_physical_device_queue_family_properties(pdev)
+                .len()
+        };
+        if let Ok(qfi_usize) = usize::try_from(qfi)
+            && qfi_usize < qf_count
+        {
+            let mut gp_props = vec![vk::QueueFamilyGlobalPriorityPropertiesKHR::default(); qf_count];
+            let mut qf_props2: Vec<vk::QueueFamilyProperties2<'_>> = gp_props
+                .iter_mut()
+                .map(|gp| vk::QueueFamilyProperties2::default().push_next(gp))
+                .collect();
+            // SAFETY: `qf_props2` and its chained `gp_props` outlive the query call.
+            unsafe {
+                h.instance
+                    .get_physical_device_queue_family_properties2(pdev, &mut qf_props2);
+            }
+            let gp = &gp_props[qfi_usize];
+            let n = usize::try_from(gp.priority_count)
+                .unwrap_or(0)
+                .min(gp.priorities.len());
+            gp.priorities[..n].contains(&vk::QueueGlobalPriorityKHR::HIGH)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if use_high_global_priority {
+        append_unique_ext(&mut final_exts, "VK_KHR_global_priority");
+    }
     h.has_memory_budget = opt.memory_budget;
     h.has_draw_indirect_count = opt.draw_indirect_count;
     let e_cs = to_cstrings(&final_exts)?;
     let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
     let prio = [1.0_f32];
-    let q_info = vk::DeviceQueueCreateInfo::default()
+    let mut global_prio_info = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+        .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
+    let mut q_info = vk::DeviceQueueCreateInfo::default()
         .queue_family_index(qfi)
         .queue_priorities(&prio);
+    if use_high_global_priority {
+        q_info = q_info.push_next(&mut global_prio_info);
+    }
     let (mut enabled_flags, mut en10) = select_enabled_10_features(allow_features, &supported_10);
     if supported_10.robust_buffer_access == vk::TRUE {
         en10 = en10.robust_buffer_access(true);
@@ -1196,8 +1240,21 @@ fn init_logical_device(
         dev_info = dev_info.push_next(&mut en_fault_feat);
     }
     // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en11`, `en12`, `en13`, and optional feature structs live across the call.
-    let device = unsafe { h.instance.create_device(pdev, &dev_info, None) }
-        .map_err(|e| vk_err("vkCreateDevice", e))?;
+    let device = match unsafe { h.instance.create_device(pdev, &dev_info, None) } {
+        Ok(d) => d,
+        Err(vk::Result::ERROR_NOT_PERMITTED_KHR) if use_high_global_priority => {
+            // Retry cleanly at default queue priority when the host OS refuses elevated
+            // global GPU queue priority (e.g. non-privileged user/sandbox).
+            let q_info_default = vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(qfi)
+                .queue_priorities(&prio);
+            let dev_info_retry = dev_info.queue_create_infos(std::slice::from_ref(&q_info_default));
+            // SAFETY: Same lifetime guarantees as above with `q_info_default` live across call.
+            unsafe { h.instance.create_device(pdev, &dev_info_retry, None) }
+                .map_err(|e| vk_err("vkCreateDevice", e))?
+        }
+        Err(e) => return Err(vk_err("vkCreateDevice", e)),
+    };
     h.depth_bias_control = opt
         .depth_bias_force_unorm
         .then(|| ash::ext::depth_bias_control::Device::new(&h.instance, &device));

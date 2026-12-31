@@ -3,6 +3,9 @@
 //!
 //! Zero Windows VEH and zero Linux/Android `sigaction`.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[path = "fastmem_native.rs"]
+mod fastmem_native;
 #[cfg(unix)]
 #[path = "fastmem_unix.rs"]
 mod fastmem_unix;
@@ -32,6 +35,8 @@ use crate::os_vm::{
     validate_byte_range,
 };
 use crate::run_map::{Replaced, RunMap, RunValue};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use fastmem_native::{NATIVE_GUEST_END, NATIVE_GUEST_START};
 
 static ARENA_RELEASE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static LIVE_ARENA_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -160,6 +165,11 @@ struct ArenaState {
     page_table: Option<OwnedPageTable>,
     /// Single-entry cache of the last looked-up `(run_start, run_len, prot)` in `committed_pages`.
     last_prot_run: Option<(u64, u64, VmProtect)>,
+    /// Host pages where a copy of the code stands in front of the view, for the host to run.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    shown_code: RunMap<fastmem_native::Shown>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    code_version: u64,
     /// Single-entry cache of the last looked-up `(view_va, view)` in `mapped_views`.
     last_mapped_view: Option<(u64, MappedView)>,
 }
@@ -239,6 +249,8 @@ pub(crate) enum FastmemAccessCause {
 pub struct FastmemArena {
     base: NonNull<u8>,
     base_addr: usize,
+    /// Guest address of `base`: zero, except where the addresses of the guest are those of the host.
+    first_addr: u64,
     address_space_bits: u32,
     arena_size: u64,
     host_page_size: HostPageSize,
@@ -299,6 +311,7 @@ impl FastmemArena {
         Ok(Self {
             base,
             base_addr,
+            first_addr: 0,
             address_space_bits,
             arena_size,
             host_page_size,
@@ -321,6 +334,19 @@ impl FastmemArena {
         section: Arc<SharedMemorySection>,
         address_space_bits: u32,
     ) -> Result<Self, OsVmError> {
+        let size = to_usize(validate_address_space_bits(address_space_bits)?)?;
+        Self::new_shared_at(section, address_space_bits, 0, |ops| {
+            ops.reserve_placeholder_range(size)
+        })
+    }
+
+    /// Shares the memory of `section` at what `reserve` returns, which is guest address `first_addr`.
+    fn new_shared_at(
+        section: Arc<SharedMemorySection>,
+        address_space_bits: u32,
+        first_addr: u64,
+        reserve: impl FnOnce(PlaceholderOps) -> Result<NonNull<u8>, OsVmError>,
+    ) -> Result<Self, OsVmError> {
         let arena_size = validate_address_space_bits(address_space_bits)?;
         let host_page_size = probe_host_page_size()?;
         let allocation_granularity = probe_allocation_granularity()?;
@@ -332,13 +358,13 @@ impl FastmemArena {
             });
         }
         let ops = PlaceholderOps::resolve()?;
-        let size_usize = to_usize(arena_size)?;
-        let base = ops.reserve_placeholder_range(size_usize)?;
+        let base = reserve(ops)?;
         let base_addr = base.addr().get();
         LIVE_ARENA_COUNT.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             base,
             base_addr,
+            first_addr,
             address_space_bits,
             arena_size,
             host_page_size,
@@ -376,7 +402,8 @@ impl FastmemArena {
         if !self.shares_physical_backing() {
             return Err(OsVmError::SharedPhysicalBackingRequired);
         }
-        Ok(self.base.as_ptr().cast::<c_void>())
+        let below = to_usize(self.first_addr)?;
+        Ok(self.base.as_ptr().wrapping_sub(below).cast::<c_void>())
     }
 
     /// Returns the raw base address of the virtual reservation for alignment and diagnostic checks
@@ -394,7 +421,7 @@ impl FastmemArena {
         if !self.shares_physical_backing() {
             return Err(OsVmError::SharedPhysicalBackingRequired);
         }
-        if self.address_space_bits > MAX_PAGE_TABLE_ADDRESS_SPACE_BITS {
+        if self.address_space_bits > MAX_PAGE_TABLE_ADDRESS_SPACE_BITS || self.first_addr != 0 {
             return Err(OsVmError::InvalidAddressSpaceBits {
                 bits: self.address_space_bits,
             });
@@ -505,7 +532,14 @@ impl FastmemArena {
     }
 
     pub(crate) fn subrange_ptr(&self, offset: u64) -> Result<NonNull<u8>, OsVmError> {
-        let offset_usize = to_usize(offset)?;
+        let from_base = offset
+            .checked_sub(self.first_addr)
+            .ok_or(OsVmError::OutOfBounds {
+                offset,
+                len: 0,
+                arena_size: self.arena_size,
+            })?;
+        let offset_usize = to_usize(from_base)?;
         // SAFETY: Callers validate `offset <= self.arena_size` before calling `subrange_ptr`, so
         // `self.base + offset_usize` remains within the same OS virtual reservation.
         let ptr = unsafe { self.base.as_ptr().add(offset_usize) };
@@ -794,12 +828,14 @@ impl FastmemArena {
             }
 
             let (start_page, end_page) = self.host_page_indices(cut_start, cut_end);
-            let _ = state.committed_pages.assign(
-                start_page,
-                end_page.saturating_sub(start_page).saturating_add(1),
-                None,
-            );
+            let count = end_page.saturating_sub(start_page).saturating_add(1);
+            let _ = state.committed_pages.assign(start_page, count, None);
             state.last_prot_run = None;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let _ = state.shown_code.assign(start_page, count, None);
+                state.code_version = state.code_version.wrapping_add(1);
+            }
         }
         Ok(())
     }
@@ -1192,6 +1228,8 @@ impl FastmemArena {
             // SAFETY: `[ptr, ptr + len_usize)` is committed, host-page-aligned, and owned by `self`.
             unsafe { protect_virtual_range(ptr, len_usize, protect) }?;
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.hide_code_locked(&mut state, start_page, page_count)?;
         #[cfg(unix)]
         {
             let len_usize = to_usize(len)?;
@@ -1278,7 +1316,7 @@ impl FastmemArena {
 impl Drop for FastmemArena {
     fn drop(&mut self) {
         LIVE_ARENA_COUNT.fetch_sub(1, Ordering::Relaxed);
-        let Ok(size_usize) = to_usize(self.arena_size) else {
+        let Ok(size_usize) = to_usize(self.arena_size.saturating_sub(self.first_addr)) else {
             ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
             return;
         };

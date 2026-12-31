@@ -14,6 +14,8 @@ use crate::os_vm::{OsVmError, VmProtect};
 const PROT_NONE: c_int = 0;
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const PROT_EXEC: c_int = 4;
 
 const MAP_SHARED: c_int = 0x01;
 const MAP_PRIVATE: c_int = 0x02;
@@ -31,11 +33,22 @@ const MAP_NORESERVE: c_int = 0x4000;
 
 #[cfg(target_os = "macos")]
 const SC_PAGESIZE: c_int = 29;
-#[cfg(not(target_os = "macos"))]
+// The C library of Android numbers these names in its own way: 30 asks it for something else.
+#[cfg(target_os = "android")]
+const SC_PAGESIZE: c_int = 39;
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 const SC_PAGESIZE: c_int = 30;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const MFD_CLOEXEC: u32 = 0x0001;
+
+/// Of Linux 4.17. Older kernels ignore it and take the address for a mere wish.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MAP_FIXED_NOREPLACE: c_int = 0x0010_0000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MREMAP_MAYMOVE: c_int = 1;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MREMAP_FIXED: c_int = 2;
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const O_RDWR: c_int = 0x0002;
@@ -65,6 +78,14 @@ unsafe extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn mremap(
+        old_address: *mut c_void,
+        old_size: usize,
+        new_size: usize,
+        flags: c_int,
+        ...
+    ) -> *mut c_void;
     fn ftruncate(fd: c_int, length: isize) -> c_int;
     fn close(fd: c_int) -> c_int;
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -91,6 +112,33 @@ pub(crate) fn touch_pages(ptr: NonNull<u8>, len: usize, _scratch: &mut [u8]) -> 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) fn touch_pages(_ptr: NonNull<u8>, _len: usize, _scratch: &mut [u8]) -> bool {
     false
+}
+
+/// Has the instructions in `[start, start + len)` seen by every core that fetches them from now on.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn flush_code(start: NonNull<u8>, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // The smallest line that the architecture allows is 16 bytes, and no core has less than 64
+        // or loses anything by a second flush of the same line.
+        const LINE: usize = 64;
+        let first = start.addr().get();
+        let lines = || (first..first.saturating_add(len)).step_by(LINE);
+        for line in lines() {
+            // SAFETY: Cache maintenance changes no contents, and the caller has the range mapped.
+            unsafe { core::arch::asm!("dc cvau, {line}", line = in(reg) line, options(nostack)) };
+        }
+        // SAFETY: A barrier.
+        unsafe { core::arch::asm!("dsb ish", options(nostack)) };
+        for line in lines() {
+            // SAFETY: As above.
+            unsafe { core::arch::asm!("ic ivau, {line}", line = in(reg) line, options(nostack)) };
+        }
+        // SAFETY: Barriers.
+        unsafe { core::arch::asm!("dsb ish", "isb", options(nostack)) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (start, len);
 }
 
 const fn unix_protect(protect: VmProtect) -> c_int {
@@ -382,6 +430,93 @@ impl PlaceholderOps {
             op: "mmap(reserve_placeholder)",
             code: 0,
         })
+    }
+
+    /// Reserves `[start, start + size)` itself, or fails when something is there already.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "matches Windows PlaceholderOps method signature"
+    )]
+    pub(crate) fn reserve_placeholder_range_at(
+        self,
+        start: usize,
+        size: usize,
+    ) -> Result<NonNull<u8>, OsVmError> {
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE;
+        let wanted = ptr::without_provenance_mut::<c_void>(start);
+        // SAFETY: Without `MAP_FIXED` the call never replaces an existing mapping, and `PROT_NONE`
+        // memory is no Rust allocation.
+        let raw = unsafe { mmap(wanted, size, PROT_NONE, flags, -1, 0) };
+        if raw == map_failed_ptr() {
+            return Err(OsVmError::OsCallFailed {
+                op: "mmap(reserve_placeholder_at)",
+                code: last_errno(),
+            });
+        }
+        let base = NonNull::new(raw.cast::<u8>()).filter(|base| base.addr().get() == start);
+        base.ok_or_else(|| {
+            // SAFETY: The range is the one just reserved, at another place than asked for.
+            let _ = unsafe { munmap(raw, size) };
+            OsVmError::OsCallFailed {
+                op: "mmap(reserve_placeholder_at): the addresses are taken",
+                code: 0,
+            }
+        })
+    }
+
+    /// Puts a private copy of `code` at `target`, readable and executable, in one step: whoever
+    /// uses these pages meanwhile sees either what was there or the copy.
+    ///
+    /// # Safety
+    /// `[target, target + code.len())` must be a page-aligned subrange of a live reservation owned
+    /// by the caller with no active Rust references.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "matches Windows PlaceholderOps method signature"
+    )]
+    pub(crate) unsafe fn show_code(
+        self,
+        target: NonNull<u8>,
+        code: &[u8],
+    ) -> Result<(), OsVmError> {
+        let len = code.len();
+        let copy = alloc_committed_zero_range(len)?;
+        // SAFETY: `copy` is a fresh private mapping of `len` writable bytes that nobody else knows.
+        unsafe { ptr::copy_nonoverlapping(code.as_ptr(), copy.as_ptr(), len) };
+        flush_code(copy, len);
+        // SAFETY: Same mapping, still known only here.
+        let rc = unsafe { mprotect(copy.as_ptr().cast(), len, PROT_READ | PROT_EXEC) };
+        let moved = if rc == 0 {
+            // SAFETY: The old range is the private copy, the new one is the caller's by contract.
+            unsafe {
+                mremap(
+                    copy.as_ptr().cast(),
+                    len,
+                    len,
+                    MREMAP_MAYMOVE | MREMAP_FIXED,
+                    target.as_ptr().cast::<c_void>(),
+                )
+            }
+        } else {
+            map_failed_ptr()
+        };
+        if moved == map_failed_ptr() {
+            let code = last_errno();
+            // SAFETY: The copy did not move, and nobody else knows it.
+            let _ = unsafe { munmap(copy.as_ptr().cast(), len) };
+            return Err(OsVmError::OsCallFailed {
+                op: if rc == 0 {
+                    "mremap(show_code)"
+                } else {
+                    "mprotect(show_code)"
+                },
+                code,
+            });
+        }
+        flush_code(target, len);
+        Ok(())
     }
 
     /// # Safety

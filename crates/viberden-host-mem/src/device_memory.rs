@@ -21,7 +21,7 @@ use viberden_types::{ByteLen, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE, GuestPAddr, Hos
 
 use crate::error::HostMemoryError;
 use crate::fastmem::FastmemArena;
-use crate::os_vm::SharedMemorySection;
+use crate::os_vm::{OsVmError, SharedMemorySection};
 
 enum BackingKind {
     /// Zeroed page-aligned heap allocation (`1.3.1a` / pure tests / `InterpA64`).
@@ -111,6 +111,26 @@ impl DeviceMemory {
         align: HostPageSize,
         address_space_bits: u32,
     ) -> Result<(Self, Arc<FastmemArena>), HostMemoryError> {
+        Self::new_shared(len, align, |section| {
+            FastmemArena::new_shared(section, address_space_bits)
+        })
+    }
+
+    /// Same, for a host that runs the code of the guest itself: the addresses of the arena are
+    /// those of the guest, from [`crate::NATIVE_GUEST_START`] to [`crate::NATIVE_GUEST_END`].
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn new_shared_for_native_code(
+        len: ByteLen,
+        align: HostPageSize,
+    ) -> Result<(Self, Arc<FastmemArena>), HostMemoryError> {
+        Self::new_shared(len, align, FastmemArena::new_shared_for_native_code)
+    }
+
+    fn new_shared(
+        len: ByteLen,
+        align: HostPageSize,
+        new_arena: impl FnOnce(Arc<SharedMemorySection>) -> Result<FastmemArena, OsVmError>,
+    ) -> Result<(Self, Arc<FastmemArena>), HostMemoryError> {
         if len.is_zero() || !len.get().is_multiple_of(GUEST_PAGE_SIZE) {
             return Err(HostMemoryError::InvalidDramSize { bytes: len });
         }
@@ -125,7 +145,7 @@ impl DeviceMemory {
                 .map_err(|_| HostMemoryError::AllocationFailed { bytes: len })?,
         );
         let arena = Arc::new(
-            FastmemArena::new_shared(Arc::clone(&section), address_space_bits)
+            new_arena(Arc::clone(&section))
                 .map_err(|_| HostMemoryError::AllocationFailed { bytes: len })?,
         );
         let ptr = section.linear_ptr();

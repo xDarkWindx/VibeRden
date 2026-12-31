@@ -36,6 +36,8 @@ pub use fastmem::{
     FastmemArena, FastmemBackingMode, HostPageProtectionTable, HostPageRangeTransition,
     HostPageTransition, arena_release_failures, live_arena_count,
 };
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use fastmem::{NATIVE_GUEST_END, NATIVE_GUEST_START};
 pub use host_info::{
     HighResTimerGuard, HostSystemInfo, PhysicalCoreTopology, SessionPriorityGuard,
     pin_current_thread_to_mask, probe_host_system_info, probe_physical_core_topology,

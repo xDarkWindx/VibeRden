@@ -1583,6 +1583,9 @@ pub(super) struct WorkerState {
     pub(super) last_early_land_poll: Option<Instant>,
     /// Modulo counter throttling rare per-draw diagnostic atomic mirrors on `vk-worker`.
     pub(super) draw_diag_tick: u32,
+    /// Last value stored into `resident_batch_flushes` so `finish_resident_op` skips redundant
+    /// cross-core cache-line-dirtying atomic stores on every draw.
+    pub(super) last_synced_batch_flushes: std::cell::Cell<u64>,
 }
 
 pub(super) fn session_needs_recreate_for_samples(
@@ -2789,8 +2792,11 @@ impl WorkerState {
 
     pub(super) fn sync_resident_batch_flushes(&self) {
         if let Some(ref s) = self.session {
-            self.resident_batch_flushes
-                .store(s.resident_batch_flushes(), Ordering::Relaxed);
+            let cur = s.resident_batch_flushes();
+            if cur != self.last_synced_batch_flushes.get() {
+                self.last_synced_batch_flushes.set(cur);
+                self.resident_batch_flushes.store(cur, Ordering::Relaxed);
+            }
         }
     }
 
@@ -4528,20 +4534,41 @@ impl WorkerState {
             WorkerMsg::Batch(mut msgs) => {
                 let mut keep_running = true;
                 let mut idx = 0_usize;
+                // Monotonic cursor to the next `ResidentDrawAsync` carrying non-empty
+                // `ssbo_updates`, turning per-draw lookahead scans from O(N * LOOKAHEAD) into O(N).
+                let mut next_ssbo_upd_idx = 0_usize;
                 while idx < msgs.len() {
                     if idx.saturating_add(1) < msgs.len()
                         && matches!(msgs.get(idx), Some(WorkerMsg::ResidentDrawAsync { .. }))
                     {
-                        let (in_rp, has_direct) = self.session.as_ref().map_or((false, false), |s| {
-                            (s.has_active_render_pass(), s.has_direct_list_slots())
-                        });
-                        hoist_batch_draw_ssbo_updates(
-                            &mut msgs,
-                            idx,
-                            in_rp,
-                            has_direct,
-                            &mut self.hoist_scratch,
-                        );
+                        if next_ssbo_upd_idx <= idx {
+                            next_ssbo_upd_idx = idx.saturating_add(1);
+                        }
+                        while let Some(m) = msgs.get(next_ssbo_upd_idx) {
+                            if matches!(
+                                m,
+                                WorkerMsg::ResidentDrawAsync { req, .. }
+                                    if !req.ssbo_updates.is_empty()
+                            ) {
+                                break;
+                            }
+                            next_ssbo_upd_idx = next_ssbo_upd_idx.saturating_add(1);
+                        }
+                        if next_ssbo_upd_idx < msgs.len()
+                            && next_ssbo_upd_idx <= idx.saturating_add(MAX_HOIST_LOOKAHEAD)
+                        {
+                            let (in_rp, has_direct) =
+                                self.session.as_ref().map_or((false, false), |s| {
+                                    (s.has_active_render_pass(), s.has_direct_list_slots())
+                                });
+                            hoist_batch_draw_ssbo_updates(
+                                &mut msgs,
+                                idx,
+                                in_rp,
+                                has_direct,
+                                &mut self.hoist_scratch,
+                            );
+                        }
                     }
                     let Some(slot) = msgs.get_mut(idx) else {
                         break;

@@ -125,6 +125,7 @@ impl Maxwell3dVkSession {
         self.bound_depth_bounds = None;
         self.bound_vbs = [None; 16];
         self.bound_ib = None;
+        self.bound_instance_id_offset = None;
         self.gpu_prof_pass_begins = 0;
         self.gpu_prof_pass_reuses = 0;
         self.gpu_profiler.command_buffer_span = None;
@@ -143,6 +144,7 @@ impl Maxwell3dVkSession {
     pub(super) fn end_active_render_pass(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
         self.active_pass_fast = None;
         self.deferred_fragment_barrier = false;
+        self.bound_instance_id_offset = None;
         if self.active_render_pass.take().is_some() {
             self.zpass.end_query(dev, cb);
             // SAFETY: `cb` is recording with an open dynamic rendering pass started by `cmd_begin_rendering`.

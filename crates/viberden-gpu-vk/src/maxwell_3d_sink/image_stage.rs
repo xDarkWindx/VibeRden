@@ -680,6 +680,7 @@ impl ImageStage {
                         last_vram_sample: None,
                         last_early_land_poll: None,
                         draw_diag_tick: 0,
+                        last_synced_batch_flushes: std::cell::Cell::new(0),
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);

@@ -382,11 +382,11 @@ impl Maxwell3dVkSession {
             std::time::Duration::from_micros(1200);
         if self.pending_cb.is_some() {
             if self.active_render_pass.is_none()
+                && self.has_unsubmitted_eager_ssbo_readbacks()
                 && (self.pending_ops >= EAGER_PHASE_MIN_OPS
                     || self
                         .last_submit_at
                         .is_none_or(|t| t.elapsed() >= EAGER_PHASE_MIN_INTERVAL))
-                && self.has_unsubmitted_eager_ssbo_readbacks()
             {
                 self.submit_if_eager_ssbo_pending(super::perf::SubmitCause::EagerPhase)?;
             } else if self.pending_ops >= super::batch::SOFT_BATCHED_RESIDENT_OPS
@@ -2509,6 +2509,7 @@ impl Maxwell3dVkSession {
                             req.kind,
                             transient,
                             Some(&mut self.bound_ib),
+                            Some(&mut self.bound_instance_id_offset),
                             mesh_dev.as_ref(),
                             Some(&self.list_slots),
                         )

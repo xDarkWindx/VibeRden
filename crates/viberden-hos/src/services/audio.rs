@@ -64,6 +64,8 @@ pub const AUDIO_OUT_MAX_SESSIONS: usize = 4;
 pub const AUDIO_RENDERER_MAX_SESSIONS: usize = 2;
 /// Default `audout:u` sample rate (`48000 Hz`).
 pub const AUDIO_OUT_DEFAULT_SAMPLE_RATE: u32 = 48_000;
+/// Samples per channel of one audio frame of the console (5 ms).
+const AUDIO_FRAME_SAMPLES: u64 = 240;
 /// Default `audout:u` channel count (`2`, stereo).
 pub const AUDIO_OUT_DEFAULT_CHANNELS: u32 = 2;
 /// Horizon OS `SampleFormat::PcmInt16` (`2`).
@@ -688,6 +690,14 @@ impl AudioTimeline {
             due_tick,
             period_ticks,
         });
+    }
+
+    /// Fires `event` every `period_ticks` from now on; one that already does keeps its pace.
+    fn repeat(&mut self, event: KernelObjectHandle, now_tick: u64, period_ticks: u64) {
+        let repeats = |t: &AudioTimer| t.event == event && t.period_ticks == period_ticks;
+        if !self.timers.iter().any(repeats) {
+            self.schedule(event, now_tick.saturating_add(period_ticks), period_ticks);
+        }
     }
 
     fn cancel(&mut self, event: KernelObjectHandle) {
@@ -1486,20 +1496,42 @@ impl AudioOut {
             self.released.push_back(buf.client_ptr);
             any = true;
         }
-        if let Some(event) = self.buffer_event {
-            if any {
-                let _ = ctx.signal_event(event);
-            }
-            if let Ok(mut guard) = self.state.lock()
-                && let Some(timeline) = guard.timeline.as_mut()
-            {
-                match self.queued.front().and_then(|b| b.due_tick) {
-                    Some(due) => timeline.schedule(event, due, 0),
-                    None => timeline.cancel(event),
+        if any && let Some(event) = self.buffer_event {
+            let _ = ctx.signal_event(event);
+        }
+        any
+    }
+
+    /// Sets when the buffer event fires next: when the buffer that plays ends, or once per audio
+    /// frame while a started output has nothing left to play, as the console asks for more.
+    ///
+    /// Two buffers that end together are one event. A program that takes one buffer per event leaves
+    /// the other behind, and would wait forever once all of them are left behind.
+    fn sync_buffer_event_timer(&self, ctx: &IpcContext<'_>) {
+        let Some(event) = self.buffer_event else {
+            return;
+        };
+        let runs = self.started && self.paced_by_guest_clock();
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(timeline) = guard.timeline.as_mut()
+        {
+            match self.queued.front() {
+                _ if !runs => timeline.cancel(event),
+                None => {
+                    let frame = samples_to_ticks(
+                        AUDIO_FRAME_SAMPLES,
+                        AUDIO_OUT_DEFAULT_SAMPLE_RATE,
+                        ctx.cntfrq_hz(),
+                    );
+                    timeline.repeat(event, ctx.system_tick(), frame);
+                }
+                Some(buf) => {
+                    if let Some(due) = buf.due_tick {
+                        timeline.schedule(event, due, 0);
+                    }
                 }
             }
         }
-        any
     }
 
     fn cancel_scheduled_release(&self) {
@@ -1580,7 +1612,6 @@ impl AudioOut {
             }
             return self.advance_guest_clock_playback(ctx);
         }
-        self.cancel_scheduled_release();
         self.playback_end_tick = 0;
         let mut instant_count = 0_u64;
         while let Some(buf) = self.queued.pop_front() {
@@ -1723,7 +1754,7 @@ impl ServiceHandler for AudioOut {
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        match req.cmd_id {
+        let resp = match req.cmd_id {
             0 => {
                 let st = if self.started {
                     AUDIO_OUT_STATE_STARTED
@@ -1796,7 +1827,9 @@ impl ServiceHandler for AudioOut {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
-        }
+        };
+        self.sync_buffer_event_timer(ctx);
+        resp
     }
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
@@ -6754,6 +6787,97 @@ mod tests {
         // StopAudioOut clears queued host stream samples.
         assert_eq!(env.call(out, 2, &[]).result, ResultCode::SUCCESS);
         assert_eq!(sink.cleared.lock().unwrap().as_slice(), &[sid]);
+    }
+
+    /// Two buffers that end together are one event. A program that takes one buffer per event would
+    /// leave the other behind each time, until all of them are and no event comes anymore.
+    #[test]
+    fn audout_asks_for_more_every_audio_frame_while_nothing_is_left_to_play() {
+        let mut env = Env::new();
+        env.state.lock().unwrap().enable_guest_clock_pacing();
+        let mgr = env.open("audout:u");
+        let b_name = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+            flags: 0,
+        }];
+        let open_r = env.call_bufs(mgr, 1, &[0u8; 8], &[], &[], &b_name, &[]);
+        let out = resolve_move_session(&env.kernel, open_r.move_handles[0]);
+        let ev_r = env.call(out, 4, &[]);
+        let crate::handle_table::ResolvedHandle::Object(event) = env
+            .kernel
+            .handle_table()
+            .resolve(ev_r.copy_handles[0])
+            .unwrap()
+        else {
+            panic!("expected KEvent");
+        };
+
+        let cntfrq = env.kernel.platform().cntfrq_hz;
+        let frame = samples_to_ticks(240, 48_000, cntfrq);
+        let duration = samples_to_ticks(1024, 48_000, cntfrq);
+        let next = |env: &Env| env.state.lock().unwrap().next_event_tick();
+        let append = |env: &mut Env, tag: u64| {
+            let mut desc = [0u8; AUDIO_OUT_BUFFER_STRUCT_SIZE];
+            desc[0x18..0x20].copy_from_slice(&(1024_u64 * 4).to_le_bytes());
+            env.mem.write_raw(BUF_A0_VA, &desc);
+            let a_buf = [BufferDescriptorABW {
+                address: BUF_A0_VA,
+                size: u64::try_from(AUDIO_OUT_BUFFER_STRUCT_SIZE).unwrap(),
+                flags: 0,
+            }];
+            let resp = env.call_bufs(out, 3, &tag.to_le_bytes(), &[], &a_buf, &[], &[]);
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+        };
+        // Room for one, as the program gives it.
+        let take_one = |env: &mut Env| {
+            let one = [BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: 8,
+                flags: 0,
+            }];
+            Env::u32_of(&env.call_bufs(out, 5, &[], &[], &[], &one, &[]))
+        };
+        // The clock reaches `tick`; whether the event fired by then.
+        let fired_at = |env: &mut Env, tick: u64| {
+            let _ = env.kernel.set_system_tick(tick);
+            let _ = env.kernel.clear_event_object(event);
+            (env.state.lock().unwrap()).signal_due_events(tick, &mut env.kernel);
+            env.kernel.objects().get(event).unwrap().is_signaled() == Some(true)
+        };
+
+        // Stopped, it asks for nothing.
+        assert_eq!(next(&env), None);
+        append(&mut env, 1);
+        append(&mut env, 2);
+        assert_eq!(next(&env), None);
+        assert_eq!(env.call(out, 1, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(next(&env), Some(duration));
+
+        // The program comes late: both buffers ended, and it takes one of them.
+        let late = duration * 2 + 7;
+        assert!(fired_at(&mut env, late));
+        assert_eq!(take_one(&mut env), 1);
+
+        // It hears again one audio frame later, and gets the other. Asking does not put it off.
+        assert_eq!(next(&env), Some(late + frame));
+        let _ = env.kernel.set_system_tick(late + 1);
+        assert_eq!(Env::u32_of(&env.call(out, 9, &[])), 0);
+        assert!(!fired_at(&mut env, late + frame - 1));
+        assert!(fired_at(&mut env, late + frame));
+        assert_eq!(take_one(&mut env), 1);
+        assert!(fired_at(&mut env, late + frame * 2));
+        assert_eq!(take_one(&mut env), 0);
+
+        // A new buffer plays to its end first.
+        append(&mut env, 3);
+        assert_eq!(next(&env), Some(late + frame * 2 + duration));
+
+        // A flush leaves nothing to play, a stop ends the asking.
+        assert_eq!(env.call(out, 11, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(next(&env), Some(late + frame * 3));
+        assert_eq!(env.call(out, 2, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(next(&env), None);
     }
 
     #[test]

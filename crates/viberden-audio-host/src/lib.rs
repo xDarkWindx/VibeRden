@@ -5,6 +5,8 @@
 //! explicit endpoint selection, master volume/mute gain, and automatic silent fallback when
 //! running headless or when no audio endpoint is available.
 
+#[cfg(target_os = "android")]
+mod aaudio;
 mod mixer;
 #[cfg(windows)]
 mod wasapi;
@@ -21,7 +23,9 @@ pub const MAX_MASTER_VOLUME_PERCENT: u16 = 200;
 pub enum HostAudioBackendKind {
     /// Windows WASAPI shared-mode event-driven playback.
     Wasapi,
-    /// Silent fallback (explicitly disabled, non-Windows host, or endpoint init failure).
+    /// Android `AAudio` playback.
+    AAudio,
+    /// Silent fallback (explicitly disabled, unsupported host, or endpoint init failure).
     Null,
 }
 
@@ -31,6 +35,7 @@ impl HostAudioBackendKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Wasapi => "wasapi",
+            Self::AAudio => "aaudio",
             Self::Null => "null",
         }
     }
@@ -111,6 +116,8 @@ pub struct HostAudioOutput {
     init_note: Option<String>,
     #[cfg(windows)]
     _wasapi: Option<wasapi::WasapiThread>,
+    #[cfg(target_os = "android")]
+    _aaudio: Option<aaudio::AAudioThread>,
 }
 
 impl HostAudioOutput {
@@ -147,9 +154,23 @@ impl HostAudioOutput {
                 },
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "android")]
         {
-            let _ = config;
+            let (backend, init_note, thread) = match aaudio::AAudioThread::spawn(Arc::clone(&mixer))
+            {
+                Ok(thread) => (HostAudioBackendKind::AAudio, None, Some(thread)),
+                Err(why) => (HostAudioBackendKind::Null, Some(why), None),
+            };
+            Self {
+                mixer,
+                backend,
+                device_name: None,
+                init_note,
+                _aaudio: thread,
+            }
+        }
+        #[cfg(not(any(windows, target_os = "android")))]
+        {
             Self {
                 mixer,
                 backend: HostAudioBackendKind::Null,
@@ -177,6 +198,8 @@ impl HostAudioOutput {
             init_note: None,
             #[cfg(windows)]
             _wasapi: None,
+            #[cfg(target_os = "android")]
+            _aaudio: None,
         }
     }
 

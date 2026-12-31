@@ -18,6 +18,7 @@ use viberden_hw_spec::maxwell::{
 use viberden_shader::{ShaderStage, TexTarget};
 use viberden_types::{ByteLen, GpuVAddr};
 
+use super::spare_buffers::{SpareBuffers, Texels};
 use crate::maxwell_3d::{
     is_astc_2d_tic_format, is_bc_vk_format, map_tic_format_to_vk, tic_format_aspect,
     validate_texture_view_geometry,
@@ -68,7 +69,7 @@ pub struct DecodedTexture2d {
     pub guest_range: Option<viberden_gpu_core::GpuVAddrRange>,
     pub guest_ranges: Arc<[viberden_gpu_core::GpuVAddrRange]>,
     pub content_id: u64,
-    pub pixels: Arc<[u8]>,
+    pub pixels: Texels,
     pub astc_gpu_block_dims: Option<(u32, u32)>,
     pub sampler: Maxwell3dSamplerConfig,
 }
@@ -663,7 +664,7 @@ pub(crate) struct TicDecodedData {
     pub(crate) guest_footprint: u64,
     pub(crate) guest_ranges: Arc<[viberden_gpu_core::GpuVAddrRange]>,
     pub(crate) content_id: u64,
-    pub(crate) pixels: Arc<[u8]>,
+    pub(crate) pixels: Texels,
     pub(crate) astc_gpu_block_dims: Option<(u32, u32)>,
 }
 
@@ -690,7 +691,7 @@ impl TicDecodedData {
             guest_footprint: len as u64,
             guest_ranges: empty_gpu_va_ranges(),
             content_id: 0,
-            pixels: Arc::from(vec![0u8; len]),
+            pixels: Texels::from(vec![0u8; len]),
             astc_gpu_block_dims: None,
         }
     }
@@ -818,6 +819,16 @@ pub(super) trait TexelSource {
         self.read(va, buffer)?;
         Ok(buffer)
     }
+
+    /// The buffer for `len` bytes of texels.
+    fn zeros(&self, len: usize) -> Vec<u8> {
+        vec![0; len]
+    }
+
+    /// The texels that are in such a buffer now.
+    fn texels(&self, bytes: Vec<u8>) -> Texels {
+        Texels::from(bytes)
+    }
 }
 
 impl<F: FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>> TexelSource for F {
@@ -890,7 +901,7 @@ fn read_tic_block_linear_chain(
     let total = usize::try_from(total)
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
     check_surface_limit(total)?;
-    let mut out_bytes = vec![0_u8; total];
+    let mut out_bytes = source.zeros(total);
     let mut out_len = 0_usize;
     let mut buffer = Vec::new();
     let mut regions = Vec::new();
@@ -1350,10 +1361,7 @@ pub(crate) fn decode_tic_metadata_only(
         guest_footprint: 0,
         guest_ranges: empty_gpu_va_ranges(),
         content_id: 0,
-        pixels: {
-            static EMPTY_PIXELS: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
-            Arc::clone(EMPTY_PIXELS.get_or_init(|| Arc::from([])))
-        },
+        pixels: Texels::none(),
         astc_gpu_block_dims: None,
     })
 }
@@ -1630,7 +1638,7 @@ pub(super) fn read_tic_texture_data_with_reader_ex(
         guest_footprint,
         guest_ranges: Arc::from(guest_ranges),
         content_id: 0,
-        pixels: Arc::from(pixels),
+        pixels: source.texels(pixels),
         astc_gpu_block_dims,
     })
 }
@@ -1639,6 +1647,8 @@ pub(super) fn read_tic_texture_data_with_reader_ex(
 pub(super) struct TextureSnapshot<'s> {
     pub(super) base: GpuVAddr,
     pub(super) bytes: &'s [u8],
+    /// Where the buffer for the texels comes from.
+    pub(super) spare: Option<&'s Arc<SpareBuffers>>,
 }
 
 impl TextureSnapshot<'_> {
@@ -1668,6 +1678,17 @@ impl TexelSource for TextureSnapshot<'_> {
         _: &'a mut Vec<u8>,
     ) -> Result<&'a [u8], GpuExecError> {
         self.slice(va, len)
+    }
+
+    fn zeros(&self, len: usize) -> Vec<u8> {
+        (self.spare).map_or_else(|| vec![0; len], |spare| spare.take_zeroed(len))
+    }
+
+    fn texels(&self, bytes: Vec<u8>) -> Texels {
+        match self.spare {
+            Some(spare) => Texels::with_home(bytes, spare),
+            None => Texels::from(bytes),
+        }
     }
 }
 
@@ -1757,19 +1778,19 @@ pub(super) fn make_null_decoded_texture_2d(
     target: TexTarget,
     sampler: Maxwell3dSamplerConfig,
 ) -> DecodedTexture2d {
-    static NULL_PIXELS_1: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
-    static NULL_PIXELS_6: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
+    static NULL_PIXELS_1: std::sync::OnceLock<Texels> = std::sync::OnceLock::new();
+    static NULL_PIXELS_6: std::sync::OnceLock<Texels> = std::sync::OnceLock::new();
     static NULL_MIP_REGIONS: std::sync::OnceLock<Arc<[Maxwell3dMipCopyRegion]>> =
         std::sync::OnceLock::new();
     let target = target.on_sample_grid();
     let (array_layers, pixels) = match target {
         TexTarget::ColorCube | TexTarget::ColorArrayCube => (
             6u32,
-            Arc::clone(NULL_PIXELS_6.get_or_init(|| Arc::from([0u8; 24]))),
+            (NULL_PIXELS_6.get_or_init(|| Texels::from(vec![0; 24]))).clone(),
         ),
         _ => (
             1u32,
-            Arc::clone(NULL_PIXELS_1.get_or_init(|| Arc::from([0u8; 4]))),
+            (NULL_PIXELS_1.get_or_init(|| Texels::from(vec![0; 4]))).clone(),
         ),
     };
     let mip_regions = Arc::clone(NULL_MIP_REGIONS.get_or_init(|| {

@@ -10,6 +10,7 @@ use viberden_shader::{
 use viberden_types::{ContentEpoch, ImageHandle, PageIndex};
 
 use super::copy_images::TexelsBeside;
+use crate::maxwell_3d_sink::Texels;
 use super::descriptors::Maxwell3dStorageImageInput;
 use super::formats::Maxwell3dClearColor;
 use super::pipeline::Maxwell3dTessellationStages;
@@ -98,7 +99,7 @@ pub(crate) struct GuestLevel {
     pub(crate) height: u32,
     /// Changes with the texels.
     pub(crate) content_id: u64,
-    pub(crate) pixels: Arc<[u8]>,
+    pub(crate) pixels: Texels,
     pub(crate) beside: TexelsBeside,
 }
 

@@ -14,6 +14,7 @@ use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_shader::TexTarget;
 
 use super::bindless_heap::{PendingBatchTexDecode, finalize_heap_decoded_tex};
+use super::spare_buffers::SpareBuffers;
 use super::texture_cache::TextureDecodeCache;
 use super::tic::{
     DecodedTexture2d, TextureSnapshot, TicDecodedData, read_tic_texture_data_with_reader_ex,
@@ -33,6 +34,7 @@ pub(super) struct DecodeOptions {
 
 struct Job {
     pending: PendingBatchTexDecode,
+    spare: Arc<SpareBuffers>,
     options: DecodeOptions,
     reply: SyncSender<Finished>,
 }
@@ -46,16 +48,17 @@ struct Finished {
 impl Finished {
     fn new(
         mut pending: PendingBatchTexDecode,
+        spare: &Arc<SpareBuffers>,
         options: DecodeOptions,
         with_astc_threads: bool,
     ) -> Self {
-        if !pending.read_if_missing() {
+        let Some(bytes) = pending.bytes.take(spare) else {
             return Self {
                 pending,
                 decoded: None,
             };
-        }
-        pending.hash_if_missing();
+        };
+        pending.read.hash_if_missing(&bytes);
         let decoded = read_tic_texture_data_with_reader_ex(
             &pending.tic,
             options.turing_gob_swap,
@@ -64,9 +67,11 @@ impl Finished {
             with_astc_threads,
             &mut TextureSnapshot {
                 base: pending.tic.address,
-                bytes: &pending.raw_guest,
+                bytes: &bytes,
+                spare: Some(spare),
             },
         );
+        spare.keep(bytes);
         Self {
             pending,
             decoded: Some(decoded),
@@ -106,10 +111,16 @@ impl HeapDecoders {
     }
 
     /// The answer comes through the receiver.
-    fn send(&self, pending: PendingBatchTexDecode, options: DecodeOptions) -> Receiver<Finished> {
+    fn send(
+        &self,
+        pending: PendingBatchTexDecode,
+        spare: Arc<SpareBuffers>,
+        options: DecodeOptions,
+    ) -> Receiver<Finished> {
         let (reply, answer) = mpsc::sync_channel(1);
         let job = Job {
             pending,
+            spare,
             options,
             reply,
         };
@@ -134,10 +145,9 @@ impl Drop for HeapDecoders {
 }
 
 fn run(job: Job) {
+    let finished = Finished::new(job.pending, &job.spare, job.options, false);
     // Nobody waits for the answer when the draw failed.
-    let _ = job
-        .reply
-        .send(Finished::new(job.pending, job.options, false));
+    let _ = job.reply.send(finished);
 }
 
 fn work(queue: &Mutex<Receiver<Job>>) {
@@ -198,9 +208,10 @@ impl HeapDecodeQueue {
         pending: PendingBatchTexDecode,
         cache: &mut TextureDecodeCache,
     ) {
-        let bytes = pending.raw_guest.len();
+        let bytes = pending.bytes.len();
         self.waiting_bytes = self.waiting_bytes.saturating_add(bytes);
-        let answer = cache.heap_decoders().send(pending, self.options);
+        let spare = Arc::clone(&cache.spare_buffers);
+        let answer = (cache.heap_decoders()).send(pending, spare, self.options);
         self.waiting.push_back(Waiting {
             slot,
             target,
@@ -231,23 +242,17 @@ impl HeapDecodeQueue {
             (first.slot, first.target, first.answer.recv().ok())
         } else {
             let Some((slot, target, pending)) = self.alone.take() else {
-                cache.spare_buffers.clear();
+                // What the device still has to take goes nowhere then, and is freed.
+                cache.spare_buffers = Arc::default();
                 return None;
             };
-            let finished = Finished::new(pending, self.options, true);
+            let finished = Finished::new(pending, &cache.spare_buffers, self.options, true);
             (slot, target, Some(finished))
         };
-        let Some(Finished {
-            mut pending,
-            decoded,
-        }) = finished
-        else {
+        let Some(Finished { pending, decoded }) = finished else {
             let lost = GpuExecError::InvalidSurface("heap_batch_decode_missing");
             return Some((slot, Err(lost)));
         };
-        cache
-            .spare_buffers
-            .keep(std::mem::take(&mut pending.raw_guest));
         let tic = pending.tic;
         let decoded = match decoded {
             Some(decoded) => decoded.map(|decoded| cache.commit_batch_decode(pending, decoded)),

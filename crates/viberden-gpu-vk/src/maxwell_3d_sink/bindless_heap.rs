@@ -94,7 +94,8 @@ use super::tic::{
     tic_is_stencil_sampling,
 };
 
-use super::worker::{ActiveSessionKey, WorkerMsg, empty_bytes_arc};
+use super::spare_buffers::{SpareBuffers, Texels};
+use super::worker::{ActiveSessionKey, WorkerMsg};
 use crate::maxwell_3d::{
     MipChainSlice, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, SurfaceList,
     map_tic_format_to_vk,
@@ -642,19 +643,37 @@ pub(super) fn heap_tic_target(tic: &TicDescriptor) -> Option<TexTarget> {
 pub(super) struct PendingBatchTexDecode {
     pub(super) tic: TicDescriptor,
     pub(super) read: TextureRead,
-    pub(super) raw_guest: Vec<u8>,
-    /// Fills `raw_guest`, unless that has happened.
-    pub(super) unread: Option<Box<dyn DetachedRead>>,
+    pub(super) bytes: TextureBytes,
 }
 
-impl PendingBatchTexDecode {
-    /// `false` when the bus has to read the bytes after all.
-    pub(super) fn read_if_missing(&mut self) -> bool {
-        (self.unread.take()).is_none_or(|unread| unread.read(&mut self.raw_guest))
+/// The bytes of a texture in guest memory.
+pub(super) enum TextureBytes {
+    Read(Vec<u8>),
+    /// Whoever converts them reads them, so many.
+    Unread(Box<dyn DetachedRead>, usize),
+}
+
+impl TextureBytes {
+    pub(super) const fn len(&self) -> usize {
+        match self {
+            Self::Read(bytes) => bytes.len(),
+            Self::Unread(_, len) => *len,
+        }
     }
 
-    pub(super) fn hash_if_missing(&mut self) {
-        self.read.hash_if_missing(&self.raw_guest);
+    /// Takes them, in a buffer of `spare`. `None` when the bus has to read them after all.
+    pub(super) fn take(&mut self, spare: &SpareBuffers) -> Option<Vec<u8>> {
+        match std::mem::replace(self, Self::Read(Vec::new())) {
+            Self::Read(bytes) => Some(bytes),
+            Self::Unread(unread, len) => {
+                let mut bytes = spare.take(len);
+                let is_read = unread.read(&mut bytes);
+                if !is_read {
+                    spare.keep(std::mem::take(&mut bytes));
+                }
+                is_read.then_some(bytes)
+            }
+        }
     }
 }
 
@@ -792,7 +811,7 @@ pub(super) fn fetch_bindless_heap(
                         *preload_bytes = 0;
                     }
                     let mut slim = tex;
-                    slim.pixels = empty_bytes_arc();
+                    slim.pixels = Texels::none();
                     out.textures.push(slim);
                 } else {
                     out.textures.push(tex);

@@ -6,7 +6,7 @@
 //! to guest GPU memory with fail-closed validation.
 
 use crate::maxwell_3d::TexelWindow;
-use crate::maxwell_3d_sink::SsboBytes;
+use crate::maxwell_3d_sink::{SsboBytes, Texels};
 use crate::resident_surfaces::FxHashMap;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1070,7 +1070,7 @@ pub(crate) struct ComputeSampledTextureReq {
     pub(crate) mip_levels: u32,
     pub(crate) swizzle: [vk::ComponentSwizzle; 4],
     pub(crate) mip_regions: Arc<[Maxwell3dMipCopyRegion]>,
-    pub(crate) pixels: Arc<[u8]>,
+    pub(crate) pixels: Texels,
     pub(crate) metadata_only: bool,
     pub(crate) normalized_coords: bool,
     /// `DecodedTexture2d::sample_grid`.
@@ -1728,7 +1728,7 @@ fn make_null_compute_texture(
         TexTarget::ColorCube | TexTarget::ColorArrayCube => 6,
         _ => 1,
     };
-    let pixels: Arc<[u8]> = Arc::from(vec![
+    let pixels = Texels::from(vec![
         0u8;
         usize::try_from(array_layers)
             .unwrap_or(1)
@@ -2073,7 +2073,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 mip_levels: decoded.mip_levels,
                 swizzle: decoded.swizzle,
                 mip_regions: Arc::from([]),
-                pixels: Arc::from([]),
+                pixels: Texels::none(),
                 metadata_only: true,
                 normalized_coords: true,
                 sample_grid,
@@ -2121,7 +2121,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 mip_levels: 1,
                 swizzle: decoded.swizzle,
                 mip_regions: Arc::from([]),
-                pixels: Arc::from([]),
+                pixels: Texels::none(),
                 metadata_only: false,
                 normalized_coords: tic.normalized_coords,
                 sample_grid,
@@ -2180,7 +2180,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 mip_levels,
                 swizzle: drawn.swizzle,
                 mip_regions: Arc::from([]),
-                pixels: Arc::from([]),
+                pixels: Texels::none(),
                 metadata_only: false,
                 normalized_coords: tic.normalized_coords,
                 sample_grid,

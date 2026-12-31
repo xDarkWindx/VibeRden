@@ -11,9 +11,11 @@ use viberden_types::{
     REGION_WRITE_EPOCH_SHIFT,
 };
 
-use super::bindless_heap::{BatchTexPrepare, PendingBatchTexDecode, WatchedHeapRange};
+use super::bindless_heap::{
+    BatchTexPrepare, PendingBatchTexDecode, TextureBytes, WatchedHeapRange,
+};
 use super::heap_decoders::{DecodeOptions, HeapDecodeQueue, HeapDecoders};
-use super::spare_buffers::SpareBuffers;
+use super::spare_buffers::{SpareBuffers, Texels};
 use super::dirty_ssbo::{DirtySsboIndex, SpeculativeRead};
 use super::texture_watch::{TextureWatch, Watched};
 use super::tic::{
@@ -978,7 +980,7 @@ pub(super) struct TextureDecodeCache {
     pub(super) perf: Option<Arc<crate::maxwell_3d::Vk3dPerfAtomics>>,
     /// Started by the first walk through the heap that finds several new textures.
     heap_decoders: Option<HeapDecoders>,
-    pub(super) spare_buffers: SpareBuffers,
+    pub(super) spare_buffers: Arc<SpareBuffers>,
     pub(super) entries: FxHashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
     content_id_to_key: FxHashMap<u64, TextureDecodeCacheKey>,
     pinned_content_ids: FxHashSet<u64>,
@@ -1080,7 +1082,7 @@ impl TextureDecodeCache {
             cached_tex_pages: FxHashMap::default(),
             validated_content_epochs: FxHashMap::default(),
             heap_decoders: None,
-            spare_buffers: SpareBuffers::default(),
+            spare_buffers: Arc::default(),
             eviction_gen: 0,
             total_bytes: 0,
             budget: CacheBudget::from_device_local(0),
@@ -1230,7 +1232,7 @@ impl TextureDecodeCache {
         {
             entry.uploaded = true;
             if !entry.decoded.pixels.is_empty() {
-                entry.decoded.pixels = super::worker::empty_bytes_arc();
+                entry.decoded.pixels = Texels::none();
             }
         }
     }
@@ -1695,6 +1697,7 @@ impl TextureDecodeCache {
                     &mut TextureSnapshot {
                         base: tic.address,
                         bytes: &scratch.tex_raw_scratch,
+                        spare: None,
                     },
                 )?;
                 self.misses = self.misses.saturating_add(1);
@@ -1790,12 +1793,17 @@ impl TextureDecodeCache {
         } else {
             bus.detached_read(tic.address, len)?
         };
-        let mut raw_guest = self.spare_buffers.take(len);
-        if tic.is_sparse {
-            bus.read_gpu_zero_unmapped(tic.address, &mut raw_guest)?;
-        } else if unread.is_none() {
-            bus.read_gpu(tic.address, &mut raw_guest)?;
-        }
+        let bytes = if let Some(unread) = unread {
+            TextureBytes::Unread(unread, len)
+        } else {
+            let mut bytes = self.spare_buffers.take(len);
+            if tic.is_sparse {
+                bus.read_gpu_zero_unmapped(tic.address, &mut bytes)?;
+            } else {
+                bus.read_gpu(tic.address, &mut bytes)?;
+            }
+            TextureBytes::Read(bytes)
+        };
         if bus.undo_reverts() != undo_reverts {
             return Ok(BatchTexPrepare::Uncacheable);
         }
@@ -1807,19 +1815,19 @@ impl TextureDecodeCache {
             watch,
             written,
         };
-        let known = if has_entry {
-            read.hash_if_missing(&raw_guest);
-            self.find_same_bytes(&mut read)
-        } else {
-            None
+        let known = match &bytes {
+            TextureBytes::Read(bytes) if has_entry => {
+                read.hash_if_missing(bytes);
+                self.find_same_bytes(&mut read)
+            }
+            _ => None,
         };
         Ok(match known {
             Some(decoded) => BatchTexPrepare::Hit(decoded),
             None => BatchTexPrepare::Pending(PendingBatchTexDecode {
                 tic: *tic,
                 read,
-                raw_guest,
-                unread,
+                bytes,
             }),
         })
     }
@@ -1842,10 +1850,9 @@ impl TextureDecodeCache {
 
     pub(super) fn commit_batch_decode(
         &mut self,
-        mut pending: PendingBatchTexDecode,
+        pending: PendingBatchTexDecode,
         mut decoded: TicDecodedData,
     ) -> TicDecodedData {
-        pending.hash_if_missing();
         // Two heap slots with the same descriptor in one batch both miss. The second keeps the
         // content id of the first; a new one would upload a second image that nothing tracks.
         let read = pending.read;

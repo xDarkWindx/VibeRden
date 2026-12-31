@@ -222,6 +222,7 @@ use super::ranges::effective_mapping_epochs;
 use super::residency::{TargetSurface, build_rt_resident_key, build_zeta_resident_key};
 use super::resident_textures::try_resolve_resident_tex_binding;
 use super::shader_code::ShadersWithTables;
+use super::spare_buffers::Texels;
 use super::ssbos::{
     FetchedDrawSsbos, for_each_changed_byte_span, trim_greedy_draw_ssbos_against_non_ssbos,
 };
@@ -2349,7 +2350,7 @@ impl ImageStage {
                         .map(|t| {
                             let mut c = t.clone();
                             if c.content_id != 0 && !c.is_texel_buffer {
-                                c.pixels = empty_bytes_arc();
+                                c.pixels = Texels::none();
                             }
                             c
                         })
@@ -5323,7 +5324,7 @@ impl ImageStage {
                 guest_range: None,
                 guest_ranges: super::tic::empty_gpu_va_ranges(),
                 content_id: 0,
-                pixels: Arc::from(primary_bytes),
+                pixels: Texels::from(primary_bytes),
                 astc_gpu_block_dims: None,
                 sampler: rtex.sampler,
             });

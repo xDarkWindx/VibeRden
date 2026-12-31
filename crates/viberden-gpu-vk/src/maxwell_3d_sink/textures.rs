@@ -28,6 +28,7 @@ use super::descriptor_cache::{
 use super::handles::VkMaxwell3dLandHandle;
 use super::ranges::PhysRangeCache;
 use super::resident_textures::{try_bind_partly_drawn_texture, try_resolve_resident_tex_binding};
+use super::spare_buffers::Texels;
 use super::state::first_stage;
 use super::surface_mirror::Surfaces;
 use super::texture_cache::{DrawScratchBuffers, RegionEpochs, TextureDecodeCache, WritesSeen};
@@ -38,7 +39,7 @@ use super::tic::{
     read_tic_texture_data_with_gob_swap, retarget_decoded_texture,
 };
 
-use super::worker::{CbufData, OptionalDrawStages, empty_bytes_arc};
+use super::worker::{CbufData, OptionalDrawStages};
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX};
 use crate::maxwell_3d::{ResidentTexBinding, ResidentTexSource};
 
@@ -1229,7 +1230,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                         rctx.land_handle.dirty_surface_generation()
                                     });
                                 let mut template = decoded.clone();
-                                template.pixels = empty_bytes_arc();
+                                template.pixels = Texels::none();
                                 *fast_static = Some(Box::new(CachedStaticTexFast {
                                     target: tex.target,
                                     eviction_gen: c.eviction_gen,
@@ -1631,7 +1632,7 @@ pub(super) fn resolve_tic_texture(
             guest_range: None,
             guest_ranges: super::tic::empty_gpu_va_ranges(),
             content_id: 0,
-            pixels: super::worker::empty_bytes_arc(),
+            pixels: Texels::none(),
             astc_gpu_block_dims: None,
             sampler,
         }));
@@ -1653,7 +1654,7 @@ pub(super) fn resolve_tic_texture(
             normalized_coords: tic.normalized_coords,
             sample_grid,
             guest_range: range.ok(),
-            pixels: super::worker::empty_bytes_arc(),
+            pixels: Texels::none(),
             ..make_null_decoded_texture_2d(stage, slot, target, sampler)
         }));
     }
@@ -2809,7 +2810,7 @@ mod fast_resident_tests {
             guest_range: None,
             guest_ranges: super::worker::empty_guest_ranges(),
             content_id: 1,
-            pixels: super::worker::empty_bytes_arc(),
+            pixels: Texels::none(),
             astc_gpu_block_dims: None,
             sampler: Maxwell3dSamplerConfig::default(),
         };

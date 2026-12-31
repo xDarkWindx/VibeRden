@@ -3169,6 +3169,41 @@ fn land_phys_ranges_with_guards(
 }
 
 impl CliGpuMemoryBus<'_, '_, '_> {
+    /// Where `len` readable bytes lie in one run of physical memory, with what the GPU has there
+    /// brought to it, and the epoch of the mapping that says so.
+    #[inline]
+    fn landed_run(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: usize,
+    ) -> Result<Option<(u64, u64)>, GpuExecError> {
+        let Ok(len_u64) = u64::try_from(len) else {
+            return Ok(None);
+        };
+        let span_hit = {
+            let mut scratch = self.scratch.borrow_mut();
+            lookup_or_fill_span_tlb(
+                self.guards,
+                self.as_space,
+                gpu_va.get(),
+                len_u64,
+                &mut scratch.span,
+            )
+        };
+        let Some((phys_start, true, _, host_inval)) = span_hit else {
+            return Ok(None);
+        };
+        let single = [(phys_start, len_u64)];
+        let needs_land = self.land_handle.as_ref().is_some_and(|h| {
+            (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
+                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
+        });
+        if needs_land {
+            self.flush_overlapping_resident_surfaces(gpu_va, len, false, None)?;
+        }
+        Ok(Some((phys_start, host_inval)))
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one sequence of steps over the same state, in the order that they happen"
@@ -3711,36 +3746,14 @@ impl GpuMemoryReader for CliGpuMemoryBus<'_, '_, '_> {
         // Single-translation Span TLB fast path: resolves `(gpu_va, len)` once, checks dirty
         // surface/SSBO overlaps against that stack range without touching `Vec`s, and reads
         // guest DRAM directly via relaxed byte atomics, re-verifying `host_epoch` lock-free.
-        if let Ok(len_u64) = u64::try_from(dst.len()) {
-            let span_hit = {
-                let mut scratch = self.scratch.borrow_mut();
-                lookup_or_fill_span_tlb(
-                    self.guards,
-                    self.as_space,
-                    gpu_va.get(),
-                    len_u64,
-                    &mut scratch.span,
-                )
-            };
-            if let Some((phys_start, true, _, host_inval)) = span_hit {
-                let single = [(phys_start, len_u64)];
-                let needs_land = self.land_handle.as_ref().is_some_and(|h| {
-                    (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
-                        || (h.dirty_ssbo_count() > 0
-                            && h.overlaps_dirty_ssbo_exact_phys_ranges(&single))
-                });
-                if needs_land {
-                    self.flush_overlapping_resident_surfaces(gpu_va, dst.len(), false, None)?;
-                }
-                if let Some(primary) = self.guards.first()
-                    && primary
-                        .read_physical_bytes(GuestPAddr::new(phys_start), dst)
-                        .is_ok()
-                    && primary.host().translator().invalidation_epoch() == host_inval
-                {
-                    return Ok(());
-                }
-            }
+        if let Some((phys_start, host_inval)) = self.landed_run(gpu_va, dst.len())?
+            && let Some(primary) = self.guards.first()
+            && primary
+                .read_physical_bytes(GuestPAddr::new(phys_start), dst)
+                .is_ok()
+            && primary.host().translator().invalidation_epoch() == host_inval
+        {
+            return Ok(());
         }
         self.flush_overlapping_resident_surfaces(gpu_va, dst.len(), false, None)?;
         let total_len = ByteLen::new(u64::try_from(dst.len()).unwrap_or(u64::MAX));
@@ -10274,9 +10287,33 @@ fn send_image_msg_dropping_gate<'s>(
 /// arming or fast-compare caching across future `DataStage` writes.
 struct ImageGpuMemoryBus<'a, 'h, 'g> {
     inner: CliGpuMemoryBus<'a, 'h, 'g>,
-    undo_journal: &'a viberden_gpu_vk::UndoJournal,
+    /// The memories behind the guards of `inner`, in the same order.
+    hosts: &'a [Arc<CliHostMemory>],
+    undo_journal: &'a Arc<viberden_gpu_vk::UndoJournal>,
     current_op_seq: u64,
     undo_reverts: std::cell::Cell<u64>,
+}
+
+/// What [`ImageGpuMemoryBus::read_gpu`] does with one run of physical memory. The command that asks
+/// waits for it, so the journal still has what later commands wrote over.
+struct DetachedImageRead {
+    host: Arc<CliHostMemory>,
+    undo_journal: Arc<viberden_gpu_vk::UndoJournal>,
+    op_seq: u64,
+    phys_start: u64,
+    mapping_epoch: u64,
+}
+
+impl viberden_gpu_core::maxwell::DetachedRead for DetachedImageRead {
+    fn read(&self, dst: &mut [u8]) -> bool {
+        self.host
+            .read_physical_bytes(GuestPAddr::new(self.phys_start), dst)
+            .is_ok()
+            && self.host.translator().invalidation_epoch() == self.mapping_epoch
+            && !self
+                .undo_journal
+                .apply_undo_after(self.op_seq, self.phys_start, dst)
+    }
 }
 
 impl ImageGpuMemoryBus<'_, '_, '_> {
@@ -10906,6 +10943,26 @@ impl GpuMemoryBus for ImageGpuMemoryBus<'_, '_, '_> {
     ) -> Result<bool, GpuExecError> {
         self.inner
             .land_gpu_image_producer_ranges(image_id, writes, still_current)
+    }
+
+    fn detached_read(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: usize,
+    ) -> Result<Option<Box<dyn viberden_gpu_core::maxwell::DetachedRead>>, GpuExecError> {
+        let Some(host) = self.hosts.first() else {
+            return Ok(None);
+        };
+        let run = self.inner.landed_run(gpu_va, len)?;
+        Ok(run.map(|(phys_start, mapping_epoch)| {
+            Box::new(DetachedImageRead {
+                host: Arc::clone(host),
+                undo_journal: Arc::clone(self.undo_journal),
+                op_seq: self.current_op_seq,
+                phys_start,
+                mapping_epoch,
+            }) as _
+        }))
     }
 
     fn undo_reverts(&self) -> u64 {
@@ -13596,6 +13653,7 @@ impl AsyncGpuPipelineBackend {
                                         land_handle: img_land_handle.as_ref(),
                                         scratch: &bus_scratch,
                                     },
+                                    hosts: &img_hosts,
                                     undo_journal: &img_undo,
                                     current_op_seq: $op_seq,
                                     undo_reverts: std::cell::Cell::new(0),

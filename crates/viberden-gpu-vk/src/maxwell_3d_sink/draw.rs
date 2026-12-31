@@ -2958,7 +2958,7 @@ impl ImageStage {
                                         &mut self.texture_cache,
                                     );
                                     while let Some((slot, res)) =
-                                        patch_decodes.pop_excess(&mut self.texture_cache)
+                                        patch_decodes.pop_excess(&mut self.texture_cache, bus)
                                     {
                                         handle_patch_tex_result(
                                             slot,
@@ -3036,7 +3036,7 @@ impl ImageStage {
                             &mut patch_unmapped_slots,
                         );
                     }
-                    while let Some((slot, res)) = patch_decodes.pop(&mut self.texture_cache) {
+                    while let Some((slot, res)) = patch_decodes.pop(&mut self.texture_cache, bus) {
                         handle_patch_tex_result(
                             slot,
                             res,

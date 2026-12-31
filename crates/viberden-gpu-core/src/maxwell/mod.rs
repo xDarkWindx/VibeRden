@@ -83,7 +83,7 @@ pub use engine_compute::{
 pub use exec::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, BusEpochSnapshot, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
     DEFAULT_MAX_SURFACE_BYTES, FailClosedFermi2dSink, Fermi2dBlitSink, FrontQmdSchedulerState,
-    GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, HotPageDiffItem,
+    DetachedRead, GpuExecError, GpuExecLimits, GpuMemoryBus, GpuMemoryReader, HotPageDiffItem,
     HotPageDiffOutcome, MaxwellBackExecutor,
     MaxwellChannelExecutor, MaxwellFrontExecutor, NonblockingReportRead, ParkedAcquire,
     PartialRoWatch, SignedBlitRect,

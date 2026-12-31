@@ -1,5 +1,5 @@
-//! Threads that turn the bytes of heap textures into images while the image thread reads the next
-//! ones.
+//! Threads that read heap textures and turn them into images while the image thread looks at the
+//! next ones.
 //!
 //! The first draw of a scene brings every texture of the heap at once, gigabytes of them. Whoever
 //! asks gets them back in the order it handed them over, so the cache ends up the same however fast
@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use viberden_gpu_core::maxwell::GpuExecError;
+use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
 use viberden_shader::TexTarget;
 
 use super::bindless_heap::{PendingBatchTexDecode, finalize_heap_decoded_tex};
@@ -39,7 +39,8 @@ struct Job {
 
 struct Finished {
     pending: PendingBatchTexDecode,
-    decoded: Result<TicDecodedData, GpuExecError>,
+    /// `None` when the bus has to read the bytes after all.
+    decoded: Option<Result<TicDecodedData, GpuExecError>>,
 }
 
 impl Finished {
@@ -48,6 +49,12 @@ impl Finished {
         options: DecodeOptions,
         with_astc_threads: bool,
     ) -> Self {
+        if !pending.read_if_missing() {
+            return Self {
+                pending,
+                decoded: None,
+            };
+        }
         pending.hash_if_missing();
         let decoded = read_tic_texture_data_with_reader_ex(
             &pending.tic,
@@ -60,7 +67,10 @@ impl Finished {
                 bytes: &pending.raw_guest,
             },
         );
-        Self { pending, decoded }
+        Self {
+            pending,
+            decoded: Some(decoded),
+        }
     }
 }
 
@@ -200,14 +210,22 @@ impl HeapDecodeQueue {
     }
 
     /// The next texture, now in the cache, if too many wait.
-    pub(super) fn pop_excess(&mut self, cache: &mut TextureDecodeCache) -> Option<HeapTexture> {
+    pub(super) fn pop_excess(
+        &mut self,
+        cache: &mut TextureDecodeCache,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<HeapTexture> {
         (self.waiting_bytes > MAX_WAITING_BYTES)
-            .then(|| self.pop(cache))
+            .then(|| self.pop(cache, bus))
             .flatten()
     }
 
     /// The next texture, now in the cache. `None` when there are no more.
-    pub(super) fn pop(&mut self, cache: &mut TextureDecodeCache) -> Option<HeapTexture> {
+    pub(super) fn pop(
+        &mut self,
+        cache: &mut TextureDecodeCache,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<HeapTexture> {
         let (slot, target, finished) = if let Some(first) = self.waiting.pop_front() {
             self.waiting_bytes = self.waiting_bytes.saturating_sub(first.bytes);
             (first.slot, first.target, first.answer.recv().ok())
@@ -231,10 +249,11 @@ impl HeapDecodeQueue {
             .spare_buffers
             .keep(std::mem::take(&mut pending.raw_guest));
         let tic = pending.tic;
-        let texture = decoded.map(|decoded| {
-            let decoded = cache.commit_batch_decode(pending, decoded);
-            finalize_heap_decoded_tex(slot, target, &tic, decoded)
-        });
+        let decoded = match decoded {
+            Some(decoded) => decoded.map(|decoded| cache.commit_batch_decode(pending, decoded)),
+            None => cache.decode_on_bus(&pending, bus),
+        };
+        let texture = decoded.map(|decoded| finalize_heap_decoded_tex(slot, target, &tic, decoded));
         Some((slot, texture))
     }
 }

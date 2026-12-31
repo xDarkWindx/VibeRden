@@ -59,7 +59,9 @@ pub fn global_heap_diag() -> (u64, u64, u64, u64, u64, u64) {
 
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
-use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, Maxwell3dDescriptorPool};
+use viberden_gpu_core::maxwell::{
+    DetachedRead, GpuExecError, GpuMemoryBus, Maxwell3dDescriptorPool,
+};
 use viberden_hw_spec::maxwell::{
     MsaaMode, TextureType, TicDescriptor, TicHeaderVersion, TscDescriptor,
 };
@@ -641,9 +643,16 @@ pub(super) struct PendingBatchTexDecode {
     pub(super) tic: TicDescriptor,
     pub(super) read: TextureRead,
     pub(super) raw_guest: Vec<u8>,
+    /// Fills `raw_guest`, unless that has happened.
+    pub(super) unread: Option<Box<dyn DetachedRead>>,
 }
 
 impl PendingBatchTexDecode {
+    /// `false` when the bus has to read the bytes after all.
+    pub(super) fn read_if_missing(&mut self) -> bool {
+        (self.unread.take()).is_none_or(|unread| unread.read(&mut self.raw_guest))
+    }
+
     pub(super) fn hash_if_missing(&mut self) {
         self.read.hash_if_missing(&self.raw_guest);
     }
@@ -960,7 +969,7 @@ pub(super) fn fetch_bindless_heap(
                         while let Some((slot, res)) = cache
                             .as_deref_mut()
                             .zip(decodes.as_mut())
-                            .and_then(|(c, decodes)| decodes.pop_excess(c))
+                            .and_then(|(c, decodes)| decodes.pop_excess(c, bus))
                         {
                             accept_heap_tex(
                                 slot,
@@ -1049,7 +1058,7 @@ pub(super) fn fetch_bindless_heap(
         while let Some((slot, res)) = cache
             .as_deref_mut()
             .zip(decodes.as_mut())
-            .and_then(|(c, decodes)| decodes.pop(c))
+            .and_then(|(c, decodes)| decodes.pop(c, bus))
         {
             accept_heap_tex(
                 slot,

@@ -1783,10 +1783,17 @@ impl TextureDecodeCache {
         let written = bus.region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint));
         let watch = self.watch(&key, tic, footprint, !force_no_fast_path, bus)?;
         let _speculative = self.heap_read();
+        let has_entry = self.entries.contains_key(&key);
+        // Bytes that may be the known ones are compared here.
+        let unread = if tic.is_sparse || has_entry {
+            None
+        } else {
+            bus.detached_read(tic.address, len)?
+        };
         let mut raw_guest = self.spare_buffers.take(len);
         if tic.is_sparse {
             bus.read_gpu_zero_unmapped(tic.address, &mut raw_guest)?;
-        } else {
+        } else if unread.is_none() {
             bus.read_gpu(tic.address, &mut raw_guest)?;
         }
         if bus.undo_reverts() != undo_reverts {
@@ -1800,7 +1807,7 @@ impl TextureDecodeCache {
             watch,
             written,
         };
-        let known = if self.entries.contains_key(&key) {
+        let known = if has_entry {
             read.hash_if_missing(&raw_guest);
             self.find_same_bytes(&mut read)
         } else {
@@ -1812,8 +1819,25 @@ impl TextureDecodeCache {
                 tic: *tic,
                 read,
                 raw_guest,
+                unread,
             }),
         })
+    }
+
+    /// The texture of a [`DetachedRead`](viberden_gpu_core::maxwell::DetachedRead) that did not do.
+    pub(super) fn decode_on_bus(
+        &mut self,
+        pending: &PendingBatchTexDecode,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<TicDecodedData, GpuExecError> {
+        let _speculative = self.heap_read();
+        let raw_header = pending.read.key.raw_header;
+        self.get_or_decode(
+            &pending.tic,
+            raw_header,
+            bus,
+            &mut DrawScratchBuffers::default(),
+        )
     }
 
     pub(super) fn commit_batch_decode(

@@ -366,6 +366,13 @@ pub trait GpuMemoryReader {
     }
 }
 
+/// A read that another thread does before the command that asked for it ends.
+pub trait DetachedRead: Send {
+    /// Fills `dst` like [`GpuMemoryReader::read_gpu`]. `false` when only the bus can tell what these
+    /// bytes are: the mapping changed, or a later command wrote there already.
+    fn read(&self, dst: &mut [u8]) -> bool;
+}
+
 /// An image that the GPU writes: `(image_id, phys_ranges, bump_epochs_if_unchanged)`.
 pub type ImageProducerMark<'a> = (u64, &'a [(u64, u64)], bool);
 
@@ -1063,6 +1070,16 @@ pub trait GpuMemoryBus: GpuMemoryReader {
     /// replayed read of something else in the same command does not cost it its entry.
     fn undo_reverts(&self) -> u64 {
         0
+    }
+
+    /// The read of `len` bytes at `gpu_va`, for another thread. What the GPU has there is in memory
+    /// when this returns. `None` when the bus has to read them itself.
+    fn detached_read(
+        &mut self,
+        _gpu_va: GpuVAddr,
+        _len: usize,
+    ) -> Result<Option<Box<dyn DetachedRead>>, GpuExecError> {
+        Ok(None)
     }
 
     /// Current command sequence number on split `ImageStage` buses (`0` on non-split buses).

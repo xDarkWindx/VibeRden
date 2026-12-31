@@ -20,8 +20,10 @@ use std::sync::{Arc, Mutex};
 use viberden_types::{HostPageIndex, HostPageSize, PageIndex};
 
 use crate::coherence::GuestPagePerms;
-#[cfg(test)]
+#[cfg(any(test, windows))]
 use crate::os_vm::query_os_protect;
+#[cfg(windows)]
+use crate::os_vm::query_os_protect_run;
 #[cfg(all(test, windows))]
 use crate::os_vm::resident_pages;
 use crate::os_vm::{
@@ -236,6 +238,25 @@ pub(crate) enum FastmemAccessCause {
 /// [`Self::active_fastmem_ptr`]. Arenas created via
 /// [`crate::DeviceMemory::new_shared_with_fastmem`] operate in
 /// [`FastmemBackingMode::SharedPhysicalBacking`] mode and alias guest physical DRAM directly.
+/// RAII seqlock guard keeping `FastmemArena::view_seq` odd while shared views are being mapped,
+/// split, or unmapped so lock-free `VirtualProtect` callers detect concurrent view mutations.
+struct ViewSeqGuard<'a>(&'a AtomicU64);
+
+impl<'a> ViewSeqGuard<'a> {
+    #[inline]
+    fn enter(seq: &'a AtomicU64) -> Self {
+        seq.fetch_add(1, Ordering::SeqCst);
+        Self(seq)
+    }
+}
+
+impl Drop for ViewSeqGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 pub struct FastmemArena {
     base: NonNull<u8>,
     base_addr: usize,
@@ -248,6 +269,10 @@ pub struct FastmemArena {
     placeholder_ops: Option<PlaceholderOps>,
     section: Option<Arc<SharedMemorySection>>,
     page_table_ptr: AtomicPtr<usize>,
+    page_table_entries: AtomicUsize,
+    /// Even/odd seqlock bumped before and after `map_physical_range*` / `unmap_physical_range`
+    /// while `state` is held, enabling unlocked `VirtualProtect` on Windows shared arenas.
+    view_seq: AtomicU64,
     split_count: AtomicU64,
     #[cfg(test)]
     inject_vm_failure: AtomicBool,
@@ -308,6 +333,8 @@ impl FastmemArena {
             placeholder_ops: None,
             section: None,
             page_table_ptr: AtomicPtr::new(std::ptr::null_mut()),
+            page_table_entries: AtomicUsize::new(0),
+            view_seq: AtomicU64::new(0),
             split_count: AtomicU64::new(0),
             #[cfg(test)]
             inject_vm_failure: AtomicBool::new(false),
@@ -348,6 +375,8 @@ impl FastmemArena {
             placeholder_ops: Some(ops),
             section: Some(section),
             page_table_ptr: AtomicPtr::new(std::ptr::null_mut()),
+            page_table_entries: AtomicUsize::new(0),
+            view_seq: AtomicU64::new(0),
             split_count: AtomicU64::new(0),
             #[cfg(test)]
             inject_vm_failure: AtomicBool::new(false),
@@ -418,6 +447,22 @@ impl FastmemArena {
             byte_len,
         };
         let hp = self.host_page_size.get();
+        #[cfg(windows)]
+        if self.shares_physical_backing() {
+            for (&view_va, &view) in &state.mapped_views {
+                let prots = self.snapshot_host_page_protects_os(view_va, view_va.saturating_add(view.len));
+                pt.sync_host_protects(view_va, &prots, self.base_addr, hp);
+            }
+        } else {
+            for (hp_start, hp_len, &prot) in state.committed_pages.iter() {
+                if prot == VmProtect::ReadWrite {
+                    let off = hp_start.saturating_mul(hp);
+                    let len = hp_len.saturating_mul(hp);
+                    pt.write_byte_range(off, len, self.base_addr);
+                }
+            }
+        }
+        #[cfg(not(windows))]
         for (hp_start, hp_len, &prot) in state.committed_pages.iter() {
             if prot == VmProtect::ReadWrite {
                 let off = hp_start.saturating_mul(hp);
@@ -425,9 +470,39 @@ impl FastmemArena {
                 pt.write_byte_range(off, len, self.base_addr);
             }
         }
+        self.page_table_entries.store(entries, Ordering::Relaxed);
         self.page_table_ptr.store(ptr.as_ptr(), Ordering::Release);
         state.page_table = Some(pt);
         Ok(ptr.as_ptr().cast::<*mut c_void>())
+    }
+
+    #[inline]
+    fn write_page_table_range_lockfree(&self, offset: u64, len: u64, value: usize) {
+        if len == 0 {
+            return;
+        }
+        let ptr = self.page_table_ptr.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return;
+        }
+        let entries = self.page_table_entries.load(Ordering::Relaxed);
+        let start = usize::try_from(offset >> GUEST_PAGE_SHIFT)
+            .unwrap_or(entries)
+            .min(entries);
+        let end = usize::try_from(offset.saturating_add(len).div_ceil(GUEST_PAGE_BYTES))
+            .unwrap_or(entries)
+            .min(entries);
+        if start >= end {
+            return;
+        }
+        // SAFETY: Once published via `page_table_ptr` (`Release`), the page table backing remains
+        // live and immutable in size until `FastmemArena::Drop`.
+        let table = unsafe { slice::from_raw_parts(ptr.cast::<AtomicUsize>(), entries) };
+        if let Some(window) = table.get(start..end) {
+            for slot in window {
+                slot.store(value, Ordering::Release);
+            }
+        }
     }
 
     /// Returns the attached software page-table pointer, or null if [`Self::enable_page_table`]
@@ -561,12 +636,42 @@ impl FastmemArena {
     }
 
     #[cfg(windows)]
+    fn snapshot_host_page_protects_os(&self, va_start: u64, va_end: u64) -> Vec<VmProtect> {
+        let hp = self.host_page_size.get();
+        let total_pages = usize::try_from(va_end.saturating_sub(va_start) / hp).unwrap_or(0);
+        let mut out = Vec::with_capacity(total_pages);
+        let mut cur = va_start;
+        while cur < va_end {
+            let rem = va_end.saturating_sub(cur);
+            let (prot, step_bytes) = self
+                .subrange_ptr(cur)
+                .ok()
+                .and_then(query_os_protect_run)
+                .map_or((VmProtect::NoAccess, hp), |(p, sz)| {
+                    let sz_u64 = u64::try_from(sz).unwrap_or(rem);
+                    (p, sz_u64.max(hp).min(rem))
+                });
+            let step_pages = usize::try_from(step_bytes / hp).unwrap_or(1).max(1);
+            let push_pages = step_pages.min(total_pages.saturating_sub(out.len()));
+            if push_pages == 0 {
+                break;
+            }
+            out.resize(out.len().saturating_add(push_pages), prot);
+            cur = cur.saturating_add(u64::try_from(push_pages).unwrap_or(1).saturating_mul(hp));
+        }
+        out
+    }
+
+    #[cfg(windows)]
     fn snapshot_host_page_protects(
         &self,
         state: &ArenaState,
         va_start: u64,
         va_end: u64,
     ) -> Vec<VmProtect> {
+        if self.shares_physical_backing() {
+            return self.snapshot_host_page_protects_os(va_start, va_end);
+        }
         let (start_page, end_page) = self.host_page_indices(va_start, va_end);
         let count =
             usize::try_from(end_page.saturating_sub(start_page).saturating_add(1)).unwrap_or(0);
@@ -922,6 +1027,7 @@ impl FastmemArena {
         let page_protects = vec![protect; host_pages];
 
         let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
+        let _seq_guard = ViewSeqGuard::enter(&self.view_seq);
         self.unmap_views_locked(ops, section, &mut state, va_offset, va_end)?;
         self.map_view_locked(
             ops,
@@ -981,6 +1087,7 @@ impl FastmemArena {
             });
         }
         let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
+        let _seq_guard = ViewSeqGuard::enter(&self.view_seq);
         self.unmap_views_locked(ops, section, &mut state, va_offset, va_end)?;
         self.map_view_locked(
             ops,
@@ -1005,6 +1112,7 @@ impl FastmemArena {
         let va_end =
             validate_aligned_range(va_offset, len, self.view_granularity, self.arena_size)?;
         let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
+        let _seq_guard = ViewSeqGuard::enter(&self.view_seq);
         self.unmap_views_locked(ops, section, &mut state, va_offset, va_end)
     }
 
@@ -1033,6 +1141,7 @@ impl FastmemArena {
     /// Returns the mapped physical base address for a `view_granularity`-aligned `va_offset`
     /// if the entire `[va_offset, va_offset + view_granularity)` granule is currently backed
     /// by a shared view.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn mapped_paddr_for_granule(&self, va_offset: u64) -> Option<u64> {
         let mut state = self.state.lock().ok()?;
@@ -1085,6 +1194,16 @@ impl FastmemArena {
         let first_hp = va_offset.checked_div(hp_bytes).unwrap_or(0);
         let last_hp = end_incl.checked_div(hp_bytes).unwrap_or(0);
         for hp in first_hp..=last_hp {
+            #[cfg(windows)]
+            let prot = if self.shares_physical_backing() {
+                self.subrange_ptr(hp.saturating_mul(hp_bytes))
+                    .ok()
+                    .and_then(query_os_protect)
+                    .unwrap_or(VmProtect::NoAccess)
+            } else {
+                state.get_prot_cached(hp).unwrap_or(VmProtect::NoAccess)
+            };
+            #[cfg(not(windows))]
             let prot = state.get_prot_cached(hp).unwrap_or(VmProtect::NoAccess);
             let allowed = if is_write {
                 prot == VmProtect::ReadWrite
@@ -1194,6 +1313,102 @@ impl FastmemArena {
             pt.write_byte_range(sub_offset, sub_len, self.base_addr);
         }
         Ok(())
+    }
+
+    /// Fast-path OS page protection for shared-physical arenas where the caller
+    /// (`HostPageProtectionTable`) already filtered redundant transitions.
+    ///
+    /// On Windows, executes `VirtualProtect` without acquiring `self.state` when the range lies
+    /// inside a single live mapped view and no concurrent map/unmap split is active (`view_seq`
+    /// seqlock). Falls back to `self.state` + view splitting on multi-view/placeholder boundaries
+    /// or concurrent split. Returns `Ok(true)` if at least one mapped page was protected.
+    pub(crate) fn protect_shared_unlocked(
+        &self,
+        offset: u64,
+        len: u64,
+        protect: VmProtect,
+    ) -> Result<bool, OsVmError> {
+        #[cfg(test)]
+        self.check_injected_vm_failure("protect_range")?;
+        let page_size = self.host_page_size.get();
+        let end = validate_aligned_range(offset, len, page_size, self.arena_size)?;
+        // Downgrade zeroes software page-table entries BEFORE tightening OS protection.
+        if protect != VmProtect::ReadWrite {
+            self.write_page_table_range_lockfree(offset, len, 0);
+        }
+        #[cfg(windows)]
+        {
+            let seq = self.view_seq.load(Ordering::SeqCst);
+            if (seq & 1) == 0 {
+                let ptr = self.subrange_ptr(offset)?;
+                let len_usize = to_usize(len)?;
+                // SAFETY: `offset..offset+len` is validated host-page-aligned within `self.base`.
+                // Windows `VirtualProtect` succeeds iff the entire subrange lies within a single
+                // committed mapped view (returning an error on placeholders or view boundaries).
+                if unsafe { protect_virtual_range(ptr, len_usize, protect) }.is_ok() {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    if self.view_seq.load(Ordering::SeqCst) == seq {
+                        if protect == VmProtect::ReadWrite {
+                            self.write_page_table_range_lockfree(offset, len, self.base_addr);
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+            let state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
+            let mut any = false;
+            for (view_va, view) in views_overlapping(&state.mapped_views, offset, end) {
+                let piece_start = offset.max(view_va);
+                let piece_end = end.min(view_va.saturating_add(view.len));
+                let piece_len = piece_end.saturating_sub(piece_start);
+                if piece_len == 0 {
+                    continue;
+                }
+                let piece_ptr = self.subrange_ptr(piece_start)?;
+                let piece_len_usize = to_usize(piece_len)?;
+                // SAFETY: `[piece_ptr, piece_ptr + piece_len_usize)` lies within one live mapped view.
+                unsafe { protect_virtual_range(piece_ptr, piece_len_usize, protect) }?;
+                if protect == VmProtect::ReadWrite {
+                    self.write_page_table_range_lockfree(piece_start, piece_len, self.base_addr);
+                }
+                any = true;
+            }
+            Ok(any)
+        }
+        #[cfg(unix)]
+        {
+            let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
+            let mut any = false;
+            let pieces: Vec<(u64, u64)> = views_overlapping(&state.mapped_views, offset, end)
+                .filter_map(|(view_va, view)| {
+                    let s = offset.max(view_va);
+                    let e = end.min(view_va.saturating_add(view.len));
+                    (e > s).then_some((s, e.saturating_sub(s)))
+                })
+                .collect();
+            for (piece_start, piece_len) in pieces {
+                let piece_ptr = self.subrange_ptr(piece_start)?;
+                let piece_len_usize = to_usize(piece_len)?;
+                // SAFETY: `[piece_ptr, piece_ptr + piece_len_usize)` is a live mapped view owned by `self`.
+                unsafe { protect_virtual_range(piece_ptr, piece_len_usize, protect) }?;
+                let (sp, ep) =
+                    self.host_page_indices(piece_start, piece_start.saturating_add(piece_len));
+                let cnt = ep.saturating_sub(sp).saturating_add(1);
+                if cnt == 1 {
+                    let _ = state.committed_pages.set_single(sp, Some(protect));
+                } else {
+                    let _ = state.committed_pages.assign(sp, cnt, Some(protect));
+                }
+                if protect == VmProtect::ReadWrite {
+                    self.write_page_table_range_lockfree(piece_start, piece_len, self.base_addr);
+                }
+                any = true;
+            }
+            if any {
+                state.last_prot_run = None;
+            }
+            Ok(any)
+        }
     }
 
     /// Updates OS page protection on a committed or mapped host-page-aligned subrange

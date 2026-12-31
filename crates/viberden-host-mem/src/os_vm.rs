@@ -360,8 +360,10 @@ pub(crate) unsafe fn release_virtual_range(ptr: NonNull<u8>, size: usize) -> Res
 /// OS-backed shared physical memory section + linear RW service mapping.
 pub(crate) use platform::PlaceholderOps;
 pub(crate) use platform::SharedMemorySection;
-#[cfg(test)]
+#[cfg(any(test, windows))]
 pub(crate) use platform::query_os_protect;
+#[cfg(windows)]
+pub(crate) use platform::query_os_protect_run;
 #[cfg(all(test, windows))]
 pub(crate) use platform::resident_pages;
 pub(crate) use platform::touch_pages;

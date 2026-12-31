@@ -30,6 +30,22 @@ arquivo quando o trabalho fechar.
 - `a463e094` conserta uma carga que nunca mais desenhava: canal da GPU parado num semáforo na hora de salvar. O estado que
   mostrou o defeito é `state/files/parked.vrstate`.
 
+## Próximo passo: o jogo se arrasta depois do primeiro quadro (Ocarina)
+
+"Tempo até o primeiro quadro" esconde a maior parte da espera. Em Ocarina os quadros por segundo depois dele são
+1, 3, 3, 5, 5, 6, 9, 12, 11, 18, 25, 31 (`s24`); já era assim na `s17`. Em Fire Emblem dura ~2 s.
+
+- **Causa (medida):** código frio. A thread do jogo leva 392 → 130 → 47 → 23 ms por quadro, com a GPU folgada. Cada um dos 4
+  núcleos traduz de novo a lista inteira de blocos conhecidos (444 mil, `[Stop] code_ahead`), ~40 s de CPU. A lista está em ordem
+  de endereço, e um núcleo só a adianta quando está sem thread: o que roda o jogo não avança.
+- **Teto (medido, uma rodada `none`, uma `completa` e duas `da cena`):** quadros nos ~15 s depois da carga: sem lista 216; completa
+  246; só com os 186 mil blocos que a cena usa, 359 e 351, e ~25 FPS aos 6 s em vez de aos 10 s.
+- **Hipótese de desenho:** guardar no estado os blocos em uso. Para saber quais são sem custo por execução, um bloco traduzido
+  adiante não é ligado aos outros até a primeira vez que roda, que passa pelo despachante e o marca. Na carga, traduzir esses
+  primeiro e já enquanto a memória é lida. É contrato (`dynarmic-fast`, ABI, `VRSTATE`, `known_code.rs`): desenho antes do código.
+- **A decidir:** se ainda faltar tradução no fim da leitura, segurar o primeiro quadro um pouco ou mostrar o jogo lento.
+- Medir com `cl\lad.sh <build> <nome> <jogo> <lista|none|keep>` (pasta de cache à parte, listas em `lad-lists\`) e `ramp.py`.
+
 ## Aberto
 
 1. **Quadro branco em Ocarina** (raro, já visto em 2026-12-28): por um quadro, a folhagem ou o Link saem brancos e estourados.

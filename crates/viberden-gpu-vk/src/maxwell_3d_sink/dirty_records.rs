@@ -316,8 +316,13 @@ pub(super) struct DirtySsboRecord {
     exact_dirty_spans: DirtySsboSpanList,
     pub(super) content_id: u64,
     /// Exact Puller `WorkSeq` of the latest GPU write covering this SSBO (used to guard async
-    /// early landing against races with newer Puller dispatches).
-    pub(super) write_seq: u64,
+    /// early landing against races with newer Puller dispatches). Stored atomically so `DataStage`
+    /// can advance it lock-free when no early copy is active (paired with `record_gen` via Dekker).
+    write_seq: Arc<AtomicU64>,
+    /// Per-record generation bumped whenever this record begins early landing, is partially taken,
+    /// is removed, or transitions from 0 to 1 CPU overlays; replaces global `non_report_inval_gen`
+    /// wipes of `DataStage::local_dirty_ssbo_spans`.
+    record_gen: Arc<AtomicU64>,
     /// Temporarily blocks CPU write overlays while `VulkanWorker` commits an early landing.
     block_overlays: bool,
     /// Exact segments covering ONLY `dirty_spans`.
@@ -336,7 +341,7 @@ pub(super) struct DirtySsboRecord {
     /// Landings that took a part of it since the last write.
     parts_taken: u32,
     /// Frame index when the GPU last registered a write on this record.
-    pub(super) written_frame: u64,
+    written_frame: Arc<AtomicU64>,
     /// Number of CPU write overlays absorbed since the last GPU write on this record.
     pub(super) overlay_hit_count: u32,
     /// `true` while `HostMemory` tracks the full 4 KiB page for this `ZPass` report owner.
@@ -383,7 +388,8 @@ impl DirtySsboRecord {
             dirty_spans: Vec::new(),
             exact_dirty_spans: Vec::new(),
             content_id,
-            write_seq,
+            write_seq: Arc::new(AtomicU64::new(write_seq)),
+            record_gen: Arc::new(AtomicU64::new(1)),
             block_overlays: false,
             phys_segments: Arc::from([]),
             phys_ranges: super::worker::empty_phys_ranges(),
@@ -391,7 +397,7 @@ impl DirtySsboRecord {
             pending_overlays: OverlayRuns::default(),
             in_flight_overlays: VecDeque::new(),
             parts_taken: 0,
-            written_frame: 0,
+            written_frame: Arc::new(AtomicU64::new(0)),
             overlay_hit_count: 0,
             whole_page_registered: false,
             write_bounded: true,
@@ -403,6 +409,53 @@ impl DirtySsboRecord {
         };
         record.extend(spans, exact_spans, segments);
         record
+    }
+
+    #[inline]
+    pub(super) fn write_seq(&self) -> u64 {
+        self.write_seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn write_seq_seqcst(&self) -> u64 {
+        self.write_seq.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    pub(super) fn write_seq_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.write_seq)
+    }
+
+    #[inline]
+    pub(super) fn record_gen(&self) -> u64 {
+        self.record_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn record_gen_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.record_gen)
+    }
+
+    #[inline]
+    pub(super) fn bump_record_gen(&self) {
+        self.record_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[inline]
+    pub(super) fn written_frame(&self) -> u64 {
+        self.written_frame.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn written_frame_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.written_frame)
+    }
+
+    #[inline]
+    pub(super) fn set_written_frame(&self, frame: u64) {
+        if self.written_frame.load(Ordering::Relaxed) != frame {
+            self.written_frame.store(frame, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -833,14 +886,14 @@ impl DirtySsboRecord {
     /// What it holds on `spans` of the window.
     pub(super) fn on(&self, spans: &[(u64, u64)]) -> Self {
         let mut part = Self::new(
-            (self.entry_base, self.content_id, self.write_seq),
+            (self.entry_base, self.content_id, self.write_seq()),
             &spans::within(&self.dirty_spans, spans),
             &spans::within(&self.exact_dirty_spans, spans),
             &segments_on(&self.phys_segments, spans),
         );
         part.block_overlays = self.block_overlays;
         part.parts_taken = self.parts_taken;
-        part.written_frame = self.written_frame;
+        part.set_written_frame(self.written_frame());
         part.overlay_hit_count = self.overlay_hit_count;
         part.write_bounded = self.write_bounded;
         part.first_op_seq = self.first_op_seq;
@@ -1167,18 +1220,18 @@ impl DirtySsboRecord {
     }
 
     /// The GPU wrote to it again.
-    pub(super) const fn written_again(&mut self, write_seq: u64) {
-        if self.write_seq < write_seq {
-            self.write_seq = write_seq;
+    pub(super) fn written_again(&mut self, write_seq: u64) {
+        if self.write_seq.load(Ordering::Relaxed) < write_seq {
+            self.write_seq.store(write_seq, Ordering::Release);
         }
         self.parts_taken = 0;
         self.overlay_hit_count = 0;
     }
 
     /// The GPU wrote to it again during `frame_seq`.
-    pub(super) const fn written_again_at(&mut self, write_seq: u64, frame_seq: u64) {
+    pub(super) fn written_again_at(&mut self, write_seq: u64, frame_seq: u64) {
         self.written_again(write_seq);
-        self.written_frame = frame_seq;
+        self.set_written_frame(frame_seq);
     }
 
     /// Extends `exact_dirty_spans` in place for a whole-page-registered report without computing
@@ -1460,6 +1513,9 @@ impl DirtyRecords {
     pub(super) fn set_lands_early(&mut self, content_id: u64, lands: bool) {
         if let Some(record) = self.get_mut(content_id) {
             record.block_overlays = lands;
+            if lands {
+                record.bump_record_gen();
+            }
             self.invalidate_overlay_cache();
         }
     }
@@ -1494,6 +1550,7 @@ impl DirtyRecords {
         self.invalidate_overlay_cache();
         let place = self.places.remove(&content_id)?;
         let record = self.list.swap_remove(place);
+        record.bump_record_gen();
         if record.whole_page_registered {
             self.whole_page_reports = self.whole_page_reports.saturating_sub(1);
         }
@@ -1545,6 +1602,7 @@ impl DirtyRecords {
         if taken.dirty_spans.is_empty() {
             return None;
         }
+        record.bump_record_gen();
         *record = record.on(&stay);
         record.parts_taken = record.parts_taken.saturating_add(1);
         self.invalidate_overlay_cache();
@@ -1560,6 +1618,9 @@ impl DirtyRecords {
         let overlay_targets = std::mem::take(&mut self.overlay_targets);
         let last_overlay_shape = self.last_overlay_shape;
         let list = std::mem::take(self).list;
+        for record in &list {
+            record.bump_record_gen();
+        }
         self.exact_report_pages = exact_report_pages;
         self.overlay_targets = overlay_targets;
         self.last_overlay_shape = last_overlay_shape;

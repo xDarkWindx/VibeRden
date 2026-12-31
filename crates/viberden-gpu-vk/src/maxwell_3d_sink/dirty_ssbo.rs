@@ -61,9 +61,19 @@ pub(super) struct AddedSpans {
     )]
     pub(super) index_gens: (u64, u64),
     /// Invalidation generation (only bumped on removals/clears/early-land start, not span additions).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "kept for invalidation generation tests")
+    )]
     pub(super) inval_gen: u64,
     /// Shared atomic `last_op_seq` handle for lock-free Data-phase advancement on repeated writes.
     pub(super) last_op_seq: Arc<AtomicU64>,
+    /// Per-record invalidation handle + expected snapshot so `DataStage` caches survive unrelated
+    /// early landings and can lock-free advance `write_seq` via Dekker pairing.
+    pub(super) record_gen: Arc<AtomicU64>,
+    pub(super) record_gen_val: u64,
+    pub(super) write_seq: Arc<AtomicU64>,
+    pub(super) written_frame: Arc<AtomicU64>,
 }
 
 /// What a report added to the record of its page.
@@ -1155,6 +1165,9 @@ impl DirtySsboIndex {
                 if !is_report_page_id(content_id) {
                     let mut stale_piece = None;
                     if let Some(rec) = guard.get_mut(content_id) {
+                        if rec.overlay_hit_count == 0 {
+                            rec.bump_record_gen();
+                        }
                         rec.overlay_hit_count = rec.overlay_hit_count.saturating_add(1);
                         let hits = rec.overlay_hit_count;
                         if hits == OVERLAY_HISTORY_TRIGGER_HITS
@@ -1163,7 +1176,7 @@ impl DirtySsboIndex {
                             let piece = rec.entry_base.saturating_add(rel_off) / PIECE_BYTES;
                             history_piece = Some(piece);
                             if cur_frame > 0
-                                && rec.written_frame < cur_frame
+                                && rec.written_frame() < cur_frame
                                 && hits >= OVERLAY_STALE_FRAME_LAND_HITS
                             {
                                 stale_piece = Some(piece);
@@ -1271,13 +1284,16 @@ impl DirtySsboIndex {
                 continue;
             };
             if !is_report_page_id(content_id) {
+                if record.overlay_hit_count == 0 {
+                    record.bump_record_gen();
+                }
                 record.overlay_hit_count = record.overlay_hit_count.saturating_add(1);
                 let hits = record.overlay_hit_count;
                 if hits == OVERLAY_HISTORY_TRIGGER_HITS || hits >= OVERLAY_STALE_FRAME_LAND_HITS {
                     let piece = record.entry_base.saturating_add(rel_off) / PIECE_BYTES;
                     history_piece = Some(piece);
                     if cur_frame > 0
-                        && record.written_frame < cur_frame
+                        && record.written_frame() < cur_frame
                         && hits >= OVERLAY_STALE_FRAME_LAND_HITS
                     {
                         stale_piece = Some(piece);
@@ -1556,6 +1572,10 @@ impl DirtySsboIndex {
         )
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by dirty_ssbo unit tests")
+    )]
     pub(super) fn clone_dirty_and_exact_spans(&self, content_id: u64) -> DirtySsboSpanPair {
         if self.count.load(Ordering::Acquire) == 0 {
             return (Vec::new(), Vec::new());
@@ -1566,6 +1586,45 @@ impl DirtySsboIndex {
             .map_or_else(Default::default, DirtySsboRecord::held)
     }
 
+    /// Single-lock combined check + exact-span addition for `DataStage::unregistered_uncached`:
+    /// returns `Ok(AddedSpans)` when `pages` are already covered by `content_id`'s record, or
+    /// `Err(missing_pages)` without cloning held spans or acquiring `self.records()` twice.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors add_exact_dirty_span_with_op with combined missing-page check"
+    )]
+    pub(super) fn try_add_covered_exact_dirty_span_with_op(
+        &self,
+        content_id: u64,
+        pages: (u64, u64),
+        exact_span: (u64, u64),
+        write_bounded: bool,
+        op_seq: u64,
+        written_meta: Option<Arc<WrittenBufferMeta>>,
+    ) -> Result<AddedSpans, Vec<(u64, u64)>> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return Err(vec![pages]);
+        }
+        let mut guard = self.records();
+        let Some(rec) = guard.get_mut(content_id) else {
+            return Err(vec![pages]);
+        };
+        let missing = spans::without(&[pages], rec.dirty_spans());
+        if !missing.is_empty() {
+            return Err(missing);
+        }
+        rec.write_bounded &= write_bounded;
+        let entry_base = rec.entry_base;
+        let bounds_change = rec.note_write_op(op_seq, &[exact_span], written_meta);
+        self.apply_meta_bounds_change(&guard, content_id, entry_base, bounds_change);
+        self.add_to_record(&mut guard, content_id, &[], &[exact_span], &[])
+            .ok_or_else(|| vec![pages])
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by dirty_ssbo unit tests")
+    )]
     pub(super) fn add_exact_dirty_span_with_op(
         &self,
         content_id: u64,
@@ -1633,6 +1692,10 @@ impl DirtySsboIndex {
             index_gens,
             inval_gen: self.non_report_inval_gen(),
             last_op_seq: rec.last_op_seq_handle(),
+            record_gen: rec.record_gen_handle(),
+            record_gen_val: rec.record_gen(),
+            write_seq: rec.write_seq_handle(),
+            written_frame: rec.written_frame_handle(),
         })
     }
 
@@ -1895,10 +1958,17 @@ impl DirtySsboIndex {
         for req in items {
             let content_id = req.content_id;
             let target = guard.get(content_id).and_then(|rec| {
-                if rec.write_seq != req.expected_write_seq
-                    || rec.lands_early()
+                if rec.lands_early()
+                    || rec.write_seq() != req.expected_write_seq
                     || !spans::without(req.copied, rec.dirty_spans()).is_empty()
                 {
+                    return None;
+                }
+                // Dekker pair with `DataStage`'s lock-free `write_seq.store(SeqCst)` +
+                // `record_gen.load(SeqCst)`: bump `record_gen` before final `write_seq` verify so
+                // neither thread can miss the other's transition.
+                rec.bump_record_gen();
+                if rec.write_seq_seqcst() != req.expected_write_seq {
                     return None;
                 }
                 let (masked_overlays, gt_overlays) =
@@ -2003,7 +2073,7 @@ impl DirtySsboIndex {
                 guard.set_lands_early(content_id, false);
                 if landed
                     && (guard.get(content_id))
-                        .is_some_and(|rec| rec.write_seq == expected_write_seq)
+                        .is_some_and(|rec| rec.write_seq() == expected_write_seq)
                 {
                     if let Some(taken) = guard.take_part(content_id, part)
                         && !is_report_page_id(content_id)
@@ -2117,11 +2187,15 @@ impl DirtySsboIndex {
         let buffer = (entry_base, content_id, write_seq);
         let mut record = DirtySsboRecord::new(buffer, add_spans, add_exact_spans, add_segments);
         record.write_bounded = write_bounded;
-        record.written_frame = cur_frame;
+        record.set_written_frame(cur_frame);
         let _ = record.note_write_op(op_seq, add_exact_spans, written_meta);
         let held = record.held();
         let new_phys = Arc::clone(record.exact_phys_ranges());
         let last_op_seq = record.last_op_seq_handle();
+        let record_gen = record.record_gen_handle();
+        let record_gen_val = record.record_gen();
+        let write_seq_handle = record.write_seq_handle();
+        let written_frame = record.written_frame_handle();
         guard.insert(record);
         if !is_report_page_id(content_id) && entry_va_len > 0 {
             self.widen_entry_va_bounds(entry_base, entry_va_len);
@@ -2137,6 +2211,10 @@ impl DirtySsboIndex {
             index_gens: (before, self.next_mutation_and_pages_gen()),
             inval_gen,
             last_op_seq,
+            record_gen,
+            record_gen_val,
+            write_seq: write_seq_handle,
+            written_frame,
         }
     }
 
@@ -2522,7 +2600,7 @@ impl DirtySsboIndex {
             return None;
         }
         let guard = self.records();
-        guard.get(page_id).map(|rec| rec.write_seq)
+        guard.get(page_id).map(|rec| rec.write_seq())
     }
 
     /// Returns `true` if `phys_ranges` overlaps the exact compute-written byte spans of any

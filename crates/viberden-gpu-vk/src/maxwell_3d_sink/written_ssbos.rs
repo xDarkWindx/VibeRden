@@ -197,12 +197,15 @@ impl DataStage {
             content_id,
             ..
         } = range;
-        if self.local_dirty_ssbo_gen != self.dirty_ssbos.non_report_inval_gen() {
-            self.forget_dirty_ssbo_copies(self.dirty_ssbos.non_report_inval_gen());
+        if self.local_dirty_ssbo_spans.len() > 2048 {
+            self.local_dirty_ssbo_spans.retain(|_, local| {
+                local.record_gen.load(Ordering::Relaxed) == local.expected_record_gen
+            });
         }
         let local_pub_rev = self
             .local_dirty_ssbo_spans
             .get(&content_id)
+            .filter(|l| l.record_gen.load(Ordering::Acquire) == l.expected_record_gen)
             .map(|l| l.published_meta_rev);
         let Some((entry_len, exact, mut cached_meta)) =
             self.ssbo_content_cache.lookup_for_written_register(
@@ -224,6 +227,7 @@ impl DataStage {
             last.saturating_sub(entry_base).min(entry_len),
         );
         if let Some(local) = self.local_dirty_ssbo_spans.get_mut(&content_id)
+            && local.record_gen.load(Ordering::Acquire) == local.expected_record_gen
             && spans::covers(&local.held.0, pages)
             && spans::covers(&local.held.1, exact)
         {
@@ -238,8 +242,29 @@ impl DataStage {
                 }
                 return Ok(());
             }
-            let new_rev = cached_meta.as_ref().map(|m| m.meta_rev);
             let is_empty_early = early.as_ref().is_some_and(|e| e.spans.is_empty());
+            // Dekker lock-free fast path when this buffer has no active early copy, no pending
+            // metadata update, and no concurrent early land/overlay/eviction bumped `record_gen`.
+            if is_empty_early && cached_meta.is_none() {
+                let write_seq = self.work_seq.get().wrapping_add(1).max(1);
+                self.work_seq = WorkSeq::new(write_seq);
+                local.write_seq.store(write_seq, Ordering::SeqCst);
+                if local.record_gen.load(Ordering::SeqCst) == local.expected_record_gen {
+                    if op_seq > local.last_op_seq.load(Ordering::Relaxed) {
+                        local.last_op_seq.store(op_seq, Ordering::Release);
+                    }
+                    let cur_frame = self.dirty_ssbos.frame_seq();
+                    if cur_frame != local.last_written_frame {
+                        local.written_frame.store(cur_frame, Ordering::Relaxed);
+                        local.last_written_frame = cur_frame;
+                    }
+                    if let Some(early) = early {
+                        early.ask(content_id, write_seq);
+                    }
+                    return Ok(());
+                }
+            }
+            let new_rev = cached_meta.as_ref().map(|m| m.meta_rev);
             let t_empty_early = if is_empty_early {
                 self.perf
                     .written_ssbo_empty_early_calls
@@ -248,7 +273,7 @@ impl DataStage {
             } else {
                 None
             };
-            // `local.held.1` already covers `exact` under the current `non_report_inval_gen`, so
+            // `local.held.1` already covers `exact` under the current `record_gen`, so
             // `dirty_span_ops` already covers `exact`; pass `(0, 0)` to skip re-scanning it.
             let number = self.number_registered_write(
                 entry_base,
@@ -441,12 +466,17 @@ impl DataStage {
                 write_seq,
             )?;
         }
-        self.follow_dirty_ssbo_gen((added.inval_gen, added.inval_gen));
+        let cur_frame = self.dirty_ssbos.frame_seq();
         self.local_dirty_ssbo_spans.insert(
             content_id,
             LocalDirtySsboState {
                 held: added.held,
                 last_op_seq: added.last_op_seq,
+                record_gen: added.record_gen,
+                expected_record_gen: added.record_gen_val,
+                write_seq: added.write_seq,
+                written_frame: added.written_frame,
+                last_written_frame: cur_frame,
                 published_meta_rev: final_meta_rev,
             },
         );
@@ -466,29 +496,28 @@ impl DataStage {
         written_meta: Option<Arc<super::dirty_records::WrittenBufferMeta>>,
     ) -> Unregistered {
         let published_meta_rev = written_meta.as_ref().map_or(0, |m| m.meta_rev);
-        let (live, _) = self.dirty_ssbos.clone_dirty_and_exact_spans(content_id);
-        let missing = spans::without(&[pages], &live);
-        if !missing.is_empty() {
-            return Unregistered::Pages(missing);
-        }
-        let added = (self.dirty_ssbos).add_exact_dirty_span_with_op(
+        let added = match self.dirty_ssbos.try_add_covered_exact_dirty_span_with_op(
             content_id,
             pages,
             exact,
             write_bounded,
             op_seq,
             written_meta,
-        );
-        let Some(added) = added else {
-            // It landed in between.
-            return Unregistered::Pages(vec![pages]);
+        ) {
+            Ok(added) => added,
+            Err(missing) => return Unregistered::Pages(missing),
         };
-        self.follow_dirty_ssbo_gen((added.inval_gen, added.inval_gen));
+        let cur_frame = self.dirty_ssbos.frame_seq();
         self.local_dirty_ssbo_spans.insert(
             content_id,
             LocalDirtySsboState {
                 held: added.held,
                 last_op_seq: added.last_op_seq,
+                record_gen: added.record_gen,
+                expected_record_gen: added.record_gen_val,
+                write_seq: added.write_seq,
+                written_frame: added.written_frame,
+                last_written_frame: cur_frame,
                 published_meta_rev,
             },
         );
@@ -592,6 +621,7 @@ impl DataStage {
 
     /// Takes note that a change from here took the index from generation `before` to `after`. If
     /// somebody else changed it as well, what is known of it here no longer counts.
+    #[cfg(test)]
     pub(super) fn follow_dirty_ssbo_gen(&mut self, (before, after): (u64, u64)) {
         if self.local_dirty_ssbo_gen == before {
             self.local_dirty_ssbo_gen = after;
@@ -600,6 +630,7 @@ impl DataStage {
         }
     }
 
+    #[cfg(test)]
     fn forget_dirty_ssbo_copies(&mut self, index_gen: u64) {
         self.local_dirty_ssbo_spans.clear();
         self.local_dirty_ssbo_gen = index_gen;

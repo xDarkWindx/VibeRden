@@ -64,10 +64,15 @@ use crate::resident_surfaces::{DirtySurfaceIndex, FxHashMap};
 use crate::shader_disk_cache::ShaderDiskCache;
 
 /// Data-phase local mirror for a registered GPU-dirty SSBO entry so repeated writes advance
-/// `last_op_seq` lock-free and only re-publish `WrittenBufferMeta` when `meta_rev` changes.
+/// `last_op_seq` and `write_seq` lock-free and survive unrelated early landings.
 pub(super) struct LocalDirtySsboState {
     pub(super) held: DirtySsboSpanPair,
     pub(super) last_op_seq: Arc<AtomicU64>,
+    pub(super) record_gen: Arc<AtomicU64>,
+    pub(super) expected_record_gen: u64,
+    pub(super) write_seq: Arc<AtomicU64>,
+    pub(super) written_frame: Arc<AtomicU64>,
+    pub(super) last_written_frame: u64,
     pub(super) published_meta_rev: u64,
 }
 
@@ -150,6 +155,10 @@ pub(super) struct DataStage {
     pub(super) draw_shaders_cache: FxHashMap<(u64, u64, u64), LastDrawShadersCache>,
     pub(super) draw_preambles: ByDrawState<Box<LastDrawPreambleCache>>,
     pub(super) local_dirty_ssbo_spans: FxHashMap<u64, LocalDirtySsboState>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by dirty_ssbo gen tests")
+    )]
     pub(super) local_dirty_ssbo_gen: u64,
     /// Sorted.
     pub(super) local_read_pieces: Vec<u64>,

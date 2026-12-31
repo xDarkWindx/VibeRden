@@ -2354,10 +2354,32 @@ transições junto das cenas estáticas. Declarar regiões, tolerâncias e motiv
 No primeiro desvio, localizar o primeiro pass divergente e seguir as entradas até o escritor
 responsável (§10). Capturas intrusivas rodam em execução diagnóstica separada.
 
-### 9.2 Retomada de sessão (desenho do primeiro protótipo offline)
+### 9.2 Save states
 
-Um save state permite continuar com entradas novas. Reaproveitar a captura coerente de
-§9 sem alterar `.vrtrace` v1. Começar com homebrew, `exact` e armazenamento isolado.
+Um save state permite continuar com entradas novas. Não altera `.vrtrace` v1.
+
+**O que existe** (`viberden-state`, `viberden-cli/src/save_state.rs`, `viberden-hos/src/cut.rs`):
+
+- **Alcance:** jogos de 64 bits com `cpu_threading=multicore`, no conjunto rápido. Um serviço aberto que não sabe
+  se guardar recusa o corte e diz o nome dele (`StateError::Unsupported`).
+- **Corte:** os núcleos param fora do guest, a GPU termina, e tudo o que ela escreveu volta para a RAM
+  (`StateSession::land`). Imagens, pipelines e código do JIT não vão para o arquivo: são refeitos a partir da RAM.
+- **Tipos:** `#[derive(SaveState)]` guarda campo a campo. `#[state(skip|host|shared|in_place)]` declara o que é da
+  máquina, compartilhado ou mudado no lugar. O arquivo leva o desenho de cada tipo, e só o que mudou de forma recusa
+  a carga, com o nome do tipo.
+- **Arquivo (`VRSTATE`, versão 2):** blocos de 1 MiB em LZ4, com índice e soma no fim. Oito threads compactam e leem. O jogo
+  anda de novo assim que a RAM está compactada, e outra thread termina o disco.
+- **Carga:** abre uma sessão nova do mesmo título, versão e memória, e troca o processo antes da primeira instrução. Depois
+  guarda a sessão de novo e compara com o arquivo: `[SaveState] loaded: … not_the_same=none` no log é a prova, e um campo
+  diferente aparece pelo nome.
+- **O que uma carga refaz** é o que custa tempo: arquivos do jogo e dispositivo Vulkan abrem ao mesmo tempo que o resto, e as
+  texturas do heap são decodificadas em threads próprias enquanto a seguinte é lida (`heap_decoders.rs`).
+
+**O que falta em relação ao desenho abaixo:** 32 bits e um núcleo só; vínculo com o save normal do jogador (item 4);
+carga dentro do mesmo processo, que aproveitaria JIT, texturas e dispositivo; checkpoints em RAM; totais de `ZPass`;
+estado do decodificador Opus, que é reaberto.
+
+**Desenho completo:**
 
 1. **Corte em `Running`.** Fechar admissões, estacionar CPU em fronteira de instrução ou
    SVC e obter confirmação dos produtores, incluindo HLE, timers e entrada. Manter ativos
@@ -2640,7 +2662,7 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | Fixado AGORA (Fase 0 — corretude e costuras difíceis de retroajustar) | Deliberadamente ABERTO (só após traces reais + teto medido) |
 | --- | --- |
 | Workspace Rust (`#![forbid(unsafe_code)]` vs ilhas `unsafe`), `miri`/`loom`/TSan e toolchain fixada (§2) | Ligar anéis SPSC / threads separadas (`GpuFront`, `GpuBack`, `GpuRender`). Decidir por trace se vale distribuir lotes (§5.3), quantos executores usar e como dividir e gravar o trabalho |
-| Estado lógico explícito, esperas interrompíveis e identidade do guest (§3.1) | Implementação de save states (§9.2), formato, compressão opcional, versões, overlay de armazenamento, checkpoints em RAM, deltas e rewind. Sem vigilância permanente de escritas para esse fim antes de medir (§7.2) |
+| Estado lógico explícito, esperas interrompíveis e identidade do guest (§3.1) | Overlay de armazenamento dos save states (§9.2), checkpoints em RAM, deltas e rewind. Sem vigilância permanente de escritas para esse fim antes de medir (§7.2) |
 | Fronteira de rede injetável (`Offline` padrão), posse na `Session`, esperas interrompíveis, isolamento de identidade e recusa de save state com rede ativa (§3.2) | Implementação de `bsd`/`nifm`/`ldn`/DNS, LAN real, protocolos/servidores de sala (relay/P2P/NAT), lobby na UI, serviços de rede NX2 e netplay com rollback |
 | `Session` como dono único sem globais mutáveis + shutdown em fases (§3) | Tamanhos de tabelas/pacotes para L1D/L2, memos L1D, `UniformPool` e `const assert` numérico fino (§8.2.2) |
 | Os 10 fatos separados, unidades tipadas, chaves sem padding, `Handle<Domain>` com geração, decisão no pacote e dirty por consumidor (§2, §4) | Bitmap resumo de 2 níveis, `RangeSet` plano, `SmallVec`, bit-mixing 256 B, arenas lineares customizadas e `#[repr(align(64))]` seletivo (§8.2.2) |

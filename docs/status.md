@@ -32,6 +32,11 @@ A campanha de desempenho do Switch 2 e os experimentos dela estão todos na `dev
 - **Travas e threads:** `cargo xtask stress` (tools.md §1.2) passa no check (26 casos em release). Antes deste lote passou também com 40% do processador ocupado, nos três motores e como
   Switch 2.
 
+- **Save states** (architecture §9.2; tools.md §7): salvam e voltam iguais em FE, Ocarina e 14 jogos de Switch 1. RX 9070 XT,
+  `first_frame_latency_ms` (sem contar a abertura do arquivo do jogo), `N=2`: FE `4,6–5,2 s` (era `9,2`), Ocarina `5,6–5,9 s` (era `9,1`), Switch 1 `1,3–1,8 s`
+  (`N=1`, quatro jogos). O jogo fica parado `1,4 s` (FE), `1,9 s` (Ocarina) e `0,4–0,5 s` (Switch 1) para salvar. Falta: 32 bits,
+  carga no mesmo processo e a rodada na NVIDIA.
+
 **Falta para jogos específicos:**
 
 - *Eiyuden Chronicle* pede a atualização do jogo. *New Super Mario Bros. U* cai sem o firmware (ponteiro nulo em
@@ -173,4 +178,5 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Ocarina: mexer nas threads (guest em `8` ou `12` núcleos lógicos, threads da GPU soltas ou juntando `Front` e `Image`, girar em vez de dormir na trava do kernel) | `22,8` e `18,6` contra `23,2 FPS`; `-0,95` e `-0,73 FPS`; neutro, e `16,9 FPS` girando sempre. O guest prepara e desenha em série e não rende com mais núcleos |
 | Ocarina: juntar numa operação só os métodos de compute seguidos | `13,9/12,7` contra `22,8 FPS` |
 | Ocarina: contagem de oclusão sem `PRECISE`; não esvaziar a fila cedo quando o guest vai ler (`history-natural`) | `21,75/21,86` contra `21,4–22,0 FPS` (nada); `-1,30 FPS`, porque os pousos atrasam |
+| Save state menor: guardar páginas iguais uma vez só; Zstandard nível 1 | `3–5%` e `14–16%` menor, este com metade da velocidade: quase tudo no arquivo são texturas, que já vêm compactadas |
 | Cinco atalhos de cache M11–M13 (`1de6a5ea`, `e4ce802b`, `6f9d1a3f`, `63bb9d9f`, `38ce2d7d`, 639 linhas) | A/B `N=3` + aquecimento neutro no Ocarina (`21,41` com vs `21,61 FPS` sem; `Back` `38,0` vs `38,1 ms/f`, `+0,29%`); revertidos em `b41e1c09` |

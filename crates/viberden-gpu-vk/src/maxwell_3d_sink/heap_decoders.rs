@@ -22,8 +22,6 @@ use super::tic::{
 const MAX_THREADS: usize = 12;
 /// Bytes that wait for a thread or for their turn, as the guest stores them.
 const MAX_WAITING_BYTES: usize = 192 << 20;
-/// Buffers that wait for the next texture. New ones cost a page fault every 4 KiB.
-const MAX_SPARE_BYTES: usize = 64 << 20;
 
 /// How the textures of a session become images.
 #[derive(Debug, Clone, Copy)]
@@ -154,39 +152,6 @@ pub(super) struct HeapDecodeQueue {
     alone: Option<(u32, TexTarget, PendingBatchTexDecode)>,
     waiting: VecDeque<Waiting>,
     waiting_bytes: usize,
-}
-
-/// Buffers for the bytes of textures.
-#[derive(Default)]
-pub(super) struct SpareBuffers {
-    buffers: Vec<Vec<u8>>,
-    bytes: usize,
-}
-
-impl SpareBuffers {
-    /// A buffer with anything in it.
-    pub(super) fn take(&mut self, len: usize) -> Vec<u8> {
-        let mut buffer = self.buffers.pop().unwrap_or_default();
-        self.bytes = self.bytes.saturating_sub(buffer.len());
-        if buffer.capacity() < len {
-            // Growing would copy what nobody reads.
-            return vec![0; len];
-        }
-        buffer.resize(len, 0);
-        buffer
-    }
-
-    fn keep(&mut self, buffer: Vec<u8>) {
-        let bytes = self.bytes.saturating_add(buffer.len());
-        if bytes <= MAX_SPARE_BYTES {
-            self.bytes = bytes;
-            self.buffers.push(buffer);
-        }
-    }
-
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
 }
 
 impl HeapDecodeQueue {

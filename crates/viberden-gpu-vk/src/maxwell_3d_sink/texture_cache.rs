@@ -12,7 +12,8 @@ use viberden_types::{
 };
 
 use super::bindless_heap::{BatchTexPrepare, PendingBatchTexDecode, WatchedHeapRange};
-use super::heap_decoders::{DecodeOptions, HeapDecodeQueue, HeapDecoders, SpareBuffers};
+use super::heap_decoders::{DecodeOptions, HeapDecodeQueue, HeapDecoders};
+use super::spare_buffers::SpareBuffers;
 use super::dirty_ssbo::{DirtySsboIndex, SpeculativeRead};
 use super::texture_watch::{TextureWatch, Watched};
 use super::tic::{

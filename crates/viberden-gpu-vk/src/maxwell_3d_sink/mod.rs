@@ -46,6 +46,7 @@ mod ranges;
 mod residency;
 mod resident_textures;
 mod shader_code;
+mod spare_buffers;
 mod ssbo_cache;
 mod ssbos;
 mod stage_memory;

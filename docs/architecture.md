@@ -2363,7 +2363,8 @@ Um save state permite continuar com entradas novas. Não altera `.vrtrace` v1.
 - **Alcance:** jogos de 64 bits com `cpu_threading=multicore`, no conjunto rápido. Um serviço aberto que não sabe
   se guardar recusa o corte e diz o nome dele (`StateError::Unsupported`).
 - **Corte:** os núcleos param fora do guest, a GPU termina, e tudo o que ela escreveu volta para a RAM
-  (`StateSession::land`). Imagens, pipelines e código do JIT não vão para o arquivo: são refeitos a partir da RAM.
+  (`StateSession::land`). Imagens, pipelines e código do JIT não vão para o arquivo: são refeitos a partir da RAM
+  (do código vai só a lista de endereços, abaixo).
 - **Tipos:** `#[derive(SaveState)]` guarda campo a campo. `#[state(skip|host|shared|in_place)]` declara o que é da
   máquina, compartilhado ou mudado no lugar. O arquivo leva o desenho de cada tipo, e só o que mudou de forma recusa
   a carga, com o nome do tipo.
@@ -2374,6 +2375,12 @@ Um save state permite continuar com entradas novas. Não altera `.vrtrace` v1.
   diferente aparece pelo nome.
 - **Leitura:** todas as threads da máquina leem e desempacotam, primeiro os blocos de zeros, enquanto a thread da sessão repõe
   o processo.
+- **Código da cena (`known_code.rs`):** a sessão nova não tem nada traduzido, e a lista das partidas anteriores é de todas as
+  cenas. Por isso o arquivo leva o que cada núcleo rodou nos 2 s depois do corte, na ordem, num tipo de bloco opcional
+  (`BlockKind::Code`; um estado sem ele carrega como antes). Para saber o que roda, o corte desfaz as ligações entre blocos do
+  JIT (`watch_runs`): a próxima execução de cada um passa uma vez pelo despachante, que o anota e religa. Sem vigia nada muda.
+  Na carga, com o relógio do jogo parado, cada núcleo traduz a própria lista por até 1,5 s; depois, sem thread, as dos outros, e a
+  das partidas anteriores só após 1 ms inteiro ocioso, porque sem pausa ela custava um quarto dos quadros.
 - **Progresso (`VRSP`):** quem grava ou lê só conta blocos; uma thread que vive durante o trabalho manda a conta à GUI a cada
   50 ms (`Teller`). Na carga só a leitura é contada: a abertura e o primeiro quadro são estimados pelo tempo
   (`states.rs`, `Loading`). Aparece na barra de baixo e, em tela cheia, num canto (`show_state_overlay`, `state_overlay_corner`).

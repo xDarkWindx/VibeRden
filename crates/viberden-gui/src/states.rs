@@ -74,6 +74,11 @@ impl GameStates {
         self.made.get(place).copied().flatten()
     }
 
+    /// When the newest state was made.
+    pub(crate) fn newest(&self) -> Option<SystemTime> {
+        self.made.iter().copied().flatten().max()
+    }
+
     /// The place that the keys use: the one used last.
     pub(crate) const fn last(&self) -> usize {
         self.last
@@ -163,10 +168,13 @@ mod tests {
         let mut states = GameStates::of(&root, "0400486024DEC000");
         let taken: Vec<bool> = (0..PLACES).map(|p| states.made(p).is_some()).collect();
         // The keys go on with the newest one.
-        let last = states.last();
+        let (last, newest) = (states.last(), states.newest());
         let (empty, there) = (states.load(0), states.load(2));
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(taken, [false, false, true, false, false]);
+        assert!(newest.is_some());
+        assert_eq!(newest, states.made(2));
+        assert_eq!(GameStates::default().newest(), None);
         assert_eq!(last, 2);
         assert_eq!((empty, there), (None, Some(folder.join("3.vrstate"))));
         assert_eq!(states.load(2), None, "the file is gone");

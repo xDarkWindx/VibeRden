@@ -163,6 +163,7 @@ mod tests {
             dlc_path: None,
             platform: None,
             version: None,
+            last_state: None,
         }
     }
 

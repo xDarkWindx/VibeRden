@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use viberden_theme::LibraryMetadata;
 use viberden_types::Platform;
@@ -78,6 +79,8 @@ pub(crate) struct GameEntry {
     pub(crate) platform: Option<Platform>,
     /// Display version from the container metadata (e.g. `"2.0.0"`).
     pub(crate) version: Option<String>,
+    /// When the newest save state of the game was made.
+    pub(crate) last_state: Option<SystemTime>,
 }
 
 /// Companion update and DLC packages discovered during a library scan, keyed by base Title ID.
@@ -300,6 +303,7 @@ fn build_nro_entry(path: &Path, meta_root: Option<&Path>) -> GameEntry {
         dlc_path: None,
         platform: None,
         version: None,
+        last_state: None,
     }
 }
 
@@ -343,6 +347,7 @@ fn build_exefs_entry(dir: &Path, meta_root: Option<&Path>) -> GameEntry {
         dlc_path: None,
         platform,
         version: None,
+        last_state: None,
     }
 }
 
@@ -392,6 +397,7 @@ fn build_package_entry(
         dlc_path: None,
         platform: scanned.and_then(|s| s.platform),
         version: scanned.and_then(|s| s.version.clone()),
+        last_state: None,
     })
 }
 
@@ -464,6 +470,7 @@ fn build_nup_entry(path: &Path, meta_root: Option<&Path>) -> Result<GameEntry, S
         dlc_path: None,
         platform: npdm.and_then(platform_from_npdm),
         version,
+        last_state: None,
     })
 }
 

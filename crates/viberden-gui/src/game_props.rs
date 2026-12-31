@@ -12,6 +12,7 @@ use viberden_theme::{GuiSettings, LibraryMetadata, parse_library_metadata};
 
 use crate::library::GameEntry;
 use crate::metadata::resolve_metadata_root;
+use crate::playtime::ago;
 use crate::runner::RuntimeSettings;
 use crate::settings_ui::{SettingsActions, render_graphics_section, render_system_section};
 
@@ -20,6 +21,8 @@ use crate::settings_ui::{SettingsActions, render_graphics_section, render_system
 pub(crate) enum GameMenuAction {
     Launch,
     LaunchWithoutCustomConfig,
+    /// Starts the game where its newest save state left it.
+    LaunchFromState,
     OpenSaveDir,
     OpenModDir,
     CopyTitleId,
@@ -54,6 +57,14 @@ pub(crate) fn game_menu_items(ui: &mut egui::Ui, game: &GameEntry) -> Option<Gam
         has_tid,
         "Iniciar sem configuração própria",
         GameMenuAction::LaunchWithoutCustomConfig,
+        &mut picked,
+    );
+    let made = game.last_state.map(|made| format!(" ({})", ago(made)));
+    menu_item(
+        ui,
+        made.is_some(),
+        &format!("Continuar do último estado{}", made.unwrap_or_default()),
+        GameMenuAction::LaunchFromState,
         &mut picked,
     );
     ui.separator();
@@ -634,6 +645,68 @@ mod tests {
     use viberden_session::{UserDataDirs, UserDataEnv};
 
     use super::*;
+
+    /// Draws the menu of `game`, clicks the entry whose text begins with `entry`, and returns that
+    /// text and what was picked.
+    fn click(game: &GameEntry, entry: &str) -> (String, Option<GameMenuAction>) {
+        let ctx = egui::Context::default();
+        let mut picked = None;
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..egui::RawInput::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    picked = picked.or(game_menu_items(ui, game));
+                });
+            })
+        };
+        let drawn = frame(Vec::new());
+        let (at, text) = (drawn.shapes.iter())
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with(entry) => {
+                    let center = text.visual_bounding_rect().center();
+                    Some((center, text.galley.text().to_owned()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            let _ = frame(vec![egui::Event::PointerMoved(at), button]);
+        }
+        (text, picked)
+    }
+
+    #[test]
+    fn the_menu_goes_on_from_a_state_only_where_there_is_one() {
+        let mut game = GameEntry {
+            title: String::from("A game"),
+            title_id: None,
+            path: PathBuf::from("a.nro"),
+            kind: crate::library::GameKind::Nro,
+            size_bytes: 1,
+            metadata: LibraryMetadata::default(),
+            artwork: crate::metadata::GameArtwork::default(),
+            update_path: None,
+            dlc_path: None,
+            platform: None,
+            version: None,
+            last_state: None,
+        };
+        let entry = "Continuar do último estado";
+        assert_eq!(click(&game, entry), (entry.to_owned(), None));
+        game.last_state = Some(std::time::SystemTime::now());
+        let picked = Some(GameMenuAction::LaunchFromState);
+        assert_eq!(click(&game, entry), (format!("{entry} (agora)"), picked));
+        assert_eq!(click(&game, "Iniciar jogo").1, Some(GameMenuAction::Launch));
+    }
 
     #[test]
     fn a_mod_switch_is_kept_for_its_game_and_leaves_the_rest_alone() {

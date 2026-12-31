@@ -600,8 +600,10 @@ impl VibeRdenApp {
     /// Save states by key, unless the player gave the key to the controller, and what came of the
     /// last one.
     fn follow_states(&mut self, ctx: &egui::Context) {
-        if let Some(Err(err)) = self.states.poll() {
-            self.status_banner = Some(format!("O estado não foi salvo: {err}"));
+        match self.states.poll() {
+            Some(Ok(_)) => self.look_for_states(),
+            Some(Err(err)) => self.status_banner = Some(format!("O estado não foi salvo: {err}")),
+            None => {}
         }
         self.runner.writes_state = self.states.is_saving();
         if let Some(place) = self.states.take_next() {
@@ -706,6 +708,7 @@ impl VibeRdenApp {
             &self.packages,
         );
         self.games = games;
+        self.look_for_states();
         // Titles and their order can change with what was read.
         self.selected_idx = selected.and_then(|p| self.games.iter().position(|g| g.path == p));
         for message in diags.into_iter().chain(cache_problem) {
@@ -714,6 +717,14 @@ impl VibeRdenApp {
             }
         }
         self.scan_packages(ctx);
+    }
+
+    /// Finds out which games can go on from a save state, for their menus.
+    fn look_for_states(&mut self) {
+        let root = self.user_dirs.state_dir();
+        for game in &mut self.games {
+            game.last_state = GameStates::of(&root, &play_key(game)).newest();
+        }
     }
 
     /// Reads icons and titles of packages not seen before, in the background.
@@ -748,6 +759,17 @@ impl VibeRdenApp {
     }
 
     fn launch_game_at(&mut self, idx: usize, ctx: &egui::Context, with_custom: bool) {
+        self.launch_game(idx, ctx, with_custom, false);
+    }
+
+    /// Starts a game, from the beginning or where its newest save state left it.
+    fn launch_game(
+        &mut self,
+        idx: usize,
+        ctx: &egui::Context,
+        with_custom: bool,
+        from_state: bool,
+    ) {
         let Some(game) = self.games.get(idx).cloned() else {
             return;
         };
@@ -769,6 +791,15 @@ impl VibeRdenApp {
         self.live_texture = None;
         self.last_uploaded_image = None;
         self.game_props = GamePropsWindow::default();
+        if from_state {
+            let mut states = GameStates::of(&self.user_dirs.state_dir(), &play_key(&game));
+            let Some(state) = states.load(states.last()) else {
+                self.status_banner = Some(String::from("Não há estado salvo deste jogo"));
+                self.look_for_states();
+                return;
+            };
+            self.runner.set_next_state(state);
+        }
         let present_hwnd = self.present_hwnd();
         self.runner.launch(
             &game.title,
@@ -796,6 +827,10 @@ impl VibeRdenApp {
             }
             GameMenuAction::LaunchWithoutCustomConfig => {
                 self.launch_game_at(idx, ctx, false);
+                Ok(())
+            }
+            GameMenuAction::LaunchFromState => {
+                self.launch_game(idx, ctx, true, true);
                 Ok(())
             }
             GameMenuAction::OpenSaveDir => open_in_file_manager(&game_save_dir(

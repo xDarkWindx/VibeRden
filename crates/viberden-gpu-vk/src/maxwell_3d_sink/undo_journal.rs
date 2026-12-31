@@ -921,6 +921,117 @@ impl UndoJournal {
         if !fast_fits {
             return Ok(None);
         }
+        // Small-batch lock-free pre-stage: compare against guest DRAM into an L1 stack buffer
+        // BEFORE acquiring `self.inner.lock()` so unchanged inline cbuf writes skip the mutex
+        // entirely and changed writes hold `self.inner` only for an L1 memcpy (zero DRAM latency
+        // under lock).
+        const STACK_STAGE_BYTES: usize = 512;
+        const STACK_STAGE_RUNS: usize = 16;
+        if total_bytes <= STACK_STAGE_BYTES && n <= STACK_STAGE_RUNS {
+            let mut stack_buf = [0_u8; STACK_STAGE_BYTES];
+            let mut stack_meta = [(0_u64, 0_usize, 0_usize); STACK_STAGE_RUNS];
+            let mut stack_off = 0_usize;
+            let mut dirty_n = 0_usize;
+            for &(pa, src) in pw_slice {
+                let len = src.len();
+                if len == 0 {
+                    continue;
+                }
+                let next_off = stack_off.saturating_add(len);
+                let Some(dst) = stack_buf.get_mut(stack_off..next_off) else {
+                    return Ok(None);
+                };
+                match read_if_changed(pa, src, dst) {
+                    Some(false) => continue,
+                    Some(true) => {
+                        let Some(out_slot) = out_dirty.get_mut(dirty_n) else {
+                            return Ok(None);
+                        };
+                        *out_slot = (pa, src);
+                        stack_meta[dirty_n] = (pa_raw(pa), stack_off, len);
+                        dirty_n = dirty_n.saturating_add(1);
+                        stack_off = next_off;
+                    }
+                    None => return Ok(None),
+                }
+            }
+            if dirty_n == 0 {
+                return Ok(Some(0));
+            }
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.disconnected {
+                return Err(GpuExecError::InvalidSurface("undo_journal_disconnected"));
+            }
+            if (guard.entries.len() >= 512 || guard.live_bytes >= 1_048_576)
+                && guard
+                    .entries
+                    .front()
+                    .is_some_and(|front| front.op_seq <= consumed_seq)
+            {
+                Self::prune_locked(&self.active_buckets, &self.has_wide, &mut guard, consumed_seq);
+                self.live_bytes_atomic
+                    .store(guard.live_bytes, Ordering::Release);
+                self.front_op_seq.store(
+                    guard.entries.front().map_or(u64::MAX, |e| e.op_seq),
+                    Ordering::Release,
+                );
+                self.active_count
+                    .store(guard.entries.len(), Ordering::Release);
+            }
+            let fits = guard.entries.is_empty()
+                || (guard.entries.len().saturating_add(dirty_n) <= guard.max_entries
+                    && guard.live_bytes.saturating_add(stack_off) <= guard.max_bytes);
+            if !fits {
+                return Ok(None);
+            }
+            Self::maybe_compact(&mut guard);
+            let was_empty = guard.entries.is_empty();
+            let base_off = guard.arena_end;
+            let Some(arena_end) = base_off.checked_add(stack_off) else {
+                return Ok(None);
+            };
+            if arena_end > guard.arena.len() {
+                guard.arena.resize(arena_end, 0);
+            }
+            guard.arena[base_off..arena_end].copy_from_slice(&stack_buf[..stack_off]);
+            guard.arena_end = arena_end;
+            let mut dirty_words = 0_u64;
+            for &(raw, rel_off, len) in &stack_meta[..dirty_n] {
+                guard.entries.push_back(UndoEntry {
+                    op_seq,
+                    pa: raw,
+                    len,
+                    arena_off: base_off.saturating_add(rel_off),
+                });
+                guard.live_bytes = guard.live_bytes.saturating_add(len);
+                let UndoJournalInner {
+                    bucket_counts,
+                    bucket_bits,
+                    wide_entries,
+                    ..
+                } = &mut *guard;
+                add_entry_buckets_deferred(
+                    bucket_counts,
+                    bucket_bits,
+                    &mut dirty_words,
+                    wide_entries,
+                    &self.has_wide,
+                    raw,
+                    len,
+                );
+            }
+            if dirty_words != 0 {
+                flush_dirty_bucket_words(&self.active_buckets, &guard.bucket_bits, dirty_words);
+            }
+            if was_empty && !guard.entries.is_empty() {
+                self.front_op_seq.store(op_seq, Ordering::Release);
+            }
+            self.live_bytes_atomic
+                .store(guard.live_bytes, Ordering::Release);
+            self.active_count
+                .store(guard.entries.len(), Ordering::Release);
+            return Ok(Some(dirty_n));
+        }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.disconnected {
             return Err(GpuExecError::InvalidSurface("undo_journal_disconnected"));

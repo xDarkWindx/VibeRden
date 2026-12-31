@@ -645,6 +645,29 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.dirty_pages_gen_if_no_in_flight()
     }
 
+    /// Lock-free conservative overlap check against active dirty SSBO/report records and in-flight
+    /// landings for a single physical range `[start, start + len)`.
+    #[inline]
+    #[must_use]
+    pub fn dirty_ssbo_may_overlap_phys_lockfree(&self, start: u64, len: u64) -> bool {
+        self.dirty_ssbos
+            .may_overlap_phys_single_lockfree(start, len)
+    }
+
+    /// Lock-free snapshot `(has_records, has_in_flight, min_pa, max_pa)` hoisted once per draw.
+    #[inline]
+    #[must_use]
+    pub fn dirty_ssbo_phys_bbox_snapshot_lockfree(&self) -> (bool, bool, u64, u64) {
+        self.dirty_ssbos.phys_bbox_snapshot_lockfree()
+    }
+
+    /// Lock-free physical bloom check for a range already inside `[min_pa, max_pa)`.
+    #[inline]
+    #[must_use]
+    pub fn dirty_ssbo_pa_bloom_may_overlap_lockfree(&self, start: u64, len: u64) -> bool {
+        self.dirty_ssbos.pa_bloom_may_overlap_lockfree(start, len)
+    }
+
     /// Times a thread waited for another thread to finish landing the bytes it needed.
     #[must_use]
     pub fn ssbo_land_waits(&self) -> u64 {

@@ -906,6 +906,81 @@ pub fn global_image_write_wait_causes() -> (u64, u64, u64) {
     )
 }
 
+/// Lock-free snapshot of `SharedImageWrites` bounding boxes and bloom filters captured once per
+/// draw so `DataGpuMemoryBus::verify_constants_ahead_batch` can fast-reject disjoint constant
+/// buffers in ~3 instructions with zero per-cbuf atomics and zero mutexes.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageWritesQuickSnapshot {
+    has_known: bool,
+    min_pa: u64,
+    max_pa: u64,
+    bloom: [u64; PHYS_MASK_WORDS],
+    has_report: bool,
+    rep_uncertain: bool,
+    rep_min: u64,
+    rep_max: u64,
+    rep_exact_count: usize,
+    rep_exact_pages: [u64; REPORT_EXACT_PAGES],
+    rep_bloom: [u64; PHYS_MASK_WORDS],
+}
+
+impl ImageWritesQuickSnapshot {
+    /// Conservative lock-free overlap test against `[pa, pa + len)`. Returns `false` only when
+    /// guaranteed disjoint from all active known writes and unconsumed report writes.
+    #[inline]
+    #[must_use]
+    pub fn may_overlap_range(&self, pa: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let end = pa.saturating_add(len);
+        if self.has_report {
+            if self.rep_uncertain {
+                return true;
+            }
+            if pa < self.rep_max && self.rep_min < end {
+                if self.rep_exact_count <= REPORT_EXACT_PAGES {
+                    let p0 = pa >> 12;
+                    let p1 = end.saturating_sub(1) >> 12;
+                    if self.rep_exact_pages[..self.rep_exact_count]
+                        .iter()
+                        .any(|&rp| rp >= p0 && rp <= p1)
+                    {
+                        return true;
+                    }
+                } else {
+                    let m = SharedImageWrites::report_page_mask(pa, end);
+                    if ((self.rep_bloom[0] & m[0])
+                        | (self.rep_bloom[1] & m[1])
+                        | (self.rep_bloom[2] & m[2])
+                        | (self.rep_bloom[3] & m[3]))
+                        != 0
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if !self.has_known || pa >= self.max_pa || self.min_pa >= end {
+            return false;
+        }
+        let c0 = pa >> CHUNK_SHIFT;
+        let c1 = end.saturating_sub(1) >> CHUNK_SHIFT;
+        if c1.saturating_sub(c0) >= MAX_MASK_CHUNKS_PER_RANGE {
+            return true;
+        }
+        let mut c = c0;
+        while c <= c1 {
+            let bit = ((c ^ (c >> 8)) & 255) as usize;
+            if (self.bloom[bit >> 6] & (1_u64 << (bit & 63))) != 0 {
+                return true;
+            }
+            c = c.saturating_add(1);
+        }
+        false
+    }
+}
+
 /// Lock-free fast-reject wrapper around [`ImageWritesInFlight`] shared between `SplitDataStage`
 /// and `DataGpuMemoryBus`.
 #[derive(Debug)]
@@ -1970,6 +2045,81 @@ impl SharedImageWrites {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         self.sync_hot_back_locked(&mut inner);
         inner.overlaps_after(phys_ranges, images_seq)
+    }
+
+    /// Lock-free snapshot of active known-write and unconsumed-report bloom filters for batch
+    /// constant-buffer verification without wiping `cbuf_not_owed_pages` on every draw.
+    #[inline]
+    #[must_use]
+    pub fn quick_snapshot(&self, images_seq: u64) -> ImageWritesQuickSnapshot {
+        let has_known = self.active_count.load(Ordering::Acquire) > 0;
+        let (min_pa, max_pa, bloom) = if has_known {
+            (
+                self.min_pa.load(Ordering::Relaxed),
+                self.max_pa.load(Ordering::Relaxed),
+                [
+                    self.bloom[0].load(Ordering::Relaxed),
+                    self.bloom[1].load(Ordering::Relaxed),
+                    self.bloom[2].load(Ordering::Relaxed),
+                    self.bloom[3].load(Ordering::Relaxed),
+                ],
+            )
+        } else {
+            (u64::MAX, 0, [0; PHYS_MASK_WORDS])
+        };
+        let has_report = self.last_report.load(Ordering::Acquire) > images_seq;
+        let mut rep_uncertain = false;
+        let mut rep_min = u64::MAX;
+        let mut rep_max = 0_u64;
+        let mut rep_exact_count = 0_usize;
+        let mut rep_exact_pages = [0_u64; REPORT_EXACT_PAGES];
+        let mut rep_bloom = [0_u64; PHYS_MASK_WORDS];
+        if has_report {
+            let s1 = self.report_bbox_seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                rep_uncertain = true;
+            } else {
+                rep_min = self.report_min_pa.load(Ordering::Relaxed);
+                rep_max = self.report_max_pa.load(Ordering::Relaxed);
+                if rep_min < rep_max {
+                    rep_exact_count = usize::try_from(self.report_exact_count.load(Ordering::Relaxed))
+                        .unwrap_or(REPORT_EXACT_PAGES + 1);
+                    if rep_exact_count <= REPORT_EXACT_PAGES {
+                        for (dst, src) in rep_exact_pages
+                            .iter_mut()
+                            .zip(self.report_exact_pages.iter())
+                            .take(rep_exact_count)
+                        {
+                            *dst = src.load(Ordering::Relaxed);
+                        }
+                    } else {
+                        rep_bloom = [
+                            self.report_page_bloom[0].load(Ordering::Relaxed),
+                            self.report_page_bloom[1].load(Ordering::Relaxed),
+                            self.report_page_bloom[2].load(Ordering::Relaxed),
+                            self.report_page_bloom[3].load(Ordering::Relaxed),
+                        ];
+                    }
+                }
+                std::sync::atomic::fence(Ordering::Acquire);
+                if self.report_bbox_seq.load(Ordering::Relaxed) != s1 {
+                    rep_uncertain = true;
+                }
+            }
+        }
+        ImageWritesQuickSnapshot {
+            has_known,
+            min_pa,
+            max_pa,
+            bloom,
+            has_report,
+            rep_uncertain,
+            rep_min,
+            rep_max,
+            rep_exact_count,
+            rep_exact_pages,
+            rep_bloom,
+        }
     }
 
     /// Lock-free fast-reject overlap check returning whether any write above `images_seq` overlaps

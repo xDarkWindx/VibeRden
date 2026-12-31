@@ -416,7 +416,7 @@ impl DataStage {
         plan: &[super::worker::PrecomputedRoSsboBinding],
         cbufs: &[(ShaderStage, u32, C)],
         native_root_tables: Option<&NativeRootTables>,
-        bus: &dyn GpuMemoryBus,
+        bus: &mut dyn GpuMemoryBus,
     ) -> Option<FetchedDrawSsbos> {
         if plan.is_empty() {
             return None;

@@ -819,6 +819,13 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
     };
     let mut cur_armed_fs = bus.armed_invalidation_epoch();
     let mut stage_writes_seen = WritesSeen::now(bus);
+    let cur_evict_gen = cache.as_deref().map(|c| c.eviction_gen);
+    let resident_dirty_snap = resident_ctx.as_deref().map(|rctx| {
+        (
+            rctx.land_handle.dirty_surface_generation(),
+            rctx.land_handle.dirty_surface_count(),
+        )
+    });
 
     for (bind_idx, tex) in bindings.iter().enumerate() {
         let cb_slot = tex.cbuf_binding.unwrap_or(tex_cb_index);
@@ -1094,7 +1101,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                     if !is_verify_mode
                         && !tex.query_only
                         && tic.res_min_mip_level == 0
-                        && let Some(cur_evict_gen) = cache.as_deref().map(|c| c.eviction_gen)
+                        && let Some(cur_evict_gen) = cur_evict_gen
                         && let Some(fs) = fast_static.as_mut()
                     {
                         let epochs_ok = fast_static_evict_ok(
@@ -1127,9 +1134,9 @@ pub(super) fn fetch_maxwell_textures_2d_inner_diag(
                                 && dirty_ssbos_ref
                                     .overlaps_va(tic.address.get(), footprint.unwrap_or(0)))
                         {
-                            let (fp_ok, dirty_ok) = if let Some(rctx) = resident_ctx.as_deref() {
-                                let cur_dirty_gen = rctx.land_handle.dirty_surface_generation();
-                                let dirty_count = rctx.land_handle.dirty_surface_count();
+                            let (fp_ok, dirty_ok) = if let (Some(rctx), Some((cur_dirty_gen, dirty_count))) =
+                                (resident_ctx.as_deref(), resident_dirty_snap)
+                            {
                                 fast_static_fp_dirty_ok(
                                     fs,
                                     *first_phys,

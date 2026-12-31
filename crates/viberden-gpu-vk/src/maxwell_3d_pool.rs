@@ -28,6 +28,7 @@ use crate::maxwell_3d::{
 use crate::maxwell_3d_state::{
     BlendState, DepthState, Maxwell3dSampleCount, MaxwellDepthFormat, RasterizerState, StencilState,
 };
+use crate::shader_disk_cache::ShaderDiskCache;
 
 type Res<T> = Result<T, E>;
 
@@ -370,6 +371,7 @@ struct PoolShared {
     async_waits_on_inflight: AtomicU64,
     prefetch_queue_full_drops: AtomicU64,
     shader_builds: Arc<ShaderBuildCounters>,
+    kept_shaders: Option<Arc<ShaderDiskCache>>,
 }
 
 impl PoolShared {
@@ -460,6 +462,7 @@ impl PoolShared {
                     sample_count: self.sample_count,
                     isa: job.req.rasterizer_state.shader_isa,
                     xfb: None,
+                    kept_shaders: self.kept_shaders.as_deref(),
                 },
             );
             job.building.finish(came_from_cache(&compiled));
@@ -491,6 +494,7 @@ impl PipelineCompilePool {
         max_queue_depth: usize,
         max_compiled_pipelines: usize,
         shader_builds: Arc<ShaderBuildCounters>,
+        kept_shaders: Option<Arc<ShaderDiskCache>>,
     ) -> Res<Self> {
         if max_compiled_pipelines == 0 {
             return Err(E::RecorderStateViolation("zero_max_compiled_pipelines"));
@@ -518,6 +522,7 @@ impl PipelineCompilePool {
             async_waits_on_inflight: AtomicU64::new(0),
             prefetch_queue_full_drops: AtomicU64::new(0),
             shader_builds,
+            kept_shaders,
         });
 
         let worker_count = match mode {
@@ -829,6 +834,7 @@ impl PipelineCompilePool {
                         sample_count: self.shared.sample_count,
                         isa: rasterizer_state.shader_isa,
                         xfb,
+                        kept_shaders: self.shared.kept_shaders.as_deref(),
                     },
                 );
                 building.finish(came_from_cache(&compiled));

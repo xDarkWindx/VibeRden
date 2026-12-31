@@ -1816,6 +1816,7 @@ impl WorkerState {
                 == GpuResidencyMode::Resident
                 && self.config.policies.feedback_barrier_mode() == FeedbackBarrierMode::General;
             session_cfg.shader_builds = Arc::clone(&self.config.shader_builds);
+            session_cfg.kept_shaders.clone_from(&self.config.known_shaders);
             session_cfg.gpu_profile = self.config.gpu_profile.clone();
             let mut session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
             if let Some(known) = self.config.known_shaders.as_ref() {

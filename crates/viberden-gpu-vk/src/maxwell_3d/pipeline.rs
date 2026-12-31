@@ -42,6 +42,7 @@ use crate::maxwell_3d_state::{
     StencilState, Tex2dBindingSpec, merge_tex2d_bindings_stages, resolve_host_depth_vk_format,
 };
 use crate::resources::dev_handles;
+use crate::shader_disk_cache::ShaderDiskCache;
 use crate::shaders::validate_spirv_words;
 
 /// Resolved background pipeline compilation policy (`PolicyId::AsyncPipelineCompile`).
@@ -1065,6 +1066,7 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) sample_count: Maxwell3dSampleCount,
     pub(crate) isa: ShaderIsa,
     pub(crate) xfb: Option<&'a Arc<XfbConfig>>,
+    pub(crate) kept_shaders: Option<&'a ShaderDiskCache>,
 }
 
 pub(super) fn stage_to_vk_flags(stage: ShaderStage) -> vk::ShaderStageFlags {
@@ -1259,9 +1261,23 @@ fn create_modules_and_build_pipeline(
     pipe_res
 }
 
-fn translate_and_validate(bytecode: &[u8], cfg: &TranslateConfig) -> Res<TranslateResult> {
+/// The translation of `bytecode`, from an earlier run where one kept it: this thread is the one that
+/// draws, and a shader takes milliseconds.
+fn translate_and_validate(
+    bytecode: &[u8],
+    stage: ShaderStage,
+    cfg: &TranslateConfig,
+    kept: Option<&ShaderDiskCache>,
+) -> Res<TranslateResult> {
+    let place = compute_shader_cache_key(bytecode, stage, cfg).ok().zip(kept);
+    if let Some(shader) = place.and_then(|(key, kept)| kept.load(&key, bytecode)) {
+        return Ok(shader);
+    }
     let res = translate_to_spirv(bytecode, cfg).map_err(E::Shader)?;
     validate_spirv_structure(&res.spirv).map_err(E::Shader)?;
+    if let Some((key, kept)) = place {
+        kept.add(key, bytecode, &res);
+    }
     Ok(res)
 }
 
@@ -1269,11 +1285,12 @@ fn translate_optional_stage(
     bytecode: Option<&[u8]>,
     expected_stage: ShaderStage,
     cfg: &TranslateConfig,
+    kept: Option<&ShaderDiskCache>,
 ) -> Res<Option<viberden_shader::TranslateResult>> {
     let Some(bytes) = bytecode else {
         return Ok(None);
     };
-    let res = translate_and_validate(bytes, cfg)?;
+    let res = translate_and_validate(bytes, expected_stage, cfg, kept)?;
     if res.stage != expected_stage {
         return Err(E::Shader(ShaderError::UnsupportedStage(res.stage)));
     }
@@ -1487,7 +1504,7 @@ fn translate_pre_frag_stages(
     vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(inputs.vertex_layout);
     let vs = match lookup_pretranslated_stage(inputs.vs_bytecode, first, &vs_cfg) {
         Some(tr) => tr,
-        None => translate_and_validate(inputs.vs_bytecode, &vs_cfg)?,
+        None => translate_and_validate(inputs.vs_bytecode, first, &vs_cfg, inputs.kept_shaders)?,
     };
     if vs.stage != first {
         return Err(E::Shader(ShaderError::UnsupportedStage(vs.stage)));
@@ -1501,7 +1518,7 @@ fn translate_pre_frag_stages(
         inputs.xfb,
     );
     ctrl_cfg.isa = inputs.isa;
-    let ctrl = translate_optional_stage(inputs.tcs_bytecode, ShaderStage::TessControl, &ctrl_cfg)?;
+    let ctrl = translate_optional_stage(inputs.tcs_bytecode, ShaderStage::TessControl, &ctrl_cfg, inputs.kept_shaders)?;
     let mut eval_cfg = stage_translate_config_with_xfb(
         inputs.translate_config,
         ShaderStage::TessEval,
@@ -1511,7 +1528,7 @@ fn translate_pre_frag_stages(
         inputs.xfb,
     );
     eval_cfg.isa = inputs.isa;
-    let eval = translate_optional_stage(inputs.tes_bytecode, ShaderStage::TessEval, &eval_cfg)?;
+    let eval = translate_optional_stage(inputs.tes_bytecode, ShaderStage::TessEval, &eval_cfg, inputs.kept_shaders)?;
     let mut gs_cfg = stage_translate_config_with_xfb(
         inputs.translate_config,
         last_slot,
@@ -1521,7 +1538,7 @@ fn translate_pre_frag_stages(
         inputs.xfb,
     );
     gs_cfg.isa = inputs.isa;
-    let gs = translate_optional_stage(inputs.gs_bytecode, last_slot, &gs_cfg)?;
+    let gs = translate_optional_stage(inputs.gs_bytecode, last_slot, &gs_cfg, inputs.kept_shaders)?;
     // Validate programmable PointSize on the last active geometry stage (`GS > TES > VS`, [B3]).
     let last_geo_outputs = select_last_geo_output_attrs(
         last_geo,
@@ -1656,7 +1673,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     let mut fs_res =
         match lookup_pretranslated_stage(inputs.fs_bytecode, ShaderStage::Fragment, &fs_cfg) {
             Some(tr) => tr,
-            None => translate_and_validate(inputs.fs_bytecode, &fs_cfg)?,
+            None => translate_and_validate(inputs.fs_bytecode, ShaderStage::Fragment, &fs_cfg, inputs.kept_shaders)?,
         };
     if fs_res.stage != ShaderStage::Fragment {
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
@@ -1762,28 +1779,28 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
                 if stage == ShaderStage::Fragment {
                     let mut cfg = fs_cfg.clone();
                     cfg.cbuf_as_ssbo_mask = mask;
-                    fs_res = translate_and_validate(inputs.fs_bytecode, &cfg)?;
+                    fs_res = translate_and_validate(inputs.fs_bytecode, stage, &cfg, inputs.kept_shaders)?;
                 } else if stage == first_stage {
                     let mut cfg = pre.vs_cfg.clone();
                     cfg.cbuf_as_ssbo_mask = mask;
-                    pre.vs = translate_and_validate(inputs.vs_bytecode, &cfg)?;
+                    pre.vs = translate_and_validate(inputs.vs_bytecode, stage, &cfg, inputs.kept_shaders)?;
                 } else if stage == last_slot_stage {
                     if let Some(bc) = inputs.gs_bytecode {
                         let mut cfg = pre.gs_cfg.clone();
                         cfg.cbuf_as_ssbo_mask = mask;
-                        pre.gs = Some(translate_and_validate(bc, &cfg)?);
+                        pre.gs = Some(translate_and_validate(bc, stage, &cfg, inputs.kept_shaders)?);
                     }
                 } else if stage == ShaderStage::TessEval {
                     if let Some(bc) = inputs.tes_bytecode {
                         let mut cfg = pre.eval_cfg.clone();
                         cfg.cbuf_as_ssbo_mask = mask;
-                        pre.eval = Some(translate_and_validate(bc, &cfg)?);
+                        pre.eval = Some(translate_and_validate(bc, stage, &cfg, inputs.kept_shaders)?);
                     }
                 } else if stage == ShaderStage::TessControl {
                     if let Some(bc) = inputs.tcs_bytecode {
                         let mut cfg = pre.ctrl_cfg.clone();
                         cfg.cbuf_as_ssbo_mask = mask;
-                        pre.ctrl = Some(translate_and_validate(bc, &cfg)?);
+                        pre.ctrl = Some(translate_and_validate(bc, stage, &cfg, inputs.kept_shaders)?);
                     }
                 }
                 for spec in &mut merged.cbuf {

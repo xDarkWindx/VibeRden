@@ -342,6 +342,8 @@ pub struct Maxwell3dSessionConfig {
     pub max_compiled_pipelines: usize,
     /// Counts graphics and compute pipeline builds for the frontend's status bar.
     pub shader_builds: Arc<ShaderBuildCounters>,
+    /// Shaders translated in earlier runs, and where those of this one are kept.
+    pub kept_shaders: Option<Arc<crate::ShaderDiskCache>>,
     pub initial_pipeline_cache: Option<Vec<u8>>,
     pub residency_mode: GpuResidencyMode,
     /// Keep all resident GPU surfaces in `VK_IMAGE_LAYOUT_GENERAL` and emit post-pass / guest
@@ -380,6 +382,7 @@ impl Maxwell3dSessionConfig {
             max_prefetch_queue_depth: MAX_PREFETCH_QUEUE_DEPTH,
             max_compiled_pipelines: DEFAULT_MAX_COMPILED_PIPELINES,
             shader_builds: Arc::default(),
+            kept_shaders: None,
             initial_pipeline_cache: None,
             residency_mode: GpuResidencyMode::Exact,
             use_general_resident_layout: false,
@@ -806,6 +809,7 @@ impl Maxwell3dVkSession {
             config.max_prefetch_queue_depth,
             config.max_compiled_pipelines,
             Arc::clone(&config.shader_builds),
+            config.kept_shaders.clone(),
         ) {
             Ok(p) => p,
             Err(e) => {

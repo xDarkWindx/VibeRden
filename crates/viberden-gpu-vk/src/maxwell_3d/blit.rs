@@ -533,7 +533,7 @@ impl Maxwell3dVkSession {
                 entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
             }
 
-            let blit_src = if let (Some(scratch_buf), Some(r32_img)) =
+            let (blit_src, blit_src_layout) = if let (Some(scratch_buf), Some(r32_img)) =
                 (depth_to_r32_buf, depth_to_r32_blit_img)
             {
                 let src_aspect_all = if src_format == vk::Format::D32_SFLOAT {
@@ -541,21 +541,28 @@ impl Maxwell3dVkSession {
                 } else {
                     vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
                 };
-                let src_img = {
+                let (src_img, copy_src_layout) = {
                     let src_entry = self
                         .resident_surfaces
                         .get_mut(&req.src_key)
                         .ok_or_else(finished_err)?;
-                    cmd_resident_surface_barrier(
-                        dev,
-                        cb,
-                        src_entry.image,
-                        src_aspect_all,
-                        src_entry.current_layout,
-                        Lay::TRANSFER_SRC_OPTIMAL,
-                    );
-                    src_entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
-                    src_entry.image
+                    let want = if self.use_general_resident_layout {
+                        Lay::GENERAL
+                    } else {
+                        Lay::TRANSFER_SRC_OPTIMAL
+                    };
+                    if src_entry.current_layout != want {
+                        cmd_resident_surface_barrier(
+                            dev,
+                            cb,
+                            src_entry.image,
+                            src_aspect_all,
+                            src_entry.current_layout,
+                            want,
+                        );
+                        src_entry.current_layout = want;
+                    }
+                    (src_entry.image, want)
                 };
                 let extent = vk::Extent3D {
                     width: req.src_key.width,
@@ -585,13 +592,13 @@ impl Maxwell3dVkSession {
                     Lay::UNDEFINED,
                     Lay::TRANSFER_DST_OPTIMAL,
                 );
-                // SAFETY: `src_img` is `TRANSFER_SRC_OPTIMAL`, `r32_img` is `TRANSFER_DST_OPTIMAL`,
+                // SAFETY: `src_img` is in `copy_src_layout`, `r32_img` is `TRANSFER_DST_OPTIMAL`,
                 // and `scratch_buf` holds `src_key.width * src_key.height * 4` bytes.
                 unsafe {
                     dev.cmd_copy_image_to_buffer(
                         cb,
                         src_img,
-                        Lay::TRANSFER_SRC_OPTIMAL,
+                        copy_src_layout,
                         scratch_buf,
                         &to_buf,
                     );
@@ -626,21 +633,28 @@ impl Maxwell3dVkSession {
                     Lay::TRANSFER_DST_OPTIMAL,
                     Lay::TRANSFER_SRC_OPTIMAL,
                 );
-                r32_img
+                (r32_img, Lay::TRANSFER_SRC_OPTIMAL)
             } else if let Some(copy_img) = overlap_copy_img {
                 let src_entry = self
                     .resident_surfaces
                     .get_mut(&req.src_key)
                     .ok_or_else(finished_err)?;
-                cmd_resident_surface_barrier(
-                    dev,
-                    cb,
-                    src_entry.image,
-                    vk::ImageAspectFlags::COLOR,
-                    src_entry.current_layout,
-                    Lay::TRANSFER_SRC_OPTIMAL,
-                );
-                src_entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                let want_src = if self.use_general_resident_layout {
+                    Lay::GENERAL
+                } else {
+                    Lay::TRANSFER_SRC_OPTIMAL
+                };
+                if src_entry.current_layout != want_src {
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        src_entry.image,
+                        vk::ImageAspectFlags::COLOR,
+                        src_entry.current_layout,
+                        want_src,
+                    );
+                    src_entry.current_layout = want_src;
+                }
                 cmd_resident_surface_barrier(
                     dev,
                     cb,
@@ -657,12 +671,12 @@ impl Maxwell3dVkSession {
                         height: req.src_key.height,
                         depth: 1,
                     })];
-                // SAFETY: `src_entry.image` is `TRANSFER_SRC_OPTIMAL` and `copy_img` is `TRANSFER_DST_OPTIMAL`.
+                // SAFETY: `src_entry.image` is `want_src` and `copy_img` is `TRANSFER_DST_OPTIMAL`.
                 unsafe {
                     dev.cmd_copy_image(
                         cb,
                         src_entry.image,
-                        Lay::TRANSFER_SRC_OPTIMAL,
+                        want_src,
                         copy_img,
                         Lay::TRANSFER_DST_OPTIMAL,
                         &region,
@@ -676,24 +690,36 @@ impl Maxwell3dVkSession {
                     Lay::TRANSFER_DST_OPTIMAL,
                     Lay::TRANSFER_SRC_OPTIMAL,
                 );
-                copy_img
+                (copy_img, Lay::TRANSFER_SRC_OPTIMAL)
             } else {
                 let src_entry = self
                     .resident_surfaces
                     .get_mut(&req.src_key)
                     .ok_or_else(finished_err)?;
-                cmd_resident_surface_barrier(
-                    dev,
-                    cb,
-                    src_entry.image,
-                    vk::ImageAspectFlags::COLOR,
-                    src_entry.current_layout,
-                    Lay::TRANSFER_SRC_OPTIMAL,
-                );
-                src_entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
-                src_entry.image
+                let want_src = if self.use_general_resident_layout {
+                    Lay::GENERAL
+                } else {
+                    Lay::TRANSFER_SRC_OPTIMAL
+                };
+                if src_entry.current_layout != want_src || !self.use_general_resident_layout {
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        src_entry.image,
+                        vk::ImageAspectFlags::COLOR,
+                        src_entry.current_layout,
+                        want_src,
+                    );
+                    src_entry.current_layout = want_src;
+                }
+                (src_entry.image, want_src)
             };
 
+            let dst_layout = if self.use_general_resident_layout {
+                Lay::GENERAL
+            } else {
+                Lay::TRANSFER_DST_OPTIMAL
+            };
             let dst_entry = self
                 .resident_surfaces
                 .get_mut(&req.dst_key)
@@ -704,9 +730,9 @@ impl Maxwell3dVkSession {
                 dst_entry.image,
                 vk::ImageAspectFlags::COLOR,
                 dst_entry.current_layout,
-                Lay::TRANSFER_DST_OPTIMAL,
+                dst_layout,
             );
-            dst_entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
+            dst_entry.current_layout = dst_layout;
 
             if raw_copy || raw_same_bpp_copy {
                 let [s0, s1] = req.src_offsets;
@@ -720,17 +746,27 @@ impl Maxwell3dVkSession {
                         height: s1.y.abs_diff(s0.y),
                         depth: 1,
                     })];
-                // SAFETY: `blit_src` is `TRANSFER_SRC_OPTIMAL`, `dst_entry.image` is
-                // `TRANSFER_DST_OPTIMAL`, both formats share one texel size (sRGB/UNORM aliases)
+                // SAFETY: `blit_src` is `blit_src_layout`, `dst_entry.image` is
+                // `dst_layout`, both formats share one texel size (sRGB/UNORM aliases)
                 // and the region lies inside both images (same extent as the checked blit).
                 unsafe {
                     dev.cmd_copy_image(
                         cb,
                         blit_src,
-                        Lay::TRANSFER_SRC_OPTIMAL,
+                        blit_src_layout,
                         dst_entry.image,
-                        Lay::TRANSFER_DST_OPTIMAL,
+                        dst_layout,
                         &region,
+                    );
+                }
+                if self.use_general_resident_layout {
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        dst_entry.image,
+                        vk::ImageAspectFlags::COLOR,
+                        Lay::GENERAL,
+                        Lay::GENERAL,
                     );
                 }
                 return Ok(());
@@ -740,16 +776,26 @@ impl Maxwell3dVkSession {
                 .src_offsets(req.src_offsets)
                 .dst_subresource(COLOR_LAYERS)
                 .dst_offsets(req.dst_offsets)];
-            // SAFETY: `blit_src` is `TRANSFER_SRC_OPTIMAL` and `dst_entry.image` is `TRANSFER_DST_OPTIMAL`.
+            // SAFETY: `blit_src` is `blit_src_layout` and `dst_entry.image` is `dst_layout`.
             unsafe {
                 dev.cmd_blit_image(
                     cb,
                     blit_src,
-                    Lay::TRANSFER_SRC_OPTIMAL,
+                    blit_src_layout,
                     dst_entry.image,
-                    Lay::TRANSFER_DST_OPTIMAL,
+                    dst_layout,
                     &blit_region,
                     req.filter,
+                );
+            }
+            if self.use_general_resident_layout {
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    dst_entry.image,
+                    vk::ImageAspectFlags::COLOR,
+                    Lay::GENERAL,
+                    Lay::GENERAL,
                 );
             }
             Ok(())

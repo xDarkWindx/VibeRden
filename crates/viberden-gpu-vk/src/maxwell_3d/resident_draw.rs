@@ -2458,6 +2458,7 @@ impl Maxwell3dVkSession {
                     cmd_set_depth_bounds(&dev, cb, bounds);
                     self.bound_depth_bounds = Some(bounds);
                 }
+                let mut heap_bound_with_set0 = false;
                 if let Some(prep) = desc_set {
                     if self.bound_heap_set.0 != p.pipeline_layout {
                         self.bound_heap_set =
@@ -2469,17 +2470,40 @@ impl Maxwell3dVkSession {
                     let same_set0 = self.bound_set0 == Some(want_key)
                         && self.bound_set0_dyn_offsets.get(..n) == Some(dyn_offs);
                     if !same_set0 {
-                        // SAFETY: `prep.set` was allocated from `transient.desc_pool` / `reusable_desc_pool`
-                        // matching `p.pipeline_layout`, and `dyn_offs` matches all dynamic UBO bindings.
-                        unsafe {
-                            dev.cmd_bind_descriptor_sets(
-                                cb,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                p.pipeline_layout,
-                                0,
-                                &[prep.set],
-                                dyn_offs,
-                            );
+                        // Fuse set 0 + bindless heap set 1 into one `vkCmdBindDescriptorSets` call
+                        // when both need binding on this pipeline layout (set 1 has 0 dyn offsets).
+                        if p.uses_bindless_heap()
+                            && let Some(heap) = self.bindless_heap.as_ref()
+                            && self.bound_heap_set != (p.pipeline_layout, heap.set)
+                        {
+                            let sets = [prep.set, heap.set];
+                            // SAFETY: `prep.set` matches set 0 of `p.pipeline_layout` with
+                            // `dyn_offs`, and `heap.set` matches set 1 (no dynamic descriptors).
+                            unsafe {
+                                dev.cmd_bind_descriptor_sets(
+                                    cb,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    p.pipeline_layout,
+                                    0,
+                                    &sets,
+                                    dyn_offs,
+                                );
+                            }
+                            self.bound_heap_set = (p.pipeline_layout, heap.set);
+                            heap_bound_with_set0 = true;
+                        } else {
+                            // SAFETY: `prep.set` was allocated from `transient.desc_pool` / `reusable_desc_pool`
+                            // matching `p.pipeline_layout`, and `dyn_offs` matches all dynamic UBO bindings.
+                            unsafe {
+                                dev.cmd_bind_descriptor_sets(
+                                    cb,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    p.pipeline_layout,
+                                    0,
+                                    &[prep.set],
+                                    dyn_offs,
+                                );
+                            }
                         }
                         self.bound_set0 = Some(want_key);
                         if let Some(dst) = self.bound_set0_dyn_offsets.get_mut(..n) {
@@ -2487,7 +2511,8 @@ impl Maxwell3dVkSession {
                         }
                     }
                 }
-                if p.uses_bindless_heap()
+                if !heap_bound_with_set0
+                    && p.uses_bindless_heap()
                     && let Some(heap) = self.bindless_heap.as_ref()
                 {
                     let want = (p.pipeline_layout, heap.set);

@@ -698,6 +698,54 @@ impl ShadowPage {
         }
         let l0 = off >> 6;
         let l1 = end.saturating_sub(1) >> 6;
+        if l0 == l1 {
+            let b0 = off & 63;
+            let b1 = end.saturating_sub(1) & 63;
+            let w_mask = Self::word_mask(b0, b1);
+            let line_bit = 1_u64 << l0;
+            let was_live = (self.live_lines & line_bit) != 0;
+            if let Some(line) = self.lines.get_mut(l0) {
+                let prev_seq = if was_live { line.max_seq } else { 0 };
+                if !was_live || prev_seq <= done {
+                    self.live_lines |= line_bit;
+                    line.valid_bits = w_mask;
+                    line.latest_valid_bits = w_mask;
+                    line.latest_min_seq = seq;
+                    line.prev_epoch_seq = 0;
+                    line.latest_writes = w_tag;
+                } else if line.latest_writes != w_tag {
+                    line.prev_epoch_seq = prev_seq;
+                    line.latest_writes = w_tag;
+                    line.latest_min_seq = seq;
+                    line.latest_valid_bits = w_mask;
+                    line.valid_bits |= w_mask;
+                } else {
+                    if line.prev_epoch_seq <= done {
+                        line.prev_epoch_seq = 0;
+                        let prev_lvb = line.latest_valid_bits;
+                        let healed = prev_lvb | w_mask;
+                        line.latest_valid_bits = healed;
+                        if (prev_lvb & !w_mask) == 0 {
+                            line.latest_min_seq = seq;
+                        }
+                        line.valid_bits = healed;
+                    } else {
+                        let prev_lvb = line.latest_valid_bits;
+                        line.latest_valid_bits = prev_lvb | w_mask;
+                        if (prev_lvb & !w_mask) == 0 {
+                            line.latest_min_seq = seq;
+                        }
+                        line.valid_bits |= w_mask;
+                    }
+                }
+                line.max_seq = seq;
+            }
+            self.max_seq = seq;
+            if let Some(dst) = self.data.get_mut(off..end) {
+                dst.copy_from_slice(part);
+            }
+            return;
+        }
         for l in l0..=l1 {
             let w_mask = Self::line_range_mask(l, off, end);
             let line_bit = 1_u64 << l;
@@ -1413,7 +1461,9 @@ struct TrackerState {
     copies: Vec<KeptWindow>,
     copied_bytes: usize,
     by_key: FastMap<WindowKey, u32>,
-    by_page: FastMap<u64, Vec<u32>>,
+    /// Physical page -> dense `(copy_idx, page_start_off, page_end_off)` entries so `note_inline`
+    /// filters non-overlapping cbuf windows in registers without touching `self.copies`.
+    by_page: FastMap<u64, Vec<(u32, u16, u16)>>,
     /// 4 KiB physical pages for which `ConstantsTracker` already emitted a one-shot RO-arm hint
     /// to `gpu-back` (persists across `forget_copies()` so dynamic/shared pages never thrash).
     armed_pages_requested: FastMap<u64, ()>,
@@ -1617,6 +1667,10 @@ impl TrackerState {
         let has_by_page = !self.by_page.is_empty();
         let runs = batch.runs.as_slice();
         let mut idx = 0_usize;
+        // 4-slot batch-local cache of `(va_page, phys_page, w_tag)` for single-page runs so
+        // alternating VA pages within one batch skip `constants_at` and `page_writes_around`.
+        let mut va_page_cache = [(u64::MAX, 0_u64, u64::MAX); 4];
+        let mut va_page_cache_next = 0_usize;
         while let Some(&(va, at, len)) = runs.get(idx) {
             idx = idx.saturating_add(1);
             let Some(bytes) = at
@@ -1628,14 +1682,28 @@ impl TrackerState {
             };
             let va_page = va >> PAGE_SHIFT;
             let va_off = usize::try_from(va & ((1_u64 << PAGE_SHIFT) - 1)).unwrap_or(0);
-            let Some(mut phys) = memory.constants_at(va, bytes.len() as u64) else {
-                // It lands in several places, or nowhere.
-                self.pending.mark_unknown(seq);
-                self.submit = self.submit.wrapping_add(1);
-                self.unknown_inline_gen = self.unknown_inline_gen.wrapping_add(1);
-                continue;
+            let single_va_page = va_off.saturating_add(bytes.len()) <= 4096;
+            let cached_single = if single_va_page {
+                va_page_cache
+                    .iter()
+                    .find(|&&(vp, _, _)| vp == va_page)
+                    .map(|&(_, pp, wt)| (pp, wt))
+            } else {
+                None
             };
-            let fits_one_page = va_off.saturating_add(bytes.len()) <= 4096
+            let (mut phys, cached_w_tag) = if let Some((pp, wt)) = cached_single {
+                ((pp << PAGE_SHIFT) | (va_off as u64), Some(wt))
+            } else {
+                let Some(p) = memory.constants_at(va, bytes.len() as u64) else {
+                    // It lands in several places, or nowhere.
+                    self.pending.mark_unknown(seq);
+                    self.submit = self.submit.wrapping_add(1);
+                    self.unknown_inline_gen = self.unknown_inline_gen.wrapping_add(1);
+                    continue;
+                };
+                (p, None)
+            };
+            let fits_one_page = single_va_page
                 && (phys & ((1_u64 << PAGE_SHIFT) - 1)) == (va_off as u64);
             if fits_one_page {
                 let page = phys >> PAGE_SHIFT;
@@ -1646,17 +1714,33 @@ impl TrackerState {
                     None
                 };
                 let mut sp = self.pending.get_or_prepare_page_mut(seq, page, done);
+                let w_tag = if let Some(wt) = cached_w_tag {
+                    wt
+                } else if sp.is_some() {
+                    let wt = memory
+                        .page_writes_around(page_base)
+                        .filter(|&w| w != u64::MAX)
+                        .unwrap_or(u64::MAX);
+                    va_page_cache[va_page_cache_next & 3] = (va_page, page, wt);
+                    va_page_cache_next = va_page_cache_next.wrapping_add(1);
+                    wt
+                } else {
+                    u64::MAX
+                };
                 let mut pushed: u32 = 0;
                 let mut cur_off = va_off;
                 let mut cur_bytes = bytes;
                 // Group consecutive single-page runs landing on the same VA/physical page so
-                // `constants_at`, `by_page.get`, and `shadow_pages.entry` execute once per page
-                // while `page_writes_around` stays fresh per run.
+                // `constants_at`, `by_page.get`, `page_writes_around`, and `shadow_pages.entry`
+                // execute once per page.
                 loop {
                     let cur_phys = page_base | (cur_off as u64);
+                    let cur_end = cur_off.saturating_add(cur_bytes.len());
                     if let Some(indices) = by_page_indices {
-                        for &copy_idx in indices {
-                            if let Some(copy) = self.copies.get_mut(copy_idx as usize)
+                        for &(copy_idx, c_start, c_end) in indices {
+                            if cur_off < usize::from(c_end)
+                                && usize::from(c_start) < cur_end
+                                && let Some(copy) = self.copies.get_mut(copy_idx as usize)
                                 && overlay(
                                     &mut copy.now,
                                     copy.phys,
@@ -1672,10 +1756,6 @@ impl TrackerState {
                         }
                     }
                     if let Some(sp_ref) = sp.as_deref_mut() {
-                        let w_tag = memory
-                            .page_writes_around(cur_phys)
-                            .filter(|&w| w != u64::MAX)
-                            .unwrap_or(u64::MAX);
                         sp_ref.write_run(seq, cur_off, cur_bytes, w_tag, done);
                         pushed = pushed.saturating_add(1);
                     }
@@ -1719,9 +1799,12 @@ impl TrackerState {
                 let off = usize::try_from(phys & ((1_u64 << PAGE_SHIFT) - 1)).unwrap_or(0);
                 let room = 4096_usize.saturating_sub(off);
                 let (part, more) = rest.split_at(room.min(rest.len()));
+                let part_end = off.saturating_add(part.len());
                 if has_by_page && let Some(indices) = self.by_page.get(&page) {
-                    for &copy_idx in indices {
-                        if let Some(copy) = self.copies.get_mut(copy_idx as usize)
+                    for &(copy_idx, c_start, c_end) in indices {
+                        if off < usize::from(c_end)
+                            && usize::from(c_start) < part_end
+                            && let Some(copy) = self.copies.get_mut(copy_idx as usize)
                             && overlay(&mut copy.now, copy.phys, copy.key.read, phys, part)
                         {
                             copy.changed = true;
@@ -2083,9 +2166,20 @@ impl TrackerState {
             changed: true,
         });
         self.by_key.insert(key, number);
+        let read_end = phys.saturating_add(u64::from(key.read));
         let last = phys.saturating_add(len.saturating_sub(1));
         for page in (phys >> PAGE_SHIFT)..=(last >> PAGE_SHIFT) {
-            self.by_page.entry(page).or_default().push(number);
+            let page_base = page << PAGE_SHIFT;
+            let page_end = page_base.saturating_add(4096);
+            let s_off = u16::try_from(phys.max(page_base).saturating_sub(page_base)).unwrap_or(0);
+            let e_off =
+                u16::try_from(read_end.min(page_end).saturating_sub(page_base)).unwrap_or(4096);
+            if s_off < e_off {
+                self.by_page
+                    .entry(page)
+                    .or_default()
+                    .push((number, s_off, e_off));
+            }
         }
         Some(number)
     }

@@ -1617,6 +1617,7 @@ fn flush_cbuf_batch_to_bus<B: GpuMemoryBus + ?Sized, S3: Maxwell3dDrawSink + ?Si
         0 => Ok(()),
         1..=4 => write_cbuf_runs::<4, _, _>(batch, bus, sink_3d),
         5..=16 => write_cbuf_runs::<16, _, _>(batch, bus, sink_3d),
+        17..=64 => write_cbuf_runs::<64, _, _>(batch, bus, sink_3d),
         _ => write_cbuf_runs::<MAX_PENDING_CBUF_RUNS, _, _>(batch, bus, sink_3d),
     }
 }

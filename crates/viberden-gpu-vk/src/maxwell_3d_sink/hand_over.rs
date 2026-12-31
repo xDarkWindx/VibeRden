@@ -383,31 +383,62 @@ impl ImageStage {
         if drawn.is_empty() {
             return Ok(HandedOver::Refused("nothing_to_take"));
         }
-        let Some(next_rows) = sorted_apart(next.key.rows().to_vec()) else {
-            return Ok(HandedOver::Refused("a_byte_twice"));
+        let next_rows_raw = next.key.rows();
+        let next_rows_already_sorted_apart = !next_rows_raw.is_empty()
+            && next_rows_raw.iter().all(|&(_, len)| len > 0)
+            && next_rows_raw.windows(2).all(|w| {
+                w[0].0
+                    .checked_add(w[0].1)
+                    .is_some_and(|end| end <= w[1].0)
+            });
+        let next_rows_arc: Arc<[(u64, u64)]> = if next_rows_already_sorted_apart {
+            next_rows_raw
+        } else {
+            let Some(sorted) = sorted_apart(next_rows_raw.to_vec()) else {
+                return Ok(HandedOver::Refused("a_byte_twice"));
+            };
+            Arc::from(sorted)
         };
-        let Some(old_owned) = sorted_apart(
-            drawn
-                .iter()
-                .flat_map(|(_, _, owned, _, _)| owned.iter().copied())
-                .collect(),
-        ) else {
-            return Ok(HandedOver::Refused("a_byte_of_two"));
+        let next_rows: &[(u64, u64)] = &next_rows_arc;
+        let single_drawn_owned = if let &[(.., ref owned, _, _)] = drawn {
+            let ok = !owned.is_empty()
+                && owned.iter().all(|&(_, len)| len > 0)
+                && owned
+                    .windows(2)
+                    .all(|w| w[0].0.checked_add(w[0].1).is_some_and(|end| end <= w[1].0));
+            ok.then_some(owned.as_ref())
+        } else {
+            None
+        };
+        let old_owned_vec;
+        let old_owned: &[(u64, u64)] = if let Some(owned) = single_drawn_owned {
+            owned
+        } else {
+            let Some(sorted) = sorted_apart(
+                drawn
+                    .iter()
+                    .flat_map(|(_, _, owned, _, _)| owned.iter().copied())
+                    .collect(),
+            ) else {
+                return Ok(HandedOver::Refused("a_byte_of_two"));
+            };
+            old_owned_vec = sorted;
+            &old_owned_vec
         };
         if !self.has_room_for([next.key]) {
             return Ok(HandedOver::Refused("too_many_surfaces"));
         }
-        let uncovered = subtract_ranges(&next_rows, &old_owned);
+        let uncovered = subtract_ranges(next_rows, old_owned);
         let owed = |&(start, len): &(u64, u64)| bus.owes_physical_range(start, len);
         if uncovered.iter().any(owed) {
             return Ok(HandedOver::Refused("memory_is_owed"));
         }
 
-        let mut removed_drawn: Vec<u64> = Vec::new();
+        let mut removed_drawn: Vec<u64> = Vec::with_capacity(drawn.len());
         let mut trimmed_sources: Vec<crate::resident_surfaces::TrimmedSurface> = Vec::new();
         let mut trim_cuts: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
         for &(src_id, _, ref src_owned, _, _) in drawn {
-            let rem = subtract_ranges(src_owned, &next_rows);
+            let rem = subtract_ranges(src_owned, next_rows);
             if rem.is_empty() {
                 removed_drawn.push(src_id);
             } else {
@@ -453,25 +484,32 @@ impl ImageStage {
         let has_trimmed_pre_mark = trimmed_entries.is_some();
         self.dirty_surfaces.pre_mark_with_leftovers(
             pre_mark_seq,
-            Arc::from(next_rows.as_slice()),
+            Arc::clone(&next_rows_arc),
             trimmed_entries,
         );
 
-        let marks = [(image_id, next_rows.as_slice(), !uncovered.is_empty())];
-        let trim_refs: Vec<(u64, &[(u64, u64)])> = trim_cuts
-            .iter()
-            .map(|(id, cut)| (*id, cut.as_slice()))
-            .collect();
+        let marks = [(image_id, next_rows, !uncovered.is_empty())];
+        let mut stack_trims: [(u64, &[(u64, u64)]); 8] = [(0, &[][..]); 8];
+        let mut heap_trims: Vec<(u64, &[(u64, u64)])> = Vec::new();
+        let trim_refs: &[(u64, &[(u64, u64)])] = if trim_cuts.len() <= stack_trims.len() {
+            for (slot, (id, cut)) in stack_trims.iter_mut().zip(trim_cuts.iter()) {
+                *slot = (*id, cut.as_slice());
+            }
+            stack_trims.get(..trim_cuts.len()).unwrap_or(&[])
+        } else {
+            heap_trims.extend(trim_cuts.iter().map(|(id, cut)| (*id, cut.as_slice())));
+            heap_trims.as_slice()
+        };
         if let Err(err) = bus.mark_and_trim_gpu_image_producers_batch(
             &marks,
-            &trim_refs,
+            trim_refs,
             &removed_drawn,
             work_seq,
         ) {
             self.give_up_hand_over(&[image_id], pre_mark_seq, bus);
             return Err(err);
         }
-        self.note_written(image_id, &next_rows, work_seq);
+        self.note_written(image_id, next_rows, work_seq);
 
         if !self.partial_clean_watches.is_empty() {
             self.partial_clean_watches.remove(next.key);
@@ -523,7 +561,7 @@ impl ImageStage {
         self.perf.in_place_trims.fetch_add(1, Ordering::Relaxed);
         self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
         if let Some(heap) = &mut self.cached_bindless_heap {
-            heap.mark_crop_dirty_for_ranges(&next_rows);
+            heap.mark_crop_dirty_for_ranges(next_rows);
         }
         Ok(HandedOver::Done)
     }

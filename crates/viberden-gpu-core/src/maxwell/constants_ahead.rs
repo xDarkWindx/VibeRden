@@ -2189,8 +2189,27 @@ impl TrackerState {
                 *last_region = (reg, w, a);
                 a
             };
-            armed_now == Some(saved_armed)
-                && memory.all_pages_armed_ro(copy.phys, u64::from(copy.key.read))
+            let pages_still_ro = memory.all_pages_armed_ro(copy.phys, u64::from(copy.key.read));
+            if pages_still_ro && armed_now == Some(saved_armed) {
+                true
+            } else if pages_still_ro
+                && copy.ni_page_count > 0
+                && copy
+                    .ni_page_fines
+                    .get(..usize::from(copy.ni_page_count).min(copy.ni_page_fines.len()))
+                    .is_some_and(|fines| {
+                        memory.page_non_inline_epochs_match(copy.phys, copy.ni_wide_epoch, fines)
+                    })
+            {
+                // Every page of this window was RO-armed at capture, is still RO-armed now, and
+                // its per-4 KiB-page non-inline write epochs did not move (any CPU write fault
+                // would have bumped the page bucket). Rescue the 2 MiB region collision without
+                // re-reading guest RAM.
+                copy.armed_reg_epoch = armed_now;
+                true
+            } else {
+                false
+            }
         } else {
             false
         };

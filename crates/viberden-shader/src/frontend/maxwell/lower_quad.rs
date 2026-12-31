@@ -1,17 +1,26 @@
-//! Reads across the 2x2 pixels of a quad (`SHFL` + `FSWZADD`, how the console takes derivatives) on
-//! a host without subgroup operations in fragment shaders, such as an Adreno 6xx.
+//! What the pixels of a group tell each other (`SHFL`, `VOTE` and the lane registers) on a host
+//! without subgroup operations in fragment shaders, such as an Adreno 6xx.
+//!
+//! A pixel finds itself in a group whose other lanes are not active, which happens on the console
+//! too, after a branch that no other pixel took: a shader that works on whole groups asks `VOTE`
+//! which lanes it may read. The four pixels of a quad it reads without asking (`SHFL` + `FSWZADD`
+//! is how the console takes derivatives), so those reads go through the derivatives of the host.
 //!
 //! The derivatives of the host are the difference between two pixels of a quad, so a pixel finds the
 //! value of its neighbor from its own. Halves of a word keep that exact: a float holds each half and
 //! each difference as it is, whatever the word means.
 
 use crate::contract::ShaderStage;
-use crate::ir::{CmpOp, Inst, IrType, ShuffleMode, SysVal, ValueId};
+use crate::ir::{CmpOp, Inst, IrType, ShuffleMode, SysVal, ValueId, VoteOp};
 
 use super::lower::{LowerCtx, reg_field};
 
 /// `SHFL` mask of a read inside the quad: clamp 3, segment 0x1C.
 const QUAD_MASK: u64 = 0x1C03;
+/// `SHFL` mask of a read anywhere in the group: clamp 31, segment 0.
+const GROUP_MASK: u64 = 0x1F;
+/// The bits of the segment that keep a read inside the quad.
+const QUAD_SEGMENT: u64 = 0x1C00;
 
 /// The lane bit that tells left from right.
 const COLUMN: u32 = 1;
@@ -21,9 +30,90 @@ const ROW: u32 = 2;
 const LAST_LANE: u32 = 3;
 
 impl LowerCtx<'_> {
-    /// Whether reads inside a quad have to do without subgroup operations.
-    pub(super) fn reads_quads_by_derivative(&self) -> bool {
+    /// Whether the pixels have to do without subgroup operations.
+    fn lacks_subgroups(&self) -> bool {
         self.header.stage == ShaderStage::Fragment && !self.device_caps.supports_fragment_subgroups
+    }
+
+    /// The lane as the host counts it, which may have more than 32 to a group.
+    pub(super) fn host_lane(&mut self) -> ValueId {
+        let lane = if self.lacks_subgroups() {
+            SysVal::QuadLane
+        } else {
+            SysVal::SubgroupLocalInvocationId
+        };
+        self.emit(Some(IrType::U32), Inst::LoadSysVal(lane))
+    }
+
+    /// The register of the lane or one of its masks. `None`, and nothing is emitted, for others and
+    /// where the host has them.
+    pub(super) fn lone_lane_register(&mut self, register: SysVal) -> Option<ValueId> {
+        let is_of_lane = matches!(
+            register,
+            SysVal::SubgroupLocalInvocationId
+                | SysVal::SubgroupEqMask
+                | SysVal::SubgroupLtMask
+                | SysVal::SubgroupLeMask
+                | SysVal::SubgroupGtMask
+                | SysVal::SubgroupGeMask
+        );
+        if !is_of_lane || !self.lacks_subgroups() {
+            return None;
+        }
+        if register == SysVal::SubgroupLocalInvocationId {
+            return Some(self.host_lane());
+        }
+        let own = self.own_lane_bit();
+        let one = self.const_u32(1);
+        let below = self.emit(Some(IrType::U32), Inst::ISub(own, one));
+        Some(match register {
+            SysVal::SubgroupEqMask => own,
+            SysVal::SubgroupLtMask => below,
+            SysVal::SubgroupGeMask => self.emit(Some(IrType::U32), Inst::BitNot(below)),
+            _ => {
+                let up_to_own = self.emit(Some(IrType::U32), Inst::BitOr(below, own));
+                if register == SysVal::SubgroupLeMask {
+                    up_to_own
+                } else {
+                    self.emit(Some(IrType::U32), Inst::BitNot(up_to_own))
+                }
+            }
+        })
+    }
+
+    fn own_lane_bit(&mut self) -> ValueId {
+        let (one, lane) = (self.const_u32(1), self.host_lane());
+        self.emit(Some(IrType::U32), Inst::Shl(one, lane))
+    }
+
+    /// The outcome of a `VOTE` and the lanes that said yes. `None`, and nothing is emitted, where the
+    /// host can ask the others.
+    pub(super) fn lone_vote(&mut self, op: VoteOp, vote: ValueId) -> Option<(ValueId, ValueId)> {
+        if !self.lacks_subgroups() {
+            return None;
+        }
+        let outcome = match op {
+            VoteOp::All | VoteOp::Any => vote,
+            VoteOp::Eq => self.const_bool(true),
+        };
+        let (own, none) = (self.own_lane_bit(), self.const_u32(0));
+        let ballot = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: vote,
+                if_true: own,
+                if_false: none,
+                ty: IrType::U32,
+            },
+        );
+        Some((outcome, ballot))
+    }
+
+    /// Whether a `SHFL` that [`Self::lower_quad_shfl`] left reads lanes that are not active here: the
+    /// others of a group, by its mask. One that stays in the quad needs the real value.
+    pub(super) fn reads_lone_group(&self, raw: u64) -> bool {
+        let has_mask = (raw >> 29) & 1 != 0;
+        self.lacks_subgroups() && has_mask && (raw >> 34) & QUAD_SEGMENT != QUAD_SEGMENT
     }
 
     /// Lowers a `SHFL` with constants that stays inside the quad. `false`, and nothing is emitted,
@@ -36,10 +126,10 @@ impl LowerCtx<'_> {
     ) -> bool {
         let (has_index, has_mask) = ((raw >> 28) & 1 != 0, (raw >> 29) & 1 != 0);
         let index = u32::try_from((raw >> 20) & 0x1F).unwrap_or(u32::MAX);
-        if !self.reads_quads_by_derivative()
+        if !self.lacks_subgroups()
             || !has_index
             || !has_mask
-            || (raw >> 34) & 0x1FFF != QUAD_MASK
+            || !matches!((raw >> 34) & 0x1FFF, QUAD_MASK | GROUP_MASK)
             || index > LAST_LANE
             || !matches!(mode, ShuffleMode::Idx | ShuffleMode::Bfly)
         {
@@ -218,22 +308,14 @@ mod tests {
     }
 
     #[test]
-    fn a_shuffle_past_the_quad_still_asks_for_subgroups() {
-        // Butterfly with 4, a mask that spans the 32 lanes, an index and a mask from a register, and
-        // the shifts, which stop at the end of the quad and say so in the predicate.
+    fn a_shuffle_in_the_quad_that_no_derivative_gives_still_asks_for_subgroups() {
+        // Butterfly with 4, an index and a mask from a register, and the shifts, which stop at the end
+        // of the quad and say so in the predicate.
         let past_index = (SHFL_ROW & !(0x1F << 20)) | (4 << 20);
-        let past_mask = (SHFL_ROW & !(0x1FFF << 34)) | (0x1F << 34);
         let index_register = SHFL_ROW & !(1 << 28);
-        let mask_register = SHFL_ROW & !(1 << 29);
+        let mask_register = SHFL_ROW & !(1 << 29 | 0x1FFF << 34) | 5 << 39;
         let [up, down] = [1, 2].map(|mode| (SHFL_ROW & !(3 << 30)) | (mode << 30));
-        for shuffle in [
-            past_index,
-            past_mask,
-            index_register,
-            mask_register,
-            up,
-            down,
-        ] {
+        for shuffle in [past_index, index_register, mask_register, up, down] {
             assert!(uses_subgroups(&translate(&[shuffle, EXIT], false)));
         }
     }
@@ -259,8 +341,10 @@ mod tests {
                 Inst::ConstBool(flag) => [u32::from(flag); 4],
                 Inst::LoadSysVal(SysVal::QuadLane) => [0, 1, 2, 3],
                 Inst::BitcastU32ToF32(a) | Inst::BitcastF32ToU32(a) => of(a),
-                Inst::BitAnd(a, b) => each(a, b, |a, b| a & b),
-                Inst::BitOr(a, b) => each(a, b, |a, b| a | b),
+                Inst::BitNot(a) => of(a).map(|a| !a),
+                Inst::BitAnd(a, b) | Inst::LogicalAnd(a, b) => each(a, b, |a, b| a & b),
+                Inst::LogicalNot(a) => of(a).map(|a| a ^ 1),
+                Inst::BitOr(a, b) | Inst::LogicalOr(a, b) => each(a, b, |a, b| a | b),
                 Inst::BitXor(a, b) => each(a, b, |a, b| a ^ b),
                 Inst::Shl(a, b) => each(a, b, |a, b| a << b),
                 Inst::ShrU(a, b) => each(a, b, |a, b| a >> b),
@@ -276,6 +360,14 @@ mod tests {
                     rhs,
                     ..
                 } => each(lhs, rhs, |a, b| u32::from(a == b)),
+                Inst::CmpU32 {
+                    op: CmpOp::Le,
+                    signed: true,
+                    lhs,
+                    rhs,
+                } => each(lhs, rhs, |a, b| {
+                    u32::from(a.cast_signed() <= b.cast_signed())
+                }),
                 Inst::Select {
                     cond,
                     if_true,
@@ -303,16 +395,108 @@ mod tests {
         panic!("no color written");
     }
 
-    #[test]
-    fn a_read_inside_the_quad_sets_its_predicate() {
-        // SHFL P1, R0, R4, then @P1 MOV32I R0, 0x51.
-        let shuffle = SHFL_ROW & !(7 << 48 | 0xFFFF) | 1 << 48 | 4 << 8;
-        let code = fragment(&[MOV_R4_PER_PIXEL, shuffle, 0x0100_0000_0511_F000, EXIT]);
+    /// Runs the instructions on a host without subgroups.
+    fn red_of(instructions: &[u64], quad: [u32; 4]) -> [u32; 4] {
+        let code = fragment(instructions);
         let header = MaxwellHeader::parse(&code).unwrap();
         let program = lower_maxwell(&header, &code[80..], &config(false))
             .unwrap()
             .program;
-        assert_eq!(run_quad(&program, [1, 2, 3, 4]), [0x51; 4]);
+        run_quad(&program, quad)
+    }
+
+    #[test]
+    fn a_pixel_is_the_one_active_lane_of_its_group() {
+        const S2R_R0: u64 = 0xF0C8_0000_0007_0000;
+        // SR_LANEID and SR_EQMASK, SR_LTMASK, SR_LEMASK, SR_GTMASK, SR_GEMASK.
+        for (register, of_lane) in [
+            (0, [0, 1, 2, 3]),
+            (56, [1, 2, 4, 8]),
+            (57, [0, 1, 3, 7]),
+            (58, [1, 3, 7, 15]),
+            (59, [!1, !3, !7, !15]),
+            (60, [!0, !1, !3, !7]),
+        ] {
+            let read = S2R_R0 | register << 20;
+            assert_eq!(
+                red_of(&[read, EXIT], [0; 4]),
+                of_lane,
+                "register {register}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_vote_hears_only_the_pixel_itself() {
+        // VOTE.<op> P1, R0, P0, where P0 says whether R4 is zero, then @P1 MOV32I R0, 0x51.
+        const ISETP_P0_R4_IS_ZERO: u64 = 0x5B65_0380_0FF7_0407;
+        const VOTE: u64 = 0x50D8_2000_0007_0000;
+        const IF_P1_MOV_R0: u64 = 0x0100_0000_0511_F000;
+        let yes = [0, 7, 0, 9];
+        for op in 0..3_u64 {
+            let ask = [MOV_R4_PER_PIXEL, ISETP_P0_R4_IS_ZERO, VOTE | op << 48];
+            let ballot = red_of(&[ask[0], ask[1], ask[2], EXIT], yes);
+            assert_eq!(ballot, [1, 0, 4, 0], "ballot of {op}");
+            let outcome = red_of(&[ask[0], ask[1], ask[2], IF_P1_MOV_R0, EXIT], yes);
+            // All lanes of a group of one say the same.
+            let no = if op == 2 { 0x51 } else { 0 };
+            assert_eq!(outcome, [0x51, no, 0x51, no], "outcome of {op}");
+        }
+    }
+
+    #[test]
+    fn a_read_anywhere_in_the_group_finds_the_pixel_itself() {
+        // As in The Legend of Zelda: Echoes of Wisdom: SHFL.IDX P1, R0, R4, <R5>, 0x1E or 0x1F.
+        const MOV_R5: u64 = 0x0100_0000_0007_F005;
+        const IF_P1_MOV_R0: u64 = 0x0100_0000_0511_F000;
+        let words = [11, 22, 33, 44];
+        for (clamp, index, is_in_range) in [
+            (0x1F_u64, 31_u64, true),
+            (0x1E, 31, false),
+            (0x1E, 30, true),
+            (0x1E, 2, true),
+        ] {
+            let shuffle = 0xEF11_0000_2057_0400 | clamp << 34;
+            let read = [MOV_R4_PER_PIXEL, MOV_R5 | index << 20, shuffle];
+            let found = red_of(&[read[0], read[1], read[2], EXIT], words);
+            assert_eq!(found, words, "clamp {clamp}, index {index}");
+            let found = red_of(&[read[0], read[1], read[2], IF_P1_MOV_R0, EXIT], words);
+            let expected = if is_in_range { [0x51; 4] } else { words };
+            assert_eq!(found, expected, "clamp {clamp}, index {index}");
+        }
+        // Butterflies with 1 and 2 stay in the quad, whose pixels are there, whatever the mask.
+        let butterfly = |index: u64| 0xEF17_007C_F007_0400 | index << 20;
+        for (index, expected) in [
+            (1, [22, 11, 44, 33]),
+            (2, [33, 44, 11, 22]),
+            (4, words),
+            (16, words),
+        ] {
+            let found = red_of(&[MOV_R4_PER_PIXEL, butterfly(index), EXIT], words);
+            assert_eq!(found, expected, "butterfly {index}");
+        }
+    }
+
+    #[test]
+    fn a_shader_that_works_on_whole_groups_needs_no_subgroups_where_the_host_has_none() {
+        let game = [
+            0x50D9_E380_0007_0011, // VOTE.ANY R17, PT
+            0xF0C8_0000_0397_0002, // S2R R2, SR_LTMASK
+            0xF0C8_0000_0007_0003, // S2R R3, SR_LANEID
+            0xEF17_0078_2137_131B, // SHFL.IDX R27, R19, R19, 0x1E
+            0xEF17_007C_F107_211B, // SHFL.BFLY R27, R33, 16, 0x1F
+            EXIT,
+        ];
+        assert!(!uses_subgroups(&translate(&game, false)));
+        assert!(uses_subgroups(&translate(&game, true)));
+    }
+
+    #[test]
+    fn a_read_inside_the_quad_sets_its_predicate() {
+        // SHFL P1, R0, R4, then @P1 MOV32I R0, 0x51.
+        let shuffle = SHFL_ROW & !(7 << 48 | 0xFFFF) | 1 << 48 | 4 << 8;
+        let code = [MOV_R4_PER_PIXEL, shuffle, 0x0100_0000_0511_F000, EXIT];
+        assert_eq!(red_of(&code, [1, 2, 3, 4]), [0x51; 4]);
     }
 
     #[test]
@@ -329,18 +513,13 @@ mod tests {
                     | u64::from(index) << 20
                     | if is_butterfly { 3 << 30 } else { 0 }
                     | 4 << 8;
-                let code = fragment(&[MOV_R4_PER_PIXEL, shuffle, EXIT]);
-                let header = MaxwellHeader::parse(&code).unwrap();
-                let program = lower_maxwell(&header, &code[80..], &config(false))
-                    .unwrap()
-                    .program;
                 for quad in quads {
                     let expected: [u32; 4] = std::array::from_fn(|pixel| {
                         let read = usize::try_from(index).unwrap();
                         quad[if is_butterfly { pixel ^ read } else { read }]
                     });
                     assert_eq!(
-                        run_quad(&program, quad),
+                        red_of(&[MOV_R4_PER_PIXEL, shuffle, EXIT], quad),
                         expected,
                         "index {index}, butterfly {is_butterfly}"
                     );

@@ -5978,4 +5978,18 @@ fn spirv_val_accepts_quad_reads_by_derivative() {
         let out = translate_maxwell_to_spirv(&stream, &config).unwrap();
         assert_spirv_val_ok(&format!("quad_{mode}_{index}"), &out.spirv);
     }
+    // What a shader asks of its whole group, the last to a color so that all of it stays.
+    let s2r = |register: u64, dst: u64| (0xF0C8u64 << 48) | (register << 20) | PRED_PT | dst;
+    let hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let group = [
+        s2r(0, 0),
+        s2r(56, 1),
+        s2r(57, 2),
+        s2r(60, 3),
+        (0x50D9u64 << 48) | (7 << 45) | (7 << 39) | PRED_PT, // VOTE.ANY R0, PT
+        (0xEF17u64 << 48) | (0x1E << 34) | (1 << 29) | (2 << 20) | PRED_PT | (1 << 8) | 1, // SHFL.IDX
+        enc_exit(),
+    ];
+    let out = translate_maxwell_to_spirv(&build_stream(hdr, &group), &config).unwrap();
+    assert_spirv_val_ok("group_of_one_pixel", &out.spirv);
 }

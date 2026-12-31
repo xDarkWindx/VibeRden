@@ -5,7 +5,7 @@
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
 use crate::frontend::maxwell::lower::{FpMods, LowerCtx, PRED_PT, SrcForm, reg_field};
-use crate::ir::{CmpOp, Inst, IrType, SysVal, ValueId};
+use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
     pub(super) fn lower_fadd_core(
@@ -460,14 +460,7 @@ impl LowerCtx<'_> {
             src_b = self.flush_subnormal_f32(src_b);
         }
         let swizzle_imm = u32::try_from((raw >> 28) & 0xFF).unwrap_or(0);
-        let lane = self.emit(
-            Some(IrType::U32),
-            Inst::LoadSysVal(if self.reads_quads_by_derivative() {
-                SysVal::QuadLane
-            } else {
-                SysVal::SubgroupLocalInvocationId
-            }),
-        );
+        let lane = self.host_lane();
         let c0 = self.const_u32(0);
         let c1 = self.const_u32(1);
         let c2 = self.const_u32(2);

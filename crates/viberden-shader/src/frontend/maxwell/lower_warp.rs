@@ -5,7 +5,7 @@
 //! `warp_shuffle.cpp`, and `backend/spirv/emit_spirv_warp.cpp`.
 
 use crate::contract::ShaderError;
-use crate::ir::{CmpOp, Inst, IrType, ShuffleMode, SysVal, ValueId, VoteOp};
+use crate::ir::{CmpOp, Inst, IrType, ShuffleMode, ValueId, VoteOp};
 
 use super::lower::{LowerCtx, reg_field};
 
@@ -44,6 +44,11 @@ impl LowerCtx<'_> {
         let pred_b = u8::try_from((raw >> 45) & 7).unwrap_or(7);
 
         let vote_pred = self.read_pred(pred_a, neg_pred_a);
+        if let Some((outcome, ballot)) = self.lone_vote(vote_op, vote_pred) {
+            self.write_pred(pred_b, outcome, guard);
+            self.write_u32(dest_reg, ballot, guard);
+            return Ok(());
+        }
         let reduced = self.emit(
             Some(IrType::U1),
             Inst::SubgroupVote {
@@ -86,10 +91,7 @@ impl LowerCtx<'_> {
         let seg_mask = self.emit(Some(IrType::U32), Inst::BitAnd(mask_hi, c31));
         let not_seg_mask = self.emit(Some(IrType::U32), Inst::BitNot(seg_mask));
 
-        let raw_lane_id = self.emit(
-            Some(IrType::U32),
-            Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
-        );
+        let raw_lane_id = self.host_lane();
         let guest_lane = self.emit(Some(IrType::U32), Inst::BitAnd(raw_lane_id, c31));
         let min_tid = self.emit(Some(IrType::U32), Inst::BitAnd(guest_lane, seg_mask));
         let clamp_masked = self.emit(Some(IrType::U32), Inst::BitAnd(clamp, not_seg_mask));
@@ -161,6 +163,12 @@ impl LowerCtx<'_> {
             }
         };
 
+        if self.reads_lone_group(raw) {
+            // What a lane that is not active holds is up to the console.
+            self.write_pred(dest_pred, in_range, guard);
+            self.write_u32(dest_reg, src_val, guard);
+            return;
+        }
         let shuffled = self.emit(
             Some(IrType::U32),
             Inst::SubgroupShuffle {
@@ -189,6 +197,7 @@ mod tests {
     use crate::MaxwellHeader;
     use crate::contract::{DeviceCaps, ShaderError, TranslateConfig};
     use crate::frontend::maxwell::lower::lower_maxwell;
+    use crate::ir::SysVal;
     use crate::translate_maxwell_to_spirv;
 
     const PRED_PT: u64 = 7u64 << 16;

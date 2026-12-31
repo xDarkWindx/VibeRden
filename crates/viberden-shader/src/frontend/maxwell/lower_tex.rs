@@ -197,6 +197,10 @@ impl LowerCtx<'_> {
                 });
             }
         };
+        if let Some(val) = self.lone_lane_register(sv) {
+            self.write_u32(dest, val, guard);
+            return Ok(());
+        }
         let raw_val = self.emit(Some(IrType::U32), Inst::LoadSysVal(sv));
         let val = if sv == SysVal::SubgroupLocalInvocationId && self.device_caps.subgroup_size > 32
         {

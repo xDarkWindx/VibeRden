@@ -12,6 +12,10 @@ use crate::ir::{AttrId, ResourceInfo, WatchdogReport};
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
 pub const TRANSLATOR_REVISION: u32 = 53;
 
+/// Revision of what fragment shaders become on a host without subgroup operations there. Apart from
+/// [`TRANSLATOR_REVISION`], so that a change to it leaves the saved shaders of all other hosts.
+const LONE_PIXEL_REVISION: u64 = 2;
+
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
 pub const STAGE_BINDING_STRIDE: u32 = 256;
@@ -516,7 +520,8 @@ impl DeviceCaps {
             bits = bits.wrapping_add(1 << 30);
         }
         if !self.supports_fragment_subgroups {
-            bits = bits.wrapping_add(1 << 31);
+            // Far above the size of any subgroup, which begins at bit 32.
+            bits = bits.wrapping_add(LONE_PIXEL_REVISION << 48);
         }
         bits
     }
@@ -2608,7 +2613,7 @@ mod tests {
         quad_cfg.device_caps.supports_fragment_subgroups = false;
         assert_eq!(
             quad_cfg.device_caps.caps_bits() ^ base_cfg.device_caps.caps_bits(),
-            1 << 31
+            LONE_PIXEL_REVISION << 48
         );
         assert_ne!(
             base_key,

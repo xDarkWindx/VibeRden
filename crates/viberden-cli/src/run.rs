@@ -16759,7 +16759,10 @@ impl AsyncGpuPipelineBackend {
                                 for fd in &saved {
                                     let front_exec =
                                         front_executors.get_mut(fd).ok_or_else(gone)?;
-                                    front_exec.restore_state(&mut r)?;
+                                    if let Some(last) = front_exec.restore_state(&mut r)? {
+                                        let after = last.get().saturating_add(1);
+                                        next_work_seq = next_work_seq.max(after);
+                                    }
                                     if front_exec.is_parked()
                                         && let Some((_, view, time)) =
                                             channels.iter().find(|(known, ..)| known == fd)

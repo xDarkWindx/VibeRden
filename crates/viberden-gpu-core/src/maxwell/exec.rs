@@ -4599,8 +4599,12 @@ impl MaxwellFrontExecutor {
         Ok(())
     }
 
-    /// Takes over a channel from a save state. This one was just opened.
-    pub fn restore_state(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+    /// Takes over a channel from a save state. This one was just opened. Returns the last `WorkSeq`
+    /// of the commands that it still has to run: those of this session come after it.
+    pub fn restore_state(
+        &mut self,
+        r: &mut StateReader<'_>,
+    ) -> Result<Option<WorkSeq>, StateError> {
         self.restore(r)?;
         if !self.front_compute_state_valid
             && let Some(back) = &self.back_compute_state
@@ -4611,7 +4615,18 @@ impl MaxwellFrontExecutor {
         if let Some(on) = self.parked_acquire() {
             let _ = self.waiters.wait(self.channel, on.addr, on.payload, on.op);
         }
-        Ok(())
+        let Some(parked) = &self.parked else {
+            return Ok(None);
+        };
+        let decoded = parked.ops.back().map(|op| op.pos);
+        if let Some(last) = decoded {
+            self.puller.go_on_after(last);
+        }
+        let queued = parked.queue.iter().filter_map(|work| match work {
+            QueuedWork::Entry(work_seq, _) => Some(*work_seq),
+            QueuedWork::SubmitEnd => None,
+        });
+        Ok(queued.chain(decoded.map(|pos| pos.work_seq)).max())
     }
 
     fn push_or_defer_compute_release(
@@ -10704,9 +10719,12 @@ mod tests {
             }
             bus
         };
-        let submit = |exec: &mut MaxwellChannelExecutor, bus: &mut MockGpuBus, at| {
+        let submit_as = |exec: &mut MaxwellChannelExecutor, bus: &mut MockGpuBus, at, seq| {
             let entry = [make_gpfifo_entry(at, 12)];
-            exec.submit_gpfifo(WorkSeq::new(1), &entry, bus).unwrap();
+            exec.submit_gpfifo(WorkSeq::new(seq), &entry, bus).unwrap();
+        };
+        let submit = |exec: &mut MaxwellChannelExecutor, bus: &mut MockGpuBus, at| {
+            submit_as(exec, bus, at, 1);
         };
         let saved = |exec: &MaxwellChannelExecutor| {
             let mut w = StateWriter::new();
@@ -10726,16 +10744,19 @@ mod tests {
 
         let (session, mut bus) = (crate::maxwell::AcquireWaiters::default(), new_bus());
         let mut exec = channel(&session, 1);
-        submit(&mut exec, &mut bus, 0x1000);
-        submit(&mut exec, &mut bus, 0x1100);
+        submit_as(&mut exec, &mut bus, 0x1000, 40);
+        submit_as(&mut exec, &mut bus, 0x1100, 41);
         assert!(exec.is_parked());
         let file = saved(&exec);
 
         let (later, mut other_bus) = (crate::maxwell::AcquireWaiters::default(), new_bus());
         let mut loaded = channel(&later, 1);
         let mut r = StateReader::new(&file).unwrap();
-        loaded.front.restore_state(&mut r).unwrap();
+        let last = loaded.front.restore_state(&mut r).unwrap();
         r.finish().unwrap();
+        // This session counts on from there, or the channel refuses its first commands.
+        assert_eq!(last, Some(WorkSeq::new(41)));
+        assert_eq!(loaded.front.puller.position(), exec.front.puller.position());
         assert_eq!(loaded.front.parked_acquire(), exec.front.parked_acquire());
         assert!(saved(&loaded) == file);
         // The release may come before the channel is looked at again.
@@ -10743,6 +10764,8 @@ mod tests {
         assert!(loaded.front.is_released());
         assert_eq!(loaded.resume(&mut other_bus).unwrap().1, 2, "both submits");
         assert_eq!(other_bus.read_vec(SEM, 4), 0xD1_u32.to_le_bytes());
+        submit_as(&mut loaded, &mut other_bus, 0x1200, 42);
+        assert_eq!(other_bus.read_vec(SEM, 4), 0xC4_u32.to_le_bytes());
 
         go_on(&mut exec, &mut bus, &session);
     }

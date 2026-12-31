@@ -228,6 +228,18 @@ impl Puller {
         self.faulted = false;
     }
 
+    /// Goes on after `last`, which this channel came to in another session.
+    pub(crate) const fn go_on_after(&mut self, last: WritePos) {
+        self.active_work_seq = Some(last.work_seq);
+        self.next_ordinal = last.op_ordinal.saturating_add(1);
+    }
+
+    /// Where the next operation of the active `WorkSeq` lies.
+    #[cfg(test)]
+    pub(crate) const fn position(&self) -> (Option<WorkSeq>, u32) {
+        (self.active_work_seq, self.next_ordinal)
+    }
+
     /// Returns a snapshot of deterministic puller counters.
     #[must_use]
     pub const fn counters(&self) -> PullerCounters {

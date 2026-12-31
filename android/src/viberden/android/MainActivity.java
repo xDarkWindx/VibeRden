@@ -82,7 +82,7 @@ public final class MainActivity extends Activity {
 
         Button folder = button(getString(R.string.games_folder), this::pickFolder);
         keys = button("", () -> pickFile(PICK_KEYS));
-        driver = button("", () -> pickFile(PICK_DRIVER));
+        driver = button("", this::pickDriver);
         LinearLayout setup = row(folder, keys, driver);
         setup.setPadding(0, dp(8), 0, dp(12));
 
@@ -248,6 +248,31 @@ public final class MainActivity extends Activity {
             .show();
     }
 
+    private void pickDriver() {
+        if (!emulator.hasBundledDriver()) {
+            pickFile(PICK_DRIVER);
+            return;
+        }
+        String[] choices = {getString(R.string.driver_of_app), getString(R.string.driver_of_file)};
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.driver)
+            .setSingleChoiceItems(choices, emulator.usesImportedDriver() ? 1 : 0,
+                (dialog, which) -> {
+                    dialog.dismiss();
+                    if (which == 1) {
+                        pickFile(PICK_DRIVER);
+                        return;
+                    }
+                    try {
+                        emulator.removeImportedDriver();
+                    } catch (IOException e) {
+                        tell(e.toString());
+                    }
+                })
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
+    }
+
     private void pickFile(int request) {
         startActivityForResult(
             new Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -269,20 +294,35 @@ public final class MainActivity extends Activity {
             return;
         }
         switch (request) {
-            case PICK_KEYS -> copy(picked, emulator.keys, R.string.keys);
-            case PICK_DRIVER -> copy(picked, emulator.importedDriver(), R.string.driver);
+            case PICK_KEYS -> take(picked, R.string.keys, this::takeKeys);
+            case PICK_DRIVER -> take(picked, R.string.driver, emulator::importDriver);
             default -> throw new IllegalStateException("request " + request);
         }
     }
 
-    private void copy(Uri from, File to, int name) {
+    /** What to do with a file the player picked. False if it is not what was asked for. */
+    private interface Taker {
+        boolean take(InputStream file) throws IOException;
+    }
+
+    private boolean takeKeys(InputStream file) throws IOException {
+        File part = new File(emulator.keys.getPath() + ".part");
+        Files.copy(file, part.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        String text = new String(Files.readAllBytes(part.toPath()), StandardCharsets.ISO_8859_1);
+        if (!text.contains("header_key")) {
+            Files.delete(part.toPath());
+            return false;
+        }
+        Files.move(part.toPath(), emulator.keys.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        return true;
+    }
+
+    private void take(Uri from, int name, Taker taker) {
         worker.execute(() -> {
             String said;
-            File part = new File(to.getPath() + ".part");
             try (InputStream in = getContentResolver().openInputStream(from)) {
-                Files.copy(in, part.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                Files.move(part.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                said = getString(R.string.imported, getString(name));
+                said = getString(taker.take(in) ? R.string.imported : R.string.wrong_file,
+                    getString(name));
             } catch (IOException e) {
                 said = getString(R.string.import_failed, e.toString());
             }
@@ -310,10 +350,13 @@ public final class MainActivity extends Activity {
                     Build.MANUFACTURER, Build.MODEL, Build.SOC_MODEL, Build.VERSION.RELEASE,
                     getPackageManager().getPackageInfo(getPackageName(), 0).versionName);
                 out.write(phone.getBytes(StandardCharsets.UTF_8));
-                if (emulator.log.isFile()) {
-                    Files.copy(emulator.log.toPath(), out);
+                for (File log : new File[] {emulator.previousLog, emulator.log}) {
+                    if (log.isFile()) {
+                        out.write(("== " + log.getName() + "\n").getBytes(StandardCharsets.UTF_8));
+                        Files.copy(log.toPath(), out);
+                    }
                 }
-                Process messages = new ProcessBuilder("logcat", "-d", "-t", "2000")
+                Process messages = new ProcessBuilder("logcat", "-d", "VibeRden:V", "*:E")
                     .redirectErrorStream(true)
                     .start();
                 messages.getInputStream().transferTo(out);

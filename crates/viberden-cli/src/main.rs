@@ -90,6 +90,13 @@ pub(crate) fn run_cli_with_config(
             let mut prior = log_file.map(session_log::PriorLog::capture);
             let first = (run_args.log.load_state.as_deref())
                 .map_or_else(|| Ok(Default::default()), save_state::first_program);
+            // The player chose this driver. Without it the game would run and show nothing.
+            #[cfg(target_os = "android")]
+            let first = first.and_then(|first| {
+                viberden_gpu_vk::check_driver_file()
+                    .map(|()| first)
+                    .map_err(|err| err.to_string())
+            });
             let res = first
                 .and_then(|first| {
                     run::run_programs(

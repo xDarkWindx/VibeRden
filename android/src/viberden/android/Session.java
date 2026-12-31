@@ -98,6 +98,8 @@ final class Session {
         try (ServerSocketChannel server = ServerSocketChannel.open()) {
             server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
             server.configureBlocking(false);
+            emulator.clearLeftovers();
+            emulator.keepLog();
             Process started = emulator
                 .run(game, server.socket().getLocalPort(), docked)
                 .start();

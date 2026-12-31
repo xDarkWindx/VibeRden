@@ -41,8 +41,8 @@ import java.util.concurrent.TimeUnit;
  * `adb shell am instrument -w -e game <path> [-e seconds 60] [-e tap_from 30] [-e docked true]
  * viberden.android/.SessionCheck` plays a game on a display that only the app sees: taps A on the
  * drawn buttons, pauses, resumes and closes it. The phone must be awake, or that display is off too.
- * Without `game` it only draws the list of games; with `-e keys <file> -e folder <path>` it first
- * adds the keys and picks the folder through the buttons, as on a new phone.
+ * Without `game` it only draws the list of games; with `-e keys <file> -e driver <file> -e folder
+ * <path>` it first adds the files and picks the folder through the buttons, as on a new phone.
  */
 public final class SessionCheck extends Instrumentation implements Session.Listener {
     private static final int SCREEN_WIDTH = 2340;
@@ -94,7 +94,8 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         }
 
         if (game == null) {
-            return drawList(arguments.getString("keys"), arguments.getString("folder"));
+            return drawList(arguments.getString("keys"), arguments.getString("driver"),
+                arguments.getString("folder"));
         }
 
         Session session = new Session(new Emulator(getTargetContext()), this);
@@ -174,19 +175,26 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         }
     }
 
-    private boolean drawList(String keys, String folder) throws IOException, InterruptedException {
+    private boolean drawList(String keys, String driver, String folder)
+            throws IOException, InterruptedException {
         Activity list = startActivitySync(new Intent(getTargetContext(), MainActivity.class)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        Emulator emulator = new Emulator(getTargetContext());
+        if (driver != null) {
+            Instrumentation.ActivityMonitor picker = standInForPicker(driver);
+            press(getTargetContext().getString(R.string.driver));
+            press(getTargetContext().getString(R.string.driver_of_file));
+            Thread.sleep(PAUSE_MS);
+            removeMonitor(picker);
+        }
+        report.putBoolean("uses_imported_driver", emulator.usesImportedDriver());
         if (keys != null) {
-            // Stands in for the file picker, which belongs to Android.
-            IntentFilter picker = IntentFilter.create(Intent.ACTION_OPEN_DOCUMENT, "*/*");
-            picker.addCategory(Intent.CATEGORY_OPENABLE);
-            addMonitor(picker, new Instrumentation.ActivityResult(Activity.RESULT_OK,
-                new Intent().setData(Uri.fromFile(new File(keys)))), true);
+            Instrumentation.ActivityMonitor picker = standInForPicker(keys);
             press(getTargetContext().getString(R.string.keys));
             Thread.sleep(PAUSE_MS);
+            removeMonitor(picker);
             if (!Arrays.equals(Files.readAllBytes(new File(keys).toPath()),
-                    Files.readAllBytes(new Emulator(getTargetContext()).keys.toPath()))) {
+                    Files.readAllBytes(emulator.keys.toPath()))) {
                 report.putString("problem", "other keys than those of the file");
             }
         }
@@ -210,6 +218,14 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         });
         save(screen, "list.jpg");
         return !report.containsKey("problem");
+    }
+
+    /** Has the file picker, which belongs to Android, answer with `file` at once. */
+    private Instrumentation.ActivityMonitor standInForPicker(String file) {
+        IntentFilter picker = IntentFilter.create(Intent.ACTION_OPEN_DOCUMENT, "*/*");
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        return addMonitor(picker, new Instrumentation.ActivityResult(Activity.RESULT_OK,
+            new Intent().setData(Uri.fromFile(new File(file)))), true);
     }
 
     /** Presses the button or the line of a list in the front window whose text starts like this. */

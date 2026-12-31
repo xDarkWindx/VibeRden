@@ -29,6 +29,15 @@ pub fn driver_file() -> Option<&'static Path> {
     FILE.get().map(PathBuf::as_path)
 }
 
+/// Whether the driver that [`set_driver_file`] named opens. If none was named, there is nothing to
+/// complain about.
+pub fn check_driver_file() -> Result<(), E> {
+    if driver_file().is_some() {
+        let _ = crate::context::load_vulkan_entry()?;
+    }
+    Ok(())
+}
+
 #[repr(C)]
 struct HwModule {
     tag: u32,

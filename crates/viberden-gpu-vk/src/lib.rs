@@ -56,7 +56,7 @@ pub use context::{
 };
 pub use crash_trail::crash_trail_report;
 #[cfg(target_os = "android")]
-pub use driver_file::{driver_file, set_driver_file};
+pub use driver_file::{check_driver_file, driver_file, set_driver_file};
 pub use device_policy::{
     DRIVER_QUIRKS, DeviceCaps, DeviceFacts, DeviceFeatureBits, DevicePolicy, DeviceType, DriverId,
     DriverQuirkSpec, DriverVersion, QuirkEffect, QuirkLogEntry, QuirkMatch, VENDOR_AMD, VENDOR_ARM,

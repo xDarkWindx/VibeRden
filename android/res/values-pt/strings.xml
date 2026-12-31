@@ -4,6 +4,8 @@
     <string name="games_folder">Pasta de jogos</string>
     <string name="keys">Chaves</string>
     <string name="driver">Driver de GPU</string>
+    <string name="driver_of_app">O que veio no app</string>
+    <string name="driver_of_file">Outro (.zip ou .so)…</string>
     <string name="missing">%s: falta</string>
     <string name="docked">Modo TV</string>
     <string name="save_log">Salvar log</string>
@@ -12,10 +14,11 @@
     <string name="empty">Nenhum jogo ainda. Escolha a pasta dos seus jogos ou copie-os para\n%s</string>
     <string name="scanning">Lendo os jogos…</string>
     <string name="imported">%s adicionado</string>
+    <string name="wrong_file">Este arquivo não serve para: %s. Nada mudou.</string>
     <string name="import_failed">Não deu para copiar o arquivo: %s</string>
     <string name="scan_failed">Não deu para ler os títulos: %s</string>
     <string name="needs_keys">Este jogo precisa do prod.keys. Adicione em Chaves.</string>
-    <string name="needs_driver">Adicione antes um driver Turnip (.so) em Driver de GPU.</string>
+    <string name="needs_driver">Adicione antes um driver Turnip (.zip ou .so) em Driver de GPU.</string>
     <string name="switch2">Switch 2</string>
     <string name="starting">Abrindo…</string>
     <string name="closing">Fechando…</string>

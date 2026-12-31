@@ -45,14 +45,22 @@ def newest(folder):
     return max(found, key=number)
 
 
-def build_emulator(keep):
+def build_emulator(keep, ffmpeg):
     stripped = OUT / "libviberden.so"
     if keep and stripped.is_file():
         return stripped
     host = {"nt": "windows-x86_64"}.get(os.name, "linux-x86_64")
     tools = folder_of("ANDROID_NDK_HOME") / "toolchains/llvm/prebuilt" / host / "bin"
     clang = tools / f"{TARGET}{MIN_API}-clang{'.cmd' if os.name == 'nt' else ''}"
-    environment = dict(os.environ, CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(clang))
+    environment = dict(os.environ, CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(clang),
+                       CC_aarch64_linux_android=str(clang),
+                       AR_aarch64_linux_android=str(tools / f"llvm-ar{EXE}"))
+    # The variable may name the build for this computer.
+    environment.pop("VIBERDEN_FFMPEG_DIR", None)
+    if ffmpeg:
+        environment["VIBERDEN_FFMPEG_DIR"] = str(ffmpeg.resolve())
+    else:
+        print("no --ffmpeg: the app will have no movies and no Opus sound")
     run("cargo", "build", "--release", "--target", TARGET, "-p", "viberden-cli",
         "--no-default-features", cwd=ROOT, env=environment)
     metadata = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
@@ -114,6 +122,8 @@ def build_app(emulator, driver, package):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--driver", type=Path, help="Turnip driver (.so) to put into the app")
+    parser.add_argument("--ffmpeg", type=Path,
+                        help="FFmpeg built for Android (folders include and lib), for movies and Opus")
     parser.add_argument("--keep-emulator", action="store_true",
                         help="use the emulator of the last build, when only the app changed")
     parser.add_argument("--package", default=PACKAGE,
@@ -122,8 +132,10 @@ def main():
     options = parser.parse_args()
     if options.driver and not options.driver.is_file():
         sys.exit(f"no such driver: {options.driver}")
+    if options.ffmpeg and not (options.ffmpeg / "lib" / "libavcodec.a").is_file():
+        sys.exit(f"no libavcodec.a in {options.ffmpeg / 'lib'}")
     OUT.mkdir(parents=True, exist_ok=True)
-    apk = build_app(build_emulator(options.keep_emulator), options.driver, options.package)
+    apk = build_app(build_emulator(options.keep_emulator, options.ffmpeg), options.driver, options.package)
     print(f"{apk} ({apk.stat().st_size / 1e6:.1f} MB)")
     if options.install:
         run("adb", "install", "-r", apk)

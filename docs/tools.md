@@ -360,7 +360,7 @@ libdav1d) apontado por `VIBERDEN_FFMPEG_DIR` (pastas `include/` e `lib/` com `av
 `avutil`; hoje a build 9.0.2 `Takoroka/ffmpeg-av1` `9.0.2-av1-1`). Sem a variável, `viberden.ps1` procura
 em `ffmpeg/9.0.2-av1-1-windows-amd64` ao lado do checkout e depois no cache do Vibeden. Sem nenhuma o crate compila sem backend e todo
 `Decoder::open` falha com `BackendUnavailable`. Essa build tem H.264, VP8, VP9 e AV1, mas não HEVC nem
-MPEG-4 Part 2 (`CodecUnavailable`).
+MPEG-4 Part 2 (`CodecUnavailable`). A do Android (§10.1) é outra e também não tem AV1, que só jogos de Switch 2 pedem.
 
 **Diretórios de usuário e configuração unificados (GUI ↔ CLI):** resolvidos por `viberden-session::paths::UserDataDirs`
 na ordem `VIBERDEN_USER_DIR` → `<exe_dir>/user` (modo portátil, se existir) → `%APPDATA%\VibeRden`
@@ -735,9 +735,12 @@ Turnip (`vulkan.*.so`).
 mais novo), `ANDROID_HOME` (com `platforms;android-35` e `build-tools`) e `ANDROID_NDK_HOME`:
 
 ```powershell
-python android/build.py --driver <vulkan.so> --install
+python android/build.py --driver <vulkan.so> --ffmpeg <pasta> --install
 ```
 
+- `--ffmpeg` é a pasta com `include/` e `lib/` do FFmpeg para Android, hoje `ffmpeg-android-aarch64-9.0.2-1790726865-946fcce07b` de
+  `crueter-ci/FFmpeg`. Sem ela o app não tem vídeo nem som Opus: *Link's Awakening* fica em tela preta na abertura
+  (`nvdec_errors=1` no log), e *Super Mario RPG* fecha.
 - `--keep-emulator` reaproveita a CLI da última vez, quando só o app mudou.
 - O APK serve em qualquer telefone com Android 12 e GPU Adreno que o driver aceite. No telefone, o app pede a pasta de jogos
   (o Android pede antes o acesso a todos os arquivos) e o `prod.keys`. Os jogos também podem ir por `adb push` para

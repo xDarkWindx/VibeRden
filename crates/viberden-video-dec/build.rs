@@ -48,6 +48,13 @@ fn main() {
             println!("cargo:rustc-link-lib={name}");
         }
     }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        // Builds for Android carry the decoders of the system too (libmediandk, and libandroid for
+        // the window they draw to), even when they are never used.
+        for name in ["mediandk", "android"] {
+            println!("cargo:rustc-link-lib={name}");
+        }
+    }
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // The prebuilt FFmpeg objects ask for the static CRT (libcmt) while Rust links the
         // dynamic one; bind everything to msvcrt so one CRT (one heap, one errno) is used.

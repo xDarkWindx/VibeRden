@@ -6,7 +6,7 @@ use viberden_video_dec::{Codec, Decoder, live_decoders};
 fn closing_a_decoder_releases_it() {
     assert_eq!(live_decoders(), 0);
     {
-        let Ok(_first) = Decoder::open(Codec::Av1, 1) else {
+        let Ok(_first) = Decoder::open(Codec::Vp9, 1) else {
             assert_eq!(live_decoders(), 0);
             return;
         };

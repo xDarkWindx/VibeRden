@@ -22378,19 +22378,6 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
             }
         })
     });
-    let state_session = StateSession::new(
-        Arc::clone(host),
-        Arc::clone(&booted.nvdrv_state),
-        StateInfo {
-            title: booted.kernel.program_id().get(),
-            version: format!("{:016x}", booted.code_version.unwrap_or_default()),
-            program_index,
-            build: crate::replay::build_identity().version_tag(),
-            memory_bytes: dram_bytes,
-            ..StateInfo::default()
-        },
-        tell_window,
-    );
     let core_count = booted.kernel.scheduler().core_count().max(1);
     let turing_gob_swap = platform_facts.platform == Platform::Switch2;
     let perf_timing_enabled = opts
@@ -22406,6 +22393,21 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
             let path = beside_pipelines(path, &format!("code-{game:016x}.list")).ok()?;
             Some(CodeList::open(path, version))
         });
+    let known_code = (code_list.as_ref()).map_or_else(Arc::default, CodeList::known);
+    let state_session = StateSession::new(
+        Arc::clone(host),
+        Arc::clone(&booted.nvdrv_state),
+        StateInfo {
+            title: booted.kernel.program_id().get(),
+            version: format!("{:016x}", booted.code_version.unwrap_or_default()),
+            program_index,
+            build: crate::replay::build_identity().version_tag(),
+            memory_bytes: dram_bytes,
+            ..StateInfo::default()
+        },
+        Arc::clone(&known_code),
+        tell_window,
+    );
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -22527,9 +22529,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         Instant::now(),
     );
     machine.set_diagnostics(Arc::clone(&watch.diagnostics));
-    if let Some(list) = &code_list {
-        machine.set_known_code(list.known());
-    }
+    machine.set_known_code(known_code);
     let mut periodic = opts
         .session_log
         .as_ref()

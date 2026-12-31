@@ -107,7 +107,7 @@ const OPENING: (f32, Duration) = (0.12, Duration::from_secs(1));
 const CLOSING_AND_OPENING: (f32, Duration) = (0.4, Duration::from_secs(3));
 /// Part of the bar for the file, the only one that is counted.
 const READING: f32 = 0.25;
-const USUAL_FIRST_PICTURE: Duration = Duration::from_millis(2500);
+const USUAL_FIRST_PICTURE: Duration = Duration::from_millis(3500);
 
 /// Moves towards 1 without reaching it: most of the way in the `usual` time, slower after that.
 fn towards_the_end(time: Duration, usual: Duration) -> f32 {

@@ -157,6 +157,9 @@ pub enum BlockKind {
     State,
     /// Memory of the console from the address on.
     Memory,
+    /// A piece of the list of code that was running; the address is its place in it. A file may be
+    /// without one.
+    Code,
 }
 
 impl BlockKind {
@@ -165,6 +168,7 @@ impl BlockKind {
             Self::Info => 1,
             Self::State => 2,
             Self::Memory => 3,
+            Self::Code => 4,
         }
     }
 
@@ -173,6 +177,7 @@ impl BlockKind {
             1 => Some(Self::Info),
             2 => Some(Self::State),
             3 => Some(Self::Memory),
+            4 => Some(Self::Code),
             _ => None,
         }
     }
@@ -336,6 +341,11 @@ impl<W: Write> StateFileWriter<W> {
     /// Adds what [`StateWriter::finish`] made.
     pub fn put_state(&mut self, bytes: &[u8]) -> Result<(), FileError> {
         self.put_all(BlockKind::State, bytes)
+    }
+
+    /// Adds the list of code that was running.
+    pub fn put_code(&mut self, bytes: &[u8]) -> Result<(), FileError> {
+        self.put_all(BlockKind::Code, bytes)
     }
 
     /// Ends the file.

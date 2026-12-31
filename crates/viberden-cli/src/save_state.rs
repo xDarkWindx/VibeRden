@@ -21,6 +21,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use viberden_hos::cut::{CutDesk, GuestCut, StateTarget};
+use viberden_hos::known_code::KnownCode;
 use viberden_hos::services::nvdrv::{NvDrvState, restore_gpu_channels, save_gpu_channels};
 use viberden_hos::services::program_switch::ProgramStart;
 use viberden_host_mem::probe_host_system_info;
@@ -127,6 +128,8 @@ pub(crate) struct SavedState {
     pub(crate) file_bytes: u64,
     pub(crate) memory_bytes: u64,
     pub(crate) state_bytes: usize,
+    /// Of all cores together.
+    pub(crate) code_blocks: usize,
     pub(crate) land_ms: u128,
     /// How long the game stood still.
     pub(crate) still_ms: u128,
@@ -147,10 +150,11 @@ impl std::fmt::Display for SavedState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "file_mib={} memory_mib={} state_kib={} land_ms={} still_ms={} total_ms={}",
+            "file_mib={} memory_mib={} state_kib={} code_blocks={} land_ms={} still_ms={} total_ms={}",
             self.file_bytes >> 20,
             self.memory_bytes >> 20,
             self.state_bytes >> 10,
+            self.code_blocks,
             self.land_ms,
             self.still_ms,
             self.total_ms
@@ -164,6 +168,7 @@ pub(crate) struct StateSession {
     host: Arc<CliHostMemory>,
     nvdrv: Arc<Mutex<NvDrvState>>,
     info: StateInfo,
+    code: Arc<KnownCode>,
     cuts: Arc<CutDesk>,
     /// The window, if there is one that shows how far a state is.
     tell: Option<TellWindow>,
@@ -182,12 +187,14 @@ impl StateSession {
         host: Arc<CliHostMemory>,
         nvdrv: Arc<Mutex<NvDrvState>>,
         info: StateInfo,
+        code: Arc<KnownCode>,
         tell: Option<TellWindow>,
     ) -> Self {
         Self {
             host,
             nvdrv,
             info,
+            code,
             cuts: Arc::default(),
             tell,
         }
@@ -265,6 +272,7 @@ impl StateSession {
         let state_bytes = state.len();
         let pieces = pieces(&in_use);
         teller.0.expect(pieces.len());
+        let known_code = Arc::clone(&self.code);
 
         // With little memory to spare the game stands still until the disk took most of it.
         let spare = probe_host_system_info().ram_avail_bytes / 2;
@@ -273,13 +281,16 @@ impl StateSession {
         let writer = thread::Builder::new()
             .name(String::from("viberden-state-file"))
             .spawn(move || {
-                let written = write_file(&path, &info, &state, &packed, &teller.0);
+                let written = write_file(&path, &info, &state, &packed, &teller.0, |goes_on| {
+                    known_code.runs(goes_on.checked_add(WATCHED).unwrap_or(goes_on))
+                });
                 // Whoever still packs learns from this that there is no use in it.
                 drop(packed);
-                let saved = written.map(|(file_bytes, still_ms)| SavedState {
+                let saved = written.map(|(file_bytes, code_blocks, still_ms)| SavedState {
                     file_bytes,
                     memory_bytes,
                     state_bytes,
+                    code_blocks,
                     land_ms,
                     still_ms,
                     total_ms: started.elapsed().as_millis(),
@@ -294,22 +305,27 @@ impl StateSession {
     }
 }
 
+/// How long the game is watched after it goes on: what it runs in that time is what it runs first
+/// when it goes on from the file.
+const WATCHED: Duration = Duration::from_secs(2);
+
 const ANOTHER: &str = "another save state is being made";
 
-/// Writes the file from what comes in `packed` and returns its length and how long the game stood
-/// still. The state that is there stays until the new one is complete.
+/// Writes the file from what comes in `packed` and returns its length, how many blocks of code
+/// `code_since` the game went on it brings, and how long the game stood still. The state that is there stays until the new one is complete.
 fn write_file(
     path: &Path,
     info: &StateInfo,
     state: &[u8],
     packed: &Receiver<Result<Packed, FileError>>,
     count: &BlockCount,
-) -> Result<(u64, u128), FileError> {
+    code_since: impl FnOnce(Instant) -> Vec<Vec<u64>>,
+) -> Result<(u64, usize, u128), FileError> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
     let unfinished = path.with_extension("part");
-    let write = || -> Result<(u64, u128), FileError> {
+    let write = || -> Result<(u64, usize, u128), FileError> {
         let out = BufWriter::with_capacity(BLOCK_BYTES, File::create(&unfinished)?);
         let mut file = StateFileWriter::new(out, info)?;
         file.put_state(state)?;
@@ -320,16 +336,20 @@ fn write_file(
                     file.put(&block)?;
                     count.one_more();
                 }
-                Packed::All { still_ms } => stood_still = Some(still_ms),
+                Packed::All { still_ms } => stood_still = Some((still_ms, Instant::now())),
             }
         }
-        let still_ms = stood_still.ok_or(FileError::Damaged("the memory is not complete"))?;
+        let (still_ms, goes_on) = stood_still.ok_or(FileError::Damaged("the memory is not complete"))?;
+        let mut code = StateWriter::new();
+        let runs = code_since(goes_on);
+        runs.save(&mut code)?;
+        file.put_code(&code.finish())?;
         let file = (file.finish()?.into_inner()).map_err(|err| FileError::Io(err.into()))?;
         file.sync_all()?;
         let file_bytes = file.metadata()?.len();
         drop(file);
         fs::rename(&unfinished, path)?;
-        Ok((file_bytes, still_ms))
+        Ok((file_bytes, runs.iter().map(Vec::len).sum(), still_ms))
     };
     let written = write();
     if written.is_err() {
@@ -398,11 +418,12 @@ impl SaveStates {
             lost.collect::<Vec<_>>().join(",")
         };
         Ok(Some(format!(
-            "  [SaveState] loaded: ms={} process_ms={} memory_ms={} check_ms={} not_the_same={lost} saved_at_unix={saved_at} made_by={build}",
+            "  [SaveState] loaded: ms={} process_ms={} memory_ms={} check_ms={} code_blocks={} not_the_same={lost} saved_at_unix={saved_at} made_by={build}",
             started.elapsed().as_millis(),
             loaded.process_ms,
             loaded.memory_ms,
             loaded.check_ms,
+            loaded.code_blocks,
         )))
     }
 
@@ -495,6 +516,8 @@ struct Loaded {
     process_ms: u128,
     memory_ms: u128,
     check_ms: u128,
+    /// Blocks of code that the session ran.
+    code_blocks: usize,
 }
 
 impl StateToLoad {
@@ -548,6 +571,7 @@ impl StateToLoad {
                 Ok((state, gpu, started.elapsed().as_millis()))
             })?;
             let memory_ms = started.elapsed().as_millis();
+            let code_blocks = self.begin_with_code(&session.code)?;
             restore_gpu_channels(&session.nvdrv, gpu)?;
             let mut again = StateWriter::to_compare();
             machine.save_state(&mut again)?;
@@ -558,9 +582,25 @@ impl StateToLoad {
                 process_ms,
                 memory_ms,
                 check_ms: (started.elapsed().as_millis()).saturating_sub(memory_ms),
+                code_blocks,
             })
         };
         load().map_err(|err| err.to_string())
+    }
+
+    /// Has the cores begin with the code in the file, if it has any, and returns how many blocks that
+    /// is.
+    fn begin_with_code(&self, code: &KnownCode) -> Result<usize, FileError> {
+        let bytes = (self.file).read_all(BlockKind::Code, &mut File::open(&self.path)?)?;
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let mut r = StateReader::new(&bytes)?;
+        let runs = Vec::<Vec<u64>>::load(&mut r)?;
+        r.finish()?;
+        let blocks = runs.iter().map(Vec::len).sum();
+        code.begin_with(runs);
+        Ok(blocks)
     }
 
     /// Puts the memory in its place and does `meanwhile` on this thread, which must not write there.
@@ -656,9 +696,12 @@ mod tests {
         }
         drop(tx);
         let count = BlockCount::default();
-        let (bytes, still_ms) = write_file(path, &info(), b"the state", &packed, &count)?;
-        assert_eq!(still_ms, 3);
+        let (bytes, code_blocks, still_ms) =
+            write_file(path, &info(), b"the state", &packed, &count, |_| vec![vec![1, u64::MAX]])?;
+        assert_eq!((code_blocks, still_ms), (2, 3));
         assert_eq!(count.done.into_inner(), 18);
+        let code = KnownCode::default();
+        assert_eq!(StateToLoad::open(path).unwrap().begin_with_code(&code)?, 2);
         Ok(bytes)
     }
 

@@ -1985,6 +1985,7 @@ mod tests {
         icache_clears: u32,
         next_interrupt: Option<viberden_types::ActiveInterrupts>,
         ahead: Vec<u64>,
+        is_watched: bool,
     }
 
     impl MiniA64Core {
@@ -1998,6 +1999,7 @@ mod tests {
                 icache_clears: 0,
                 next_interrupt: None,
                 ahead: Vec::new(),
+                is_watched: false,
             }
         }
 
@@ -2178,6 +2180,14 @@ mod tests {
         fn translated_blocks(&self, out: &mut Vec<u64>) {
             out.extend(self.ahead.iter().map(|block| block.wrapping_add(100)));
             out.push(1);
+        }
+
+        fn watch_runs(&mut self, on: bool) {
+            self.is_watched = on;
+        }
+
+        fn run_blocks(&self, out: &mut Vec<u64>) {
+            out.extend(self.is_watched.then_some(7));
         }
 
         fn run(&mut self, env: &mut MockRunnerEnv) -> HaltReason {
@@ -4138,6 +4148,51 @@ mod tests {
             .unwrap();
         assert!(done(), "{:?}", known.progress());
         assert_eq!(known.all(), [1, 10, 20, 30, 110, 120, 130]);
+    }
+
+    #[test]
+    fn a_core_translates_what_it_ran_before_a_save_state_first() {
+        let known = crate::known_code::KnownCode::new(vec![10, 20]);
+        let ahead = |core| crate::known_code::AheadOfGame::new(&known, core);
+        assert!(ahead(1).is_urgent(), "a scene may begin at any time");
+        known.begin_with(vec![vec![1, 2, 3], vec![4, 5, 6]]);
+        let (mut core, mut env) = (MiniA64Core::new(), MockRunnerEnv::new());
+        let mut second = ahead(1);
+        second.before_the_game(&mut core, &mut env);
+        assert_eq!(core.ahead, [4, 5, 6], "the game waits for no more than that");
+        let mut urgent = 0;
+        while !second.is_done() {
+            urgent += usize::from(second.is_urgent());
+            second.go_on(&mut core, &mut env);
+        }
+        assert_eq!(core.ahead, [4, 5, 6, 1, 2, 3, 10, 20]);
+        assert_eq!(urgent, 2, "what other scenes ran can wait");
+        assert!(ahead(7).is_urgent(), "a core that the other session did not have");
+    }
+
+    #[test]
+    fn cores_tell_what_they_run_after_they_stood_still() {
+        let (m, main_h, _) = two_thread_machine(&[OP_B_SELF], &[OP_B_SELF], 0, 1_000);
+        let mut machine = on_parallel_cores(m, main_h);
+        let (known, desk) = (Arc::default(), Arc::<crate::CutDesk>::default());
+        machine.set_known_code(Arc::clone(&known));
+        machine.set_cuts(Arc::clone(&desk));
+        assert_eq!(known.runs(std::time::Instant::now()), Vec::<Vec<u64>>::new());
+        let (cut, is_cut) = std::sync::mpsc::channel();
+        assert!(desk.ask(Box::new(move |all| cut.send(all.is_ok()).unwrap())).is_ok());
+        let start = std::time::Instant::now();
+        let mut runs = Vec::new();
+        let ends = |_| {
+            if is_cut.try_recv() == Ok(true) {
+                runs = known.runs(std::time::Instant::now());
+            }
+            !runs.is_empty() || start.elapsed().as_secs() >= 10
+        };
+        machine
+            .run_until_stop_with_observer(None, ends, || Ok(()))
+            .unwrap();
+        assert_eq!(runs, vec![vec![7]; 4]);
+        assert_eq!(known.runs(start), Vec::<Vec<u64>>::new(), "they stopped");
     }
 
     #[test]

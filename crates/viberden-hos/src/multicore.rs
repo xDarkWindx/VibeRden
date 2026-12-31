@@ -1119,6 +1119,26 @@ where
         Ok(())
     }
 
+    /// Has all cores translate what the loaded state was running. The clock of the guest does not count
+    /// the time.
+    fn translate_first(&mut self) {
+        let tick = self.clock.now_ticks();
+        thread::scope(|scope| {
+            for (core_id, (core, env)) in (0..).zip(&mut self.cores) {
+                let mut ahead = AheadOfGame::new(&self.known_code, usize::from(core_id));
+                let translate = move || {
+                    env.on_worker_thread_start(core_id);
+                    ahead.before_the_game(core, env);
+                };
+                // A core without this thread translates later, in the game.
+                let _ = thread::Builder::new()
+                    .name(format!("viberden-cpu-{core_id}"))
+                    .spawn_scoped(scope, translate);
+            }
+        });
+        self.clock.restart_at(tick);
+    }
+
     /// Runs all guest cores in parallel until a terminal [`StopReason`] occurs or `on_observer`
     /// returns `true`.
     #[expect(
@@ -1136,6 +1156,9 @@ where
         D: FnMut() -> Result<(), String>,
     {
         self.shared.max_steps = max_steps;
+        if self.known_code.has_first() {
+            self.translate_first();
+        }
         let interrupts: Arc<Vec<CpuInterruptHandle>> = Arc::new(
             self.cores
                 .iter()
@@ -1178,6 +1201,7 @@ where
                 let interrupts_ref = Arc::clone(&interrupts);
                 let builder = thread::Builder::new().name(format!("viberden-cpu-{core_id}"));
                 let spawn_res = builder.spawn_scoped(scope, move || {
+                    let mut ahead = AheadOfGame::new(known_code_ref, core_idx);
                     run_core_worker(
                         core_id,
                         &mut core,
@@ -1189,9 +1213,9 @@ where
                         &clock_ref,
                         &interrupts_ref,
                         track_guest_thread_cpu,
-                        AheadOfGame::new(known_code_ref),
+                        &mut ahead,
                     );
-                    known_code_ref.keep(&core);
+                    ahead.end(&mut core);
                     let mut core_blocks = Vec::new();
                     if capture_jit_block_map {
                         core.dump_jit_block_map(&mut core_blocks);
@@ -1402,7 +1426,7 @@ fn run_core_worker<C, E, P, I, H>(
     clock: &SharedGuestClock,
     interrupts: &[CpuInterruptHandle],
     track_guest_thread_cpu: bool,
-    mut ahead: AheadOfGame<'_>,
+    ahead: &mut AheadOfGame<'_>,
 ) where
     C: CpuCore<E>,
     E: MultiCoreCpuEnv,
@@ -1411,7 +1435,7 @@ fn run_core_worker<C, E, P, I, H>(
     H: GuestMemoryAccess,
 {
     env.on_worker_thread_start(core_id);
-    if ahead.is_done() {
+    if !ahead.is_urgent() {
         env.on_translated_ahead();
     }
     let core_idx = usize::from(core_id);
@@ -1423,6 +1447,8 @@ fn run_core_worker<C, E, P, I, H>(
     let mut held = None;
     // Deferred `core.set_context` applied right after dropping `st` before `core.run`.
     let mut pending_set_ctx: Option<CpuContext> = None;
+    // Nobody wanted this core for a whole wait.
+    let mut is_idle = false;
 
     loop {
         let (
@@ -1454,6 +1480,8 @@ fn run_core_worker<C, E, P, I, H>(
                     wakes.wake(&mut st);
                     return;
                 }
+
+                ahead.hand_in_if_asked(core);
 
                 // Drain any pending cross-core icache invalidations targeted at this core.
                 let pending_ic = st.in_guest.take_changes(core_idx);
@@ -1517,6 +1545,9 @@ fn run_core_worker<C, E, P, I, H>(
                 if st.park {
                     st.set_parked(core_idx, true);
                     timer_cv.notify_all();
+                    drop(st);
+                    ahead.watch(core);
+                    st = lock_shared_measured(shared, &lock_metrics.other);
                     while st.park && st.stop_reason.is_none() && st.fatal_error.is_none() {
                         st = wakes.wait(st, core_idx, CoreWait::OtherCore, PARKED_CHECK);
                     }
@@ -1537,12 +1568,14 @@ fn run_core_worker<C, E, P, I, H>(
                             return;
                         }
                     }
-                    if !ahead.is_done() {
+                    if ahead.is_urgent() || (is_idle && !ahead.is_done()) {
                         drop(st);
+                        let was_urgent = ahead.is_urgent();
                         ahead.go_on(core, &mut env);
-                        if ahead.is_done() {
+                        if was_urgent && !ahead.is_urgent() {
                             env.on_translated_ahead();
                         }
+                        is_idle = false;
                         st = lock_shared_measured(shared, &lock_metrics.other);
                         continue;
                     }
@@ -1551,7 +1584,9 @@ fn run_core_worker<C, E, P, I, H>(
                     } else {
                         Duration::from_millis(2)
                     };
+                    let since = Instant::now();
                     st = wakes.wait(st, core_idx, CoreWait::Thread, wait_dur);
+                    is_idle = since.elapsed() >= wait_dur;
                     continue;
                 };
 

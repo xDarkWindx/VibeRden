@@ -661,6 +661,7 @@ impl ImageStage {
                         cached_undo_journal: None,
                         cached_images_op_progress: None,
                         early_land_scratch: super::worker::EarlyLandScratch::default(),
+                        hoist_scratch: super::worker::HoistDrawSsboScratch::default(),
                         swapchain_stats: worker_swapchain_stats,
                         queued_frames: worker_queued_frames,
                         waiting_captures: VecDeque::new(),

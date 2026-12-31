@@ -2254,7 +2254,9 @@ impl Maxwell3dVkSession {
                         };
                         let span = self.begin_operation_profile(cb)?;
                         self.gpu_profiler.pass_span = span.map(|(_, span)| (span, 1, area.extent));
-                        if let Some(ctx) = self.context.as_ref() {
+                        if self.crash_trail.is_enabled()
+                            && let Some(ctx) = self.context.as_ref()
+                        {
                             let submit = self.perf.vk_submits.load(Ordering::Relaxed);
                             let size = [area.extent.width, area.extent.height];
                             self.pass_step = self.crash_trail.begin(
@@ -2485,7 +2487,9 @@ impl Maxwell3dVkSession {
                     } else {
                         false
                     };
-                    let step = if let Some(ctx) = self.context.as_ref() {
+                    let step = if self.crash_trail.is_enabled()
+                        && let Some(ctx) = self.context.as_ref()
+                    {
                         let submit = self.perf.vk_submits.load(Ordering::Relaxed);
                         let is_predicated = pred_active || mesh_draw_if.is_some();
                         let step = step_of_draw(p, req.kind, is_predicated);
@@ -2509,7 +2513,9 @@ impl Maxwell3dVkSession {
                             Some(&self.list_slots),
                         )
                     };
-                    if let Some(ctx) = self.context.as_ref() {
+                    if step.is_some()
+                        && let Some(ctx) = self.context.as_ref()
+                    {
                         self.crash_trail.end(ctx, cb, step);
                     }
                     if pred_active && let Some(ref cond) = cond_dev {

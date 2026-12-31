@@ -147,9 +147,11 @@ impl Maxwell3dVkSession {
             self.zpass.end_query(dev, cb);
             // SAFETY: `cb` is recording with an open dynamic rendering pass started by `cmd_begin_rendering`.
             unsafe { dev.cmd_end_rendering(cb) };
-            let step = self.pass_step.take();
-            if let Some(ctx) = self.context.as_ref() {
-                self.crash_trail.end(ctx, cb, step);
+            if self.crash_trail.is_enabled() {
+                let step = self.pass_step.take();
+                if let Some(ctx) = self.context.as_ref() {
+                    self.crash_trail.end(ctx, cb, step);
+                }
             }
             if let Some((span, draws, size)) = self.gpu_profiler.pass_span.take() {
                 self.gpu_profiler.end(dev, cb, span);
@@ -670,6 +672,11 @@ impl Maxwell3dVkSession {
     /// Returns `true` when the open command buffer is currently inside an active Vulkan render pass.
     pub(crate) const fn has_active_render_pass(&self) -> bool {
         self.active_render_pass.is_some()
+    }
+
+    /// Returns `true` when any direct-indexed indirect list slot references a live resident buffer.
+    pub(crate) fn has_direct_list_slots(&self) -> bool {
+        self.list_slots.has_direct_indexed()
     }
 
     /// Returns `true` when at least one dirty history-predicted SSBO has not yet had its current

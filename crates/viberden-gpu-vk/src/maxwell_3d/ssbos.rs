@@ -378,6 +378,10 @@ pub(super) enum ResolvedResidentSsbo {
 pub(crate) struct ResidentSsboBuffers {
     /// Copies of the upload being recorded, kept only to reuse the allocation.
     copy_scratch: Vec<SsboPatchCopy>,
+    /// Reusable scratch buffer list for `record_ssbo_patch_copies` barriers.
+    patched_bufs_scratch: Vec<vk::Buffer>,
+    /// Reusable scratch region list for coalesced `vkCmdCopyBuffer` calls.
+    copy_regions_scratch: Vec<vk::BufferCopy>,
     /// Flat `(stage, descriptor_binding, content_id, offset, len)` list for resident SSBOs whose
     /// backing bytes already live in `self.buffers` (avoids per-draw `FxHashMap` hashing/probing).
     pub(super) draw_resident_bindings: Vec<(u8, u32, u64, u64, usize)>,
@@ -1591,7 +1595,14 @@ impl Maxwell3dVkSession {
                 super::resident_draw::record_rp_end_cause(4);
             }
             self.end_active_render_pass(&dev, cb);
-            Self::record_ssbo_patch_copies(&dev, cb, &copies, buffer_writers(&self.device_limits));
+            Self::record_ssbo_patch_copies(
+                &dev,
+                cb,
+                &copies,
+                buffer_writers(&self.device_limits),
+                &mut self.resident_ssbos.patched_bufs_scratch,
+                &mut self.resident_ssbos.copy_regions_scratch,
+            );
         }
         if !staged_overlay_acks.is_empty() {
             for &(_, patch_seq) in &staged_overlay_acks {
@@ -1614,8 +1625,10 @@ impl Maxwell3dVkSession {
         cb: vk::CommandBuffer,
         copies: &[SsboPatchCopy],
         (writers, write_access): (Stg, Acc),
+        patched_bufs: &mut Vec<vk::Buffer>,
+        copy_regions: &mut Vec<vk::BufferCopy>,
     ) {
-        let mut patched_bufs: Vec<vk::Buffer> = Vec::with_capacity(copies.len());
+        patched_bufs.clear();
         for c in copies {
             if !patched_bufs.contains(&c.dst_buf) {
                 patched_bufs.push(c.dst_buf);
@@ -1635,37 +1648,69 @@ impl Maxwell3dVkSession {
             .bitor(Acc::TRANSFER_READ)
             .bitor(Acc::TRANSFER_WRITE);
         let barrier = |src_stage, src_access, dst_stage, dst_access| {
-            let bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
-                .iter()
-                .map(|&buf| {
-                    vk::BufferMemoryBarrier::default()
-                        .src_access_mask(src_access)
-                        .dst_access_mask(dst_access)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .buffer(buf)
-                        .offset(0)
-                        .size(vk::WHOLE_SIZE)
-                })
-                .collect();
-            // SAFETY: `cb` is recording outside any render pass and every buffer is live.
-            unsafe {
-                dev.cmd_pipeline_barrier(
-                    cb,
-                    src_stage,
-                    dst_stage,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &bars,
-                    &[],
-                );
+            let make_bar = |buf: vk::Buffer| {
+                vk::BufferMemoryBarrier::default()
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(buf)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)
+            };
+            if patched_bufs.len() <= 16 {
+                let mut stack_bars = [vk::BufferMemoryBarrier::default(); 16];
+                for (dst, &buf) in stack_bars.iter_mut().zip(patched_bufs.iter()) {
+                    *dst = make_bar(buf);
+                }
+                let bars = stack_bars.get(..patched_bufs.len()).unwrap_or(&[]);
+                // SAFETY: `cb` is recording outside any render pass and every buffer is live.
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        cb,
+                        src_stage,
+                        dst_stage,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        bars,
+                        &[],
+                    );
+                }
+            } else {
+                let bars: Vec<vk::BufferMemoryBarrier<'_>> =
+                    patched_bufs.iter().map(|&buf| make_bar(buf)).collect();
+                // SAFETY: `cb` is recording outside any render pass and every buffer is live.
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        cb,
+                        src_stage,
+                        dst_stage,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &bars,
+                        &[],
+                    );
+                }
             }
         };
         barrier(user_stages, user_access, Stg::TRANSFER, Acc::TRANSFER_WRITE);
+        copy_regions.clear();
+        let mut cur_pair: Option<(vk::Buffer, vk::Buffer)> = None;
+        let flush_regions = |pair: &mut Option<(vk::Buffer, vk::Buffer)>,
+                             regions: &mut Vec<vk::BufferCopy>| {
+            if let Some((src_buf, dst_buf)) = pair.take()
+                && !regions.is_empty()
+            {
+                // SAFETY: `src_buf` and `dst_buf` are live and all queued regions are bounds-checked.
+                unsafe { dev.cmd_copy_buffer(cb, src_buf, dst_buf, regions) };
+                regions.clear();
+            }
+        };
         let mut first_unordered = 0;
         for (i, c) in copies.iter().enumerate() {
             // One list may carry several writes of the guest to the same bytes; the last one wins.
             if overwrites_unordered_copy(copies, first_unordered, i) {
+                flush_regions(&mut cur_pair, copy_regions);
                 barrier(
                     Stg::TRANSFER,
                     Acc::TRANSFER_WRITE,
@@ -1674,14 +1719,18 @@ impl Maxwell3dVkSession {
                 );
                 first_unordered = i;
             }
-            let region = [vk::BufferCopy {
+            let pair = (c.src_buf, c.dst_buf);
+            if cur_pair != Some(pair) {
+                flush_regions(&mut cur_pair, copy_regions);
+                cur_pair = Some(pair);
+            }
+            copy_regions.push(vk::BufferCopy {
                 src_offset: c.src_off,
                 dst_offset: c.dst_off,
                 size: c.size,
-            }];
-            // SAFETY: `src_buf` and `dst_buf` are live and ranges are bounds-checked.
-            unsafe { dev.cmd_copy_buffer(cb, c.src_buf, c.dst_buf, &region) };
+            });
         }
+        flush_regions(&mut cur_pair, copy_regions);
         barrier(Stg::TRANSFER, Acc::TRANSFER_WRITE, user_stages, user_access);
     }
 

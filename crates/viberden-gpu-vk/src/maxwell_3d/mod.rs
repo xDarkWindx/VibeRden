@@ -873,6 +873,7 @@ impl Maxwell3dVkSession {
         } else {
             None
         };
+        let crash_trail = CrashTrail::new(&context);
         Ok(Self {
             context: Some(context),
             swapchain: None,
@@ -982,7 +983,7 @@ impl Maxwell3dVkSession {
             cached_surface_snapshots: None,
             pending_coherence_commits: Vec::new(),
             gpu_profiler: GpuProfiler::new(config.gpu_profile.clone()),
-            crash_trail: CrashTrail::default(),
+            crash_trail,
             pass_step: None,
             gpu_prof_pass_begins: 0,
             gpu_prof_pass_reuses: 0,

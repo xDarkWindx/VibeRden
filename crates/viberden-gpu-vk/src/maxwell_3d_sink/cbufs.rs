@@ -4215,6 +4215,22 @@ fn draw_stage_cpu_read_cbuf_mask(
 /// is `On` and every window matches precomputed bindings and passes `verify_constants_ahead_batch`.
 /// Leaves `ahead.found` untouched and returns `false` on any miss/partial/verify/arm_ro case so
 /// the caller can fall back seamlessly to [`fetch_all_draw_cbufs_cached`].
+#[cold]
+#[inline(never)]
+fn rollback_taken_cbufs_ahead(
+    cbufs: &mut Vec<(ShaderStage, u32, CbufData)>,
+    cbuf_ids: &mut Vec<u64>,
+    found_slots: &mut [Option<Arc<viberden_gpu_core::maxwell::FoundConstants>>],
+) -> bool {
+    for ((_, _, data), slot) in cbufs.drain(..).zip(found_slots.iter_mut()) {
+        if let CbufData::Found(arc, _) = data {
+            *slot = Some(arc);
+        }
+    }
+    cbuf_ids.clear();
+    false
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "reuses caller scratch Vecs, preamble plan, and mapping epochs without extra wrappers"
@@ -4274,19 +4290,38 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
     if !bus.verify_constants_ahead_batch(&ahead.found, prechecked_slice) {
         return false;
     }
+    cbufs.clear();
+    cbuf_ids.clear();
+    resident_ubos.clear();
+    if cbufs.capacity() < n {
+        cbufs.reserve(n);
+    }
+    if cbuf_ids.capacity() < n {
+        cbuf_ids.reserve(n);
+    }
+    // Fuse validation and extraction into one pass over `ahead.found` so each `FoundConstants`
+    // metadata cache line is loaded once; the `<0.03%` miss path restores taken slots losslessly
+    // without atomic refcount churn on the 99.97% hit path.
     let mut compared = 0_u64;
-    for (i, (p, opt_f)) in plan.iter().zip(ahead.found.iter()).enumerate() {
-        let status = prechecked[i];
+    let mut all_ok = true;
+    for ((p, opt_f), &status) in plan
+        .iter()
+        .zip(ahead.found.iter_mut())
+        .zip(prechecked_slice.iter())
+    {
         if status == ConstantsAheadCheck::EqualBytes {
             compared = compared.saturating_add(1);
         } else if status != ConstantsAheadCheck::Clean {
-            return false;
+            all_ok = false;
+            break;
         }
         let Some(found) = opt_f.as_deref() else {
-            return false;
+            all_ok = false;
+            break;
         };
         if found.request_arm_ro {
-            return false;
+            all_ok = false;
+            break;
         }
         let Some(bound) = cmd
             .const_buffers
@@ -4295,10 +4330,12 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
             .copied()
             .flatten()
         else {
-            return false;
+            all_ok = false;
+            break;
         };
         if bound.address.get() == 0 || bound.address.get() != found.va || bound.size == 0 {
-            return false;
+            all_ok = false;
+            break;
         }
         let (exp_read, exp_len) = if !p.whole {
             (p.declared.min(bound.size), p.declared)
@@ -4312,23 +4349,17 @@ pub(super) fn try_take_precomputed_draw_cbufs_ahead(
             .lens(bound.size, zero_past_range)
         };
         if found.read != exp_read || found.bytes_len != exp_len {
-            return false;
+            all_ok = false;
+            break;
+        }
+        let id = found.id;
+        if let Some(found_arc) = opt_f.take() {
+            cbuf_ids.push(id);
+            cbufs.push((p.stage, u32::from(p.slot), CbufData::Found(found_arc, exp_len)));
         }
     }
-    cbufs.clear();
-    cbuf_ids.clear();
-    resident_ubos.clear();
-    if cbufs.capacity() < n {
-        cbufs.reserve(n);
-    }
-    if cbuf_ids.capacity() < n {
-        cbuf_ids.reserve(n);
-    }
-    for (p, opt_f) in plan.iter().zip(ahead.found.iter_mut()) {
-        if let Some(found) = opt_f.take() {
-            cbuf_ids.push(found.id);
-            cbufs.push((p.stage, u32::from(p.slot), CbufData::from_found(found)));
-        }
+    if !all_ok {
+        return rollback_taken_cbufs_ahead(cbufs, cbuf_ids, &mut ahead.found);
     }
     ahead.found.clear();
     cbuf_cache

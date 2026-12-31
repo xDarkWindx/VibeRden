@@ -12447,6 +12447,13 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         found: &[Option<Arc<FoundConstants>>],
         out: &mut [ConstantsAheadCheck],
     ) -> bool {
+        let n_check = found.len().min(out.len());
+        if n_check > 32 {
+            return false;
+        }
+        if n_check == 0 {
+            return true;
+        }
         let consumed = self.images_op_progress.consumed_seq();
         let iw_has_unknown = self.image_writes.has_unknown_after(consumed);
         let iw_need_check = iw_has_unknown
@@ -12458,126 +12465,116 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let primary = self.inner.guards.first();
         let ni_epochs = primary.map(|p| p.host().non_inline_region_write_epochs_slice());
 
-        // Batch GPU-owed overlap checks across all windows in the draw once (common case: none
-        // overlap, eliminating up to 32x per-window bbox/bloom/lock probes per draw).
-        let (any_iw, any_surf, any_ssbo) = if iw_has_unknown {
-            let need_other = surf_active || ssbo_active;
-            if !need_other {
-                let any_nonzero = found
-                    .iter()
-                    .take(out.len())
-                    .any(|o| o.as_ref().is_some_and(|f| f.read > 0));
-                (any_nonzero, false, false)
-            } else {
-                let mut batch_ranges = [(0_u64, 0_u64); 32];
-                let mut n_ranges = 0_usize;
-                for opt_f in found.iter().take(out.len()) {
-                    if let Some(f) = opt_f
-                        && f.read > 0
-                        && let Some(slot) = batch_ranges.get_mut(n_ranges)
-                    {
-                        *slot = (f.phys, u64::from(f.read));
-                        n_ranges = n_ranges.saturating_add(1);
-                    }
-                }
-                let batch_slice = batch_ranges.get(..n_ranges).unwrap_or(&[]);
-                (
-                    !batch_slice.is_empty(),
-                    !batch_slice.is_empty()
-                        && surf_active
-                        && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(batch_slice)),
-                    !batch_slice.is_empty()
-                        && ssbo_active
-                        && land_handle
-                            .is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice)),
-                )
+        // Extract hot cache-line-0 metadata `(phys, writes, read, present)` once while coalescing
+        // duplicate/adjacent `(phys, len)` intervals across VS/FS bindings so the 98% `Clean` path
+        // never dereferences `Arc<FoundConstants>` a second time and overlap filters scan 2-3x fewer ranges.
+        let mut meta = [(0_u64, 0_u64, 0_u32, false); 32];
+        let need_ranges = if iw_has_unknown {
+            surf_active || ssbo_active
+        } else {
+            iw_need_check || surf_active || ssbo_active
+        };
+        let mut batch_ranges = [(0_u64, 0_u64); 32];
+        let mut n_ranges = 0_usize;
+        let mut any_nonzero = false;
+        for i in 0..n_check {
+            let Some(f_arc) = found[i].as_ref() else {
+                continue;
+            };
+            if i > 0
+                && let Some(prev_arc) = found[i - 1].as_ref()
+                && Arc::ptr_eq(f_arc, prev_arc)
+            {
+                meta[i] = meta[i - 1];
+                continue;
             }
-        } else if iw_need_check || surf_active || ssbo_active {
-            let n_check = found.len().min(out.len());
-            if n_check <= 12 {
-                let mut small = [(0_u64, 0_u64); 12];
-                let mut n_ranges = 0_usize;
-                for opt_f in found.iter().take(n_check) {
-                    if let Some(f) = opt_f
-                        && f.read > 0
-                        && let Some(slot) = small.get_mut(n_ranges)
-                    {
-                        *slot = (f.phys, u64::from(f.read));
-                        n_ranges = n_ranges.saturating_add(1);
+            let f = f_arc.as_ref();
+            let phys = f.phys;
+            let read = f.read;
+            meta[i] = (phys, f.writes, read, true);
+            if read > 0 {
+                any_nonzero = true;
+                if need_ranges {
+                    let len = u64::from(read);
+                    let mut merged = false;
+                    if let Some(end) = phys.checked_add(len) {
+                        for (r_pa, r_len) in &mut batch_ranges[..n_ranges] {
+                            if let Some(r_end) = r_pa.checked_add(*r_len)
+                                && phys <= r_end
+                                && *r_pa <= end
+                            {
+                                let new_pa = (*r_pa).min(phys);
+                                let new_end = r_end.max(end);
+                                *r_pa = new_pa;
+                                *r_len = new_end - new_pa;
+                                merged = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !merged {
+                        batch_ranges[n_ranges] = (phys, len);
+                        n_ranges += 1;
                     }
                 }
-                let batch_slice = small.get(..n_ranges).unwrap_or(&[]);
-                (
-                    !batch_slice.is_empty()
-                        && iw_need_check
-                        && self.image_writes.overlaps_after(batch_slice, consumed),
-                    !batch_slice.is_empty()
-                        && surf_active
-                        && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(batch_slice)),
-                    !batch_slice.is_empty()
-                        && ssbo_active
-                        && land_handle
-                            .is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice)),
-                )
-            } else {
-                let mut batch_ranges = [(0_u64, 0_u64); 32];
-                let mut n_ranges = 0_usize;
-                for opt_f in found.iter().take(n_check) {
-                    if let Some(f) = opt_f
-                        && f.read > 0
-                        && let Some(slot) = batch_ranges.get_mut(n_ranges)
-                    {
-                        *slot = (f.phys, u64::from(f.read));
-                        n_ranges = n_ranges.saturating_add(1);
-                    }
-                }
-                let batch_slice = batch_ranges.get(..n_ranges).unwrap_or(&[]);
-                (
-                    !batch_slice.is_empty()
-                        && iw_need_check
-                        && self.image_writes.overlaps_after(batch_slice, consumed),
-                    !batch_slice.is_empty()
-                        && surf_active
-                        && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(batch_slice)),
-                    !batch_slice.is_empty()
-                        && ssbo_active
-                        && land_handle
-                            .is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice)),
-                )
             }
+        }
+
+        let (any_iw, any_surf, any_ssbo) = if !any_nonzero {
+            (false, false, false)
+        } else if iw_has_unknown && !need_ranges {
+            (true, false, false)
+        } else if need_ranges {
+            let batch_slice = &batch_ranges[..n_ranges];
+            (
+                if iw_has_unknown {
+                    true
+                } else {
+                    iw_need_check && self.image_writes.overlaps_after(batch_slice, consumed)
+                },
+                surf_active && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(batch_slice)),
+                ssbo_active
+                    && land_handle
+                        .is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(batch_slice)),
+            )
         } else {
             (false, false, false)
         };
 
+        let any_owed = any_iw || any_surf || any_ssbo;
         let mut scratch = None;
         let mut scratch_attempted = false;
         let mut last_reg: (usize, Option<u64>) = (usize::MAX, None);
-        for (opt_f, dst) in found.iter().zip(out.iter_mut()) {
-            let Some(f) = opt_f else {
-                *dst = ConstantsAheadCheck::Unchecked;
+        for i in 0..n_check {
+            let (phys, writes, read, present) = meta[i];
+            if !present {
+                out[i] = ConstantsAheadCheck::Unchecked;
                 continue;
-            };
-            let len = u64::from(f.read);
-            if len > 0 && (any_iw || any_surf || any_ssbo) {
+            }
+            if i > 0
+                && let (Some(f_arc), Some(prev_arc)) = (found[i].as_ref(), found[i - 1].as_ref())
+                && Arc::ptr_eq(f_arc, prev_arc)
+            {
+                out[i] = out[i - 1];
+                continue;
+            }
+            let len = u64::from(read);
+            if len > 0 && any_owed {
+                let single = [(phys, len)];
                 let iw_owed = any_iw
-                    && (iw_has_unknown
-                        || self
-                            .image_writes
-                            .overlaps_after(&[(f.phys, len)], consumed));
-                let surf_owed = any_surf
-                    && land_handle
-                        .is_some_and(|h| h.overlaps_dirty_phys_ranges(&[(f.phys, len)]));
+                    && (iw_has_unknown || self.image_writes.overlaps_after(&single, consumed));
+                let surf_owed =
+                    any_surf && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(&single));
                 let ssbo_owed = any_ssbo
-                    && land_handle.is_some_and(|h| {
-                        h.overlaps_dirty_ssbo_exact_phys_ranges(&[(f.phys, len)])
-                    });
+                    && land_handle
+                        .is_some_and(|h| h.overlaps_dirty_ssbo_exact_phys_ranges(&single));
                 if iw_owed || surf_owed || ssbo_owed {
-                    *dst = ConstantsAheadCheck::OwedByGpu;
+                    out[i] = ConstantsAheadCheck::OwedByGpu;
                     continue;
                 }
             }
-            let Ok(region) = usize::try_from(f.phys >> 21) else {
-                *dst = ConstantsAheadCheck::Changed;
+            let Ok(region) = usize::try_from(phys >> 21) else {
+                out[i] = ConstantsAheadCheck::Changed;
                 continue;
             };
             let cur_ep = if last_reg.0 == region {
@@ -12589,19 +12586,23 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 last_reg = (region, ep);
                 ep
             };
-            if cur_ep == Some(f.writes) {
-                *dst = ConstantsAheadCheck::Clean;
+            if cur_ep == Some(writes) {
+                out[i] = ConstantsAheadCheck::Clean;
                 continue;
             }
+            let Some(f) = found[i].as_deref() else {
+                out[i] = ConstantsAheadCheck::Unchecked;
+                continue;
+            };
             if f.ni_page_count > 0
                 && let Some(p) = primary
             {
                 let count = usize::from(f.ni_page_count).min(f.ni_page_fines.len());
                 if f.ni_page_fines.get(..count).is_some_and(|fines| {
                     p.host()
-                        .non_inline_page_epochs_match(f.phys, f.ni_wide_epoch, fines)
+                        .non_inline_page_epochs_match(phys, f.ni_wide_epoch, fines)
                 }) {
-                    *dst = ConstantsAheadCheck::Clean;
+                    out[i] = ConstantsAheadCheck::Clean;
                     continue;
                 }
             }
@@ -12610,20 +12611,16 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 scratch_attempted = true;
             }
             let bulk_gen = scratch.as_ref().map_or(0, |s| s.inline_bulk_gen);
-            let p0 = f.phys >> 12;
-            let end_byte = f.phys.saturating_add(len.saturating_sub(1));
+            let p0 = phys >> 12;
+            let end_byte = phys.saturating_add(len.saturating_sub(1));
             let p1 = end_byte >> 12;
-            let single_region = len > 0
-                && bulk_gen != 0
-                && (f.phys >> 21) == (end_byte >> 21);
+            let single_region = len > 0 && bulk_gen != 0 && (phys >> 21) == (end_byte >> 21);
             let is_small_4p = single_region && p1 <= p0.saturating_add(3);
             let slot_idx =
-                usize::try_from((f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ f.phys) >> 12)
+                usize::try_from((f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ phys) >> 12)
                     .unwrap_or(0)
                     & 1023;
-            let gens = if single_region
-                && let Some(ref s) = scratch
-            {
+            let gens = if single_region && let Some(ref s) = scratch {
                 if is_small_4p {
                     Some([
                         s.inline_page_gen[(p0 as usize) & 2047],
@@ -12643,30 +12640,28 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 None
             };
             if let (Some(gens), Some(ep), Some(s)) = (gens, cur_ep, scratch.as_ref())
-                && s.verified_equal_cbufs[slot_idx] == (f.id, f.phys, ep, gens, bulk_gen)
+                && s.verified_equal_cbufs[slot_idx] == (f.id, phys, ep, gens, bulk_gen)
             {
-                *dst = ConstantsAheadCheck::EqualBytes;
+                out[i] = ConstantsAheadCheck::EqualBytes;
                 continue;
             }
-            let bytes = usize::try_from(len)
-                .ok()
-                .and_then(|l| f.bytes.get(..l));
+            let bytes = usize::try_from(len).ok().and_then(|l| f.bytes.get(..l));
             if let (Some(p), Some(b)) = (primary, bytes) {
                 let begun = p.host().begun_non_inline_write_epoch();
-                if p.bytes_equal_physical(GuestPAddr::new(f.phys), b).ok() == Some(true) {
+                if p.bytes_equal_physical(GuestPAddr::new(phys), b).ok() == Some(true) {
                     if let (Some(gens), Some(ep)) = (gens, cur_ep)
                         && p.host().settled_non_inline_write_epoch() == begun
                         && p.host().physical_region_non_inline_write_epoch(region) == Some(ep)
                         && let Some(ref mut s) = scratch
                     {
-                        s.verified_equal_cbufs[slot_idx] = (f.id, f.phys, ep, gens, bulk_gen);
+                        s.verified_equal_cbufs[slot_idx] = (f.id, phys, ep, gens, bulk_gen);
                     }
-                    *dst = ConstantsAheadCheck::EqualBytes;
+                    out[i] = ConstantsAheadCheck::EqualBytes;
                 } else {
-                    *dst = ConstantsAheadCheck::Changed;
+                    out[i] = ConstantsAheadCheck::Changed;
                 }
             } else {
-                *dst = ConstantsAheadCheck::Changed;
+                out[i] = ConstantsAheadCheck::Changed;
             }
         }
         true

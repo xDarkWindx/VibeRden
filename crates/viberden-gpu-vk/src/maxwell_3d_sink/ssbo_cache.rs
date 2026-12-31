@@ -4668,6 +4668,43 @@ impl SsboContentCache {
         Some((cid, rel_off))
     }
 
+    /// Like [`Self::try_bind_dirty_ssbo_as_vb`] for an unbounded indirect IB/VB whose guest limit
+    /// extends past `GEOM_CACHE_MAX_SINGLE_BYTES`: binds the entire remaining span of the sole
+    /// overlapping dirty SSBO entry from `gpu_va` onward, returning `(content_id, rel_off, avail)`.
+    pub(crate) fn try_bind_dirty_ssbo_as_vb_unbounded(
+        &mut self,
+        gpu_va: u64,
+        min_len: u64,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<(u64, u64, u64)> {
+        if gpu_va == 0 || min_len == 0 {
+            return None;
+        }
+        let (entry_base, content_id, _) = self
+            .dirty_ssbos
+            .sole_overlapping_record(gpu_va, min_len)?;
+        let rel_off = gpu_va.checked_sub(entry_base)?;
+        let avail = {
+            let entry = self.entries.get(&entry_base)?;
+            if entry.content_id != content_id {
+                return None;
+            }
+            if entry.sparse_parts.is_empty() {
+                u64::try_from(entry.byte_len)
+                    .ok()?
+                    .checked_sub(rel_off)?
+            } else {
+                u64::try_from(entry.sparse_part_avail(entry_base, gpu_va, min_len, 1)?).ok()?
+            }
+        };
+        if avail < min_len {
+            return None;
+        }
+        let (cid, off) = self.try_bind_dirty_ssbo_as_vb(gpu_va, avail, dirty_surfaces, bus)?;
+        Some((cid, off, avail))
+    }
+
     /// Mirrors any bus-landed dirty SSBOs by clearing `gpu_dirty` so the next lookup refreshes
     /// any modified pages (both landed GPU writes and any subsequent bus/DMA writes) from guest RAM.
     ///

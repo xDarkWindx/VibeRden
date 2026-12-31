@@ -160,7 +160,7 @@ pub(super) struct ResidentDrawScratch {
     resident_storage_views: Vec<(ShaderStage, u32, vk::ImageView)>,
     vbs: Vec<(u32, vk::Buffer, u64, u64)>,
     tex_uploads: Vec<FusedTexUpload>,
-    ubo_gpu_copies: Vec<(vk::Buffer, u64, vk::Buffer, u64)>,
+    ubo_gpu_copies: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)>,
     /// The buffers of guest memory that the draw reads.
     read_buffers: Vec<u64>,
     /// Reusable batch arrays for `vkCmdBindVertexBuffers2` coalescing (avoids 384-byte stack
@@ -1120,6 +1120,14 @@ impl Maxwell3dVkSession {
         scratch.ubo_gpu_copies.clear();
         scratch.read_buffers.clear();
         (scratch.read_buffers).extend(self.resident_ssbos.bound_contents());
+        if let DrawKind::Indexed {
+            indirect_slot: Some(slot),
+            ..
+        } = req.kind
+            && let Some(cid) = self.list_slots.direct_indexed_content_id(slot)
+        {
+            scratch.read_buffers.push(cid);
+        }
         let texels = (req.normal_textures.iter()).filter_map(|(.., upload, _)| upload.texel_window);
         (scratch.read_buffers).extend(texels.map(|window| window.content_id));
         let desc_set = if let Some(ref p) = pipe {
@@ -1209,6 +1217,17 @@ impl Maxwell3dVkSession {
             let allow_persistent_desc =
                 (p.storage_image_bindings.is_empty() || resident_storage_views.is_empty())
                     && !set0_uses_transient_tex;
+            let indirect_ubo_patch = if !req.indirect_ubo_patches.is_empty()
+                && let super::DrawKind::Indexed {
+                    indirect_slot: Some(slot),
+                    ..
+                } = req.kind
+                && let Some((buf, off)) = self.list_slots.indexed_draw_arguments(slot)
+            {
+                Some((buf, off.saturating_add(12), req.indirect_ubo_patches))
+            } else {
+                None
+            };
             let ps = prepare_descriptors(
                 ctx,
                 dev,
@@ -1235,6 +1254,7 @@ impl Maxwell3dVkSession {
                 Some(&mut self.persistent_desc_cache),
                 Some(&self.perf),
                 Some(&mut scratch.ubo_gpu_copies),
+                indirect_ubo_patch,
                 &mut self.desc_prep_scratch,
             )?;
             if ps.as_ref().is_some_and(|p| p.allocated_from_reusable) {
@@ -1310,6 +1330,15 @@ impl Maxwell3dVkSession {
         self.flush_pending_cp_barriers_all(&dev, cb);
         (self.pending_reads).draw(scratch.read_buffers.iter().copied());
         if !req.written_ssbos.is_empty() {
+            if self.list_slots.has_direct_indexed() {
+                let cur_slot = match req.kind {
+                    DrawKind::Indexed { indirect_slot, .. } => indirect_slot,
+                    _ => None,
+                };
+                for &(cid, _, _) in req.written_ssbos {
+                    self.materialize_direct_list_slots_except(Some(cid), cur_slot)?;
+                }
+            }
             self.end_active_render_pass(&dev, cb);
             self.wait_for_ssbo_readers(&dev, cb);
             // Whatever comes next waits for what this draw writes.
@@ -1347,10 +1376,10 @@ impl Maxwell3dVkSession {
             }
 
             if !ubo_gpu_copies.is_empty() {
-                for &(src_buf, src_off, dst_buf, size) in ubo_gpu_copies {
+                for &(src_buf, src_off, dst_buf, dst_off, size) in ubo_gpu_copies {
                     let region = [vk::BufferCopy {
                         src_offset: src_off,
-                        dst_offset: 0,
+                        dst_offset: dst_off,
                         size,
                     }];
                     // SAFETY: `src_buf` and `dst_buf` are live and ranges are bounds-checked.
@@ -1358,14 +1387,14 @@ impl Maxwell3dVkSession {
                 }
                 let ubo_bars: Vec<vk::BufferMemoryBarrier<'_>> = ubo_gpu_copies
                     .iter()
-                    .map(|&(_, _, dst_buf, size)| {
+                    .map(|&(_, _, dst_buf, dst_off, size)| {
                         vk::BufferMemoryBarrier::default()
                             .src_access_mask(Acc::TRANSFER_WRITE)
                             .dst_access_mask(Acc::UNIFORM_READ)
                             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .buffer(dst_buf)
-                            .offset(0)
+                            .offset(dst_off)
                             .size(size)
                     })
                     .collect();
@@ -2436,6 +2465,13 @@ impl Maxwell3dVkSession {
                     storage_img_ids.push(written.ok_or_else(finished_err)?);
                 }
             }
+        }
+        if let DrawKind::Indexed {
+            indirect_slot: Some(slot),
+            ..
+        } = req.kind
+        {
+            self.list_slots.clear_direct_indexed(slot);
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_rec_ns, t_rec);
 

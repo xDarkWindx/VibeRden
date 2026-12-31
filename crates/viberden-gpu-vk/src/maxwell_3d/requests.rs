@@ -49,6 +49,8 @@ pub(crate) enum DrawKind<'a> {
         first_instance: u32,
         /// Guest instance ID of `first_instance`.
         instance_id_offset: u32,
+        /// SL-5: device-local indirect slot holding `VkDrawIndexedIndirectCommand` (20 bytes).
+        indirect_slot: Option<u32>,
     },
 }
 
@@ -366,6 +368,9 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) heap: Option<HeapDrawInput<'a>>,
     pub(crate) desc: &'a Maxwell3dDrawDesc<'a>,
     pub(crate) cbuf_ids: &'a [u64],
+    /// Optional `(stage, cb_slot, byte_offset)` UBO ranges patched on GPU from the SL-5 indirect
+    /// indexed draw slot (`[baseVertex, baseInstance]`, 8 bytes at `slot_base + 12`).
+    pub(crate) indirect_ubo_patches: &'a [(ShaderStage, u32, u64)],
     pub(crate) vs_digest: Option<ShaderBytecodeDigest>,
     pub(crate) tcs_digest: Option<ShaderBytecodeDigest>,
     pub(crate) tes_digest: Option<ShaderBytecodeDigest>,

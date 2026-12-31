@@ -447,6 +447,7 @@ pub(super) fn record_draw_invocation_cached(
             instance_count,
             vertex_offset,
             first_instance,
+            indirect_slot,
             ..
         } => {
             let (ib_buf, ib_offset) = transient
@@ -469,16 +470,25 @@ pub(super) fn record_draw_invocation_cached(
                 // SAFETY: `ib_buf` belongs to `dev` and covers the validated index range starting at `ib_offset`.
                 unsafe { dev.cmd_bind_index_buffer(cb, ib_buf, ib_offset, vk_idx_ty) };
             }
-            // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound inside rendering.
-            unsafe {
-                dev.cmd_draw_indexed(
-                    cb,
-                    index_count,
-                    instance_count,
-                    0,
-                    vertex_offset,
-                    first_instance,
-                );
+            if let Some(slot) = indirect_slot {
+                let (arg_buf, arg_off) = list_slots
+                    .and_then(|ls| ls.indexed_draw_arguments(slot))
+                    .ok_or(E::RecorderStateViolation("missing_list_slot_buffer"))?;
+                // SAFETY: `arg_buf` holds a valid 20-byte `VkDrawIndexedIndirectCommand` at
+                // `arg_off` synchronized by `barrier_after_write`, and pipeline/VB/IB are bound.
+                unsafe { dev.cmd_draw_indexed_indirect(cb, arg_buf, arg_off, 1, 20) };
+            } else {
+                // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound inside rendering.
+                unsafe {
+                    dev.cmd_draw_indexed(
+                        cb,
+                        index_count,
+                        instance_count,
+                        0,
+                        vertex_offset,
+                        first_instance,
+                    );
+                }
             }
         }
     }
@@ -932,6 +942,7 @@ impl Maxwell3dVkSession {
                 vertex_offset,
                 first_instance,
                 instance_id_offset: 0,
+                indirect_slot: None,
             },
         )
     }
@@ -1307,6 +1318,7 @@ impl Maxwell3dVkSession {
             None,
             None,
             None,
+            None,
             &mut self.desc_prep_scratch,
         )
     }
@@ -1400,8 +1412,12 @@ impl Maxwell3dVkSession {
                 first_index,
                 vertex_offset,
                 first_instance,
+                indirect_slot,
                 ..
             } => {
+                if indirect_slot.is_some() {
+                    return Ok((Some(std::borrow::Cow::Borrowed(indices)), false));
+                }
                 if index_count == 0 || instance_count == 0 {
                     return Ok((None, true));
                 }
@@ -1514,8 +1530,17 @@ impl Maxwell3dVkSession {
                 first_index,
                 vertex_offset,
                 first_instance,
+                indirect_slot,
                 ..
             } => {
+                if indirect_slot.is_some() {
+                    let ib_slice_opt = if req.resident_ib.is_some() {
+                        None
+                    } else {
+                        Some(std::borrow::Cow::Borrowed(indices))
+                    };
+                    return Ok((ib_slice_opt, false));
+                }
                 if index_count == 0 || instance_count == 0 {
                     return Ok((None, true));
                 }
@@ -2369,6 +2394,7 @@ impl Maxwell3dVkSession {
             false,
             transient,
             &mut self.resident_ssbos,
+            None,
             None,
             None,
             None,

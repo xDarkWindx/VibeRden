@@ -167,6 +167,7 @@ pub(super) enum WorkerDrawKind {
         index_count: u32,
         first_index: u32,
         vertex_offset: i32,
+        indirect_slot: Option<u32>,
     },
 }
 
@@ -244,6 +245,7 @@ fn make_draw_kind(
             index_count,
             first_index,
             vertex_offset,
+            indirect_slot,
         } => DrawKind::Indexed {
             indices,
             index_type: *index_type,
@@ -253,6 +255,7 @@ fn make_draw_kind(
             vertex_offset: *vertex_offset,
             first_instance,
             instance_id_offset,
+            indirect_slot: *indirect_slot,
         },
     }
 }
@@ -665,6 +668,7 @@ pub(super) struct WorkerResidentDrawReq {
     pub(super) cached_max_index: MaxIndexScan,
     pub(super) cbufs: Vec<(ShaderStage, u32, CbufData)>,
     pub(super) cbuf_ids: Vec<u64>,
+    pub(super) indirect_ubo_patches: Vec<(ShaderStage, u32, u64)>,
     pub(super) resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
     pub(super) ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
@@ -1185,6 +1189,7 @@ fn reset_draw_req_for_pool(
     }
     req.cbufs.clear();
     req.cbuf_ids.clear();
+    req.indirect_ubo_patches.clear();
     req.resident_ubos.clear();
     req.ssbos.clear();
     req.ssbo_updates.clear();
@@ -2338,6 +2343,7 @@ impl WorkerState {
                 heap,
                 desc: &desc,
                 cbuf_ids: &req.cbuf_ids,
+                indirect_ubo_patches: &req.indirect_ubo_patches,
                 vs_digest: vs_digest_val,
                 tcs_digest: req.tcs_digest,
                 tes_digest: req.tes_digest,

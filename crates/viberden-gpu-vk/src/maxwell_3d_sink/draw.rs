@@ -813,6 +813,7 @@ impl ImageStage {
             ssbo_updates: Vec::new(),
             early_copies: Vec::new(),
             cbuf_ids: std::mem::take(&mut draw.geom.cbuf_ids),
+            indirect_ubo_patches: std::mem::take(&mut draw.geom.indirect_ubo_patches),
             resident_ubos: std::mem::take(&mut draw.geom.resident_ubos),
         };
         let res = {
@@ -904,6 +905,7 @@ impl ImageStage {
             mut work_seqs,
             zero_draw,
             mut cbuf_ids,
+            indirect_ubo_patches,
             mut resident_ubos,
             ..
         } = geom;
@@ -4387,6 +4389,9 @@ impl ImageStage {
             WorkerDrawKind::Arrays {
                 indirect_slot: Some(_),
                 ..
+            } | WorkerDrawKind::Indexed {
+                indirect_slot: Some(_),
+                ..
             }
         );
         if is_indirect_draw {
@@ -4541,6 +4546,7 @@ impl ImageStage {
             recycled.cbufs = Some(cbufs);
             std::mem::swap(&mut req.cbuf_ids, &mut cbuf_ids);
             recycled.cbuf_ids = Some(cbuf_ids);
+            req.indirect_ubo_patches = indirect_ubo_patches;
             std::mem::swap(&mut req.resident_ubos, &mut resident_ubos);
             recycled.resident_ubos = Some(resident_ubos);
             std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
@@ -4681,6 +4687,7 @@ impl ImageStage {
                 cached_max_index,
                 cbufs,
                 cbuf_ids,
+                indirect_ubo_patches,
                 resident_ubos,
                 ssbos: worker_ssbos,
                 ssbo_updates: Vec::new(),

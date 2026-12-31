@@ -3599,6 +3599,39 @@ impl MaxwellFrontExecutor {
                 table.carried_draw.fetch_add(1, Ordering::Relaxed);
                 Ok(true)
             }
+            ListEntryKind::IndexedDrawCall => {
+                if !self.maxwell_3d.can_prepare_list_indexed_draw(macro_method) {
+                    return Ok(false);
+                }
+                let Some(slot) = table.acquire() else {
+                    return Ok(false);
+                };
+                self.list_releases_scratch.clear();
+                let accepted = self
+                    .maxwell_3d
+                    .prepare_list_indexed_draw(macro_method, slot, &mut self.list_releases_scratch)
+                    .map_err(GpuExecError::from)?;
+                for rel_slot in self.list_releases_scratch.drain(..) {
+                    let _ = sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                }
+                if !accepted {
+                    table.abort_acquire(slot);
+                    return Ok(false);
+                }
+                pending_cbuf.flush(sink)?;
+                let _ = sink.push_op(BackOp::SnapshotListWords {
+                    slot: u16::try_from(slot).unwrap_or(0),
+                    count: 5,
+                    draw_words: None,
+                    gpu_va: entry_addr,
+                })?;
+                out_words.clear();
+                for k in 0..5_u32 {
+                    out_words.push(placeholder(slot, k));
+                }
+                table.carried_draw.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
         }
     }
 

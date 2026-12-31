@@ -17,7 +17,10 @@ use crate::pipeline::{
     AttachmentUse, GpuVAddrRange, PassHazardDecision, PassTracker, PipelineError,
 };
 
-use super::list_indirect::{DrawListFront, ListDrawWords, ListSlotTable, SLOT_WORDS, TaggedWrite};
+use super::list_indirect::{
+    DrawListFront, INDEXED_DRAW_CALL_WORDS, ListDrawWords, ListSlotTable, SLOT_WORDS, TaggedWrite,
+    is_placeholder, placeholder,
+};
 use super::{
     BackDrawBase, BackDrawDelta, BackDrawKind, BlockLinearRuns, DrawStateGens,
     EngineMethodDispatch, GpuMemoryReader, I2mUploadOp, LOAD_MME_INSTRUCTION_RAM,
@@ -2573,46 +2576,50 @@ impl Op3dOut for Vec<Front3dOp> {
                     first_index,
                     index_count,
                     ..
-                } => Some(DrawCoalesceTarget::Indexed {
+                } if !is_placeholder(index_count) => Some(DrawCoalesceTarget::Indexed {
                     first_index,
                     index_count,
                     topology: base.state.topology,
                     base_instance: base.state.base_instance,
                     instance_count: &mut base.state.instance_count,
                 }),
+                BackDrawKind::Indexed { .. } => None,
                 BackDrawKind::Arrays {
                     first_vertex,
                     vertex_count,
-                } => Some(DrawCoalesceTarget::Arrays {
+                } if !is_placeholder(vertex_count) => Some(DrawCoalesceTarget::Arrays {
                     first_vertex,
                     vertex_count,
                     topology: base.state.topology,
                     base_instance: base.state.base_instance,
                     instance_count: &mut base.state.instance_count,
                 }),
+                BackDrawKind::Arrays { .. } => None,
             },
             Front3dOp::DrawDelta(delta) => match delta.kind {
                 BackDrawKind::Indexed {
                     first_index,
                     index_count,
                     ..
-                } => Some(DrawCoalesceTarget::Indexed {
+                } if !is_placeholder(index_count) => Some(DrawCoalesceTarget::Indexed {
                     first_index,
                     index_count,
                     topology: delta.topology,
                     base_instance: delta.base_instance,
                     instance_count: &mut delta.instance_count,
                 }),
+                BackDrawKind::Indexed { .. } => None,
                 BackDrawKind::Arrays {
                     first_vertex,
                     vertex_count,
-                } => Some(DrawCoalesceTarget::Arrays {
+                } if !is_placeholder(vertex_count) => Some(DrawCoalesceTarget::Arrays {
                     first_vertex,
                     vertex_count,
                     topology: delta.topology,
                     base_instance: delta.base_instance,
                     instance_count: &mut delta.instance_count,
                 }),
+                BackDrawKind::Arrays { .. } => None,
             },
             _ => None,
         }
@@ -2905,6 +2912,112 @@ impl Maxwell3dEngine {
             && self.pending_macro.is_none()
             && self.macro_params.is_empty()
             && self.regs.shadow_control() != ShadowRamControl::Replay
+    }
+
+    #[inline]
+    pub(crate) fn can_prepare_list_indexed_draw(&self, data_method: u16) -> bool {
+        self.list_slots.is_some()
+            && self.ampere_mode
+            && !self.list_draw_front.pending()
+            && self.pending_macro == Some(data_method.wrapping_sub(1))
+            && self.macro_params.len() == 1
+            && self.regs.shadow_control() != ShadowRamControl::Replay
+    }
+
+    /// Validates an upcoming 5-word indirect indexed draw continuation (`0x0E51` etc.) matching
+    /// `InstancedIndexedDraw` or `InstancedIndexedDrawCb` and prepares `slot` on `DrawListFront`.
+    pub(crate) fn prepare_list_indexed_draw(
+        &mut self,
+        data_method: u16,
+        slot: u32,
+        releases: &mut Vec<u16>,
+    ) -> Result<bool, MaxwellFrontError> {
+        let Some(ref table) = self.list_slots else {
+            return Ok(false);
+        };
+        let macro_method = data_method.wrapping_sub(1);
+        if self.pending_macro != Some(macro_method) || self.macro_params.len() != 1 {
+            return Ok(false);
+        }
+        let Some(&p0) = self.macro_params.first() else {
+            return Ok(false);
+        };
+        // Only carry non-subsequent draws (`inst_mode == 0`) with native Vulkan u16/u32 IB and
+        // non-emulated topology so `vkCmdDrawIndexedIndirect` matches hardware bit-for-bit.
+        if (p0.wrapping_shr(26) & 3) != 0
+            || !self.rendering_enabled()
+            || self.regs.read(0x05F2) >= 0x100
+            || !matches!(self.regs.read(0x05F6), 1 | 2)
+        {
+            return Ok(false);
+        }
+        let topology = if self.regs.read(maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL) == 1 {
+            match self.regs.read(maxwell3d_reg::TOPOLOGY_OVERRIDE) {
+                0x0 => p0 & 0xFFFF,
+                0x1 => 0x0,
+                0x2 => 0x1,
+                v @ (0x3..=0x5 | 0xA..=0xE) => v,
+                _ => return Ok(false),
+            }
+        } else {
+            p0 & 0xFFFF
+        };
+        if matches!(topology, 2 | 7 | 8) {
+            return Ok(false);
+        }
+        let size_base = maxwell3d_reg::AMPERE_INDEX_BUFFER_SIZE_BASE;
+        let native_size = u64::from(self.regs.read(size_base) & 0xFF)
+            .wrapping_shl(32)
+            .wrapping_add(u64::from(self.regs.read(size_base.wrapping_add(1))));
+        if native_size == 0 {
+            return Ok(false);
+        }
+        let cur_ver = self.turing_version.load(Ordering::Acquire);
+        let cache_stale = !matches!(
+            self.turing_snapshot_cache,
+            Some((cached_ver, _)) if cached_ver == cur_ver
+        );
+        if cache_stale {
+            let mut ctx = self.turing_shared.lock().map_err(|_| {
+                MaxwellFrontError::InvalidEngineConfig("Turing MME64 shared context lock poisoned")
+            })?;
+            let (ver, s) = ctx.graphics_snapshot();
+            drop(ctx);
+            self.turing_snapshot_cache = Some((ver, s));
+        }
+        let Some((_, ref snap)) = self.turing_snapshot_cache else {
+            return Ok(false);
+        };
+        let offset = usize::from(macro_method.wrapping_sub(maxwell3d_reg::MACRO_REGISTERS_START));
+        let macro_index = offset.wrapping_shr(1) % MME_MACRO_COUNT;
+        let with_cb = match snap.macro_hle(macro_index) {
+            NativeMacroHleId::InstancedIndexedDraw => false,
+            NativeMacroHleId::InstancedIndexedDrawCb => true,
+            _ => return Ok(false),
+        };
+        let cb_patch_va = if with_cb {
+            let Ok(cb_base) = combine_gpu_va_40(
+                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH),
+                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW),
+                "maxwell3d_const_buffer",
+            ) else {
+                return Ok(false);
+            };
+            let cb_size = self.regs.read(maxwell3d_reg::CONST_BUFFER_SIZE);
+            if cb_base.get() == 0 || cb_size < 0x0648 {
+                return Ok(false);
+            }
+            cb_base.get().wrapping_add(0x0640)
+        } else {
+            0
+        };
+        let regs = &self.regs;
+        self.list_draw_front
+            .prune(|m| regs.read(m), |m| regs.read_shadow(m), table, releases);
+        table.set_indexed_cb_patch_va(slot, cb_patch_va);
+        self.list_draw_front
+            .prepare_indexed_call(slot, macro_method, with_cb, table, releases);
+        Ok(true)
     }
 
     /// Dry-runs an upcoming 2-word Ampere 3D macro call with placeholders from `slot`.
@@ -3391,8 +3504,9 @@ impl Maxwell3dEngine {
                     return false;
                 }
                 if self.list_draw_front.busy()
-                    && start <= usize::from(maxwell3d_reg::VERTEX_BUFFER_COUNT)
-                    && end >= usize::from(maxwell3d_reg::VERTEX_BUFFER_FIRST)
+                    && ((start <= usize::from(maxwell3d_reg::VERTEX_BUFFER_COUNT)
+                        && end >= usize::from(maxwell3d_reg::VERTEX_BUFFER_FIRST))
+                        || (start <= 0x05F8 && end >= 0x05F7))
                 {
                     return false;
                 }
@@ -3406,7 +3520,9 @@ impl Maxwell3dEngine {
                 }
                 if self.list_draw_front.busy()
                     && (method == maxwell3d_reg::VERTEX_BUFFER_FIRST
-                        || method == maxwell3d_reg::VERTEX_BUFFER_COUNT)
+                        || method == maxwell3d_reg::VERTEX_BUFFER_COUNT
+                        || method == 0x05F7
+                        || method == 0x05F8)
                 {
                     return false;
                 }
@@ -3885,6 +4001,55 @@ impl Maxwell3dEngine {
             if self.list_draw_front.pending()
                 && let Some(table) = self.list_slots.clone()
             {
+                if let Some((slot, with_cb)) =
+                    self.list_draw_front.take_pending_indexed(macro_method, params)
+                {
+                    let executed = self.try_emit_carried_indexed_draw(
+                        pos,
+                        channel,
+                        slot,
+                        with_cb,
+                        params,
+                        &table,
+                        &mut carried_releases,
+                        out,
+                    )?;
+                    for &rel_slot in &carried_releases {
+                        out.push_release_list_slot(rel_slot);
+                    }
+                    if executed {
+                        self.macro_emitted_scratch = emitted;
+                        self.macro_carried_releases_scratch = carried_releases;
+                        return Ok(());
+                    }
+                    // Preconditions changed unexpectedly: concretize `slot` and run normal HLE.
+                    let mut raw_words = [0_u32; SLOT_WORDS as usize];
+                    let Some(bus_ref) = bus.as_deref_mut() else {
+                        self.macro_emitted_scratch = emitted;
+                        self.macro_carried_releases_scratch = carried_releases;
+                        return Err(MaxwellFrontError::InvalidEngineConfig(
+                            "missing bus for SL-5 indirect indexed draw concretization",
+                        ));
+                    };
+                    bus_ref.read_list_slots(&[slot], &mut raw_words).map_err(|_| {
+                        MaxwellFrontError::InvalidEngineConfig(
+                            "SL-5 indirect indexed draw readback failed",
+                        )
+                    })?;
+                    table.readbacks_front.fetch_add(1, Ordering::Relaxed);
+                    if table.front_drop(slot) {
+                        out.push_release_list_slot(u16::try_from(slot).unwrap_or(0));
+                    }
+                    let mut patched = params.to_vec();
+                    for (dst, &src) in patched
+                        .iter_mut()
+                        .skip(1)
+                        .zip(raw_words.iter().take(INDEXED_DRAW_CALL_WORDS as usize))
+                    {
+                        *dst = src;
+                    }
+                    concrete_params = Some(patched);
+                } else {
                 let pre_snap = self.list_draw_front.snapshot_holders(&table);
                 let run_res = if let Some((_, ref snap)) = self.turing_snapshot_cache {
                     let regs = &self.regs;
@@ -3935,6 +4100,7 @@ impl Maxwell3dEngine {
                         return Err(err);
                     }
                     concrete_params = Some(patched_params);
+                }
                 }
             }
             let effective_params = concrete_params.as_deref().unwrap_or(params);
@@ -4233,6 +4399,126 @@ impl Maxwell3dEngine {
         clippy::too_many_lines,
         reason = "direct zero-undo fast paths for hottest bytecode-matched NVN2 MME64 HLE macros"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "emits one carried SL-5 indirect indexed draw directly from placeholder parameters"
+    )]
+    fn try_emit_carried_indexed_draw<O: Op3dOut>(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        slot: u32,
+        with_cb: bool,
+        params: &[u32],
+        table: &ListSlotTable,
+        releases: &mut Vec<u16>,
+        out: &mut O,
+    ) -> Result<bool, MaxwellFrontError> {
+        let Some(&p0) = params.first() else {
+            return Ok(false);
+        };
+        if (p0.wrapping_shr(26) & 3) != 0 || !self.rendering_enabled() {
+            return Ok(false);
+        }
+        let ib_hi = self.regs.read(0x05F2);
+        if ib_hi >= 0x100 {
+            return Ok(false);
+        }
+        let ib_lo = self.regs.read(0x05F3);
+        let index_format_bytes: u8 = match self.regs.read(0x05F6) {
+            1 => 2,
+            2 => 4,
+            _ => return Ok(false),
+        };
+        let topology = if self.regs.read(maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL) == 1 {
+            match self.regs.read(maxwell3d_reg::TOPOLOGY_OVERRIDE) {
+                0x0 => p0 & 0xFFFF,
+                0x1 => 0x0,
+                0x2 => 0x1,
+                v @ (0x3..=0x5 | 0xA..=0xE) => v,
+                _ => return Ok(false),
+            }
+        } else {
+            p0 & 0xFFFF
+        };
+        if matches!(topology, 2 | 7 | 8) {
+            return Ok(false);
+        }
+        let start_va = GpuVAddr::new(u64::from(ib_hi).wrapping_shl(32) | u64::from(ib_lo));
+        let size_base = maxwell3d_reg::AMPERE_INDEX_BUFFER_SIZE_BASE;
+        let native_size = u64::from(self.regs.read(size_base) & 0xFF)
+            .wrapping_shl(32)
+            .wrapping_add(u64::from(self.regs.read(size_base.wrapping_add(1))));
+        if native_size == 0 {
+            return Ok(false);
+        }
+        let max_len = super::MAX_GPU_VA_40_EXCLUSIVE.wrapping_sub(start_va.get());
+        let ib_len = native_size.min(max_len);
+        let Ok(index_buffer) =
+            make_gpu_range("maxwell3d_index_buffer", start_va, ByteLen::new(ib_len))
+        else {
+            return Ok(false);
+        };
+        let ph_count = placeholder(slot, 0);
+        let ph_instances = placeholder(slot, 1);
+        let ph_first = placeholder(slot, 2);
+        let ph_base_vertex = placeholder(slot, 3);
+        let ph_base_instance = placeholder(slot, 4);
+        let prev_base_vertex = self.regs.read(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX);
+        let prev_base_instance = self.regs.read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX);
+        let prev_inst_off = self.draw_instance_offset;
+        let _ = self
+            .regs
+            .write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, ph_base_vertex);
+        let _ = self
+            .regs
+            .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, ph_base_instance);
+        self.draw_instance_offset = 0;
+        let Ok(draw_op) = O::capture_draw_indexed(
+            self,
+            pos,
+            channel,
+            ph_first,
+            ph_count,
+            index_format_bytes,
+            index_buffer,
+            topology,
+            ph_instances,
+        ) else {
+            let _ = self
+                .regs
+                .write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, prev_base_vertex);
+            let _ = self
+                .regs
+                .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, prev_base_instance);
+            self.draw_instance_offset = prev_inst_off;
+            return Ok(false);
+        };
+        let _ = self.regs.write(0x05F7, ph_first);
+        let _ = self.regs.write(0x0586, p0);
+        let _ = self.regs.write(0x05F8, ph_count);
+        let _ = self.regs.write(0x0585, 0);
+        let _ = self.regs.write(0x0446, 0);
+        let _ = self.regs.write(0x050D, 0);
+        let _ = self.regs.write(0x050E, 0);
+        self.draw_indexed = false;
+        self.draw_instance_offset = 0;
+        out.push_captured_draw(draw_op);
+        if with_cb {
+            // `InstancedIndexedDrawCb` restores `CB[0x0640..0x0648]` to `[0, 0]` after the draw.
+            let _ = self.regs.write(0x08E3, 0x0640);
+            let _ = self.regs.write(0x08E4, 0);
+            let _ = self.emit_const_buffer_update(pos, channel, 0, out);
+            let _ = self.regs.write(0x08E5, 0);
+            let _ = self.emit_const_buffer_update(pos, channel, 0, out);
+        }
+        let shadow_ctrl = self.regs.shadow_control();
+        self.list_draw_front
+            .finish_indexed_draw(slot, shadow_ctrl, table, releases);
+        self.turing_mme.record_hle_execution(10, 0);
+        Ok(true)
+    }
+
     fn try_run_direct_turing_hle<O: Op3dOut>(
         &mut self,
         id: NativeMacroHleId,

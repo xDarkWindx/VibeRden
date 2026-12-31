@@ -198,7 +198,27 @@ pub(super) fn probe_contiguous_mapped_len(
     dirty_surfaces: Option<&DirtySurfaceIndex>,
     bus: &dyn GpuMemoryBus,
 ) -> Result<Option<(u64, WindowEnd)>, GpuExecError> {
-    if min_bytes > MAX_SSBO_BIND_RANGE {
+    probe_contiguous_mapped_len_capped(
+        aligned_base,
+        min_bytes,
+        wanted,
+        MAX_SSBO_BIND_RANGE,
+        dirty_surfaces,
+        bus,
+    )
+}
+
+/// Discovers the contiguous mapped span `[aligned_base, aligned_base + lo)` capped at `max_cap`
+/// using only GMMU physical-range lookups (zero RAM reads, zero dirty-surface landings).
+pub(super) fn probe_contiguous_mapped_len_capped(
+    aligned_base: u64,
+    min_bytes: u64,
+    wanted: u64,
+    max_cap: u64,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
+    bus: &dyn GpuMemoryBus,
+) -> Result<Option<(u64, WindowEnd)>, GpuExecError> {
+    if min_bytes > max_cap {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_ssbo_exceeds_16mib_cap",
         });
@@ -223,8 +243,8 @@ pub(super) fn probe_contiguous_mapped_len(
     let mut lo = min_aligned;
     let mut step = 4096u64.max(min_aligned);
     let mut hi_unmapped: Option<u64> = None;
-    while lo < MAX_SSBO_BIND_RANGE {
-        let candidate = lo.saturating_add(step).min(MAX_SSBO_BIND_RANGE) & !3;
+    while lo < max_cap {
+        let candidate = lo.saturating_add(step).min(max_cap) & !3;
         if candidate <= lo {
             break;
         }
@@ -271,15 +291,13 @@ pub(super) fn probe_contiguous_mapped_len(
         }
     }
 
-    let cap_hit = lo == MAX_SSBO_BIND_RANGE
-        && aligned_base
-            .checked_add(MAX_SSBO_BIND_RANGE)
-            .is_some_and(|beyond| {
-                tmp.clear();
-                bus.resolve_gpu_physical_ranges(GpuVAddr::new(beyond), ByteLen::new(4), &mut tmp)
-                    .is_ok()
-                    && !tmp.is_empty()
-            });
+    let cap_hit = lo == max_cap
+        && aligned_base.checked_add(max_cap).is_some_and(|beyond| {
+            tmp.clear();
+            bus.resolve_gpu_physical_ranges(GpuVAddr::new(beyond), ByteLen::new(4), &mut tmp)
+                .is_ok()
+                && !tmp.is_empty()
+        });
 
     let mut end = WindowEnd::at_cap(cap_hit);
     // Stop the speculative greedy tail `[kept..lo)` before any dirty resident surface so probing a

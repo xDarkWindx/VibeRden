@@ -1064,6 +1064,7 @@ impl Maxwell3dVkSession {
             .bitor(Acc::COLOR_ATTACHMENT_WRITE)
             .bitor(Acc::DEPTH_STENCIL_ATTACHMENT_READ)
             .bitor(Acc::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .bitor(Acc::INDIRECT_COMMAND_READ)
             .bitor(self.capture_writes());
         // `ALL_COMMANDS` leaves the host out.
         let readers = Stg::ALL_COMMANDS.bitor(Stg::HOST);

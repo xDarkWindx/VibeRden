@@ -664,7 +664,8 @@ impl ResidentSsboBuffers {
             .bitor(BufUse::VERTEX_BUFFER)
             .bitor(BufUse::INDEX_BUFFER)
             .bitor(BufUse::STORAGE_TEXEL_BUFFER)
-            .bitor(BufUse::UNIFORM_TEXEL_BUFFER);
+            .bitor(BufUse::UNIFORM_TEXEL_BUFFER)
+            .bitor(BufUse::INDIRECT_BUFFER);
         for upd in updates {
             match upd {
                 ResidentSsboUpdate::Evict { content_id } => {
@@ -924,7 +925,8 @@ impl ResidentSsboBuffers {
             let ssbo_usage = BufUse::STORAGE_BUFFER
                 .bitor(BufUse::TRANSFER_DST)
                 .bitor(BufUse::VERTEX_BUFFER)
-                .bitor(BufUse::INDEX_BUFFER);
+                .bitor(BufUse::INDEX_BUFFER)
+                .bitor(BufUse::INDIRECT_BUFFER);
             let entry = VkBufferEntry::create(ctx, alloc_len, ssbo_usage, host_flags, false)?;
             let zeros = vec![0u8; usize::try_from(alloc_len).unwrap_or(4096)];
             if let Err(e) = entry.write_host(ctx, &zeros) {
@@ -1000,7 +1002,8 @@ impl ResidentSsboBuffers {
             let ssbo_usage = BufUse::STORAGE_BUFFER
                 .bitor(BufUse::TRANSFER_DST)
                 .bitor(BufUse::VERTEX_BUFFER)
-                .bitor(BufUse::INDEX_BUFFER);
+                .bitor(BufUse::INDEX_BUFFER)
+                .bitor(BufUse::INDIRECT_BUFFER);
             let entry = VkBufferEntry::create(ctx, alloc_len, ssbo_usage, host_flags, false)?;
             let zeros = vec![0u8; usize::try_from(alloc_len).unwrap_or(4096)];
             if let Err(e) = entry.write_host(ctx, &zeros) {
@@ -1482,6 +1485,7 @@ impl Maxwell3dVkSession {
     pub(super) fn wait_for_ssbo_readers(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
         let shaders = graphics_shader_stages(&self.device_limits);
         let readers = Stg::VERTEX_INPUT
+            .bitor(Stg::DRAW_INDIRECT)
             .bitor(shaders)
             .bitor(Stg::COMPUTE_SHADER)
             .bitor(Stg::TRANSFER);
@@ -1542,6 +1546,17 @@ impl Maxwell3dVkSession {
         if updates.is_empty() {
             return Ok(());
         }
+        if self.list_slots.has_direct_indexed() {
+            for upd in updates {
+                let cid = match *upd {
+                    ResidentSsboUpdate::Evict { content_id }
+                    | ResidentSsboUpdate::Upload { content_id, .. }
+                    | ResidentSsboUpdate::Patch { content_id, .. }
+                    | ResidentSsboUpdate::PatchPacked { content_id, .. } => content_id,
+                };
+                self.materialize_direct_list_slots_except(Some(cid), None)?;
+            }
+        }
         let cb = self.acquire_batched_command_buffer()?;
         let mut copies = std::mem::take(&mut self.resident_ssbos.copy_scratch);
         copies.clear();
@@ -1594,12 +1609,16 @@ impl Maxwell3dVkSession {
             }
         }
         // What writes storage buffers are the shaders, and every shader also reads them.
-        let user_stages = writers.bitor(Stg::VERTEX_INPUT).bitor(Stg::TRANSFER);
+        let user_stages = writers
+            .bitor(Stg::VERTEX_INPUT)
+            .bitor(Stg::DRAW_INDIRECT)
+            .bitor(Stg::TRANSFER);
         let user_access = write_access
             .bitor(Acc::SHADER_READ)
             .bitor(Acc::UNIFORM_READ)
             .bitor(Acc::VERTEX_ATTRIBUTE_READ)
             .bitor(Acc::INDEX_READ)
+            .bitor(Acc::INDIRECT_COMMAND_READ)
             .bitor(Acc::TRANSFER_READ)
             .bitor(Acc::TRANSFER_WRITE);
         let barrier = |src_stage, src_access, dst_stage, dst_access| {
@@ -2039,6 +2058,9 @@ impl Maxwell3dVkSession {
         if !ssbo_updates.is_empty() {
             self.upload_resident_ssbos(ssbo_updates)?;
         }
+        if self.list_slots.has_direct_indexed() {
+            self.materialize_direct_list_slots_except(Some(content_id), None)?;
+        }
         let cb = self.acquire_batched_command_buffer()?;
         let dev = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -2132,6 +2154,9 @@ impl Maxwell3dVkSession {
         }
         if !ssbo_updates.is_empty() {
             self.upload_resident_ssbos(ssbo_updates)?;
+        }
+        if self.list_slots.has_direct_indexed() {
+            self.materialize_direct_list_slots_except(Some(dst_content_id), None)?;
         }
         let cb = self.acquire_batched_command_buffer()?;
         let dev = {

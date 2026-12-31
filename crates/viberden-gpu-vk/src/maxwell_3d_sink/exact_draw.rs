@@ -1058,6 +1058,63 @@ impl super::data_stage::DataStage {
                 concretized_cmd = patched;
                 &concretized_cmd
             }
+        } else if let Some(ib) = cmd.index_buffer
+            && let Some(slot) = self.list_slots.indexed_draw_slot(
+                ib.count,
+                cmd.instance_count,
+                ib.first,
+                cmd.base_vertex,
+                cmd.base_instance,
+            )
+        {
+            let can_indirect = self.config.residency_mode == GpuResidencyMode::Resident
+                && self.list_slots.is_held(slot)
+                && ib.count == placeholder(slot, 0)
+                && cmd.instance_count == placeholder(slot, 1)
+                && ib.first == placeholder(slot, 2)
+                && cmd.base_vertex.cast_unsigned() == placeholder(slot, 3)
+                && cmd.base_instance == placeholder(slot, 4)
+                && cmd.transform_feedback.is_none()
+                && cmd.mesh.is_none()
+                && (ib.format_bytes == 2 || ib.format_bytes == 4)
+                && !draw_rewrites_indices(cmd, env.host_list_restart);
+            if can_indirect {
+                cmd
+            } else {
+                let mut patched = cmd.clone();
+                let mut words =
+                    [0_u32; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
+                let mut loaded_slot: Option<u32> = None;
+                let mut resolve_param = |val: &mut u32| -> Result<(), GpuExecError> {
+                    if viberden_gpu_core::maxwell::list_indirect::is_placeholder(*val) {
+                        let s = viberden_gpu_core::maxwell::list_indirect::placeholder_slot(*val);
+                        if loaded_slot != Some(s) {
+                            (env.read_list_slots)(&[s], &mut words)?;
+                            loaded_slot = Some(s);
+                        }
+                        let w = viberden_gpu_core::maxwell::list_indirect::placeholder_word(*val)
+                            as usize;
+                        *val = *words
+                            .get(w)
+                            .ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
+                    }
+                    Ok(())
+                };
+                if let Some(ref mut pib) = patched.index_buffer {
+                    resolve_param(&mut pib.count)?;
+                    resolve_param(&mut pib.first)?;
+                }
+                resolve_param(&mut patched.instance_count)?;
+                let mut bv = patched.base_vertex.cast_unsigned();
+                resolve_param(&mut bv)?;
+                patched.base_vertex = bv.cast_signed();
+                resolve_param(&mut patched.base_instance)?;
+                self.list_slots
+                    .readbacks_back
+                    .fetch_add(1, Ordering::Relaxed);
+                concretized_cmd = patched;
+                &concretized_cmd
+            }
         } else {
             cmd
         };
@@ -1559,6 +1616,7 @@ impl super::data_stage::DataStage {
                         &cached.ctx,
                         cached.depth_state,
                         cached.stencil_state,
+                        &cbufs,
                         &mut fetched_ssbos,
                         &[],
                         &mut geom,
@@ -2360,6 +2418,7 @@ impl super::data_stage::DataStage {
                     &cached.ctx,
                     cached.depth_state,
                     cached.stencil_state,
+                    &cbufs,
                     &mut fetched_ssbos,
                     &[],
                     &mut geom,
@@ -2490,6 +2549,7 @@ impl super::data_stage::DataStage {
                 &ctx,
                 depth_state,
                 ctx.stencil_state,
+                &cbufs,
                 &mut fetched_ssbos,
                 &xfb_targets,
                 &mut geom,
@@ -2777,6 +2837,46 @@ impl super::image_stage::ImageStage {
                         .ok_or(GpuExecError::InvalidSurface("list_slot_word"))?;
                 }
             }
+            self.list_slots
+                .readbacks_back
+                .fetch_add(1, Ordering::Relaxed);
+            exact_concretized_cmd = patched;
+            &exact_concretized_cmd
+        } else if let Some(ib) = cmd.index_buffer
+            && let Some(slot) = self.list_slots.indexed_draw_slot(
+                ib.count,
+                cmd.instance_count,
+                ib.first,
+                cmd.base_vertex,
+                cmd.base_instance,
+            )
+        {
+            let mut patched = cmd.clone();
+            let mut words =
+                [0_u32; viberden_gpu_core::maxwell::list_indirect::SLOT_WORDS as usize];
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            let send_res = self
+                .ensure_worker_flushed()?
+                .send(WorkerMsg::ReadListSlots {
+                    slots: vec![slot],
+                    reply: reply_tx,
+                });
+            if send_res.is_err() {
+                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+            }
+            let received = self.finish_worker_reply(reply_rx.recv())?;
+            let Some(src) = received.get(..words.len()) else {
+                return Err(GpuExecError::InvalidSurface("list_slot_word"));
+            };
+            words.copy_from_slice(src);
+            if let Some(ref mut pib) = patched.index_buffer {
+                pib.count = words[0];
+                pib.first = words[2];
+            }
+            patched.instance_count = words[1];
+            patched.base_vertex = words[3].cast_signed();
+            patched.base_instance = words[4];
             self.list_slots
                 .readbacks_back
                 .fetch_add(1, Ordering::Relaxed);

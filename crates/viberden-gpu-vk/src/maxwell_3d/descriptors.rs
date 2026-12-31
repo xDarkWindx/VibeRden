@@ -2335,7 +2335,8 @@ pub(super) fn prepare_descriptors(
     mut desc_set_cache: Option<&mut DescSetCache>,
     mut persistent_desc_cache: Option<&mut DescSetCache>,
     perf: Option<&Vk3dPerfAtomics>,
-    mut ubo_gpu_copies: Option<&mut Vec<(vk::Buffer, u64, vk::Buffer, u64)>>,
+    mut ubo_gpu_copies: Option<&mut Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)>>,
+    indirect_ubo_patch: Option<(vk::Buffer, u64, &[(ShaderStage, u32, u64)])>,
     prep_scratch: &mut DescPrepScratch,
 ) -> Res<Option<PreparedSet0>> {
     let timing_on = perf.is_some_and(Vk3dPerfAtomics::timing_enabled);
@@ -2355,10 +2356,13 @@ pub(super) fn prepare_descriptors(
     let mut all_ubos_persistent = use_dynamic_ubos || pipe.cbuf_bindings.is_empty();
 
     let has_resident_ubos = resident_ssbos.has_resident_ubos();
+    let has_indirect_ubo_patches =
+        indirect_ubo_patch.is_some_and(|(_, _, patches)| !patches.is_empty());
     prep_scratch.bufs.clear();
     let mut fast_cbufs_done = false;
     if cbufs.len() == pipe.cbuf_bindings.len()
         && !has_resident_ubos
+        && !has_indirect_ubo_patches
         && let (Some((ring, safe_end_abs)), Some(cache)) =
             (ubo_ring.as_mut(), uniform_keep_cache.as_deref_mut())
     {
@@ -2522,7 +2526,9 @@ pub(super) fn prepare_descriptors(
                 arena,
                 upload_slice,
                 cbuf_align,
-                BufUse::UNIFORM_BUFFER.bitor(BufUse::STORAGE_BUFFER),
+                BufUse::UNIFORM_BUFFER
+                    .bitor(BufUse::STORAGE_BUFFER)
+                    .bitor(BufUse::TRANSFER_DST),
                 host_flags,
                 transient,
             )
@@ -2532,7 +2538,7 @@ pub(super) fn prepare_descriptors(
                                      transient: &mut DrawTransient,
                                      resident_ssbos: &mut ResidentSsboBuffers,
                                      ubo_gpu_copies: &mut Option<
-            &mut Vec<(vk::Buffer, u64, vk::Buffer, u64)>,
+            &mut Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)>,
         >,
                                      all_ubos_persistent: &mut bool|
          -> Res<(vk::Buffer, u64, u64)> {
@@ -2569,7 +2575,7 @@ pub(super) fn prepare_descriptors(
                     )?;
                     let dst_buf = dst.buffer;
                     transient.owned_buffers.push(dst);
-                    copies.push((src_buf, buf_offset, dst_buf, upload_u64));
+                    copies.push((src_buf, buf_offset, dst_buf, 0, upload_u64));
                     return Ok((dst_buf, 0, upload_u64));
                 }
             }
@@ -2587,17 +2593,38 @@ pub(super) fn prepare_descriptors(
                 spec.bound_bytes(data.len()),
                 max_uniform_buffer_range,
             )?;
+            let patch_off = indirect_ubo_patch.and_then(|(src_buf, src_off, patches)| {
+                patches
+                    .iter()
+                    .find(|&&(st, sl, off)| {
+                        st == spec.stage && sl == spec.slot && off.saturating_add(8) <= upload_u64
+                    })
+                    .map(|&(_, _, off)| (src_buf, src_off, off))
+            });
+            let eff_cbuf_id = if patch_off.is_some() { 0 } else { cbuf_id };
             let (buf, offset) = alloc_or_keep_cbuf(
                 data,
-                cbuf_id,
+                eff_cbuf_id,
                 upload_u64,
                 upload_usize,
                 transient,
                 all_ubos_persistent,
             )?;
+            if let Some((src_buf, src_off, patch_byte_off)) = patch_off
+                && let Some(copies) = ubo_gpu_copies.as_deref_mut()
+            {
+                *all_ubos_persistent = false;
+                copies.push((
+                    src_buf,
+                    src_off,
+                    buf,
+                    offset.saturating_add(patch_byte_off),
+                    8,
+                ));
+            }
             Ok((buf, offset, upload_u64))
         };
-        if in_binding_order && !has_resident_ubos {
+        if in_binding_order && !has_resident_ubos && !has_indirect_ubo_patches {
             for (binding_idx, (spec, &(_, _, data))) in
                 pipe.cbuf_bindings.iter().zip(cbufs.iter()).enumerate()
             {

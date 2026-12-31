@@ -18,7 +18,8 @@ use ash::vk::{
     PipelineStageFlags as Stg,
 };
 use viberden_gpu_core::maxwell::list_indirect::{
-    DRAW_CALL_WORDS, ListDrawWords, SLOT_COUNT, SLOT_WORDS,
+    COMPUTE_SLOT_WORDS, DRAW_CALL_WORDS, INDEXED_DRAW_CALL_WORDS, ListDrawWords, SLOT_COUNT,
+    SLOT_WORDS,
 };
 
 use super::requests::ResidentSsboUpdate;
@@ -27,10 +28,14 @@ use super::{Maxwell3dVkSession, Res, finished_err};
 use crate::resources::{VkBufferEntry, dev_handles};
 use crate::{VkBackendError as E, VkHeadlessContext};
 
-/// Stride in bytes of one slot in [`ListSlotBuffer`] (cache-line aligned, disjoint sub-regions).
+/// Stride in bytes of one slot in [`ListSlotBuffer`] (cache-line aligned, disjoint sub-regions):
+/// - `[0..20)`: raw 5 words (`VkDrawIndexedIndirectCommand` when `count == 5`, readback, `LandListWord`)
+/// - `[20..32)`: `VkDispatchIndirectCommand` (`x, y & 0xFFFF, z & 0xFFFF`)
+/// - `[32..48)`: `VkDrawIndirectCommand` (`vertexCount, 1, firstVertex, 0`)
+/// - `[48..60)`: `VkDrawMeshTasksIndirectCommandEXT` (`groupCountX, 1, 1`)
 pub(super) const SLOT_BYTES: u64 = 64;
 const RAW_WORD_BYTES: u64 = (SLOT_WORDS as u64) * 4;
-const DISPATCH_OFFSET: u64 = 16;
+const DISPATCH_OFFSET: u64 = 20;
 const DRAW_OFFSET: u64 = 32;
 const MESH_DRAW_OFFSET: u64 = 48;
 const READBACK_CHUNK_SLOTS: usize = 16;
@@ -48,6 +53,12 @@ pub(crate) enum ListSnapshotSrc {
 pub(super) struct ListSlotBuffer {
     buffer: Option<VkBufferEntry>,
     readback: Option<VkBufferEntry>,
+    /// Direct zero-copy resident-SSBO bindings `(content_id, vk_buf, offset)` for 5-word
+    /// `DrawElementsIndirect` slots whose arguments already live in a `VkDrawIndexedIndirectCommand`-
+    /// compatible resident SSBO. Avoids ending the active render pass and copying 20 bytes per draw!
+    direct_indexed: Vec<Option<(u64, vk::Buffer, u64)>>,
+    /// Compact list of slot indices currently populated in `direct_indexed` (typically 0 or 1).
+    direct_indexed_slots: Vec<u32>,
 }
 
 fn barrier_before_write(
@@ -196,6 +207,66 @@ impl ListSlotBuffer {
         ))
     }
 
+    #[inline]
+    pub(super) fn has_direct_indexed(&self) -> bool {
+        !self.direct_indexed_slots.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn direct_indexed_content_id(&self, slot: u32) -> Option<u64> {
+        self.direct_indexed
+            .get(slot as usize)
+            .and_then(|entry| *entry)
+            .map(|(cid, _, _)| cid)
+    }
+
+    #[inline]
+    pub(super) fn set_direct_indexed(
+        &mut self,
+        slot: u32,
+        content_id: u64,
+        buf: vk::Buffer,
+        offset: u64,
+    ) {
+        if slot >= SLOT_COUNT {
+            return;
+        }
+        let idx = slot as usize;
+        if self.direct_indexed.is_empty() {
+            self.direct_indexed.resize(SLOT_COUNT as usize, None);
+        }
+        if let Some(cell) = self.direct_indexed.get_mut(idx) {
+            if cell.is_none() {
+                self.direct_indexed_slots.push(slot);
+            }
+            *cell = Some((content_id, buf, offset));
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_direct_indexed(&mut self, slot: u32) {
+        if self.direct_indexed_slots.is_empty() || slot >= SLOT_COUNT {
+            return;
+        }
+        if let Some(cell) = self.direct_indexed.get_mut(slot as usize)
+            && cell.take().is_some()
+            && let Some(pos) = self.direct_indexed_slots.iter().position(|&s| s == slot)
+        {
+            self.direct_indexed_slots.swap_remove(pos);
+        }
+    }
+
+    pub(super) fn indexed_draw_arguments(&self, slot: u32) -> Option<(vk::Buffer, u64)> {
+        if slot >= SLOT_COUNT {
+            return None;
+        }
+        if let Some(&Some((_, buf, off))) = self.direct_indexed.get(slot as usize) {
+            return Some((buf, off));
+        }
+        let buf = self.buffer.as_ref()?.buffer;
+        Some((buf, u64::from(slot).saturating_mul(SLOT_BYTES)))
+    }
+
     pub(super) fn mesh_draw_arguments(&self, slot: u32) -> Option<(vk::Buffer, u64)> {
         if slot >= SLOT_COUNT {
             return None;
@@ -210,6 +281,8 @@ impl ListSlotBuffer {
     }
 
     pub(super) fn destroy(&mut self, ctx: &VkHeadlessContext) {
+        self.direct_indexed.clear();
+        self.direct_indexed_slots.clear();
         if let Some(entry) = self.buffer.take() {
             entry.destroy(ctx);
         }
@@ -220,6 +293,68 @@ impl ListSlotBuffer {
 }
 
 impl Maxwell3dVkSession {
+    /// Materializes any live direct resident-SSBO indirect slots matching `filter_content_id`
+    /// (or all live direct slots when `None`), skipping `except_slot`, by copying their 20-byte
+    /// payload into `list_slots.buffer` before the backing SSBO is mutated, evicted, or read back.
+    pub(super) fn materialize_direct_list_slots_except(
+        &mut self,
+        filter_content_id: Option<u64>,
+        except_slot: Option<u32>,
+    ) -> Res<()> {
+        if self.list_slots.direct_indexed_slots.is_empty() {
+            return Ok(());
+        }
+        let mut to_copy: Vec<(u32, vk::Buffer, u64)> = Vec::new();
+        for &slot in &self.list_slots.direct_indexed_slots {
+            if except_slot == Some(slot) {
+                continue;
+            }
+            if let Some(&Some((cid, buf, off))) = self.list_slots.direct_indexed.get(slot as usize)
+                && filter_content_id.is_none_or(|want| want == cid)
+            {
+                to_copy.push((slot, buf, off));
+            }
+        }
+        if to_copy.is_empty() {
+            return Ok(());
+        }
+        let cb = self.acquire_batched_command_buffer()?;
+        let dev = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            dev.clone()
+        };
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+        let dst = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            self.list_slots.ensure_buffer(ctx, &dev, cb)?
+        };
+        let word_bytes = u64::from(INDEXED_DRAW_CALL_WORDS).saturating_mul(4);
+        for (slot, src_buf, src_off) in to_copy {
+            let base = u64::from(slot).saturating_mul(SLOT_BYTES);
+            barrier_before_write(
+                &dev,
+                cb,
+                Some((src_buf, src_off, word_bytes)),
+                dst,
+                base,
+                SLOT_BYTES,
+            );
+            let region = [vk::BufferCopy {
+                src_offset: src_off,
+                dst_offset: base,
+                size: word_bytes,
+            }];
+            // SAFETY: `cb` is outside any render pass; `src_buf` and `dst` ranges are validated.
+            unsafe { dev.cmd_copy_buffer(cb, src_buf, dst, &region) };
+            barrier_after_write(&dev, cb, dst, base, SLOT_BYTES);
+            self.list_slots.clear_direct_indexed(slot);
+        }
+        self.pending_ops = self.pending_ops.saturating_add(1);
+        Ok(())
+    }
+
     /// Records an SL-5 snapshot copying `count` 32-bit words into `slot` (outside any render pass).
     pub(crate) fn snapshot_list_words(
         &mut self,
@@ -240,6 +375,28 @@ impl Maxwell3dVkSession {
         if !ssbo_updates.is_empty() {
             self.upload_resident_ssbos(ssbo_updates)?;
         }
+        let word_bytes = u64::from(count).saturating_mul(4);
+        // Zero-copy, zero-render-pass-break fast path for 5-word `DrawElementsIndirect`: the 5
+        // words in the resident SSBO are already a native 20-byte `VkDrawIndexedIndirectCommand`.
+        // `flush_pending_cp_barriers_all` (with `Acc::INDIRECT_COMMAND_READ`) synchronizes any
+        // prior compute/transfer write once before the render pass begins, so consecutive indirect
+        // draws stay inside one unbroken render pass with zero copies or barriers!
+        if u32::from(count) == INDEXED_DRAW_CALL_WORDS
+            && draw_words.is_none()
+            && let ListSnapshotSrc::ResidentSsbo { content_id, offset } = *src
+        {
+            let Some((src_buf, src_size)) = self.resident_ssbos.buffer_for_content_id(content_id)
+            else {
+                return Err(E::RecorderStateViolation("list_snapshot_missing_ssbo"));
+            };
+            if offset.saturating_add(word_bytes) > src_size {
+                return Err(E::RecorderStateViolation("list_snapshot_ssbo_oob"));
+            }
+            self.list_slots
+                .set_direct_indexed(slot, content_id, src_buf, offset);
+            return Ok(());
+        }
+        self.list_slots.clear_direct_indexed(slot);
         let cb = self.acquire_batched_command_buffer()?;
         let dev = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -254,7 +411,6 @@ impl Maxwell3dVkSession {
             self.list_slots.ensure_buffer(ctx, &dev, cb)?
         };
         let base = u64::from(slot).saturating_mul(SLOT_BYTES);
-        let word_bytes = u64::from(count).saturating_mul(4);
 
         match *src {
             ListSnapshotSrc::ResidentSsbo { content_id, offset } => {
@@ -332,7 +488,7 @@ impl Maxwell3dVkSession {
                         copy(4, DISPATCH_OFFSET + 4, 2),
                         copy(8, DISPATCH_OFFSET + 8, 2),
                     ];
-                    let copies: &[vk::BufferCopy] = if u32::from(count) == SLOT_WORDS {
+                    let copies: &[vk::BufferCopy] = if u32::from(count) == COMPUTE_SLOT_WORDS {
                         &with_grid
                     } else {
                         &words
@@ -373,7 +529,7 @@ impl Maxwell3dVkSession {
                             1,
                         );
                     }
-                } else if u32::from(count) == SLOT_WORDS {
+                } else if u32::from(count) == COMPUTE_SLOT_WORDS {
                     let disp_vals = [raw[0], raw[1] & 0xFFFF, raw[2] & 0xFFFF];
                     for (k, &v) in disp_vals.iter().enumerate() {
                         let off = base
@@ -415,6 +571,9 @@ impl Maxwell3dVkSession {
         let byte_len = u64::from(count).saturating_mul(4);
         if !ssbo_updates.is_empty() {
             self.upload_resident_ssbos(ssbo_updates)?;
+        }
+        if self.list_slots.has_direct_indexed() {
+            self.materialize_direct_list_slots_except(None, None)?;
         }
         let cb = self.acquire_batched_command_buffer()?;
         let dev = {
@@ -511,6 +670,9 @@ impl Maxwell3dVkSession {
         let mut out = vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)];
         if slots.is_empty() {
             return Ok(out);
+        }
+        if self.list_slots.has_direct_indexed() {
+            self.materialize_direct_list_slots_except(None, None)?;
         }
         let Some(src_buf) = self.list_slots.buffer.as_ref().map(|e| e.buffer) else {
             return Ok(out);

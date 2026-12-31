@@ -1852,7 +1852,14 @@ impl Maxwell3dVkSession {
                 let dev = dev.clone();
                 self.flush_pending_cp_barriers(&dev, cb);
             }
-            let graphics = Stg::VERTEX_INPUT.bitor(graphics_shader_stages(&self.device_limits));
+            if self.list_slots.has_direct_indexed() {
+                for &(_, id, _, _) in resident_writable_ssbos.iter() {
+                    self.materialize_direct_list_slots_except(Some(id), None)?;
+                }
+            }
+            let graphics = Stg::VERTEX_INPUT
+                .bitor(Stg::DRAW_INDIRECT)
+                .bitor(graphics_shader_stages(&self.device_limits));
             let written = (resident_storage_views.iter()).filter(|(.., written)| *written);
             let readers = self.pending_reads.before_writes(
                 resident_writable_ssbos.iter().map(|&(_, id, _, _)| id),

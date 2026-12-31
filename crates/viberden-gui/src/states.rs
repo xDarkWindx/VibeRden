@@ -27,6 +27,8 @@ pub(crate) struct GameStates {
     made: [Option<SystemTime>; PLACES],
     last: usize,
     saving: Option<(usize, Receiver<Result<(), String>>)>,
+    /// What the player wants to load once the file that is being written is complete.
+    next: Option<usize>,
 }
 
 /// The folder name of a game: what is left of `key` when a path cannot hold all of it.
@@ -86,6 +88,21 @@ impl GameStates {
         let path = self.path(place).filter(|path| path.is_file())?;
         self.last = place;
         Some(path)
+    }
+
+    /// Whether `place` can be loaded now. While a state is being written that waits for its end:
+    /// the game goes on before the file is complete, and what is there until then is the old one.
+    pub(crate) fn can_load_now(&mut self, place: usize) -> bool {
+        self.next = self.is_saving().then_some(place);
+        !self.is_saving()
+    }
+
+    /// The place that waited for the end of a save, once.
+    pub(crate) fn take_next(&mut self) -> Option<usize> {
+        if self.is_saving() {
+            return None;
+        }
+        self.next.take()
     }
 
     /// Asks the emulator behind `pipe` to write its session into `place`.
@@ -161,5 +178,20 @@ mod tests {
         assert_eq!(folder_name(r"D:\jogos\a.nro"), "D__jogos_a_nro");
         let long = folder_name(&format!("{}fim", "x".repeat(200)));
         assert_eq!((long.len(), long.ends_with("fim")), (80, true));
+    }
+
+    #[test]
+    fn loading_waits_for_the_file_that_is_being_written() {
+        let mut states = GameStates::default();
+        assert!(states.can_load_now(2));
+        assert_eq!(states.take_next(), None);
+        let (answer, saved) = mpsc::channel();
+        states.saving = Some((1, saved));
+        assert!(!states.can_load_now(1));
+        assert_eq!(states.take_next(), None);
+        answer.send(Ok(())).unwrap();
+        assert_eq!(states.poll(), Some(Ok(1)));
+        assert_eq!(states.take_next(), Some(1));
+        assert_eq!(states.take_next(), None);
     }
 }

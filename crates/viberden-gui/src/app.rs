@@ -580,8 +580,10 @@ impl VibeRdenApp {
             StateCommand::Save(place) => {
                 if let Some(pipe) = self.runner.control_pipe() {
                     self.states.save(place, pipe, ctx);
+                    self.runner.writes_state = self.states.is_saving();
                 }
             }
+            StateCommand::Load(place) if !self.states.can_load_now(place) => {}
             StateCommand::Load(place) => match self.states.load(place) {
                 Some(path) => {
                     self.runner.set_next_state(path);
@@ -600,6 +602,10 @@ impl VibeRdenApp {
     fn follow_states(&mut self, ctx: &egui::Context) {
         if let Some(Err(err)) = self.states.poll() {
             self.status_banner = Some(format!("O estado não foi salvo: {err}"));
+        }
+        self.runner.writes_state = self.states.is_saving();
+        if let Some(place) = self.states.take_next() {
+            self.apply_state_command(StateCommand::Load(place), ctx);
         }
         if !self.runner.is_running() || self.remapping_action.is_some() {
             return;

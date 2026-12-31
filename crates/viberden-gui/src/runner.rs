@@ -585,6 +585,8 @@ pub(crate) struct CliRunner {
     rx: Option<Receiver<RunnerEvent>>,
     stop_rx: Option<Receiver<StopOutcome>>,
     stop_thread: Option<thread::JoinHandle<()>>,
+    /// A save state is being written: the emulator gets the time for that when it has to end.
+    pub(crate) writes_state: bool,
     pending_launch: Option<PendingLaunch>,
     child: Arc<Mutex<Option<Child>>>,
     latest_frame: Arc<Mutex<Option<egui::ColorImage>>>,
@@ -719,6 +721,7 @@ impl Default for CliRunner {
             rx: None,
             stop_rx: None,
             stop_thread: None,
+            writes_state: false,
             pending_launch: None,
             child: Arc::new(Mutex::new(None)),
             latest_frame: Arc::new(Mutex::new(None)),
@@ -1111,13 +1114,14 @@ impl CliRunner {
         );
     }
 
-    /// Initiates a non-blocking graceful `quit` over the active control pipe (up to 5000 ms),
+    /// Initiates a non-blocking graceful `quit` over the active control pipe (up to 5000 ms, or a
+    /// minute while the emulator writes a save state),
     /// falling back to hard termination on a background thread so the GUI UI thread never stalls.
     pub(crate) fn stop(&mut self) {
-        const GRACEFUL_QUIT_BUDGET: Duration = Duration::from_millis(5000);
         const QUIT_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
         const GRACEFUL_QUIT_POLL_MS: u64 = 25;
 
+        let quit_budget = Duration::from_secs(if self.writes_state { 60 } else { 5 });
         self.pending_launch = None;
         self.using_native_swapchain = false;
         self.receiver_stop.store(true, Ordering::Release);
@@ -1161,7 +1165,7 @@ impl CliRunner {
                     if let Some(ref pipe) = active_pipe
                         && request_graceful_quit_on_pipe_with_timeout(pipe, QUIT_ACK_TIMEOUT)
                     {
-                        while stop_started.elapsed() < GRACEFUL_QUIT_BUDGET {
+                        while stop_started.elapsed() < quit_budget {
                             if child.try_wait().ok().flatten().is_some() {
                                 exited_gracefully = true;
                                 break;

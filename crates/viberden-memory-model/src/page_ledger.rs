@@ -3376,13 +3376,22 @@ impl PageLedger {
             true
         };
 
+        let has_remaining_in_range = !owner_removed
+            && start_page.get() < end_page.get()
+            && self.producer_extents.get(&owner).is_some_and(|exts| {
+                let range_start = page_byte_bounds(start_page).0;
+                let range_end =
+                    page_byte_bounds(PageIndex::new(end_page.get().saturating_sub(1))).1;
+                extent_slice_intersects_range(exts, range_start, range_end)
+            });
+
         let mut any_still_producer = false;
         let mut any_cleared = false;
         let mut pages_to_recompute: Vec<PageIndex> = Vec::new();
         let no_landings = self.page_landings.is_empty();
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
-            let owner_still_on_page = if owner_removed {
+            let owner_still_on_page = if !has_remaining_in_range {
                 false
             } else {
                 let (page_start, page_end) = page_byte_bounds(page);
@@ -5737,31 +5746,44 @@ fn subtract_extent_range(
     cut_end: u64,
     predicate: impl Fn(&ProducerExtent) -> bool,
 ) {
-    let mut updated = Vec::with_capacity(extents.len());
-    for ext in extents.drain(..) {
+    if cut_start >= cut_end || extents.is_empty() {
+        return;
+    }
+    let first = first_ending_after(extents, cut_start);
+    let under_len = extents_on(extents, cut_start, cut_end).len();
+    if under_len == 0 {
+        return;
+    }
+    let after = first.saturating_add(under_len);
+    let mut replacement: Vec<ProducerExtent> = Vec::with_capacity(under_len.saturating_add(1));
+    let mut changed = false;
+    for &ext in extents.get(first..after).unwrap_or_default() {
         let ext_start = ext.paddr.get();
         let ext_end = ext.end_paddr();
-        if ext_end <= cut_start || ext_start >= cut_end || !predicate(&ext) {
-            updated.push(ext);
+        if !predicate(&ext) {
+            replacement.push(ext);
             continue;
         }
+        changed = true;
         if ext_start < cut_start {
             let left_len = cut_start.saturating_sub(ext_start);
-            updated.push(ProducerExtent {
+            replacement.push(ProducerExtent {
                 len: ByteLen::new(left_len),
                 ..ext
             });
         }
         if ext_end > cut_end {
             let right_len = ext_end.saturating_sub(cut_end);
-            updated.push(ProducerExtent {
+            replacement.push(ProducerExtent {
                 paddr: GuestPAddr::new(cut_end),
                 len: ByteLen::new(right_len),
                 ..ext
             });
         }
     }
-    *extents = updated;
+    if changed {
+        let _ = extents.splice(first..after, replacement);
+    }
 }
 
 /// Subtracts sorted, disjoint `cuts` from sorted, disjoint `extents` in O(E + C), returning the
@@ -5915,11 +5937,11 @@ fn summarize_owner_intervals_extents(
     let mut has_matching = false;
     let mut max_gen = 0_u64;
     let mut max_work = 0_u64;
-    for ext in extents {
-        let intersects = intervals
-            .iter()
-            .any(|&(start, end)| ext.paddr.get() < end && ext.end_paddr() > start);
-        if intersects {
+    for &(start, end) in intervals {
+        if start >= end {
+            continue;
+        }
+        for ext in extents_on(extents, start, end) {
             has_intersecting = true;
             max_gen = max_gen.max(ext.arm_gen);
             max_work = max_work.max(ext.write_pos.work_seq.get());

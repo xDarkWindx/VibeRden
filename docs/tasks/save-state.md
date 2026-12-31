@@ -6,7 +6,7 @@ arquivo quando o trabalho fechar.
 ## Onde está
 
 - Branch local **`claude/save-load-state-optimization-69c009`** (worktree em `.claude/worktrees/`), que segue de `d7799a2b`,
-  a ponta da `exp/save-state`. **Nada foi enviado ao remoto.** Já contém `origin/exp/ocarina-60-locked` até `83fd0550`.
+  a ponta da `exp/save-state`. **Nada foi enviado ao remoto.** Já contém `origin/exp/ocarina-60-locked` até `c15e0eb4`.
 - Pedido do usuário: juntar a `exp/ocarina-60-locked` de tempos em tempos, sem enviar nada nessa rotina, e acelerar a carga.
 - Os 60 FPS de Ocarina estão com o agente `nvidia-sala`, dono da `exp/ocarina-60-locked`.
 - Ordem do usuário para desempenho desde 2026-12-30: só otimizar e olhar a imagem (FE e Ocarina, parado e girando);
@@ -79,9 +79,10 @@ arquivo quando o trabalho fechar.
 
 - `E:\Temp\oot-60fps\cl\`: `cli-wt.ps1 -Name sN -Repo <worktree>` (build do CLI; a GUI é `cargo build -p viberden-gui`, copiada para
   `sN\bin`), `ld.sh <nome> <jogo> <build>...` (uma carga por build, tempo até o primeiro quadro), `exit.ps1` (tempo para fechar),
-  `exitprof.sh` (perfil de quem fecha), `round.sh` (salva, carrega, salva dali, carrega), `ab.sh` + `white.ps1` (fotos em série e
+  `exitprof.sh` (perfil de quem fecha), `chk.sh <build>` (conferência depois de um merge: nos dois jogos carrega,
+  salva dali e carrega de novo), `round.sh` (o mesmo a partir do boot), `ab.sh` + `white.ps1` (fotos em série e
   áreas brancas nelas), `st.sh`, `g.py`, `sheet.ps1`. Builds: `s16` = `87c44cef`, `s17` = `d7799a2b`, `s19` = `41c6dac8`,
-  `s20` = `6e03b814`, `s24` = `caa281f9`.
+  `s20` = `6e03b814`, `s24` = `caa281f9`, `s25` = `847a9eba` (merge do `c15e0eb4`).
 - `E:\Temp\oot-60fps\ui\ui.ps1`: abre a GUI de verdade com uma pasta de usuário à parte, aperta F5/F9/F11 e fotografa a janela.
 - `E:\Temp\oot-60fps\state\files\{fe,oot,parked}.vrstate`; `again` e `tmp` são sobrescritos pelas rodadas.
 - Agent mail: roda neste PC, numa aba do Terminal (`am serve-http`), e para se o app fechar. Como entrar:

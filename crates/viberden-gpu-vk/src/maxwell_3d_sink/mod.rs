@@ -621,6 +621,7 @@ impl VkMaxwell3dSink {
             draw_seq: 0,
             stage_tex_bank_memo: [FxHashMap::default(), FxHashMap::default()],
             last_stage_tex_memo: [FxHashMap::default(), FxHashMap::default()],
+            last_stage_tex_hit_mh: [0, 0],
             changed_mappings: stage_memory::ChangedMappings::default(),
             stage_tex_bank_seen: [
                 vec![0u64; 65_536].into_boxed_slice(),

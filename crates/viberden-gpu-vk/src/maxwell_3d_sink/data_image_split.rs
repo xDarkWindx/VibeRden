@@ -854,16 +854,34 @@ impl SplitDataStage {
         phys_ranges: &[(u64, u64)],
         bus: Option<&dyn GpuMemoryBus>,
     ) {
+        // Synthesize a non-zero signature for unkeyed callers (e.g. ZPass reports, compute storage
+        // images, clears, blits) so repeated non-overlapping invalidations hit `inval_sig_cache`
+        // in O(1) across `cbuf_read_cache`, `ssbo_content_cache`, and `geom_buffer_cache`.
+        let eff_sig = if sig != 0 {
+            sig
+        } else if phys_ranges.len() <= 256 {
+            let mut h: u64 = 0x517C_C1B7_2722_0A95;
+            for &(pa, len) in phys_ranges {
+                h = h
+                    .rotate_left(5)
+                    .wrapping_add(pa ^ len.rotate_left(23))
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+            h.max(1)
+        } else {
+            0
+        };
         let meta = phys_mask_for_ranges(phys_ranges);
-        let _ = (self.data.cbuf_read_cache).invalidate_phys_ranges_with_sig(sig, phys_ranges, meta);
+        let _ =
+            (self.data.cbuf_read_cache).invalidate_phys_ranges_with_sig(eff_sig, phys_ranges, meta);
         let _ = (self.data.ssbo_content_cache).invalidate_phys_ranges_with_sig(
-            sig,
+            eff_sig,
             phys_ranges,
             meta,
             bus,
         );
         let _ = (self.data.geom_buffer_cache).invalidate_phys_ranges_with_sig(
-            sig,
+            eff_sig,
             phys_ranges,
             meta,
         );

@@ -899,6 +899,7 @@ impl UndoJournal {
         consumed_seq: u64,
         pw_slice: &[(PA, &'a [u8])],
         total_bytes: usize,
+        scratch: &mut UndoWriteScratch,
         pa_raw: impl Fn(PA) -> u64,
         mut read_if_changed: F,
         out_dirty: &mut [(PA, &'a [u8])],
@@ -921,24 +922,26 @@ impl UndoJournal {
         if !fast_fits {
             return Ok(None);
         }
-        // Small-batch lock-free pre-stage: compare against guest DRAM into an L1 stack buffer
-        // BEFORE acquiring `self.inner.lock()` so unchanged inline cbuf writes skip the mutex
-        // entirely and changed writes hold `self.inner` only for an L1 memcpy (zero DRAM latency
-        // under lock).
-        const STACK_STAGE_BYTES: usize = 512;
-        const STACK_STAGE_RUNS: usize = 16;
-        if total_bytes <= STACK_STAGE_BYTES && n <= STACK_STAGE_RUNS {
-            let mut stack_buf = [0_u8; STACK_STAGE_BYTES];
-            let mut stack_meta = [(0_u64, 0_usize, 0_usize); STACK_STAGE_RUNS];
-            let mut stack_off = 0_usize;
+        // Small-batch lock-free pre-stage: compare against guest DRAM directly into caller's
+        // already-warm `scratch.bytes` (avoiding per-call stack zero-fills!) BEFORE acquiring
+        // `self.inner.lock()` so unchanged inline cbuf writes skip the mutex entirely and changed
+        // writes hold `self.inner` only for an L1 memcpy (zero DRAM latency under lock).
+        const STAGE_MAX_BYTES: usize = 4096;
+        const STAGE_MAX_RUNS: usize = 64;
+        if total_bytes <= STAGE_MAX_BYTES && n <= STAGE_MAX_RUNS {
+            if scratch.bytes.len() < total_bytes {
+                scratch.bytes.resize(total_bytes, 0);
+            }
+            scratch.meta.clear();
+            let mut stage_off = 0_usize;
             let mut dirty_n = 0_usize;
             for &(pa, src) in pw_slice {
                 let len = src.len();
                 if len == 0 {
                     continue;
                 }
-                let next_off = stack_off.saturating_add(len);
-                let Some(dst) = stack_buf.get_mut(stack_off..next_off) else {
+                let next_off = stage_off.saturating_add(len);
+                let Some(dst) = scratch.bytes.get_mut(stage_off..next_off) else {
                     return Ok(None);
                 };
                 match read_if_changed(pa, src, dst) {
@@ -948,9 +951,9 @@ impl UndoJournal {
                             return Ok(None);
                         };
                         *out_slot = (pa, src);
-                        stack_meta[dirty_n] = (pa_raw(pa), stack_off, len);
+                        scratch.meta.push((pa_raw(pa), len, stage_off));
                         dirty_n = dirty_n.saturating_add(1);
-                        stack_off = next_off;
+                        stage_off = next_off;
                     }
                     None => return Ok(None),
                 }
@@ -980,23 +983,23 @@ impl UndoJournal {
             }
             let fits = guard.entries.is_empty()
                 || (guard.entries.len().saturating_add(dirty_n) <= guard.max_entries
-                    && guard.live_bytes.saturating_add(stack_off) <= guard.max_bytes);
+                    && guard.live_bytes.saturating_add(stage_off) <= guard.max_bytes);
             if !fits {
                 return Ok(None);
             }
             Self::maybe_compact(&mut guard);
             let was_empty = guard.entries.is_empty();
             let base_off = guard.arena_end;
-            let Some(arena_end) = base_off.checked_add(stack_off) else {
+            let Some(arena_end) = base_off.checked_add(stage_off) else {
                 return Ok(None);
             };
             if arena_end > guard.arena.len() {
                 guard.arena.resize(arena_end, 0);
             }
-            guard.arena[base_off..arena_end].copy_from_slice(&stack_buf[..stack_off]);
+            guard.arena[base_off..arena_end].copy_from_slice(&scratch.bytes[..stage_off]);
             guard.arena_end = arena_end;
             let mut dirty_words = 0_u64;
-            for &(raw, rel_off, len) in &stack_meta[..dirty_n] {
+            for &(raw, len, rel_off) in &scratch.meta {
                 guard.entries.push_back(UndoEntry {
                     op_seq,
                     pa: raw,

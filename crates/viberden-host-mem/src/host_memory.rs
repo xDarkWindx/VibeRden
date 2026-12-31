@@ -951,7 +951,6 @@ fn sync_shared_fastmem_for_physical_pages(
         .lock()
         .map_err(|_| HostMemoryError::GatePoisoned)?;
     let hp_bytes = binding.arena.host_page_size().get();
-    let gran = binding.arena.view_granularity();
 
     // Zero-allocation fast path for single-page updates (CPU fastmem write/read faults).
     if let [pa_page] = pages {
@@ -969,27 +968,27 @@ fn sync_shared_fastmem_for_physical_pages(
             if let Some(tr) = mirror.prot_table.set_subpage_protection(vpage, eff)
                 && let Some(off) = tr.host_page_index.get().checked_mul(hp_bytes)
             {
-                let gran_va = off.checked_div(gran).unwrap_or(0).saturating_mul(gran);
-                if binding.arena.mapped_paddr_for_granule(gran_va).is_some() {
-                    if binding
-                        .arena
-                        .protect_range(off, hp_bytes, tr.new_protect)
-                        .is_ok()
-                    {
+                match binding
+                    .arena
+                    .protect_shared_unlocked(off, hp_bytes, tr.new_protect)
+                {
+                    Ok(true) => {
                         protection_updates.fetch_add(1, Ordering::Relaxed);
                         record_protect_kind(tr.new_protect, site);
-                    } else {
+                        if tr.new_protect == VmProtect::ReadWrite {
+                            device_memory.mark_physical_dirty(
+                                GuestPAddr::new(
+                                    mapped_pa.page_index().get().saturating_mul(GUEST_PAGE_SIZE),
+                                ),
+                                ByteLen::new(GUEST_PAGE_SIZE),
+                            );
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
                         binding.faulted.store(true, Ordering::Release);
                         vm_failures.fetch_add(1, Ordering::Relaxed);
                         return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
-                    }
-                    if tr.new_protect == VmProtect::ReadWrite {
-                        device_memory.mark_physical_dirty(
-                            GuestPAddr::new(
-                                mapped_pa.page_index().get().saturating_mul(GUEST_PAGE_SIZE),
-                            ),
-                            ByteLen::new(GUEST_PAGE_SIZE),
-                        );
                     }
                 }
             }
@@ -1088,52 +1087,42 @@ fn sync_shared_fastmem_for_physical_pages(
             let Some(tr_bytes) = tr.count.checked_mul(hp_bytes) else {
                 continue;
             };
-            let mut cur_off = tr_off;
-            let end_off = tr_off.saturating_add(tr_bytes);
-            while cur_off < end_off {
-                let gran_va = cur_off.checked_div(gran).unwrap_or(0).saturating_mul(gran);
-                let chunk_end = gran_va.saturating_add(gran).min(end_off);
-                let chunk_len = chunk_end.saturating_sub(cur_off);
-                if chunk_len == 0 {
-                    break;
-                }
-                if binding.arena.mapped_paddr_for_granule(gran_va).is_some() {
-                    if let Some(last) = runs.last_mut()
-                        && last.0.saturating_add(last.1) == cur_off
-                        && last.2 == tr.new_protect
+            if tr_bytes == 0 {
+                continue;
+            }
+            if let Some(last) = runs.last_mut()
+                && last.0.saturating_add(last.1) == tr_off
+                && last.2 == tr.new_protect
+            {
+                last.1 = last.1.saturating_add(tr_bytes);
+            } else {
+                runs.push((tr_off, tr_bytes, tr.new_protect));
+            }
+            if tr.new_protect == VmProtect::ReadWrite && per == 1 {
+                let sub_pages_off = tr_off
+                    .checked_div(GUEST_PAGE_SIZE)
+                    .unwrap_or(0)
+                    .saturating_sub(va_start);
+                let sub_pages = tr_bytes.checked_div(GUEST_PAGE_SIZE).unwrap_or(0);
+                let dirty_pa = pa_start
+                    .saturating_add(sub_pages_off)
+                    .saturating_mul(GUEST_PAGE_SIZE);
+                let dirty_len = sub_pages.saturating_mul(GUEST_PAGE_SIZE);
+                if dirty_len > 0 {
+                    if let Some(last) = dirty_pa_runs.last_mut()
+                        && last.0.saturating_add(last.1) == dirty_pa
                     {
-                        last.1 = last.1.saturating_add(chunk_len);
+                        last.1 = last.1.saturating_add(dirty_len);
                     } else {
-                        runs.push((cur_off, chunk_len, tr.new_protect));
-                    }
-                    if tr.new_protect == VmProtect::ReadWrite && per == 1 {
-                        let sub_pages_off = cur_off
-                            .checked_div(GUEST_PAGE_SIZE)
-                            .unwrap_or(0)
-                            .saturating_sub(va_start);
-                        let sub_pages = chunk_len.checked_div(GUEST_PAGE_SIZE).unwrap_or(0);
-                        let dirty_pa = pa_start
-                            .saturating_add(sub_pages_off)
-                            .saturating_mul(GUEST_PAGE_SIZE);
-                        let dirty_len = sub_pages.saturating_mul(GUEST_PAGE_SIZE);
-                        if dirty_len > 0 {
-                            if let Some(last) = dirty_pa_runs.last_mut()
-                                && last.0.saturating_add(last.1) == dirty_pa
-                            {
-                                last.1 = last.1.saturating_add(dirty_len);
-                            } else {
-                                dirty_pa_runs.push((dirty_pa, dirty_len));
-                            }
-                        }
-                    } else if tr.new_protect == VmProtect::ReadWrite {
-                        let dirty_pa = pa_start.saturating_mul(GUEST_PAGE_SIZE);
-                        let dirty_len = va_len.saturating_mul(GUEST_PAGE_SIZE);
-                        if dirty_len > 0 {
-                            dirty_pa_runs.push((dirty_pa, dirty_len));
-                        }
+                        dirty_pa_runs.push((dirty_pa, dirty_len));
                     }
                 }
-                cur_off = chunk_end;
+            } else if tr.new_protect == VmProtect::ReadWrite {
+                let dirty_pa = pa_start.saturating_mul(GUEST_PAGE_SIZE);
+                let dirty_len = va_len.saturating_mul(GUEST_PAGE_SIZE);
+                if dirty_len > 0 {
+                    dirty_pa_runs.push((dirty_pa, dirty_len));
+                }
             }
         }
     }
@@ -1143,17 +1132,20 @@ fn sync_shared_fastmem_for_physical_pages(
     }
 
     for &(run_start, run_len, prot) in runs.iter() {
-        if binding
+        match binding
             .arena
-            .protect_range(run_start, run_len, prot)
-            .is_ok()
+            .protect_shared_unlocked(run_start, run_len, prot)
         {
-            protection_updates.fetch_add(1, Ordering::Relaxed);
-            record_protect_kind(prot, site);
-        } else {
-            binding.faulted.store(true, Ordering::Release);
-            vm_failures.fetch_add(1, Ordering::Relaxed);
-            return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
+            Ok(true) => {
+                protection_updates.fetch_add(1, Ordering::Relaxed);
+                record_protect_kind(prot, site);
+            }
+            Ok(false) => {}
+            Err(_) => {
+                binding.faulted.store(true, Ordering::Release);
+                vm_failures.fetch_add(1, Ordering::Relaxed);
+                return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
+            }
         }
     }
 
@@ -1400,6 +1392,7 @@ pub struct HostMemory<T, L> {
     fastmem_vm_failures: AtomicU64,
     fastmem_rollback_failures: AtomicU64,
     fastmem_drain_failures: AtomicU64,
+    fastmem_cb_diag_enabled: AtomicBool,
     fastmem_cb_unmapped: AtomicU64,
     fastmem_cb_protected: AtomicU64,
     fastmem_cb_marked: AtomicU64,
@@ -1718,6 +1711,7 @@ impl<T, L> HostMemory<T, L> {
             fastmem_vm_failures: AtomicU64::new(0),
             fastmem_rollback_failures: AtomicU64::new(0),
             fastmem_drain_failures: AtomicU64::new(0),
+            fastmem_cb_diag_enabled: AtomicBool::new(cfg!(test)),
             fastmem_cb_unmapped: AtomicU64::new(0),
             fastmem_cb_protected: AtomicU64::new(0),
             fastmem_cb_marked: AtomicU64::new(0),
@@ -1777,12 +1771,16 @@ impl<T, L> HostMemory<T, L> {
             .map(|binding| &binding.arena)
     }
 
+    #[inline]
     pub(crate) fn classify_fastmem_callback(
         &self,
         addr: GuestVAddr,
         len: ByteLen,
         is_write: bool,
     ) -> Option<FastmemAccessCause> {
+        if !self.fastmem_cb_diag_enabled.load(Ordering::Relaxed) {
+            return None;
+        }
         self.fastmem_arena()
             .map(|arena| arena.classify_access(addr.get(), len.get(), is_write))
     }

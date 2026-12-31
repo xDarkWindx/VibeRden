@@ -270,7 +270,7 @@ pub(super) struct DescPrepScratch {
     pub(super) imgs: Vec<(u32, vk::DescriptorImageInfo)>,
     pub(super) texel_bufs: Vec<(u32, vk::BufferView)>,
     pub(super) dyn_offsets: [u32; MAX_DYNAMIC_UBOS],
-    last_fast_set0: LastFastSet0Ubos,
+    fast_set0_l0: Box<[LastFastSet0Ubos; 8]>,
     pipe_set0_cache: Box<[[PipeSet0CacheEntry; PIPE_SET0_CACHE_WAYS]]>,
 }
 
@@ -282,7 +282,7 @@ impl Default for DescPrepScratch {
             imgs: Vec::new(),
             texel_bufs: Vec::new(),
             dyn_offsets: [0; MAX_DYNAMIC_UBOS],
-            last_fast_set0: LastFastSet0Ubos::EMPTY,
+            fast_set0_l0: Box::new([LastFastSet0Ubos::EMPTY; 8]),
             pipe_set0_cache: vec![
                 [PipeSet0CacheEntry::EMPTY; PIPE_SET0_CACHE_WAYS];
                 PIPE_SET0_CACHE_SLOTS
@@ -2782,68 +2782,69 @@ pub(super) fn prepare_descriptors(
             let layout_raw = vk::Handle::as_raw(pipe.descriptor_set_layout);
             let cache_gen = cache.clear_gen();
             let ring_head = ring.head_abs();
-            // L0 last-draw UBO shortcut: when consecutive draws hit the same set0, layout, and
-            // exact non-zero `cbuf_ids` + lengths while the ring window is still valid, copy the
-            // cached dynamic offsets directly and skip per-binding validation and cache probes.
-            if n_cbufs > 0
-                && n_cbufs <= 16
-                && cbuf_ids.len() >= n_cbufs
-                && prep_scratch.last_fast_set0.set_raw == set_raw
-                && prep_scratch.last_fast_set0.layout_raw == layout_raw
-                && prep_scratch.last_fast_set0.ring_buf_raw == ring_raw
-                && prep_scratch.last_fast_set0.clear_gen == cache_gen
-                && usize::from(prep_scratch.last_fast_set0.cbuf_count) == n_cbufs
-                && ring_head.saturating_sub(prep_scratch.last_fast_set0.min_pos_abs)
-                    <= UBO_RING_REUSE_WINDOW
-                && prep_scratch.last_fast_set0.cbuf_ids[..n_cbufs] == cbuf_ids[..n_cbufs]
-            {
-                let mut meta_match = true;
-                match cbufs {
-                    CbufSlices::Owned(owned) => {
-                        for (i, (spec, (s, sl, data))) in
-                            pipe.cbuf_bindings.iter().zip(owned.iter()).enumerate()
-                        {
-                            if *s != spec.stage
-                                || *sl != spec.slot
-                                || data.len() != prep_scratch.last_fast_set0.cbuf_lens[i] as usize
+            // Direct-mapped 8-slot L0 UBO shortcut indexed by `set_raw`: O(1) 1-slot check with
+            // zero scan or MRU rotation copies, catching both consecutive and alternating draws
+            // hitting a cached set0, layout, and exact non-zero `cbuf_ids` + lengths.
+            let l0_idx = usize::try_from(set_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61)
+                .unwrap_or(0);
+            if n_cbufs > 0 && n_cbufs <= 16 && cbuf_ids.len() >= n_cbufs {
+                let slot = &prep_scratch.fast_set0_l0[l0_idx];
+                if slot.set_raw == set_raw
+                    && slot.layout_raw == layout_raw
+                    && slot.ring_buf_raw == ring_raw
+                    && slot.clear_gen == cache_gen
+                    && usize::from(slot.cbuf_count) == n_cbufs
+                    && ring_head.saturating_sub(slot.min_pos_abs) <= UBO_RING_REUSE_WINDOW
+                    && slot.cbuf_ids[..n_cbufs] == cbuf_ids[..n_cbufs]
+                {
+                    let mut meta_match = true;
+                    match cbufs {
+                        CbufSlices::Owned(owned) => {
+                            for (i, (spec, (s, sl, data))) in
+                                pipe.cbuf_bindings.iter().zip(owned.iter()).enumerate()
                             {
-                                meta_match = false;
-                                break;
+                                if *s != spec.stage
+                                    || *sl != spec.slot
+                                    || data.len() != slot.cbuf_lens[i] as usize
+                                {
+                                    meta_match = false;
+                                    break;
+                                }
+                            }
+                        }
+                        CbufSlices::Raw(raw) => {
+                            for (i, (spec, &(s, sl, data))) in
+                                pipe.cbuf_bindings.iter().zip(raw.iter()).enumerate()
+                            {
+                                if s != spec.stage
+                                    || sl != spec.slot
+                                    || data.len() != slot.cbuf_lens[i] as usize
+                                {
+                                    meta_match = false;
+                                    break;
+                                }
                             }
                         }
                     }
-                    CbufSlices::Raw(raw) => {
-                        for (i, (spec, &(s, sl, data))) in
-                            pipe.cbuf_bindings.iter().zip(raw.iter()).enumerate()
-                        {
-                            if s != spec.stage
-                                || sl != spec.slot
-                                || data.len() != prep_scratch.last_fast_set0.cbuf_lens[i] as usize
-                            {
-                                meta_match = false;
-                                break;
-                            }
+                    if meta_match {
+                        prep_scratch.dyn_offsets[..n_cbufs]
+                            .copy_from_slice(&slot.dyn_offsets[..n_cbufs]);
+                        ring.note_reuse(slot.min_pos_abs);
+                        if !resident_ssbos.draw_resident_bindings.is_empty() {
+                            resident_ssbos.draw_resident_bindings.clear();
                         }
+                        pdesc.bump_pers_hit();
+                        if let (Some(p), Some(t)) = (perf, t_cb) {
+                            Vk3dPerfAtomics::add_ns(&p.wk_cb_ns, t);
+                        }
+                        return Ok(Some(PreparedSet0 {
+                            set: fast_hit_set,
+                            dyn_offset_count: n_cbufs as u8,
+                            allocated_from_reusable: false,
+                            allocated_from_persistent: false,
+                            persistent_pool_refused: false,
+                        }));
                     }
-                }
-                if meta_match {
-                    prep_scratch.dyn_offsets[..n_cbufs]
-                        .copy_from_slice(&prep_scratch.last_fast_set0.dyn_offsets[..n_cbufs]);
-                    ring.note_reuse(prep_scratch.last_fast_set0.min_pos_abs);
-                    if !resident_ssbos.draw_resident_bindings.is_empty() {
-                        resident_ssbos.draw_resident_bindings.clear();
-                    }
-                    pdesc.bump_pers_hit();
-                    if let (Some(p), Some(t)) = (perf, t_cb) {
-                        Vk3dPerfAtomics::add_ns(&p.wk_cb_ns, t);
-                    }
-                    return Ok(Some(PreparedSet0 {
-                        set: fast_hit_set,
-                        dyn_offset_count: n_cbufs as u8,
-                        allocated_from_reusable: false,
-                        allocated_from_persistent: false,
-                        persistent_pool_refused: false,
-                    }));
                 }
             }
             let safe_end = *safe_end_abs;
@@ -3037,7 +3038,7 @@ pub(super) fn prepare_descriptors(
                     && min_reuse != u64::MAX
                     && usize::from(dyn_offset_count) == n_cbufs
                 {
-                    let last = &mut prep_scratch.last_fast_set0;
+                    let last = &mut prep_scratch.fast_set0_l0[l0_idx];
                     last.set_raw = set_raw;
                     last.layout_raw = layout_raw;
                     last.ring_buf_raw = ring_raw;

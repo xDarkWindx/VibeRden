@@ -1247,7 +1247,7 @@ impl Maxwell3dVkSession {
             self.resident_surfaces.held.release(tic);
         }
         for binding in &input.resident_bindings {
-            let surfaces = match &binding.source {
+            match &binding.source {
                 ResidentTexSource::Direct {
                     handle,
                     image_id,
@@ -1259,17 +1259,20 @@ impl Maxwell3dVkSession {
                     image_id,
                     surface_key,
                     ..
-                } => self
-                    .resident_surfaces
-                    .find_with_id(surface_key, *handle, *image_id)
-                    .into_iter()
-                    .collect(),
-                ResidentTexSource::MipChainAssemble { mips, .. } => mips
-                    .iter()
-                    .flat_map(|level| level.images_in(&self.resident_surfaces))
-                    .collect(),
-            };
-            self.resident_surfaces.held.hold(binding.slot, surfaces);
+                } => {
+                    let h = self
+                        .resident_surfaces
+                        .find_with_id(surface_key, *handle, *image_id);
+                    self.resident_surfaces.held.hold_one(binding.slot, h);
+                }
+                ResidentTexSource::MipChainAssemble { mips, .. } => {
+                    let surfaces = mips
+                        .iter()
+                        .flat_map(|level| level.images_in(&self.resident_surfaces))
+                        .collect();
+                    self.resident_surfaces.held.hold(binding.slot, surfaces);
+                }
+            }
         }
     }
 
@@ -1293,6 +1296,17 @@ impl Maxwell3dVkSession {
             }
             heap.set_places(input.places);
             if input.resident_only {
+                if input.textures.is_empty()
+                    && input.resident_bindings.is_empty()
+                    && input.cleared_tics.is_empty()
+                    && input.samplers.is_empty()
+                    && !heap.active_owes_places()
+                {
+                    heap.mark_pending_used();
+                    let set = heap.set;
+                    Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_bindless_ns, t0);
+                    return Ok(set);
+                }
                 let mut updates = Vec::with_capacity(
                     input
                         .textures

@@ -603,7 +603,9 @@ impl ImageWritesInFlight {
                 return (Vec::new(), false);
             }
             if is_sole_entry {
-                if self.unknown_write_op_seq <= images_seq {
+                let unknown_cleared = self.unknown_write_op_seq > 0
+                    && self.unknown_write_op_seq <= images_seq;
+                if unknown_cleared {
                     self.unknown_write_op_seq = 0;
                 }
                 *back_op = op_seq;
@@ -613,7 +615,7 @@ impl ImageWritesInFlight {
                     } else {
                         phys_ranges.to_vec()
                     },
-                    true,
+                    unknown_cleared,
                 );
             }
         }
@@ -1301,6 +1303,17 @@ impl SharedImageWrites {
             });
             meta.last_hit = 0;
             *prune_at = 64;
+            // Fast path when the sole new report falls on the exact same single 4 KiB page that
+            // `meta` and the seqlock atomics already publish (sequential query-pool slots).
+            if pa_pg_end == pa_pg_start.saturating_add(0x1000)
+                && meta.exact_count == 1
+                && meta.exact_pages[0] == (pa >> 12)
+                && meta.min_pa == pa_pg_start
+                && meta.max_pa == pa_pg_end
+            {
+                last_atomic.store(op_seq, Ordering::Release);
+                return true;
+            }
             let new_bloom = Self::report_page_mask(pa, end);
             let mut new_exact_count = 0_usize;
             let mut new_exact = [0_u64; REPORT_EXACT_PAGES];
@@ -1382,10 +1395,18 @@ impl SharedImageWrites {
             *prune_at = runs.len().saturating_mul(2).max(64);
         } else if popped > 0 {
             meta.last_hit = meta.last_hit.saturating_add(popped);
-            if meta.last_hit >= 16 || runs.len() <= 8 {
+            if meta.last_hit >= 64 {
                 meta.last_hit = 0;
                 pruned_rebuild = true;
             }
+        }
+        if !pruned_rebuild
+            && !cover_pg_ok
+            && pa_pg_end == pa_pg_start.saturating_add(0x1000)
+            && meta.exact_count <= REPORT_EXACT_PAGES
+            && meta.exact_pages[..meta.exact_count].contains(&(pa >> 12))
+        {
+            cover_pg_ok = true;
         }
         if cover_pg_ok && !pruned_rebuild {
             last_atomic.store(op_seq, Ordering::Release);
@@ -1432,11 +1453,11 @@ impl SharedImageWrites {
         let exact_changed = new_exact_count != meta.exact_count
             || new_exact[..new_exact_count.min(REPORT_EXACT_PAGES)]
                 != meta.exact_pages[..meta.exact_count.min(REPORT_EXACT_PAGES)];
-        if new_min != meta.min_pa
+        let meta_changed = new_min != meta.min_pa
             || new_max != meta.max_pa
             || new_bloom != meta.bloom
-            || exact_changed
-        {
+            || exact_changed;
+        if meta_changed {
             meta.min_pa = new_min;
             meta.max_pa = new_max;
             meta.bloom = new_bloom;
@@ -1464,7 +1485,7 @@ impl SharedImageWrites {
             bbox_seq.store(s.wrapping_add(2), Ordering::Release);
         }
         last_atomic.store(op_seq, Ordering::Release);
-        true
+        meta_changed
     }
 
     #[inline]
@@ -2003,7 +2024,13 @@ impl SharedImageWrites {
             self.publish_from(&inner);
             self.write_gen.fetch_add(1, Ordering::Release);
         } else {
-            self.publish_hot_back_locked(&inner);
+            if sig != 0 && self.hot_back_sig.load(Ordering::Relaxed) == sig {
+                if let Some((back_op, _, _)) = inner.entries.back() {
+                    self.hot_back_op.store(*back_op, Ordering::Release);
+                }
+            } else {
+                self.publish_hot_back_locked(&inner);
+            }
             if !newly.is_empty() {
                 self.write_gen.fetch_add(1, Ordering::Release);
             }

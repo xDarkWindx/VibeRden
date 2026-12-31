@@ -2282,7 +2282,11 @@ impl ResidentSurfaceTable {
     /// O(1) lookup by `(last_seen, image_id)` when `image_id` came from a whole, key-matched
     /// snapshot (`SurfaceMirror::get(key)`), avoiding `ResidentSurfaceKey` hashing and
     /// `phys_ranges` slice comparisons even when `last_seen` is `None` (optimistic surfaces).
-    #[inline]
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "hottest vk-worker lookup; inline fast slot/cache hit while keeping HashMap fallback cold"
+    )]
     pub(crate) fn find_with_id(
         &self,
         key: &ResidentSurfaceKey,
@@ -2308,15 +2312,27 @@ impl ResidentSurfaceTable {
             {
                 return Some(h);
             }
-            if let Some(&h) = self.by_image.get(&id)
-                && self
-                    .slots
-                    .get(h)
-                    .is_ok_and(|e| !e.is_partial() && e.image_id == id)
-            {
-                cache_slot.set(Some((id, h)));
-                return Some(h);
-            }
+        }
+        self.find_with_id_slow(key, last_seen, image_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_with_id_slow(
+        &self,
+        key: &ResidentSurfaceKey,
+        last_seen: Option<ImageHandle>,
+        image_id: Option<u64>,
+    ) -> Option<ImageHandle> {
+        if let Some(id) = image_id
+            && let Some(&h) = self.by_image.get(&id)
+            && self
+                .slots
+                .get(h)
+                .is_ok_and(|e| !e.is_partial() && e.image_id == id)
+        {
+            self.id_cache[(id as usize) & SURFACE_ID_CACHE_MASK].set(Some((id, h)));
+            return Some(h);
         }
         self.find(key, last_seen)
     }

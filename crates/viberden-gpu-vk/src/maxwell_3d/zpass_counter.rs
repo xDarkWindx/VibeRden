@@ -1431,7 +1431,7 @@ impl Maxwell3dVkSession {
     }
 
     /// Without a command buffer being recorded, the events depend only on submitted work.
-    fn seal_zpass_without_batch(&mut self) {
+    pub(super) fn seal_zpass_without_batch(&mut self) {
         if self.pending_cb.is_none() {
             self.zpass.seal(self.fence_seq.get());
         }
@@ -1924,9 +1924,63 @@ impl Maxwell3dVkSession {
         Ok(out)
     }
 
+    /// Returns `true` if `pending_cb` currently holds an unsubmitted report for any page in `ids`.
+    pub(super) fn has_recorded_zpass_reports(&self, ids: &[u64]) -> bool {
+        !ids.is_empty() && self.zpass.ledger.records_report_of(Some(ids))
+    }
+
+    /// Settles completed `ZPass` fences up to `completed` and returns the latest submitted fence
+    /// still awaited by any report page in `ids` (if `> completed`).
+    pub(super) fn settle_and_find_zpass_report_fence(
+        &mut self,
+        ids: &[u64],
+        completed: u64,
+    ) -> Res<Option<u64>> {
+        if self
+            .min_pending_zpass_fence()
+            .is_some_and(|fence| fence <= completed)
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            self.zpass.settle(dev, completed)?;
+        }
+        if ids.is_empty() || !self.zpass.ledger.waits_for(Some(ids)) {
+            return Ok(None);
+        }
+        let Some(&(first_fence, _)) = self.zpass.ledger.submitted.front() else {
+            return Err(E::RecorderStateViolation("zpass_report_never_submitted"));
+        };
+        let target_fence = self
+            .zpass
+            .ledger
+            .submitted
+            .iter()
+            .rev()
+            .find(|(_, events)| {
+                events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        CounterEvent::Report(_, t) if ids.contains(&t.page)
+                    )
+                })
+            })
+            .map_or(first_fence, |&(f, _)| f);
+        if target_fence <= completed {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            self.zpass.settle(dev, completed)?;
+            return Ok(None);
+        }
+        Ok(Some(target_fence))
+    }
+
     /// Non-blocking counterpart of [`Self::finish_zpass_reports`]: submits any unsubmitted reports
     /// for `ids`, settles already-completed fences, and returns `Ok(Some(fence))` when the caller
     /// should wait on `fence` off-worker before landing.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "superseded by fused prepare_urgent_early_land_nonblocking")
+    )]
     pub(crate) fn prepare_zpass_reports_nonblocking(
         &mut self,
         ids: Option<&[u64]>,

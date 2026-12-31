@@ -136,7 +136,23 @@ impl CrashTrail {
     }
 
     /// Notes that `step` of `submit` is next in `cb`.
+    #[inline(always)]
     pub(crate) fn begin(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        cb: vk::CommandBuffer,
+        submit: u64,
+        step: Step,
+    ) -> Result<Option<Begun>, E> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        self.begin_enabled(ctx, cb, submit, step)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn begin_enabled(
         &mut self,
         ctx: &VkHeadlessContext,
         cb: vk::CommandBuffer,
@@ -187,10 +203,20 @@ impl CrashTrail {
     }
 
     /// Notes that everything recorded in `cb` since `begun` belongs to it.
+    #[inline(always)]
     pub(crate) fn end(&self, ctx: &VkHeadlessContext, cb: vk::CommandBuffer, begun: Option<Begun>) {
-        let (Some(Begun(number)), Some(marks), Ok((h, _))) =
-            (begun, self.marks.as_ref(), dev_handles(ctx))
-        else {
+        if !self.enabled {
+            return;
+        }
+        if let Some(Begun(number)) = begun {
+            self.end_enabled(ctx, cb, number);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn end_enabled(&self, ctx: &VkHeadlessContext, cb: vk::CommandBuffer, number: u32) {
+        let (Some(marks), Ok((h, _))) = (self.marks.as_ref(), dev_handles(ctx)) else {
             return;
         };
         let Some(marker) = h.buffer_marker.as_ref() else {

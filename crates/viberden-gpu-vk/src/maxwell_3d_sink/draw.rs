@@ -1358,6 +1358,7 @@ impl ImageStage {
         let [mut vs_bank, mut fs_bank] = [StageTexBank::default(), StageTexBank::default()];
         let [vs_bank_memo, fs_bank_memo] = &mut self.stage_tex_bank_memo;
         let [vs_last_memo, fs_last_memo] = &mut self.last_stage_tex_memo;
+        let [vs_last_hit_mh, fs_last_hit_mh] = &mut self.last_stage_tex_hit_mh;
         let [vs_bank_seen, fs_bank_seen] = &mut self.stage_tex_bank_seen;
         let allow_bank_arc = !is_verify_mode && storage_img_ranges.is_empty();
         let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
@@ -1374,6 +1375,7 @@ impl ImageStage {
             bank,
             bank_memo,
             last_memo,
+            last_hit_mh,
             bank_seen,
             stage,
             bindings,
@@ -1385,6 +1387,7 @@ impl ImageStage {
                 &mut vs_bank,
                 vs_bank_memo,
                 vs_last_memo,
+                vs_last_hit_mh,
                 vs_bank_seen,
                 cmd.first_stage,
                 &vs_tr_ref.resources.textures_2d,
@@ -1396,6 +1399,7 @@ impl ImageStage {
                 &mut fs_bank,
                 fs_bank_memo,
                 fs_last_memo,
+                fs_last_hit_mh,
                 fs_bank_seen,
                 ShaderStage::Fragment,
                 &fs_tr_ref.resources.textures_2d,
@@ -2152,7 +2156,10 @@ impl ImageStage {
                 false
             };
             if memo_hit {
-                if let (Some(sk), Some(mh)) = (shader_key_opt, stage_memo_hash) {
+                if let (Some(sk), Some(mh)) = (shader_key_opt, stage_memo_hash)
+                    && *last_hit_mh != mh
+                {
+                    *last_hit_mh = mh;
                     let pair = last_memo.entry(*sk).or_insert([0, 0]);
                     if pair[0] != mh {
                         pair[1] = pair[0];
@@ -2946,6 +2953,7 @@ impl ImageStage {
                             }
                         }
                         bank_memo.insert(mh, memo_entry);
+                        *last_hit_mh = mh;
                         let pair = last_memo.entry(*sk).or_insert([0, 0]);
                         if pair[0] != mh {
                             pair[1] = pair[0];

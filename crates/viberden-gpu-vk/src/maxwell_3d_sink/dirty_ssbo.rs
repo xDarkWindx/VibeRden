@@ -487,6 +487,20 @@ impl TakenSsbos {
         self.records.iter().map(part).collect()
     }
 
+    /// Early-copy descriptors preserving each record's live Puller `write_seq`.
+    pub(super) fn early_copies(&self) -> Vec<crate::maxwell_3d::EarlyCopy> {
+        self.records
+            .iter()
+            .map(|record| crate::maxwell_3d::EarlyCopy {
+                part: SsboPart {
+                    content_id: record.content_id,
+                    spans: record.dirty_spans().to_vec(),
+                },
+                write_seq: record.write_seq(),
+            })
+            .collect()
+    }
+
     /// What the GPU may have written to these buffers, `None` if there is none.
     pub(super) fn written(&self) -> Option<WrittenBytes> {
         let written = self.records.iter().map(|record| WrittenBytes {

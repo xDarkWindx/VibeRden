@@ -5864,11 +5864,15 @@ impl SsboContentCache {
     #[cold]
     #[inline(never)]
     fn sync_landed_ssbos_slow(&mut self) {
-        for (entry_base, content_id, landed_regions, landed_pages, rearmed_stamps) in
+        for (entry_base, content_id, landed_regions, mut landed_pages, rearmed_stamps) in
             self.dirty_ssbos.take_host_syncs()
         {
             let owes = self.dirty_ssbos.owes_memory(content_id);
             if let Some(entry) = self.window_of(entry_base, content_id) {
+                if landed_pages.len() > 1 {
+                    landed_pages.sort_unstable();
+                    landed_pages.dedup();
+                }
                 entry.gpu_dirty &= owes;
                 if !entry.gpu_dirty || landed_pages.is_empty() {
                     entry.gpu_written_pages.clear();
@@ -5881,12 +5885,13 @@ impl SsboContentCache {
                 if landed_regions.is_empty() {
                     entry.region_epochs = ArmedRegionEpochs::NONE;
                 } else if !landed_pages.is_empty() {
+                    // `landed_pages` is sorted ascending, so shifted subregion indices are
+                    // non-decreasing and O(1) dedup against `last()` avoids O(N^2) scans.
                     let mut landed_subs: Vec<usize> = Vec::new();
                     for &pg in &landed_pages {
                         if let Ok(sub) = usize::try_from(
                             pg.get() >> viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT,
                         ) && landed_subs.last() != Some(&sub)
-                            && !landed_subs.contains(&sub)
                         {
                             landed_subs.push(sub);
                         }
@@ -5935,7 +5940,7 @@ impl SsboContentCache {
                         || entry
                             .hot_pages
                             .iter()
-                            .any(|h| landed_pages.contains(&h.page)))
+                            .any(|h| landed_pages.binary_search(&h.page).is_ok()))
                 {
                     entry.hot_checked_submit_seq = 0;
                     entry.hot_checked_count_seq = 0;
@@ -5944,7 +5949,8 @@ impl SsboContentCache {
                     entry.hot_surfaces_checked_gen = u64::MAX;
                     for h in &mut entry.hot_pages {
                         h.checked_submit_seq = 0;
-                        h.is_behind |= landed_pages.is_empty() || landed_pages.contains(&h.page);
+                        h.is_behind |= landed_pages.is_empty()
+                            || landed_pages.binary_search(&h.page).is_ok();
                     }
                 }
             }

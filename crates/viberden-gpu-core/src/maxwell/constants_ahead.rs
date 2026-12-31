@@ -1680,6 +1680,18 @@ impl ConstantsTracker {
 
     /// The constants of a draw with a state of its own.
     pub fn for_base(&mut self, base: &mut BackDrawBase, memory: &mut impl ConstantsMemory) {
+        self.for_base_with_skip(base, false, memory);
+    }
+
+    /// Like [`Self::for_base`], optionally skipping speculative constant reads (e.g. when a
+    /// clean `RenderCondition` already evaluates to false) while still keeping channel binding and
+    /// program tracking synchronized for subsequent delta draws.
+    pub fn for_base_with_skip(
+        &mut self,
+        base: &mut BackDrawBase,
+        skip_lookup: bool,
+        memory: &mut impl ConstantsMemory,
+    ) {
         let Some(shared) = self.shared.as_deref() else {
             return;
         };
@@ -1721,12 +1733,27 @@ impl ConstantsTracker {
         }
         draw.program_region = base.state.program_region.get();
         draw.programs = programs;
+        if skip_lookup {
+            base.ahead = None;
+            return;
+        }
         self.state
             .look_up(draw, base.state_epoch, &mut base.ahead, shared, memory);
     }
 
     /// The constants of a draw that tells the difference to the last one.
     pub fn for_delta(&mut self, delta: &mut BackDrawDelta, memory: &mut impl ConstantsMemory) {
+        self.for_delta_with_skip(delta, false, memory);
+    }
+
+    /// Like [`Self::for_delta`], optionally skipping speculative constant reads while still
+    /// applying channel binding and shader updates for subsequent draws.
+    pub fn for_delta_with_skip(
+        &mut self,
+        delta: &mut BackDrawDelta,
+        skip_lookup: bool,
+        memory: &mut impl ConstantsMemory,
+    ) {
         let Some(shared) = self.shared.as_deref() else {
             return;
         };
@@ -1769,6 +1796,10 @@ impl ConstantsTracker {
                 }
             }
             draw.bound_gen = delta.gens.const_buffers_gen;
+        }
+        if skip_lookup {
+            delta.ahead = None;
+            return;
         }
         self.state
             .look_up(draw, delta.state_epoch, &mut delta.ahead, shared, memory);

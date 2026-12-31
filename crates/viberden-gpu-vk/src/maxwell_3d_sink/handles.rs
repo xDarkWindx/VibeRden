@@ -902,7 +902,7 @@ impl VkMaxwell3dLandHandle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let parts = there.parts();
+        let copies = there.early_copies();
         let min_write_seq = there
             .records
             .iter()
@@ -918,7 +918,7 @@ impl VkMaxwell3dLandHandle {
                 for pass in 0..3_u8 {
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                     let req_id = self.urgent_early_land.push(
-                        parts.clone(),
+                        copies.clone(),
                         cur_min_wseq,
                         reply_tx,
                     );
@@ -965,7 +965,7 @@ impl VkMaxwell3dLandHandle {
                     let (reply, done) = mpsc::sync_channel(1);
                     if worker
                         .send(WorkerMsg::LandSsbosEarly(Box::new(
-                            super::worker::LandSsbosEarlyMsg { parts, reply },
+                            super::worker::LandSsbosEarlyMsg { copies, reply },
                         )))
                         .is_ok()
                     {
@@ -976,7 +976,7 @@ impl VkMaxwell3dLandHandle {
                 let (reply, done) = mpsc::sync_channel(1);
                 if worker
                     .send(WorkerMsg::LandSsbosEarly(Box::new(
-                        super::worker::LandSsbosEarlyMsg { parts, reply },
+                        super::worker::LandSsbosEarlyMsg { copies, reply },
                     )))
                     .is_ok()
                 {

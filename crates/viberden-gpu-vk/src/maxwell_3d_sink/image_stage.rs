@@ -245,6 +245,9 @@ pub(super) struct ImageStage {
     /// Most recently valid `StageTexBankMemo` hashes per shader (2-slot MRU) for 1..=2-slot
     /// delta-patch reuse.
     pub(super) last_stage_tex_memo: [FxHashMap<ShaderCacheKey, [u64; 2]>; 2],
+    /// Last hit/inserted `stage_memo_hash` per stage (`[VS, FS]`) skipping `last_stage_tex_memo`
+    /// hash-map lookups on repeated consecutive hits for the same shader+handles.
+    pub(super) last_stage_tex_hit_mh: [u64; 2],
     pub(super) changed_mappings: stage_memory::ChangedMappings,
     pub(super) stage_tex_bank_seen: [Box<[u64]>; 2],
     pub(super) cpu_copies: Arc<CpuCopies>,
@@ -699,6 +702,8 @@ impl ImageStage {
                         local_recycled_cbuf_arcs: Vec::with_capacity(64),
                         preamble_arc_pool: worker_preamble_arc_pool,
                         local_recycled_preambles: Vec::with_capacity(16),
+                        local_dropped_clears: Vec::with_capacity(16),
+                        drop_worker: None,
                         pending_async: worker_pending_async,
                         urgent_early_land: worker_urgent_early_land,
                         eager_land_armed: false,

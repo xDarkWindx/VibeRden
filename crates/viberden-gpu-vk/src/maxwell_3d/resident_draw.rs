@@ -1649,11 +1649,23 @@ impl Maxwell3dVkSession {
                         entry.current_layout != target_layout
                     })
             });
+            let any_rsi_barrier = req
+                .resident_storage_images
+                .iter()
+                .zip(rsi_handles.iter())
+                .any(|(rsi, &h)| {
+                    rsi.writable
+                        || self.gfx_wrote_general_surface
+                        || self
+                            .resident_surfaces
+                            .get_by_handle(h)
+                            .is_some_and(|e| e.current_layout != Lay::GENERAL)
+                });
             let needs_outside_pass = !ubo_gpu_copies.is_empty()
                 || rt_upload_bufs.iter().any(Option::is_some)
                 || zeta_upload_bufs.is_some()
                 || !rsi_upload_bufs.is_empty()
-                || !req.resident_storage_images.is_empty()
+                || any_rsi_barrier
                 || !feedback_copies.is_empty()
                 || !mip_chain_copies.is_empty()
                 || any_direct_tex_barrier
@@ -1836,22 +1848,28 @@ impl Maxwell3dVkSession {
                 }
                 entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
             }
-            for &h in rsi_handles.iter() {
+            for (rsi, &h) in req.resident_storage_images.iter().zip(rsi_handles.iter()) {
                 let entry = self
                     .resident_surfaces
                     .get_mut_by_handle(h)
                     .ok_or_else(finished_err)?;
-                cmd_resident_surface_barrier_layers(
-                    &dev,
-                    cb,
-                    entry.image,
-                    vk::ImageAspectFlags::COLOR,
-                    entry.key.array_layers.max(1),
-                    entry.current_layout,
-                    Lay::GENERAL,
-                );
-                entry.current_layout = Lay::GENERAL;
-                self.gfx_wrote_general_surface = true;
+                let need_bar =
+                    rsi.writable || self.gfx_wrote_general_surface || entry.current_layout != Lay::GENERAL;
+                if need_bar {
+                    cmd_resident_surface_barrier_layers(
+                        &dev,
+                        cb,
+                        entry.image,
+                        vk::ImageAspectFlags::COLOR,
+                        entry.key.array_layers.max(1),
+                        entry.current_layout,
+                        Lay::GENERAL,
+                    );
+                    entry.current_layout = Lay::GENERAL;
+                }
+                if rsi.writable {
+                    self.gfx_wrote_general_surface = true;
+                }
             }
 
             // 3. Feedback copies (GPU-to-GPU vkCmdCopyImage) and direct RT-as-texture transitions.
@@ -2458,6 +2476,7 @@ impl Maxwell3dVkSession {
                     cmd_set_depth_bounds(&dev, cb, bounds);
                     self.bound_depth_bounds = Some(bounds);
                 }
+                let mut heap_bound_with_set0 = false;
                 if let Some(prep) = desc_set {
                     if self.bound_heap_set.0 != p.pipeline_layout {
                         self.bound_heap_set =
@@ -2469,17 +2488,40 @@ impl Maxwell3dVkSession {
                     let same_set0 = self.bound_set0 == Some(want_key)
                         && self.bound_set0_dyn_offsets.get(..n) == Some(dyn_offs);
                     if !same_set0 {
-                        // SAFETY: `prep.set` was allocated from `transient.desc_pool` / `reusable_desc_pool`
-                        // matching `p.pipeline_layout`, and `dyn_offs` matches all dynamic UBO bindings.
-                        unsafe {
-                            dev.cmd_bind_descriptor_sets(
-                                cb,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                p.pipeline_layout,
-                                0,
-                                &[prep.set],
-                                dyn_offs,
-                            );
+                        // Fuse set 0 + bindless heap set 1 into one `vkCmdBindDescriptorSets` call
+                        // when both need binding on this pipeline layout (set 1 has 0 dyn offsets).
+                        if p.uses_bindless_heap()
+                            && let Some(heap) = self.bindless_heap.as_ref()
+                            && self.bound_heap_set != (p.pipeline_layout, heap.set)
+                        {
+                            let sets = [prep.set, heap.set];
+                            // SAFETY: `prep.set` matches set 0 of `p.pipeline_layout` with
+                            // `dyn_offs`, and `heap.set` matches set 1 (no dynamic descriptors).
+                            unsafe {
+                                dev.cmd_bind_descriptor_sets(
+                                    cb,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    p.pipeline_layout,
+                                    0,
+                                    &sets,
+                                    dyn_offs,
+                                );
+                            }
+                            self.bound_heap_set = (p.pipeline_layout, heap.set);
+                            heap_bound_with_set0 = true;
+                        } else {
+                            // SAFETY: `prep.set` was allocated from `transient.desc_pool` / `reusable_desc_pool`
+                            // matching `p.pipeline_layout`, and `dyn_offs` matches all dynamic UBO bindings.
+                            unsafe {
+                                dev.cmd_bind_descriptor_sets(
+                                    cb,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    p.pipeline_layout,
+                                    0,
+                                    &[prep.set],
+                                    dyn_offs,
+                                );
+                            }
                         }
                         self.bound_set0 = Some(want_key);
                         if let Some(dst) = self.bound_set0_dyn_offsets.get_mut(..n) {
@@ -2487,7 +2529,8 @@ impl Maxwell3dVkSession {
                         }
                     }
                 }
-                if p.uses_bindless_heap()
+                if !heap_bound_with_set0
+                    && p.uses_bindless_heap()
                     && let Some(heap) = self.bindless_heap.as_ref()
                 {
                     let want = (p.pipeline_layout, heap.set);

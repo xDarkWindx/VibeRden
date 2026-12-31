@@ -527,24 +527,60 @@ impl PoolWatch {
                 if held.len() <= 4096 {
                     return WatchBegun::Unwatchable;
                 }
+                let base_va = pool.address.get();
                 let mut partial_stamps: Vec<(PageIndex, ContentEpoch)> = Vec::new();
                 let mut unarmed_pages: Vec<(usize, u64, usize)> = Vec::new();
-                let mut off = 0_usize;
-                let base_va = pool.address.get();
-                while off < held.len() {
-                    let va = base_va.saturating_add(off as u64);
-                    let to_page_end =
-                        0x1000_usize.saturating_sub(usize::try_from(va & 0xFFF).unwrap_or(0));
-                    let slice_len = to_page_end.min(held.len().saturating_sub(off));
-                    let page_va = GpuVAddr::new(va);
-                    let page_pa = base_pa.saturating_add(off as u64);
-                    match bus.arm_ro_gpu_range(page_va, ByteLen::new(slice_len as u64)) {
-                        Ok(Some(pg_stamps)) if !pg_stamps.is_empty() => {
-                            partial_stamps.extend(pg_stamps);
+                let mut got_partial = false;
+                if let Ok(Some(partial)) = bus.arm_ro_gpu_range_partial(pool.address, len, 64)
+                    && !partial.armed_stamps.is_empty()
+                    && partial.future_producer_stamps.is_empty()
+                    && partial.valid_until_op_seq.is_none()
+                {
+                    let base_end = base_pa.saturating_add(held.len() as u64);
+                    let mut all_mapped = true;
+                    for pg in &partial.unarmed_volatile {
+                        let pg_start = pg.get().wrapping_shl(12);
+                        let pg_end = pg_start.saturating_add(0x1000);
+                        let slice_start = pg_start.max(base_pa);
+                        let slice_end = pg_end.min(base_end);
+                        if slice_start >= slice_end {
+                            all_mapped = false;
+                            break;
                         }
-                        _ => unarmed_pages.push((off, page_pa, slice_len)),
+                        if let (Ok(off), Ok(slen)) = (
+                            usize::try_from(slice_start.saturating_sub(base_pa)),
+                            usize::try_from(slice_end.saturating_sub(slice_start)),
+                        ) {
+                            unarmed_pages.push((off, slice_start, slen));
+                        } else {
+                            all_mapped = false;
+                            break;
+                        }
                     }
-                    off = off.saturating_add(slice_len.max(1));
+                    if all_mapped {
+                        partial_stamps = partial.armed_stamps;
+                        got_partial = true;
+                    } else {
+                        unarmed_pages.clear();
+                    }
+                }
+                if !got_partial {
+                    let mut off = 0_usize;
+                    while off < held.len() {
+                        let va = base_va.saturating_add(off as u64);
+                        let to_page_end =
+                            0x1000_usize.saturating_sub(usize::try_from(va & 0xFFF).unwrap_or(0));
+                        let slice_len = to_page_end.min(held.len().saturating_sub(off));
+                        let page_va = GpuVAddr::new(va);
+                        let page_pa = base_pa.saturating_add(off as u64);
+                        match bus.arm_ro_gpu_range(page_va, ByteLen::new(slice_len as u64)) {
+                            Ok(Some(pg_stamps)) if !pg_stamps.is_empty() => {
+                                partial_stamps.extend(pg_stamps);
+                            }
+                            _ => unarmed_pages.push((off, page_pa, slice_len)),
+                        }
+                        off = off.saturating_add(slice_len.max(1));
+                    }
                 }
                 if partial_stamps.is_empty() {
                     return WatchBegun::Unwatchable;
@@ -2011,24 +2047,55 @@ impl CachedBindlessHeapState {
                         }
                         true
                     });
-                armed_ok
-                    && pool_unarmed_fast_ok(
-                        self.tic_checked_submit_seq,
-                        self.tic_checked_global,
-                        self.tic_checked_non_inline,
-                        self.tic_checked_inline_seq,
-                        None,
-                        &self.tic_unarmed_region_epochs,
-                        bus,
-                    )
-                    && {
-                        if self.tic_checked_global != cur_global {
-                            self.tic_checked_global = cur_global;
-                            self.tic_checked_non_inline = cur_non_inline;
-                        }
-                        self.tic_checked_inline_seq = cur_inline_seq;
-                        true
+                if !armed_ok {
+                    false
+                } else if pool_unarmed_fast_ok(
+                    self.tic_checked_submit_seq,
+                    self.tic_checked_global,
+                    self.tic_checked_non_inline,
+                    self.tic_checked_inline_seq,
+                    None,
+                    &self.tic_unarmed_region_epochs,
+                    bus,
+                ) {
+                    if self.tic_checked_global != cur_global {
+                        self.tic_checked_global = cur_global;
+                        self.tic_checked_non_inline = cur_non_inline;
                     }
+                    self.tic_checked_inline_seq = cur_inline_seq;
+                    true
+                } else if !mapping_changed && self.tic_unarmed_pages.len() <= 64 {
+                    let expected_bytes = self.tic_words.len().saturating_mul(32);
+                    if self.tic_raw_bytes.len() != expected_bytes {
+                        words_to_le_bytes(&self.tic_words, &mut self.tic_raw_bytes);
+                    }
+                    let ws = WritesSeen::now(bus);
+                    if self.tic_raw_bytes.len() == expected_bytes
+                        && unarmed_pages_equal(&self.tic_unarmed_pages, &self.tic_raw_bytes, bus)
+                    {
+                        self.tic_checked_submit_seq = submit_seq;
+                        self.tic_checked_global = cur_global;
+                        self.tic_checked_non_inline = cur_non_inline;
+                        self.tic_checked_inline_seq = cur_inline_seq;
+                        if self.tic_unarmed_region_epochs.is_empty() {
+                            self.tic_unarmed_region_epochs = RegionEpochs::capture_from_phys_spans(
+                                bus,
+                                self.tic_unarmed_pages
+                                    .iter()
+                                    .map(|&(_, pa, len)| (pa, len as u64)),
+                            )
+                            .read_since(ws, bus);
+                        } else {
+                            self.tic_unarmed_region_epochs.follow(ws, bus);
+                        }
+                        self.tic_phys_region_epochs.follow(ws, bus);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             } else {
                 pool_unarmed_fast_ok(
                     self.tic_checked_submit_seq,
@@ -2066,24 +2133,55 @@ impl CachedBindlessHeapState {
                         }
                         true
                     });
-                armed_ok
-                    && pool_unarmed_fast_ok(
-                        self.tsc_checked_submit_seq,
-                        self.tsc_checked_global,
-                        self.tsc_checked_non_inline,
-                        self.tsc_checked_inline_seq,
-                        None,
-                        &self.tsc_unarmed_region_epochs,
-                        bus,
-                    )
-                    && {
-                        if self.tsc_checked_global != cur_global {
-                            self.tsc_checked_global = cur_global;
-                            self.tsc_checked_non_inline = cur_non_inline;
-                        }
-                        self.tsc_checked_inline_seq = cur_inline_seq;
-                        true
+                if !armed_ok {
+                    false
+                } else if pool_unarmed_fast_ok(
+                    self.tsc_checked_submit_seq,
+                    self.tsc_checked_global,
+                    self.tsc_checked_non_inline,
+                    self.tsc_checked_inline_seq,
+                    None,
+                    &self.tsc_unarmed_region_epochs,
+                    bus,
+                ) {
+                    if self.tsc_checked_global != cur_global {
+                        self.tsc_checked_global = cur_global;
+                        self.tsc_checked_non_inline = cur_non_inline;
                     }
+                    self.tsc_checked_inline_seq = cur_inline_seq;
+                    true
+                } else if !mapping_changed && self.tsc_unarmed_pages.len() <= 64 {
+                    let expected_bytes = self.tsc_words.len().saturating_mul(32);
+                    if self.tsc_raw_bytes.len() != expected_bytes {
+                        words_to_le_bytes(&self.tsc_words, &mut self.tsc_raw_bytes);
+                    }
+                    let ws = WritesSeen::now(bus);
+                    if self.tsc_raw_bytes.len() == expected_bytes
+                        && unarmed_pages_equal(&self.tsc_unarmed_pages, &self.tsc_raw_bytes, bus)
+                    {
+                        self.tsc_checked_submit_seq = submit_seq;
+                        self.tsc_checked_global = cur_global;
+                        self.tsc_checked_non_inline = cur_non_inline;
+                        self.tsc_checked_inline_seq = cur_inline_seq;
+                        if self.tsc_unarmed_region_epochs.is_empty() {
+                            self.tsc_unarmed_region_epochs = RegionEpochs::capture_from_phys_spans(
+                                bus,
+                                self.tsc_unarmed_pages
+                                    .iter()
+                                    .map(|&(_, pa, len)| (pa, len as u64)),
+                            )
+                            .read_since(ws, bus);
+                        } else {
+                            self.tsc_unarmed_region_epochs.follow(ws, bus);
+                        }
+                        self.tsc_phys_region_epochs.follow(ws, bus);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             } else {
                 pool_unarmed_fast_ok(
                     self.tsc_checked_submit_seq,
@@ -2218,20 +2316,18 @@ impl CachedBindlessHeapState {
                 let tic_partial =
                     !self.tic_page_stamps.is_empty() && !self.tic_unarmed_pages.is_empty();
                 let tic_same_submit = submit_seq != 0 && self.tic_checked_submit_seq == submit_seq;
-                if !tic_mapping_changed
-                    && tic_armed
+                let tic_armed_fast = !tic_mapping_changed
+                    && (tic_armed || tic_partial)
                     && ((self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
-                        || self.tic_region_epochs.is_valid_or_settle(bus))
-                {
+                        || self.tic_region_epochs.is_valid_or_settle(bus));
+                if !tic_mapping_changed && tic_armed && tic_armed_fast {
                     // TIC pool armed epoch or 2 MiB region(s) untouched: skip GMMU range walk.
                     if cur_armed.is_some() && !self.tic_page_stamps.is_empty() {
                         self.tic_armed_epoch = cur_armed;
                     }
                 } else if !tic_mapping_changed
                     && tic_partial
-                    && ((self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
-                        || self.tic_region_epochs.is_valid_or_settle(bus)
-                        || bus.validate_gpu_page_epochs(&self.tic_page_stamps))
+                    && (tic_armed_fast || bus.validate_gpu_page_epochs(&self.tic_page_stamps))
                     && {
                         let expected_bytes = self.tic_words.len().saturating_mul(32);
                         if self.tic_raw_bytes.len() != expected_bytes {
@@ -2255,8 +2351,11 @@ impl CachedBindlessHeapState {
                                 ))
                     }
                 {
-                    self.tic_region_epochs = ArmedRegionEpochs::capture(bus, &self.tic_page_stamps)
-                        .read_since(writes_seen, bus);
+                    if !tic_armed_fast {
+                        self.tic_region_epochs =
+                            ArmedRegionEpochs::capture(bus, &self.tic_page_stamps)
+                                .read_since(writes_seen, bus);
+                    }
                     self.tic_armed_epoch = cur_armed;
                     self.tic_checked_submit_seq = submit_seq;
                     self.tic_checked_global = cur_global;
@@ -2481,20 +2580,18 @@ impl CachedBindlessHeapState {
                 let tsc_partial =
                     !self.tsc_page_stamps.is_empty() && !self.tsc_unarmed_pages.is_empty();
                 let tsc_same_submit = submit_seq != 0 && self.tsc_checked_submit_seq == submit_seq;
-                if !tsc_mapping_changed
-                    && tsc_armed
+                let tsc_armed_fast = !tsc_mapping_changed
+                    && (tsc_armed || tsc_partial)
                     && ((self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
-                        || self.tsc_region_epochs.is_valid_or_settle(bus))
-                {
+                        || self.tsc_region_epochs.is_valid_or_settle(bus));
+                if !tsc_mapping_changed && tsc_armed && tsc_armed_fast {
                     // TSC pool armed epoch or 2 MiB region(s) untouched: skip GMMU range walk.
                     if cur_armed.is_some() && !self.tsc_page_stamps.is_empty() {
                         self.tsc_armed_epoch = cur_armed;
                     }
                 } else if !tsc_mapping_changed
                     && tsc_partial
-                    && ((self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
-                        || self.tsc_region_epochs.is_valid_or_settle(bus)
-                        || bus.validate_gpu_page_epochs(&self.tsc_page_stamps))
+                    && (tsc_armed_fast || bus.validate_gpu_page_epochs(&self.tsc_page_stamps))
                     && {
                         let expected_bytes = self.tsc_words.len().saturating_mul(32);
                         if self.tsc_raw_bytes.len() != expected_bytes {
@@ -2518,8 +2615,11 @@ impl CachedBindlessHeapState {
                                 ))
                     }
                 {
-                    self.tsc_region_epochs = ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps)
-                        .read_since(writes_seen, bus);
+                    if !tsc_armed_fast {
+                        self.tsc_region_epochs =
+                            ArmedRegionEpochs::capture(bus, &self.tsc_page_stamps)
+                                .read_since(writes_seen, bus);
+                    }
                     self.tsc_armed_epoch = cur_armed;
                     self.tsc_checked_submit_seq = submit_seq;
                     self.tsc_checked_global = cur_global;

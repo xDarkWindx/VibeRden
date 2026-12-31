@@ -186,6 +186,100 @@ impl ArmedRegionEpochs {
         Self::capture_from_slices(bus, &[stamps])
     }
 
+    /// Merges already-captured per-surface `ArmedRegionEpochs` into one snapshot using current bus
+    /// epochs without walking individual 4 KiB `page_stamps`. Returns `None` if an entry uses the
+    /// legacy 2 MiB layout while the bus exposes 64 KiB sub-region epochs.
+    pub(super) fn merge_from<'a>(
+        bus: &dyn GpuMemoryBus,
+        items: impl IntoIterator<Item = &'a Self>,
+    ) -> Option<Self> {
+        let use_subs = bus.physical_subregion_armed_invalidation_epoch(0).is_some();
+        if use_subs {
+            let mut subs = [0usize; 64];
+            let mut len = 0usize;
+            let mut is_sorted = true;
+            let mut overflow: Vec<usize> = Vec::new();
+            let mut push_sub = |sub: usize| {
+                if !overflow.is_empty() {
+                    if overflow.last() != Some(&sub) {
+                        overflow.push(sub);
+                    }
+                    return;
+                }
+                if let Some(&last) = subs.get(..len).and_then(<[usize]>::last) {
+                    if sub == last {
+                        return;
+                    }
+                    if sub < last {
+                        is_sorted = false;
+                        if subs.get(..len).unwrap_or(&subs).contains(&sub) {
+                            return;
+                        }
+                    } else if !is_sorted && subs.get(..len).unwrap_or(&subs).contains(&sub) {
+                        return;
+                    }
+                }
+                if let Some(slot) = subs.get_mut(len) {
+                    *slot = sub;
+                    len = len.saturating_add(1);
+                } else {
+                    overflow.reserve(256);
+                    overflow.extend_from_slice(&subs);
+                    overflow.push(sub);
+                }
+            };
+            for item in items {
+                match &item.0 {
+                    ArmedEpochsInner::None => {}
+                    ArmedEpochsInner::SubOne(sub, _) => push_sub(*sub),
+                    ArmedEpochsInner::OneRegWithSubs { subs: s, .. }
+                    | ArmedEpochsInner::TwoLevel { subs: s, .. } => {
+                        for &(sub, _) in s.iter() {
+                            push_sub(sub);
+                        }
+                    }
+                    ArmedEpochsInner::Legacy(_) => return None,
+                }
+            }
+            if !overflow.is_empty() {
+                overflow.sort_unstable();
+                overflow.dedup();
+                return Some(Self::capture_two_level(bus, &overflow));
+            }
+            if !is_sorted
+                && let Some(slice) = subs.get_mut(..len)
+            {
+                slice.sort_unstable();
+            }
+            return Some(match len {
+                0 => Self::NONE,
+                1 => bus
+                    .physical_subregion_armed_invalidation_epoch(subs[0])
+                    .map_or(Self::NONE, |ep| Self(ArmedEpochsInner::SubOne(subs[0], ep))),
+                _ => Self::capture_two_level(bus, subs.get(..len).unwrap_or(&subs)),
+            });
+        }
+        let mut regs: Vec<usize> = Vec::new();
+        for item in items {
+            match &item.0 {
+                ArmedEpochsInner::None => {}
+                ArmedEpochsInner::Legacy(RegionEpochs::One(r, _)) => regs.push(*r),
+                ArmedEpochsInner::Legacy(RegionEpochs::Many(pairs)) => {
+                    regs.extend(pairs.iter().map(|&(r, _)| r));
+                }
+                ArmedEpochsInner::Legacy(RegionEpochs::None) => {}
+                ArmedEpochsInner::SubOne(sub, _) => {
+                    regs.push(*sub >> SUBREGIONS_PER_REGION_SHIFT);
+                }
+                ArmedEpochsInner::OneRegWithSubs { reg, .. } => regs.push(*reg),
+                ArmedEpochsInner::TwoLevel { regs: pairs, .. } => {
+                    regs.extend(pairs.iter().map(|&(r, _)| r));
+                }
+            }
+        }
+        Some(Self::from_region_indices(bus, regs))
+    }
+
     pub(super) fn from_region_indices(
         bus: &dyn GpuMemoryBus,
         regions: impl IntoIterator<Item = usize>,

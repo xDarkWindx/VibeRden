@@ -226,20 +226,20 @@ pub struct HandleTableStats {
     pub pseudo_handle_rejections: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, viberden_state::SaveState)]
 struct LiveHandleEntry {
     linear_id: NonZeroU16,
     object: KernelObjectHandle,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, viberden_state::SaveState)]
 struct HandleSlot {
     entry: Option<LiveHandleEntry>,
     last_linear_id: u16,
 }
 
 /// Fixed-capacity Horizon OS process handle table (`1..=1024` slots).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct KHandleTable {
     slots: Vec<HandleSlot>,
     free_list: Vec<u16>,

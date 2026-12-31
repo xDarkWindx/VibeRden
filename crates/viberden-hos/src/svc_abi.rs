@@ -187,7 +187,7 @@ impl UserWordMemory for GuestWordMemory<'_> {
 ///
 /// Packs 8 slots per `4 KiB` `MemoryState::ThreadLocal` page, mapping new pages on demand via
 /// the 3-step `PendingZero` protocol.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, viberden_state::SaveState)]
 pub struct TlsSlotAllocator {
     current_page_va: Option<GuestVAddr>,
     next_slot_in_page: usize,

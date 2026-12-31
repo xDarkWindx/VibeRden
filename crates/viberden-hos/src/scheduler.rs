@@ -71,7 +71,7 @@ pub enum WaitSyncOutcome {
 }
 
 /// Pure, deterministic HOS kernel scheduler.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct KernelScheduler {
     core_count: u8,
     running: Vec<Option<KernelObjectHandle>>,
@@ -97,7 +97,9 @@ pub struct KernelScheduler {
     turns: u64,
     /// Threads that [`Self::reschedule`] gives cores to, each with its facts at the same index of
     /// `candidates`. Kept between calls for their room only.
+    #[state(skip, reason = "filled anew by each call")]
     runnable: Vec<KernelObjectHandle>,
+    #[state(skip, reason = "filled anew by each call")]
     candidates: Vec<Candidate>,
     /// Maximum duration (in CNTPCT ticks, ~1 ms) a core loan may last before `advance_tick`
     /// reschedules to restore the higher-priority sender.

@@ -9,10 +9,13 @@
 //! - [`DirectoryHandle`] (`fsp-srv::IDirectory`): `Read` (0) (`0x310`-byte `DirectoryEntry`),
 //!   `GetEntryCount` (1), plus `on_close` releasing the open-directory slot.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use viberden_state::{SaveShared, SaveState, StateError, StateReader, StateWriter};
 
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, OutObject, PendingStorageRead, PendingStorageWrite,
@@ -466,6 +469,137 @@ pub struct OpenDirTracker {
     max_open_dirs: usize,
 }
 
+/// The cap belongs to the session; only the count goes into a save state.
+impl SaveShared for OpenDirTracker {
+    fn save_shared(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.open_dirs.save_shared(w)
+    }
+    fn restore_shared(&self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        self.open_dirs.restore_shared(r)
+    }
+    fn load_shared(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        let tracker = Self::default();
+        tracker.restore_shared(r)?;
+        Ok(tracker)
+    }
+}
+
+/// The read-only storages of a session by what they are, so that an open one finds its files again.
+#[derive(Clone, Default)]
+struct StorageCatalog(Vec<(u64, Arc<dyn VirtualStorage>)>);
+
+/// Stands for the files of the program in [`StorageCatalog`]; the others have the id of their title.
+const PROGRAM_STORAGE: u64 = 0;
+
+impl StorageCatalog {
+    fn id_of(&self, storage: &Arc<dyn VirtualStorage>) -> Option<u64> {
+        (self.0.iter()).find_map(|(id, known)| Arc::ptr_eq(known, storage).then_some(*id))
+    }
+
+    fn find(&self, id: u64) -> Option<Arc<dyn VirtualStorage>> {
+        (self.0.iter()).find_map(|(known, storage)| (*known == id).then(|| Arc::clone(storage)))
+    }
+}
+
+impl SaveState for StorageHandle {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        let id = w
+            .host::<StorageCatalog>()?
+            .id_of(&self.storage)
+            .ok_or_else(|| {
+                StateError::Unsupported(
+                    "a storage that is not of the game or the firmware".to_owned(),
+                )
+            })?;
+        w.put_u64(id);
+        Ok(())
+    }
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        let id = r.get_u64()?;
+        let storage = (r.host::<StorageCatalog>()?.find(id))
+            .ok_or_else(|| StateError::Unsupported(format!("the missing data {id:016x}")))?;
+        Ok(Self { storage })
+    }
+}
+
+/// Only a file system in memory can be made from the file alone. The others are opened first and
+/// then filled ([`FileSystemProxy::restore_save_data`]).
+impl SaveState for Box<dyn VirtualSdFs> {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.is_in_memory().save(w)?;
+        self.as_ref().save_state(w)
+    }
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        if !bool::load(r)? {
+            return Err(StateError::Unsupported(
+                "a file system that is gone".to_owned(),
+            ));
+        }
+        let mut fs = MemorySdFs::new();
+        fs.restore_state(r)?;
+        Ok(Box::new(fs))
+    }
+    fn restore(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        if bool::load(r)? != self.is_in_memory() {
+            return Err(StateError::Unsupported(
+                "save data that was in memory and now is in a folder, or the reverse".to_owned(),
+            ));
+        }
+        self.as_mut().restore_state(r)
+    }
+}
+
+impl FileSystemProxy {
+    fn storage_catalog(&self) -> StorageCatalog {
+        let archives = self.system_archives.iter();
+        let mut known: Vec<_> = archives
+            .map(|(&id, storage)| (id, Arc::clone(storage)))
+            .collect();
+        known.extend((self.romfs_storage.iter()).map(|s| (PROGRAM_STORAGE, Arc::clone(s))));
+        for id in SYSTEM_DATA_ID_FIRST..=SYSTEM_DATA_ID_LAST {
+            if !self.system_archives.contains_key(&id) {
+                let built_in = synthesize_builtin_system_data_archive(id);
+                known.extend(built_in.map(|storage| (id, storage)));
+            }
+        }
+        StorageCatalog(known)
+    }
+
+    /// Writes the save data that the session has open, and tells `w` which storages there are.
+    /// `self` is a fresh proxy: what it shares with the open ones is all that counts.
+    pub(crate) fn save_shared_state(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        w.give(self.storage_catalog());
+        let opened = self
+            .save_data_fs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        w.put_len(opened.len());
+        for (key, fs) in opened.iter() {
+            key.save(w)?;
+            w.put_shared(fs)?;
+        }
+        Ok(())
+    }
+
+    /// Opens the save data in the file again and gives `r` what the services of files share.
+    pub(crate) fn restore_shared_state(&self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        r.give(self.storage_catalog());
+        r.give(Arc::clone(&self.save_data_fs));
+        r.give(self.save_data_backend.clone());
+        r.give(self.romfs_storage.clone());
+        r.give(Arc::clone(&self.system_archives));
+        r.give(Arc::clone(&self.firmware_gaps));
+        for _ in 0..r.get_len(1)? {
+            let key = SaveDataKey::load(r)?;
+            let mut fs = self.open_or_create_save_data(key).map_err(|rc| {
+                StateError::Unsupported(format!("save data that does not open ({rc})"))
+            })?;
+            r.restore_shared(&mut fs)?;
+        }
+        Ok(())
+    }
+}
+
 impl Default for OpenDirTracker {
     fn default() -> Self {
         Self::new(DEFAULT_MAX_OPEN_DIRS)
@@ -529,14 +663,20 @@ impl OpenDirTracker {
 }
 
 /// Horizon OS `fsp-srv::IFileSystemProxy` service handler.
+#[derive(viberden_state::SaveState)]
 pub struct FileSystemProxy {
     current_process_id: Option<u64>,
     dir_tracker: Arc<OpenDirTracker>,
+    #[state(host, reason = "its file systems are saved before the services")]
     save_data_fs: SaveDataMap,
+    #[state(host, reason = "a folder of the player")]
     save_data_backend: Option<Arc<dyn SaveDataBackend>>,
     clock: SessionClock,
+    #[state(host, reason = "the files of the game")]
     romfs_storage: Option<Arc<dyn VirtualStorage>>,
+    #[state(host, reason = "the files of the firmware")]
     system_archives: Arc<BTreeMap<u64, Arc<dyn VirtualStorage>>>,
+    #[state(host, reason = "only a report")]
     firmware_gaps: Arc<FirmwareGaps>,
     global_access_log_mode: u32,
     auto_save_data_creation_disabled: bool,
@@ -1093,6 +1233,12 @@ fn synthesize_builtin_system_data_archive(data_id: u64) -> Option<Arc<dyn Virtua
 }
 
 impl ServiceHandler for FileSystemProxy {
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+
+    crate::ipc::saved_service!(FileSystemProxy);
+
     fn service_name(&self) -> &'static str {
         "fsp-srv"
     }
@@ -1233,7 +1379,7 @@ impl ServiceHandler for FileSystemProxy {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 enum FileSystemBacking {
     SdCard,
     Mounted(SaveDataFsHandle),
@@ -1267,7 +1413,7 @@ impl FileSystemBacking {
 
 /// Horizon OS `fsp-srv::IFileSystem` sub-interface bound to either the session's [`VirtualSdFs`]
 /// or an ephemeral in-memory [`MemorySdFs`] (for `OpenSaveDataFileSystem` / temporary storage).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct FileSystem {
     dir_tracker: Arc<OpenDirTracker>,
     backing: FileSystemBacking,
@@ -1405,6 +1551,8 @@ impl FileSystem {
 }
 
 impl ServiceHandler for FileSystem {
+    crate::ipc::saved_service!(FileSystem);
+
     fn service_name(&self) -> &'static str {
         "fsp-srv"
     }
@@ -1556,7 +1704,7 @@ enum SaveDataReaderFilter {
 }
 
 /// Horizon OS `fsp-srv::ISaveDataInfoReader` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SaveDataInfoReader {
     entries: Vec<[u8; 0x60]>,
     cursor: usize,
@@ -1595,6 +1743,8 @@ impl SaveDataInfoReader {
 }
 
 impl ServiceHandler for SaveDataInfoReader {
+    crate::ipc::saved_service!(SaveDataInfoReader);
+
     fn service_name(&self) -> &'static str {
         "fsp-srv"
     }
@@ -1642,7 +1792,7 @@ impl ServiceHandler for SaveDataInfoReader {
 }
 
 /// Horizon OS `fsp-srv::IMultiCommitManager` sub-interface.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct MultiCommitManager {
     added_count: u64,
     committed: bool,
@@ -1660,6 +1810,8 @@ impl MultiCommitManager {
 }
 
 impl ServiceHandler for MultiCommitManager {
+    crate::ipc::saved_service!(MultiCommitManager);
+
     fn service_name(&self) -> &'static str {
         "fsp-srv"
     }
@@ -1694,8 +1846,8 @@ impl ServiceHandler for MultiCommitManager {
 
 const FSP_SAVE_DATA_TRANSFER_PROHIBITER_COMMANDS: &[ServiceCmdMeta] = &[];
 
-#[derive(Debug, Default)]
-struct SaveDataTransferProhibiter;
+#[derive(Debug, Default, viberden_state::SaveState)]
+pub(crate) struct SaveDataTransferProhibiter;
 
 impl SaveDataTransferProhibiter {
     const fn new() -> Self {
@@ -1704,6 +1856,8 @@ impl SaveDataTransferProhibiter {
 }
 
 impl ServiceHandler for SaveDataTransferProhibiter {
+    crate::ipc::saved_service!(SaveDataTransferProhibiter);
+
     fn service_name(&self) -> &'static str {
         "fsp-srv"
     }
@@ -1723,7 +1877,7 @@ impl ServiceHandler for SaveDataTransferProhibiter {
 }
 
 /// Horizon OS `fsp-srv::IFile` sub-interface owning a single open [`SdFileId`].
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct FileHandle {
     file_id: SdFileId,
     mode: SdOpenMode,
@@ -1971,6 +2125,8 @@ impl FileHandle {
 }
 
 impl ServiceHandler for FileHandle {
+    crate::ipc::saved_service!(FileHandle);
+
     fn service_name(&self) -> &'static str {
         "fsp-srv"
     }
@@ -2023,7 +2179,7 @@ impl ServiceHandler for FileHandle {
 }
 
 /// Horizon OS `fsp-srv::IDirectory` sub-interface holding an immutable snapshot and cursor.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct DirectoryHandle {
     entries: Vec<SdDirEntry>,
     next_idx: usize,
@@ -2086,6 +2242,8 @@ impl DirectoryHandle {
 }
 
 impl ServiceHandler for DirectoryHandle {
+    crate::ipc::saved_service!(DirectoryHandle);
+
     fn service_name(&self) -> &'static str {
         "fsp-srv"
     }
@@ -2195,6 +2353,8 @@ impl StorageHandle {
 }
 
 impl ServiceHandler for StorageHandle {
+    crate::ipc::saved_service!(StorageHandle);
+
     fn service_name(&self) -> &'static str {
         "fsp-srv"
     }

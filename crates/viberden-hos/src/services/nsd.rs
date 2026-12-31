@@ -81,7 +81,7 @@ pub const NSD_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Shared per-session state for `nsd:u`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct NsdState {
     change_env_id_disabled: bool,
     offline_rejections: u64,
@@ -109,7 +109,7 @@ impl NsdState {
 }
 
 /// Horizon OS `nsd:u` (`nsd::IManager`) service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct NsdManager {
     name: &'static str,
     state: Arc<Mutex<NsdState>>,
@@ -214,6 +214,8 @@ impl NsdManager {
 }
 
 impl ServiceHandler for NsdManager {
+    crate::ipc::saved_service!(NsdManager);
+
     fn service_name(&self) -> &'static str {
         self.name
     }

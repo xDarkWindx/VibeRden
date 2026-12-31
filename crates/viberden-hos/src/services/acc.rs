@@ -327,7 +327,7 @@ pub const MANAGER_FOR_SYSTEM_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Per-session account state shared across `acc:u0`, `acc:u1`, and `IProfile` sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct AccountState {
     /// Active deterministic 128-bit `nn::account::Uid`.
     pub user_id: [u8; USER_ID_SIZE],
@@ -466,7 +466,7 @@ fn write_out_buffer_response(
 }
 
 /// Horizon OS `acc:u0` / `acc:u1` service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AccountService {
     service: &'static str,
     is_u1: bool,
@@ -547,6 +547,8 @@ impl AccountService {
 }
 
 impl ServiceHandler for AccountService {
+    crate::ipc::saved_service!(AccountService);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -656,7 +658,7 @@ impl ServiceHandler for AccountService {
 }
 
 /// Horizon OS `acc::IProfile` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ProfileService {
     service: &'static str,
     state: Arc<Mutex<AccountState>>,
@@ -671,6 +673,8 @@ impl ProfileService {
 }
 
 impl ServiceHandler for ProfileService {
+    crate::ipc::saved_service!(ProfileService);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -717,7 +721,7 @@ impl ServiceHandler for ProfileService {
 }
 
 /// Horizon OS `acc::IManagerForApplication` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ManagerForApplication {
     service: &'static str,
     state: Arc<Mutex<AccountState>>,
@@ -740,6 +744,8 @@ impl ManagerForApplication {
 }
 
 impl ServiceHandler for ManagerForApplication {
+    crate::ipc::saved_service!(ManagerForApplication);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -816,7 +822,7 @@ impl ServiceHandler for ManagerForApplication {
 }
 
 /// Horizon OS `acc::IManagerForSystemService` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ManagerForSystemService {
     service: &'static str,
     user_id: [u8; USER_ID_SIZE],
@@ -831,6 +837,8 @@ impl ManagerForSystemService {
 }
 
 impl ServiceHandler for ManagerForSystemService {
+    crate::ipc::saved_service!(ManagerForSystemService);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -882,8 +890,8 @@ const ACC_ASYNC_CONTEXT_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
-#[derive(Debug)]
-struct AccAsyncContext {
+#[derive(Debug, viberden_state::SaveState)]
+pub(crate) struct AccAsyncContext {
     service: &'static str,
     event: Option<viberden_types::KernelObjectHandle>,
 }
@@ -898,6 +906,8 @@ impl AccAsyncContext {
 }
 
 impl ServiceHandler for AccAsyncContext {
+    crate::ipc::saved_service!(AccAsyncContext);
+
     fn service_name(&self) -> &'static str {
         self.service
     }

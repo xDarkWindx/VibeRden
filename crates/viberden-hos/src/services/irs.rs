@@ -84,7 +84,7 @@ pub fn encode_irs_shared_memory() -> Vec<u8> {
 }
 
 /// Where the session keeps the shared memory of `irs`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct IrsState {
     shared_memory_paddr: Option<GuestPAddr>,
 }
@@ -114,7 +114,7 @@ const fn camera_handle(npad_id: u32) -> Option<u32> {
 }
 
 /// Horizon OS `irs` service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct IrsService {
     state: Arc<Mutex<IrsState>>,
     shm_handle: Option<KernelObjectHandle>,
@@ -155,6 +155,8 @@ impl IrsService {
 }
 
 impl ServiceHandler for IrsService {
+    crate::ipc::saved_service!(IrsService);
+
     fn service_name(&self) -> &'static str {
         "irs"
     }

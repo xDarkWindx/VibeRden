@@ -31,7 +31,7 @@ const SLOT_REQUEST_OFFSET: u64 = 8;
 pub(crate) const UNALLOCATED: u64 = u64::MAX;
 
 /// A bound cache: the guest pages, its events and the last value written per counter.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub(crate) struct SyncpointCacheBinding {
     pub(crate) rw: GuestVAddr,
     pub(crate) ro: GuestVAddr,

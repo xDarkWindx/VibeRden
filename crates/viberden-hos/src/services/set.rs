@@ -109,7 +109,7 @@ const fn encode_lang_code(bytes: [u8; 8]) -> u64 {
 
 /// Horizon OS UI color theme (`set:sys::GetColorSetId` / `SetColorSetId`).
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum ColorSetId {
     /// Light theme (`0`).
     BasicWhite = 0,
@@ -131,7 +131,7 @@ impl ColorSetId {
 
 /// Horizon OS system region code (`set::GetRegionCode`).
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum SystemRegionCode {
     /// Japan (`0`).
     Japan = 0,
@@ -496,7 +496,7 @@ pub const SET_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Mutable per-session `set:sys` settings state shared across `set:sys` client sessions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct SystemSettingsState {
     /// Active UI color theme (`BasicBlack` by default).
     pub color_set: ColorSetId,
@@ -574,8 +574,9 @@ impl SystemSettingsState {
 }
 
 /// Horizon OS `set:sys::ISystemSettingsServer` service handler.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct SystemSettingsServer {
+    #[state(host, reason = "a setting of the session")]
     firmware: FirmwareVersion,
     state: Arc<Mutex<SystemSettingsState>>,
     serial_number: [u8; SERIAL_NUMBER_SIZE],
@@ -893,6 +894,8 @@ impl SystemSettingsServer {
 }
 
 impl ServiceHandler for SystemSettingsServer {
+    crate::ipc::saved_service!(SystemSettingsServer);
+
     fn service_name(&self) -> &'static str {
         "set:sys"
     }
@@ -998,7 +1001,7 @@ impl ServiceHandler for SystemSettingsServer {
 }
 
 /// Horizon OS `set::ISettingsServer` service handler.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct SettingsServer {
     language_code: u64,
     region_code: SystemRegionCode,
@@ -1136,6 +1139,8 @@ impl SettingsServer {
 }
 
 impl ServiceHandler for SettingsServer {
+    crate::ipc::saved_service!(SettingsServer);
+
     fn service_name(&self) -> &'static str {
         "set"
     }

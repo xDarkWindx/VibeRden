@@ -46,7 +46,7 @@ pub mod vic_method {
 }
 
 /// Supported Tegra X1 NVDEC video codec identifiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum NvdecCodecId {
     /// MPEG-4 Part 2 (`application_id = 0x1`).
     Mpeg4,
@@ -88,7 +88,7 @@ impl NvdecCodecId {
 }
 
 /// Snapshot of NVDEC register state captured when `EXECUTE` is submitted.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, viberden_state::SaveState)]
 pub struct NvdecDecodeRequest {
     /// Raw `SET_APPLICATION_ID` value supplied by the guest.
     pub application_id: u32,

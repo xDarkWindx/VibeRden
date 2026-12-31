@@ -62,7 +62,7 @@ pub const LOGGER_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, viberden_state::SaveState)]
 struct LogStreamKey {
     pid: u64,
     tid: u64,
@@ -71,7 +71,7 @@ struct LogStreamKey {
 }
 
 /// Per-session bounded state for `lm` / `ILogger`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct LmState {
     /// Active `LogDestination` bitmask set via `SetDestination`.
     pub destination: u32,
@@ -80,6 +80,7 @@ pub struct LmState {
     /// Count of `ILogger::Log` calls whose buffer was missing or shorter than `0x18` bytes.
     pub short_packets: u64,
     /// Bounded ring of recent `TextLog` messages extracted from guest log packets.
+    #[state(skip, reason = "for the log of this session")]
     pub recent_messages: VecDeque<String>,
     pending_streams: BTreeMap<LogStreamKey, Vec<u8>>,
 }
@@ -360,7 +361,7 @@ pub fn extract_text_log(packet: &[u8]) -> Option<String> {
 }
 
 /// Horizon OS `lm` (`lm::ILogService`) root service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct LogManager {
     state: Arc<Mutex<LmState>>,
 }
@@ -386,6 +387,8 @@ impl LogManager {
 }
 
 impl ServiceHandler for LogManager {
+    crate::ipc::saved_service!(LogManager);
+
     fn service_name(&self) -> &'static str {
         "lm"
     }
@@ -419,7 +422,7 @@ impl ServiceHandler for LogManager {
 }
 
 /// Horizon OS `lm::ILogger` sub-interface handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct Logger {
     state: Arc<Mutex<LmState>>,
 }
@@ -433,6 +436,8 @@ impl Logger {
 }
 
 impl ServiceHandler for Logger {
+    crate::ipc::saved_service!(Logger);
+
     fn service_name(&self) -> &'static str {
         "lm"
     }

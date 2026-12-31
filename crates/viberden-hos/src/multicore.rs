@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 use viberden_types::{
     ByteLen, CodeStats, CpuContext, CpuCore, CpuEnv, CpuInterruptHandle, GuestPAddr, GuestVAddr,
     HaltReason, InterruptMask, JitBlockMapEntry, KernelObjectHandle, WriterId,
@@ -27,6 +28,7 @@ use viberden_types::{
 
 use crate::SvcId;
 use crate::cheats::CheatEngine;
+use crate::cut::{CutDesk, CutRequest, GuestCut};
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
 use crate::ipc::{
     IPC_BUFFER_SIZE, IpcBridge, PhysicalMemoryWriter, execute_step3_unlocked, precopy_ipc_unlocked,
@@ -114,16 +116,24 @@ impl SharedGuestClock {
     pub fn now_ticks(&self) -> u64 {
         let raw = self
             .elapsed_wall_ticks()
-            .saturating_add(self.jump_offset_ticks.load(Ordering::Acquire));
+            .wrapping_add(self.jump_offset_ticks.load(Ordering::Acquire));
         let prev = self.last_tick.fetch_max(raw, Ordering::AcqRel);
         prev.max(raw)
+    }
+
+    /// Sets the clock to `tick`, forwards or back. For a session that stands still: the guest does
+    /// not notice how long that took, and a loaded state goes on at its own time.
+    pub fn restart_at(&self, tick: u64) {
+        let offset = tick.wrapping_sub(self.elapsed_wall_ticks());
+        self.jump_offset_ticks.store(offset, Ordering::Release);
+        self.last_tick.store(tick, Ordering::Release);
     }
 
     /// Advances the clock to at least `target_tick` (used when all virtual cores are idle).
     pub fn jump_to(&self, target_tick: u64) -> u64 {
         let wall = self.elapsed_wall_ticks();
         let cur_offset = self.jump_offset_ticks.load(Ordering::Acquire);
-        let cur_raw = wall.saturating_add(cur_offset);
+        let cur_raw = wall.wrapping_add(cur_offset);
         if target_tick > cur_raw {
             let delta = target_tick.saturating_sub(cur_raw);
             let _ = self.jump_offset_ticks.fetch_add(delta, Ordering::AcqRel);
@@ -278,6 +288,12 @@ impl CoresInGuest {
 
 /// How often a core that waits for another one looks for itself.
 const OTHER_CORE_CHECK: Duration = Duration::from_micros(200);
+
+/// How often a parked core looks for itself.
+const PARKED_CHECK: Duration = Duration::from_millis(2);
+
+/// How long the cores get to leave the guest for a save state.
+const PARK_LIMIT: Duration = Duration::from_secs(2);
 
 /// What a core that is not in the guest waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +456,7 @@ struct SharedMultiCoreState<P, I, H> {
     time_shmem_paddr: Option<GuestPAddr>,
     diagnostics: Option<Arc<GuestDiagnostics>>,
     cheats: Option<CheatEngine>,
+    cuts: Option<Arc<CutDesk>>,
     config: RunnerConfig,
     core_count: u8,
     /// The thread whose registers each core has. They are the ones that count, not those in `threads`,
@@ -449,6 +466,10 @@ struct SharedMultiCoreState<P, I, H> {
     waits: CoreWaits,
     faulting_thread: Option<KernelObjectHandle>,
     snapshot_request: bool,
+    /// Every core puts down its registers and stays out of the guest ([`stand_still`]).
+    park: bool,
+    /// The cores that did.
+    parked: Vec<bool>,
     stop_reason: Option<StopReason>,
     fatal_error: Option<RunnerError>,
     total_steps: u64,
@@ -478,6 +499,95 @@ impl CoreSnapshot {
             Self::Inline { cores, len } => cores.get(..*len).unwrap_or(&[]),
             Self::Spill(v) => v.as_slice(),
         }
+    }
+}
+
+/// Holds every core out of the guest while `cut` runs. The clock stands still as well.
+fn stand_still<'a, P, I, H>(
+    mut st: MutexGuard<'a, SharedMultiCoreState<P, I, H>>,
+    cut: CutRequest,
+    clock: &SharedGuestClock,
+    timer_cv: &Condvar,
+    interrupts: &[CpuInterruptHandle],
+) -> MutexGuard<'a, SharedMultiCoreState<P, I, H>>
+where
+    P: MappingPublisher,
+    I: IpcBridge,
+    H: GuestMemoryAccess,
+{
+    let started = Instant::now();
+    st.park = true;
+    while !st.parked.iter().all(|&parked| parked)
+        && st.stop_reason.is_none()
+        && st.fatal_error.is_none()
+        && started.elapsed() < PARK_LIMIT
+    {
+        for h in interrupts {
+            h.request(InterruptMask::BREAK_LOOP);
+        }
+        (st, _) = timer_cv
+            .wait_timeout(st, Duration::from_millis(1))
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    if st.parked.iter().all(|&parked| parked) {
+        let tick = clock.now_ticks();
+        let _ = st.kernel.set_system_tick(tick);
+        cut(Ok(&mut *st as &mut dyn GuestCut));
+        clock.restart_at(tick);
+    } else {
+        cut(Err(StateError::Unsupported(
+            "a core that does not leave the guest".to_owned(),
+        )));
+    }
+    st.park = false;
+    st
+}
+
+impl<P, I, H> GuestCut for SharedMultiCoreState<P, I, H>
+where
+    P: MappingPublisher,
+    I: IpcBridge,
+    H: GuestMemoryAccess,
+{
+    fn settle(&mut self) {
+        let tick = self.kernel.system_tick();
+        self.ipc.advance_periodic_events(tick, &mut self.kernel);
+        self.ipc
+            .poll_async_gpu_progress(tick, &mut self.kernel, &mut self.hle_mem);
+    }
+
+    fn physical_in_use(&self) -> Vec<(GuestPAddr, ByteLen)> {
+        self.publisher.physical_in_use()
+    }
+
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.kernel.system_tick().save(w)?;
+        self.kernel.save(w)?;
+        self.publisher.save_state(w)?;
+        self.threads.save(w)?;
+        self.tls_allocator.save(w)?;
+        self.time_shmem_paddr.save(w)?;
+        self.ipc.save_state(w)
+    }
+}
+
+impl<P, I, H> SharedMultiCoreState<P, I, H>
+where
+    P: MappingPublisher,
+    I: IpcBridge,
+{
+    /// Reads what [`GuestCut::save`] wrote and returns the time of the guest.
+    fn restore(&mut self, r: &mut StateReader<'_>) -> Result<u64, StateError> {
+        let tick = u64::load(r)?;
+        let before = self.kernel.published_page_table().runs().to_vec();
+        self.kernel.restore(r)?;
+        let batch = self.kernel.remap_batch(&before)?;
+        self.publisher.restore_state(r, &batch)?;
+        self.threads = SaveState::load(r)?;
+        self.tls_allocator = SaveState::load(r)?;
+        self.time_shmem_paddr = SaveState::load(r)?;
+        self.ipc.restore_state(r)?;
+        Ok(tick)
     }
 }
 
@@ -517,6 +627,12 @@ where
     fn load(&mut self, core: usize, handle: KernelObjectHandle) {
         if let Some(slot) = self.loaded_threads.get_mut(core) {
             *slot = Some(handle);
+        }
+    }
+
+    fn set_parked(&mut self, core: usize, parked: bool) {
+        if let Some(slot) = self.parked.get_mut(core) {
+            *slot = parked;
         }
     }
 
@@ -910,6 +1026,7 @@ where
                 time_shmem_paddr: None,
                 diagnostics: None,
                 cheats: None,
+                cuts: None,
                 config,
                 core_count,
                 loaded_threads: vec![None; n],
@@ -917,6 +1034,8 @@ where
                 waits: CoreWaits(vec![None; n]),
                 faulting_thread: None,
                 snapshot_request: false,
+                park: false,
+                parked: vec![false; n],
                 stop_reason: None,
                 fatal_error: None,
                 total_steps: 0,
@@ -943,6 +1062,19 @@ where
     /// Attaches the session's cheats, polled on guest time from the run loop.
     pub fn set_cheats(&mut self, cheats: CheatEngine) {
         self.shared.cheats = Some(cheats);
+    }
+
+    /// Attaches the desk where the host asks for the session to stand still.
+    pub fn set_cuts(&mut self, cuts: Arc<CutDesk>) {
+        self.shared.cuts = Some(cuts);
+    }
+
+    /// Replaces a process that has not run yet by the one in a save state. The memory comes
+    /// separately, before the cores run.
+    pub fn restore_state(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        let tick = self.shared.restore(r)?;
+        self.clock.restart_at(tick);
+        Ok(())
     }
 
     /// Has the cores translate the code of earlier runs ahead of the game, and keep that of this one.
@@ -1109,6 +1241,13 @@ where
                     wakes.wake(&mut st);
                 }
                 st.poll_cheats(now_tick, &interrupts);
+
+                if let Some(cut) = st.cuts.as_ref().and_then(|desk| desk.take()) {
+                    st = stand_still(st, cut, &clock, &timer_cv, &interrupts);
+                    wakes.wake(&mut st);
+                    coalesced_gpu_polls = 0;
+                    continue;
+                }
 
                 if st.diagnostics.as_ref().is_some_and(|d| d.take_request()) {
                     st.snapshot_request = true;
@@ -1317,7 +1456,7 @@ fn run_core_worker<C, E, P, I, H>(
                 // Checkpoint or unload previously loaded thread if preempted, migrated, or requested.
                 if let Some(prev) = st.loaded(core_idx) {
                     let switching_away = scheduled != Some(prev);
-                    if switching_away || st.snapshot_request {
+                    if switching_away || st.snapshot_request || st.park {
                         let ctx_res = if let Some(c) = pending_set_ctx.take() {
                             if !switching_away {
                                 // Snapshot keeps thread loaded; preserve deferred context load.
@@ -1349,6 +1488,16 @@ fn run_core_worker<C, E, P, I, H>(
                             wakes.wake(&mut st);
                         }
                     }
+                }
+
+                if st.park {
+                    st.set_parked(core_idx, true);
+                    timer_cv.notify_all();
+                    while st.park && st.stop_reason.is_none() && st.fatal_error.is_none() {
+                        st = wakes.wait(st, core_idx, CoreWait::OtherCore, PARKED_CHECK);
+                    }
+                    st.set_parked(core_idx, false);
+                    continue;
                 }
 
                 let Some(next_handle) = scheduled else {

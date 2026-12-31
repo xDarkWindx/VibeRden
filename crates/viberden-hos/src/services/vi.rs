@@ -72,7 +72,7 @@ const DEFAULT_HEIGHT: u32 = DisplayResolution::UndockedHeight as u32;
 const DEFAULT_FORMAT_RGBA8888: u32 = 1;
 const DEFAULT_MAX_BUFFER_COUNT: usize = 2;
 
-const PREPOPULATED_DISPLAYS: &[(u64, &str)] = &[
+pub(crate) const PREPOPULATED_DISPLAYS: &[(u64, &str)] = &[
     (1, "Default"),
     (2, "External"),
     (3, "Edid"),
@@ -81,7 +81,7 @@ const PREPOPULATED_DISPLAYS: &[(u64, &str)] = &[
 ];
 
 /// Permission level of a `vi:*` root service instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum ViPermission {
     /// Application / user root service (`vi:u`).
     User,
@@ -247,7 +247,7 @@ pub enum BinderStatus {
 
 /// Lifecycle state of a single [`BinderBufferQueue`] slot.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum BufferSlotState {
     /// Slot is free and eligible for `DequeueBuffer` (`0`).
     Free = 0,
@@ -260,7 +260,7 @@ pub enum BufferSlotState {
 }
 
 /// Metadata of a presented VI framebuffer decoded from `NvGraphicBuffer` and `QueueBufferInput`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct PresentedFrameInfo {
     /// Monotonic presented frame number (`1`-based across the session).
     pub frame_number: u64,
@@ -321,7 +321,7 @@ impl PresentedFrameInfo {
 const TRANSFORM_INVERSE_DISPLAY: u32 = 0x08;
 
 /// Single buffer history entry returned by `IGraphicBufferProducer::GetBufferHistory` (32 bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct BufferHistoryInfo {
     /// Monotonic frame number assigned on `QueueBuffer`.
     pub frame_number: u64,
@@ -346,7 +346,7 @@ impl BufferHistoryInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct BufferSlot {
     state: BufferSlotState,
     graphic_buffer: Option<Vec<u8>>,
@@ -561,7 +561,7 @@ impl OutputParcel {
 }
 
 /// Headless Android `BufferQueueProducer` (64 slots) with automatic consumer recycling.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct BinderBufferQueue {
     slots: Vec<BufferSlot>,
     default_width: u32,
@@ -1201,7 +1201,7 @@ fn buffer_needs_reallocation(buf: &[u8], width: u32, height: u32, format: u32, u
     buf_w != width || buf_h != height || buf_fmt != format || (buf_usage & usage) != usage
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct ViDisplay {
     id: u64,
     name: &'static str,
@@ -1209,7 +1209,7 @@ struct ViDisplay {
 }
 
 /// Display layer tracked in [`ViState`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct ViLayer {
     /// Unique 1-based layer identifier.
     pub id: u64,
@@ -1292,7 +1292,8 @@ pub struct Vi2SlotDiagSnapshot {
 }
 
 /// Lock-free atomic counters updated by Switch 2 `IVi2Session`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
+#[state(shared)]
 pub struct Vi2SlotDiagAtomics {
     slots_mask: AtomicU64,
     max_queued: AtomicU64,
@@ -1359,7 +1360,8 @@ impl Vi2SlotDiagAtomics {
 
 /// Per-session mutable state shared across `vi:u`/`vi:s`/`vi:m`, `IHOSBinderDriver`, and
 /// `am::ISelfController::CreateManagedDisplayLayer`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
+#[state(in_place)]
 pub struct ViState {
     displays: BTreeMap<u64, ViDisplay>,
     layers: BTreeMap<u64, ViLayer>,
@@ -1371,12 +1373,19 @@ pub struct ViState {
     vsync_events: BTreeSet<KernelObjectHandle>,
     next_vsync_deadline: Option<u64>,
     vsync_interval_ticks: u64,
+    #[state(
+        skip,
+        reason = "each display session registers itself when it is loaded"
+    )]
     periodic_hooks: ViPeriodicHooks,
+    #[state(skip, reason = "the window of the program")]
     frame_present_hook: Option<FramePresentHook>,
+    #[state(skip, reason = "the window of the program")]
     frame_present_info_hook: Option<FramePresentInfoHook>,
     last_native_frame: Option<PresentedFrameInfo>,
     async_present_active: Arc<AtomicBool>,
     present_completed_frame: Arc<AtomicU64>,
+    #[state(skip, reason = "the window of the program")]
     present_sync: Arc<(Mutex<u64>, Condvar)>,
     vi2_slot_diag: Arc<Vi2SlotDiagAtomics>,
 }
@@ -1422,6 +1431,11 @@ impl ViState {
             present_sync: Arc::new((Mutex::new(0), Condvar::new())),
             vi2_slot_diag: Arc::new(Vi2SlotDiagAtomics::default()),
         }
+    }
+
+    /// Whether a thread of the program shows the frames and reports when it is done with them.
+    pub(crate) fn presents_beside_the_guest(&self) -> bool {
+        self.async_present_active.load(Ordering::Acquire)
     }
 
     /// Registers a periodic VSync/display-release listener (e.g. Switch 2 `IVi2Session`).
@@ -2131,7 +2145,7 @@ pub const HOS_BINDER_DRIVER_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Horizon OS `vi:u` / `vi:s` / `vi:m` root service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ViRootService {
     permission: ViPermission,
     state: Arc<Mutex<ViState>>,
@@ -2152,6 +2166,8 @@ impl ViRootService {
 }
 
 impl ServiceHandler for ViRootService {
+    crate::ipc::saved_service!(ViRootService);
+
     fn service_name(&self) -> &'static str {
         self.permission.service_name()
     }
@@ -2200,7 +2216,7 @@ impl ServiceHandler for ViRootService {
 }
 
 /// Horizon OS `vi::IApplicationDisplayService` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ApplicationDisplayService {
     service: &'static str,
     state: Arc<Mutex<ViState>>,
@@ -2473,6 +2489,8 @@ fn compute_indirect_layer_image_size(width: i64, height: i64) -> Option<i64> {
 }
 
 impl ServiceHandler for ApplicationDisplayService {
+    crate::ipc::saved_service!(ApplicationDisplayService);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -2611,7 +2629,7 @@ impl ServiceHandler for ApplicationDisplayService {
 }
 
 /// Horizon OS `vi::ISystemDisplayService` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SystemDisplayService {
     service: &'static str,
     state: Arc<Mutex<ViState>>,
@@ -2626,6 +2644,8 @@ impl SystemDisplayService {
 }
 
 impl ServiceHandler for SystemDisplayService {
+    crate::ipc::saved_service!(SystemDisplayService);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -2727,7 +2747,7 @@ impl ServiceHandler for SystemDisplayService {
 }
 
 /// Horizon OS `vi::IManagerDisplayService` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ManagerDisplayService {
     service: &'static str,
     state: Arc<Mutex<ViState>>,
@@ -2742,6 +2762,8 @@ impl ManagerDisplayService {
 }
 
 impl ServiceHandler for ManagerDisplayService {
+    crate::ipc::saved_service!(ManagerDisplayService);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -2816,7 +2838,7 @@ impl ServiceHandler for ManagerDisplayService {
 }
 
 /// Horizon OS `nvnflinger::IHOSBinderDriver` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct HosBinderDriver {
     service: &'static str,
     state: Arc<Mutex<ViState>>,
@@ -2980,6 +3002,8 @@ impl HosBinderDriver {
 }
 
 impl ServiceHandler for HosBinderDriver {
+    crate::ipc::saved_service!(HosBinderDriver);
+
     fn service_name(&self) -> &'static str {
         self.service
     }

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::MappingEpochClock;
+use viberden_state::StateError;
 use viberden_types::{
     ByteLen, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GuestVAddr, KernelObjectHandle, MappingEpoch,
     Platform, SlotMap, TitleId,
@@ -27,7 +28,9 @@ use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, MemoryS
 use crate::page_table::{
     HOS_REGION_ALIGNMENT, HeapResizeOutcome, KPageTable, PageTableConfig, PageTableError,
 };
-use crate::published_table::{MappingChangeBatch, PublishedPageTable};
+use crate::published_table::{
+    MappingChangeBatch, PublishedPageTable, PublishedVaRun, VaMappingUpdate,
+};
 use crate::result::ResultCode;
 use crate::scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 use crate::user_mutex::{
@@ -407,7 +410,7 @@ impl InfoType {
 }
 
 /// Recorded `svcBreak` diagnostic event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct BreakEvent {
     /// Raw break reason word (`X0`).
     pub reason: u32,
@@ -1026,7 +1029,7 @@ impl SvcResponse {
 }
 
 /// Diagnostic record of a non-success SVC return (bounded per session).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct FailedSvcEvent {
     /// 8-bit SVC immediate.
     pub imm: u8,
@@ -1037,7 +1040,7 @@ pub struct FailedSvcEvent {
 }
 
 /// Diagnostic record of a recent SVC call (bounded ring per session).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct RecentSvcEvent {
     /// 8-bit SVC immediate.
     pub imm: u8,
@@ -1058,14 +1061,17 @@ const MAX_RECENT_SVC_EVENTS: usize = 24;
 ///
 /// Owns `KPageTable`, `PublishedPageTable`, `KHandleTable`, `KernelObjectStore`,
 /// `KernelScheduler`, `PlatformFacts`, `DramLayout`, SVC histogram, and bounded diagnostic logs.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
+#[state(in_place)]
 pub struct KernelState {
     page_table: KPageTable,
     published_page_table: PublishedPageTable,
     handle_table: KHandleTable,
     objects: KernelObjectStore,
     scheduler: KernelScheduler,
+    #[state(skip, reason = "the same in every session that takes the state")]
     platform: PlatformFacts,
+    #[state(skip, reason = "the same in every session that takes the state")]
     dram_layout: DramLayout,
     program_id: TitleId,
     process_id: u64,
@@ -1081,6 +1087,7 @@ pub struct KernelState {
     break_events: Vec<BreakEvent>,
     failed_svcs: Vec<FailedSvcEvent>,
     recent_svcs: std::collections::VecDeque<RecentSvcEvent>,
+    #[state(skip, reason = "only a report")]
     debug_log: Vec<String>,
     named_ports: BTreeMap<String, KernelObjectHandle>,
     object_ref_counts: BTreeMap<KernelObjectHandle, u32>,
@@ -1134,6 +1141,35 @@ impl KernelState {
             pending_reclaim_batches: Vec::new(),
             pending_reply_tick: None,
         })
+    }
+
+    /// After a save state was read into this kernel: what takes the host from the mappings of
+    /// `before` to those of the process that is there now.
+    pub(crate) fn remap_batch(
+        &mut self,
+        before: &[PublishedVaRun],
+    ) -> Result<MappingChangeBatch, StateError> {
+        let new_epoch =
+            (self.page_table.advance_epoch()).map_err(|_| StateError::Value("mapping epoch"))?;
+        let after = self.published_page_table.runs();
+        let gone = before.iter().map(|run| VaMappingUpdate::Unmap {
+            va_start: run.va_start,
+            len: run.len,
+        });
+        let there = after.iter().map(|run| VaMappingUpdate::Map {
+            va_start: run.va_start,
+            len: run.len,
+            paddr: run.paddr,
+            perms: run.perms,
+        });
+        let batch = MappingChangeBatch {
+            new_epoch,
+            va_updates: gone.chain(there).collect(),
+            physical_stamps: after.iter().map(|run| (run.paddr, run.len)).collect(),
+            released_physical: Vec::new(),
+        };
+        self.published_page_table.set_epoch(new_epoch);
+        Ok(batch)
     }
 
     /// Returns the configured system resource size (`InfoType::SystemResourceSizeTotal`).

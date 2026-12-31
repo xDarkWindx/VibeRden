@@ -21,6 +21,7 @@ mod mods;
 mod nup_romfs;
 mod replay;
 mod run;
+mod save_state;
 mod screenshot_png;
 mod session_log;
 mod shader_cmd;
@@ -87,18 +88,24 @@ pub(crate) fn run_cli_with_config(
             }
             let log_file = run_args.log.log_file.as_deref();
             let mut prior = log_file.map(session_log::PriorLog::capture);
-            let res = run::run_programs(
-                |program| {
-                    if let (Some(path), Some(prior)) = (log_file, &mut prior) {
-                        prior.start_program(path);
-                    }
-                    run::run_nro(&run_args, effective_policy.clone(), program)
-                },
-                |report| {
-                    let _ = out.write_all(report.as_bytes());
-                },
-            )
-            .map(|o| (o.text, o.exit_code));
+            let first = (run_args.log.load_state.as_deref())
+                .map_or_else(|| Ok(Default::default()), save_state::first_program);
+            let res = first
+                .and_then(|first| {
+                    run::run_programs(
+                        first,
+                        |program| {
+                            if let (Some(path), Some(prior)) = (log_file, &mut prior) {
+                                prior.start_program(path);
+                            }
+                            run::run_nro(&run_args, effective_policy.clone(), program)
+                        },
+                        |report| {
+                            let _ = out.write_all(report.as_bytes());
+                        },
+                    )
+                })
+                .map(|o| (o.text, o.exit_code));
             if let (Err(msg), Some(path), Some(prior)) = (&res, log_file, &prior)
                 && let Err(log_err) =
                     session_log::record_run_failure(path, prior, &format_build_info_line(), msg)

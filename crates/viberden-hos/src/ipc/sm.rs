@@ -100,7 +100,7 @@ pub fn encode_service_name(name: &str) -> Result<[u8; SM_SERVICE_NAME_LEN], Resu
 }
 
 /// Per-session `"sm:"` (`nn::sm::detail::IUserInterface`) handler supporting CMIF and TIPC.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct SmUserInterface {
     initialized: bool,
 }
@@ -224,6 +224,8 @@ impl SmUserInterface {
 }
 
 impl ServiceHandler for SmUserInterface {
+    crate::ipc::saved_service!(SmUserInterface);
+
     fn service_name(&self) -> &'static str {
         "sm:"
     }

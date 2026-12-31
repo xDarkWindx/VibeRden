@@ -367,7 +367,7 @@ pub const SPL_ES_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Per-session state shared across `spl:*` services.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct SplState {
     /// Deterministic PRNG backing `GenerateRandomBytes` (`cmd 7`).
     pub rng: CsrngState,
@@ -429,7 +429,7 @@ fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
 }
 
 /// Horizon OS `spl:*` (`spl:`, `spl:es`, `spl:fs`, `spl:manu`, `spl:mig`, `spl:ssl`) handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SplService {
     service_name: &'static str,
     state: Arc<Mutex<SplState>>,
@@ -453,6 +453,8 @@ impl SplService {
 }
 
 impl ServiceHandler for SplService {
+    crate::ipc::saved_service!(SplService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }

@@ -88,7 +88,7 @@ fn field(bytes: &[u8], offset: usize, len: usize) -> &[u8] {
 }
 
 /// The network this console hosts, with itself as its only node.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct LdnHostedNetwork {
     info: [u8; LDN_NETWORK_INFO_SIZE],
     config: [u8; LDN_NETWORK_CONFIG_SIZE],
@@ -205,7 +205,7 @@ const fn mix(value: u64) -> u64 {
 
 /// Horizon OS `nn::ldn::State`.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, viberden_state::SaveState)]
 pub enum LdnCommState {
     /// Not initialized.
     #[default]
@@ -225,7 +225,7 @@ pub enum LdnCommState {
 }
 
 /// Shared per-session offline LDN state.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct LdnState {
     /// Current LDN state machine state.
     pub state: LdnCommState,
@@ -492,7 +492,7 @@ pub const LDN_CLIENT_PROCESS_MONITOR_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdM
 }];
 
 /// Horizon OS `ldn:u` (`IUserServiceCreator`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct LdnUserServiceCreator {
     state: Arc<Mutex<LdnState>>,
 }
@@ -520,6 +520,8 @@ impl LdnUserServiceCreator {
 }
 
 impl ServiceHandler for LdnUserServiceCreator {
+    crate::ipc::saved_service!(LdnUserServiceCreator);
+
     fn service_name(&self) -> &'static str {
         "ldn:u"
     }
@@ -563,7 +565,7 @@ impl ServiceHandler for LdnUserServiceCreator {
 }
 
 /// Horizon OS `ldn:s` (`ISystemServiceCreator`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct LdnSystemServiceCreator {
     state: Arc<Mutex<LdnState>>,
 }
@@ -591,6 +593,8 @@ impl LdnSystemServiceCreator {
 }
 
 impl ServiceHandler for LdnSystemServiceCreator {
+    crate::ipc::saved_service!(LdnSystemServiceCreator);
+
     fn service_name(&self) -> &'static str {
         "ldn:s"
     }
@@ -634,7 +638,7 @@ impl ServiceHandler for LdnSystemServiceCreator {
 }
 
 /// Horizon OS `ldn:m` (`IMonitorServiceCreator`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct LdnMonitorServiceCreator;
 
 impl LdnMonitorServiceCreator {
@@ -646,6 +650,8 @@ impl LdnMonitorServiceCreator {
 }
 
 impl ServiceHandler for LdnMonitorServiceCreator {
+    crate::ipc::saved_service!(LdnMonitorServiceCreator);
+
     fn service_name(&self) -> &'static str {
         "ldn:m"
     }
@@ -676,7 +682,7 @@ impl ServiceHandler for LdnMonitorServiceCreator {
 }
 
 /// Horizon OS `IUserLocalCommunicationService` offline state machine.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct UserLocalCommunicationService {
     service_name: &'static str,
     state: Arc<Mutex<LdnState>>,
@@ -880,6 +886,8 @@ impl UserLocalCommunicationService {
 }
 
 impl ServiceHandler for UserLocalCommunicationService {
+    crate::ipc::saved_service!(UserLocalCommunicationService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -978,7 +986,7 @@ impl ServiceHandler for UserLocalCommunicationService {
 }
 
 /// Horizon OS `ISystemLocalCommunicationService`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SystemLocalCommunicationService {
     state: Arc<Mutex<LdnState>>,
     state_change_event: Option<KernelObjectHandle>,
@@ -996,6 +1004,8 @@ impl SystemLocalCommunicationService {
 }
 
 impl ServiceHandler for SystemLocalCommunicationService {
+    crate::ipc::saved_service!(SystemLocalCommunicationService);
+
     fn service_name(&self) -> &'static str {
         "ldn:s"
     }
@@ -1070,7 +1080,7 @@ impl ServiceHandler for SystemLocalCommunicationService {
 }
 
 /// Horizon OS `IMonitorService` (`ldn:m`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct LdnMonitorService;
 
 impl LdnMonitorService {
@@ -1082,6 +1092,8 @@ impl LdnMonitorService {
 }
 
 impl ServiceHandler for LdnMonitorService {
+    crate::ipc::saved_service!(LdnMonitorService);
+
     fn service_name(&self) -> &'static str {
         "ldn:m"
     }
@@ -1107,7 +1119,7 @@ impl ServiceHandler for LdnMonitorService {
 }
 
 /// Horizon OS `IClientProcessMonitor`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct LdnClientProcessMonitor {
     service_name: &'static str,
 }
@@ -1121,6 +1133,8 @@ impl LdnClientProcessMonitor {
 }
 
 impl ServiceHandler for LdnClientProcessMonitor {
+    crate::ipc::saved_service!(LdnClientProcessMonitor);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }

@@ -16,6 +16,7 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 viberden-frame-trace = { path = "../viberden-frame-trace" }
 viberden-hw-spec = { path = "../viberden-hw-spec" }
 viberden-memory-model = { path = "../viberden-memory-model" }
+viberden-state = { path = "../viberden-state" }
 viberden-types = { path = "../viberden-types" }
 
 # Elsewhere the crate falls back to software anyway and pulls `libc` on Android (see `soft_aes`).

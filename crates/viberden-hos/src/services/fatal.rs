@@ -138,11 +138,13 @@ pub struct FatalReport {
 }
 
 /// Per-session bounded fatal diagnostic log.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, viberden_state::SaveState)]
 pub struct FatalState {
     /// Most recent fatal reports (bounded by [`MAX_FATAL_REPORTS`]).
+    #[state(skip, reason = "for the log of this session")]
     pub reports: VecDeque<FatalReport>,
     /// Total fatal calls observed in this session (including evicted entries).
+    #[state(skip, reason = "for the log of this session")]
     pub total_fatal_count: u64,
 }
 
@@ -220,7 +222,7 @@ fn parse_cpu_context(buf: &[u8]) -> Option<FatalCpuContext> {
 }
 
 /// Horizon OS `fatal:u` service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct FatalService {
     state: Arc<Mutex<FatalState>>,
 }
@@ -246,6 +248,8 @@ impl FatalService {
 }
 
 impl ServiceHandler for FatalService {
+    crate::ipc::saved_service!(FatalService);
+
     fn service_name(&self) -> &'static str {
         "fatal:u"
     }
@@ -348,7 +352,7 @@ impl ServiceHandler for FatalService {
 }
 
 /// Horizon OS `fatal:p` service handler (fail-closed on unimplemented commands).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct FatalPrivateService;
 
 impl FatalPrivateService {
@@ -360,6 +364,8 @@ impl FatalPrivateService {
 }
 
 impl ServiceHandler for FatalPrivateService {
+    crate::ipc::saved_service!(FatalPrivateService);
+
     fn service_name(&self) -> &'static str {
         "fatal:p"
     }

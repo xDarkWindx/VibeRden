@@ -77,7 +77,7 @@ const EFFECT_OUT_REMOVED: u8 = 4;
 const AUX_INFO_DSP_SIZE: u64 = 0x40;
 const AUX_BUFFER_INFO_SIZE: u64 = 0x80;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, viberden_state::SaveState)]
 enum ServerPlayState {
     Started,
     #[default]
@@ -86,7 +86,7 @@ enum ServerPlayState {
     Paused,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, viberden_state::SaveState)]
 enum SampleFormat {
     #[default]
     Invalid,
@@ -108,7 +108,7 @@ impl SampleFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, viberden_state::SaveState)]
 enum SrcQuality {
     #[default]
     Medium,
@@ -126,14 +126,14 @@ impl SrcQuality {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, viberden_state::SaveState)]
 struct BiquadParam {
     enabled: bool,
     b: [f64; 3],
     a: [f64; 2],
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, viberden_state::SaveState)]
 struct BiquadState {
     s0: f64,
     s1: f64,
@@ -141,14 +141,14 @@ struct BiquadState {
     s3: f64,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, viberden_state::SaveState)]
 struct AdpcmContext {
     header: u16,
     yn0: i16,
     yn1: i16,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, viberden_state::SaveState)]
 struct WaveBuffer {
     address: u64,
     size: u64,
@@ -183,7 +183,7 @@ impl Default for WaveBuffer {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct VoiceChannelResource {
     in_use: bool,
     mix_volumes: [f32; MAX_MIX_BUFFERS],
@@ -200,7 +200,7 @@ impl Default for VoiceChannelResource {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, viberden_state::SaveState)]
 struct VoiceState {
     played_sample_count: u64,
     offset: u32,
@@ -219,6 +219,7 @@ struct VoiceState {
     clippy::struct_excessive_bools,
     reason = "mirrors Horizon OS VoiceInfo state flags directly"
 )]
+#[derive(viberden_state::SaveState)]
 struct VoiceInfo {
     id: u32,
     in_use: bool,
@@ -297,7 +298,7 @@ impl VoiceInfo {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, viberden_state::SaveState)]
 enum EffectKind {
     #[default]
     Invalid,
@@ -329,7 +330,7 @@ impl EffectKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct EffectInfo {
     kind: EffectKind,
     enabled: bool,
@@ -356,13 +357,13 @@ impl Default for EffectInfo {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, viberden_state::SaveState)]
 struct SplitterInfoState {
     sample_rate: u32,
     destinations: Vec<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct SplitterDestState {
     in_use: bool,
     mix_id: i32,
@@ -383,7 +384,7 @@ impl Default for SplitterDestState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct MixInfo {
     in_use: bool,
     mix_id: i32,
@@ -414,7 +415,7 @@ impl Default for MixInfo {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, viberden_state::SaveState)]
 enum SinkKind {
     #[default]
     Invalid,
@@ -432,7 +433,7 @@ impl SinkKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct SinkInfo {
     kind: SinkKind,
     in_use: bool,
@@ -470,7 +471,7 @@ impl Default for SinkInfo {
 }
 
 /// Per-stage DSP diagnostic counters for `audren:u` sessions.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct AudrenDiagStats {
     /// Last decoded `audren:u` revision number.
     pub last_rev: u32,
@@ -533,7 +534,7 @@ impl AudrenDiagStats {
 }
 
 /// Pure Layer 1 `audren:u::IAudioRenderer` stateful DSP engine.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AudioRendererCore {
     stream_id: u32,
     sample_rate: u32,

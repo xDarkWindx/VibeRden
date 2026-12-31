@@ -23,7 +23,9 @@ use viberden_cpu_interp::{InterpA32, InterpA64};
 use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
-use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, ListSlotStatsSnapshot, SLOT_WORDS};
+use viberden_gpu_core::maxwell::list_indirect::{
+    ListDrawWords, ListSlotStatsSnapshot, ListSlotTable, SLOT_WORDS,
+};
 use viberden_gpu_core::maxwell::{
     AcquireWaiters, BackDrawDelta, BackOp, BackStageProgress, ConstantsAhead, ConstantsAheadCheck,
     ConstantsMemory, DEFAULT_FRONT_BATCH_LIMIT, Fermi2dBlitSink, FoundConstants,
@@ -84,8 +86,8 @@ use viberden_hos::services::firmware_gaps::FirmwareGaps;
 use viberden_hos::services::fsp_srv::SaveDataBackend;
 use viberden_hos::services::hid::HID_SHARED_MEMORY_SIZE;
 use viberden_hos::services::nvdrv::{
-    NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView, PublishedSyncpoints,
-    SyncpointNotify, SyncpointTable, SyncpointWaitLimit,
+    GpuChannelView, NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView,
+    PublishedSyncpoints, SyncpointNotify, SyncpointTable, SyncpointWaitLimit,
 };
 use viberden_hos::services::pl::{
     FontRegion, PL_BFTTF_MAGIC, PL_SHARED_FONT_COUNT, PL_SHARED_FONT_FILENAMES,
@@ -120,6 +122,8 @@ use viberden_policy::{
 };
 #[cfg(feature = "dynarmic")]
 use viberden_policy::{GuestMemoryMode, PageRewatchMode};
+use viberden_state::file::StateInfo;
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 #[cfg(feature = "dynarmic")]
 use viberden_types::CpuInterruptHandle;
 use viberden_types::{
@@ -148,6 +152,7 @@ use crate::host_romfs::HostDirRomFsStorage;
 use crate::host_sd_fs::{HostSaveDataBackend, HostSdFs};
 use crate::inspect::load_keyset_from_path;
 use crate::replay::format_build_info_line;
+use crate::save_state::{SaveStates, StateSession};
 use crate::session_log::{
     ExitMarker, FrametimeSample, HealthSummary, SessionLogWriter, resolve_log_selection,
     write_service_gaps_json,
@@ -252,7 +257,7 @@ type PullerDrainCallback = dyn Fn() + Send + Sync;
 /// Dynamic [`ProducerLander`] for [`CliHostMemory`] that fails closed with
 /// [`CoherenceFaultKind::ReadbackFailed`] when no GPU residency backend is attached.
 #[derive(Clone, Default)]
-struct DynamicGpuProducerLander {
+pub(crate) struct DynamicGpuProducerLander {
     callback: Arc<Mutex<Option<Arc<ProducerLandCallback>>>>,
     land_path: Arc<Mutex<Option<LandPath>>>,
     puller_drain: Arc<Mutex<Option<Arc<PullerDrainCallback>>>>,
@@ -874,6 +879,33 @@ impl DynamicGpuProducerLander {
         Ok(())
     }
 
+    /// Waits until the GPU did what it was given, and brings back what it wrote. Returns whether
+    /// something came up meanwhile, so that it takes another round. Nobody sends new commands.
+    pub(crate) fn land_everything(&self, host: &CliHostMemory) -> Result<bool, GpuExecError> {
+        self.flush_dirty_surfaces(host)?;
+        let Some(LandPath { handle, gate }) = self.land_path() else {
+            return Ok(false);
+        };
+        let everything = [(0, host.device_memory().len().get())];
+        if handle.dirty_ssbo_count() > 0 {
+            handle.wait_images_for_dirty_ssbos(&everything, false, true, None)?;
+            handle.wait_for_dirty_ssbos(&everything);
+            let _access = gate.access_results();
+            handle
+                .readback_overlapping_dirty_ssbos_at("save state", &everything, true, false, None)?
+                .commit(|entry| {
+                    commit_ssbo_landing_to_host(
+                        host,
+                        entry.producer_id,
+                        &entry.phys_segments,
+                        &entry.spans,
+                        entry.keep_producer,
+                    )
+                })?;
+        }
+        Ok(handle.dirty_ssbo_count() > 0 || handle.dirty_surface_count() > 0)
+    }
+
     fn flush_overlapping_guest_range(
         &self,
         host: &CliHostMemory,
@@ -1031,7 +1063,7 @@ type LandingRequest = (Vec<(u64, u64)>, bool, bool);
 #[cfg(feature = "dynarmic")]
 type HostSessionOutcome<T> = (T, FastmemSessionDiag, (u64, u64, u64, u64));
 
-type CliHostMemory = HostMemory<PublishedTranslator, DynamicGpuProducerLander>;
+pub(crate) type CliHostMemory = HostMemory<PublishedTranslator, DynamicGpuProducerLander>;
 
 const GPU_PAGE: u64 = 0x1000;
 
@@ -1085,7 +1117,7 @@ impl HostInvalidationLog {
 /// Leaf `RwLock<PublishedPageTable>` translator implementing [`GuestAddressTranslator`]
 /// (strict lock rank `3a`, never acquires `KernelLock` or `SessionCoherenceGate`).
 #[derive(Debug)]
-struct PublishedTranslator {
+pub(crate) struct PublishedTranslator {
     table: RwLock<PublishedPageTable>,
     /// Lock-free mirror of `table.current_epoch()`, updated under `table.write()` right after
     /// `PublishedPageTable::apply_batch` succeeds.
@@ -1367,13 +1399,27 @@ impl GuestAddressTranslator for PublishedTranslator {
 }
 
 /// Deterministic page-aligned coalescing free-list allocator over `[0, limit)` physical guest DRAM.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, SaveState)]
 struct PhysicalAllocator {
     free_ranges: BTreeMap<u64, u64>,
     limit: u64,
 }
 
 impl PhysicalAllocator {
+    /// What is not free, in order and without overlap.
+    fn in_use(&self) -> Vec<(GuestPAddr, ByteLen)> {
+        let mut used = Vec::new();
+        let mut from = 0;
+        let ends = self.free_ranges.iter().map(|(&start, &len)| (start, len));
+        for (start, len) in ends.chain(std::iter::once((self.limit, 0))) {
+            if start > from {
+                used.push((GuestPAddr::new(from), ByteLen::new(start.saturating_sub(from))));
+            }
+            from = start.saturating_add(len);
+        }
+        used
+    }
+
     fn new(limit: u64) -> Self {
         let mut free_ranges = BTreeMap::new();
         if limit > 0 {
@@ -1616,6 +1662,30 @@ impl MappingPublisher for HostMappingPublisher<'_> {
         self.host
             .read_physical_bytes(paddr, dst)
             .map_err(|err| RunnerError::MappingPublish(err.to_string()))
+    }
+
+    fn physical_in_use(&self) -> Vec<(GuestPAddr, ByteLen)> {
+        self.phys_alloc.in_use()
+    }
+
+    fn save_state(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.phys_alloc.save(w)
+    }
+
+    fn restore_state(
+        &mut self,
+        r: &mut StateReader<'_>,
+        batch: &MappingChangeBatch,
+    ) -> Result<(), StateError> {
+        let limit = self.phys_alloc.limit;
+        self.phys_alloc.restore(r)?;
+        if self.phys_alloc.limit != limit {
+            return Err(StateError::Unsupported(
+                "a console with another amount of memory".to_owned(),
+            ));
+        }
+        publish_batch_to_host(self.host, batch)
+            .map_err(|err| StateError::Unsupported(format!("this memory map ({err})")))
     }
 }
 
@@ -8282,7 +8352,135 @@ enum PullerMsg {
     Drain {
         reply: std::sync::mpsc::SyncSender<()>,
     },
+    SaveChannels {
+        channels: Vec<GpuChannelView>,
+        reply: std::sync::mpsc::SyncSender<Result<Vec<Vec<u8>>, StateError>>,
+    },
+    RestoreChannels {
+        channels: Vec<GpuChannelView>,
+        parts: Vec<Vec<u8>>,
+        reply: std::sync::mpsc::SyncSender<Result<(), StateError>>,
+    },
     Shutdown,
+}
+
+/// What the channels of a group share: the macros, and the dispatches as the back and as the front
+/// see them.
+type SharedByGroup = (
+    Arc<Mutex<TuringMmeSharedContext>>,
+    Arc<Mutex<NativeQmdScheduler>>,
+    Arc<Mutex<FrontQmdSchedulerState>>,
+);
+
+/// What the front keeps of each channel.
+struct FrontChannels<'a> {
+    executors: &'a mut BTreeMap<i32, Box<MaxwellFrontExecutor>>,
+    groups: &'a BTreeMap<i32, u32>,
+    qmd_sched: &'a mut BTreeMap<i32, Arc<Mutex<NativeQmdScheduler>>>,
+    front_qmd: &'a mut BTreeMap<i32, Arc<Mutex<FrontQmdSchedulerState>>>,
+    shared: &'a mut BTreeMap<u32, SharedByGroup>,
+}
+
+/// What every channel of the session gets.
+struct FrontChannelSetup {
+    waiters: AcquireWaiters,
+    list_slots: Option<Arc<ListSlotTable>>,
+    timing: bool,
+}
+
+/// Opens a channel here and in the stages behind, before its first commands or its saved state.
+fn open_front_channel(
+    channel_fd: i32,
+    address_space: u64,
+    channels: &mut FrontChannels<'_>,
+    setup: &FrontChannelSetup,
+    back_tx: &std::sync::mpsc::SyncSender<BackStageMsg>,
+) -> Result<(), NvResult> {
+    if channels.executors.len() >= MAX_GPU_CHANNELS {
+        return Err(NvResult::InsufficientMemory);
+    }
+    let handle = (u32::try_from(channel_fd).ok())
+        .and_then(|index| ChannelHandle::from_raw_parts(index, 1))
+        .ok_or(NvResult::BadValue)?;
+    let fresh = || -> SharedByGroup {
+        (
+            TuringMmeSharedContext::new_shared(),
+            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            Arc::new(Mutex::new(FrontQmdSchedulerState::default())),
+        )
+    };
+    let (turing_ctx, qmd_sched, front_qmd) = match channels.groups.get(&channel_fd) {
+        Some(&group) => channels.shared.entry(group).or_insert_with(fresh).clone(),
+        None => fresh(),
+    };
+    let mut exec = MaxwellFrontExecutor::with_shared_turing_context(
+        handle,
+        GpuExecLimits::default(),
+        Arc::clone(&turing_ctx),
+    )
+    .map_err(|_| NvResult::InvalidState)?;
+    exec.set_timing_enabled(setup.timing);
+    let waiters = setup.waiters.in_space(address_space);
+    exec.set_acquire_waiters(waiters.clone());
+    exec.set_front_qmd_scheduler(Arc::clone(&front_qmd));
+    exec.set_back_qmd_scheduler(Arc::clone(&qmd_sched));
+    let compute_state = Arc::new(SharedFrontComputeState::default());
+    exec.set_back_compute_state(Arc::clone(&compute_state));
+    if let Some(table) = &setup.list_slots {
+        exec.set_list_slots(Arc::clone(table));
+    }
+    back_tx
+        .send(BackStageMsg::EnsureChannel {
+            channel_fd,
+            turing_ctx,
+            qmd_sched: Arc::clone(&qmd_sched),
+            compute_state,
+            waiters,
+        })
+        .map_err(|_| NvResult::InvalidState)?;
+    let _ = channels.executors.insert(channel_fd, Box::new(exec));
+    let _ = channels.qmd_sched.insert(channel_fd, qmd_sched);
+    let _ = channels.front_qmd.insert(channel_fd, front_qmd);
+    Ok(())
+}
+
+/// The channels in a save state, by number.
+fn save_channels_of<T: SaveState>(
+    executors: &BTreeMap<i32, Box<T>>,
+) -> Result<Vec<u8>, StateError> {
+    let mut w = StateWriter::new();
+    w.put_len(executors.len());
+    for (channel_fd, exec) in executors {
+        channel_fd.save(&mut w)?;
+        exec.save(&mut w)?;
+    }
+    Ok(w.finish())
+}
+
+fn save_back_channels(
+    executors: &mut BTreeMap<i32, Box<MaxwellBackExecutor>>,
+    conditions: &BTreeMap<i32, bool>,
+) -> Result<Vec<u8>, StateError> {
+    for (channel_fd, &paints) in conditions {
+        if let Some(exec) = executors.get_mut(channel_fd) {
+            exec.decide_render_condition(paints);
+        }
+    }
+    save_channels_of(executors)
+}
+
+fn restore_back_channels(
+    executors: &mut BTreeMap<i32, Box<MaxwellBackExecutor>>,
+    part: &[u8],
+) -> Result<(), StateError> {
+    let mut r = StateReader::new(part)?;
+    for _ in 0..r.get_len(4)? {
+        let channel_fd = i32::load(&mut r)?;
+        (executors.get_mut(&channel_fd))
+            .ok_or(StateError::MissingHost("a GPU channel"))?
+            .restore(&mut r)?;
+    }
+    r.finish()
 }
 
 /// How often the front looks for channels that went on after each other between two messages.
@@ -8572,6 +8770,16 @@ impl AsyncGpuPullerBackend {
                             inner.on_channel_close(channel_fd);
                             let _ = reply.send(());
                         }
+                        PullerMsg::SaveChannels { channels, reply } => {
+                            let _ = reply.send(inner.save_channels(channels));
+                        }
+                        PullerMsg::RestoreChannels {
+                            channels,
+                            parts,
+                            reply,
+                        } => {
+                            let _ = reply.send(inner.restore_channels(channels, parts));
+                        }
                         PullerMsg::Drain { reply } => {
                             drain_pending_resumes(&mut inner, &mut persistent_guards);
                             let _ = reply.send(());
@@ -8644,6 +8852,35 @@ impl NvGpuChannelBackend for AsyncGpuPullerBackend {
         if tx.send(PullerMsg::Drain { reply: reply_tx }).is_ok() {
             let _ = reply_rx.recv();
         }
+    }
+
+    fn save_channels(
+        &mut self,
+        channels: Vec<GpuChannelView>,
+    ) -> Result<Vec<Vec<u8>>, StateError> {
+        let gone = || StateError::MissingHost("the GPU");
+        let tx = self.tx.as_ref().ok_or_else(gone)?;
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        tx.send(PullerMsg::SaveChannels { channels, reply })
+            .map_err(|_| gone())?;
+        answer.recv().map_err(|_| gone())?
+    }
+
+    fn restore_channels(
+        &mut self,
+        channels: Vec<GpuChannelView>,
+        parts: Vec<Vec<u8>>,
+    ) -> Result<(), StateError> {
+        let gone = || StateError::MissingHost("the GPU");
+        let tx = self.tx.as_ref().ok_or_else(gone)?;
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        tx.send(PullerMsg::RestoreChannels {
+            channels,
+            parts,
+            reply,
+        })
+        .map_err(|_| gone())?;
+        answer.recv().map_err(|_| gone())?
     }
 
     fn kick_resume_parked(&mut self, channels: Vec<(i32, OwnedNvGpuAsView, u64)>) -> bool {
@@ -8823,6 +9060,15 @@ enum BackStageMsg {
     CloseChannel {
         channel_fd: i32,
         reply: std::sync::mpsc::SyncSender<()>,
+    },
+    /// Writes the channels into a save state, with what the GPU said to the render condition of each.
+    SaveChannels {
+        conditions: BTreeMap<i32, bool>,
+        reply: std::sync::mpsc::SyncSender<Result<Vec<u8>, StateError>>,
+    },
+    RestoreChannels {
+        part: Vec<u8>,
+        reply: std::sync::mpsc::SyncSender<Result<(), StateError>>,
     },
     Drain {
         reply: std::sync::mpsc::SyncSender<()>,
@@ -15009,6 +15255,14 @@ impl AsyncGpuPipelineBackend {
                                 let _ = image_tx
                                     .send(ImageStageMsg::CloseChannel { channel_fd, reply });
                             }
+                            BackStageMsg::SaveChannels { conditions, reply } => {
+                                let _ = reply
+                                    .send(save_back_channels(&mut back_executors, &conditions));
+                            }
+                            BackStageMsg::RestoreChannels { part, reply } => {
+                                let _ =
+                                    reply.send(restore_back_channels(&mut back_executors, &part));
+                            }
                             BackStageMsg::Drain { reply } => {
                                 let _ = image_tx.send(ImageStageMsg::Drain { reply });
                             }
@@ -15641,6 +15895,14 @@ impl AsyncGpuPipelineBackend {
                                 let _ = back_executors.remove(&channel_fd);
                                 let _ = reply.send(());
                             }
+                            BackStageMsg::SaveChannels { conditions, reply } => {
+                                let _ = reply
+                                    .send(save_back_channels(&mut back_executors, &conditions));
+                            }
+                            BackStageMsg::RestoreChannels { part, reply } => {
+                                let _ =
+                                    reply.send(restore_back_channels(&mut back_executors, &part));
+                            }
                             BackStageMsg::Drain { reply } => {
                                 let _ = inner.sink_3d.flush_pending_async_msgs();
                                 let _ = reply.send(());
@@ -15683,14 +15945,12 @@ impl AsyncGpuPipelineBackend {
                     BTreeMap::new();
                 let mut channel_front_qmd: BTreeMap<i32, Arc<Mutex<FrontQmdSchedulerState>>> =
                     BTreeMap::new();
-                let mut tsg_shared: BTreeMap<
-                    u32,
-                    (
-                        Arc<Mutex<TuringMmeSharedContext>>,
-                        Arc<Mutex<NativeQmdScheduler>>,
-                        Arc<Mutex<FrontQmdSchedulerState>>,
-                    ),
-                > = BTreeMap::new();
+                let mut tsg_shared: BTreeMap<u32, SharedByGroup> = BTreeMap::new();
+                let channel_setup = FrontChannelSetup {
+                    waiters,
+                    list_slots: front_list_slots,
+                    timing: perf_timing_enabled,
+                };
                 let mut pools = FrontRecyclePools::with_constants(front_constants);
                 // Memory of each parked channel as its last submission or request of the guest saw it.
                 let mut parked_views: BTreeMap<i32, (Arc<OwnedNvGpuAsView>, u64)> = BTreeMap::new();
@@ -15890,76 +16150,20 @@ impl AsyncGpuPipelineBackend {
                                 .contains_key(&job.channel_fd)
                             {
                                 Ok(())
-                            } else if front_executors.len() >= MAX_GPU_CHANNELS {
-                                Err(NvResult::InsufficientMemory)
-                            } else if let Ok(channel_index) = u32::try_from(job.channel_fd)
-                                && let Some(channel_handle) =
-                                    ChannelHandle::from_raw_parts(channel_index, 1)
-                            {
-                                let (turing_ctx, qmd_sched, front_qmd) = if let Some(&tsg_id) =
-                                    channel_tsgs.get(&job.channel_fd)
-                                {
-                                    let (ctx, sched, fqmd) =
-                                        tsg_shared.entry(tsg_id).or_insert_with(|| {
-                                            (
-                                                TuringMmeSharedContext::new_shared(),
-                                                Arc::new(Mutex::new(NativeQmdScheduler::default())),
-                                                Arc::new(Mutex::new(
-                                                    FrontQmdSchedulerState::default(),
-                                                )),
-                                            )
-                                        });
-                                    (Arc::clone(ctx), Arc::clone(sched), Arc::clone(fqmd))
-                                } else {
-                                    (
-                                        TuringMmeSharedContext::new_shared(),
-                                        Arc::new(Mutex::new(NativeQmdScheduler::default())),
-                                        Arc::new(Mutex::new(FrontQmdSchedulerState::default())),
-                                    )
-                                };
-                                match MaxwellFrontExecutor::with_shared_turing_context(
-                                    channel_handle,
-                                    GpuExecLimits::default(),
-                                    Arc::clone(&turing_ctx),
-                                ) {
-                                    Ok(mut exec) => {
-                                        exec.set_timing_enabled(perf_timing_enabled);
-                                        let waiters = waiters.in_space(job.as_view.address_space());
-                                        exec.set_acquire_waiters(waiters.clone());
-                                        exec.set_front_qmd_scheduler(Arc::clone(&front_qmd));
-                                        exec.set_back_qmd_scheduler(Arc::clone(&qmd_sched));
-                                        let compute_state =
-                                            Arc::new(SharedFrontComputeState::default());
-                                        exec.set_back_compute_state(Arc::clone(&compute_state));
-                                        if let Some(ref table) = front_list_slots {
-                                            exec.set_list_slots(Arc::clone(table));
-                                        }
-                                        if back_tx_guard
-                                            .back_tx
-                                            .send(BackStageMsg::EnsureChannel {
-                                                channel_fd: job.channel_fd,
-                                                turing_ctx,
-                                                qmd_sched: Arc::clone(&qmd_sched),
-                                                compute_state,
-                                                waiters,
-                                            })
-                                            .is_ok()
-                                        {
-                                            let _ = front_executors
-                                                .insert(job.channel_fd, Box::new(exec));
-                                            let _ =
-                                                channel_qmd_sched.insert(job.channel_fd, qmd_sched);
-                                            let _ =
-                                                channel_front_qmd.insert(job.channel_fd, front_qmd);
-                                            Ok(())
-                                        } else {
-                                            Err(NvResult::InvalidState)
-                                        }
-                                    }
-                                    Err(_) => Err(NvResult::InvalidState),
-                                }
                             } else {
-                                Err(NvResult::BadValue)
+                                open_front_channel(
+                                    job.channel_fd,
+                                    job.as_view.address_space(),
+                                    &mut FrontChannels {
+                                        executors: &mut front_executors,
+                                        groups: &channel_tsgs,
+                                        qmd_sched: &mut channel_qmd_sched,
+                                        front_qmd: &mut channel_front_qmd,
+                                        shared: &mut tsg_shared,
+                                    },
+                                    &channel_setup,
+                                    &back_tx_guard.back_tx,
+                                )
                             };
 
                             let submit_end = if let Err(nv_err) = setup_res {
@@ -16232,6 +16436,119 @@ impl AsyncGpuPipelineBackend {
                                 let _ = reply.send(());
                             }
                         }
+                        PullerMsg::SaveChannels { channels, reply } => {
+                            drain_pending_resumes(
+                                &mut front_executors,
+                                &mut persistent_guards,
+                                &mut pools,
+                                &mut parked_views,
+                                &mut seq,
+                                &mut bus_scratch,
+                            );
+                            let mut save = || -> Result<Vec<Vec<u8>>, StateError> {
+                                let refused =
+                                    |what: &str| Err(StateError::Unsupported(what.to_owned()));
+                                if !use_persistent {
+                                    return refused("this mode of the memory");
+                                }
+                                let mut conditions = BTreeMap::new();
+                                for (fd, view, time) in &channels {
+                                    let Some(front_exec) = front_executors.get_mut(fd) else {
+                                        continue;
+                                    };
+                                    if let Some(on) = front_exec.parked_acquire() {
+                                        return refused(&format!(
+                                            "GPU channel {fd}, which waits ({on:?}),"
+                                        ));
+                                    }
+                                    let mut bridge = CliFrontReadBridge {
+                                        channel_fd: *fd,
+                                        as_view: &Arc::new(view.clone()),
+                                        published_syncpoints: front_published_syncpoints.as_deref(),
+                                        gpu_ticks: *time,
+                                        guards: &mut persistent_guards,
+                                        land_handle: front_land_handle.as_ref(),
+                                        scratch: &mut bus_scratch,
+                                        back_tx: &back_tx_guard.back_tx,
+                                        back_recycle: &back_recycle,
+                                        progress: &front_progress,
+                                        data_consumed: &front_data_consumed,
+                                        front_land_requests: 0,
+                                        last_clean_page: (0, 0, u64::MAX, u64::MAX),
+                                    };
+                                    let mut sink = QueuedBackOpSink::new(
+                                        &mut bridge,
+                                        &mut pools,
+                                        &mut seq,
+                                        batch_limit,
+                                        perf_timing_enabled,
+                                    );
+                                    let settled = (front_exec.settle(&mut sink))
+                                        .and_then(|()| sink.finish().map(drop))
+                                        .and_then(|()| bridge.read_render_condition());
+                                    match settled {
+                                        Ok(paints) => drop(conditions.insert(*fd, paints)),
+                                        Err(err) => {
+                                            return refused(&format!("GPU channel {fd} ({err})"));
+                                        }
+                                    }
+                                }
+                                let front = save_channels_of(&front_executors)?;
+                                let (reply, back) = std::sync::mpsc::sync_channel(1);
+                                let gone = StateError::MissingHost("the GPU");
+                                back_tx_guard
+                                    .back_tx
+                                    .send(BackStageMsg::SaveChannels { conditions, reply })
+                                    .map_err(|_| gone.clone())?;
+                                Ok(vec![front, back.recv().map_err(|_| gone)??])
+                            };
+                            let _ = reply.send(save());
+                        }
+                        PullerMsg::RestoreChannels {
+                            channels,
+                            parts,
+                            reply,
+                        } => {
+                            let restore = || -> Result<(), StateError> {
+                                let Ok([front, back]) = <[Vec<u8>; 2]>::try_from(parts) else {
+                                    return Err(StateError::Value("stages of the GPU"));
+                                };
+                                let mut r = StateReader::new(&front)?;
+                                for _ in 0..r.get_len(4)? {
+                                    let fd = i32::load(&mut r)?;
+                                    let gone = StateError::MissingHost("a GPU channel");
+                                    let (_, view, _) = (channels.iter())
+                                        .find(|(known, ..)| *known == fd)
+                                        .ok_or_else(|| gone.clone())?;
+                                    open_front_channel(
+                                        fd,
+                                        view.address_space(),
+                                        &mut FrontChannels {
+                                            executors: &mut front_executors,
+                                            groups: &channel_tsgs,
+                                            qmd_sched: &mut channel_qmd_sched,
+                                            front_qmd: &mut channel_front_qmd,
+                                            shared: &mut tsg_shared,
+                                        },
+                                        &channel_setup,
+                                        &back_tx_guard.back_tx,
+                                    )
+                                    .map_err(|_| gone.clone())?;
+                                    (front_executors.get_mut(&fd))
+                                        .ok_or(gone)?
+                                        .restore_state(&mut r)?;
+                                }
+                                r.finish()?;
+                                let (reply, done) = std::sync::mpsc::sync_channel(1);
+                                let gone = StateError::MissingHost("the GPU");
+                                back_tx_guard
+                                    .back_tx
+                                    .send(BackStageMsg::RestoreChannels { part: back, reply })
+                                    .map_err(|_| gone.clone())?;
+                                done.recv().map_err(|_| gone)?
+                            };
+                            let _ = reply.send(restore());
+                        }
                         PullerMsg::Drain { reply } => {
                             drain_pending_resumes(
                                 &mut front_executors,
@@ -16373,6 +16690,35 @@ impl NvGpuChannelBackend for AsyncGpuPipelineBackend {
         if tx.send(PullerMsg::Drain { reply: reply_tx }).is_ok() {
             let _ = reply_rx.recv();
         }
+    }
+
+    fn save_channels(
+        &mut self,
+        channels: Vec<GpuChannelView>,
+    ) -> Result<Vec<Vec<u8>>, StateError> {
+        let gone = || StateError::MissingHost("the GPU");
+        let tx = self.front_tx.as_ref().ok_or_else(gone)?;
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        tx.send(PullerMsg::SaveChannels { channels, reply })
+            .map_err(|_| gone())?;
+        answer.recv().map_err(|_| gone())?
+    }
+
+    fn restore_channels(
+        &mut self,
+        channels: Vec<GpuChannelView>,
+        parts: Vec<Vec<u8>>,
+    ) -> Result<(), StateError> {
+        let gone = || StateError::MissingHost("the GPU");
+        let tx = self.front_tx.as_ref().ok_or_else(gone)?;
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        tx.send(PullerMsg::RestoreChannels {
+            channels,
+            parts,
+            reply,
+        })
+        .map_err(|_| gone())?;
+        answer.recv().map_err(|_| gone())?
     }
 
     fn kick_resume_parked(&mut self, channels: Vec<(i32, OwnedNvGpuAsView, u64)>) -> bool {
@@ -20966,6 +21312,8 @@ struct SingleCpuRuntimeOptions<'a> {
     window_present: Option<VkMaxwell3dWindowPresentConfig>,
     capture_jit_block_map: bool,
     max_frames: Option<u64>,
+    /// The save state to go on from, and the way to make one.
+    states: Arc<SaveStates>,
 }
 
 #[cfg(any(test, feature = "dynarmic"))]
@@ -21110,6 +21458,7 @@ impl<'a> SingleCpuRuntimeOptions<'a> {
             trace_recorder: None,
             window_present: None,
             capture_jit_block_map: false,
+            states: Arc::default(),
             max_frames: None,
         }
     }
@@ -21175,6 +21524,7 @@ where
             trace_recorder: None,
             window_present: None,
             capture_jit_block_map: false,
+            states: Arc::default(),
             max_frames: None,
         },
         make_core,
@@ -21760,6 +22110,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     ) -> Result<Vec<DynarmicA64<HostMultiCoreCpuEnv<'a>>>, String>,
 ) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics), String> {
     let mut publisher = HostMappingPublisher::new(host.as_ref());
+    let program_index = resources.program.map_or(0, |program| program.start.index);
     let dram_bytes = host.device_memory().len().get();
     let booted = boot_guest_image_with_resources(
         image,
@@ -21772,6 +22123,19 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         resources,
     )?;
     let platform_facts = booted.kernel.platform();
+    let states = Arc::clone(&opts.states);
+    let state_session = StateSession::new(
+        Arc::clone(host),
+        Arc::clone(&booted.nvdrv_state),
+        StateInfo {
+            title: booted.kernel.program_id().get(),
+            version: format!("{:016x}", booted.code_version.unwrap_or_default()),
+            program_index,
+            build: crate::replay::build_identity().version_tag(),
+            memory_bytes: dram_bytes,
+            ..StateInfo::default()
+        },
+    );
     let core_count = booted.kernel.scheduler().core_count().max(1);
     let turing_gob_swap = platform_facts.platform == Platform::Switch2;
     let perf_timing_enabled = opts
@@ -21884,12 +22248,23 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     let _ = host
         .drain_write_log(|_| ControlFlow::Continue(()))
         .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
+    if let Some(line) = states.restore(&state_session, |r| machine.restore_state(r))?
+        && let Some(log) = opts.session_log.as_ref()
+        && let Ok(mut writer) = log.lock()
+    {
+        writer.write_config_line(&line)?;
+    }
+    machine.set_cuts(state_session.cuts());
+    let _open_for_states = states.open(state_session);
 
     let vi_queued_frames = booted
         .vi_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .total_queued_frames_atomic();
+    // Those of a save state were shown in another run.
+    let last_frame = (opts.max_frames)
+        .map(|frames| frames.saturating_add(vi_queued_frames.load(Ordering::Acquire)));
     let mut watch = GuestWatch::new(
         &vi_queued_frames,
         &gpu_diag,
@@ -21962,7 +22337,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
                         p.maybe_emit(progress, &gpu_diag, host.producer_access_diag().2, log_arc);
                 }
                 let max_frames_reached =
-                    vi_max_frames_reached_atomic(&vi_queued_frames, opts.max_frames);
+                    vi_max_frames_reached_atomic(&vi_queued_frames, last_frame);
                 let quit_requested = if let Some((live, quit)) = opts.control {
                     live.steps.store(progress.total_steps, Ordering::Relaxed);
                     live.set_svc_breaks(progress.svc_breaks);
@@ -23198,6 +23573,7 @@ where
             trace_recorder: None,
             window_present: None,
             capture_jit_block_map: false,
+            states: Arc::default(),
             max_frames: None,
         },
         make_cores,
@@ -23504,10 +23880,11 @@ pub(crate) struct RunCommandOutput {
 /// Runs an application from its first program on, and the ones its programs ask for, one after
 /// another. `run` is one session; `ended` gets the report of every program but the last.
 pub(crate) fn run_programs(
+    first: ProgramStart,
     mut run: impl FnMut(ProgramStart) -> Result<RunCommandOutput, String>,
     mut ended: impl FnMut(&str),
 ) -> Result<RunCommandOutput, String> {
-    let mut start = ProgramStart::default();
+    let mut start = first;
     loop {
         let output = run(start)?;
         let Some(next) = output.next_program else {
@@ -28538,6 +28915,16 @@ fn execute_run_guest_backend(
     params: GuestBackendExecParams<'_>,
     sd_fs: Box<dyn VirtualSdFs>,
 ) -> Result<GuestBackendRunOutput, (String, u64)> {
+    let cores_beside_each_other = params.guest_arch == GuestArch::A64
+        && matches!(
+            params.resolved.cpu,
+            CpuBackend::Dynarmic | CpuBackend::DynarmicFast
+        )
+        && params.resolved.policies.cpu_threading_mode() == CpuThreadingMode::Multicore;
+    if !cores_beside_each_other && params.runtime.states.has_one_to_load() {
+        let err = "a save state needs a 64-bit game with `cpu_threading=multicore`";
+        return Err((String::from(err), 0));
+    }
     if params.guest_arch == GuestArch::A32 {
         return execute_run_guest_backend_a32(params, sd_fs);
     }
@@ -29060,6 +29447,15 @@ fn run_guest_image_with_meta(
             return Err(err);
         }
     };
+    let states = control_ref.map_or_else(Arc::default, |(live, _)| Arc::clone(&live.states));
+    // A program that another one started goes on from there, not from the file.
+    if meta.program.start.previous.is_none()
+        && let Some(path) = args.log.load_state.as_deref()
+        && let Err(err) = states.load_first(path)
+    {
+        finish_session_log_on_error(session_log.as_ref(), "load_state", &err, 0);
+        return Err(err);
+    }
     let exec_result = execute_run_guest_backend(
         GuestBackendExecParams {
             args,
@@ -29095,6 +29491,7 @@ fn run_guest_image_with_meta(
                 window_present,
                 capture_jit_block_map: args.log.jit_map.is_some(),
                 max_frames: args.max_frames.map(std::num::NonZeroU64::get),
+                states,
             },
         },
         sd_fs,
@@ -32439,6 +32836,7 @@ mod tests {
         let (mut started, mut ended) = (Vec::new(), Vec::new());
         let mut asked = [Some(start(2, 0, b"game")), Some(start(0, 2, b"menu")), None].into_iter();
         let last = super::run_programs(
+            viberden_hos::services::program_switch::ProgramStart::default(),
             |program| {
                 let text = format!("report {}", started.len());
                 started.push(program);
@@ -32462,7 +32860,11 @@ mod tests {
         assert_eq!(ended, ["report 0", "report 1"]);
         assert_eq!(last.text, "report 2");
 
-        let failed = super::run_programs(|_| Err(String::from("no file")), |_| {});
+        let failed = super::run_programs(
+            viberden_hos::services::program_switch::ProgramStart::default(),
+            |_| Err(String::from("no file")),
+            |_| {},
+        );
         assert_eq!(failed.unwrap_err(), "no file");
     }
 
@@ -37473,6 +37875,7 @@ mod tests {
             trace_recorder: None,
             window_present: None,
             capture_jit_block_map: false,
+            states: std::sync::Arc::default(),
             max_frames: None,
         };
         let _present_guard_log = super::install_vi_present_hook(
@@ -38093,6 +38496,7 @@ mod tests {
                     trace_recorder: None,
                     window_present: None,
                     capture_jit_block_map: false,
+                    states: std::sync::Arc::default(),
                     max_frames: None,
                 },
                 |_facts| Ok(InterpA64::new()),
@@ -38197,6 +38601,7 @@ mod tests {
                         trace_recorder: None,
                         window_present: None,
                         capture_jit_block_map: false,
+                        states: std::sync::Arc::default(),
                         max_frames: None,
                     },
                     |_facts| Ok((InterpA64::new(), InterpA64::new())),
@@ -38254,6 +38659,7 @@ mod tests {
                     trace_recorder: None,
                     window_present: None,
                     capture_jit_block_map: false,
+                    states: std::sync::Arc::default(),
                     max_frames: None,
                 },
                 |_facts| Ok(InterpA64::new()),
@@ -38293,6 +38699,7 @@ mod tests {
                     trace_recorder: None,
                     window_present: None,
                     capture_jit_block_map: false,
+                    states: std::sync::Arc::default(),
                     max_frames: None,
                 },
                 |_facts| Ok((InterpA64::new(), InterpA64::new())),
@@ -38559,6 +38966,7 @@ mod tests {
                     trace_recorder: None,
                     window_present: None,
                     capture_jit_block_map: false,
+                    states: std::sync::Arc::default(),
                     max_frames: None,
                 },
                 |_facts| Ok(InterpA64::new()),
@@ -39141,6 +39549,7 @@ mod tests {
                 trace_recorder: None,
                 window_present: None,
                 capture_jit_block_map: false,
+                states: std::sync::Arc::default(),
                 max_frames: None,
             },
             false,
@@ -41174,6 +41583,7 @@ mod tests {
                 trace_recorder: Some(std::sync::Arc::clone(&recorder)),
                 window_present: None,
                 capture_jit_block_map: false,
+                states: std::sync::Arc::default(),
                 max_frames: None,
             },
             false,
@@ -41892,6 +42302,7 @@ mod tests {
                     trace_recorder: None,
                     window_present: None,
                     capture_jit_block_map: false,
+                    states: std::sync::Arc::default(),
                     max_frames: None,
                 },
                 |_facts| Ok(viberden_cpu_interp::InterpA32::new()),
@@ -41947,6 +42358,7 @@ mod tests {
                     trace_recorder: None,
                     window_present: None,
                     capture_jit_block_map: false,
+                    states: std::sync::Arc::default(),
                     max_frames: None,
                 },
                 |_facts| Ok(viberden_cpu_interp::InterpA32::new()),
@@ -42009,6 +42421,7 @@ mod tests {
                     trace_recorder: None,
                     window_present: None,
                     capture_jit_block_map: false,
+                    states: std::sync::Arc::default(),
                     max_frames: None,
                 },
                 |facts| {

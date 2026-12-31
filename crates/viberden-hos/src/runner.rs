@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use viberden_hw_spec::PlatformFacts;
 use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
+use viberden_state::{StateError, StateReader, StateWriter};
 use viberden_types::{
     ActiveInterrupts, ByteLen, CodeStats, CpuContext, CpuControlError, CpuCore, CpuEnv,
     CpuMemoryFault, CpuStateError, GuestPAddr, GuestVAddr, HaltReason, InternalFaultKind,
@@ -69,6 +70,25 @@ pub trait MappingPublisher {
     /// Privileged physical read (bypasses guest `MemoryPermission::NONE`, e.g. transfer-memory
     /// reads for `am::IStorage`).
     fn read_physical(&self, paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), RunnerError>;
+
+    /// The physical memory that belongs to something, in order and without overlap.
+    fn physical_in_use(&self) -> Vec<(GuestPAddr, ByteLen)> {
+        Vec::new()
+    }
+
+    /// Writes which physical memory is in use into a save state.
+    fn save_state(&self, _w: &mut StateWriter) -> Result<(), StateError> {
+        Err(StateError::Unsupported("this memory".to_owned()))
+    }
+
+    /// Takes over which physical memory is in use, and maps the process as `batch` says.
+    fn restore_state(
+        &mut self,
+        _r: &mut StateReader<'_>,
+        _batch: &MappingChangeBatch,
+    ) -> Result<(), StateError> {
+        Err(StateError::Unsupported("this memory".to_owned()))
+    }
 }
 
 /// Drained guest instruction-cache invalidation work reported by [`GuestRunnerEnv`].
@@ -105,7 +125,7 @@ pub trait GuestRunnerEnv: CpuEnv {
 }
 
 /// Typed register writeback deferred until a blocked thread resumes execution.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum PendingSvcWriteback {
     /// No deferred SVC writeback pending.
     #[default]
@@ -188,7 +208,7 @@ impl RunnerConfig {
 }
 
 /// Converts retired instructions to guest ticks without losing the fraction between quanta.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, viberden_state::SaveState)]
 pub struct StepClock {
     pending_steps: u64,
 }
@@ -506,7 +526,7 @@ pub struct RunReport {
 }
 
 /// Per-thread architectural execution state tracked by [`GuestMachine`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct ThreadExecState {
     /// Saved AArch64 EL0 register context.
     pub ctx: CpuContext,

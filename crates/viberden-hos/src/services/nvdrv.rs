@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use viberden_hw_spec::GPU_TICKS_PER_SYSTEM_TICK;
 use viberden_memory_model::GuestMemoryAccess;
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 use viberden_types::{GuestVAddr, KernelObjectHandle, WriterId};
 use viberden_video_core::host1x::{Host1xMemory, Host1xVideoEngine, Host1xVideoError};
 
@@ -417,6 +418,7 @@ pub const NVDRV_COMMANDS: &[ServiceCmdMeta] = &[
 /// Nvidia driver status codes returned in `nvdrv` IPC payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
+#[derive(viberden_state::SaveState)]
 pub enum NvResult {
     /// Operation succeeded.
     Success = 0x0,
@@ -515,7 +517,7 @@ impl Ioctl {
 }
 
 /// Metadata for a single `/dev/nvmap` handle.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct NvMapHandle {
     /// Handle ID (always non-zero).
     pub id: u32,
@@ -540,7 +542,7 @@ pub struct NvMapHandle {
 }
 
 /// Shared `/dev/nvmap` handle table owned by [`NvDrvState`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct NvMapTable {
     next_id: u32,
     handles: BTreeMap<u32, NvMapHandle>,
@@ -688,7 +690,7 @@ impl NvMapTable {
 }
 
 /// State for one Host1x syncpoint slot.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, viberden_state::SaveState)]
 pub struct SyncpointSlot {
     /// Whether this syncpoint is currently allocated to a channel.
     pub allocated: bool,
@@ -749,6 +751,27 @@ impl PublishedSyncpoints {
 pub struct SyncpointTable {
     slots: Box<[SyncpointSlot; MAX_SYNCPOINTS]>,
     published: Option<Arc<PublishedSyncpoints>>,
+}
+
+/// Whoever reads the published values sees the restored ones as well.
+impl SaveState for SyncpointTable {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.slots.save(w)
+    }
+
+    fn load(_r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        Err(StateError::MissingHost("SyncpointTable"))
+    }
+
+    fn restore(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        self.slots.restore(r)?;
+        if let Some(published) = &self.published {
+            for (idx, slot) in self.slots.iter().enumerate() {
+                published.store(idx, slot.min_val);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Clone for SyncpointTable {
@@ -886,7 +909,7 @@ impl SyncpointTable {
 }
 
 /// Zero-Bandwidth Clear (ZBC) color table entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct ZbcColorEntry {
     /// DS clear color values.
     pub color_ds: [u32; 4],
@@ -899,7 +922,7 @@ pub struct ZbcColorEntry {
 }
 
 /// Zero-Bandwidth Clear (ZBC) depth table entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct ZbcDepthEntry {
     /// Clear depth value.
     pub depth: u32,
@@ -910,7 +933,7 @@ pub struct ZbcDepthEntry {
 }
 
 /// Shared ZBC color/depth table owned by [`NvDrvState`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, viberden_state::SaveState)]
 pub struct ZbcTable {
     /// Registered ZBC color entries.
     pub colors: Vec<ZbcColorEntry>,
@@ -919,7 +942,7 @@ pub struct ZbcTable {
 }
 
 /// Deterministic page-granularity free-list allocator for `/dev/nvhost-as-gpu`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct GpuVaAllocator {
     start_page: u32,
     limit_page: u32,
@@ -1037,7 +1060,7 @@ impl GpuVaAllocator {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct AsAllocation {
     size: u64,
     page_size: u32,
@@ -1045,13 +1068,13 @@ struct AsAllocation {
     big_pages: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 enum MappingSource {
     MapBufferEx,
     SparseRemap,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct AsMapping {
     handle: u32,
     guest_va: u64,
@@ -1059,13 +1082,12 @@ struct AsMapping {
     size: u64,
     fixed: bool,
     big_page: bool,
-    #[expect(dead_code, reason = "retained for sparse unmap state tracking")]
     sparse_alloc: bool,
     kind: u8,
     source: MappingSource,
 }
 
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 struct NvHostAsGpuState {
     initialised: bool,
     native_abi: bool,
@@ -1081,6 +1103,7 @@ struct NvHostAsGpuState {
     allocation_map: BTreeMap<u64, AsAllocation>,
     mapping_map: BTreeMap<u64, AsMapping>,
     mapping_generation: AtomicU64,
+    #[state(skip, reason = "made from the mappings")]
     cached_view: Mutex<Option<CachedAsView>>,
 }
 
@@ -1152,14 +1175,14 @@ impl Default for NvHostAsGpuState {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, viberden_state::SaveState)]
 struct NvCtrlEventSlot {
     registered: bool,
     assigned_syncpt: u32,
     kevent: Option<KernelObjectHandle>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct NvHostCtrlState {
     events_mask: u64,
     slots: [NvCtrlEventSlot; MAX_NV_EVENTS],
@@ -1193,7 +1216,7 @@ fn resolve_host_ctrl_event_slot(ctrl: &NvHostCtrlState, event_id: u32) -> Option
     (entry.registered && entry.assigned_syncpt == syncpt).then_some(slot)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct NvHostTsgGpuState {
     tsg_id: u32,
     timeslice_us: u32,
@@ -1210,7 +1233,7 @@ impl NvHostTsgGpuState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct NvHostGpuState {
     channel_syncpoint: u32,
     nvmap_fd: i32,
@@ -1272,7 +1295,7 @@ impl NvHostGpuState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 enum MultimediaDeviceKind {
     Nvdec,
     Nvdec1,
@@ -1293,7 +1316,7 @@ impl MultimediaDeviceKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct NvHostMultimediaState {
     kind: MultimediaDeviceKind,
     channel_syncpoint: u32,
@@ -1344,7 +1367,7 @@ impl NvHostMultimediaState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 enum OpenDevice {
     Map,
     HostCtrl(Box<NvHostCtrlState>),
@@ -1405,7 +1428,7 @@ struct ResolvedGpuMapping {
 /// Bounded ring buffer of recently unmapped or overwritten GPU VA ranges (`(gen, va_start, va_end)`).
 const GPU_INVALIDATION_LOG_CAP: usize = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 struct GpuInvalidationLog {
     generation: u64,
     ring: [(u64, u64, u64); GPU_INVALIDATION_LOG_CAP],
@@ -1937,14 +1960,14 @@ enum PendingNvSubmit {
 /// Shared 32-bit Host1x SMMU IOVA address space across `/dev/nvhost-nvdec`, `/dev/nvhost-nvdec1`,
 /// and `/dev/nvhost-vic`, matching Tegra X1 `nvmap.PinHandle(handle, low_area_pin=true)` so
 /// buffers shared between NVDEC and VIC resolve to the exact same 32-bit IOVA.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct Host1xIovaEntry {
     iova: u32,
     size: u32,
     refcount: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct Host1xIovaSpace {
     next_iova: u32,
     by_handle: BTreeMap<u32, Host1xIovaEntry>,
@@ -2898,13 +2921,93 @@ pub trait NvGpuChannelBackend: Send {
         _subcontext_id: u32,
     ) {
     }
+
+    /// Writes the channels into a save state, one part for each stage. All work is done.
+    fn save_channels(
+        &mut self,
+        _channels: Vec<GpuChannelView>,
+    ) -> Result<Vec<Vec<u8>>, StateError> {
+        Err(StateError::Unsupported("this mode of the GPU".to_owned()))
+    }
+
+    /// Opens `channels` as [`Self::save_channels`] found them.
+    fn restore_channels(
+        &mut self,
+        _channels: Vec<GpuChannelView>,
+        _parts: Vec<Vec<u8>>,
+    ) -> Result<(), StateError> {
+        Err(StateError::Unsupported("this mode of the GPU".to_owned()))
+    }
+}
+
+/// An open channel, its memory and the time of its last submit.
+pub type GpuChannelView = (i32, OwnedNvGpuAsView, u64);
+
+/// The backend and every channel that has a FIFO, with the group it is in.
+type GpuChannels = (
+    SharedGpuChannelBackend,
+    Vec<(GpuChannelView, Option<u32>, u32)>,
+);
+
+fn gpu_channels(state: &Arc<Mutex<NvDrvState>>) -> Result<Option<GpuChannels>, StateError> {
+    let state = (state.lock()).map_err(|_| StateError::MissingHost("the GPU driver"))?;
+    let Some(backend) = state.gpu_backend.as_ref().map(Arc::clone) else {
+        return Ok(None);
+    };
+    let channels = (state.open_fds.iter())
+        .filter_map(|(&fd, dev)| match dev {
+            OpenDevice::HostGpu(gpu) => {
+                let view = state.snapshot_as_view(gpu.bound_as_fd);
+                Some((
+                    (fd, view, gpu.last_gpu_ticks),
+                    gpu.tsg_id,
+                    gpu.tsg_subcontext,
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    Ok(Some((backend, channels)))
+}
+
+/// What the stages of the GPU have of each channel, for a save state. The guest stands still and
+/// the driver is not locked.
+pub fn save_gpu_channels(state: &Arc<Mutex<NvDrvState>>) -> Result<Vec<Vec<u8>>, StateError> {
+    let Some((backend, channels)) = gpu_channels(state)? else {
+        return Ok(Vec::new());
+    };
+    let channels = channels.into_iter().map(|(view, ..)| view).collect();
+    let mut backend = (backend.lock()).map_err(|_| StateError::MissingHost("the GPU"))?;
+    backend.drain_pending();
+    backend.save_channels(channels)
+}
+
+/// Opens the channels of a driver that was just restored and gives them what
+/// [`save_gpu_channels`] returned.
+pub fn restore_gpu_channels(
+    state: &Arc<Mutex<NvDrvState>>,
+    parts: Vec<Vec<u8>>,
+) -> Result<(), StateError> {
+    let Some((backend, channels)) = gpu_channels(state)? else {
+        return Ok(());
+    };
+    let mut backend = (backend.lock()).map_err(|_| StateError::MissingHost("the GPU"))?;
+    for ((fd, ..), group, subcontext) in &channels {
+        backend.on_channel_tsg_bound(*fd, *group, *subcontext);
+    }
+    let channels = channels.into_iter().map(|(view, ..)| view).collect();
+    backend.restore_channels(channels, parts)
 }
 
 /// Per-emulator-session shared `nvdrv` driver state (`Arc<Mutex<NvDrvState>>`).
+#[derive(viberden_state::SaveState)]
+#[state(in_place)]
 pub struct NvDrvState {
     pub(crate) native_waits: Vec<(KernelObjectHandle, u32, u64, bool)>,
+    #[state(skip, reason = "belongs to the session")]
     pub(crate) video_backend: Arc<dyn viberden_video_core::backend::VideoBackend>,
     /// Present: native decoders work beside the guest's calls (`video_decode=ahead`).
+    #[state(skip, reason = "belongs to the session")]
     video_frame_sink: Option<Arc<dyn VideoFrameSink>>,
     /// Guest syncpoint cache bound by `IGraphicsSupervisor::BindSyncpointMemory`.
     pub(crate) syncpoint_cache: Option<crate::services::graphics_supervisor::SyncpointCacheBinding>,
@@ -2914,24 +3017,40 @@ pub struct NvDrvState {
     open_fds: BTreeMap<i32, OpenDevice>,
     nvmap: NvMapTable,
     syncpoints: SyncpointTable,
+    #[state(skip, reason = "belongs to the session")]
     published_syncpoints: Arc<PublishedSyncpoints>,
     zbc: ZbcTable,
+    #[state(skip, reason = "only a report")]
     gpfifo_submits_rejected: u64,
+    #[state(skip, reason = "only a report")]
     gpfifo_entries_rejected: u64,
+    #[state(skip, reason = "only a report")]
     gpfifo_empty_submits: u64,
+    #[state(skip, reason = "belongs to the session")]
     gpu_backend: Option<SharedGpuChannelBackend>,
+    #[state(skip, reason = "belongs to the session")]
     gpu_backend_is_async: bool,
     async_gpu_error: Option<NvResult>,
+    #[state(skip, reason = "belongs to the session")]
     syncpoint_notify: Arc<SyncpointNotify>,
+    #[state(skip, reason = "belongs to the session")]
     nvdec_sink: Box<dyn NvdecVideoSink>,
+    #[state(skip, reason = "belongs to the session")]
     vic_sink: Box<dyn VicVideoSink>,
+    #[state(skip, reason = "belongs to the session")]
     custom_nvdec_sink: bool,
+    #[state(skip, reason = "belongs to the session")]
     custom_vic_sink: bool,
+    #[state(skip, reason = "none is open at a cut")]
     host1x_video: Option<Arc<Mutex<Host1xVideoEngine>>>,
     host1x_iova: Host1xIovaSpace,
+    #[state(skip, reason = "only a report")]
     nvdec_submits: u64,
+    #[state(skip, reason = "only a report")]
     vic_submits: u64,
+    #[state(skip, reason = "only a report")]
     nvdec_errors: u64,
+    #[state(skip, reason = "only a report")]
     vic_errors: u64,
     mapping_generation: AtomicU64,
     invalidation_log: GpuInvalidationLog,
@@ -7394,7 +7513,7 @@ const fn device_kind(dev: &OpenDevice) -> DeviceKind {
 
 /// Horizon OS `nvdrv::INvDrvServices` session handler (`"nvdrv"`, `"nvdrv:a"`, `"nvdrv:s"`,
 /// `"nvdrv:t"`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct NvDrvService {
     service_name: &'static str,
     state: Arc<Mutex<NvDrvState>>,
@@ -8072,6 +8191,8 @@ impl NvDrvService {
 }
 
 impl ServiceHandler for NvDrvService {
+    crate::ipc::saved_service!(NvDrvService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -8152,7 +8273,7 @@ pub const NVMEMP_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Horizon OS `nvmemp` service handler (`0:Open`, `1:GetAruid`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct NvMempService;
 
 impl NvMempService {
@@ -8164,6 +8285,8 @@ impl NvMempService {
 }
 
 impl ServiceHandler for NvMempService {
+    crate::ipc::saved_service!(NvMempService);
+
     fn service_name(&self) -> &'static str {
         "nvmemp"
     }

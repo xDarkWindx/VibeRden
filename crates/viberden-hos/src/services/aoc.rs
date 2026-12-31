@@ -131,7 +131,7 @@ pub const fn aoc_base_title_id(program_id: u64) -> u64 {
 }
 
 /// Horizon OS `aoc:u` (`aoc::IAddOnContentManager`) service handler.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct AddOnContentManager {
     list_changed_event: Option<KernelObjectHandle>,
 }
@@ -169,6 +169,8 @@ impl AddOnContentManager {
 }
 
 impl ServiceHandler for AddOnContentManager {
+    crate::ipc::saved_service!(AddOnContentManager);
+
     fn service_name(&self) -> &'static str {
         "aoc:u"
     }
@@ -233,7 +235,7 @@ impl ServiceHandler for AddOnContentManager {
 }
 
 /// Horizon OS `aoc::IPurchaseEventManager` sub-interface.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct PurchaseEventManager {
     purchased_event: Option<KernelObjectHandle>,
 }
@@ -271,6 +273,8 @@ impl PurchaseEventManager {
 }
 
 impl ServiceHandler for PurchaseEventManager {
+    crate::ipc::saved_service!(PurchaseEventManager);
+
     fn service_name(&self) -> &'static str {
         "aoc:u"
     }

@@ -512,13 +512,13 @@ pub struct HeapResizeOutcome {
     pub epoch: MappingEpoch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 enum RegionBacking {
     Mapped,
     PendingZero { kind: KernelZeroKind },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 struct VmRegion {
     len: u64,
     paddr: GuestPAddr,
@@ -541,7 +541,7 @@ struct SubRun {
 
 /// Horizon OS per-process page table (`KPageTable`), supporting 39-bit A64 (`Bit64`) and
 /// 32-bit A32 (`Bit32` / `Bit32WithoutAlias`) address spaces.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct KPageTable {
     clock: MappingEpochClock,
     aslr_start: u64,
@@ -3382,7 +3382,8 @@ impl KPageTable {
         true
     }
 
-    fn advance_epoch(&self) -> Result<MappingEpoch, PageTableError> {
+    /// Starts a new epoch of the session.
+    pub(crate) fn advance_epoch(&self) -> Result<MappingEpoch, PageTableError> {
         self.clock
             .advance()
             .map_err(|_| PageTableError::EpochExhausted)

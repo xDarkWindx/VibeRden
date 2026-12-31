@@ -23,6 +23,8 @@ use viberden_control::wire::{
 };
 use viberden_gpu_vk::{RdcCapture, RdcCaptureState};
 
+use crate::save_state::SaveStates;
+
 /// Maximum queued input commands buffered by the control server before rejecting with `queue_full`.
 const MAX_PENDING_INPUTS: usize = 256;
 
@@ -45,6 +47,8 @@ pub(crate) struct LiveControlMetrics {
     pub(crate) rdc_capture: Arc<RdcCapture>,
     /// Set once a 3D sink and the present hook can serve `rdc_capture`.
     pub(crate) rdc_attached: AtomicBool,
+    /// The session that a save state is made of.
+    pub(crate) states: Arc<SaveStates>,
 }
 
 impl LiveControlMetrics {
@@ -313,6 +317,34 @@ fn dispatch_screenshot(
     }
 }
 
+/// Answers when the file is complete. The caller gave up the lock of the control state, so the
+/// other commands go on meanwhile.
+fn dispatch_save_state(id: Option<u64>, live: &LiveControlMetrics, path: &str) -> WireResponse {
+    let (answer, saved) = std::sync::mpsc::sync_channel(1);
+    let asked = live.states.save(std::path::PathBuf::from(path), answer);
+    // The game stood still: the run is no longer a measurement.
+    live.benchmark_valid.store(false, Ordering::Release);
+    let ended = |_| Err(String::from("the session ended before the save state"));
+    match asked.and_then(|()| saved.recv().unwrap_or_else(ended)) {
+        Ok(saved) => WireResponse::Ok {
+            id,
+            result_json: format!(
+                "{{\"file_bytes\":{},\"memory_bytes\":{},\"state_bytes\":{},\"land_ms\":{},\"total_ms\":{}}}",
+                saved.file_bytes,
+                saved.memory_bytes,
+                saved.state_bytes,
+                saved.land_ms,
+                saved.total_ms
+            ),
+        },
+        Err(message) => WireResponse::Err {
+            id,
+            code: "save_state_failed",
+            message,
+        },
+    }
+}
+
 fn dispatch_capture_rdc(id: Option<u64>, live: &LiveControlMetrics) -> WireResponse {
     if !live.rdc_attached.load(Ordering::Acquire) {
         return WireResponse::from_control_error(
@@ -479,6 +511,11 @@ pub(crate) fn dispatch_wire_request(
         }
         WireCommand::CaptureRdc => dispatch_capture_rdc(id, &guard.live),
         WireCommand::Screenshot => dispatch_screenshot(id, guard),
+        WireCommand::SaveState { path } => {
+            let live = Arc::clone(&guard.live);
+            drop(guard);
+            dispatch_save_state(id, &live, &path)
+        }
         WireCommand::Quit => {
             guard.quit_requested.store(true, Ordering::Release);
             WireResponse::Ok {

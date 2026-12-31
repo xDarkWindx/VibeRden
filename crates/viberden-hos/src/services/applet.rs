@@ -83,7 +83,7 @@ pub const APPLET_MESSAGE_STARTUP_LOGO_DISAPPEARED: u32 = 95;
 
 /// Horizon OS library applet identifiers (`Service::AM::AppletId`).
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum AppletId {
     /// None (`0x00`).
     None = 0x00,
@@ -182,7 +182,7 @@ impl AppletId {
 
 /// Horizon OS applet operation mode (`ICommonStateGetter::GetOperationMode`).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum OperationMode {
     /// Handheld mode (`0`).
     Handheld = 0,
@@ -192,7 +192,7 @@ pub enum OperationMode {
 
 /// Horizon OS applet performance mode (`ICommonStateGetter::GetPerformanceMode`).
 #[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum AppletPerformanceMode {
     /// Normal mode (`0`).
     Normal = 0,
@@ -202,7 +202,7 @@ pub enum AppletPerformanceMode {
 
 /// Horizon OS applet focus state (`ICommonStateGetter::GetCurrentFocusState`).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum FocusState {
     /// Foreground / in focus (`1`).
     InFocus = 1,
@@ -213,7 +213,7 @@ pub enum FocusState {
 }
 
 /// Focus-handling booleans persisted by `ISelfController::SetFocusHandlingMode`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, viberden_state::SaveState)]
 pub struct FocusHandlingMode {
     /// Notify applet on focus change.
     pub notify: bool,
@@ -225,7 +225,7 @@ pub struct FocusHandlingMode {
 
 /// Notification flags persisted by `ISelfController::Set*ChangedNotification` and
 /// `ISelfController::SetRestartMessageEnabled`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, viberden_state::SaveState)]
 pub struct AppletNotificationFlags {
     /// Operation-mode change notifications enabled.
     pub operation_mode_changed: bool,
@@ -236,7 +236,7 @@ pub struct AppletNotificationFlags {
 }
 
 /// Power and VR mode flags persisted on [`AppletState`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, viberden_state::SaveState)]
 pub struct AppletPowerFlags {
     /// Whether VR mode is enabled (`ICommonStateGetter::IsVrModeEnabled` / `SetVrModeEnabled`).
     pub vr_mode_enabled: bool,
@@ -245,7 +245,7 @@ pub struct AppletPowerFlags {
 }
 
 /// Lifecycle system-event tracking shared between `ICommonStateGetter` and `ISelfController`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 struct AppletSystemEventState {
     focus_state_changed_pending: bool,
     handle: Option<KernelObjectHandle>,
@@ -258,6 +258,8 @@ struct AppletSystemEventState {
     clippy::struct_excessive_bools,
     reason = "Horizon OS AppletState tracks independent boolean session flags across am sub-interfaces"
 )]
+#[derive(viberden_state::SaveState)]
+#[state(in_place)]
 pub struct AppletState {
     /// Deterministic Applet Resource User ID (`ARUID`).
     pub aruid: u64,
@@ -1698,7 +1700,7 @@ fn validate_process_handle(req: &IpcRequest<'_>) -> Result<(), ResultCode> {
 }
 
 /// Horizon OS `appletOE::IApplicationProxyService` handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ApplicationProxyService {
     state: Arc<Mutex<AppletState>>,
 }
@@ -1724,6 +1726,8 @@ impl ApplicationProxyService {
 }
 
 impl ServiceHandler for ApplicationProxyService {
+    crate::ipc::saved_service!(ApplicationProxyService);
+
     fn service_name(&self) -> &'static str {
         "appletOE"
     }
@@ -1786,7 +1790,7 @@ impl ServiceHandler for ApplicationProxyService {
 }
 
 /// Horizon OS `appletAE::IAllSystemAppletProxiesService` handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AllSystemAppletProxiesService {
     state: Arc<Mutex<AppletState>>,
 }
@@ -1812,6 +1816,8 @@ impl AllSystemAppletProxiesService {
 }
 
 impl ServiceHandler for AllSystemAppletProxiesService {
+    crate::ipc::saved_service!(AllSystemAppletProxiesService);
+
     fn service_name(&self) -> &'static str {
         "appletAE"
     }
@@ -1851,7 +1857,7 @@ impl ServiceHandler for AllSystemAppletProxiesService {
 }
 
 /// Horizon OS `am::IApplicationProxy` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ApplicationProxy {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
@@ -1866,6 +1872,8 @@ impl ApplicationProxy {
 }
 
 impl ServiceHandler for ApplicationProxy {
+    crate::ipc::saved_service!(ApplicationProxy);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -1929,7 +1937,7 @@ impl ServiceHandler for ApplicationProxy {
 }
 
 /// Horizon OS `am::ICommonStateGetter` sub-interface owning persistent `KEvent`s.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct CommonStateGetter {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
@@ -2242,6 +2250,8 @@ impl CommonStateGetter {
 }
 
 impl ServiceHandler for CommonStateGetter {
+    crate::ipc::saved_service!(CommonStateGetter);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -2357,7 +2367,7 @@ impl ServiceHandler for CommonStateGetter {
 ///
 /// The owned `KEvent` is signaled when it is created and by `Unlock`. Nothing here clears it: the
 /// guest looks at it right after `TryLock`, and gives up on a lock it just took if it is cleared.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct LockAccessor {
     service: &'static str,
     locked: bool,
@@ -2386,6 +2396,8 @@ impl LockAccessor {
 }
 
 impl ServiceHandler for LockAccessor {
+    crate::ipc::saved_service!(LockAccessor);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -2460,7 +2472,7 @@ impl ServiceHandler for LockAccessor {
 }
 
 /// Horizon OS `am::IAudioController` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AudioController {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
@@ -2475,6 +2487,8 @@ impl AudioController {
 }
 
 impl ServiceHandler for AudioController {
+    crate::ipc::saved_service!(AudioController);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -2555,7 +2569,7 @@ impl ServiceHandler for AudioController {
 }
 
 /// Horizon OS `am::ISelfController` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SelfController {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
@@ -2779,6 +2793,8 @@ impl SelfController {
 }
 
 impl ServiceHandler for SelfController {
+    crate::ipc::saved_service!(SelfController);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -2885,7 +2901,7 @@ impl ServiceHandler for SelfController {
 }
 
 /// Horizon OS `am::IProcessWindingController` sub-interface (`IApplicationProxy` cmd `10`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ProcessWindingController {
     service: &'static str,
 }
@@ -2899,6 +2915,8 @@ impl ProcessWindingController {
 }
 
 impl ServiceHandler for ProcessWindingController {
+    crate::ipc::saved_service!(ProcessWindingController);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -2925,7 +2943,7 @@ impl ServiceHandler for ProcessWindingController {
 }
 
 /// Horizon OS Switch 2 `am::IPerformanceFunctions` sub-interface (`IApplicationProxy` cmd `40`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct PerformanceFunctions {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
@@ -2940,6 +2958,8 @@ impl PerformanceFunctions {
 }
 
 impl ServiceHandler for PerformanceFunctions {
+    crate::ipc::saved_service!(PerformanceFunctions);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -2977,7 +2997,7 @@ impl ServiceHandler for PerformanceFunctions {
 
 /// Horizon OS Switch 2 `am::IGraphicsScalingParametersFunctions` sub-interface
 /// (`IApplicationProxy` cmd `60`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct GraphicsScalingParametersFunctions {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
@@ -2992,6 +3012,8 @@ impl GraphicsScalingParametersFunctions {
 }
 
 impl ServiceHandler for GraphicsScalingParametersFunctions {
+    crate::ipc::saved_service!(GraphicsScalingParametersFunctions);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -3035,7 +3057,7 @@ impl ServiceHandler for GraphicsScalingParametersFunctions {
 }
 
 /// Horizon OS `am::IWindowController` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct WindowController {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
@@ -3050,6 +3072,8 @@ impl WindowController {
 }
 
 impl ServiceHandler for WindowController {
+    crate::ipc::saved_service!(WindowController);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -3114,7 +3138,7 @@ impl ServiceHandler for WindowController {
 }
 
 /// Horizon OS `am::IDisplayController` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct DisplayController {
     service: &'static str,
     _state: Arc<Mutex<AppletState>>,
@@ -3139,6 +3163,8 @@ impl DisplayController {
 }
 
 impl ServiceHandler for DisplayController {
+    crate::ipc::saved_service!(DisplayController);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -3185,7 +3211,7 @@ fn save_data_target(raw: &[u8]) -> Option<(u8, [u8; 16])> {
 }
 
 /// Horizon OS `am::IApplicationFunctions` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ApplicationFunctions {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
@@ -3482,6 +3508,8 @@ impl ApplicationFunctions {
 }
 
 impl ServiceHandler for ApplicationFunctions {
+    crate::ipc::saved_service!(ApplicationFunctions);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -3598,7 +3626,7 @@ impl ServiceHandler for ApplicationFunctions {
 }
 
 /// Horizon OS `am::ILibraryAppletCreator` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct LibraryAppletCreator {
     service: &'static str,
     state: Option<Arc<Mutex<AppletState>>>,
@@ -3760,6 +3788,8 @@ impl LibraryAppletCreator {
 }
 
 impl ServiceHandler for LibraryAppletCreator {
+    crate::ipc::saved_service!(LibraryAppletCreator);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -4010,7 +4040,7 @@ fn default_offline_applet_output(applet_id: AppletId) -> Vec<u8> {
 }
 
 /// Horizon OS `am::ILibraryAppletAccessor` sub-interface with deterministic offline completion.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct LibraryAppletAccessor {
     service: &'static str,
     applet_id: AppletId,
@@ -4153,6 +4183,8 @@ impl LibraryAppletAccessor {
 }
 
 impl ServiceHandler for LibraryAppletAccessor {
+    crate::ipc::saved_service!(LibraryAppletAccessor);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -4295,7 +4327,7 @@ impl ServiceHandler for LibraryAppletAccessor {
 }
 
 /// Horizon OS `am::IStorage` sub-interface owning a bounded byte buffer or transfer-memory handle.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AppletStorage {
     service: &'static str,
     data: Arc<Mutex<Vec<u8>>>,
@@ -4347,6 +4379,8 @@ impl AppletStorage {
 }
 
 impl ServiceHandler for AppletStorage {
+    crate::ipc::saved_service!(AppletStorage);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -4414,7 +4448,7 @@ impl ServiceHandler for AppletStorage {
 }
 
 /// Horizon OS `am::ITransferStorageAccessor` sub-interface (`GetSize`, `GetHandle`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct TransferStorageAccessor {
     service: &'static str,
     data: Arc<Mutex<Vec<u8>>>,
@@ -4438,6 +4472,8 @@ impl TransferStorageAccessor {
 }
 
 impl ServiceHandler for TransferStorageAccessor {
+    crate::ipc::saved_service!(TransferStorageAccessor);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -4480,7 +4516,7 @@ impl ServiceHandler for TransferStorageAccessor {
 }
 
 /// Horizon OS `am::IStorageAccessor` sub-interface (`GetSize`, `Write`, `Read`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct StorageAccessor {
     service: &'static str,
     data: Arc<Mutex<Vec<u8>>>,
@@ -4504,6 +4540,8 @@ fn checked_storage_range(offset: i64, len: usize, capacity: usize) -> Option<(us
 }
 
 impl ServiceHandler for StorageAccessor {
+    crate::ipc::saved_service!(StorageAccessor);
+
     fn service_name(&self) -> &'static str {
         self.service
     }
@@ -4606,7 +4644,7 @@ impl ServiceHandler for StorageAccessor {
 
 /// Valid empty-table sub-interface (`IAudioController`, `IDisplayController`,
 /// `ILibraryAppletCreator`, `IDebugFunctions`) that records every request as `Unimplemented`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct EmptyAppletSubInterface {
     service: &'static str,
     interface: &'static str,
@@ -4621,6 +4659,8 @@ impl EmptyAppletSubInterface {
 }
 
 impl ServiceHandler for EmptyAppletSubInterface {
+    crate::ipc::saved_service!(EmptyAppletSubInterface);
+
     fn service_name(&self) -> &'static str {
         self.service
     }

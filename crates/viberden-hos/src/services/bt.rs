@@ -23,7 +23,7 @@ pub const BT_USER_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
 }];
 
 /// Horizon OS `bt` root interface (`nn::bluetooth::IBluetoothUser`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct BluetoothUser {
     ble_event: Option<KernelObjectHandle>,
 }
@@ -59,6 +59,8 @@ impl BluetoothUser {
 }
 
 impl ServiceHandler for BluetoothUser {
+    crate::ipc::saved_service!(BluetoothUser);
+
     fn service_name(&self) -> &'static str {
         "bt"
     }

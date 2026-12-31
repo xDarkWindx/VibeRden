@@ -119,7 +119,7 @@ pub const FRIEND_NOTIFICATION_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Shared per-session offline friend service state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct FriendState {
     offline_rejections: u64,
 }
@@ -142,7 +142,7 @@ impl FriendState {
 }
 
 /// Horizon OS `friend:u` root service (`friend::IServiceCreator`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct FriendServiceCreator {
     state: Option<Arc<Mutex<FriendState>>>,
 }
@@ -162,6 +162,8 @@ impl FriendServiceCreator {
 }
 
 impl ServiceHandler for FriendServiceCreator {
+    crate::ipc::saved_service!(FriendServiceCreator);
+
     fn service_name(&self) -> &'static str {
         "friend:u"
     }
@@ -210,7 +212,7 @@ impl ServiceHandler for FriendServiceCreator {
 }
 
 /// Horizon OS `friend::IFriendService` deterministic offline implementation (empty list).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct FriendService {
     completion_event: Option<KernelObjectHandle>,
 }
@@ -248,6 +250,8 @@ impl FriendService {
 }
 
 impl ServiceHandler for FriendService {
+    crate::ipc::saved_service!(FriendService);
+
     fn service_name(&self) -> &'static str {
         "friend:u"
     }
@@ -282,7 +286,7 @@ impl ServiceHandler for FriendService {
 }
 
 /// Horizon OS `friend::INotificationService` deterministic offline implementation.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct FriendNotificationService {
     state: Option<Arc<Mutex<FriendState>>>,
     event: Option<KernelObjectHandle>,
@@ -331,6 +335,8 @@ impl FriendNotificationService {
 }
 
 impl ServiceHandler for FriendNotificationService {
+    crate::ipc::saved_service!(FriendNotificationService);
+
     fn service_name(&self) -> &'static str {
         "friend:u"
     }

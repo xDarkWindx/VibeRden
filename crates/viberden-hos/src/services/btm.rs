@@ -51,7 +51,7 @@ pub const BTM_USER_CORE_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Horizon OS `btm:u` root interface (`nn::btm::IBtmUser`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct BtmUser;
 
 impl BtmUser {
@@ -63,6 +63,8 @@ impl BtmUser {
 }
 
 impl ServiceHandler for BtmUser {
+    crate::ipc::saved_service!(BtmUser);
+
     fn service_name(&self) -> &'static str {
         "btm:u"
     }
@@ -95,7 +97,7 @@ impl ServiceHandler for BtmUser {
 const BLE_EVENT_CMDS: [u32; 4] = [0, 17, 26, 33];
 
 /// Horizon OS `nn::btm::IBtmUserCore` sub-interface.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct BtmUserCore {
     events: [Option<KernelObjectHandle>; 4],
 }
@@ -135,6 +137,8 @@ impl BtmUserCore {
 }
 
 impl ServiceHandler for BtmUserCore {
+    crate::ipc::saved_service!(BtmUserCore);
+
     fn service_name(&self) -> &'static str {
         "btm:u"
     }

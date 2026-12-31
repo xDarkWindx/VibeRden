@@ -82,7 +82,7 @@ pub const APM_SYS_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Per-session mutable APM state shared between `apm::IManager`, `apm:sys`, and `apm::ISession`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct ApmState {
     /// Current performance mode (`0` = Normal, `1` = Boost).
     pub performance_mode: i32,
@@ -134,7 +134,7 @@ impl ApmState {
 }
 
 /// Horizon OS `apm::IManager` service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ApmManager {
     state: Arc<Mutex<ApmState>>,
 }
@@ -160,6 +160,8 @@ impl ApmManager {
 }
 
 impl ServiceHandler for ApmManager {
+    crate::ipc::saved_service!(ApmManager);
+
     fn service_name(&self) -> &'static str {
         "apm"
     }
@@ -206,7 +208,7 @@ impl ServiceHandler for ApmManager {
 
 /// Horizon OS `apm:sys::ISystemManager` service handler (`SetCpuBoostMode`,
 /// `GetCurrentPerformanceConfiguration`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ApmSysManager {
     state: Arc<Mutex<ApmState>>,
 }
@@ -232,6 +234,8 @@ impl ApmSysManager {
 }
 
 impl ServiceHandler for ApmSysManager {
+    crate::ipc::saved_service!(ApmSysManager);
+
     fn service_name(&self) -> &'static str {
         "apm:sys"
     }
@@ -288,7 +292,7 @@ impl ServiceHandler for ApmSysManager {
 }
 
 /// Horizon OS `apm::ISession` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ApmSession {
     state: Arc<Mutex<ApmState>>,
 }
@@ -302,6 +306,8 @@ impl ApmSession {
 }
 
 impl ServiceHandler for ApmSession {
+    crate::ipc::saved_service!(ApmSession);
+
     fn service_name(&self) -> &'static str {
         "apm"
     }

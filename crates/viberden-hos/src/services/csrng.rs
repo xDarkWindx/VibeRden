@@ -23,7 +23,7 @@ pub const CSRNG_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
 }];
 
 /// Per-session deterministic PRNG state shared across `csrng` client sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct CsrngState {
     state: u64,
 }
@@ -68,7 +68,7 @@ impl CsrngState {
 }
 
 /// Horizon OS `csrng` (`spl::IRandomInterface`) service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct CsrngService {
     state: Arc<Mutex<CsrngState>>,
 }
@@ -94,6 +94,8 @@ impl CsrngService {
 }
 
 impl ServiceHandler for CsrngService {
+    crate::ipc::saved_service!(CsrngService);
+
     fn service_name(&self) -> &'static str {
         "csrng"
     }

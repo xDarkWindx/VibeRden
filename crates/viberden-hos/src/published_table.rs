@@ -12,7 +12,7 @@ use crate::memory_types::MemoryPermission;
 use crate::page_table::PageTableError;
 
 /// Single virtual-address mapping transition emitted by `KPageTable` for publication.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum VaMappingUpdate {
     /// Maps or replaces `[va_start, va_start + len)` to `[paddr, paddr + len)` with `perms`.
     Map {
@@ -35,7 +35,7 @@ pub enum VaMappingUpdate {
 }
 
 /// Atomic batch of live virtual mapping updates and affected physical ranges at `new_epoch`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct MappingChangeBatch {
     /// Monotonic session [`MappingEpoch`] stamped after the mutation committed.
     pub new_epoch: MappingEpoch,
@@ -49,7 +49,7 @@ pub struct MappingChangeBatch {
 }
 
 /// Disjoint, coalesced virtual-to-physical run stored inside [`PublishedPageTable`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct PublishedVaRun {
     /// Starting guest virtual address.
     pub va_start: GuestVAddr,
@@ -79,7 +79,7 @@ pub struct VaTranslation {
 ///
 /// Designed to sit behind a leaf `RwLock<PublishedPageTable>` so memory translators read without
 /// acquiring `KernelLock`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct PublishedPageTable {
     runs: Vec<PublishedVaRun>,
     epoch: MappingEpoch,
@@ -103,6 +103,11 @@ impl PublishedPageTable {
     #[must_use]
     pub const fn current_epoch(&self) -> MappingEpoch {
         self.epoch
+    }
+
+    /// The mappings are as they were, but the session counts from `epoch` on.
+    pub(crate) const fn set_epoch(&mut self, epoch: MappingEpoch) {
+        self.epoch = epoch;
     }
 
     /// Returns the sorted slice of currently published virtual runs.

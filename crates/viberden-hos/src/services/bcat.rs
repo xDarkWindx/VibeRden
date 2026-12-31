@@ -53,7 +53,7 @@ fn read_u64_le(slice: &[u8], off: usize) -> Option<u64> {
 }
 
 /// Shared per-session offline BCAT state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct BcatState {
     /// Number of sync requests completed as offline empty cache.
     pub sync_requests: u64,
@@ -207,7 +207,7 @@ pub const BCAT_PROGRESS_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Horizon OS `bcat::IServiceCreator` (`bcat:u`, `bcat:a`, `bcat:m`, `bcat:s`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct BcatServiceCreator {
     service_name: &'static str,
     state: Arc<Mutex<BcatState>>,
@@ -240,6 +240,8 @@ impl BcatServiceCreator {
 }
 
 impl ServiceHandler for BcatServiceCreator {
+    crate::ipc::saved_service!(BcatServiceCreator);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -309,7 +311,7 @@ impl ServiceHandler for BcatServiceCreator {
 }
 
 /// Horizon OS `nn::bcat::detail::ipc::IBcatService`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct BcatService {
     service_name: &'static str,
     state: Arc<Mutex<BcatState>>,
@@ -327,6 +329,8 @@ impl BcatService {
 }
 
 impl ServiceHandler for BcatService {
+    crate::ipc::saved_service!(BcatService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -409,7 +413,7 @@ impl ServiceHandler for BcatService {
 }
 
 /// Horizon OS `nn::bcat::detail::ipc::IDeliveryCacheStorageService` (empty offline cache).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct DeliveryCacheStorageService {
     service_name: &'static str,
 }
@@ -423,6 +427,8 @@ impl DeliveryCacheStorageService {
 }
 
 impl ServiceHandler for DeliveryCacheStorageService {
+    crate::ipc::saved_service!(DeliveryCacheStorageService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -467,7 +473,7 @@ impl ServiceHandler for DeliveryCacheStorageService {
 }
 
 /// Horizon OS `nn::bcat::detail::ipc::IDeliveryCacheDirectoryService` (empty offline directory).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct DeliveryCacheDirectoryService {
     service_name: &'static str,
 }
@@ -481,6 +487,8 @@ impl DeliveryCacheDirectoryService {
 }
 
 impl ServiceHandler for DeliveryCacheDirectoryService {
+    crate::ipc::saved_service!(DeliveryCacheDirectoryService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -511,7 +519,7 @@ impl ServiceHandler for DeliveryCacheDirectoryService {
 }
 
 /// Horizon OS `nn::bcat::detail::ipc::IDeliveryCacheFileService` (empty offline file cache).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct DeliveryCacheFileService {
     service_name: &'static str,
 }
@@ -525,6 +533,8 @@ impl DeliveryCacheFileService {
 }
 
 impl ServiceHandler for DeliveryCacheFileService {
+    crate::ipc::saved_service!(DeliveryCacheFileService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -555,7 +565,7 @@ impl ServiceHandler for DeliveryCacheFileService {
 }
 
 /// Horizon OS `nn::bcat::detail::ipc::IDeliveryCacheProgressService` (signaled complete).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct DeliveryCacheProgressService {
     service_name: &'static str,
     event: Option<KernelObjectHandle>,
@@ -573,6 +583,8 @@ impl DeliveryCacheProgressService {
 }
 
 impl ServiceHandler for DeliveryCacheProgressService {
+    crate::ipc::saved_service!(DeliveryCacheProgressService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }

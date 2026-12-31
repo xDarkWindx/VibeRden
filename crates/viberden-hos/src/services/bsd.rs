@@ -230,7 +230,7 @@ pub const BSD_CLIENT_COMMANDS: &[ServiceCmdMeta] = &[
     clippy::struct_excessive_bools,
     reason = "mirrors independent POSIX/Horizon boolean socket options"
 )]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct OfflineSockOpts {
     pub reuse_addr: bool,
     pub keep_alive: bool,
@@ -262,7 +262,7 @@ impl Default for OfflineSockOpts {
 }
 
 /// In-memory offline socket descriptor entry (zero host OS resources).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct OfflineSocket {
     /// Address family (`BSD_AF_INET`).
     pub domain: u32,
@@ -285,13 +285,13 @@ pub struct OfflineSocket {
 }
 
 // Duplicates share the event counter and file status flags (Vibeden bsd.cpp).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 enum Descriptor {
     Socket(OfflineSocket),
     Event(Arc<Mutex<EventFd>>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 struct EventFd {
     counter: u64,
     semaphore: bool,
@@ -340,7 +340,7 @@ impl EventFd {
 }
 
 /// Per-session offline BSD descriptor table shared across `bsd:u` / `bsd:s` sessions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct BsdState {
     /// Whether `RegisterClient` has been called at least once.
     pub client_registered: bool,
@@ -461,7 +461,7 @@ fn apply_bsd_poll_delay(ctx: &mut IpcContext<'_>, delay_ms: u64) {
 }
 
 /// Horizon OS `bsd:u` / `bsd:s` service handler (`#![forbid(unsafe_code)]`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct BsdService {
     service_name: &'static str,
     is_user: bool,
@@ -891,6 +891,8 @@ impl BsdService {
 }
 
 impl ServiceHandler for BsdService {
+    crate::ipc::saved_service!(BsdService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }

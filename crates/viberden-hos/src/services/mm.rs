@@ -61,7 +61,7 @@ pub const MM_USER_COMMANDS: &[ServiceCmdMeta] = &[
 
 /// Horizon OS `mm:u` hardware module identifier.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub enum MmModule {
     /// CPU (`0`).
     Cpu = 0,
@@ -103,7 +103,7 @@ impl MmModule {
 }
 
 /// Active `mm:u` clock-rate session entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct MmSession {
     /// Target hardware module.
     pub module: MmModule,
@@ -118,7 +118,7 @@ pub struct MmSession {
 }
 
 /// Per-session state for `mm:u`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct MmState {
     /// Active `mm:u` sessions (bounded by [`MAX_MM_SESSIONS`]).
     pub sessions: Vec<MmSession>,
@@ -232,7 +232,7 @@ fn read_i32_le(buf: &[u8], offset: usize) -> Option<i32> {
 }
 
 /// Horizon OS `mm:u` service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct MmUser {
     state: Arc<Mutex<MmState>>,
 }
@@ -258,6 +258,8 @@ impl MmUser {
 }
 
 impl ServiceHandler for MmUser {
+    crate::ipc::saved_service!(MmUser);
+
     fn service_name(&self) -> &'static str {
         "mm:u"
     }

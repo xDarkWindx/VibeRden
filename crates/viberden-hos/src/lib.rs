@@ -6,6 +6,7 @@
 
 pub mod cheats;
 pub mod container;
+pub mod cut;
 pub mod guest_report;
 pub mod handle_table;
 pub mod homebrew;
@@ -40,6 +41,7 @@ pub use container::{
     Pfs0Archive, Pfs0Entry, Pfs0View, TicketInfo, XTS_SECTOR_SIZE, aes_128_ctr_apply, generate_kek,
     parse_common_ticket, sha256,
 };
+pub use cut::{CutDesk, CutRequest, GuestCut};
 pub use guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats};
 pub use handle_table::{
     GuestHandle, HandleTableError, HandleTableStats, INVALID_GUEST_HANDLE, KHandleTable,

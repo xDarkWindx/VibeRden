@@ -76,7 +76,7 @@ pub const NGCT_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Per-session state shared across `ngc:u` and `ngct:u`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct NgcState {
     /// Profanity database content version.
     pub content_version: u32,
@@ -154,7 +154,7 @@ fn copy_text_to_output_buffer(
 }
 
 /// Horizon OS `ngc:u` (`ngc::IProfanityFilter`) service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct NgcService {
     state: Arc<Mutex<NgcState>>,
 }
@@ -180,6 +180,8 @@ impl NgcService {
 }
 
 impl ServiceHandler for NgcService {
+    crate::ipc::saved_service!(NgcService);
+
     fn service_name(&self) -> &'static str {
         "ngc:u"
     }
@@ -266,7 +268,7 @@ impl ServiceHandler for NgcService {
 }
 
 /// Horizon OS `ngct:u` (`ngct::IService`) service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct NgctService {
     state: Arc<Mutex<NgcState>>,
 }
@@ -292,6 +294,8 @@ impl NgctService {
 }
 
 impl ServiceHandler for NgctService {
+    crate::ipc::saved_service!(NgctService);
+
     fn service_name(&self) -> &'static str {
         "ngct:u"
     }
@@ -495,7 +499,7 @@ pub const CHAT_USER_LAYOUT_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Switch 2 `nn::chat::IUserShimScopedObject` sub-interface returned by `chat:u` cmd `0`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct ChatUserShimScopedObject {
     events: [Option<KernelObjectHandle>; 8],
     event_taken: [bool; 8],
@@ -545,6 +549,8 @@ impl ChatUserShimScopedObject {
 }
 
 impl ServiceHandler for ChatUserShimScopedObject {
+    crate::ipc::saved_service!(ChatUserShimScopedObject);
+
     fn service_name(&self) -> &'static str {
         "chat:u"
     }
@@ -581,7 +587,7 @@ impl ServiceHandler for ChatUserShimScopedObject {
 }
 
 /// Switch 2 `nn::chat::IUserLayoutCustomizationShimScopedObject` returned by `chat:u` cmd `2`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct ChatUserLayoutCustomizationShimScopedObject {
     event: Option<KernelObjectHandle>,
 }
@@ -595,6 +601,8 @@ impl ChatUserLayoutCustomizationShimScopedObject {
 }
 
 impl ServiceHandler for ChatUserLayoutCustomizationShimScopedObject {
+    crate::ipc::saved_service!(ChatUserLayoutCustomizationShimScopedObject);
+
     fn service_name(&self) -> &'static str {
         "chat:u"
     }
@@ -649,7 +657,7 @@ impl ServiceHandler for ChatUserLayoutCustomizationShimScopedObject {
 }
 
 /// Switch 2 `nn::chat::IVirtualCameraShimScopedObject` returned by `chat:u` cmd `3`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct ChatVirtualCameraShimScopedObject;
 
 impl ChatVirtualCameraShimScopedObject {
@@ -661,6 +669,8 @@ impl ChatVirtualCameraShimScopedObject {
 }
 
 impl ServiceHandler for ChatVirtualCameraShimScopedObject {
+    crate::ipc::saved_service!(ChatVirtualCameraShimScopedObject);
+
     fn service_name(&self) -> &'static str {
         "chat:u"
     }
@@ -680,7 +690,7 @@ impl ServiceHandler for ChatVirtualCameraShimScopedObject {
 }
 
 /// Switch 2 `nn::chat::IUserSelectiveTalkShimScopedObject` returned by `chat:u` cmd `4`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct ChatUserSelectiveTalkShimScopedObject;
 
 impl ChatUserSelectiveTalkShimScopedObject {
@@ -692,6 +702,8 @@ impl ChatUserSelectiveTalkShimScopedObject {
 }
 
 impl ServiceHandler for ChatUserSelectiveTalkShimScopedObject {
+    crate::ipc::saved_service!(ChatUserSelectiveTalkShimScopedObject);
+
     fn service_name(&self) -> &'static str {
         "chat:u"
     }
@@ -713,7 +725,7 @@ impl ServiceHandler for ChatUserSelectiveTalkShimScopedObject {
 /// Switch 2 `chat:u` (`nn::chat::IUserService`) `GameChat` service handler.
 ///
 /// Reference: `Vibeden/src/core/hle/service/ngc/ngc.cpp:386-570`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct ChatUserService;
 
 impl ChatUserService {
@@ -725,6 +737,8 @@ impl ChatUserService {
 }
 
 impl ServiceHandler for ChatUserService {
+    crate::ipc::saved_service!(ChatUserService);
+
     fn service_name(&self) -> &'static str {
         "chat:u"
     }
@@ -831,7 +845,7 @@ pub const STPL_GUEST_HID_MEMORY_SIZE: u64 = 0x8_4000;
 
 /// Session state of `stpl:u`: the physical block backing the guest HID shared memory, reserved
 /// and zeroed at boot by the session owner.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct StplState {
     guest_hid_paddr: Option<GuestPAddr>,
 }
@@ -948,7 +962,7 @@ pub const fn stpl_version_supported(version: u32) -> bool {
 /// ever connected.
 ///
 /// Reference: `Vibeden/src/core/hle/service/ngc/ngc.cpp:179-385`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct StplUserService {
     state: Arc<Mutex<StplState>>,
 }
@@ -962,6 +976,8 @@ impl StplUserService {
 }
 
 impl ServiceHandler for StplUserService {
+    crate::ipc::saved_service!(StplUserService);
+
     fn service_name(&self) -> &'static str {
         "stpl:u"
     }
@@ -993,7 +1009,7 @@ impl ServiceHandler for StplUserService {
 }
 
 /// `nn::streamplay::IUserShimScopedObject` returned by `stpl:u` cmd `0`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct StplUserShimScopedObject {
     state: Arc<Mutex<StplState>>,
     guest_hid_memory: Option<KernelObjectHandle>,
@@ -1062,6 +1078,8 @@ impl StplUserShimScopedObject {
 }
 
 impl ServiceHandler for StplUserShimScopedObject {
+    crate::ipc::saved_service!(StplUserShimScopedObject);
+
     fn service_name(&self) -> &'static str {
         "stpl:u"
     }
@@ -1140,7 +1158,7 @@ impl ServiceHandler for StplUserShimScopedObject {
 }
 
 /// `stpl:sys` (`nn::streamplay::ISystemService`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct StplSystemService;
 
 impl StplSystemService {
@@ -1152,6 +1170,8 @@ impl StplSystemService {
 }
 
 impl ServiceHandler for StplSystemService {
+    crate::ipc::saved_service!(StplSystemService);
+
     fn service_name(&self) -> &'static str {
         "stpl:sys"
     }
@@ -1175,10 +1195,12 @@ impl ServiceHandler for StplSystemService {
 }
 
 /// `nn::streamplay::ISystemShimScopedObject` returned by `stpl:sys` cmd `0`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct StplSystemShimScopedObject;
 
 impl ServiceHandler for StplSystemShimScopedObject {
+    crate::ipc::saved_service!(StplSystemShimScopedObject);
+
     fn service_name(&self) -> &'static str {
         "stpl:sys"
     }

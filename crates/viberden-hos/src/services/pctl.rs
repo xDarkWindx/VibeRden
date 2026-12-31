@@ -163,7 +163,7 @@ pub const PCTL_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Per-session mutable parental-control state shared across `pctl*` sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct PctlState {
     /// Whether stereo-vision restriction is enabled (`GetStereoVisionRestriction` / `Set`).
     pub stereo_vision_restricted: bool,
@@ -189,7 +189,7 @@ impl PctlState {
 }
 
 /// Horizon OS `pctl` / `pctl:a` / `pctl:s` / `pctl:r` root service factory.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ParentalControlServiceFactory {
     service_name: &'static str,
     state: Arc<Mutex<PctlState>>,
@@ -207,6 +207,8 @@ impl ParentalControlServiceFactory {
 }
 
 impl ServiceHandler for ParentalControlServiceFactory {
+    crate::ipc::saved_service!(ParentalControlServiceFactory);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -241,7 +243,7 @@ impl ServiceHandler for ParentalControlServiceFactory {
 }
 
 /// Horizon OS `pctl::IParentalControlService` sub-interface handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ParentalControlService {
     service_name: &'static str,
     state: Arc<Mutex<PctlState>>,
@@ -259,6 +261,8 @@ impl ParentalControlService {
 }
 
 impl ServiceHandler for ParentalControlService {
+    crate::ipc::saved_service!(ParentalControlService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }

@@ -14,7 +14,7 @@ pub const MAX_DOMAIN_OBJECTS_PER_SESSION: usize = 4096;
 
 /// 1-based non-zero CMIF virtual domain object identifier (`object_id = 1` is the root object).
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, viberden_state::SaveState)]
 pub struct DomainObjectId(NonZeroU32);
 
 impl DomainObjectId {
@@ -47,7 +47,7 @@ impl fmt::Display for DomainObjectId {
 ///
 /// Stores `Option<HandlerId>` slots up to [`MAX_DOMAIN_OBJECTS_PER_SESSION`]. Closed slots are
 /// reused on subsequent allocations while enforcing the hard live-object cap.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct DomainTable {
     entries: Vec<Option<HandlerId>>,
     live_count: usize,

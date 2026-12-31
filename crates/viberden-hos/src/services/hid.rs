@@ -263,7 +263,7 @@ fn clamp_stick(v: i32) -> i32 {
 }
 
 /// Horizon OS Npad controller style written into `NpadInternalState`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum HidNpadStyle {
     /// Pro Controller (`NpadStyleSet::Fullkey = 0x01`, ring 0).
     #[default]
@@ -1949,7 +1949,7 @@ const fn is_valid_npad_id_type(npad_id: u32) -> bool {
 }
 
 /// Horizon OS `nn::hid::VibrationValue` (`16` bytes: low/high band amplitude and frequency).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, viberden_state::SaveState)]
 pub struct VibrationValue {
     pub amp_low: f32,
     pub freq_low: f32,
@@ -2016,7 +2016,7 @@ const SIXAXIS_FLAG_STARTED: u8 = 1 << 1;
 const SIXAXIS_FLAG_FUSION_ENABLED: u8 = 1 << 2;
 const SIXAXIS_FLAG_UNALTERED_PASSTHROUGH: u8 = 1 << 3;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, viberden_state::SaveState)]
 struct SixAxisSensorSessionState {
     flags: u8,
     fusion_param1: f32,
@@ -2049,7 +2049,7 @@ impl Default for SixAxisSensorSessionState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 struct HidNpadConfigInner {
     supported_npad_style_set: u32,
     supported_npad_id_types: [u32; HID_MAX_SUPPORTED_NPAD_ID_TYPES],
@@ -2105,7 +2105,8 @@ impl Default for HidNpadConfigInner {
 /// Exposes a lock-free [`Self::generation`] (`AtomicU64`, `Acquire`/`Release`) bumped strictly on
 /// committed config/activation/deactivation mutations so the SHM publisher can skip locking on
 /// idle quanta.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
+#[state(shared)]
 pub struct HidSharedState {
     inner: Mutex<HidNpadConfigInner>,
     generation: AtomicU64,
@@ -2306,7 +2307,7 @@ const HID_FLAG_GESTURE_ACTIVATED: u8 = 1 << 5;
 const MAX_NATIVE_INPUT_MEMORY_REGISTRATIONS: usize = 64;
 const MAX_NATIVE_INPUT_MEMORY_SIZE: u64 = 0x100_0000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 struct NativeInputMemoryRegistration {
     tmem_handle: KernelObjectHandle,
     aruid: u64,
@@ -2320,7 +2321,7 @@ struct NativeInputMemoryRegistration {
 }
 
 /// Horizon OS `hid::IHidServer` service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct HidServer {
     shared: Arc<HidSharedState>,
     flags: u8,
@@ -3724,6 +3725,8 @@ impl HidServer {
 }
 
 impl ServiceHandler for HidServer {
+    crate::ipc::saved_service!(HidServer);
+
     fn service_name(&self) -> &'static str {
         "hid"
     }
@@ -3906,7 +3909,7 @@ impl ServiceHandler for HidServer {
 }
 
 /// Horizon OS `hid::IAppletResource` sub-interface owning a persistent `KSharedMemory` handle.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AppletResource {
     aruid: u64,
     shm_handle: Option<KernelObjectHandle>,
@@ -3961,6 +3964,8 @@ impl AppletResource {
 }
 
 impl ServiceHandler for AppletResource {
+    crate::ipc::saved_service!(AppletResource);
+
     fn service_name(&self) -> &'static str {
         "hid"
     }
@@ -3990,7 +3995,7 @@ impl ServiceHandler for AppletResource {
 }
 
 /// Horizon OS `hid::IActiveVibrationDeviceList` sub-interface tracking activated vibration handles.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct ActiveVibrationDeviceList {
     handles: Vec<u32>,
 }
@@ -4018,6 +4023,8 @@ impl ActiveVibrationDeviceList {
 }
 
 impl ServiceHandler for ActiveVibrationDeviceList {
+    crate::ipc::saved_service!(ActiveVibrationDeviceList);
+
     fn service_name(&self) -> &'static str {
         "hid"
     }

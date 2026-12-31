@@ -158,7 +158,7 @@ pub const NIFM_REQUEST_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Shared per-session offline NIFM state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct NifmState {
     wireless_enabled: bool,
     ethernet_enabled: bool,
@@ -187,7 +187,7 @@ impl NifmState {
 }
 
 /// Horizon OS `nifm:u` / `nifm:s` root service (`nifm::IStaticService`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct NifmStaticService {
     service_name: &'static str,
     state: Arc<Mutex<NifmState>>,
@@ -205,6 +205,8 @@ impl NifmStaticService {
 }
 
 impl ServiceHandler for NifmStaticService {
+    crate::ipc::saved_service!(NifmStaticService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -239,7 +241,7 @@ impl ServiceHandler for NifmStaticService {
 }
 
 /// Horizon OS `nifm::IGeneralService` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct NifmGeneralService {
     service_name: &'static str,
     state: Arc<Mutex<NifmState>>,
@@ -257,6 +259,8 @@ impl NifmGeneralService {
 }
 
 impl ServiceHandler for NifmGeneralService {
+    crate::ipc::saved_service!(NifmGeneralService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -344,7 +348,7 @@ impl ServiceHandler for NifmGeneralService {
 }
 
 /// Horizon OS `nifm::IRequest` offline network request object.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct NifmRequest {
     service_name: &'static str,
     nifm_state: Option<Arc<Mutex<NifmState>>>,
@@ -433,6 +437,8 @@ impl NifmRequest {
 }
 
 impl ServiceHandler for NifmRequest {
+    crate::ipc::saved_service!(NifmRequest);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }

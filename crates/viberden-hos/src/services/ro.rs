@@ -191,7 +191,7 @@ pub fn parse_nrr_hashes(
 }
 
 /// NRR kind distinguishing user-mode `ldr:ro` from JIT plugin `ro:1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub enum NrrKind {
     /// Standard userland NRR (`ldr:ro`).
     User = 0,
@@ -241,7 +241,7 @@ pub const RO_DMNT_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
 }];
 
 /// Registered NRR entry tracked in [`RoState`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct NrrEntry {
     /// Guest NRR heap address (page-aligned).
     pub nrr_address: u64,
@@ -254,7 +254,7 @@ pub struct NrrEntry {
 }
 
 /// Loaded NRO module entry tracked in [`RoState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct NroEntry {
     /// Mapped base address returned to the guest.
     pub base_address: u64,
@@ -271,7 +271,7 @@ pub struct NroEntry {
 }
 
 /// Per-session bounded NRR/NRO registry state shared across `ldr:ro` and `ro:1`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, viberden_state::SaveState)]
 pub struct RoState {
     /// Registered NRR entries (bounded by [`MAX_NRR_INFOS`]).
     pub nrr_entries: Vec<NrrEntry>,
@@ -731,7 +731,7 @@ fn read_u64_le(buf: &[u8], offset: usize) -> Option<u64> {
 }
 
 /// Horizon OS `IRoInterface` handler (`ldr:ro` or `ro:1`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct RoService {
     service_name: &'static str,
     nrr_kind: NrrKind,
@@ -775,6 +775,8 @@ impl RoService {
 }
 
 impl ServiceHandler for RoService {
+    crate::ipc::saved_service!(RoService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -942,7 +944,7 @@ impl ServiceHandler for RoService {
 }
 
 /// Horizon OS `ro:dmnt::IDebugMonitorInterface` handler (fail-closed on unimplemented commands).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct RoDebugMonitorService;
 
 impl RoDebugMonitorService {
@@ -954,6 +956,8 @@ impl RoDebugMonitorService {
 }
 
 impl ServiceHandler for RoDebugMonitorService {
+    crate::ipc::saved_service!(RoDebugMonitorService);
+
     fn service_name(&self) -> &'static str {
         "ro:dmnt"
     }

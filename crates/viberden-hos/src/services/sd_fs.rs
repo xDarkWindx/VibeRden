@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
+
 use crate::result::ResultCode;
 
 /// Horizon OS CMIF path buffer length (`0x301` bytes = `0x300` UTF-8 bytes + NUL terminator).
@@ -31,7 +33,7 @@ const DEFAULT_MEMORY_FS_BASE_TIMESTAMP: i64 = 1_735_689_600;
 /// - Valid UTF-8, `<= 0x300` bytes, zero NUL/control/Unicode line-separator characters.
 /// - No `'.'`, `'..'`, `'\\'`, Win32 forbidden characters (`: < > " | ? *`), trailing `'.'` or
 ///   space on any segment, or Win32 reserved device stems (`CON`/`PRN`/`AUX`/`NUL`/`COM*`/`LPT*`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, viberden_state::SaveState)]
 pub struct NormalizedSdPath(String);
 
 impl NormalizedSdPath {
@@ -209,7 +211,7 @@ fn is_win32_reserved_device_stem(segment: &str) -> bool {
 
 /// Horizon OS filesystem entry type (`IFileSystem::GetEntryType`).
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum SdEntryType {
     /// Directory (`0`).
     Directory = 0,
@@ -218,7 +220,7 @@ pub enum SdEntryType {
 }
 
 /// Validated Horizon OS file open mode bitflags (`Read | Write | AllowAppend`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct SdOpenMode(u32);
 
 impl SdOpenMode {
@@ -312,7 +314,7 @@ impl SdOpenDirMode {
 }
 
 /// Opaque handle identifying an open file inside a [`VirtualSdFs`] implementation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, viberden_state::SaveState)]
 pub struct SdFileId(u64);
 
 impl SdFileId {
@@ -330,7 +332,7 @@ impl SdFileId {
 }
 
 /// Single directory entry returned by [`VirtualSdFs::list_dir`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct SdDirEntry {
     /// Entry filename (single segment, no leading `'/'`).
     pub name: String,
@@ -341,7 +343,7 @@ pub struct SdDirEntry {
 }
 
 /// Raw POSIX timestamps returned by `IFileSystem::GetFileTimeStampRaw` (32 bytes on wire).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, viberden_state::SaveState)]
 pub struct SdFileTimeStampRaw {
     /// Creation POSIX timestamp (seconds since Unix epoch).
     pub created: i64,
@@ -455,9 +457,21 @@ pub trait VirtualSdFs: fmt::Debug + Send + Sync {
     fn commit(&mut self) -> Result<(), ResultCode> {
         Ok(())
     }
+    /// Whether the files themselves go into a save state, because there is nothing behind them.
+    fn is_in_memory(&self) -> bool {
+        false
+    }
+    /// Writes which files are open, and the files as well if they are only in memory.
+    fn save_state(&self, _w: &mut StateWriter) -> Result<(), StateError> {
+        Err(StateError::Unsupported("this file system".to_owned()))
+    }
+    /// Opens the same files again under the same numbers.
+    fn restore_state(&mut self, _r: &mut StateReader<'_>) -> Result<(), StateError> {
+        Err(StateError::Unsupported("this file system".to_owned()))
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 enum MemoryNode {
     Directory,
     File {
@@ -466,14 +480,14 @@ enum MemoryNode {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct OpenFileEntry {
     path: NormalizedSdPath,
     mode: SdOpenMode,
 }
 
 /// Deterministic, bounded in-memory [`VirtualSdFs`] backed by [`BTreeMap`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 pub struct MemorySdFs {
     nodes: BTreeMap<NormalizedSdPath, MemoryNode>,
     open_files: BTreeMap<SdFileId, OpenFileEntry>,
@@ -577,6 +591,18 @@ impl MemorySdFs {
 }
 
 impl VirtualSdFs for MemorySdFs {
+    fn is_in_memory(&self) -> bool {
+        true
+    }
+
+    fn save_state(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.save(w)
+    }
+
+    fn restore_state(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        self.restore(r)
+    }
+
     fn create_file(&mut self, path: &NormalizedSdPath, size: u64) -> Result<(), ResultCode> {
         if path.is_root() || self.nodes.contains_key(path) {
             return Err(ResultCode::FS_PATH_ALREADY_EXISTS);

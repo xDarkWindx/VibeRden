@@ -161,7 +161,7 @@ pub const SSL_CONNECTION_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Shared per-session offline SSL state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct SslState {
     interface_version: u32,
     context_count: u32,
@@ -199,7 +199,7 @@ impl SslState {
 }
 
 /// Horizon OS `ssl` (`ssl::sf::ISslService`) root service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SslService {
     name: &'static str,
     state: Arc<Mutex<SslState>>,
@@ -234,6 +234,8 @@ impl SslService {
 }
 
 impl ServiceHandler for SslService {
+    crate::ipc::saved_service!(SslService);
+
     fn service_name(&self) -> &'static str {
         self.name
     }
@@ -294,7 +296,7 @@ impl ServiceHandler for SslService {
 }
 
 /// Horizon OS `ssl::sf::ISslContext` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SslContext {
     state: Arc<Mutex<SslState>>,
 }
@@ -329,6 +331,8 @@ impl SslContext {
 }
 
 impl ServiceHandler for SslContext {
+    crate::ipc::saved_service!(SslContext);
+
     fn service_name(&self) -> &'static str {
         "ssl"
     }
@@ -386,7 +390,7 @@ impl ServiceHandler for SslContext {
 }
 
 /// Horizon OS `ssl::sf::ISslConnection` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SslConnection {
     state: Arc<Mutex<SslState>>,
     hostname: Vec<u8>,
@@ -447,6 +451,8 @@ impl SslConnection {
 }
 
 impl ServiceHandler for SslConnection {
+    crate::ipc::saved_service!(SslConnection);
+
     fn service_name(&self) -> &'static str {
         "ssl"
     }

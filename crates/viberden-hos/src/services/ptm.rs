@@ -29,7 +29,7 @@ pub const BATTERY_CHARGE_INFO_FIELDS_SIZE: usize = 0x54;
 
 /// Horizon OS `psm` charger type enumeration.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub enum ChargerType {
     /// Unplugged (`0`).
     Unplugged = 0,
@@ -170,7 +170,7 @@ pub const PSM_SESSION_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Per-session deterministic power-state shared across `psm` and `IPsmSession`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct PsmState {
     /// Reported battery charge percentage (`0..=100`).
     pub battery_charge_percentage: u32,
@@ -218,7 +218,7 @@ pub const PSM_MANU_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Horizon OS `psm::IPsmServer` service handler (`psm`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct PsmServer {
     state: Arc<Mutex<PsmState>>,
 }
@@ -258,6 +258,8 @@ fn write_u8(buf: &mut [u8], offset: usize, val: u8) {
 }
 
 impl ServiceHandler for PsmServer {
+    crate::ipc::saved_service!(PsmServer);
+
     fn service_name(&self) -> &'static str {
         "psm"
     }
@@ -346,7 +348,7 @@ impl ServiceHandler for PsmServer {
 }
 
 /// Horizon OS `psm:manu::IPsmServer` handler (fail-closed on unimplemented commands).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct PsmManuService;
 
 impl PsmManuService {
@@ -358,6 +360,8 @@ impl PsmManuService {
 }
 
 impl ServiceHandler for PsmManuService {
+    crate::ipc::saved_service!(PsmManuService);
+
     fn service_name(&self) -> &'static str {
         "psm:manu"
     }
@@ -382,7 +386,7 @@ const PSM_SIGNAL_POWER_SUPPLY: u8 = 1 << 2;
 const PSM_SIGNAL_BATTERY_VOLTAGE: u8 = 1 << 3;
 
 /// Horizon OS `psm::IPsmSession` sub-interface returned by `IPsmServer::OpenSession`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct PsmSession {
     service_name: &'static str,
     _state: Arc<Mutex<PsmState>>,
@@ -424,6 +428,8 @@ impl PsmSession {
 }
 
 impl ServiceHandler for PsmSession {
+    crate::ipc::saved_service!(PsmSession);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }

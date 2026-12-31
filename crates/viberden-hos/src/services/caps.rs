@@ -26,7 +26,7 @@ pub const ALBUM_ENTRY_SIZE: usize = 0x20;
 pub const DEFAULT_AUTO_SAVING_STORAGE: u8 = 1;
 
 /// Shared per-session capture / album state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct CapsState {
     /// Number of screenshots saved via `caps:su` / `caps:ss`.
     pub screenshots_saved: u64,
@@ -223,7 +223,7 @@ fn save_screenshot_entry(state: &Arc<Mutex<CapsState>>) -> IpcResponse {
 }
 
 /// Horizon OS `caps:u` (`IAlbumApplicationService`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AlbumApplicationService {
     state: Arc<Mutex<CapsState>>,
 }
@@ -251,6 +251,8 @@ impl AlbumApplicationService {
 }
 
 impl ServiceHandler for AlbumApplicationService {
+    crate::ipc::saved_service!(AlbumApplicationService);
+
     fn service_name(&self) -> &'static str {
         "caps:u"
     }
@@ -276,7 +278,7 @@ impl ServiceHandler for AlbumApplicationService {
 }
 
 /// Horizon OS `caps:su` (`IScreenShotApplicationService`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ScreenShotApplicationService {
     state: Arc<Mutex<CapsState>>,
 }
@@ -304,6 +306,8 @@ impl ScreenShotApplicationService {
 }
 
 impl ServiceHandler for ScreenShotApplicationService {
+    crate::ipc::saved_service!(ScreenShotApplicationService);
+
     fn service_name(&self) -> &'static str {
         "caps:su"
     }
@@ -332,7 +336,7 @@ impl ServiceHandler for ScreenShotApplicationService {
 }
 
 /// Horizon OS `caps:sc` (`IScreenShotControlService`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct ScreenShotControlService;
 
 impl ScreenShotControlService {
@@ -344,6 +348,8 @@ impl ScreenShotControlService {
 }
 
 impl ServiceHandler for ScreenShotControlService {
+    crate::ipc::saved_service!(ScreenShotControlService);
+
     fn service_name(&self) -> &'static str {
         "caps:sc"
     }
@@ -363,7 +369,7 @@ impl ServiceHandler for ScreenShotControlService {
 }
 
 /// Horizon OS `caps:a` (`IAlbumAccessorService`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct AlbumAccessorService;
 
 impl AlbumAccessorService {
@@ -375,6 +381,8 @@ impl AlbumAccessorService {
 }
 
 impl ServiceHandler for AlbumAccessorService {
+    crate::ipc::saved_service!(AlbumAccessorService);
+
     fn service_name(&self) -> &'static str {
         "caps:a"
     }
@@ -403,7 +411,7 @@ impl ServiceHandler for AlbumAccessorService {
 }
 
 /// Horizon OS `caps:c` (`IAlbumControlService`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AlbumControlService {
     state: Arc<Mutex<CapsState>>,
 }
@@ -431,6 +439,8 @@ impl AlbumControlService {
 }
 
 impl ServiceHandler for AlbumControlService {
+    crate::ipc::saved_service!(AlbumControlService);
+
     fn service_name(&self) -> &'static str {
         "caps:c"
     }
@@ -454,7 +464,7 @@ impl ServiceHandler for AlbumControlService {
 }
 
 /// Horizon OS `caps:dc` (`IDecoderControlService`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct DecoderControlService;
 
 impl DecoderControlService {
@@ -466,6 +476,8 @@ impl DecoderControlService {
 }
 
 impl ServiceHandler for DecoderControlService {
+    crate::ipc::saved_service!(DecoderControlService);
+
     fn service_name(&self) -> &'static str {
         "caps:dc"
     }
@@ -485,7 +497,7 @@ impl ServiceHandler for DecoderControlService {
 }
 
 /// Horizon OS `caps:ss` (`IScreenShotService`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ScreenShotService {
     state: Arc<Mutex<CapsState>>,
 }
@@ -513,6 +525,8 @@ impl ScreenShotService {
 }
 
 impl ServiceHandler for ScreenShotService {
+    crate::ipc::saved_service!(ScreenShotService);
+
     fn service_name(&self) -> &'static str {
         "caps:ss"
     }

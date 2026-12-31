@@ -28,7 +28,7 @@ pub const IDEAL_CORE_NO_UPDATE: i32 = -3;
 pub type KernelObjectStore = SlotMap<KernelObjectDomain, KObject>;
 
 /// Lifecycle and scheduling state of a Horizon [`KThread`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum ThreadState {
     /// Newly created via `svcCreateThread`, not yet started.
     Created,
@@ -90,7 +90,7 @@ pub fn validate_core_affinity(
 }
 
 /// Horizon OS kernel thread object (`KThread`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct KThread {
     /// Monotonic kernel thread identifier (`svcGetThreadId`).
     pub thread_id: u64,
@@ -160,7 +160,7 @@ impl KThread {
 }
 
 /// Horizon OS kernel event object (`KReadableEvent` / service-owned event).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct KEvent {
     /// Whether the event is currently signaled.
     pub signaled: bool,
@@ -201,14 +201,14 @@ impl KEvent {
 ///
 /// Holds an internal reference to its paired readable `KObject::Event` so the shared signaled
 /// state stays alive until both ends are closed in any order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct KWritableEvent {
     /// Internal handle of the paired readable `KObject::Event`.
     pub readable_event: KernelObjectHandle,
 }
 
 /// Horizon OS transfer memory object (`KTransferMemory`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct KTransferMemory {
     /// Guest virtual base address locked by this transfer memory object.
     pub address: GuestVAddr,
@@ -219,7 +219,7 @@ pub struct KTransferMemory {
 }
 
 /// Horizon OS shared memory object (`KSharedMemory`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct KSharedMemory {
     /// Backing guest physical base address.
     pub paddr: GuestPAddr,
@@ -232,7 +232,7 @@ pub struct KSharedMemory {
 }
 
 /// Horizon OS named client port (`KClientPort`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct KClientPort {
     /// Registered port name (e.g. `"sm:"`).
     pub name: String,
@@ -243,7 +243,7 @@ pub struct KClientPort {
 }
 
 /// Horizon OS client IPC session (`KClientSession`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct KClientSession {
     /// Handle to the [`KClientPort`] that created this session (`None` for IPC sub-interfaces).
     pub port_handle: Option<KernelObjectHandle>,
@@ -254,7 +254,7 @@ pub struct KClientSession {
 }
 
 /// Horizon OS kernel resource-limit object (`KResourceLimit`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct KResourceLimit {
     /// Configured resource limits indexed by [`LimitableResource`].
     pub limits: [i64; 5],
@@ -314,7 +314,7 @@ impl ThreadActivity {
 }
 
 /// Tagged union of all HOS kernel objects stored in [`KernelObjectStore`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub enum KObject {
     /// Kernel thread (`KThread`).
     Thread(KThread),

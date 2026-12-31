@@ -54,7 +54,7 @@ pub const SFDNSRES_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Shared per-session state for offline `sfdnsres`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct SfdnsresState {
     offline_rejections: u64,
 }
@@ -80,7 +80,7 @@ impl SfdnsresState {
 }
 
 /// Horizon OS `sfdnsres` (`sfdnsres::IResolver`) deterministic offline handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SfdnsresService {
     state: Arc<Mutex<SfdnsresState>>,
 }
@@ -189,6 +189,8 @@ impl SfdnsresService {
 }
 
 impl ServiceHandler for SfdnsresService {
+    crate::ipc::saved_service!(SfdnsresService);
+
     fn service_name(&self) -> &'static str {
         "sfdnsres"
     }

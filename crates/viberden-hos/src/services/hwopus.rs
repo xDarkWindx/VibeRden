@@ -9,6 +9,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
@@ -107,7 +108,8 @@ pub const OPUS_PACKET_HEADER_SIZE: usize = 0x8;
 pub const OPUS_DEFAULT_FRAME_SAMPLES_48KHZ: u32 = 960;
 
 /// Shared per-session `hwopus` diagnostic and backend state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
+#[state(in_place)]
 pub struct HwOpusState {
     /// Number of decoder sessions opened.
     pub decoders_opened: u64,
@@ -122,6 +124,7 @@ pub struct HwOpusState {
     /// Peak absolute decoded PCM16 sample across all real decoded packets (`0..=32768`).
     pub peak_abs_sample: Arc<AtomicU32>,
     /// Optional real Opus decoder backend (e.g., `FFmpeg` `ff_opus_decoder`).
+    #[state(skip, reason = "the decoder of the program")]
     backend: Option<Arc<dyn HwOpusBackend>>,
     /// Shared with every open decoder, so the references besides this one count them.
     decoder_slots: Arc<()>,
@@ -138,6 +141,10 @@ impl HwOpusState {
     fn take_decoder_slot(&self) -> Option<Arc<()>> {
         let open = Arc::strong_count(&self.decoder_slots).saturating_sub(1);
         (open < MAX_OPEN_DECODERS).then(|| Arc::clone(&self.decoder_slots))
+    }
+
+    pub(crate) fn backend(&self) -> Option<Arc<dyn HwOpusBackend>> {
+        self.backend.clone()
     }
 
     /// Attaches a real Opus decoding backend for all subsequently opened decoders.
@@ -363,7 +370,7 @@ fn read_u32_le(slice: &[u8], off: usize) -> Option<u32> {
 }
 
 /// Horizon OS `hwopus` (`IHardwareOpusDecoderManager`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct HardwareOpusDecoderManager {
     state: Arc<Mutex<HwOpusState>>,
 }
@@ -426,7 +433,7 @@ impl HardwareOpusDecoderManager {
         drop(guard);
 
         let decoder = match backend {
-            Some(b) => match b.open_single(sample_rate, channel_count) {
+            Some(b) => match OpenDecoder::open(&*b, sample_rate, channel_count, None) {
                 Ok(dec) => Some(dec),
                 Err(rc) => return IpcResponse::err(rc),
             },
@@ -514,12 +521,15 @@ impl HardwareOpusDecoderManager {
         drop(guard);
 
         let decoder = match backend {
-            Some(b) => match b.open_multi(
+            Some(b) => match OpenDecoder::open(
+                &*b,
                 sample_rate,
                 channel_count,
-                total_streams,
-                stereo_streams,
-                mapping,
+                Some(OpusStreams {
+                    total: total_streams,
+                    stereo: stereo_streams,
+                    mapping: mapping.to_vec(),
+                }),
             ) {
                 Ok(dec) => Some(dec),
                 Err(rc) => return IpcResponse::err(rc),
@@ -553,6 +563,8 @@ impl HardwareOpusDecoderManager {
 }
 
 impl ServiceHandler for HardwareOpusDecoderManager {
+    crate::ipc::saved_service!(HardwareOpusDecoderManager);
+
     fn service_name(&self) -> &'static str {
         "hwopus"
     }
@@ -647,8 +659,63 @@ impl ServiceHandler for HardwareOpusDecoderManager {
     }
 }
 
-/// Horizon OS `nn::codec::detail::IHardwareOpusDecoder` decoder session.
+/// The streams of a multi-stream decoder.
+#[derive(Debug, Clone, viberden_state::SaveState)]
+struct OpusStreams {
+    total: u32,
+    stereo: u32,
+    mapping: Vec<u8>,
+}
+
+/// A decoder of the program. A save state has how it was opened, not what it remembers of the
+/// packets before: the first packet after loading is decoded without them.
 #[derive(Debug)]
+struct OpenDecoder {
+    sample_rate: u32,
+    channel_count: u32,
+    streams: Option<OpusStreams>,
+    instance: Box<dyn HwOpusDecoderInstance>,
+}
+
+impl OpenDecoder {
+    fn open(
+        backend: &dyn HwOpusBackend,
+        sample_rate: u32,
+        channel_count: u32,
+        streams: Option<OpusStreams>,
+    ) -> Result<Self, ResultCode> {
+        let instance = match &streams {
+            None => backend.open_single(sample_rate, channel_count),
+            Some(of) => {
+                backend.open_multi(sample_rate, channel_count, of.total, of.stereo, &of.mapping)
+            }
+        }?;
+        Ok(Self {
+            sample_rate,
+            channel_count,
+            streams,
+            instance,
+        })
+    }
+}
+
+impl SaveState for OpenDecoder {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.sample_rate.save(w)?;
+        self.channel_count.save(w)?;
+        self.streams.save(w)
+    }
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        let missing = StateError::MissingHost("the Opus decoder");
+        let backend = r.host::<Option<Arc<dyn HwOpusBackend>>>()?.ok_or(missing)?;
+        let (sample_rate, channel_count) = (SaveState::load(r)?, SaveState::load(r)?);
+        Self::open(&*backend, sample_rate, channel_count, SaveState::load(r)?)
+            .map_err(|_| StateError::Value("Opus decoder"))
+    }
+}
+
+/// Horizon OS `nn::codec::detail::IHardwareOpusDecoder` decoder session.
+#[derive(Debug, viberden_state::SaveState)]
 pub struct HardwareOpusDecoder {
     sample_rate: u32,
     channel_count: u32,
@@ -657,7 +724,8 @@ pub struct HardwareOpusDecoder {
     silence_frames_emitted: Arc<AtomicU64>,
     decode_errors: Arc<AtomicU64>,
     peak_abs_sample: Arc<AtomicU32>,
-    decoder: Option<Box<dyn HwOpusDecoderInstance>>,
+    decoder: Option<OpenDecoder>,
+    #[state(skip, reason = "holds nothing between two packets")]
     pcm_scratch: Vec<i16>,
     /// Keeps one of the console's decoders taken while the session is open.
     slot: Option<Arc<()>>,
@@ -690,7 +758,7 @@ impl HardwareOpusDecoder {
         reason = "injects shared diagnostic atomics alongside sample parameters and optional decoder"
     )]
     #[must_use]
-    pub fn with_backend(
+    fn with_backend(
         sample_rate: u32,
         channel_count: u32,
         packets_decoded: Arc<AtomicU64>,
@@ -698,7 +766,7 @@ impl HardwareOpusDecoder {
         silence_frames_emitted: Arc<AtomicU64>,
         decode_errors: Arc<AtomicU64>,
         peak_abs_sample: Arc<AtomicU32>,
-        decoder: Option<Box<dyn HwOpusDecoderInstance>>,
+        decoder: Option<OpenDecoder>,
     ) -> Self {
         Self {
             sample_rate,
@@ -845,7 +913,7 @@ impl HardwareOpusDecoder {
                 return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
             };
             let reset = allow_reset && req.raw_in.first().copied().unwrap_or(0) != 0;
-            let frames = match decoder.decode_i16(packet, reset, pcm_slice) {
+            let frames = match decoder.instance.decode_i16(packet, reset, pcm_slice) {
                 Ok(n) => n,
                 Err(rc) => {
                     self.decode_errors.fetch_add(1, Ordering::Relaxed);
@@ -910,6 +978,8 @@ impl HardwareOpusDecoder {
 }
 
 impl ServiceHandler for HardwareOpusDecoder {
+    crate::ipc::saved_service!(HardwareOpusDecoder);
+
     fn service_name(&self) -> &'static str {
         "hwopus"
     }

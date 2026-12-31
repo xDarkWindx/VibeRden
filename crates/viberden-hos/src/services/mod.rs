@@ -373,10 +373,15 @@ impl ServiceDiagnostics {
 ///
 /// Dropping [`ServiceSet`] (along with its [`ServiceRegistry`]) releases 100% of session service
 /// state with zero global state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
+#[state(in_place)]
 pub struct ServiceSet {
     clock: SessionClock,
     dir_tracker: Arc<OpenDirTracker>,
+    #[state(
+        skip,
+        reason = "saved with the services of files, which know how to open it"
+    )]
     save_data_fs: SaveDataMap,
     vi_state: Arc<Mutex<ViState>>,
     nvdrv_state: Arc<Mutex<NvDrvState>>,
@@ -412,9 +417,13 @@ pub struct ServiceSet {
     hwopus_state: Arc<Mutex<HwOpusState>>,
     telemetry_state: Arc<Mutex<TelemetryState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
+    #[state(skip, reason = "a setting of the session")]
     firmware: FirmwareVersion,
+    #[state(skip, reason = "a setting of the session")]
     serial_number: String,
+    #[state(skip, reason = "a setting of the session")]
     language_code: u64,
+    #[state(skip, reason = "a setting of the session")]
     region_code: SystemRegionCode,
 }
 
@@ -425,6 +434,31 @@ impl Default for ServiceSet {
 }
 
 impl ServiceSet {
+    /// Fills what the services share from a save state, and hands `r` what the open services need
+    /// from this program.
+    pub(crate) fn restore_with_the_host(
+        &mut self,
+        r: &mut viberden_state::StateReader<'_>,
+    ) -> Result<(), viberden_state::StateError> {
+        let vi_state = Arc::clone(&self.vi_state);
+        let vi = || {
+            (vi_state.lock())
+                .map_err(|_| viberden_state::StateError::MissingHost("the display service"))
+        };
+        let beside = vi()?.presents_beside_the_guest();
+        viberden_state::SaveState::restore(self, r)?;
+        // Who shows the frames is a matter of this program, and it has none to show yet.
+        let _ = vi()?.set_async_present_mode(beside);
+        r.give(self.firmware.clone());
+        r.give(
+            self.hwopus_state
+                .lock()
+                .ok()
+                .and_then(|state| state.backend()),
+        );
+        Ok(())
+    }
+
     /// Creates a deterministic default [`ServiceSet`] for a fresh emulator session.
     #[must_use]
     pub fn new() -> Self {

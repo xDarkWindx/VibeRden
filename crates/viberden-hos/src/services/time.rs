@@ -13,6 +13,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 use viberden_types::{ByteLen, KernelObjectHandle};
 
 use crate::ipc::{
@@ -290,7 +291,7 @@ pub const TIME_ZONE_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Shared mutable state for a session's virtual system clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct SystemClockState {
     /// POSIX offset (seconds) added to monotonic steady elapsed seconds.
     pub offset: i64,
@@ -310,6 +311,30 @@ pub struct SessionClock {
     location: [u8; LOCATION_NAME_SIZE],
     /// `Tz::Rule` of `location`; none means UTC.
     rule: Option<Arc<Vec<u8>>>,
+}
+
+/// The time belongs to the state, the place to the device.
+impl SaveState for SessionClock {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.state.save(w)?;
+        self.location.save(w)
+    }
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        let state = SaveState::load(r)?;
+        let location = <[u8; LOCATION_NAME_SIZE]>::load(r)?;
+        let name = location.split(|&byte| byte == 0).next().unwrap_or(&[]);
+        Ok(Self {
+            state,
+            location,
+            rule: (name != b"UTC")
+                .then(|| time_zone::rule(name).map(Arc::new))
+                .flatten(),
+        })
+    }
+    fn restore(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        self.state.restore(r)?;
+        <[u8; LOCATION_NAME_SIZE]>::load(r).map(drop)
+    }
 }
 
 impl PartialEq for SessionClock {
@@ -552,7 +577,7 @@ fn encode_shared_memory_transition(
 
 /// Distinct permission level for each Horizon OS `time:*` port (`time:u`, `time:a`, `time:s`,
 /// `time:r`, `time:su`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum TimeServiceKind {
     /// `time:u` — User (read-only).
     User,
@@ -605,7 +630,7 @@ impl TimeServiceKind {
 }
 
 /// Horizon OS `time::IStaticService` handler for `time:u`, `time:a`, and `time:s`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct TimeStaticService {
     kind: TimeServiceKind,
     clock: SessionClock,
@@ -879,6 +904,8 @@ impl TimeStaticService {
 }
 
 impl ServiceHandler for TimeStaticService {
+    crate::ipc::saved_service!(TimeStaticService);
+
     fn service_name(&self) -> &'static str {
         self.kind.service_name()
     }
@@ -985,7 +1012,7 @@ impl ServiceHandler for TimeStaticService {
 }
 
 /// Horizon OS `time::ISystemClock` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SystemClock {
     kind: TimeServiceKind,
     clock: SessionClock,
@@ -1027,6 +1054,8 @@ impl SystemClock {
 }
 
 impl ServiceHandler for SystemClock {
+    crate::ipc::saved_service!(SystemClock);
+
     fn service_name(&self) -> &'static str {
         self.kind.service_name()
     }
@@ -1134,7 +1163,7 @@ impl ServiceHandler for SystemClock {
 }
 
 /// Horizon OS `time::ISteadyClock` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SteadyClock {
     kind: TimeServiceKind,
     clock: SessionClock,
@@ -1149,6 +1178,8 @@ impl SteadyClock {
 }
 
 impl ServiceHandler for SteadyClock {
+    crate::ipc::saved_service!(SteadyClock);
+
     fn service_name(&self) -> &'static str {
         self.kind.service_name()
     }
@@ -1204,7 +1235,7 @@ impl ServiceHandler for SteadyClock {
 }
 
 /// Horizon OS `time::ITimeZoneService` sub-interface (pure UTC rule).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct TimeZoneService {
     kind: TimeServiceKind,
     clock: SessionClock,
@@ -1378,6 +1409,8 @@ impl TimeZoneService {
 }
 
 impl ServiceHandler for TimeZoneService {
+    crate::ipc::saved_service!(TimeZoneService);
+
     fn service_name(&self) -> &'static str {
         self.kind.service_name()
     }

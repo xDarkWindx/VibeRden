@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use viberden_hw_spec::PlatformFacts;
 use viberden_memory_model::GuestMemoryAccess;
+use viberden_state::{StateError, StateReader, StateWriter};
 use viberden_types::{
     ByteLen, GuestPAddr, GuestVAddr, Handle, KernelObjectHandle, SlotMap, TitleId, WriterId,
 };
@@ -44,8 +45,11 @@ use crate::svc::KernelState;
 
 pub mod domain;
 pub mod gap_report;
+pub(crate) mod saved;
 pub mod sm;
 pub mod wire;
+
+pub(crate) use saved::saved_service;
 
 pub use domain::{DomainObjectId, DomainTable, MAX_DOMAIN_OBJECTS_PER_SESSION};
 pub use gap_report::{
@@ -141,7 +145,7 @@ pub struct IpcDomainDomain;
 pub type DomainId = Handle<IpcDomainDomain>;
 
 /// Session dispatch mode bound to a live `KClientSession`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum SessionMode {
     /// Standard (non-domain) session routing directly to a single [`HandlerId`].
     Plain(HandlerId),
@@ -354,6 +358,13 @@ pub trait ServiceHandler: Send {
     /// Invoked **exactly once** when this handler's refcount reaches `0`
     /// (`CloseVirtualHandle`, `Close`/`TipcClose`, `reclaim_session`, or step-3 rollback).
     fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {}
+    /// Runs once on a service that came out of a save state, for what other parts of the session
+    /// have to know about it.
+    fn state_loaded(&mut self) {}
+    /// Writes the name of the type and its state ([`saved::saved_service`]).
+    fn save_state(&self, _w: &mut StateWriter) -> Result<(), StateError> {
+        Err(StateError::Unsupported(self.interface_name().to_owned()))
+    }
     /// Optional downcast hook for services that receive another HLE sub-interface as a CMIF input
     /// object (e.g. `IApplicationFunctions::UnpopToUserChannel` receiving `am::IStorage`).
     fn as_any(&self) -> Option<&dyn Any> {
@@ -362,7 +373,7 @@ pub trait ServiceHandler: Send {
 }
 
 /// Metadata recorded when a guest registers a dynamic service via `sm::RegisterService`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct DynamicServiceInfo {
     /// Whether the service was registered as a light session service.
     pub is_light: bool,
@@ -2096,6 +2107,16 @@ pub trait IpcBridge {
         false
     }
 
+    /// Writes the services into a save state.
+    fn save_state(&self, _w: &mut StateWriter) -> Result<(), StateError> {
+        Err(StateError::Unsupported("these services".to_owned()))
+    }
+
+    /// Replaces the services by those of a save state.
+    fn restore_state(&mut self, _r: &mut StateReader<'_>) -> Result<(), StateError> {
+        Err(StateError::Unsupported("these services".to_owned()))
+    }
+
     /// Takes any pending [`SessionStopRequest`] raised during IPC dispatch.
     fn take_stop_request(&mut self) -> Option<SessionStopRequest> {
         None
@@ -2122,7 +2143,7 @@ impl fmt::Debug for RefCountedHandler {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 struct RefCountedDomain {
     refcount: u32,
     table: DomainTable,
@@ -2139,6 +2160,8 @@ pub struct IpcRouter {
     call_stats: ServiceCallStats,
     wire_counters: WireCounters,
     sd_fs: Box<dyn VirtualSdFs>,
+    /// What the services share, for the save state.
+    services: Option<ServiceSet>,
     hid_shared_memory_paddr: Option<GuestPAddr>,
     time_shared_memory_paddr: Option<GuestPAddr>,
     vi_state: Option<Arc<Mutex<ViState>>>,
@@ -2194,6 +2217,7 @@ impl IpcRouter {
             call_stats: ServiceCallStats::default(),
             wire_counters: WireCounters::default(),
             sd_fs,
+            services: None,
             hid_shared_memory_paddr: None,
             time_shared_memory_paddr: None,
             vi_state: None,
@@ -2219,6 +2243,7 @@ impl IpcRouter {
     /// Attaches shared `vi` and `nvdrv` state handles from `set` so [`IpcBridge::gpu_counters`]
     /// snapshots live headless GPU/display counters into [`crate::runner::RunReport`].
     pub fn attach_service_set(&mut self, set: &ServiceSet) {
+        self.services = Some(set.clone());
         self.vi_state = Some(set.vi_state());
         let applet = set.applet_state();
         let unsignaled = applet
@@ -4795,6 +4820,14 @@ impl IpcBridge for IpcRouter {
         self.last_polled_syncpoint_gen = new_gen;
         self.refresh_async_syncpoint_waiters(now_tick, kernel, hle_mem);
         true
+    }
+
+    fn save_state(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        Self::save_state(self, w)
+    }
+
+    fn restore_state(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        Self::restore_state(self, r)
     }
 
     fn take_stop_request(&mut self) -> Option<SessionStopRequest> {

@@ -17,7 +17,7 @@ use crate::result::ResultCode;
 pub const TRANSFER_TASK_ERROR_INFO_SIZE: usize = 0x30;
 
 /// Shared per-session offline OLSC state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct OlscState {
     /// Whether `olsc:u` has been initialized.
     pub initialized: bool,
@@ -135,7 +135,7 @@ pub const OLSC_DAEMON_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Horizon OS `olsc:u` (`IOlscServiceForApplication`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct OlscServiceForApplication {
     state: Arc<Mutex<OlscState>>,
 }
@@ -163,6 +163,8 @@ impl OlscServiceForApplication {
 }
 
 impl ServiceHandler for OlscServiceForApplication {
+    crate::ipc::saved_service!(OlscServiceForApplication);
+
     fn service_name(&self) -> &'static str {
         "olsc:u"
     }
@@ -213,7 +215,7 @@ impl ServiceHandler for OlscServiceForApplication {
 }
 
 /// Horizon OS `olsc:s` (`IOlscServiceForSystemService`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct OlscServiceForSystemService {
     state: Arc<Mutex<OlscState>>,
 }
@@ -241,6 +243,8 @@ impl OlscServiceForSystemService {
 }
 
 impl ServiceHandler for OlscServiceForSystemService {
+    crate::ipc::saved_service!(OlscServiceForSystemService);
+
     fn service_name(&self) -> &'static str {
         "olsc:s"
     }
@@ -304,7 +308,7 @@ impl ServiceHandler for OlscServiceForSystemService {
 }
 
 /// Horizon OS `ITransferTaskListController`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct OlscTransferTaskListController;
 
 impl OlscTransferTaskListController {
@@ -316,6 +320,8 @@ impl OlscTransferTaskListController {
 }
 
 impl ServiceHandler for OlscTransferTaskListController {
+    crate::ipc::saved_service!(OlscTransferTaskListController);
+
     fn service_name(&self) -> &'static str {
         "olsc:s"
     }
@@ -339,7 +345,7 @@ impl ServiceHandler for OlscTransferTaskListController {
 }
 
 /// Horizon OS `IRemoteStorageController`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct OlscRemoteStorageController;
 
 impl OlscRemoteStorageController {
@@ -351,6 +357,8 @@ impl OlscRemoteStorageController {
 }
 
 impl ServiceHandler for OlscRemoteStorageController {
+    crate::ipc::saved_service!(OlscRemoteStorageController);
+
     fn service_name(&self) -> &'static str {
         "olsc:s"
     }
@@ -376,7 +384,7 @@ impl ServiceHandler for OlscRemoteStorageController {
 }
 
 /// Horizon OS `IDaemonController`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct OlscDaemonController;
 
 impl OlscDaemonController {
@@ -388,6 +396,8 @@ impl OlscDaemonController {
 }
 
 impl ServiceHandler for OlscDaemonController {
+    crate::ipc::saved_service!(OlscDaemonController);
+
     fn service_name(&self) -> &'static str {
         "olsc:s"
     }

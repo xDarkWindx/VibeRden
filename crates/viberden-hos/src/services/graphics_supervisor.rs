@@ -355,7 +355,7 @@ fn decode_gpu_sparse_map_request(bytes: &[u8]) -> Option<NativeSparseRemapEntry>
     Some(entry)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct NativeImageEntry {
     id: u32,
     memory_id: u32,
@@ -365,14 +365,14 @@ struct NativeImageEntry {
     video_pool_id: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, viberden_state::SaveState)]
 struct NativeImageBacking {
     memory_id: u32,
     parent_id: u32,
     offset: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, viberden_state::SaveState)]
 struct NativeGpuImageMapping {
     as_id: u32,
     image_id: u32,
@@ -381,7 +381,7 @@ struct NativeGpuImageMapping {
     references: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 struct NativeImageRegistry {
     images: Vec<NativeImageEntry>,
     backings: Vec<NativeImageBacking>,
@@ -421,13 +421,13 @@ fn build_native_gpu_image_descriptor(
     Ok((0, map_size, descriptor))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, viberden_state::SaveState)]
 struct GpuDeviceEntry {
     _name: u64,
     _debug_label: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 struct GpuDeviceRegistry {
     nvdrv_state: Arc<Mutex<NvDrvState>>,
     events: [Option<KernelObjectHandle>; MAX_GPU_NOTIFICATION_EVENTS],
@@ -1214,7 +1214,7 @@ const VIDEO_CODEC_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 enum BootstrapPhase {
     Created,
     Initialized,
@@ -1228,6 +1228,7 @@ enum BootstrapPhase {
     clippy::struct_excessive_bools,
     reason = "tracks independent Switch 2 graphics supervisor subsystem readiness gates"
 )]
+#[derive(viberden_state::SaveState)]
 pub struct GraphicsSupervisor {
     aruid: u64,
     applet_state: Arc<Mutex<AppletState>>,
@@ -2311,6 +2312,8 @@ impl GraphicsSupervisor {
 }
 
 impl ServiceHandler for GraphicsSupervisor {
+    crate::ipc::saved_service!(GraphicsSupervisor);
+
     fn service_name(&self) -> &'static str {
         "appletOE"
     }
@@ -2691,7 +2694,7 @@ pub(crate) fn ready_native_waits(nv: &mut NvDrvState) -> Vec<KernelObjectHandle>
     ready
 }
 /// Switch 2 TIPC `am::ISyncpointSupervisor` backed by `NvDrvState::syncpoints`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SyncpointSupervisor {
     nvdrv_state: Arc<Mutex<NvDrvState>>,
     event_count: u32,
@@ -2715,6 +2718,8 @@ impl SyncpointSupervisor {
     }
 }
 impl ServiceHandler for SyncpointSupervisor {
+    crate::ipc::saved_service!(SyncpointSupervisor);
+
     fn service_name(&self) -> &'static str {
         "appletOE"
     }
@@ -2931,7 +2936,7 @@ impl ServiceHandler for SyncpointSupervisor {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, viberden_state::SaveState)]
 struct QueuedVi2Slot {
     fence: Option<(u32, u32)>,
     /// Earliest guest tick at which this buffer leaves the display (after its `swap_interval`
@@ -2942,7 +2947,7 @@ struct QueuedVi2Slot {
     frame_number: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct Vi2ClientState {
     token: u64,
     slots_mask: u32,
@@ -3000,7 +3005,7 @@ impl Vi2ClientState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 struct Vi2SharedState {
     client_states: Vec<Vi2ClientState>,
     notifications: [u32; 32],
@@ -3205,14 +3210,14 @@ impl ViPeriodicHook for Vi2PeriodicReleaseHook {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, viberden_state::SaveState)]
 struct Vi2DisplayMonitor {
     display: u64,
     kind: u32,
 }
 
 /// Switch 2 TIPC `am::IVi2Session` bridging Switch 2 native display/present/VSync into [`ViState`].
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct Vi2Session {
     aruid: u64,
     applet_state: Arc<Mutex<AppletState>>,
@@ -3261,13 +3266,7 @@ impl Vi2Session {
             present_completed_frame,
             slot_diag,
         )));
-        if let Ok(mut vi) = vi_state.lock() {
-            vi.register_periodic_hook(Arc::new(Vi2PeriodicReleaseHook {
-                shared: Arc::downgrade(&shared),
-                nvdrv_state: Arc::clone(&nvdrv_state),
-            }));
-        }
-        Self {
+        let session = Self {
             aruid,
             applet_state,
             vi_state,
@@ -3286,6 +3285,18 @@ impl Vi2Session {
             request_group_limit: 0,
             default_endpoint: None,
             recorded_ticks: [None; 15],
+        };
+        session.release_with_the_display();
+        session
+    }
+
+    /// Lets the display give the buffers of this session back as it leaves them.
+    fn release_with_the_display(&self) {
+        if let Ok(mut vi) = self.vi_state.lock() {
+            vi.register_periodic_hook(Arc::new(Vi2PeriodicReleaseHook {
+                shared: Arc::downgrade(&self.shared),
+                nvdrv_state: Arc::clone(&self.nvdrv_state),
+            }));
         }
     }
 
@@ -3713,6 +3724,12 @@ impl Vi2Session {
 }
 
 impl ServiceHandler for Vi2Session {
+    crate::ipc::saved_service!(Vi2Session);
+
+    fn state_loaded(&mut self) {
+        self.release_with_the_display();
+    }
+
     fn service_name(&self) -> &'static str {
         "appletOE"
     }
@@ -4432,7 +4449,7 @@ impl ServiceHandler for Vi2Session {
 }
 
 /// Switch 2 TIPC `am::IGpuSession` (`IGraphicsSupervisor::OpenGpuSession`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct GpuSession {
     registry: Arc<Mutex<GpuDeviceRegistry>>,
     worker_requested: bool,
@@ -4448,6 +4465,8 @@ impl GpuSession {
 }
 
 impl ServiceHandler for GpuSession {
+    crate::ipc::saved_service!(GpuSession);
+
     fn service_name(&self) -> &'static str {
         "appletOE"
     }
@@ -4696,7 +4715,7 @@ impl ServiceHandler for GpuSession {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, viberden_state::SaveState)]
 struct GpuWorkerMapping {
     as_id: u32,
     address: u64,
@@ -4704,7 +4723,7 @@ struct GpuWorkerMapping {
 }
 
 /// Switch 2 TIPC `am::IGpuWorker` (`IGpuSession::AcquireWorker`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct GpuWorker {
     registry: Arc<Mutex<GpuDeviceRegistry>>,
     memory: Vec<u32>,
@@ -5166,6 +5185,8 @@ impl GpuWorker {
 }
 
 impl ServiceHandler for GpuWorker {
+    crate::ipc::saved_service!(GpuWorker);
+
     fn service_name(&self) -> &'static str {
         "appletOE"
     }
@@ -5222,7 +5243,7 @@ impl ServiceHandler for GpuWorker {
 }
 
 /// Switch 2 TIPC `am::IEventSupervisor` (`IGraphicsSupervisor` command `1202`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct EventSupervisor {
     events: Vec<KernelObjectHandle>,
     metadata_pools: BTreeMap<u32, (u64, u64)>,
@@ -5238,6 +5259,8 @@ impl EventSupervisor {
 }
 
 impl ServiceHandler for EventSupervisor {
+    crate::ipc::saved_service!(EventSupervisor);
+
     fn service_name(&self) -> &'static str {
         "appletOE"
     }
@@ -5321,10 +5344,12 @@ impl ServiceHandler for EventSupervisor {
     }
 }
 
-#[derive(Debug)]
-struct NativeSession1121;
+#[derive(Debug, viberden_state::SaveState)]
+pub(crate) struct NativeSession1121;
 
 impl ServiceHandler for NativeSession1121 {
+    crate::ipc::saved_service!(NativeSession1121);
+
     fn service_name(&self) -> &'static str {
         "appletOE"
     }
@@ -5372,8 +5397,8 @@ impl ServiceHandler for NativeSession1121 {
     }
 }
 
-#[derive(Debug)]
-struct CameraContext;
+#[derive(Debug, viberden_state::SaveState)]
+pub(crate) struct CameraContext;
 
 impl CameraContext {
     const fn new() -> Self {
@@ -5382,6 +5407,8 @@ impl CameraContext {
 }
 
 impl ServiceHandler for CameraContext {
+    crate::ipc::saved_service!(CameraContext);
+
     fn service_name(&self) -> &'static str {
         "appletOE"
     }
@@ -5426,13 +5453,15 @@ impl ServiceHandler for CameraContext {
 ///
 /// Its only command creates the codec session that carries the stream commands, as on HOS
 /// (Vibeden `INativeVideoContext::CreateDecoder`, TIPC header `0x11`/`0`).
-#[derive(Debug)]
-struct VideoContext {
+#[derive(Debug, viberden_state::SaveState)]
+pub(crate) struct VideoContext {
     images: Arc<Mutex<NativeImageRegistry>>,
     nv: Arc<Mutex<NvDrvState>>,
     encoder: bool,
 }
 impl ServiceHandler for VideoContext {
+    crate::ipc::saved_service!(VideoContext);
+
     fn service_name(&self) -> &'static str {
         "appletOE"
     }
@@ -5473,8 +5502,7 @@ mod video;
 mod video_ahead;
 pub(crate) use syncpoint_cache::SyncpointCacheBinding;
 use viberden_video_core::layout::ImageLayout;
-use video::VideoCodec;
-pub(crate) use video::{PendingVideo, VideoWait};
+pub(crate) use video::{PendingVideo, VideoCodec, VideoWait};
 pub use video_ahead::VideoFrameSink;
 #[cfg(test)]
 mod tests {

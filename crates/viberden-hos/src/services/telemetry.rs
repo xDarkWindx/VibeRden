@@ -16,7 +16,7 @@ use crate::ipc::{
 use crate::result::ResultCode;
 
 /// Per-session deterministic telemetry counters shared across `ectx:*`, `erpt:*`, and `prepo:*`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, viberden_state::SaveState)]
 pub struct TelemetryState {
     /// Number of `nn::err::context::IContextRegistrar` sub-interfaces created via `ectx:aw`.
     pub context_registrars_created: u64,
@@ -231,7 +231,7 @@ pub const PREPO_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Horizon OS `nn::err::context::IContextRegistrar` sub-interface returned by `ectx:aw`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ContextRegistrar {
     state: Arc<Mutex<TelemetryState>>,
 }
@@ -245,6 +245,8 @@ impl ContextRegistrar {
 }
 
 impl ServiceHandler for ContextRegistrar {
+    crate::ipc::saved_service!(ContextRegistrar);
+
     fn service_name(&self) -> &'static str {
         "ectx:aw"
     }
@@ -275,7 +277,7 @@ impl ServiceHandler for ContextRegistrar {
 }
 
 /// Horizon OS `ectx:aw` service (`CreateContextRegistrar`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct EctxApplicationWriterService {
     state: Arc<Mutex<TelemetryState>>,
 }
@@ -289,6 +291,8 @@ impl EctxApplicationWriterService {
 }
 
 impl ServiceHandler for EctxApplicationWriterService {
+    crate::ipc::saved_service!(EctxApplicationWriterService);
+
     fn service_name(&self) -> &'static str {
         "ectx:aw"
     }
@@ -326,7 +330,7 @@ impl ServiceHandler for EctxApplicationWriterService {
 }
 
 /// Horizon OS `ectx:w` service (fail-closed on unimplemented commands).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct EctxWriterService;
 
 impl EctxWriterService {
@@ -338,6 +342,8 @@ impl EctxWriterService {
 }
 
 impl ServiceHandler for EctxWriterService {
+    crate::ipc::saved_service!(EctxWriterService);
+
     fn service_name(&self) -> &'static str {
         "ectx:w"
     }
@@ -357,7 +363,7 @@ impl ServiceHandler for EctxWriterService {
 }
 
 /// Horizon OS `ectx:r` service (fail-closed on unimplemented commands).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct EctxReaderService;
 
 impl EctxReaderService {
@@ -369,6 +375,8 @@ impl EctxReaderService {
 }
 
 impl ServiceHandler for EctxReaderService {
+    crate::ipc::saved_service!(EctxReaderService);
+
     fn service_name(&self) -> &'static str {
         "ectx:r"
     }
@@ -388,7 +396,7 @@ impl ServiceHandler for EctxReaderService {
 }
 
 /// Horizon OS `erpt:c` error-report context service.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ErrorReportContextService {
     state: Arc<Mutex<TelemetryState>>,
 }
@@ -402,6 +410,8 @@ impl ErrorReportContextService {
 }
 
 impl ServiceHandler for ErrorReportContextService {
+    crate::ipc::saved_service!(ErrorReportContextService);
+
     fn service_name(&self) -> &'static str {
         "erpt:c"
     }
@@ -437,7 +447,7 @@ impl ServiceHandler for ErrorReportContextService {
 }
 
 /// Horizon OS `erpt:r` error-report session service (fail-closed on unimplemented commands).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct ErrorReportSessionService;
 
 impl ErrorReportSessionService {
@@ -449,6 +459,8 @@ impl ErrorReportSessionService {
 }
 
 impl ServiceHandler for ErrorReportSessionService {
+    crate::ipc::saved_service!(ErrorReportSessionService);
+
     fn service_name(&self) -> &'static str {
         "erpt:r"
     }
@@ -468,7 +480,7 @@ impl ServiceHandler for ErrorReportSessionService {
 }
 
 /// Horizon OS `prepo:a` / `prepo:a2` / `prepo:u` / `prepo:m` / `prepo:s` play-report service.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct PlayReportService {
     service: &'static str,
     state: Arc<Mutex<TelemetryState>>,
@@ -483,6 +495,8 @@ impl PlayReportService {
 }
 
 impl ServiceHandler for PlayReportService {
+    crate::ipc::saved_service!(PlayReportService);
+
     fn service_name(&self) -> &'static str {
         self.service
     }

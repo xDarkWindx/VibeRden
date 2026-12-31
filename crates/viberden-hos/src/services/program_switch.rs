@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex};
 
 /// Where an application starts, and what the program before left there.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, viberden_state::SaveState)]
 pub struct ProgramStart {
     /// Number of the program inside its application.
     pub index: u8,
@@ -18,7 +18,7 @@ pub struct ProgramStart {
 }
 
 /// The program a session runs and the one that is to follow it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, viberden_state::SaveState)]
 pub struct ProgramSwitch {
     /// The one that runs.
     pub start: ProgramStart,

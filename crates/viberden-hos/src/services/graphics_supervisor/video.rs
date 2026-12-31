@@ -43,7 +43,7 @@ fn fence_bytes(f: Fence) -> Vec<u8> {
     raw
 }
 #[derive(Debug)]
-pub(super) struct VideoCodec {
+pub(crate) struct VideoCodec {
     images: Arc<Mutex<NativeImageRegistry>>,
     nv: Arc<Mutex<NvDrvState>>,
     encoder: bool,
@@ -53,6 +53,20 @@ pub(super) struct VideoCodec {
     memory: Option<(KernelObjectHandle, u64)>,
     event: Option<KernelObjectHandle>,
     targets: BTreeMap<u32, (u32, u64, u64)>,
+}
+/// The pictures that a decoder still refers to live in the host's decoder, and nothing can read them
+/// back. A game opens its decoder for a film and closes it after.
+impl viberden_state::SaveState for VideoCodec {
+    fn save(&self, _w: &mut viberden_state::StateWriter) -> Result<(), viberden_state::StateError> {
+        Err(viberden_state::StateError::Unsupported(
+            "a video that is playing".to_owned(),
+        ))
+    }
+    fn load(_r: &mut viberden_state::StateReader<'_>) -> Result<Self, viberden_state::StateError> {
+        Err(viberden_state::StateError::Unsupported(
+            "a video that is playing".to_owned(),
+        ))
+    }
 }
 impl VideoCodec {
     pub(super) fn new(c: &VideoContext) -> Self {
@@ -311,6 +325,8 @@ impl VideoCodec {
     }
 }
 impl ServiceHandler for VideoCodec {
+    crate::ipc::saved_service!(VideoCodec);
+
     fn service_name(&self) -> &'static str {
         "appletOE"
     }

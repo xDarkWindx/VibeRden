@@ -52,7 +52,7 @@ impl ErrorModule {
 
 /// 32-bit Horizon OS result code: `module` in bits `[0..9)`, `description` in bits `[9..22)`.
 #[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct ResultCode(u32);
 
 impl ResultCode {

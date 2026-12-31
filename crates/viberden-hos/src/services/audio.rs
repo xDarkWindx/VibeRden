@@ -663,7 +663,7 @@ pub trait AudioPcmSink: Send + Sync + fmt::Debug {
 /// Hard per-buffer guest PCM read cap (`2 MiB`, > 10 s of 48 kHz stereo PCM16).
 const MAX_AUDIO_OUT_PCM_BYTES: u64 = 2 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, viberden_state::SaveState)]
 struct AudioTimer {
     event: KernelObjectHandle,
     due_tick: u64,
@@ -675,7 +675,7 @@ struct AudioTimer {
 ///
 /// Without a real output device the guest clock is what consumes PCM: releasing buffers as soon
 /// as they are queued lets a mixing thread loop without ever blocking and starve its core.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 struct AudioTimeline {
     timers: Vec<AudioTimer>,
 }
@@ -705,7 +705,8 @@ fn samples_to_ticks(samples: u64, sample_rate: u32, cntfrq_hz: u32) -> u64 {
 }
 
 /// Shared per-session state for `audout:u`, `audren:u`, and `audctl`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
+#[state(in_place)]
 pub struct AudioState {
     audout_open_sessions: usize,
     audin_open_sessions: usize,
@@ -720,6 +721,7 @@ pub struct AudioState {
     ctl_headphone_output_level_mode: u32,
     ctl_speaker_auto_mute_enabled: bool,
     ctl_active_target: u32,
+    #[state(skip, reason = "the sound device of the program")]
     pcm_sink: Option<Arc<dyn AudioPcmSink>>,
     next_stream_id: u32,
     timeline: Option<AudioTimeline>,
@@ -877,7 +879,7 @@ impl AudioState {
 }
 
 /// Decoded `AudioRendererParameterInternal` (52 bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct AudioRendererParams {
     /// Sample rate in Hz (e.g. `48000`).
     pub sample_rate: u32,
@@ -1194,7 +1196,7 @@ fn attach_out_buffer(resp: &mut IpcResponse, slot: OutBufferSlot, payload: Vec<u
 }
 
 /// Horizon OS `audout:u` (`audout:u::IAudioOutManager`) service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AudioOutManager {
     state: Arc<Mutex<AudioState>>,
 }
@@ -1314,6 +1316,8 @@ impl AudioOutManager {
 }
 
 impl ServiceHandler for AudioOutManager {
+    crate::ipc::saved_service!(AudioOutManager);
+
     fn service_name(&self) -> &'static str {
         "audout:u"
     }
@@ -1340,7 +1344,7 @@ impl ServiceHandler for AudioOutManager {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, viberden_state::SaveState)]
 struct QueuedAudioOutBuffer {
     client_ptr: u64,
     data_addr: u64,
@@ -1352,7 +1356,7 @@ struct QueuedAudioOutBuffer {
 }
 
 /// Horizon OS `audout:u::IAudioOut` sub-interface handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AudioOut {
     state: Arc<Mutex<AudioState>>,
     stream_id: u32,
@@ -1704,6 +1708,8 @@ impl AudioOut {
 }
 
 impl ServiceHandler for AudioOut {
+    crate::ipc::saved_service!(AudioOut);
+
     fn service_name(&self) -> &'static str {
         "audout:u"
     }
@@ -1806,7 +1812,7 @@ impl ServiceHandler for AudioOut {
 }
 
 /// Horizon OS `audren:u` (`audren:u::IAudioRendererManager`) service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AudioRendererManager {
     state: Arc<Mutex<AudioState>>,
 }
@@ -1870,6 +1876,8 @@ impl AudioRendererManager {
 }
 
 impl ServiceHandler for AudioRendererManager {
+    crate::ipc::saved_service!(AudioRendererManager);
+
     fn service_name(&self) -> &'static str {
         "audren:u"
     }
@@ -1934,7 +1942,7 @@ impl ServiceHandler for AudioRendererManager {
 }
 
 /// Horizon OS `audren:u::IAudioRenderer` sub-interface handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AudioRenderer {
     state: Arc<Mutex<AudioState>>,
     params: AudioRendererParams,
@@ -2275,6 +2283,8 @@ impl AudioRenderer {
 }
 
 impl ServiceHandler for AudioRenderer {
+    crate::ipc::saved_service!(AudioRenderer);
+
     fn service_name(&self) -> &'static str {
         "audren:u"
     }
@@ -2390,7 +2400,7 @@ impl ServiceHandler for AudioRenderer {
 }
 
 /// Horizon OS `audren:u::IAudioDevice` sub-interface handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AudioDevice {
     state: Arc<Mutex<AudioState>>,
     revision: u32,
@@ -2527,6 +2537,8 @@ impl AudioDevice {
 }
 
 impl ServiceHandler for AudioDevice {
+    crate::ipc::saved_service!(AudioDevice);
+
     fn service_name(&self) -> &'static str {
         "audren:u"
     }
@@ -2626,7 +2638,7 @@ impl ServiceHandler for AudioDevice {
 }
 
 /// Horizon OS `audctl` (`audctl::IAudioController`) service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AudioControllerService {
     state: Arc<Mutex<AudioState>>,
     notification_event: Option<KernelObjectHandle>,
@@ -2788,6 +2800,8 @@ impl AudioControllerService {
 }
 
 impl ServiceHandler for AudioControllerService {
+    crate::ipc::saved_service!(AudioControllerService);
+
     fn service_name(&self) -> &'static str {
         "audctl"
     }
@@ -2861,7 +2875,7 @@ impl ServiceHandler for AudioControllerService {
 }
 
 /// Horizon OS `audin:u` (`audin:u::IAudioInManager`) service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AudioInManager {
     state: Arc<Mutex<AudioState>>,
 }
@@ -2977,6 +2991,8 @@ impl AudioInManager {
 }
 
 impl ServiceHandler for AudioInManager {
+    crate::ipc::saved_service!(AudioInManager);
+
     fn service_name(&self) -> &'static str {
         "audin:u"
     }
@@ -3005,7 +3021,7 @@ impl ServiceHandler for AudioInManager {
 }
 
 /// Horizon OS `audin:u::IAudioIn` sub-interface handler (silent capture).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct AudioIn {
     state: Arc<Mutex<AudioState>>,
     _sample_rate: u32,
@@ -3112,6 +3128,8 @@ impl AudioIn {
 }
 
 impl ServiceHandler for AudioIn {
+    crate::ipc::saved_service!(AudioIn);
+
     fn service_name(&self) -> &'static str {
         "audin:u"
     }
@@ -3351,7 +3369,7 @@ pub const NX2_AUDSMX_STREAM_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
 struct Nx2SysmixStream {
     buffer: u64,
     size: u64,
@@ -3506,7 +3524,7 @@ fn nx2_out_buffer_cap(req: &IpcRequest<'_>) -> usize {
 }
 
 /// Horizon OS Switch 2 `auddmg:u` (`auddmg:u::INx2AudioDeviceManagerService`) root service.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct Nx2AudioDeviceManagerService {
     state: Arc<Mutex<AudioState>>,
 }
@@ -3520,6 +3538,8 @@ impl Nx2AudioDeviceManagerService {
 }
 
 impl ServiceHandler for Nx2AudioDeviceManagerService {
+    crate::ipc::saved_service!(Nx2AudioDeviceManagerService);
+
     fn service_name(&self) -> &'static str {
         "auddmg:u"
     }
@@ -3552,7 +3572,7 @@ impl ServiceHandler for Nx2AudioDeviceManagerService {
 }
 
 /// Horizon OS Switch 2 `auddmg:u::INx2AudioVirtualDeviceManager` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct Nx2AudioVirtualDeviceManager {
     state: Arc<Mutex<AudioState>>,
     state_event: Option<KernelObjectHandle>,
@@ -3568,6 +3588,8 @@ impl Nx2AudioVirtualDeviceManager {
 }
 
 impl ServiceHandler for Nx2AudioVirtualDeviceManager {
+    crate::ipc::saved_service!(Nx2AudioVirtualDeviceManager);
+
     fn service_name(&self) -> &'static str {
         "auddmg:u"
     }
@@ -3637,7 +3659,7 @@ impl ServiceHandler for Nx2AudioVirtualDeviceManager {
 }
 
 /// Horizon OS Switch 2 `audsmx:u` (`audsmx:u::INx2AudioSoundMixerService`) root service.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct Nx2AudioSoundMixerService {
     state: Arc<Mutex<AudioState>>,
 }
@@ -3651,6 +3673,8 @@ impl Nx2AudioSoundMixerService {
 }
 
 impl ServiceHandler for Nx2AudioSoundMixerService {
+    crate::ipc::saved_service!(Nx2AudioSoundMixerService);
+
     fn service_name(&self) -> &'static str {
         "audsmx:u"
     }
@@ -3703,7 +3727,7 @@ pub const NX2_AUD_U_COMMANDS: &[ServiceCmdMeta] = &[
 
 /// Switch 2 unified native audio manager (`aud:u`) returning `IAudioInManager`,
 /// `IAudioOutManager`, and `IAudioRendererManager` over the shared [`AudioState`].
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct NativeAudioManager {
     state: Arc<Mutex<AudioState>>,
 }
@@ -3717,6 +3741,8 @@ impl NativeAudioManager {
 }
 
 impl ServiceHandler for NativeAudioManager {
+    crate::ipc::saved_service!(NativeAudioManager);
+
     fn service_name(&self) -> &'static str {
         "aud:u"
     }
@@ -3751,7 +3777,7 @@ impl ServiceHandler for NativeAudioManager {
 }
 
 /// Horizon OS Switch 2 `audsmx:u::INx2SysmixUserSession` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct Nx2SysmixUserSession {
     state: Arc<Mutex<AudioState>>,
 }
@@ -3763,6 +3789,8 @@ impl Nx2SysmixUserSession {
 }
 
 impl ServiceHandler for Nx2SysmixUserSession {
+    crate::ipc::saved_service!(Nx2SysmixUserSession);
+
     fn service_name(&self) -> &'static str {
         "audsmx:u"
     }
@@ -3855,13 +3883,15 @@ impl ServiceHandler for Nx2SysmixUserSession {
 }
 
 /// Horizon OS Switch 2 `audsmx:u::INx2SysmixStreamSession` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct Nx2SysmixStreamSession {
     state: Arc<Mutex<AudioState>>,
     stream_id: u32,
 }
 
 impl ServiceHandler for Nx2SysmixStreamSession {
+    crate::ipc::saved_service!(Nx2SysmixStreamSession);
+
     fn service_name(&self) -> &'static str {
         "audsmx:u"
     }

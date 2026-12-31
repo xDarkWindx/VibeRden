@@ -92,6 +92,12 @@ pub static WIRE_METHODS: &[WireMethodSpec] = &[
         mutates_guest: false,
     },
     WireMethodSpec {
+        name: "save_state",
+        summary: "Write the running session into the file `path`; answers when it is complete",
+        requires_running: true,
+        mutates_guest: false,
+    },
+    WireMethodSpec {
         name: "reject_shaders",
         summary: "Live-reject or restore listed 64-bit shader hashes",
         requires_running: true,
@@ -164,6 +170,11 @@ pub enum WireCommand {
     DumpShader(ShaderDumpTarget),
     /// Capture the next guest frame with `RenderDoc`.
     CaptureRdc,
+    /// Write the running session into a file.
+    SaveState {
+        /// Where the file goes, on the machine that runs the session.
+        path: String,
+    },
     /// Reject or restore listed 64-bit shader hashes.
     RejectShaders {
         /// Non-empty list of 64-bit shader hashes.
@@ -394,6 +405,12 @@ fn decode_command(
         "resume" => Ok(WireCommand::Resume),
         "reset" => Ok(WireCommand::Reset),
         "capture_rdc" => Ok(WireCommand::CaptureRdc),
+        "save_state" => match find_field(params, "path") {
+            Some(JsonValue::Str(path)) if !path.is_empty() => {
+                Ok(WireCommand::SaveState { path: path.clone() })
+            }
+            _ => Err(invalid("`save_state` requires text `path`")),
+        },
         "quit" => Ok(WireCommand::Quit),
         "schema" => Ok(WireCommand::Schema),
         other => Err(ControlError::UnknownCommand(String::from(other))),
@@ -940,7 +957,7 @@ mod tests {
         assert!(!schema.contains("[,"));
         assert!(!schema.contains("}{"));
         assert_eq!(schema.matches("},{").count(), WIRE_METHODS.len() - 1);
-        assert_eq!(WIRE_METHODS.len(), 16);
+        assert_eq!(WIRE_METHODS.len(), 17);
         for expected in [
             "status",
             "screenshot",
@@ -951,6 +968,7 @@ mod tests {
             "read_mem",
             "dump_shader",
             "capture_rdc",
+            "save_state",
             "reject_shaders",
             "effective_policies",
             "pause",

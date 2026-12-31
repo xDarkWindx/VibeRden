@@ -46,7 +46,7 @@ impl AddressSpaceKind {
 
 /// Horizon OS `Svc::MemoryState` values (`0x00..=0x17`).
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum MemoryState {
     /// Unmapped free region (`0x00`).
     Free = 0x00,
@@ -159,7 +159,7 @@ impl MemoryState {
 
 /// Horizon OS `Svc::MemoryPermission` bitflags.
 #[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct MemoryPermission(u32);
 
 impl MemoryPermission {
@@ -207,7 +207,7 @@ impl MemoryPermission {
 
 /// Horizon OS `Svc::MemoryAttribute` bitflags.
 #[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct MemoryAttribute(u32);
 
 impl MemoryAttribute {
@@ -426,7 +426,7 @@ impl GuestPod for PageInfo {
 }
 
 /// Half-open virtual address interval `[start, start + size)` with overflow-checked containment.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct RegionBounds {
     /// Inclusive starting virtual address.
     pub start: GuestVAddr,

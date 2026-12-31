@@ -122,7 +122,7 @@ impl SharedFontType {
 }
 
 /// Byte span of a single shared font inside the `pl:u` shared memory region.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, viberden_state::SaveState)]
 pub struct FontRegion {
     /// Byte offset inside the `PL_SHARED_MEMORY_SIZE` shared memory object.
     pub offset: u32,
@@ -220,13 +220,15 @@ pub const fn default_shared_font_regions() -> [FontRegion; PL_SHARED_FONT_COUNT]
 }
 
 /// Shared per-session state for `pl:u` (`pl::ISharedFontManager`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, viberden_state::SaveState)]
+#[state(in_place)]
 pub struct PlState {
     regions: [FontRegion; PL_SHARED_FONT_COUNT],
     shared_memory_paddr: Option<GuestPAddr>,
     load_requests: [u64; PL_SHARED_FONT_COUNT],
     unprovisioned_rejects: u64,
     /// Told when a title takes the fonts, if one of them is not the console's.
+    #[state(skip, reason = "for the log of this session")]
     stand_in: Option<Arc<FirmwareGaps>>,
 }
 
@@ -335,7 +337,7 @@ impl PlState {
 }
 
 /// Horizon OS `pl:u` (`pl::ISharedFontManager`) service handler.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct SharedFontManager {
     state: Arc<Mutex<PlState>>,
     shm_handle: Option<KernelObjectHandle>,
@@ -564,6 +566,8 @@ impl SharedFontManager {
 }
 
 impl ServiceHandler for SharedFontManager {
+    crate::ipc::saved_service!(SharedFontManager);
+
     fn service_name(&self) -> &'static str {
         "pl:u"
     }

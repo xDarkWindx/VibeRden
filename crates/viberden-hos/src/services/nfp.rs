@@ -60,7 +60,7 @@ pub const NFP_APPLICATION_AREA_SIZE: u32 = 0xD8;
 
 /// Horizon OS `nn::nfc::State`.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, viberden_state::SaveState)]
 pub enum NfcState {
     /// Service is not initialized.
     #[default]
@@ -71,7 +71,7 @@ pub enum NfcState {
 
 /// Horizon OS `nn::nfc::DeviceState`.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, viberden_state::SaveState)]
 pub enum NfcDeviceState {
     /// Device is initialized and idle.
     #[default]
@@ -91,7 +91,7 @@ pub enum NfcDeviceState {
 }
 
 /// Shared per-session NFP/NFC state.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct NfpState {
     /// Current service initialization state.
     pub service_state: NfcState,
@@ -510,7 +510,7 @@ pub const NFC_AM_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 struct NfpEventSlots {
     activate: Option<KernelObjectHandle>,
     deactivate: Option<KernelObjectHandle>,
@@ -807,7 +807,7 @@ fn handle_common_nfp_nfc(
 macro_rules! define_nfp_manager {
     ($name:ident, $svc:literal, $iface:literal, $cmds:ident, $child:ident) => {
         /// Horizon OS NFP/NFC manager root service.
-        #[derive(Debug)]
+        #[derive(Debug, viberden_state::SaveState)]
         pub struct $name {
             state: Arc<Mutex<NfpState>>,
         }
@@ -835,6 +835,8 @@ macro_rules! define_nfp_manager {
         }
 
         impl ServiceHandler for $name {
+            crate::ipc::saved_service!($name);
+
             fn service_name(&self) -> &'static str {
                 $svc
             }
@@ -875,7 +877,7 @@ macro_rules! define_nfp_manager {
 macro_rules! define_nfp_interface {
     ($name:ident, $svc:literal, $iface:literal) => {
         /// Horizon OS NFP sub-interface (`NFP:IUser` / `NFP:ISystem` / `NFP:IDebug`).
-        #[derive(Debug)]
+        #[derive(Debug, viberden_state::SaveState)]
         pub struct $name {
             state: Arc<Mutex<NfpState>>,
             events: NfpEventSlots,
@@ -893,6 +895,8 @@ macro_rules! define_nfp_interface {
         }
 
         impl ServiceHandler for $name {
+            crate::ipc::saved_service!($name);
+
             fn service_name(&self) -> &'static str {
                 $svc
             }
@@ -999,7 +1003,7 @@ define_nfp_manager!(
 macro_rules! define_nfc_interface {
     ($name:ident, $svc:literal, $iface:literal, $cmds:ident, $allow_set_enabled:expr) => {
         /// Horizon OS NFC sub-interface (`NFC::IUser` / `NFC::ISystem`).
-        #[derive(Debug)]
+        #[derive(Debug, viberden_state::SaveState)]
         pub struct $name {
             state: Arc<Mutex<NfpState>>,
             events: NfpEventSlots,
@@ -1017,6 +1021,8 @@ macro_rules! define_nfc_interface {
         }
 
         impl ServiceHandler for $name {
+            crate::ipc::saved_service!($name);
+
             fn service_name(&self) -> &'static str {
                 $svc
             }
@@ -1080,7 +1086,7 @@ define_nfc_interface!(
 );
 
 /// Horizon OS `NFC::IAm` sub-interface returned by `nfc:am`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct NfcAm {
     state: Arc<Mutex<NfpState>>,
 }
@@ -1094,6 +1100,8 @@ impl NfcAm {
 }
 
 impl ServiceHandler for NfcAm {
+    crate::ipc::saved_service!(NfcAm);
+
     fn service_name(&self) -> &'static str {
         "nfc:am"
     }

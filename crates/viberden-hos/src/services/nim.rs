@@ -140,7 +140,7 @@ pub const NTC_ENSURE_CLOCK_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Horizon OS `nim:eca` root service (`nn::nim::detail::IShopServiceAccessServerInterface`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct NimEcaService;
 
 impl NimEcaService {
@@ -152,6 +152,8 @@ impl NimEcaService {
 }
 
 impl ServiceHandler for NimEcaService {
+    crate::ipc::saved_service!(NimEcaService);
+
     fn service_name(&self) -> &'static str {
         "nim:eca"
     }
@@ -191,7 +193,7 @@ impl ServiceHandler for NimEcaService {
 }
 
 /// Horizon OS `nn::nim::detail::IShopServiceAccessServer`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct ShopServiceAccessServer;
 
 impl ShopServiceAccessServer {
@@ -203,6 +205,8 @@ impl ShopServiceAccessServer {
 }
 
 impl ServiceHandler for ShopServiceAccessServer {
+    crate::ipc::saved_service!(ShopServiceAccessServer);
+
     fn service_name(&self) -> &'static str {
         "nim:eca"
     }
@@ -233,7 +237,7 @@ impl ServiceHandler for ShopServiceAccessServer {
 }
 
 /// Horizon OS `nn::nim::detail::IShopServiceAccessor`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, viberden_state::SaveState)]
 pub struct ShopServiceAccessor;
 
 impl ShopServiceAccessor {
@@ -245,6 +249,8 @@ impl ShopServiceAccessor {
 }
 
 impl ServiceHandler for ShopServiceAccessor {
+    crate::ipc::saved_service!(ShopServiceAccessor);
+
     fn service_name(&self) -> &'static str {
         "nim:eca"
     }
@@ -281,7 +287,7 @@ impl ServiceHandler for ShopServiceAccessor {
 }
 
 /// Horizon OS `nn::nim::detail::IShopServiceAsync` (deterministic offline JSON responder).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct ShopServiceAsync {
     completion_event: Option<KernelObjectHandle>,
     error_code: u32,
@@ -301,6 +307,8 @@ impl ShopServiceAsync {
 }
 
 impl ServiceHandler for ShopServiceAsync {
+    crate::ipc::saved_service!(ShopServiceAsync);
+
     fn service_name(&self) -> &'static str {
         "nim:eca"
     }
@@ -376,7 +384,7 @@ impl ServiceHandler for ShopServiceAsync {
 }
 
 /// Horizon OS `ntc` root service (`nn::ntc::detail::service::IStaticService`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct NtcStaticService {
     clock: SessionClock,
 }
@@ -396,6 +404,8 @@ impl NtcStaticService {
 }
 
 impl ServiceHandler for NtcStaticService {
+    crate::ipc::saved_service!(NtcStaticService);
+
     fn service_name(&self) -> &'static str {
         "ntc"
     }
@@ -436,7 +446,7 @@ impl ServiceHandler for NtcStaticService {
 }
 
 /// Horizon OS `nn::ntc::detail::service::IEnsureNetworkClockAvailabilityService`.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct EnsureNetworkClockAvailabilityService {
     clock: SessionClock,
     finished_event: Option<KernelObjectHandle>,
@@ -454,6 +464,8 @@ impl EnsureNetworkClockAvailabilityService {
 }
 
 impl ServiceHandler for EnsureNetworkClockAvailabilityService {
+    crate::ipc::saved_service!(EnsureNetworkClockAvailabilityService);
+
     fn service_name(&self) -> &'static str {
         "ntc"
     }

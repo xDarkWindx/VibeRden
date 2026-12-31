@@ -310,7 +310,7 @@ fn read_uuid(slice: &[u8], off: usize) -> Option<[u8; 16]> {
 }
 
 /// Deterministic in-memory Mii record (`CharInfo` + `StoreData`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct MiiRecord {
     /// `0x10`-byte Mii `create_id` UUID (bytes `[0..16)` of `CharInfo`).
     pub create_id: [u8; 16],
@@ -345,7 +345,7 @@ impl MiiRecord {
 }
 
 /// Deterministic per-session Mii database state.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct MiiState {
     entries: Vec<MiiRecord>,
     update_counter: u64,
@@ -621,7 +621,7 @@ fn build_random_char_info(
 }
 
 /// Horizon OS `mii:u` / `mii:e` root static service (`nn::mii::detail::IStaticService`).
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct MiiStaticService {
     service_name: &'static str,
     is_system: bool,
@@ -663,6 +663,8 @@ impl MiiStaticService {
 }
 
 impl ServiceHandler for MiiStaticService {
+    crate::ipc::saved_service!(MiiStaticService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -697,7 +699,7 @@ impl ServiceHandler for MiiStaticService {
 }
 
 /// Horizon OS `nn::mii::detail::IDatabaseService` sub-interface.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct MiiDatabaseService {
     service_name: &'static str,
     is_system: bool,
@@ -1033,6 +1035,8 @@ impl MiiDatabaseService {
 }
 
 impl ServiceHandler for MiiDatabaseService {
+    crate::ipc::saved_service!(MiiDatabaseService);
+
     fn service_name(&self) -> &'static str {
         self.service_name
     }
@@ -1109,7 +1113,7 @@ impl ServiceHandler for MiiDatabaseService {
 }
 
 /// Horizon OS `miiimg` (`IImageDatabaseService`) offline empty image database.
-#[derive(Debug)]
+#[derive(Debug, viberden_state::SaveState)]
 pub struct MiiImageDatabaseService {
     state: Arc<Mutex<MiiState>>,
 }
@@ -1137,6 +1141,8 @@ impl MiiImageDatabaseService {
 }
 
 impl ServiceHandler for MiiImageDatabaseService {
+    crate::ipc::saved_service!(MiiImageDatabaseService);
+
     fn service_name(&self) -> &'static str {
         "miiimg"
     }

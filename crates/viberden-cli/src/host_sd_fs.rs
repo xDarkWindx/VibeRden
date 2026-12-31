@@ -22,6 +22,7 @@ use viberden_hos::services::sd_fs::{
     SdFileTimeStampRaw, SdOpenDirMode, SdOpenMode, VirtualSdFs,
 };
 use viberden_hos::services::time::DEFAULT_BASE_POSIX_SECS;
+use viberden_state::{SaveState, StateError, StateReader, StateWriter};
 
 /// Reported virtual SD capacity (`16 GiB`) when querying `total_space` without OS FFI.
 const DEFAULT_HOST_SD_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -278,6 +279,46 @@ fn map_io_error(err: &io::Error) -> ResultCode {
 }
 
 impl VirtualSdFs for HostSdFs {
+    /// The files stay where they are: only which ones are open goes into the state.
+    fn save_state(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        w.put_len(self.open_files.len());
+        for (id, open) in &self.open_files {
+            id.save(w)?;
+            open.path.save(w)?;
+            open.mode.save(w)?;
+        }
+        self.next_file_id.save(w)?;
+        self.dirty_paths.save(w)?;
+        self.current_posix_secs.save(w)?;
+        self.file_timestamps.save(w)
+    }
+
+    fn restore_state(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        self.open_files.clear();
+        for _ in 0..r.get_len(1)? {
+            let id = SdFileId::load(r)?;
+            let (path, mode) = (NormalizedSdPath::load(r)?, SdOpenMode::load(r)?);
+            let open = |target: PathBuf| {
+                OpenOptions::new()
+                    .read(mode.can_read())
+                    .write(mode.can_write())
+                    .open(target)
+                    .map_err(|err| map_io_error(&err))
+            };
+            let file = self.resolve_existing(&path).and_then(open).map_err(|_| {
+                let name = path.as_str();
+                StateError::Changed(format!("the file {name} cannot be opened"))
+            })?;
+            let file = Mutex::new(file);
+            self.open_files
+                .insert(id, HostOpenFile { path, mode, file });
+        }
+        self.next_file_id.restore(r)?;
+        self.dirty_paths.restore(r)?;
+        self.current_posix_secs.restore(r)?;
+        self.file_timestamps.restore(r)
+    }
+
     fn create_file(&mut self, path: &NormalizedSdPath, size: u64) -> Result<(), ResultCode> {
         if path.is_root() {
             return Err(ResultCode::FS_PATH_ALREADY_EXISTS);

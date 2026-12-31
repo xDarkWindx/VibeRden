@@ -1013,7 +1013,9 @@ fn build_draw_snapshot_common(
     })
 }
 
-const fn resolve_ampere_shader_program(va: Option<GpuVAddr>) -> Maxwell3dShaderProgramSnapshot {
+pub(super) const fn resolve_ampere_shader_program(
+    va: Option<GpuVAddr>,
+) -> Maxwell3dShaderProgramSnapshot {
     match va {
         Some(gpu_va) => Maxwell3dShaderProgramSnapshot {
             enabled: true,
@@ -1028,7 +1030,7 @@ const fn resolve_ampere_shader_program(va: Option<GpuVAddr>) -> Maxwell3dShaderP
     }
 }
 
-fn resolve_shader_program(
+pub(super) fn resolve_shader_program(
     program_region: GpuVAddr,
     offset: Option<u32>,
 ) -> Result<Maxwell3dShaderProgramSnapshot, GpuExecError> {

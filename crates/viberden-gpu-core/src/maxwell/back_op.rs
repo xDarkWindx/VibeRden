@@ -16,8 +16,9 @@ use super::list_indirect::{ComputeListPatches, ListDrawWords, ListEntryProbe};
 use super::{
     ConstantsAhead, DmaClearOp, DmaCopyOp, DmaQueryReport, EngineMethodDispatch, GpuExecError,
     I2mUploadOp, Maxwell3dBlendState, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding,
-    Maxwell3dCounter, Maxwell3dDepthState, Maxwell3dDrawState, Maxwell3dPolygonOffsetState,
-    Maxwell3dReport, Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dVertexStream,
+    Maxwell3dCounter, Maxwell3dDepthState, Maxwell3dDrawState, Maxwell3dMeshState,
+    Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState, Maxwell3dReport,
+    Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dVertexAttrib, Maxwell3dVertexStream,
     Maxwell3dZPassCounterOp, MaxwellComputeEngine, NUM_RENDER_TARGETS, NativeRootTables,
     RenderTest, SemaphoreAcquireOp, TuringMmeProgramSnapshot,
 };
@@ -39,6 +40,12 @@ pub struct DrawStateGens {
     pub viewport_scissor_gen: u64,
     /// Depth/stencil state register generation.
     pub depth_stencil_gen: u64,
+    /// Shader program + Ampere mesh register generation.
+    pub shader_programs_gen: u64,
+    /// Vertex attribute + stream format/instance register generation.
+    pub vertex_layout_gen: u64,
+    /// Primitive-restart register generation.
+    pub primitive_restart_gen: u64,
     /// Whether Ampere 3D (`0xC797`) mode was active for this draw.
     pub ampere_mode: bool,
 }
@@ -190,6 +197,23 @@ pub struct BackDrawDelta {
     pub depth_state: Maxwell3dDepthState,
     /// Updated raw stencil state when `depth_stencil_changed` is `true`.
     pub stencil_state: Maxwell3dStencilState,
+    /// When `true`, shader program addresses/offsets and mesh state carry updated state for
+    /// `gens.shader_programs_gen`.
+    pub shaders_changed: bool,
+    /// Updated Maxwell shader offsets when `shaders_changed` is `true` and `!ampere_mode`.
+    pub shader_offsets: [Option<u32>; 6],
+    /// Updated Ampere shader 64-bit addresses when `shaders_changed` is `true` and `ampere_mode`.
+    pub ampere_shader_addresses: [Option<GpuVAddr>; 6],
+    /// Updated Ampere mesh pipeline registers when `shaders_changed` is `true`.
+    pub mesh: Option<Maxwell3dMeshState>,
+    /// When `true`, `vertex_attribs` holds newly decoded attributes for `gens.vertex_layout_gen`.
+    pub vertex_attribs_changed: bool,
+    /// Reused storage for updated vertex attributes when `vertex_attribs_changed` is `true`.
+    pub vertex_attribs: Vec<Maxwell3dVertexAttrib>,
+    /// When `true`, `primitive_restart` holds updated state for `gens.primitive_restart_gen`.
+    pub primitive_restart_changed: bool,
+    /// Updated primitive-restart enable and index sentinel when `primitive_restart_changed` is `true`.
+    pub primitive_restart: Maxwell3dPrimitiveRestartState,
     /// Sparse changed constant-buffer bindings `(stage, slot, binding)` when `const_buffers_gen` changed.
     pub const_buffer_updates: Vec<(u8, u8, Option<Maxwell3dConstBufferBinding>)>,
     /// Sparse changed Ampere root-table banks when `ampere_mode` is active.
@@ -211,6 +235,9 @@ impl BackDrawDelta {
                 cull_bias_gen: 0,
                 viewport_scissor_gen: 0,
                 depth_stencil_gen: 0,
+                shader_programs_gen: 0,
+                vertex_layout_gen: 0,
+                primitive_restart_gen: 0,
                 ampere_mode: false,
             },
             state_epoch: 0,
@@ -248,6 +275,14 @@ impl BackDrawDelta {
             depth_stencil_changed: false,
             depth_state: Maxwell3dDepthState::default(),
             stencil_state: Maxwell3dStencilState::default(),
+            shaders_changed: false,
+            shader_offsets: [None; 6],
+            ampere_shader_addresses: [None; 6],
+            mesh: None,
+            vertex_attribs_changed: false,
+            vertex_attribs: Vec::new(),
+            primitive_restart_changed: false,
+            primitive_restart: Maxwell3dPrimitiveRestartState::default(),
             const_buffer_updates: Vec::new(),
             root_table_updates: Vec::new(),
             ahead: None,
@@ -262,6 +297,10 @@ impl BackDrawDelta {
         self.cull_bias_changed = false;
         self.viewport_scissor_changed = false;
         self.depth_stencil_changed = false;
+        self.shaders_changed = false;
+        self.vertex_attribs_changed = false;
+        self.vertex_attribs.clear();
+        self.primitive_restart_changed = false;
         self.const_buffer_updates.clear();
         self.root_table_updates.clear();
         if let Some(ahead) = &mut self.ahead

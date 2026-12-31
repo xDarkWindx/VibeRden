@@ -166,156 +166,25 @@ pub struct RegUndoEntry {
 
 #[expect(
     clippy::indexing_slicing,
-    reason = "const bitset builder checks word_idx < MAXWELL_3D_DIRTY_WORDS before indexing"
+    reason = "const table builder checks idx < MAXWELL_3D_REG_COUNT before indexing"
 )]
-const fn set_mask_bit(mask: &mut [u64; MAXWELL_3D_DIRTY_WORDS], idx: usize) {
-    let word_idx = idx >> 6;
-    if word_idx < MAXWELL_3D_DIRTY_WORDS {
-        mask[word_idx] |= bit_mask_u64(idx);
+const fn set_kind(table: &mut [u8; MAXWELL_3D_REG_COUNT], idx: usize, kind: u8) {
+    if idx < MAXWELL_3D_REG_COUNT {
+        table[idx] = kind;
     }
 }
 
-const fn set_mask_range(
-    mask: &mut [u64; MAXWELL_3D_DIRTY_WORDS],
+const fn set_kind_range(
+    table: &mut [u8; MAXWELL_3D_REG_COUNT],
     start: usize,
     end_inclusive: usize,
+    kind: u8,
 ) {
     let mut i = start;
     while i <= end_inclusive {
-        set_mask_bit(mask, i);
+        set_kind(table, i, kind);
         i = i.wrapping_add(1);
     }
-}
-
-const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
-    let mut mask = [0_u64; MAXWELL_3D_DIRTY_WORDS];
-    set_mask_bit(&mut mask, 0x0044); // WAIT_FOR_IDLE
-    set_mask_bit(&mut mask, 0x0082); // VIEWPORT_GUARD_ENABLE (unused by draw state capture)
-    set_mask_range(&mut mask, 0x008E, 0x008F); // AMPERE_INDEX_BUFFER_SIZE_{A,B}
-    set_mask_bit(&mut mask, 0x00B2); // SYNC_INFO
-    set_mask_range(&mut mask, 0x00D8, 0x00D9); // DEPTH_BOUNDS_PACK (unused by draw state capture)
-    set_mask_range(&mut mask, 0x0141, 0x0142); // SET_ROOT_TABLE_{SELECTOR,DATA}
-    set_mask_range(&mut mask, 0x0180, 0x01BF); // AMPERE_VERTEX_STREAM_SIZES[0..32]
-    set_mask_range(&mut mask, 0x0280, 0x0285); // VIEWPORT_TRANSFORM[0].{scale,translate} (viewport_scissor_gen; excludes +6 swizzle)
-    set_mask_range(&mut mask, 0x0300, 0x0303); // VIEWPORT[0].{xy,wh,near,far} (viewport_scissor_gen)
-    set_mask_range(&mut mask, 0x035D, 0x035E); // VERTEX_BUFFER_{FIRST,COUNT}
-    set_mask_range(&mut mask, 0x0360, 0x0364); // CLEAR_COLOR[0..4], CLEAR_DEPTH
-    set_mask_bit(&mut mask, 0x0368); // CLEAR_STENCIL
-    set_mask_range(&mut mask, 0x0370, 0x0372); // POLYGON_OFFSET_{POINT,LINE,FILL}_ENABLE (cull_bias_gen)
-    set_mask_bit(&mut mask, 0x0378); // FRAGMENT_BARRIER
-    set_mask_range(&mut mask, 0x0380, 0x0382); // SCISSOR[0].{enable,x,y} (viewport_scissor_gen)
-    set_mask_range(&mut mask, 0x03D5, 0x03D7); // STENCIL_BACK_{REF,MASK,FUNC_MASK} (depth_stencil_gen)
-    set_mask_bit(&mut mask, 0x03DF); // TILED_CACHE_BARRIER
-    set_mask_bit(&mut mask, 0x03E4); // COLOR_MASK_COMMON (tracked via blend_state_gen)
-    set_mask_range(&mut mask, 0x03E7, 0x03E8); // DEPTH_BOUNDS_{MIN,MAX} (depth_stencil_gen)
-    set_mask_bit(&mut mask, 0x043E); // CLEAR_CONTROL
-    set_mask_bit(&mut mask, 0x0446); // VERTEX_ID_BASE (draw state reads 0x050D)
-    set_mask_range(&mut mask, 0x047C, 0x047D); // BIT_MASK_SELECT / TRIGGER_FLAG (unused by draw state)
-    set_mask_range(&mut mask, 0x0485, 0x0486); // VERTEX_ARRAY_INSTANCE_{FIRST,SUBSEQUENT}
-    set_mask_range(&mut mask, 0x0490, 0x0497); // VIEWPORT_GUARD_BOUNDS (unused by draw state)
-    set_mask_bit(&mut mask, 0x04B2); // INVALIDATE_SHADER_CACHES_NO_WFI
-    set_mask_bit(&mut mask, 0x04B3); // DEPTH_TEST_ENABLE (depth_stencil_gen)
-    set_mask_bit(&mut mask, 0x04B9); // BLEND_PER_TARGET_ENABLED (tracked via blend_state_gen)
-    set_mask_bit(&mut mask, 0x04BA); // DEPTH_WRITE_ENABLE (depth_stencil_gen)
-    set_mask_bit(&mut mask, 0x04C3); // DEPTH_TEST_FUNC (depth_stencil_gen)
-    set_mask_range(&mut mask, 0x04C7, 0x04CA); // BLEND_COLOR[0..4] (tracked via blend_state_gen)
-    set_mask_range(&mut mask, 0x04CF, 0x04DF); // BLEND_BASE[0..8] + BLEND_ENABLE[0..8] (blend_state_gen)
-    set_mask_range(&mut mask, 0x04E0, 0x04E7); // STENCIL_ENABLE + STENCIL_FRONT_* (depth_stencil_gen)
-    set_mask_range(&mut mask, 0x050D, 0x050E); // GLOBAL_BASE_{VERTEX,INSTANCE}_INDEX
-    set_mask_bit(&mut mask, 0x0545); // ZPASS_PIXEL_COUNT_ENABLE (tracked via ZPassCounter op)
-    set_mask_range(&mut mask, 0x0554, 0x0556); // RENDER_ENABLE_{ADDRESS_{HIGH,LOW},MODE} (decides whether to draw, not what)
-    set_mask_bit(&mut mask, 0x055B); // SLOPE_SCALE_DEPTH_BIAS (cull_bias_gen)
-    set_mask_range(&mut mask, 0x0565, 0x0569); // STENCIL_TWO_SIDE_ENABLE + STENCIL_BACK_OP_* (depth_stencil_gen)
-    set_mask_bit(&mut mask, 0x056F); // DEPTH_BIAS (cull_bias_gen)
-    set_mask_range(&mut mask, 0x0585, 0x0586); // DRAW_{END,BEGIN}
-    set_mask_range(&mut mask, 0x05F2, 0x05F8); // INDEX_BUFFER_*
-    set_mask_bit(&mut mask, 0x061F); // DEPTH_BIAS_CLAMP (cull_bias_gen)
-    set_mask_range(&mut mask, 0x0646, 0x0648); // GL_CULL_TEST_ENABLED, GL_FRONT_FACE, GL_CULL_FACE (cull_bias_gen)
-    set_mask_bit(&mut mask, 0x0652); // PRIMITIVE_TOPOLOGY_CONTROL
-    set_mask_bit(&mut mask, 0x065C); // TOPOLOGY_OVERRIDE
-    set_mask_bit(&mut mask, 0x066F); // DEPTH_BOUNDS_ENABLE (depth_stencil_gen)
-    set_mask_bit(&mut mask, 0x0674); // CLEAR_SURFACE
-    set_mask_range(&mut mask, 0x0680, 0x0687); // COLOR_MASK[0..8] (tracked via blend_state_gen)
-    set_mask_range(&mut mask, 0x06C0, 0x06C3); // REPORT_SEMAPHORE_*
-    let mut vs_i = 0usize;
-    while vs_i < 32 {
-        let base = 0x0700usize.wrapping_add(vs_i.wrapping_mul(4));
-        set_mask_bit(&mut mask, base.wrapping_add(1)); // VERTEX_STREAMS[i].START_A
-        set_mask_bit(&mut mask, base.wrapping_add(2)); // VERTEX_STREAMS[i].START_B
-        vs_i = vs_i.wrapping_add(1);
-    }
-    set_mask_range(&mut mask, 0x0780, 0x07BF); // BLEND_PER_TARGET[0..8] (tracked via blend_state_gen)
-    set_mask_range(&mut mask, 0x07C0, 0x07FF); // VERTEX_STREAM_LIMITS[0..32]
-    set_mask_bit(&mut mask, 0x08C4); // FALCON_FIRMWARE_CALL4
-    set_mask_range(&mut mask, 0x08E0, 0x08F3); // CONST_BUFFER_{SIZE,ADDR_HI,ADDR_LO,OFFSET,DATA[0..16]}
-    set_mask_bit(&mut mask, 0x0904); // BIND_GROUPS[0].CONSTANT_BUFFER
-    set_mask_bit(&mut mask, 0x090C); // BIND_GROUPS[1].CONSTANT_BUFFER
-    set_mask_bit(&mut mask, 0x0914); // BIND_GROUPS[2].CONSTANT_BUFFER
-    set_mask_bit(&mut mask, 0x091C); // BIND_GROUPS[3].CONSTANT_BUFFER
-    set_mask_bit(&mut mask, 0x0924); // BIND_GROUPS[4].CONSTANT_BUFFER
-    set_mask_range(&mut mask, 0x0D00, 0x0D7F); // SHADOW_SCRATCH[0..128]
-    mask
-}
-
-static DRAW_VOLATILE_MASK: [u64; MAXWELL_3D_DIRTY_WORDS] = build_draw_volatile_mask();
-
-/// Returns `true` for Maxwell/Ampere 3D registers that carry vertex-stream start addresses or
-/// byte sizes/limits (updated per mesh without altering pipeline/preamble state).
-#[expect(clippy::inline_always, reason = "runs on every register write")]
-#[inline(always)]
-const fn is_vertex_stream_range_reg(idx: usize) -> bool {
-    (idx >= 0x0180 && idx <= 0x01BF)
-        || (idx >= 0x07C0 && idx <= 0x07FF)
-        || ((idx & !0x7F) == 0x0700 && ((idx & 3) == 1 || (idx & 3) == 2))
-}
-
-/// Returns `true` for Maxwell/Ampere 3D blend and color write-mask registers tracked via
-/// `blend_state_gen` so per-draw blend changes stay on the `DrawDelta` + preamble-cache hit path.
-#[expect(clippy::inline_always, reason = "runs on every register write")]
-#[inline(always)]
-const fn is_blend_state_reg(idx: usize) -> bool {
-    (idx >= 0x0780 && idx <= 0x07BF)
-        || (idx >= 0x04CF && idx <= 0x04DF)
-        || (idx >= 0x0680 && idx <= 0x0687)
-        || (idx >= 0x04C7 && idx <= 0x04CA)
-        || idx == 0x04B9
-        || idx == 0x03E4
-}
-
-/// Returns `true` for cull, front-face, and polygon-offset depth-bias registers tracked via
-/// `cull_bias_gen`.
-#[expect(clippy::inline_always, reason = "runs on every register write")]
-#[inline(always)]
-const fn is_cull_bias_reg(idx: usize) -> bool {
-    (idx >= 0x0646 && idx <= 0x0648)
-        || (idx >= 0x0370 && idx <= 0x0372)
-        || idx == 0x055B
-        || idx == 0x056F
-        || idx == 0x061F
-}
-
-/// Returns `true` for viewport 0 transform/bounds and scissor 0 registers tracked via
-/// `viewport_scissor_gen`.
-#[expect(clippy::inline_always, reason = "runs on every register write")]
-#[inline(always)]
-const fn is_viewport_scissor_reg(idx: usize) -> bool {
-    (idx >= 0x0280 && idx <= 0x0285)
-        || (idx >= 0x0300 && idx <= 0x0303)
-        || (idx >= 0x0380 && idx <= 0x0382)
-}
-
-/// Returns `true` for depth-test/bounds and stencil registers tracked via `depth_stencil_gen`.
-#[expect(clippy::inline_always, reason = "runs on every register write")]
-#[inline(always)]
-const fn is_depth_stencil_reg(idx: usize) -> bool {
-    idx == 0x04B3
-        || idx == 0x04BA
-        || idx == 0x04C3
-        || idx == 0x066F
-        || (idx >= 0x03E7 && idx <= 0x03E8)
-        || (idx >= 0x04E0 && idx <= 0x04E7)
-        || (idx >= 0x0565 && idx <= 0x0569)
-        || (idx >= 0x03D5 && idx <= 0x03D7)
 }
 
 const REG_MEANING_DRAW_STATE: u8 = 0;
@@ -325,50 +194,147 @@ const REG_MEANING_BLEND_STATE: u8 = 3;
 const REG_MEANING_CULL_BIAS: u8 = 4;
 const REG_MEANING_VIEWPORT_SCISSOR: u8 = 5;
 const REG_MEANING_DEPTH_STENCIL: u8 = 6;
+const REG_MEANING_SHADER_PROGRAMS: u8 = 7;
+const REG_MEANING_VERTEX_LAYOUT: u8 = 8;
+const REG_MEANING_PRIMITIVE_RESTART: u8 = 9;
 
+/// Compile-time exact whitelist classifying every Maxwell/Ampere 3D register actually read by
+/// `Maxwell3dEngine::capture_draw_state_into_mut` into either base draw state or a compact
+/// `BackDrawDelta` group. Unread hardware registers default to `REG_MEANING_VOLATILE_OTHER` so
+/// Ampere/NVN2 writes to unemulated/auxiliary registers never trigger spurious `DrawBase`s or
+/// split `state_epoch`.
 const fn build_reg_meaning_kind() -> [u8; MAXWELL_3D_REG_COUNT] {
-    let volatile = build_draw_volatile_mask();
-    let mut table = [REG_MEANING_DRAW_STATE; MAXWELL_3D_REG_COUNT];
-    let mut idx = 0usize;
-    while idx < MAXWELL_3D_REG_COUNT {
-        let word_idx = idx >> 6;
-        let bit = 1u64 << (idx & 63);
-        let is_volatile = (volatile[word_idx] & bit) != 0;
-        if is_volatile {
-            table[idx] = if is_vertex_stream_range_reg(idx) {
-                REG_MEANING_VERTEX_STREAM_RANGE
-            } else if is_blend_state_reg(idx) {
-                REG_MEANING_BLEND_STATE
-            } else if is_cull_bias_reg(idx) {
-                REG_MEANING_CULL_BIAS
-            } else if is_viewport_scissor_reg(idx) {
-                REG_MEANING_VIEWPORT_SCISSOR
-            } else if is_depth_stencil_reg(idx) {
-                REG_MEANING_DEPTH_STENCIL
-            } else {
-                REG_MEANING_VOLATILE_OTHER
-            };
-        }
-        idx += 1;
+    let mut t = [REG_MEANING_VOLATILE_OTHER; MAXWELL_3D_REG_COUNT];
+
+    // Base draw-state registers (trigger DrawBase when changed and hash into `draw_state_hash`).
+    set_kind(&mut t, 0x0084, REG_MEANING_DRAW_STATE); // MANDATED_EARLY_Z
+    set_kind(&mut t, 0x00DF, REG_MEANING_DRAW_STATE); // RASTERIZE_ENABLE
+    let mut tfb_i = 0usize;
+    while tfb_i < 4 {
+        let buf_base = 0x00E0usize.wrapping_add(tfb_i.wrapping_mul(8));
+        set_kind_range(&mut t, buf_base, buf_base.wrapping_add(4), REG_MEANING_DRAW_STATE);
+        let ctrl_base = 0x01C0usize.wrapping_add(tfb_i.wrapping_mul(4));
+        set_kind_range(&mut t, ctrl_base, ctrl_base.wrapping_add(2), REG_MEANING_DRAW_STATE);
+        tfb_i = tfb_i.wrapping_add(1);
     }
-    table
+    set_kind(&mut t, 0x01D1, REG_MEANING_DRAW_STATE); // TRANSFORM_FEEDBACK_ENABLE
+    let mut rt_i = 0usize;
+    while rt_i < 8 {
+        let rt_base = 0x0200usize.wrapping_add(rt_i.wrapping_mul(0x10));
+        set_kind_range(&mut t, rt_base, rt_base.wrapping_add(7), REG_MEANING_DRAW_STATE);
+        rt_i = rt_i.wrapping_add(1);
+    }
+    set_kind(&mut t, 0x0286, REG_MEANING_DRAW_STATE); // VIEWPORT_TRANSFORM[0].swizzle
+    set_kind(&mut t, 0x035F, REG_MEANING_DRAW_STATE); // DEPTH_MODE
+    set_kind_range(&mut t, 0x036B, 0x036C, REG_MEANING_DRAW_STATE); // POLYGON_MODE_{FRONT,BACK}
+    set_kind(&mut t, 0x0373, REG_MEANING_DRAW_STATE); // PATCH_VERTICES
+    set_kind_range(&mut t, 0x03F8, 0x03FC, REG_MEANING_DRAW_STATE); // ZETA[0..5]
+    set_kind_range(&mut t, 0x03FD, 0x03FE, REG_MEANING_DRAW_STATE); // SURFACE_CLIP_{H,V}
+    set_kind(&mut t, 0x0487, REG_MEANING_DRAW_STATE); // RT_CONTROL
+    set_kind_range(&mut t, 0x048A, 0x048C, REG_MEANING_DRAW_STATE); // ZETA_SIZE[0..3]
+    set_kind(&mut t, 0x048D, REG_MEANING_DRAW_STATE); // SAMPLER_BINDING
+    set_kind_range(&mut t, 0x0490, 0x0497, REG_MEANING_DRAW_STATE); // POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK[0..8]
+    set_kind(&mut t, 0x04BB, REG_MEANING_DRAW_STATE); // ALPHA_TEST_ENABLED
+    set_kind_range(&mut t, 0x04C4, 0x04C5, REG_MEANING_DRAW_STATE); // ALPHA_TEST_{REF,FUNC}
+    set_kind(&mut t, 0x04EB, REG_MEANING_DRAW_STATE); // WINDOW_ORIGIN
+    set_kind(&mut t, 0x0544, REG_MEANING_DRAW_STATE); // USER_CLIP_ENABLE
+    set_kind(&mut t, 0x0546, REG_MEANING_DRAW_STATE); // POINT_SIZE
+    set_kind(&mut t, 0x0548, REG_MEANING_DRAW_STATE); // POINT_SPRITE_ENABLE
+    set_kind(&mut t, 0x054E, REG_MEANING_DRAW_STATE); // ZETA_ENABLE
+    set_kind(&mut t, 0x054F, REG_MEANING_DRAW_STATE); // ANTI_ALIAS_ALPHA_CONTROL
+    set_kind_range(&mut t, 0x0557, 0x0559, REG_MEANING_DRAW_STATE); // TEX_SAMPLER (TSC pool)
+    set_kind_range(&mut t, 0x055D, 0x055F, REG_MEANING_DRAW_STATE); // TEX_HEADER (TIC pool)
+    set_kind(&mut t, 0x056E, REG_MEANING_DRAW_STATE); // FRAMEBUFFER_SRGB
+    set_kind(&mut t, 0x0574, REG_MEANING_DRAW_STATE); // ANTI_ALIAS_SAMPLES_MODE
+    set_kind(&mut t, 0x0581, REG_MEANING_DRAW_STATE); // POINT_SPRITE
+    set_kind_range(&mut t, 0x0582, 0x0583, REG_MEANING_DRAW_STATE); // PROGRAM_REGION_{HI,LO}
+    set_kind(&mut t, 0x0644, REG_MEANING_DRAW_STATE); // POINT_SIZE_ATTRIBUTE
+    set_kind(&mut t, 0x064B, REG_MEANING_DRAW_STATE); // VIEWPORT_SCALE_OFFSET_ENABLED
+    set_kind(&mut t, 0x064F, REG_MEANING_DRAW_STATE); // VIEWPORT_CLIP_CONTROL
+    set_kind(&mut t, 0x0650, REG_MEANING_DRAW_STATE); // USER_CLIP_OP
+    set_kind_range(&mut t, 0x0671, 0x0672, REG_MEANING_DRAW_STATE); // LOGIC_OP_{ENABLE,FUNC}
+    set_kind(&mut t, 0x0982, REG_MEANING_DRAW_STATE); // BINDLESS_TEXTURE_CONST_BUFFER_SLOT
+    set_kind_range(&mut t, 0x0A00, 0x0A7F, REG_MEANING_DRAW_STATE); // STREAM_OUT_LAYOUT[0..4][0..32]
+
+    // Vertex-stream address/size/limit ranges (BackDrawDelta::vertex_streams).
+    set_kind_range(&mut t, 0x0180, 0x01BF, REG_MEANING_VERTEX_STREAM_RANGE); // AMPERE_VERTEX_STREAM_SIZES[0..32]
+    set_kind_range(&mut t, 0x07C0, 0x07FF, REG_MEANING_VERTEX_STREAM_RANGE); // VERTEX_STREAM_LIMITS[0..32]
+    let mut vs_i = 0usize;
+    while vs_i < 32 {
+        let base = 0x0700usize.wrapping_add(vs_i.wrapping_mul(4));
+        set_kind(&mut t, base, REG_MEANING_VERTEX_LAYOUT); // VERTEX_STREAMS[i].FORMAT
+        set_kind(&mut t, base.wrapping_add(1), REG_MEANING_VERTEX_STREAM_RANGE); // START_A
+        set_kind(&mut t, base.wrapping_add(2), REG_MEANING_VERTEX_STREAM_RANGE); // START_B
+        set_kind(&mut t, base.wrapping_add(3), REG_MEANING_VERTEX_LAYOUT); // FREQUENCY
+        vs_i = vs_i.wrapping_add(1);
+    }
+
+    // Vertex layout registers (BackDrawDelta::vertex_attribs + vertex_streams + state_epoch).
+    set_kind_range(&mut t, 0x0458, 0x0477, REG_MEANING_VERTEX_LAYOUT); // VERTEX_ATTRIB_FORMAT[0..32]
+    set_kind_range(&mut t, 0x0620, 0x063F, REG_MEANING_VERTEX_LAYOUT); // VERTEX_STREAM_INSTANCES[0..32]
+
+    // Shader programs & Ampere mesh registers (BackDrawDelta::shaders_changed + state_epoch).
+    set_kind_range(&mut t, 0x0453, 0x0456, REG_MEANING_SHADER_PROGRAMS); // SET_MESH_{CONTROL,SHADER_A,SHADER_B,INIT_SHADER}
+    let mut sp_i = 0usize;
+    while sp_i < 6 {
+        let p_base = 0x0800usize.wrapping_add(sp_i.wrapping_mul(0x10));
+        set_kind(&mut t, p_base, REG_MEANING_SHADER_PROGRAMS); // PIPELINES[sp].control/enable
+        set_kind(&mut t, p_base.wrapping_add(1), REG_MEANING_SHADER_PROGRAMS); // offset
+        set_kind(&mut t, p_base.wrapping_add(5), REG_MEANING_SHADER_PROGRAMS); // Ampere addr_hi
+        set_kind(&mut t, p_base.wrapping_add(6), REG_MEANING_SHADER_PROGRAMS); // Ampere addr_lo
+        sp_i = sp_i.wrapping_add(1);
+    }
+
+    // Primitive restart (BackDrawDelta::primitive_restart_changed; dynamic in preamble cache).
+    set_kind_range(&mut t, 0x0591, 0x0592, REG_MEANING_PRIMITIVE_RESTART);
+
+    // Blend & color write-mask state (BackDrawDelta::blend_changed).
+    set_kind(&mut t, 0x03E4, REG_MEANING_BLEND_STATE); // COLOR_MASK_COMMON
+    set_kind(&mut t, 0x04B9, REG_MEANING_BLEND_STATE); // BLEND_PER_TARGET_ENABLED
+    set_kind_range(&mut t, 0x04C7, 0x04CA, REG_MEANING_BLEND_STATE); // BLEND_COLOR[0..4]
+    set_kind_range(&mut t, 0x04CF, 0x04DF, REG_MEANING_BLEND_STATE); // BLEND_BASE + BLEND_ENABLE[0..8]
+    set_kind_range(&mut t, 0x0680, 0x0687, REG_MEANING_BLEND_STATE); // COLOR_MASK[0..8]
+    set_kind_range(&mut t, 0x0780, 0x07BF, REG_MEANING_BLEND_STATE); // BLEND_PER_TARGET[0..8]
+
+    // Cull, front-face & polygon-offset bias state (BackDrawDelta::cull_bias_changed).
+    set_kind_range(&mut t, 0x0370, 0x0372, REG_MEANING_CULL_BIAS);
+    set_kind(&mut t, 0x055B, REG_MEANING_CULL_BIAS);
+    set_kind(&mut t, 0x056F, REG_MEANING_CULL_BIAS);
+    set_kind(&mut t, 0x061F, REG_MEANING_CULL_BIAS);
+    set_kind_range(&mut t, 0x0646, 0x0648, REG_MEANING_CULL_BIAS);
+
+    // Viewport 0 & scissor 0 (BackDrawDelta::viewport_scissor_changed).
+    set_kind_range(&mut t, 0x0280, 0x0285, REG_MEANING_VIEWPORT_SCISSOR);
+    set_kind_range(&mut t, 0x0300, 0x0303, REG_MEANING_VIEWPORT_SCISSOR);
+    set_kind_range(&mut t, 0x0380, 0x0382, REG_MEANING_VIEWPORT_SCISSOR);
+
+    // Depth & stencil state (BackDrawDelta::depth_stencil_changed).
+    set_kind_range(&mut t, 0x03D5, 0x03D7, REG_MEANING_DEPTH_STENCIL);
+    set_kind_range(&mut t, 0x03E7, 0x03E8, REG_MEANING_DEPTH_STENCIL);
+    set_kind(&mut t, 0x04B3, REG_MEANING_DEPTH_STENCIL);
+    set_kind(&mut t, 0x04BA, REG_MEANING_DEPTH_STENCIL);
+    set_kind(&mut t, 0x04C3, REG_MEANING_DEPTH_STENCIL);
+    set_kind_range(&mut t, 0x04E0, 0x04E7, REG_MEANING_DEPTH_STENCIL);
+    set_kind_range(&mut t, 0x0565, 0x0569, REG_MEANING_DEPTH_STENCIL);
+    set_kind(&mut t, 0x066F, REG_MEANING_DEPTH_STENCIL);
+
+    t
 }
 
 /// Compile-time L1-resident register category lookup table replacing 25+ range comparisons per
 /// register write on `Maxwell3dEngine`.
 static REG_MEANING_KIND: [u8; MAXWELL_3D_REG_COUNT] = build_reg_meaning_kind();
 
-/// Returns `true` for Maxwell 3D registers that do not affect the cached decoded fields of
-/// `Maxwell3dDrawState` (either never read during draw state capture or always refreshed
-/// explicitly on the draw-state cache fast path).
+/// Returns `true` for Maxwell 3D registers that do not affect the base cached decoded fields of
+/// `Maxwell3dDrawState` (`draw_state_hash`).
 #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 #[expect(clippy::inline_always, reason = "runs on every register write")]
 #[inline(always)]
 fn is_draw_volatile_reg(idx: usize) -> bool {
-    let word_idx = idx.wrapping_shr(6);
-    DRAW_VOLATILE_MASK
-        .get(word_idx)
-        .is_some_and(|&w| (w & bit_mask_u64(idx)) != 0)
+    REG_MEANING_KIND
+        .get(idx)
+        .copied()
+        .is_none_or(|kind| kind != REG_MEANING_DRAW_STATE)
 }
 
 /// Pure Maxwell engine register bank with shadow RAM, dirty bitmask, and change generation.
@@ -390,7 +356,12 @@ struct Changes<const DIRTY_WORDS: usize> {
     cull_bias_gen: u64,
     viewport_scissor_gen: u64,
     depth_stencil_gen: u64,
+    shader_programs_gen: u64,
+    vertex_layout_gen: u64,
+    primitive_restart_gen: u64,
     draw_state_hash: u128,
+    shader_programs_hash: u128,
+    vertex_layout_hash: u128,
     dirty: DirtyMask<DIRTY_WORDS>,
 }
 
@@ -411,7 +382,11 @@ impl<const DIRTY_WORDS: usize> Changes<DIRTY_WORDS> {
         if DIRTY_WORDS != MAXWELL_3D_DIRTY_WORDS {
             return;
         }
-        match REG_MEANING_KIND.get(idx).copied().unwrap_or(REG_MEANING_DRAW_STATE) {
+        match REG_MEANING_KIND
+            .get(idx)
+            .copied()
+            .unwrap_or(REG_MEANING_VOLATILE_OTHER)
+        {
             REG_MEANING_VOLATILE_OTHER => {}
             REG_MEANING_DRAW_STATE => {
                 self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
@@ -431,6 +406,18 @@ impl<const DIRTY_WORDS: usize> Changes<DIRTY_WORDS> {
             }
             REG_MEANING_DEPTH_STENCIL => {
                 self.depth_stencil_gen = self.depth_stencil_gen.wrapping_add(1);
+            }
+            REG_MEANING_SHADER_PROGRAMS => {
+                self.shader_programs_gen = self.shader_programs_gen.wrapping_add(1);
+                self.shader_programs_hash ^=
+                    hash_of_register(idx, old) ^ hash_of_register(idx, new);
+            }
+            REG_MEANING_VERTEX_LAYOUT => {
+                self.vertex_layout_gen = self.vertex_layout_gen.wrapping_add(1);
+                self.vertex_layout_hash ^= hash_of_register(idx, old) ^ hash_of_register(idx, new);
+            }
+            REG_MEANING_PRIMITIVE_RESTART => {
+                self.primitive_restart_gen = self.primitive_restart_gen.wrapping_add(1);
             }
             _ => {}
         }
@@ -509,7 +496,12 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                 cull_bias_gen: 1,
                 viewport_scissor_gen: 1,
                 depth_stencil_gen: 1,
+                shader_programs_gen: 1,
+                vertex_layout_gen: 1,
+                primitive_restart_gen: 1,
                 draw_state_hash: 0,
+                shader_programs_hash: 0,
+                vertex_layout_hash: 0,
                 dirty: DirtyMask::new(),
             },
         }
@@ -592,6 +584,10 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             self.changes.cull_bias_gen = self.changes.cull_bias_gen.wrapping_add(1);
             self.changes.viewport_scissor_gen = self.changes.viewport_scissor_gen.wrapping_add(1);
             self.changes.depth_stencil_gen = self.changes.depth_stencil_gen.wrapping_add(1);
+            self.changes.shader_programs_gen = self.changes.shader_programs_gen.wrapping_add(1);
+            self.changes.vertex_layout_gen = self.changes.vertex_layout_gen.wrapping_add(1);
+            self.changes.primitive_restart_gen =
+                self.changes.primitive_restart_gen.wrapping_add(1);
         }
     }
 
@@ -663,6 +659,36 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     #[must_use]
     pub const fn depth_stencil_gen(&self) -> u64 {
         self.changes.depth_stencil_gen
+    }
+
+    /// Returns the shader program + Ampere mesh register generation counter.
+    #[must_use]
+    pub const fn shader_programs_gen(&self) -> u64 {
+        self.changes.shader_programs_gen
+    }
+
+    /// Zobrist hash of `PIPELINES[0..6]` and Ampere mesh registers.
+    #[must_use]
+    pub(crate) const fn shader_programs_hash(&self) -> u128 {
+        self.changes.shader_programs_hash
+    }
+
+    /// Returns the vertex attribute / stream format / instancing register generation counter.
+    #[must_use]
+    pub const fn vertex_layout_gen(&self) -> u64 {
+        self.changes.vertex_layout_gen
+    }
+
+    /// Zobrist hash of vertex attributes, stream formats/frequencies, and instance enables.
+    #[must_use]
+    pub(crate) const fn vertex_layout_hash(&self) -> u128 {
+        self.changes.vertex_layout_hash
+    }
+
+    /// Returns the primitive-restart register generation counter.
+    #[must_use]
+    pub const fn primitive_restart_gen(&self) -> u64 {
+        self.changes.primitive_restart_gen
     }
 
     /// Explicitly advances `draw_state_gen` (e.g. when a volatile stream-range write toggles

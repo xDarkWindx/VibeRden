@@ -376,6 +376,8 @@ pub const NUM_TRANSFORM_FEEDBACK_BUFFERS: usize = 4;
 /// Number of packed 32-bit `STREAM_OUT_LAYOUT` words per transform feedback buffer (`32` words = `128` byte slots).
 pub const STREAM_OUT_LAYOUT_WORDS: usize = 32;
 
+static NEXT_ROOT_TABLE_CACHE_TAG: AtomicU64 = AtomicU64::new(1);
+
 /// Switch 2 / Ampere 3D inline root tables (`0x0141` selector, `0x0142` data word),
 /// mapped to constant buffer banks `24..=31` (8 tables × 256 bytes = 64 `u32` words each).
 ///
@@ -386,6 +388,7 @@ pub struct NativeRootTables {
     generations: [u64; Self::COUNT],
     overall_gen: u64,
     owner_exec_id: u64,
+    cache_tag: u64,
     selected: usize,
     offset: usize,
 }
@@ -426,6 +429,9 @@ impl SaveState for NativeRootTables {
         self.offset.restore(r)?;
         self.overall_gen = self.overall_gen.saturating_add(1);
         self.generations = [self.overall_gen; Self::COUNT];
+        self.cache_tag = NEXT_ROOT_TABLE_CACHE_TAG
+            .fetch_add(1, Ordering::Relaxed)
+            .max(1);
         Ok(())
     }
 }
@@ -453,9 +459,27 @@ impl NativeRootTables {
             generations: [0_u64; Self::COUNT],
             overall_gen: 0,
             owner_exec_id: 0,
+            cache_tag: 0,
             selected: 0,
             offset: 0,
         }
+    }
+
+    /// Creates zero-initialized root tables stamped with a process-unique cache tag so back-end
+    /// constant-buffer caches can hit on `(cache_tag, bank_generation)` without a 256-byte compare.
+    #[must_use]
+    pub fn new_tagged() -> Self {
+        let mut tables = Self::new();
+        tables.cache_tag = NEXT_ROOT_TABLE_CACHE_TAG
+            .fetch_add(1, Ordering::Relaxed)
+            .max(1);
+        tables
+    }
+
+    /// Process-unique timeline tag for `(cache_tag, generation(bank))` cache validation (`0` = untagged).
+    #[must_use]
+    pub const fn cache_tag(&self) -> u64 {
+        self.cache_tag
     }
 
     /// Returns `true` if `bank` lies in `24..=31`.
@@ -566,10 +590,17 @@ impl NativeRootTables {
     }
 
     /// Incrementally copies only banks whose monotonic generation counter differs from `src`.
-    pub(crate) fn sync_from(&mut self, src: &Self) {
-        if self.overall_gen == src.overall_gen && self.overall_gen != u64::MAX {
+    pub fn sync_from(&mut self, src: &Self) {
+        if self.overall_gen == src.overall_gen
+            && self.overall_gen != u64::MAX
+            && self.cache_tag == src.cache_tag
+        {
             self.selected = src.selected;
             self.offset = src.offset;
+            return;
+        }
+        if self.cache_tag != src.cache_tag {
+            self.copy_from(src);
             return;
         }
         let ours = self.generations.iter_mut().zip(&mut self.tables);
@@ -603,6 +634,7 @@ impl NativeRootTables {
         self.generations = src.generations;
         self.overall_gen = src.overall_gen;
         self.owner_exec_id = src.owner_exec_id;
+        self.cache_tag = src.cache_tag;
         self.selected = src.selected;
         self.offset = src.offset;
     }
@@ -1909,6 +1941,9 @@ struct CachedDrawState {
     cull_bias_gen: u64,
     viewport_scissor_gen: u64,
     depth_stencil_gen: u64,
+    shader_programs_gen: u64,
+    vertex_layout_gen: u64,
+    primitive_restart_gen: u64,
     ampere_mode: bool,
     state: Box<Maxwell3dDrawState>,
 }
@@ -1920,6 +1955,12 @@ struct LastFrontDrawState {
     /// Of the base that the back has.
     draw_state_gen: u64,
     draw_state_hash: u128,
+    shader_programs_gen: u64,
+    shader_programs_hash: u128,
+    vertex_layout_gen: u64,
+    vertex_layout_hash: u128,
+    primitive_restart_gen: u64,
+    layout_hash: u128,
     state_epoch: u64,
     const_buffers_gen: u64,
     vertex_stream_range_gen: u64,
@@ -2878,7 +2919,7 @@ impl Maxwell3dEngine {
             turing_version,
             turing_snapshot_cache: None,
             ampere_mode: false,
-            native_root_tables: NativeRootTables::new(),
+            native_root_tables: NativeRootTables::new_tagged(),
             upload: MaxwellI2mState::default(),
             max_upload_bytes,
             pending_macro: None,
@@ -3268,6 +3309,9 @@ impl Maxwell3dEngine {
                 cull_bias_gen: gens.cull_bias_gen,
                 viewport_scissor_gen: gens.viewport_scissor_gen,
                 depth_stencil_gen: gens.depth_stencil_gen,
+                shader_programs_gen: gens.shader_programs_gen,
+                vertex_layout_gen: gens.vertex_layout_gen,
+                primitive_restart_gen: gens.primitive_restart_gen,
                 ampere_mode: gens.ampere_mode,
                 state,
             }) {
@@ -6835,6 +6879,11 @@ impl Maxwell3dEngine {
         let cur_cull_bias_gen = self.regs.cull_bias_gen();
         let cur_vp_sc_gen = self.regs.viewport_scissor_gen();
         let cur_ds_gen = self.regs.depth_stencil_gen();
+        let cur_shader_gen = self.regs.shader_programs_gen();
+        let cur_shader_hash = self.regs.shader_programs_hash();
+        let cur_vlayout_gen = self.regs.vertex_layout_gen();
+        let cur_vlayout_hash = self.regs.vertex_layout_hash();
+        let cur_pr_gen = self.regs.primitive_restart_gen();
         let cur_draw_hash = self.regs.draw_state_hash();
 
         let delta_gens = self.last_front_draw.as_ref().and_then(|last| {
@@ -6846,12 +6895,23 @@ impl Maxwell3dEngine {
                         last.cull_bias_gen != cur_cull_bias_gen,
                         last.viewport_scissor_gen != cur_vp_sc_gen,
                         last.depth_stencil_gen != cur_ds_gen,
+                        last.shader_programs_gen != cur_shader_gen,
+                        last.vertex_layout_gen != cur_vlayout_gen,
+                        last.primitive_restart_gen != cur_pr_gen,
                     )
                 },
             )
         });
-        if let Some((vs_changed, blend_changed, cull_bias_changed, vp_sc_changed, ds_changed)) =
-            delta_gens
+        if let Some((
+            vs_changed,
+            blend_changed,
+            cull_bias_changed,
+            vp_sc_changed,
+            ds_changed,
+            shaders_changed,
+            vlayout_changed,
+            pr_changed,
+        )) = delta_gens
         {
             let base_vertex = self
                 .regs
@@ -6865,16 +6925,17 @@ impl Maxwell3dEngine {
                     "base_instance overflow",
                 ))?;
 
-            let mut layout_matches = true;
-            if vs_changed {
+            let need_vs_decode = vs_changed || vlayout_changed;
+            let mut new_vs_meta = None;
+            if need_vs_decode {
                 let mut vs_scratch = std::mem::take(&mut self.front_vs_scratch);
                 let decode_res = self.decode_vertex_streams_into(&mut vs_scratch);
                 if let Err(err) = decode_res {
                     self.front_vs_scratch = vs_scratch;
                     return Err(err);
                 }
-                if let Some(last) = self.last_front_draw.as_ref() {
-                    layout_matches = vs_scratch.len() == last.vs_meta_len
+                let layout_matches = self.last_front_draw.as_ref().is_some_and(|last| {
+                    vs_scratch.len() == last.vs_meta_len
                         && vs_scratch
                             .iter()
                             .zip(last.vs_meta.iter().take(last.vs_meta_len))
@@ -6883,17 +6944,25 @@ impl Maxwell3dEngine {
                                     && s.stride == st
                                     && s.instanced == inst
                                     && s.divisor == div
-                            });
-                } else {
-                    layout_matches = false;
+                            })
+                });
+                if !layout_matches {
+                    let mut vs_meta = [(0_u8, 0_u16, false, 0_u32); NUM_VERTEX_STREAMS];
+                    let vs_meta_len = vs_scratch.len().min(NUM_VERTEX_STREAMS);
+                    for (dst, s) in vs_meta
+                        .iter_mut()
+                        .zip(vs_scratch.iter().take(vs_meta_len))
+                    {
+                        *dst = (s.index, s.stride, s.instanced, s.divisor);
+                    }
+                    let layout_slice = vs_meta.get(..vs_meta_len).unwrap_or(&vs_meta);
+                    let layout_hash = hash_of_layout(layout_slice, self.ampere_mode);
+                    new_vs_meta = Some((vs_meta, vs_meta_len, layout_hash));
                 }
                 self.front_vs_scratch = vs_scratch;
-                if !layout_matches {
-                    self.regs.bump_draw_state_gen();
-                }
             }
 
-            let blend_update = if layout_matches && blend_changed {
+            let blend_update = if blend_changed {
                 let color_mask_common = self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
                 Some((
                     color_mask_common,
@@ -6904,7 +6973,7 @@ impl Maxwell3dEngine {
                 None
             };
 
-            let cull_bias_update = if layout_matches && cull_bias_changed {
+            let cull_bias_update = if cull_bias_changed {
                 Some((
                     self.regs.read(maxwell3d_reg::GL_CULL_TEST_ENABLED) != 0,
                     self.regs.read(maxwell3d_reg::GL_FRONT_FACE),
@@ -6923,7 +6992,7 @@ impl Maxwell3dEngine {
                 None
             };
 
-            let vp_sc_update = if layout_matches && vp_sc_changed {
+            let vp_sc_update = if vp_sc_changed {
                 let vp_base = maxwell3d_reg::VIEWPORT_BASE;
                 let vp_xy = self.regs.read(vp_base);
                 let vp_wh = self.regs.read(vp_base.wrapping_add(1));
@@ -6951,17 +7020,76 @@ impl Maxwell3dEngine {
                 None
             };
 
-            let ds_update = if layout_matches && ds_changed {
+            let ds_update = if ds_changed {
                 Some((self.decode_depth_state(), self.decode_stencil_state()))
             } else {
                 None
             };
 
-            if layout_matches && let Some(ref mut last) = self.last_front_draw {
-                let mut delta = self
-                    .draw_delta_pool
-                    .pop()
-                    .unwrap_or_else(|| Box::new(BackDrawDelta::empty()));
+            let shader_update = if shaders_changed {
+                if self.ampere_mode {
+                    let addrs = self.decode_ampere_shader_addresses();
+                    let mesh = self.decode_mesh_state(&addrs);
+                    Some(([None; NUM_SHADER_STAGES], addrs, mesh))
+                } else {
+                    Some((
+                        self.decode_shader_offsets(),
+                        [None; NUM_SHADER_STAGES],
+                        None,
+                    ))
+                }
+            } else {
+                None
+            };
+
+            let pr_update = if pr_changed {
+                Some(Maxwell3dPrimitiveRestartState {
+                    enable: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_ENABLE) != 0,
+                    index: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_INDEX),
+                })
+            } else {
+                None
+            };
+
+            let mut delta = self
+                .draw_delta_pool
+                .pop()
+                .unwrap_or_else(|| Box::new(BackDrawDelta::empty()));
+            if vlayout_changed {
+                self.decode_vertex_attribs_into(&mut delta.vertex_attribs);
+                delta.vertex_attribs_changed = true;
+            } else {
+                delta.vertex_attribs_changed = false;
+            }
+
+            let epoch_recompute = if let Some(last) = self.last_front_draw.as_ref() {
+                let effective_layout_hash = new_vs_meta
+                    .as_ref()
+                    .map_or(last.layout_hash, |&(_, _, h)| h);
+                if cur_shader_hash != last.shader_programs_hash
+                    || cur_vlayout_hash != last.vertex_layout_hash
+                    || effective_layout_hash != last.layout_hash
+                {
+                    let content =
+                        cur_draw_hash ^ cur_shader_hash ^ cur_vlayout_hash ^ effective_layout_hash;
+                    let number = self.draw_state_numbers.of(content);
+                    Some(self.state_epoch_for(number))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(ref mut last) = self.last_front_draw {
+                if let Some((vs_meta, vs_meta_len, layout_hash)) = new_vs_meta {
+                    last.vs_meta = vs_meta;
+                    last.vs_meta_len = vs_meta_len;
+                    last.layout_hash = layout_hash;
+                }
+                if let Some(new_epoch) = epoch_recompute {
+                    last.state_epoch = new_epoch;
+                }
                 delta.gens = DrawStateGens {
                     draw_state_gen: last.draw_state_gen,
                     const_buffers_gen: self.const_buffers_gen,
@@ -6970,6 +7098,9 @@ impl Maxwell3dEngine {
                     cull_bias_gen: cur_cull_bias_gen,
                     viewport_scissor_gen: cur_vp_sc_gen,
                     depth_stencil_gen: cur_ds_gen,
+                    shader_programs_gen: cur_shader_gen,
+                    vertex_layout_gen: cur_vlayout_gen,
+                    primitive_restart_gen: cur_pr_gen,
                     ampere_mode: self.ampere_mode,
                 };
                 delta.state_epoch = last.state_epoch;
@@ -6980,12 +7111,33 @@ impl Maxwell3dEngine {
                 delta.base_instance = base_instance;
                 delta.draw_instance_offset = self.draw_instance_offset;
                 delta.instance_count = instance_count;
-                if vs_changed {
+                if need_vs_decode {
                     delta.vertex_streams_changed = true;
                     std::mem::swap(&mut delta.vertex_streams, &mut self.front_vs_scratch);
                     last.vertex_stream_range_gen = cur_vs_gen;
                 } else {
                     delta.vertex_streams_changed = false;
+                }
+                if vlayout_changed {
+                    last.vertex_layout_gen = cur_vlayout_gen;
+                    last.vertex_layout_hash = cur_vlayout_hash;
+                }
+                if let Some((shader_offsets, ampere_shader_addresses, mesh)) = shader_update {
+                    delta.shaders_changed = true;
+                    delta.shader_offsets = shader_offsets;
+                    delta.ampere_shader_addresses = ampere_shader_addresses;
+                    delta.mesh = mesh;
+                    last.shader_programs_gen = cur_shader_gen;
+                    last.shader_programs_hash = cur_shader_hash;
+                } else {
+                    delta.shaders_changed = false;
+                }
+                if let Some(primitive_restart) = pr_update {
+                    delta.primitive_restart_changed = true;
+                    delta.primitive_restart = primitive_restart;
+                    last.primitive_restart_gen = cur_pr_gen;
+                } else {
+                    delta.primitive_restart_changed = false;
                 }
                 if let Some((color_mask_common, blend_states, blend_color_bits)) = blend_update {
                     delta.blend_changed = true;
@@ -7144,6 +7296,9 @@ impl Maxwell3dEngine {
                     cull_bias_gen: 0,
                     viewport_scissor_gen: 0,
                     depth_stencil_gen: 0,
+                    shader_programs_gen: 0,
+                    vertex_layout_gen: 0,
+                    primitive_restart_gen: 0,
                     ampere_mode: false,
                 },
                 state_epoch: 0,
@@ -7167,6 +7322,9 @@ impl Maxwell3dEngine {
             cull_bias_gen: cur_cull_bias_gen,
             viewport_scissor_gen: cur_vp_sc_gen,
             depth_stencil_gen: cur_ds_gen,
+            shader_programs_gen: cur_shader_gen,
+            vertex_layout_gen: cur_vlayout_gen,
+            primitive_restart_gen: cur_pr_gen,
             ampere_mode: self.ampere_mode,
         };
         let mut vs_meta = [(0_u8, 0_u16, false, 0_u32); NUM_VERTEX_STREAMS];
@@ -7178,7 +7336,8 @@ impl Maxwell3dEngine {
             *dst = (s.index, s.stride, s.instanced, s.divisor);
         }
         let layout = vs_meta.get(..vs_meta_len).unwrap_or(&vs_meta);
-        let content = cur_draw_hash ^ hash_of_layout(layout, self.ampere_mode);
+        let layout_hash = hash_of_layout(layout, self.ampere_mode);
+        let content = cur_draw_hash ^ cur_shader_hash ^ cur_vlayout_hash ^ layout_hash;
         let number = self.draw_state_numbers.of(content);
         let state_epoch = self.state_epoch_for(number);
         let (root_table_gens, root_table_overall_gen) = if self.ampere_mode {
@@ -7194,6 +7353,12 @@ impl Maxwell3dEngine {
         if let Some(ref mut last) = self.last_front_draw {
             last.draw_state_gen = final_draw_gen;
             last.draw_state_hash = cur_draw_hash;
+            last.shader_programs_gen = cur_shader_gen;
+            last.shader_programs_hash = cur_shader_hash;
+            last.vertex_layout_gen = cur_vlayout_gen;
+            last.vertex_layout_hash = cur_vlayout_hash;
+            last.primitive_restart_gen = cur_pr_gen;
+            last.layout_hash = layout_hash;
             last.state_epoch = state_epoch;
             last.vertex_stream_range_gen = cur_vs_gen;
             last.blend_state_gen = cur_blend_gen;
@@ -7240,6 +7405,12 @@ impl Maxwell3dEngine {
             self.last_front_draw = Some(LastFrontDrawState {
                 draw_state_gen: final_draw_gen,
                 draw_state_hash: cur_draw_hash,
+                shader_programs_gen: cur_shader_gen,
+                shader_programs_hash: cur_shader_hash,
+                vertex_layout_gen: cur_vlayout_gen,
+                vertex_layout_hash: cur_vlayout_hash,
+                primitive_restart_gen: cur_pr_gen,
+                layout_hash,
                 state_epoch,
                 const_buffers_gen: self.const_buffers_gen,
                 vertex_stream_range_gen: cur_vs_gen,
@@ -7273,9 +7444,17 @@ impl Maxwell3dEngine {
         let cur_cull_bias_gen = self.regs.cull_bias_gen();
         let cur_vp_sc_gen = self.regs.viewport_scissor_gen();
         let cur_ds_gen = self.regs.depth_stencil_gen();
+        let cur_shader_gen = self.regs.shader_programs_gen();
+        let cur_vlayout_gen = self.regs.vertex_layout_gen();
+        let cur_pr_gen = self.regs.primitive_restart_gen();
         let pooled = if self.fast_draw_capture {
             if let Some(mut cached) = self.cached_draw_state.take() {
-                if cached.draw_state_gen == cur_draw_gen && cached.ampere_mode == self.ampere_mode {
+                if cached.draw_state_gen == cur_draw_gen
+                    && cached.shader_programs_gen == cur_shader_gen
+                    && cached.vertex_layout_gen == cur_vlayout_gen
+                    && cached.primitive_restart_gen == cur_pr_gen
+                    && cached.ampere_mode == self.ampere_mode
+                {
                     let base_vertex = self
                         .regs
                         .read(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX)
@@ -7406,6 +7585,9 @@ impl Maxwell3dEngine {
                             cull_bias_gen: cur_cull_bias_gen,
                             viewport_scissor_gen: cur_vp_sc_gen,
                             depth_stencil_gen: cur_ds_gen,
+                            shader_programs_gen: cur_shader_gen,
+                            vertex_layout_gen: cur_vlayout_gen,
+                            primitive_restart_gen: cur_pr_gen,
                             ampere_mode: self.ampere_mode,
                         })
                     } else {
@@ -7434,6 +7616,9 @@ impl Maxwell3dEngine {
                     cull_bias_gen: cur_cull_bias_gen,
                     viewport_scissor_gen: cur_vp_sc_gen,
                     depth_stencil_gen: cur_ds_gen,
+                    shader_programs_gen: cur_shader_gen,
+                    vertex_layout_gen: cur_vlayout_gen,
+                    primitive_restart_gen: cur_pr_gen,
                     ampere_mode: self.ampere_mode,
                 })
             } else {

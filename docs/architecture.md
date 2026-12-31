@@ -2890,6 +2890,10 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
   cabem no processo do runtime Java. Recebe os quadros e manda os botões pelo `--frame-tcp`; fecha pelo `--control-pipe`. Em
   segundo plano congela o processo com `SIGSTOP`, já que a CLI não tem `pause`. Títulos e ícones vêm do `library-scan`.
 - **Som:** `AAudio` (`viberden-audio-host/src/aaudio.rs`), uma thread que mistura e escreve no ritmo do aparelho.
+- **Leitura de arquivo ocupa o núcleo do guest:** o pedido é atendido na thread do núcleo, e as outras threads do jogo nele esperam
+  (no console a que lê dorme). *Kirby's Dream Buffet* monta a cena com `InitializeBaseSystem` e `InitializeInfo` em paralelo e
+  fecha (`memory_fault` em `0x8`) se a primeira atrasa: no OnePlus 7, quase sempre com o AES em tabelas, em 3 de 7
+  rodadas com o do processador e em 2 de 5 somando `storage_speed=card`. O atraso que resta não foi achado.
 - **Falta:** jogos de 32 bits (recusados com `nce`), atualizações, DLC e configurações no app, *swapchain* direto (hoje cada
   quadro é copiado pela CPU) e desempenho.
 

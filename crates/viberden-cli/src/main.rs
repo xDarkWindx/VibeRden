@@ -168,7 +168,10 @@ fn main() -> ExitCode {
         && cli_args.get(1).is_some_and(|s| s == "--config-stdin")
     {
         cli_args.remove(1);
-        match user_config::read_launch_config(io::stdin().lock()) {
+        match user_config::read_launch_config(
+            io::stdin().lock(),
+            &user_config::resolve_host_user_dirs(),
+        ) {
             Ok(cfg) => cfg,
             Err(err) => {
                 let _ = writeln!(stderr, "viberden-cli: invalid launcher config: {err}");

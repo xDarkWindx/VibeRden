@@ -27,6 +27,9 @@ pub(crate) struct PersistedUserConfig {
     pub(crate) default_sd_dir: Option<PathBuf>,
     /// `<root>/sysdata`, when the player put something in it.
     pub(crate) default_system_dir: Option<PathBuf>,
+    /// `<root>/load`, when the player has one and the launcher starts the game: only it knows which
+    /// mods the player switched off for that game.
+    pub(crate) default_mod_dir: Option<PathBuf>,
     /// Canonical or legacy config file paths actually loaded from disk.
     pub(crate) loaded_files: Vec<PathBuf>,
     /// Non-silent diagnostics for existing config files that failed to read or parse.
@@ -37,6 +40,7 @@ pub(crate) struct PersistedUserConfig {
 /// overlay. Both records must be complete before any guest work can start.
 pub(crate) fn read_launch_config(
     reader: impl std::io::Read,
+    user_dirs: &UserDataDirs,
 ) -> Result<PersistedUserConfig, String> {
     let limit = MAX_SETTINGS_BYTES + MAX_RUNTIME_SETTINGS_BYTES + 2;
     let mut raw = String::new();
@@ -53,8 +57,16 @@ pub(crate) fn read_launch_config(
         gui: Some(GuiSettings::from_kv_str(gui).map_err(|e| e.to_string())?),
         runtime: Some(RuntimeSettings::from_kv_str(runtime)?),
         loaded_files: vec![PathBuf::from("launcher:stdin")],
+        default_mod_dir: Some(user_dirs.mod_dir()).filter(|dir| dir.is_dir()),
         ..PersistedUserConfig::default()
     })
+}
+
+fn takes_mods(target: &RunTarget) -> bool {
+    matches!(
+        target,
+        RunTarget::Nsp { .. } | RunTarget::Xci { .. } | RunTarget::Exefs { .. } | RunTarget::Nup(_)
+    )
 }
 
 /// Resolves the canonical VibeRden user-data layout for the current host process.
@@ -264,6 +276,9 @@ pub(crate) fn apply_persisted_config_to_run(
             .shared_font_dir
             .clone_from(&persisted.default_system_dir);
     }
+    if args.log.mod_dir.is_none() && takes_mods(&args.target) {
+        args.log.mod_dir.clone_from(&persisted.default_mod_dir);
+    }
 
     env_policy
 }
@@ -377,10 +392,7 @@ fn apply_runtime_settings_to_run(
     {
         args.log.shared_font_dir = Some(PathBuf::from(d.trim()));
     }
-    let supports_mods = matches!(
-        args.target,
-        RunTarget::Nsp { .. } | RunTarget::Xci { .. } | RunTarget::Exefs { .. } | RunTarget::Nup(_)
-    );
+    let supports_mods = takes_mods(&args.target);
     if supports_mods {
         for name in &rt.disabled_mods {
             if !args.log.disabled_mods.contains(name) {
@@ -553,6 +565,45 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A layout with none of its folders on disk.
+    fn no_user_dirs() -> UserDataDirs {
+        let (root, dirs) = temp_user_dirs("none");
+        let _ = fs::remove_dir_all(&root);
+        dirs
+    }
+
+    #[test]
+    fn mods_in_the_players_folder_load_without_a_setting() {
+        let (root, dirs) = temp_user_dirs("own-mods");
+        let wire = format!(
+            "{}\0{}\0",
+            GuiSettings::default().to_kv_string(),
+            RuntimeSettings::default().to_kv_string()
+        );
+        let launched = || super::read_launch_config(wire.as_bytes(), &dirs).unwrap();
+        let mod_dir = |args: &[&str], cfg: &PersistedUserConfig| {
+            let mut run = parse_run(args);
+            let _ = apply_persisted_config_to_run(&mut run, Ok(None), cfg, false).unwrap();
+            run.log.mod_dir
+        };
+        let game = ["run", "game.nup"];
+        assert_eq!(mod_dir(&game, &launched()), None);
+        fs::create_dir_all(dirs.mod_dir()).unwrap();
+        let (mut cfg, disk) = (launched(), load_persisted_config_from_dirs(&dirs, None));
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(mod_dir(&game, &cfg), Some(dirs.mod_dir()));
+        assert_eq!(mod_dir(&["run", "app.nro"], &cfg), None);
+        // Without the launcher nobody says which mods the player switched off.
+        assert_eq!(mod_dir(&game, &disk), None);
+        let given = ["run", "game.nup", "--mod-dir", "given"];
+        assert_eq!(mod_dir(&given, &cfg), Some(PathBuf::from("given")));
+        cfg.runtime = Some(RuntimeSettings {
+            mod_dir: Some(String::from("saved")),
+            ..RuntimeSettings::default()
+        });
+        assert_eq!(mod_dir(&game, &cfg), Some(PathBuf::from("saved")));
+    }
+
     #[test]
     fn launcher_and_disk_resolve_the_same_native_session() {
         let gui = GuiSettings {
@@ -566,8 +617,10 @@ mod tests {
         rt.disabled_mods.push("disabled".into());
         rt.mod_dir = Some("mods".into());
         let wire = format!("{}\0{}\0", gui.to_kv_string(), rt.to_kv_string());
-        assert!(super::read_launch_config(wire.trim_end_matches('\0').as_bytes()).is_err());
-        let launch = super::read_launch_config(wire.as_bytes()).unwrap();
+        let dirs = no_user_dirs();
+        let cut_off = wire.trim_end_matches('\0');
+        assert!(super::read_launch_config(cut_off.as_bytes(), &dirs).is_err());
+        let launch = super::read_launch_config(wire.as_bytes(), &dirs).unwrap();
         assert_eq!(launch.gui.as_ref(), Some(&gui));
         assert_eq!(launch.loaded_files, [PathBuf::from("launcher:stdin")]);
         let disk = PersistedUserConfig {
@@ -622,7 +675,7 @@ mod tests {
                 gui.to_kv_string(),
                 RuntimeSettings::default().to_kv_string()
             );
-            let cfg = super::read_launch_config(wire.as_bytes()).unwrap();
+            let cfg = super::read_launch_config(wire.as_bytes(), &no_user_dirs()).unwrap();
             let mut run = parse_run(&[&["run", "game.nup"], flags].concat());
             let env =
                 apply_persisted_config_to_run(&mut run, Ok(env.map(String::from)), &cfg, false);

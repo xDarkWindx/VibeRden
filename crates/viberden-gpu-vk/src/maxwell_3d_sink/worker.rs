@@ -3511,7 +3511,7 @@ impl WorkerState {
             }
             WorkerMsg::RdcCapture(capture, step) => self.handle_rdc_capture(&capture, step),
             WorkerMsg::QueryResidentSurfaces { reply } => {
-                let surfaces = self.session.as_ref().map_or_else(
+                let surfaces = self.session.as_mut().map_or_else(
                     SurfaceList::default,
                     Maxwell3dVkSession::resident_surface_snapshots,
                 );

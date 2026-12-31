@@ -69,23 +69,33 @@ impl ForgottenLeftovers {
 }
 
 impl Maxwell3dVkSession {
-    pub(crate) fn resident_surface_snapshots(&self) -> SurfaceList {
-        self.resident_surfaces
-            .values()
-            .map(|e| ResidentSurfaceSnapshot {
-                handle: e.handle,
-                key: e.key.clone(),
-                owned_rows: e.owned_rows.clone(),
-                image_id: e.image_id,
-                base_format: e.base_format,
-                supports_storage: e.supports_storage,
-                dirty_on_gpu: e.content.is_drawn(),
-                region_write_epoch: e.region_write_epoch,
-                page_stamps: e.page_stamps.clone(),
-                footprint_bytes: e.footprint_bytes,
-                last_used_seq: e.last_used_seq,
-            })
-            .collect()
+    pub(crate) fn resident_surface_snapshots(&mut self) -> SurfaceList {
+        let rev = self.resident_surfaces.snapshot_revision();
+        if let Some((cached_rev, ref cached)) = self.cached_surface_snapshots
+            && cached_rev == rev
+        {
+            return cached.clone();
+        }
+        let list = SurfaceList::from_iter_with_capacity(
+            self.resident_surfaces.len(),
+            self.resident_surfaces
+                .values()
+                .map(|e| ResidentSurfaceSnapshot {
+                    handle: e.handle,
+                    key: e.key.clone(),
+                    owned_rows: e.owned_rows.clone(),
+                    image_id: e.image_id,
+                    base_format: e.base_format,
+                    supports_storage: e.supports_storage,
+                    dirty_on_gpu: e.content.is_drawn(),
+                    region_write_epoch: e.region_write_epoch,
+                    page_stamps: e.page_stamps.clone(),
+                    footprint_bytes: e.footprint_bytes,
+                    last_used_seq: e.last_used_seq,
+                }),
+        );
+        self.cached_surface_snapshots = Some((rev, list.clone()));
+        list
     }
 
     pub(crate) const fn resident_surfaces(&self) -> &ResidentSurfaceTable {

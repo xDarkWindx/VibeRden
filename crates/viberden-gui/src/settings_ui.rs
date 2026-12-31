@@ -2351,6 +2351,7 @@ mod tests {
 
         for (tab, expected_needle) in [
             (SettingsTab::Appearance, "Tema da Interface:"),
+            (SettingsTab::Appearance, "Canto inferior esquerdo"),
             (SettingsTab::Graphics, "Residência GPU:"),
             (SettingsTab::Audio, "Dispositivo de Saída:"),
             (SettingsTab::Filesystem, "Cartão SD (--sd-dir):"),

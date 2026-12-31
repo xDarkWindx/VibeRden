@@ -4808,7 +4808,9 @@ impl ImageStage {
             && all_simgs_already_dirty
         {
             self.scratch_rt_keys = rt_keys;
-            recycled.fetched_ssbos = Some(fetched_ssbos);
+            if fetched_ssbos.slices.capacity() > 0 || recycled.fetched_ssbos.is_none() {
+                recycled.fetched_ssbos = Some(fetched_ssbos);
+            }
             let t_send = self.perf.start_timer();
             // Send `req` (carrying drained SSBO/geom updates and texture evictions) before
             // surfacing any prior async worker error so Puller/Worker resident caches never desync.
@@ -4959,7 +4961,9 @@ impl ImageStage {
                         self.dirty_surfaces.cancel_pre_mark(pre_seq);
                         self.cached_mirror_epoch = 0;
                         self.scratch_rt_keys = rt_keys;
-                        recycled.fetched_ssbos = Some(fetched_ssbos);
+                        if fetched_ssbos.slices.capacity() > 0 || recycled.fetched_ssbos.is_none() {
+                            recycled.fetched_ssbos = Some(fetched_ssbos);
+                        }
                         return Err(err);
                     }
                     let (expected_surface_count, expected_dirty_count) =
@@ -4971,7 +4975,9 @@ impl ImageStage {
                     })
                 };
                 self.scratch_rt_keys = rt_keys;
-                recycled.fetched_ssbos = Some(fetched_ssbos);
+                if fetched_ssbos.slices.capacity() > 0 || recycled.fetched_ssbos.is_none() {
+                    recycled.fetched_ssbos = Some(fetched_ssbos);
+                }
                 let t_send = self.perf.start_timer();
                 self.load_cache_updates(&mut req, pending_buffer_updates, recycled);
                 if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync {
@@ -5137,7 +5143,9 @@ impl ImageStage {
         }
 
         self.scratch_rt_keys = rt_keys;
-        recycled.fetched_ssbos = Some(fetched_ssbos);
+        if fetched_ssbos.slices.capacity() > 0 || recycled.fetched_ssbos.is_none() {
+            recycled.fetched_ssbos = Some(fetched_ssbos);
+        }
         Ok(())
     }
 

@@ -2329,6 +2329,8 @@ impl super::data_stage::DataStage {
                 let with_tables = sh_mru.with_tables.clone();
                 let stream_attr_ends = compute_stream_attr_ends(&vertex_layout)?;
                 let preamble_id = super::worker::alloc_draw_preamble_id();
+                let has_writable_si = vs_tr.resources.storage_images.iter().any(|si| si.writable)
+                    || fs_tr.resources.storage_images.iter().any(|si| si.writable);
                 let payload = if let Some(mut arc) = self.take_recycled_preamble_arc()
                     && let Some(p) = Arc::get_mut(&mut arc)
                 {
@@ -2347,6 +2349,7 @@ impl super::data_stage::DataStage {
                     p.vs_cpu_read_uses_bindless = vs_cpu_read_uses_bindless;
                     p.fs_cpu_read_cbuf_fixed = fs_cpu_read_cbuf_fixed;
                     p.fs_cpu_read_uses_bindless = fs_cpu_read_uses_bindless;
+                    p.has_writable_si = has_writable_si;
                     std::mem::swap(&mut p.vertex_layout, &mut vertex_layout);
                     self.scratch_vertex_layout = vertex_layout;
                     std::mem::swap(&mut p.blend_states, &mut blend_states);
@@ -2371,6 +2374,7 @@ impl super::data_stage::DataStage {
                         vs_cpu_read_uses_bindless,
                         fs_cpu_read_cbuf_fixed,
                         fs_cpu_read_uses_bindless,
+                        has_writable_si,
                         blend_states,
                         cbuf_plan,
                     })
@@ -2428,7 +2432,7 @@ impl super::data_stage::DataStage {
                     payload: Some(payload),
                     matched_const_needs: None,
                 };
-                let cached = if let Some(mut slot) = self.recycled_preamble_box.take() {
+                let cached = if let Some(mut slot) = self.recycled_preamble_boxes.pop() {
                     let prev_override = std::mem::take(&mut slot.override_blends);
                     *slot = new_cache;
                     slot.override_blends = prev_override;

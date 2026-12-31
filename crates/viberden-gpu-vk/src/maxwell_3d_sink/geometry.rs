@@ -253,6 +253,9 @@ pub(super) struct GeomBufferCache {
     pub(super) slab: Vec<Option<GeomBufferEntry>>,
     pub(super) free_slots: Vec<usize>,
     pub(super) base_to_slot: BTreeMap<u64, usize>,
+    /// L0 last-hit geometry slab `(entry_base, slab_idx, mutation_gen)` checked before
+    /// `lookup_cache` and `BTreeMap::range` so varying mesh offsets in one mega-VB/IB hit O(1).
+    pub(super) last_hit_entry: (u64, usize, u64),
     pub(super) lookup_cache: Box<[(u64, u64, usize, u64)]>,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     /// When `true` (`page_rewatch=learned`), 4 KiB pages dirtied >= 4 times inside a resident
@@ -296,6 +299,7 @@ impl Default for GeomBufferCache {
             slab: Vec::new(),
             free_slots: Vec::new(),
             base_to_slot: BTreeMap::new(),
+            last_hit_entry: (0, usize::MAX, 0),
             lookup_cache: vec![(0, 0, 0, 0); GEOM_LOOKUP_CACHE_SLOTS].into_boxed_slice(),
             dirty_ssbos: Arc::new(DirtySsboIndex::default()),
             hot_page_cooldown_enabled: false,
@@ -721,9 +725,12 @@ impl GeomBufferCache {
         } else {
             self.vb_memo.get_mut(binding)?.as_mut()?
         };
-        if memo.gpu_va != gpu_va
-            || memo.geom_cache_gen != self.mutation_gen
-            || memo.rel_off.saturating_add(len) > memo.entry_len
+        let entry_base = memo.gpu_va.wrapping_sub(memo.rel_off);
+        let Some(rel_off) = gpu_va.checked_sub(entry_base) else {
+            return None;
+        };
+        if memo.geom_cache_gen != self.mutation_gen
+            || rel_off.saturating_add(len) > memo.entry_len
             || memo.gmmu_gen != cur_gmmu
             || memo.host_epoch != epochs.host
         {
@@ -741,7 +748,6 @@ impl GeomBufferCache {
             return None;
         }
         let cid = memo.content_id;
-        let rel_off = memo.rel_off;
         self.pin_draw_cid(cid);
         Some((cid, rel_off))
     }
@@ -771,16 +777,19 @@ impl GeomBufferCache {
         } else {
             self.vb_memo.get_mut(binding)?.as_mut()?
         };
-        if memo.gpu_va != gpu_va
-            || !memo.unbounded_probe
+        let entry_base = memo.gpu_va.wrapping_sub(memo.rel_off);
+        let Some(rel_off) = gpu_va.checked_sub(entry_base) else {
+            return None;
+        };
+        if !memo.unbounded_probe
             || memo.geom_cache_gen != self.mutation_gen
             || memo.gmmu_gen != cur_gmmu
             || memo.host_epoch != epochs.host
-            || (offset_align > 1 && !memo.rel_off.is_multiple_of(offset_align))
+            || (offset_align > 1 && !rel_off.is_multiple_of(offset_align))
         {
             return None;
         }
-        let avail = memo.entry_len.checked_sub(memo.rel_off)?;
+        let avail = memo.entry_len.checked_sub(rel_off)?;
         if avail < min_len || (memo.unbounded_hit_cap && avail < UNBOUNDED_GEOM_MIN_HEADROOM) {
             return None;
         }
@@ -802,7 +811,6 @@ impl GeomBufferCache {
             return None;
         }
         let cid = memo.content_id;
-        let rel_off = memo.rel_off;
         self.pin_draw_cid(cid);
         Some((cid, rel_off, avail))
     }
@@ -979,28 +987,44 @@ impl GeomBufferCache {
         let cur_submit_seq = self.submit_seq;
         let hot_cooldown = self.hot_page_cooldown_enabled;
 
-        let lslot = Self::lookup_slot(gpu_va);
-        let found = if let Some(&(c_va, c_base, c_idx, c_gen)) = self.lookup_cache.get(lslot)
-            && c_va == gpu_va
-            && c_gen == self.mutation_gen
-            && let Some(Some(e)) = self.slab.get(c_idx)
-            && e.base_va == c_base
-            && let Some(rel_off) = gpu_va.checked_sub(c_base)
+        let (lh_base, lh_idx, lh_gen) = self.last_hit_entry;
+        let found = if lh_gen == self.mutation_gen
+            && let Some(rel_off) = gpu_va.checked_sub(lh_base)
             && (offset_align <= 1 || rel_off.is_multiple_of(offset_align))
+            && let Some(Some(e)) = self.slab.get(lh_idx)
+            && e.base_va == lh_base
             && let Some(avail) = u64::try_from(e.byte_len)
                 .unwrap_or(0)
                 .checked_sub(rel_off)
             && avail >= len
         {
-            Some((c_base, c_idx))
+            Some((lh_base, lh_idx))
         } else {
-            let hit = self.find_covering_entry_slot(gpu_va, len, offset_align);
-            if let Some((b, idx)) = hit
-                && let Some(slot) = self.lookup_cache.get_mut(lslot)
+            let lslot = Self::lookup_slot(gpu_va);
+            if let Some(&(c_va, c_base, c_idx, c_gen)) = self.lookup_cache.get(lslot)
+                && c_va == gpu_va
+                && c_gen == self.mutation_gen
+                && let Some(Some(e)) = self.slab.get(c_idx)
+                && e.base_va == c_base
+                && let Some(rel_off) = gpu_va.checked_sub(c_base)
+                && (offset_align <= 1 || rel_off.is_multiple_of(offset_align))
+                && let Some(avail) = u64::try_from(e.byte_len)
+                    .unwrap_or(0)
+                    .checked_sub(rel_off)
+                && avail >= len
             {
-                *slot = (gpu_va, b, idx, self.mutation_gen);
+                self.last_hit_entry = (c_base, c_idx, self.mutation_gen);
+                Some((c_base, c_idx))
+            } else {
+                let hit = self.find_covering_entry_slot(gpu_va, len, offset_align);
+                if let Some((b, idx)) = hit {
+                    self.last_hit_entry = (b, idx, self.mutation_gen);
+                    if let Some(slot) = self.lookup_cache.get_mut(lslot) {
+                        *slot = (gpu_va, b, idx, self.mutation_gen);
+                    }
+                }
+                hit
             }
-            hit
         };
         let Some((entry_base, slab_idx)) = found else {
             return Ok(None);

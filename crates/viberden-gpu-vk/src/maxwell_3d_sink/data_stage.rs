@@ -111,7 +111,11 @@ pub(super) struct DataStage {
     pub(super) perf: Arc<Vk3dPerfAtomics>,
     pub(super) preamble_arc_pool: PreambleArcPool,
     pub(super) local_preamble_arc_pool: Vec<Arc<CachedDrawPreamblePayload>>,
-    pub(super) recycled_preamble_box: Option<Box<LastDrawPreambleCache>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "the boxes themselves are recycled into ByDrawState"
+    )]
+    pub(super) recycled_preamble_boxes: Vec<Box<LastDrawPreambleCache>>,
     pub(super) compute_dummy_target: ActiveSessionKey,
     pub(super) scratch_cbufs: Vec<(ShaderStage, u32, CbufData)>,
     pub(super) scratch_compute_cbufs: Vec<(ShaderStage, u32, CbufData)>,
@@ -485,62 +489,42 @@ impl DataStage {
         reason = "on the path of every draw or dispatch"
     )]
     pub(super) fn prime_draw_scratch_from(&mut self, recycled: &mut RecycledDrawScratch) {
-        if let Some(v) = recycled.cbufs.take()
-            && v.capacity() > self.scratch_cbufs.capacity()
-        {
-            self.scratch_cbufs = v;
+        macro_rules! swap_if_larger {
+            ($dst:expr, $src:expr) => {
+                if let Some(ref mut v) = $src
+                    && v.capacity() > $dst.capacity()
+                {
+                    if $dst.capacity() == 0 {
+                        if let Some(taken) = $src.take() {
+                            $dst = taken;
+                        }
+                    } else {
+                        std::mem::swap(&mut $dst, v);
+                    }
+                }
+            };
         }
-        if let Some(v) = recycled.cbuf_ids.take()
-            && v.capacity() > self.scratch_cbuf_ids.capacity()
-        {
-            self.scratch_cbuf_ids = v;
-        }
-        if let Some(v) = recycled.resident_ubos.take()
-            && v.capacity() > self.scratch_resident_ubos.capacity()
-        {
-            self.scratch_resident_ubos = v;
-        }
-        if let Some(v) = recycled.vertex_buffers.take()
-            && v.capacity() > self.scratch_vertex_buffers.capacity()
-        {
-            self.scratch_vertex_buffers = v;
-        }
-        if let Some(v) = recycled.resident_vbs.take()
-            && v.capacity() > self.scratch_resident_vbs.capacity()
-        {
-            self.scratch_resident_vbs = v;
-        }
-        if let Some(v) = recycled.tex_handles_vs.take()
-            && v.capacity() > self.scratch_tex_handles_vs.capacity()
-        {
-            self.scratch_tex_handles_vs = v;
-        }
-        if let Some(v) = recycled.tex_handles_fs.take()
-            && v.capacity() > self.scratch_tex_handles_fs.capacity()
-        {
-            self.scratch_tex_handles_fs = v;
-        }
-        if let Some(v) = recycled.blend_states.take()
-            && v.capacity() > self.scratch_blend_states.capacity()
-        {
-            self.scratch_blend_states = v;
-        }
+        swap_if_larger!(self.scratch_cbufs, recycled.cbufs);
+        swap_if_larger!(self.scratch_cbuf_ids, recycled.cbuf_ids);
+        swap_if_larger!(self.scratch_resident_ubos, recycled.resident_ubos);
+        swap_if_larger!(self.scratch_vertex_buffers, recycled.vertex_buffers);
+        swap_if_larger!(self.scratch_resident_vbs, recycled.resident_vbs);
+        swap_if_larger!(self.scratch_tex_handles_vs, recycled.tex_handles_vs);
+        swap_if_larger!(self.scratch_tex_handles_fs, recycled.tex_handles_fs);
+        swap_if_larger!(self.scratch_blend_states, recycled.blend_states);
         if self.scratch_vertex_layout.streams.capacity() == 0
             && self.scratch_vertex_layout.attributes.capacity() == 0
             && let Some(v) = recycled.vertex_layout.take()
         {
             self.scratch_vertex_layout = v;
         }
-        if self.scratch_ssbo_acc.slices.capacity() == 0
-            && let Some(v) = recycled.fetched_ssbos.take()
+        if let Some(ref v) = recycled.fetched_ssbos
+            && v.slices.capacity() > self.scratch_ssbo_acc.slices.capacity()
+            && let Some(taken) = recycled.fetched_ssbos.take()
         {
-            self.recycle_fetched_ssbos(v);
+            self.recycle_fetched_ssbos(taken);
         }
-        if let Some(v) = recycled.early_copies.take()
-            && v.capacity() > self.scratch_early_copies.capacity()
-        {
-            self.scratch_early_copies = v;
-        }
+        swap_if_larger!(self.scratch_early_copies, recycled.early_copies);
     }
 
     #[inline(always)]
@@ -941,12 +925,12 @@ impl DataStage {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let root_tables = cmd.native_root_tables.as_deref();
-        let mut vs = std::mem::take(&mut self.scratch_tex_handles_vs);
-        let mut fs = std::mem::take(&mut self.scratch_tex_handles_fs);
-        vs.clear();
-        fs.clear();
-        if !vs_textures.is_empty()
-            && let Err(err) = read_stage_tex_handles(
+        if vs_textures.is_empty() {
+            out.vs.clear();
+        } else {
+            let mut vs = std::mem::take(&mut self.scratch_tex_handles_vs);
+            vs.clear();
+            if let Err(err) = read_stage_tex_handles(
                 first_stage(cmd),
                 vs_textures,
                 &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
@@ -957,14 +941,18 @@ impl DataStage {
                 Some(&mut self.cbuf_read_cache),
                 bus,
                 &mut vs,
-            )
-        {
-            self.scratch_tex_handles_vs = vs;
-            self.scratch_tex_handles_fs = fs;
-            return Err(err);
+            ) {
+                self.scratch_tex_handles_vs = vs;
+                return Err(err);
+            }
+            out.vs = vs;
         }
-        if !fs_textures.is_empty()
-            && let Err(err) = read_stage_tex_handles(
+        if fs_textures.is_empty() {
+            out.fs.clear();
+        } else {
+            let mut fs = std::mem::take(&mut self.scratch_tex_handles_fs);
+            fs.clear();
+            if let Err(err) = read_stage_tex_handles(
                 ShaderStage::Fragment,
                 fs_textures,
                 &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
@@ -975,14 +963,12 @@ impl DataStage {
                 Some(&mut self.cbuf_read_cache),
                 bus,
                 &mut fs,
-            )
-        {
-            self.scratch_tex_handles_vs = vs;
-            self.scratch_tex_handles_fs = fs;
-            return Err(err);
+            ) {
+                self.scratch_tex_handles_fs = fs;
+                return Err(err);
+            }
+            out.fs = fs;
         }
-        out.vs = vs;
-        out.fs = fs;
         Ok(())
     }
 

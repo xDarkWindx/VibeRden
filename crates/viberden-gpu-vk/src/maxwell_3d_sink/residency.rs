@@ -779,8 +779,8 @@ impl DataStage {
             p.cbuf_plan.clear();
             self.local_preamble_arc_pool.push(arc);
         }
-        if self.recycled_preamble_box.is_none() {
-            self.recycled_preamble_box = Some(cached);
+        if self.recycled_preamble_boxes.len() < 16 {
+            self.recycled_preamble_boxes.push(cached);
         }
     }
 

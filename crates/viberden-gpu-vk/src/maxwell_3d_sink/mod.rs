@@ -441,7 +441,7 @@ impl VkMaxwell3dSink {
             perf: Arc::clone(&perf),
             preamble_arc_pool: Arc::clone(&preamble_arc_pool),
             local_preamble_arc_pool: Vec::with_capacity(MAX_RECYCLED_PREAMBLE_ARCS),
-            recycled_preamble_box: None,
+            recycled_preamble_boxes: Vec::with_capacity(16),
             compute_dummy_target,
             scratch_cbufs: Vec::new(),
             scratch_compute_cbufs: Vec::new(),

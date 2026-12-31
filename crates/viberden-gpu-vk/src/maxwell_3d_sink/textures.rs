@@ -229,6 +229,109 @@ pub(super) fn read_stage_tex_handles(
     bus: &mut dyn GpuMemoryBus,
     out_handles: &mut Vec<(u32, u32)>,
 ) -> Result<(), GpuExecError> {
+    out_handles.clear();
+    out_handles.reserve(bindings.len());
+    // Fast path: 99%+ of texture handles live in a root table or an already-fetched constant
+    // buffer, avoiding the 256-byte stack scratch, `min_off`/`max_end` pre-scan, and cache probes.
+    let mut cached_borrowed: Option<(u32, u32, &[u8])> = None;
+    for (idx, tex) in bindings.iter().enumerate() {
+        let cb_slot = tex.cbuf_binding.unwrap_or(tex_cb_index);
+        if NativeRootTables::is_bank(cb_slot) {
+            let handle = viberden_shader::ir::read_handle(tex.cbuf_byte_offset, |offset| {
+                read_native_root_table_word(
+                    native_root_tables,
+                    cb_slot,
+                    offset,
+                    "maxwell3d_tex_handle_oob",
+                )
+            })?;
+            out_handles.push(TextureHandle::decode_pair(handle, via_header_index));
+            continue;
+        }
+        let borrowed_entry = match cached_borrowed {
+            Some(entry) if entry.0 == cb_slot => Some((entry.1, entry.2)),
+            _ => {
+                let cb_idx = usize::try_from(cb_slot)
+                    .ok()
+                    .filter(|&i| i < stage_cbufs.len())
+                    .ok_or(GpuExecError::InvalidSurface(
+                        "maxwell3d_tex_cb_out_of_range",
+                    ))?;
+                let tex_cb = stage_cbufs
+                    .get(cb_idx)
+                    .and_then(|c| *c)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_tex_cbuf"))?;
+                if let Some((_, _, data)) = already_fetched_cbufs
+                    .iter()
+                    .find(|(st, s, _)| *st == stage && *s == cb_slot)
+                {
+                    let sl = data.as_slice();
+                    cached_borrowed = Some((cb_slot, tex_cb.size, sl));
+                    Some((tex_cb.size, sl))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some((cb_size, sl)) = borrowed_entry {
+            let mut in_borrowed = true;
+            let handle_res = viberden_shader::ir::read_handle(tex.cbuf_byte_offset, |offset| {
+                let end_u64 = u64::from(offset)
+                    .checked_add(4)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_tex_handle_oob"))?;
+                if end_u64 <= u64::from(cb_size)
+                    && let (Ok(start), Ok(end)) =
+                        (usize::try_from(offset), usize::try_from(end_u64))
+                    && let Some(chunk) = sl.get(start..end)
+                {
+                    let mut raw = [0u8; 4];
+                    raw.copy_from_slice(chunk);
+                    Ok(u32::from_le_bytes(raw))
+                } else {
+                    in_borrowed = false;
+                    Err(GpuExecError::InvalidSurface("maxwell3d_tex_handle_oob"))
+                }
+            });
+            if in_borrowed {
+                out_handles.push(TextureHandle::decode_pair(handle_res?, via_header_index));
+                continue;
+            }
+        }
+        return read_stage_tex_handles_slow(
+            stage,
+            &bindings[idx..],
+            stage_cbufs,
+            already_fetched_cbufs,
+            native_root_tables,
+            tex_cb_index,
+            via_header_index,
+            cbuf_cache,
+            bus,
+            out_handles,
+        );
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "cold fallback for texture handles stored outside already-fetched stage constant buffers"
+)]
+fn read_stage_tex_handles_slow(
+    stage: ShaderStage,
+    bindings: &[Texture2dBinding],
+    stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+    already_fetched_cbufs: &[(ShaderStage, u32, CbufData)],
+    native_root_tables: Option<&NativeRootTables>,
+    tex_cb_index: u32,
+    via_header_index: bool,
+    cbuf_cache: Option<&mut CbufReadCache>,
+    bus: &mut dyn GpuMemoryBus,
+    out_handles: &mut Vec<(u32, u32)>,
+) -> Result<(), GpuExecError> {
     const STACK_BATCH_CAP: usize = 256;
     enum CachedTexCbSlice<'a> {
         Borrowed(&'a [u8]),
@@ -244,8 +347,6 @@ pub(super) fn read_stage_tex_handles(
         None,
     }
     let mut cbuf_cache = cbuf_cache;
-    out_handles.clear();
-    out_handles.reserve(bindings.len());
     let mut cached_slot: Option<(u32, Maxwell3dConstBufferBinding, CachedTexCbSlice<'_>)> = None;
     for tex in bindings {
         let cb_slot = tex.cbuf_binding.unwrap_or(tex_cb_index);

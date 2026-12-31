@@ -590,6 +590,7 @@ pub(super) struct CachedDrawPreamblePayload {
     pub(super) vs_cpu_read_uses_bindless: bool,
     pub(super) fs_cpu_read_cbuf_fixed: u32,
     pub(super) fs_cpu_read_uses_bindless: bool,
+    pub(super) has_writable_si: bool,
     pub(super) blend_states: Vec<BlendState>,
     pub(super) cbuf_plan: Vec<PrecomputedDrawCbuf>,
 }

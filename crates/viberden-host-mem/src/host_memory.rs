@@ -1451,6 +1451,10 @@ pub struct HostMemory<T, L> {
     /// Per-2 MiB physical DRAM region armed-invalidation mirror of
     /// [`PageLedger::region_armed_invalidation_epoch`].
     region_armed_invalidation_epochs: Box<[AtomicU64]>,
+    /// Per-64 KiB physical DRAM sub-region armed-invalidation mirror of
+    /// [`PageLedger::subregion_armed_invalidation_epoch`]. Updated with `Release` BEFORE
+    /// `region_armed_invalidation_epochs` and `armed_invalidation_epoch`.
+    subregion_armed_invalidation_epochs: Box<[AtomicU32]>,
     /// Lock-free per-4 KiB guest page mirror of [`PageLedger::packed_page_stamp`]: bits `0..62`
     /// hold `ContentEpoch`, bit 63 (`PAGE_STAMP_GPU_DIRTY_BIT`) flags active GPU ownership
     /// without a `stamped_beside_producer` exemption and bit 62 (`PAGE_STAMP_CLOSED_BIT`) a page
@@ -1662,6 +1666,13 @@ impl<T, L> HostMemory<T, L> {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let total_guest_pages = device_memory.total_guest_pages();
+        let subregion_count = usize::try_from(total_guest_pages.div_ceil(16))
+            .unwrap_or(1)
+            .max(1);
+        let subregion_armed_invalidation_epochs = (0..subregion_count)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let page_stamp_count = usize::try_from(total_guest_pages).map_err(|_| {
             HostMemoryError::PhysicalRangeOverflow {
                 paddr: GuestPAddr::new(0),
@@ -1730,6 +1741,7 @@ impl<T, L> HostMemory<T, L> {
             non_inline_region_wide_epochs,
             non_inline_page_buckets,
             region_armed_invalidation_epochs,
+            subregion_armed_invalidation_epochs,
             page_stamp_mirror,
             content_epochs,
             ungated_inline_writes: AtomicBool::new(false),
@@ -2081,6 +2093,14 @@ impl<T, L> HostMemory<T, L> {
         let next = ledger.armed_invalidation_epoch();
         if self.armed_invalidation_epoch.load(Ordering::Relaxed) != next {
             (self.begun_armed_invalidation_epoch).store(next, Ordering::Release);
+            // Publish fine 64 KiB sub-regions BEFORE coarse 2 MiB regions BEFORE global armed
+            // epoch so lock-free readers checking `armed -> region -> subregion` never miss a
+            // concurrent invalidation (sound on weak ARM64 and x86-64).
+            for (sub, ep) in ledger.drain_dirty_armed_subregions() {
+                if let Some(slot) = self.subregion_armed_invalidation_epochs.get(sub) {
+                    slot.store(ep, Ordering::Release);
+                }
+            }
             for (reg, ep) in ledger.drain_dirty_armed_regions() {
                 if let Some(slot) = self.region_armed_invalidation_epochs.get(reg) {
                     slot.store(ep, Ordering::Release);
@@ -2363,6 +2383,29 @@ impl<T, L> HostMemory<T, L> {
         })
     }
 
+    /// Returns the monotonic armed-invalidation counter for 64 KiB physical sub-region
+    /// `subregion_idx` (`phys_page >> 4`), bumped only when an RO-armed page in that exact
+    /// 64 KiB block is written, unwatched, or claimed by a GPU producer.
+    #[inline]
+    #[must_use]
+    pub fn physical_subregion_armed_invalidation_epoch(&self, subregion_idx: usize) -> Option<u32> {
+        self.subregion_armed_invalidation_epochs
+            .get(subregion_idx)
+            .map(|slot| slot.load(Ordering::Acquire))
+    }
+
+    /// Checks whether every `(subregion_idx, expected_epoch)` pair matches its live 64 KiB
+    /// sub-region armed-invalidation epoch in a single slice scan.
+    #[must_use]
+    pub fn all_subregion_armed_epochs_match(&self, pairs: &[(usize, u32)]) -> bool {
+        let epochs = &self.subregion_armed_invalidation_epochs;
+        pairs.iter().all(|&(sub_idx, expected)| {
+            epochs
+                .get(sub_idx)
+                .is_some_and(|slot| slot.load(Ordering::Acquire) == expected)
+        })
+    }
+
     /// Returns a deterministic digest mixing the `Acquire`-loaded write epoch of each distinct
     /// 2 MiB physical DRAM region touched by `ranges` (`[O1]`) together with the coalesced
     /// `(paddr, len)` physical range identity (`#378 [D1/D2]`).
@@ -2591,6 +2634,35 @@ impl<T, L> HostMemory<T, L> {
             let first_page = (region as u64) << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
             let end_page =
                 (region as u64).saturating_add(1) << viberden_types::REGION_WRITE_EPOCH_PAGE_SHIFT;
+            let lo = stamps.partition_point(|&(p, _)| p.get() < first_page);
+            let hi = stamps.partition_point(|&(p, _)| p.get() < end_page);
+            if let Some(tracked) = stamps.get(lo..hi) {
+                for &(page, expected) in tracked {
+                    if mirror.stamp(page.get()) != Some(expected.get()) {
+                        out_dirty_pages.push(page);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Lock-free scan over all `(page, expected_epoch)` sub-slices of `stamps` falling within
+    /// 64 KiB `subregions`, appending changed pages into `out_dirty_pages`.
+    pub fn find_dirty_physical_pages_in_subregions(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        subregions: &[usize],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        if subregions.is_empty() || stamps.is_empty() {
+            return true;
+        }
+        let mirror = &self.page_stamp_mirror;
+        for &sub in subregions {
+            let first_page = (sub as u64) << viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT;
+            let end_page = (sub as u64).saturating_add(1)
+                << viberden_types::SUBREGION_ARMED_EPOCH_PAGE_SHIFT;
             let lo = stamps.partition_point(|&(p, _)| p.get() < first_page);
             let hi = stamps.partition_point(|&(p, _)| p.get() < end_page);
             if let Some(tracked) = stamps.get(lo..hi) {
@@ -3158,6 +3230,7 @@ impl<T, L> HostMemory<T, L> {
             true,
             None,
             None,
+            None,
         )?;
         Ok((pre, post))
     }
@@ -3174,9 +3247,11 @@ impl<T, L> HostMemory<T, L> {
         work_seq: WorkSeq,
         out_restamped: &mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>,
         out_reg_transitions: &mut Vec<(usize, u64, u64)>,
+        out_subreg_transitions: &mut Vec<(usize, u32, u32)>,
     ) -> Result<(u64, u64, bool), HostMemoryError> {
         out_restamped.clear();
         out_reg_transitions.clear();
+        out_subreg_transitions.clear();
         self.mark_image_producer_physical_ranges_inner_ex(
             image_handle,
             ranges,
@@ -3185,6 +3260,7 @@ impl<T, L> HostMemory<T, L> {
             true,
             Some(out_restamped),
             Some(out_reg_transitions),
+            Some(out_subreg_transitions),
         )
     }
 
@@ -3224,6 +3300,7 @@ impl<T, L> HostMemory<T, L> {
             bump_epochs_if_unchanged,
             None,
             None,
+            None,
         )?;
         Ok((pre, post))
     }
@@ -3245,6 +3322,7 @@ impl<T, L> HostMemory<T, L> {
         bump_epochs_if_unchanged: bool,
         preserve_beside_out: Option<&mut Vec<(PageIndex, ContentEpoch, ContentEpoch)>>,
         mut reg_transitions_out: Option<&mut Vec<(usize, u64, u64)>>,
+        mut subreg_transitions_out: Option<&mut Vec<(usize, u32, u32)>>,
     ) -> Result<(u64, u64, bool), HostMemoryError> {
         let Some(_admission) = self.admission.try_enter() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
@@ -3329,12 +3407,50 @@ impl<T, L> HostMemory<T, L> {
                         .unwrap_or(max_reg)
                         .min(max_reg);
                     for r in r0..=r1 {
-                        if !regs_out.iter().any(|&(existing, _, _)| existing == r)
+                        if regs_out.last().is_none_or(|&(last_r, _, _)| last_r != r)
                             && let Some(slot) = self.region_armed_invalidation_epochs.get(r)
                         {
                             let pre_r = slot.load(Ordering::Acquire);
                             regs_out.push((r, pre_r, pre_r));
                         }
+                    }
+                }
+            }
+        }
+        if let Some(subs_out) = subreg_transitions_out.as_deref_mut() {
+            const MAX_CAPTURED_SUBREG_TRANSITIONS: usize = 256;
+            subs_out.clear();
+            let sub_count = self.subregion_armed_invalidation_epochs.len();
+            if sub_count > 0 {
+                let max_sub = sub_count.saturating_sub(1);
+                let mut overflow = false;
+                for &(start, end) in merged {
+                    if end <= start {
+                        continue;
+                    }
+                    let s0 = usize::try_from(start >> viberden_types::SUBREGION_ARMED_EPOCH_SHIFT)
+                        .unwrap_or(max_sub);
+                    let s1 = usize::try_from(
+                        end.saturating_sub(1) >> viberden_types::SUBREGION_ARMED_EPOCH_SHIFT,
+                    )
+                    .unwrap_or(max_sub)
+                    .min(max_sub);
+                    for s in s0..=s1 {
+                        if subs_out.last().is_some_and(|&(last_s, _, _)| last_s == s) {
+                            continue;
+                        }
+                        if subs_out.len() >= MAX_CAPTURED_SUBREG_TRANSITIONS {
+                            overflow = true;
+                            break;
+                        }
+                        if let Some(slot) = self.subregion_armed_invalidation_epochs.get(s) {
+                            let pre_s = slot.load(Ordering::Acquire);
+                            subs_out.push((s, pre_s, pre_s));
+                        }
+                    }
+                    if overflow {
+                        subs_out.clear();
+                        break;
                     }
                 }
             }
@@ -3438,6 +3554,13 @@ impl<T, L> HostMemory<T, L> {
             for (r, _, post_r) in regs_out.iter_mut() {
                 if let Some(slot) = self.region_armed_invalidation_epochs.get(*r) {
                     *post_r = slot.load(Ordering::Acquire);
+                }
+            }
+        }
+        if let Some(subs_out) = subreg_transitions_out.as_deref_mut() {
+            for (s, _, post_s) in subs_out.iter_mut() {
+                if let Some(slot) = self.subregion_armed_invalidation_epochs.get(*s) {
+                    *post_s = slot.load(Ordering::Acquire);
                 }
             }
         }

@@ -470,6 +470,7 @@ impl VkMaxwell3dSink {
             scratch_written_segments: Vec::new(),
             scratch_restamped_beside: Vec::new(),
             scratch_reg_transitions: Vec::new(),
+            scratch_subreg_transitions: Vec::new(),
             scratch_early_copies: Vec::new(),
             scratch_ctx_rts: Vec::new(),
             scratch_ctx_formats: Vec::new(),

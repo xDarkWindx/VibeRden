@@ -1917,9 +1917,11 @@ impl CachedBindlessHeapState {
             } else if !mapping_changed
                 && cur_armed.is_some()
                 && (header_pool.address.get() == 0
-                    || (!self.tic_page_stamps.is_empty() && self.tic_region_epochs.is_valid(bus)))
+                    || (!self.tic_page_stamps.is_empty()
+                        && self.tic_region_epochs.is_valid_or_settle(bus)))
                 && (sampler_pool.address.get() == 0
-                    || (!self.tsc_page_stamps.is_empty() && self.tsc_region_epochs.is_valid(bus)))
+                    || (!self.tsc_page_stamps.is_empty()
+                        && self.tsc_region_epochs.is_valid_or_settle(bus)))
                 && (self.watched_ranges.is_empty()
                     || (!self.watched_region_epochs.is_empty()
                         && bus.all_physical_region_armed_epochs_match(&self.watched_region_epochs)
@@ -1994,7 +1996,7 @@ impl CachedBindlessHeapState {
                 true
             } else if !self.tic_page_stamps.is_empty() && self.tic_unarmed_pages.is_empty() {
                 (self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
-                    || (!mapping_changed && self.tic_region_epochs.is_valid(bus) && {
+                    || (!mapping_changed && self.tic_region_epochs.is_valid_or_settle(bus) && {
                         if cur_armed.is_some() {
                             self.tic_armed_epoch = cur_armed;
                         }
@@ -2003,7 +2005,7 @@ impl CachedBindlessHeapState {
             } else if !self.tic_page_stamps.is_empty() {
                 let armed_ok = (self.tic_armed_epoch.is_some()
                     && cur_armed == self.tic_armed_epoch)
-                    || (!mapping_changed && self.tic_region_epochs.is_valid(bus) && {
+                    || (!mapping_changed && self.tic_region_epochs.is_valid_or_settle(bus) && {
                         if cur_armed.is_some() {
                             self.tic_armed_epoch = cur_armed;
                         }
@@ -2049,7 +2051,7 @@ impl CachedBindlessHeapState {
                 true
             } else if !self.tsc_page_stamps.is_empty() && self.tsc_unarmed_pages.is_empty() {
                 (self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
-                    || (!mapping_changed && self.tsc_region_epochs.is_valid(bus) && {
+                    || (!mapping_changed && self.tsc_region_epochs.is_valid_or_settle(bus) && {
                         if cur_armed.is_some() {
                             self.tsc_armed_epoch = cur_armed;
                         }
@@ -2058,7 +2060,7 @@ impl CachedBindlessHeapState {
             } else if !self.tsc_page_stamps.is_empty() {
                 let armed_ok = (self.tsc_armed_epoch.is_some()
                     && cur_armed == self.tsc_armed_epoch)
-                    || (!mapping_changed && self.tsc_region_epochs.is_valid(bus) && {
+                    || (!mapping_changed && self.tsc_region_epochs.is_valid_or_settle(bus) && {
                         if cur_armed.is_some() {
                             self.tsc_armed_epoch = cur_armed;
                         }
@@ -2219,7 +2221,7 @@ impl CachedBindlessHeapState {
                 if !tic_mapping_changed
                     && tic_armed
                     && ((self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
-                        || self.tic_region_epochs.is_valid(bus))
+                        || self.tic_region_epochs.is_valid_or_settle(bus))
                 {
                     // TIC pool armed epoch or 2 MiB region(s) untouched: skip GMMU range walk.
                     if cur_armed.is_some() && !self.tic_page_stamps.is_empty() {
@@ -2228,7 +2230,7 @@ impl CachedBindlessHeapState {
                 } else if !tic_mapping_changed
                     && tic_partial
                     && ((self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
-                        || self.tic_region_epochs.is_valid(bus)
+                        || self.tic_region_epochs.is_valid_or_settle(bus)
                         || bus.validate_gpu_page_epochs(&self.tic_page_stamps))
                     && {
                         let expected_bytes = self.tic_words.len().saturating_mul(32);
@@ -2482,7 +2484,7 @@ impl CachedBindlessHeapState {
                 if !tsc_mapping_changed
                     && tsc_armed
                     && ((self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
-                        || self.tsc_region_epochs.is_valid(bus))
+                        || self.tsc_region_epochs.is_valid_or_settle(bus))
                 {
                     // TSC pool armed epoch or 2 MiB region(s) untouched: skip GMMU range walk.
                     if cur_armed.is_some() && !self.tsc_page_stamps.is_empty() {
@@ -2491,7 +2493,7 @@ impl CachedBindlessHeapState {
                 } else if !tsc_mapping_changed
                     && tsc_partial
                     && ((self.tsc_armed_epoch.is_some() && cur_armed == self.tsc_armed_epoch)
-                        || self.tsc_region_epochs.is_valid(bus)
+                        || self.tsc_region_epochs.is_valid_or_settle(bus)
                         || bus.validate_gpu_page_epochs(&self.tsc_page_stamps))
                     && {
                         let expected_bytes = self.tsc_words.len().saturating_mul(32);

@@ -141,6 +141,7 @@ pub(super) struct DataStage {
         viberden_types::ContentEpoch,
     )>,
     pub(super) scratch_reg_transitions: Vec<(usize, u64, u64)>,
+    pub(super) scratch_subreg_transitions: Vec<(usize, u32, u32)>,
     pub(super) scratch_early_copies: Vec<EarlyCopy>,
     pub(super) scratch_ctx_rts: Vec<Option<Maxwell3dRenderTarget>>,
     pub(super) scratch_ctx_formats: Vec<MaxwellRtFormat>,

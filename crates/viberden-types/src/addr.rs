@@ -29,6 +29,16 @@ pub const REGION_WRITE_EPOCH_BYTES: u64 = 1_u64 << REGION_WRITE_EPOCH_SHIFT;
 /// Right-shift converting a 4 KiB [`PageIndex`] into a physical region write-epoch bucket index.
 pub const REGION_WRITE_EPOCH_PAGE_SHIFT: u32 = REGION_WRITE_EPOCH_SHIFT - GUEST_PAGE_SHIFT;
 
+/// Log2 of the physical 64 KiB armed-invalidation sub-region size (`16` guest 4 KiB pages).
+pub const SUBREGION_ARMED_EPOCH_SHIFT: u32 = 16;
+
+/// Physical 64 KiB armed-invalidation sub-region size in bytes (`64 KiB`).
+pub const SUBREGION_ARMED_EPOCH_BYTES: u64 = 1_u64 << SUBREGION_ARMED_EPOCH_SHIFT;
+
+/// Right-shift converting a 4 KiB [`PageIndex`] into a 64 KiB armed-invalidation sub-region index.
+pub const SUBREGION_ARMED_EPOCH_PAGE_SHIFT: u32 =
+    SUBREGION_ARMED_EPOCH_SHIFT - GUEST_PAGE_SHIFT;
+
 /// Size of a 32-bit command/register word in bytes.
 pub const WORD_BYTES: u64 = 4;
 

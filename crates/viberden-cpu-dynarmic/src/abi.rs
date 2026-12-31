@@ -973,9 +973,17 @@ pub struct ColdBlockVtable {
     pub translate_ahead:
         unsafe extern "C" fn(*mut ViberdenDynarmicHandle, *mut c_void, *const u64, u32, u64) -> u32,
     /// `viberden_dynarmic_translated_blocks(handle, out_blocks, capacity, out_count)`.
-    pub translated_blocks:
-        unsafe extern "C" fn(*const ViberdenDynarmicHandle, *mut u64, u32, *mut u32) -> u32,
+    pub translated_blocks: ListBlocksFn,
+    /// `viberden_dynarmic_watch_runs(handle, on)`.
+    pub watch_runs: unsafe extern "C" fn(*mut ViberdenDynarmicHandle, u32) -> u32,
+    /// `viberden_dynarmic_run_blocks(handle, out_blocks, capacity, out_count)`.
+    pub run_blocks: ListBlocksFn,
 }
+
+/// Writes up to `capacity` blocks to `out_blocks`, unless it is null, and how many there are to
+/// `out_count`.
+pub type ListBlocksFn =
+    unsafe extern "C" fn(*const ViberdenDynarmicHandle, *mut u64, u32, *mut u32) -> u32;
 
 /// `VIBERDEN_AHEAD_FAILED`.
 pub const AHEAD_FAILED: u32 = u32::MAX;

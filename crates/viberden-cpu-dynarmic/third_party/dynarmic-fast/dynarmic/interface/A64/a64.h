@@ -103,6 +103,13 @@ public:
     /// The blocks that this core has a translation of, as PrecompileBlock takes them.
     std::vector<std::uint64_t> TranslatedBlocks() const;
 
+    /// With `on`, notes from now on which blocks the guest runs. It finds each once through the
+    /// dispatcher, so the next moments are slower. Without, stops and forgets them.
+    void WatchRuns(bool on);
+    /// The blocks that ran since the watch began, in the order of their first run. One whose code
+    /// changed meanwhile may come twice.
+    std::vector<std::uint64_t> RunBlocks() const;
+
     /**
      * Reset CPU state to state at startup. Does not clear code cache.
      * Cannot be called from a callback.

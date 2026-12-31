@@ -818,6 +818,20 @@ public:
         return out;
     }
 
+    void WatchRuns(bool on) {
+        ASSERT(!is_executing);
+        emitter.run_blocks = {};
+        emitter.watches_runs = on && shared == nullptr;
+        if (emitter.watches_runs) {
+            emitter.UndoLinks();
+            jit_state.ResetRSB();
+        }
+    }
+
+    std::vector<u64> RunBlocks() const {
+        return emitter.run_blocks;
+    }
+
     std::vector<Jit::JitBlockMapEntry> GetBlockMap() const {
         std::vector<Jit::JitBlockMapEntry> out;
         out.reserve(emitter.block_descriptors.size());
@@ -892,7 +906,13 @@ private:
             ++conf.counters->block_lookups;
         }
         const IR::LocationDescriptor here = GetCurrentLocation();
-        if (IsCold(jit_state.pc) && !emitter.GetBasicBlock(here)) {
+        if (shared == nullptr) {
+            if (const auto known = emitter.block_descriptors.find(here); known != emitter.block_descriptors.end()) {
+                emitter.Runs(here, known->second);
+                return known->second.entrypoint;
+            }
+        }
+        if (IsCold(jit_state.pc)) {
             ++code_stats.cold_stops;
             emitter.ForgetDispatchTarget(here);
             HaltExecution(HaltReason::UserDefined5);
@@ -952,7 +972,9 @@ public:
         if (!WarmSpaceLeft()) {
             return false;
         }
+        emitter.translates_ahead = true;
         static_cast<void>(GetBlock(descriptor));
+        emitter.translates_ahead = false;
         return true;
     }
 
@@ -1051,12 +1073,15 @@ private:
     /// dispatcher, which only knows the PC: it would find the picking block again, forever. All three
     /// cover the same guest code, so an invalidation also takes them together.
     void CompileByteCopy(const A64::LocationDescriptor& picker) {
+        // For the same reason they are always linked, and the watch does not name them.
+        const bool watched = std::exchange(emitter.watches_runs, false);
         for (const auto kind : {A64::BlockKind::ByteCopyNarrow, A64::BlockKind::ByteCopyWide}) {
             const auto half = picker.SetKind(kind);
             if (!emitter.GetBasicBlock(half)) {
                 CompileBlock(half);
             }
         }
+        emitter.watches_runs = watched;
     }
 
     /// EDEN_JIT_CHAIN=1: while the block just emitted ends in a link slot to a
@@ -1850,6 +1875,14 @@ Jit::CodeStats Jit::GetCodeStats() const {
 
 std::vector<u64> Jit::TranslatedBlocks() const {
     return impl->TranslatedBlocks();
+}
+
+void Jit::WatchRuns(bool on) {
+    impl->WatchRuns(on);
+}
+
+std::vector<u64> Jit::RunBlocks() const {
+    return impl->RunBlocks();
 }
 
 std::vector<Jit::JitBlockMapEntry> Jit::GetBlockMap() const {

@@ -1814,7 +1814,7 @@ void A64EmitX64::EmitFritchiiLink(const IR::LocationDescriptor& target, IR::Loca
     const bool checked = backward_halt_checks
                            ? A64::LocationDescriptor{target}.PC() <= loop_bound
                            : checked_by_default;
-    const auto next_bb = GetBasicBlock(target);
+    const CodePtr next = LinkTarget(target);
     if (compact_links) {
         // Both stubs exist before the slot is recorded: Unpatch rewrites it to the link stub.
         static_cast<void>(LinkStub(target));
@@ -1827,7 +1827,7 @@ void A64EmitX64::EmitFritchiiLink(const IR::LocationDescriptor& target, IR::Loca
             AlignPatchField(1, 4);  // Fritchii (FRITCHII_JIT_SHARED): the jump's rel32
         }
         AddPatchLocation(target, EmitX64::PatchKind::Jmp);
-        EmitPatchJmp(target, next_bb ? next_bb->entrypoint : nullptr);
+        EmitPatchJmp(target, next);
         chain_target = target;
         chain_slot_end = code.getCurr();
         return;
@@ -1836,22 +1836,14 @@ void A64EmitX64::EmitFritchiiLink(const IR::LocationDescriptor& target, IR::Loca
         // LinkBlock's shape.
         code.cmp(dword[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)], 0);
         AddPatchLocation(target, EmitX64::PatchKind::Jz);
-        if (next_bb) {
-            EmitPatchJz(target, next_bb->entrypoint);
-        } else {
-            EmitPatchJz(target);
-        }
+        EmitPatchJz(target, next);
         code.mov(rax, A64::LocationDescriptor{target}.PC());
         code.mov(qword[code.ABI_JIT_PTR + offsetof(A64JitState, pc)], rax);
         code.ForceReturnFromRunCode();
     } else {
         // LinkBlockFast's shape.
         AddPatchLocation(target, EmitX64::PatchKind::Jmp);
-        if (next_bb) {
-            EmitPatchJmp(target, next_bb->entrypoint);
-        } else {
-            EmitPatchJmp(target);
-        }
+        EmitPatchJmp(target, next);
     }
 }
 
@@ -2798,20 +2790,12 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::LinkBlock terminal, IR::LocationD
             e.code.jne(force_exit);
             e.code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
             e.AddPatchLocation(terminal.next, EmitX64::PatchKind::Jg);
-            if (const auto next_bb = e.GetBasicBlock(terminal.next)) {
-                e.EmitPatchJg(terminal.next, next_bb->entrypoint);
-            } else {
-                e.EmitPatchJg(terminal.next);
-            }
+            e.EmitPatchJg(terminal.next, e.LinkTarget(terminal.next));
             e.code.L(force_exit);
         } else {
             e.code.cmp(dword[e.code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)], 0);
             e.AddPatchLocation(terminal.next, EmitX64::PatchKind::Jz);
-            if (const auto next_bb = e.GetBasicBlock(terminal.next)) {
-                e.EmitPatchJz(terminal.next, next_bb->entrypoint);
-            } else {
-                e.EmitPatchJz(terminal.next);
-            }
+            e.EmitPatchJz(terminal.next, e.LinkTarget(terminal.next));
         }
         e.code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
         e.code.mov(qword[e.code.ABI_JIT_PTR + offsetof(A64JitState, pc)], rax);
@@ -2835,11 +2819,7 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::LinkBlockFast terminal, IR::Locat
         e.EmitFritchiiLink(terminal.next, initial_location, false);
     } else if (e.conf.HasOptimization(OptimizationFlag::BlockLinking) && !is_single_step) {
         e.AddPatchLocation(terminal.next, EmitX64::PatchKind::Jmp);
-        if (auto next_bb = e.GetBasicBlock(terminal.next)) {
-            e.EmitPatchJmp(terminal.next, next_bb->entrypoint);
-        } else {
-            e.EmitPatchJmp(terminal.next);
-        }
+        e.EmitPatchJmp(terminal.next, e.LinkTarget(terminal.next));
     } else {
         e.code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
         e.code.mov(qword[e.code.ABI_JIT_PTR + offsetof(A64JitState, pc)], rax);
@@ -3179,6 +3159,20 @@ void A64EmitX64::ForgetDispatchTarget(const IR::LocationDescriptor& location) {
         return {location};
     }
     return {block.SetKind(A64::BlockKind::Normal), block.SetKind(A64::BlockKind::ByteCopyWide), block.SetKind(A64::BlockKind::ByteCopyNarrow)};
+}
+
+void A64EmitX64::UndoLinks() {
+    code.EnableWriting();
+    for (auto& [location, block] : block_descriptors) {
+        // The halves of a byte copy stay linked: the dispatcher does not find them.
+        if (block.is_linked && A64::LocationDescriptor{IR::LocationDescriptor{location}}.Kind() == A64::BlockKind::Normal) {
+            block.is_linked = false;
+            Patch(IR::LocationDescriptor{location}, nullptr);
+        }
+    }
+    code.DisableWriting();
+    ClearFastDispatchTable();
+    ClearIndirectSlots(false);
 }
 
 void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {

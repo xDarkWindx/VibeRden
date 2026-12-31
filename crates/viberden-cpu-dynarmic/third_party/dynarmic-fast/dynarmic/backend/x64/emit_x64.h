@@ -293,7 +293,8 @@ class EmitX64 {
 public:
     struct BlockDescriptor {
         CodePtr entrypoint;  // Entrypoint of emitted code
-        size_t size;         // Length in bytes of emitted code
+        u32 size;            // Length in bytes of emitted code
+        bool is_linked;      // Whether links go to it. If not, its next run comes through the dispatcher
     };
     static_assert(sizeof(BlockDescriptor) == 16);
 
@@ -338,6 +339,10 @@ public:
     /// The jump to `pass` for `cond`, the flags in EmitCond's reloaded form.
     void EmitCondJump(IR::Cond cond, Xbyak::Label& pass);
     BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
+    /// Where a link to the block goes, null to go through the dispatcher.
+    CodePtr LinkTarget(const IR::LocationDescriptor& target) const;
+    /// The dispatcher found `block` for the guest: from now on it is linked.
+    void Runs(const IR::LocationDescriptor& descriptor, BlockDescriptor& block);
     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
 
 #ifndef NDEBUG
@@ -375,6 +380,12 @@ public:
     ExceptionHandler exception_handler;
     ::Common::unordered_map<IR::LocationDescriptor, BlockDescriptor> block_descriptors;
     ::Common::unordered_map<IR::LocationDescriptor, PatchInformation> patch_information;
+    /// Blocks that are registered now were not asked for by the guest.
+    bool translates_ahead = false;
+    /// Notes in `run_blocks` which blocks the guest runs, each at its first run since then. Nothing
+    /// links to a block before that, so that the run comes through the dispatcher and is seen.
+    bool watches_runs = false;
+    std::vector<u64> run_blocks;
     /// Fritchii (FRITCHII_JIT_SHARED_FASTMEM_MARKS): set by the A64 emitter only; null = per-core.
     std::shared_ptr<SharedFastmemMarks> shared_fastmem_marks;
     /// Fritchii (FRITCHII_JIT_SHARED): set when this emitter's cache is run by every guest core of

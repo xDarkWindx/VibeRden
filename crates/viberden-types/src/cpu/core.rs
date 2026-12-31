@@ -268,6 +268,13 @@ pub trait CpuCore<E: CpuEnv>: Sized {
     /// Appends the blocks that it has a translation of. What the numbers mean is its own matter.
     fn translated_blocks(&self, _out: &mut Vec<u64>) {}
 
+    /// Notes from now on which blocks the guest runs, or stops and forgets them. The beginning costs
+    /// some milliseconds, and each block a little at its next run.
+    fn watch_runs(&mut self, _on: bool) {}
+
+    /// Appends the blocks that ran since the watch began, in the order of their first run.
+    fn run_blocks(&self, _out: &mut Vec<u64>) {}
+
     /// Appends compiled host JIT block descriptors for offline profiler attribution. No-op for
     /// interpreters and backends without a block map export.
     fn dump_jit_block_map(&self, _out: &mut Vec<JitBlockMapEntry>) {}

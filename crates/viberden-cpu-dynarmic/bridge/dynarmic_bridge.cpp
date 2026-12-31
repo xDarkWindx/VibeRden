@@ -31,6 +31,8 @@
 #pragma comment(linker, "/export:viberden_dynarmic_dump_block_map")
 #pragma comment(linker, "/export:viberden_dynarmic_translate_ahead")
 #pragma comment(linker, "/export:viberden_dynarmic_translated_blocks")
+#pragma comment(linker, "/export:viberden_dynarmic_watch_runs")
+#pragma comment(linker, "/export:viberden_dynarmic_run_blocks")
 #endif
 #pragma comment(linker, "/export:viberden_dynarmic_a32_query_abi")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_create")
@@ -1543,8 +1545,9 @@ VIBERDEN_API uint32_t viberden_dynarmic_translate_ahead(
     return handle->pending_halt.active ? VIBERDEN_AHEAD_FAILED : done;
 }
 
-VIBERDEN_API uint32_t viberden_dynarmic_translated_blocks(
+static uint32_t CopyBlocks(
     const ViberdenDynarmicHandle* handle,
+    std::vector<std::uint64_t> (Dynarmic::A64::Jit::*list)() const,
     uint64_t* out_blocks,
     uint32_t capacity,
     uint32_t* out_count) {
@@ -1552,7 +1555,7 @@ VIBERDEN_API uint32_t viberden_dynarmic_translated_blocks(
         return VIBERDEN_STATUS_NULL_POINTER;
     }
     try {
-        const auto blocks = handle->jit->TranslatedBlocks();
+        const auto blocks = ((*handle->jit).*list)();
         *out_count = blocks.size() > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(blocks.size());
         if (out_blocks != nullptr) {
             std::copy_n(blocks.begin(), std::min(capacity, *out_count), out_blocks);
@@ -1561,6 +1564,33 @@ VIBERDEN_API uint32_t viberden_dynarmic_translated_blocks(
     } catch (...) {
         return VIBERDEN_STATUS_INTERNAL_ERROR;
     }
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_translated_blocks(
+    const ViberdenDynarmicHandle* handle,
+    uint64_t* out_blocks,
+    uint32_t capacity,
+    uint32_t* out_count) {
+    return CopyBlocks(handle, &Dynarmic::A64::Jit::TranslatedBlocks, out_blocks, capacity, out_count);
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_watch_runs(ViberdenDynarmicHandle* handle, uint32_t on) {
+    if (handle == nullptr || !handle->jit) {
+        return VIBERDEN_STATUS_NULL_POINTER;
+    }
+    if (handle->executing) {
+        return VIBERDEN_STATUS_INVALID_ARGUMENT;
+    }
+    handle->jit->WatchRuns(on != 0);
+    return VIBERDEN_STATUS_OK;
+}
+
+VIBERDEN_API uint32_t viberden_dynarmic_run_blocks(
+    const ViberdenDynarmicHandle* handle,
+    uint64_t* out_blocks,
+    uint32_t capacity,
+    uint32_t* out_count) {
+    return CopyBlocks(handle, &Dynarmic::A64::Jit::RunBlocks, out_blocks, capacity, out_count);
 }
 
 VIBERDEN_API uint32_t viberden_dynarmic_dump_block_map(

@@ -350,7 +350,7 @@ uint32_t viberden_dynarmic_invalidate_cache_range(ViberdenDynarmicHandle* handle
 uint32_t viberden_dynarmic_clear_cache(ViberdenDynarmicHandle* handle);
 uint32_t viberden_dynarmic_clear_exclusive_state(ViberdenDynarmicHandle* handle);
 
-/* Functions of an image with VIBERDEN_CFG_INTERPRET_COLD_BLOCKS (5 symbols). For the thread that owns
+/* Functions of an image with VIBERDEN_CFG_INTERPRET_COLD_BLOCKS (9 symbols). For the thread that owns
    the handle, not while it runs. */
 typedef struct ViberdenCodeStats {
     uint64_t cold_stops;             /*  0: returns with VIBERDEN_HALT_COLD_BLOCK */
@@ -396,6 +396,15 @@ uint32_t viberden_dynarmic_translated_blocks(const ViberdenDynarmicHandle* handl
                                              uint64_t* out_blocks,
                                              uint32_t capacity,
                                              uint32_t* out_count);
+/* `on` != 0: from now on the core notes which blocks the guest runs. It finds each once through the
+   dispatcher, so the next moments are slower. 0: it stops and forgets them. */
+uint32_t viberden_dynarmic_watch_runs(ViberdenDynarmicHandle* handle, uint32_t on);
+/* The blocks that ran since the watch began, in the order of their first run. One whose code changed
+   meanwhile may come twice. With `out_blocks == NULL` only their number. */
+uint32_t viberden_dynarmic_run_blocks(const ViberdenDynarmicHandle* handle,
+                                      uint64_t* out_blocks,
+                                      uint32_t capacity,
+                                      uint32_t* out_count);
 
 typedef struct ViberdenJitBlockEntry {
     uint64_t host_addr;        /*  0: host entrypoint address in code cache */

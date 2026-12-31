@@ -169,6 +169,49 @@ fn code_that_another_run_translated_is_there_before_it_runs() {
 }
 
 #[test]
+fn a_watch_names_the_blocks_that_run_from_then_on() {
+    // x0 += 1, and then `odd` or `even`, which go back to the caller.
+    let (even, odd) = (CODE + 8, CODE + 16);
+    let [bump, call] = BUMP;
+    let to_odd = 0x3700_0000 | (12 / 4) << 5; // tbnz w0, #0, +12
+    let code = [bump, to_odd, bump, call, bump, call];
+    let ran = |m: &Machine| {
+        let mut blocks = Vec::new();
+        m.cores[0].run_blocks(&mut blocks);
+        blocks
+    };
+    let mut m = Machine::cold().with(CODE, &code);
+    let Machine { cores, env } = &mut m;
+    let long = Duration::from_secs(60);
+    assert_eq!(cores[0].translate_ahead(env, &[odd, CODE], long), 2);
+    assert_eq!(m.run(0, CODE), HaltReason::Svc { imm: 0 });
+    assert_eq!(ran(&m), [], "nobody watched");
+    m.cores[0].watch_runs(true);
+    let Machine { cores, env } = &mut m;
+    assert_eq!(cores[0].translate_ahead(env, &[even], long), 1);
+    assert_eq!(ran(&m), [], "it did not run yet");
+    for (x0, blocks) in [
+        (0, &[CODE, odd][..]),
+        (2, &[CODE, odd]),
+        (3, &[CODE, odd, even]),
+        (0, &[CODE, odd, even]),
+    ] {
+        m.set_x(0, &[(0, x0)]);
+        assert_eq!(m.run(0, CODE), HaltReason::Svc { imm: 0 });
+        assert_eq!((m.registers(0).x[0], ran(&m).as_slice()), (x0 + 2, blocks));
+    }
+    assert_eq!(m.counts(0), (0, 3), "each was translated once");
+    m.cores[0].watch_runs(false);
+    m.run(0, CODE);
+    assert_eq!(ran(&m), []);
+    // One that is translated because the guest got there ran.
+    let mut m = Machine::cold().with(CODE, &BUMP);
+    m.cores[0].watch_runs(true);
+    m.warm(0, CODE);
+    assert_eq!(ran(&m), [CODE]);
+}
+
+#[test]
 fn code_that_changed_is_translated_ahead_anew() {
     let long = Duration::from_secs(60);
     let add_two = 0x9100_0800;

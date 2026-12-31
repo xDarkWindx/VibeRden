@@ -69,6 +69,8 @@ const SYM_STORE_EXCLUSIVE: &CStr = c"viberden_dynarmic_store_exclusive";
 const SYM_CODE_STATS: &CStr = c"viberden_dynarmic_code_stats";
 const SYM_TRANSLATE_AHEAD: &CStr = c"viberden_dynarmic_translate_ahead";
 const SYM_TRANSLATED_BLOCKS: &CStr = c"viberden_dynarmic_translated_blocks";
+const SYM_WATCH_RUNS: &CStr = c"viberden_dynarmic_watch_runs";
+const SYM_RUN_BLOCKS: &CStr = c"viberden_dynarmic_run_blocks";
 const SYM_DUMP_BLOCK_MAP: &CStr = c"viberden_dynarmic_dump_block_map";
 
 const SYM_A32_QUERY_ABI: &CStr = c"viberden_dynarmic_a32_query_abi";
@@ -191,6 +193,10 @@ unsafe fn resolve_cold_blocks<R: SymbolResolver>(
         translate_ahead: unsafe { resolve_typed(resolver, SYM_TRANSLATE_AHEAD) }?,
         // SAFETY: Same invariant.
         translated_blocks: unsafe { resolve_typed(resolver, SYM_TRANSLATED_BLOCKS) }?,
+        // SAFETY: Same invariant.
+        watch_runs: unsafe { resolve_typed(resolver, SYM_WATCH_RUNS) }?,
+        // SAFETY: Same invariant.
+        run_blocks: unsafe { resolve_typed(resolver, SYM_RUN_BLOCKS) }?,
     }))
 }
 

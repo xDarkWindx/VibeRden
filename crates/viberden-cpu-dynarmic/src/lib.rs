@@ -466,6 +466,18 @@ impl<E: CpuEnv> DynarmicA64<E> {
         self.state_op_failures.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn list_blocks(&self, list: abi::ListBlocksFn, out: &mut Vec<u64>) {
+        let handle = self.wake_state.raw_handle();
+        let mut count = 0;
+        // SAFETY: `handle` is live or null, which the function refuses; without a buffer it only
+        // writes `count`.
+        unsafe { list(handle, ptr::null_mut(), 0, &raw mut count) };
+        let mut blocks = vec![0; usize::try_from(count).unwrap_or(0)];
+        // SAFETY: Same invariant, and `blocks` has room for `count` entries.
+        unsafe { list(handle, blocks.as_mut_ptr(), count, &raw mut count) };
+        out.append(&mut blocks);
+    }
+
     fn record_control_failure(&mut self, fault_kind: InternalFaultKind) {
         self.control_op_failures.fetch_add(1, Ordering::Relaxed);
         if self.fatal_fault.is_none() {
@@ -832,20 +844,23 @@ impl<E: CpuEnv> CpuCore<E> for DynarmicA64<E> {
     }
 
     fn translated_blocks(&self, out: &mut Vec<u64>) {
-        let handle = self.wake_state.raw_handle();
-        let Some((_, functions)) = &self.cold else {
-            return;
-        };
-        let mut count = 0;
-        // SAFETY: `handle` is live or null, which the function refuses; without a buffer it only
-        // writes `count`.
-        unsafe { (functions.translated_blocks)(handle, ptr::null_mut(), 0, &raw mut count) };
-        let mut blocks = vec![0; usize::try_from(count).unwrap_or(0)];
-        // SAFETY: Same invariant, and `blocks` has room for `count` entries.
-        unsafe {
-            (functions.translated_blocks)(handle, blocks.as_mut_ptr(), count, &raw mut count)
-        };
-        out.append(&mut blocks);
+        if let Some((_, functions)) = &self.cold {
+            self.list_blocks(functions.translated_blocks, out);
+        }
+    }
+
+    fn watch_runs(&mut self, on: bool) {
+        if let Some((_, functions)) = &self.cold {
+            // SAFETY: the handle is live or null, which the function refuses, and `&mut self` owns it:
+            // it does not run.
+            unsafe { (functions.watch_runs)(self.wake_state.raw_handle(), u32::from(on)) };
+        }
+    }
+
+    fn run_blocks(&self, out: &mut Vec<u64>) {
+        if let Some((_, functions)) = &self.cold {
+            self.list_blocks(functions.run_blocks, out);
+        }
     }
 
     fn dump_jit_block_map(&self, out: &mut Vec<JitBlockMapEntry>) {

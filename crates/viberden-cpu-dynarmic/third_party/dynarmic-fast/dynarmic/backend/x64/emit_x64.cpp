@@ -113,10 +113,10 @@ void EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target) {
     using namespace Xbyak::util;
 
-    const auto iter = block_descriptors.find(target);
-    CodePtr target_code_ptr = iter != block_descriptors.end()
-                                ? iter->second.entrypoint
-                                : code.GetReturnFromRunCodeAddress();
+    CodePtr target_code_ptr = LinkTarget(target);
+    if (target_code_ptr == nullptr) {
+        target_code_ptr = code.GetReturnFromRunCodeAddress();
+    }
 
     code.mov(index_reg.cvt32(), dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_rsb_ptr]);
     code.mov(loc_desc_reg, target.Value());
@@ -560,15 +560,39 @@ void EmitX64::EmitCondJump(IR::Cond cond, Xbyak::Label& pass) {
 
 EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& descriptor, CodePtr entrypoint, size_t size) {
     PerfMapRegister(entrypoint, code.getCurr(), LocationDescriptorToFriendlyName(descriptor));
-    Patch(descriptor, entrypoint);
+    const bool is_linked = !(watches_runs && translates_ahead);
+    if (is_linked) {
+        Patch(descriptor, entrypoint);
+    }
+    if (watches_runs && !translates_ahead) {
+        run_blocks.push_back(descriptor.Value());
+    }
 
-    BlockDescriptor block_desc{entrypoint, size};
+    BlockDescriptor block_desc{entrypoint, u32(size), is_linked};
     block_descriptors.insert({IR::LocationDescriptor{descriptor.Value()}, block_desc});
     if (shared_code) {
         // Fritchii (FRITCHII_JIT_SHARED): other cores find it from here on without the lock.
         shared_code->Insert(descriptor.Value(), entrypoint);
     }
     return block_desc;
+}
+
+CodePtr EmitX64::LinkTarget(const IR::LocationDescriptor& target) const {
+    const auto iter = block_descriptors.find(target);
+    return iter != block_descriptors.end() && iter->second.is_linked ? iter->second.entrypoint : nullptr;
+}
+
+void EmitX64::Runs(const IR::LocationDescriptor& descriptor, BlockDescriptor& block) {
+    if (block.is_linked) {
+        return;
+    }
+    block.is_linked = true;
+    if (watches_runs) {
+        run_blocks.push_back(descriptor.Value());
+    }
+    code.EnableWriting();
+    Patch(descriptor, block.entrypoint);
+    code.DisableWriting();
 }
 
 void EmitX64::AlignPatchField(size_t field_offset, size_t field_size) {

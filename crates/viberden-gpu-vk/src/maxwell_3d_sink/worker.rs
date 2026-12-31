@@ -1057,6 +1057,7 @@ pub(super) struct ForgetLeftoversAsyncMsg {
     pub(super) forget_seq: u64,
     pub(super) target_ids: Vec<u64>,
     pub(super) phys_ranges: Vec<(u64, u64)>,
+    pub(super) expected: crate::maxwell_3d::ForgottenLeftovers,
 }
 
 pub(super) struct TryPresentResidentMsg {
@@ -2936,12 +2937,25 @@ impl WorkerState {
         forget_seq: u64,
         target_ids: &[u64],
         phys_ranges: &[(u64, u64)],
+        expected: &crate::maxwell_3d::ForgottenLeftovers,
     ) {
         let forgotten = match self.session.as_mut() {
             Some(session) => session.forget_leftovers_for_ids(target_ids, phys_ranges),
             None => crate::maxwell_3d::ForgottenLeftovers::default(),
         };
-        if !forgotten.is_empty() {
+        let matched = forgotten.discarded.len() == expected.discarded.len()
+            && forgotten.trimmed.len() == expected.trimmed.len()
+            && forgotten
+                .discarded
+                .iter()
+                .all(|id| expected.discarded.contains(id))
+            && forgotten.trimmed.iter().all(|(id, cut)| {
+                expected
+                    .trimmed
+                    .iter()
+                    .any(|(eid, ecut)| eid == id && ecut == cut)
+            });
+        if !forgotten.is_empty() && !matched {
             self.mirror_epoch.fetch_add(1, Ordering::Release);
             if !forgotten.trimmed.is_empty() {
                 self.topology_epoch.fetch_add(1, Ordering::Release);
@@ -4170,8 +4184,14 @@ impl WorkerState {
                     forget_seq,
                     target_ids,
                     phys_ranges,
+                    expected,
                 } = *b;
-                self.handle_forget_leftovers_async(forget_seq, &target_ids, &phys_ranges);
+                self.handle_forget_leftovers_async(
+                    forget_seq,
+                    &target_ids,
+                    &phys_ranges,
+                    &expected,
+                );
             }
             WorkerMsg::TryPresentResident(b) => {
                 let TryPresentResidentMsg {

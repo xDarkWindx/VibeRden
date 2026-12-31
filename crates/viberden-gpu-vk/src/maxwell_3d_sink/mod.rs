@@ -561,6 +561,7 @@ impl VkMaxwell3dSink {
             has_optimistic_snapshots: false,
             mirror: SurfaceMirror::default(),
             cached_mirror_epoch: 0,
+            applied_mirror_forget_seq: 0,
             last_pre_land_mirror_epoch: 0,
             last_pre_land_topology_epoch: 0,
             last_pre_land_land_epoch: 0,

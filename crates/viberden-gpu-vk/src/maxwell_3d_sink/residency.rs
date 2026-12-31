@@ -289,10 +289,88 @@ impl ImageStage {
         })
     }
 
+    /// Drains any published async leftover forgets (`ForgetLeftoversAsync`) and applies them
+    /// directly to `self.mirror` so `query_resident_surfaces` does not stall on a synchronous
+    /// `WorkerMsg::QueryResidentSurfaces` roundtrip.
+    pub(super) fn sync_mirror_forgets(&mut self) {
+        if self.cached_mirror_epoch == 0 {
+            return;
+        }
+        let head = self.dirty_surfaces.mirror_forget_seq();
+        if head == self.applied_mirror_forget_seq {
+            return;
+        }
+        let Some((new_seq, deltas)) = self
+            .dirty_surfaces
+            .take_mirror_forgets_since(self.applied_mirror_forget_seq)
+        else {
+            // Bounded delta queue overflowed: force one full `QueryResidentSurfaces` resync.
+            self.cached_mirror_epoch = 0;
+            self.applied_mirror_forget_seq = head;
+            return;
+        };
+        self.applied_mirror_forget_seq = new_seq;
+        if deltas.is_empty() {
+            return;
+        }
+        let mut any_discarded = false;
+        let mut any_trimmed = false;
+        let mut touched: Vec<(u64, u64)> = Vec::new();
+        for delta in &deltas {
+            for &id in &delta.discarded {
+                self.validated_clean_surfaces.remove(&id);
+                self.clear_only_surface_ids.remove(&id);
+            }
+            for &(id, _) in &delta.trimmed {
+                self.validated_clean_surfaces.remove(&id);
+                self.clear_only_surface_ids.remove(&id);
+            }
+            let (disc, trim) = self.mirror.apply_forgotten_leftovers(delta, &mut touched);
+            any_discarded |= disc;
+            any_trimmed |= trim;
+        }
+        if any_discarded || any_trimmed {
+            self.local_mirror_bumps = self.local_mirror_bumps.wrapping_add(1);
+            self.listed.mirror = self.listed.mirror.wrapping_add(1);
+            self.last_pre_land_mirror_epoch = 0;
+            if any_discarded {
+                let old_land = self.listed.land;
+                self.land_epoch.fetch_add(1, Ordering::Release);
+                self.listed.land = self.listed.land.wrapping_add(1);
+                if self.last_pre_land_land_epoch == old_land && old_land != 0 {
+                    self.last_pre_land_land_epoch = self.listed.land;
+                } else {
+                    self.last_pre_land_land_epoch = 0;
+                    self.pre_land_under_budget = false;
+                    self.pre_land_clean_keys.clear();
+                }
+            }
+            if any_trimmed {
+                let old_topology = self.listed.topology;
+                self.topology_epoch.fetch_add(1, Ordering::Release);
+                self.listed.topology = self.listed.topology.wrapping_add(1);
+                if self.last_pre_land_topology_epoch == old_topology && old_topology != 0 {
+                    self.last_pre_land_topology_epoch = self.listed.topology;
+                } else {
+                    self.last_pre_land_topology_epoch = 0;
+                    self.pre_land_under_budget = false;
+                    self.pre_land_clean_keys.clear();
+                }
+            }
+            if !touched.is_empty()
+                && let Some(heap) = &mut self.cached_bindless_heap
+            {
+                normalize_phys_ranges(&mut touched);
+                heap.mark_crop_dirty_for_ranges(&touched);
+            }
+        }
+    }
+
     pub(super) fn query_resident_surfaces(
         &mut self,
         target: &ActiveSessionKey,
     ) -> Result<SurfaceList, GpuExecError> {
+        self.sync_mirror_forgets();
         // The worker moves the mirror's counter before the others, so whoever sees one of those
         // moved finds the copy of the list out of date as well.
         let topology = self.topology_epoch.load(Ordering::Acquire);
@@ -314,6 +392,9 @@ impl ImageStage {
             .fetch_add(1, Ordering::Relaxed);
         // Ensure worker is alive before querying.
         let _ = self.sync_image_caps(target);
+        // Every `ForgetLeftoversAsync` whose seq <= `snap_forget_seq` was already pushed into the
+        // worker FIFO before this `QueryResidentSurfaces`, so its effect is included in the reply.
+        let snap_forget_seq = self.dirty_surfaces.mirror_forget_seq();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self
             .ensure_worker_flushed()?
@@ -330,6 +411,7 @@ impl ImageStage {
         };
         self.mirror.replace(&surfaces);
         self.cached_mirror_epoch = epochs.mirror;
+        self.applied_mirror_forget_seq = snap_forget_seq;
         self.has_optimistic_snapshots = false;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
         Ok(self.mirror.list())

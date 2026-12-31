@@ -129,8 +129,8 @@ pub use ssbo_cache::{
     global_ssbo_patch_diag, global_ssbo_probe_diag,
 };
 pub use image_writes::{
-    ImageWritesInFlight, SharedImageWrites, UnknownWriteSrc, WordInFlight,
-    global_image_write_wait_causes, global_unknown_write_src_counts,
+    ImageWritesInFlight, ImageWritesQuickSnapshot, SharedImageWrites, UnknownWriteSrc,
+    WordInFlight, global_image_write_wait_causes, global_unknown_write_src_counts,
 };
 use known_pointers::KnownPointers;
 pub(crate) use landings::{BufferLandings, ImageLandings};

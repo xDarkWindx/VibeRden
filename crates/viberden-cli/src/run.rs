@@ -2644,6 +2644,11 @@ struct CliBusScratch {
     cbuf_not_owed_epoch: (u64, u64, u64),
     cbuf_not_owed_gen: u32,
     cbuf_not_owed_pages: Box<[(u64, u32); 1024]>,
+    /// Cached `(known_publish_gen, report_bbox_seq, has_report)` key + lock-free snapshot from
+    /// `SharedImageWrites::quick_snapshot` so `verify_constants_ahead_batch` avoids repeating
+    /// seqlock fences and 20+ atomic loads across consecutive draws when unchanged.
+    iw_quick_snap_key: (u64, u64, bool),
+    iw_quick_snap: viberden_gpu_vk::ImageWritesQuickSnapshot,
 }
 
 impl CliBusScratch {
@@ -2709,6 +2714,8 @@ impl Default for CliBusScratch {
             cbuf_not_owed_epoch: (u64::MAX, u64::MAX, u64::MAX),
             cbuf_not_owed_gen: 1,
             cbuf_not_owed_pages: Box::new([(0, 0); 1024]),
+            iw_quick_snap_key: (0, u64::MAX, false),
+            iw_quick_snap: viberden_gpu_vk::ImageWritesQuickSnapshot::default(),
         }
     }
 }
@@ -7876,12 +7883,10 @@ impl CliMaxwellGpuBackend {
             }
         }
         let placement = HostThreadPlacement::current_host();
-        if placement.vk_worker != 0 {
-            let mask = placement.vk_worker;
-            sink_3d.set_worker_thread_init(Arc::new(move || {
-                let _ = pin_current_thread_to_mask(mask);
-            }));
-        }
+        let mask = placement.vk_worker;
+        sink_3d.set_worker_thread_init(Arc::new(move || {
+            let _ = pin_current_thread_to_mask(mask);
+        }));
         sink_3d.set_perf_timing_enabled(perf_timing_enabled);
         sink_3d.set_shader_dump(shader_dump.clone());
         sink_3d.set_shader_disk_cache(shader_cache.clone());
@@ -8728,9 +8733,7 @@ impl AsyncGpuPullerBackend {
         let thread = std::thread::Builder::new()
             .name(String::from("viberden-gpu-puller"))
             .spawn(move || {
-                if placement.gpu_back != 0 {
-                    let _ = pin_current_thread_to_mask(placement.gpu_back);
-                }
+                let _ = pin_current_thread_to_mask(placement.gpu_back);
                 let _gpu_stage_guard = GpuStageThreadGuard::enter();
                 let mut persistent_guards = Vec::with_capacity(puller_hosts.len());
                 for host in &puller_hosts {
@@ -12617,8 +12620,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         } else {
             iw_need_check || surf_active || ssbo_active
         };
-        let mut scratch = None;
-        let mut scratch_attempted = false;
+        let mut scratch = self.inner.scratch.try_borrow_mut().ok();
         let not_owed_epoch = if surf_active && !iw_has_unknown {
             let surf_gen = land_handle.map_or(0, |h| h.dirty_surface_generation());
             // Decoupled from BOTH `image_writes.write_gen()` AND `dirty_ssbos.dirty_pages_gen()`:
@@ -12630,14 +12632,26 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             None
         };
         let iw_snap = if !iw_has_unknown && iw_need_check {
-            Some(self.image_writes.quick_snapshot(consumed))
+            let key = self.image_writes.quick_snapshot_key(consumed);
+            if let Some(ref mut s) = scratch {
+                if (key.1 & 1) == 0 && s.iw_quick_snap_key == key {
+                    Some(s.iw_quick_snap)
+                } else {
+                    let snap = self.image_writes.quick_snapshot(consumed);
+                    if (key.1 & 1) == 0 {
+                        s.iw_quick_snap_key = key;
+                        s.iw_quick_snap = snap;
+                    }
+                    Some(snap)
+                }
+            } else {
+                Some(self.image_writes.quick_snapshot(consumed))
+            }
         } else {
             None
         };
         let mut not_owed_gen = 0_u32;
         if let Some(cur_epoch) = not_owed_epoch {
-            scratch = self.inner.scratch.try_borrow_mut().ok();
-            scratch_attempted = true;
             if let Some(ref mut s) = scratch {
                 if s.cbuf_not_owed_epoch != cur_epoch {
                     let prev = s.cbuf_not_owed_epoch;
@@ -12853,10 +12867,6 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     out[i] = ConstantsAheadCheck::Clean;
                     continue;
                 }
-            }
-            if !scratch_attempted {
-                scratch = self.inner.scratch.try_borrow_mut().ok();
-                scratch_attempted = true;
             }
             let bulk_gen = scratch.as_ref().map_or(0, |s| s.inline_bulk_gen);
             let p0 = phys >> 12;
@@ -13907,9 +13917,7 @@ impl AsyncGpuPipelineBackend {
             let image_thread = std::thread::Builder::new()
                 .name(String::from("viberden-gpu-image"))
                 .spawn(move || {
-                    if img_mask != 0 {
-                        let _ = pin_current_thread_to_mask(img_mask);
-                    }
+                    let _ = pin_current_thread_to_mask(img_mask);
                     let _gpu_stage_guard = GpuStageThreadGuard::enter();
                     let _img_stage_guard = ImageStageThreadGuard::enter();
                     let _front_disconnect = BackProgressDisconnectGuard {
@@ -14907,9 +14915,7 @@ impl AsyncGpuPipelineBackend {
             let back_thread = std::thread::Builder::new()
                 .name(String::from("viberden-gpu-back"))
                 .spawn(move || {
-                    if data_mask != 0 {
-                        let _ = pin_current_thread_to_mask(data_mask);
-                    }
+                    let _ = pin_current_thread_to_mask(data_mask);
                     let _gpu_stage_guard = GpuStageThreadGuard::enter();
                     let mut persistent_guards = Vec::with_capacity(back_hosts.len());
                     for host in &back_hosts {
@@ -16384,9 +16390,7 @@ impl AsyncGpuPipelineBackend {
         let front_thread = std::thread::Builder::new()
             .name(String::from("viberden-gpu-front"))
             .spawn(move || {
-                if placement.gpu_front != 0 {
-                    let _ = pin_current_thread_to_mask(placement.gpu_front);
-                }
+                let _ = pin_current_thread_to_mask(placement.gpu_front);
                 let _gpu_stage_guard = GpuStageThreadGuard::enter();
                 let back_tx_guard = FrontBackTxShutdownGuard { back_tx };
                 let mut persistent_guards = Vec::with_capacity(front_hosts.len());

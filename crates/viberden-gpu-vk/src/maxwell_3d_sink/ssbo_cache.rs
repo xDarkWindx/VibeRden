@@ -4342,7 +4342,7 @@ impl SsboContentCache {
                 self.scratch_spans = spans;
                 return false;
             }
-            let allow_hot = self.hot_page_cooldown_enabled && dirty_pages.len() <= 256;
+            let allow_hot = self.hot_page_cooldown_enabled && dirty_pages.len() <= 512;
             let strike_threshold = if dirty_pages.len() <= 64 {
                 SSBO_HOT_PAGE_STRIKE_THRESHOLD
             } else {
@@ -6399,12 +6399,12 @@ impl SsboContentCache {
                         return Ok((out_sb, out_cap));
                     }
                     // Incremental dirty-page refresh: when up to half the pages in a large
-                    // SSBO window changed (or up to 64 pages on small/medium dynamic windows when
-                    // hot-page cooldown is enabled), re-arm/promote ONLY those 4 KiB pages instead
-                    // of bulk-rearming and thrashing VirtualProtect every frame.
+                    // SSBO window changed (or up to 512 pages on dynamic windows when hot-page
+                    // cooldown is enabled), re-arm/promote ONLY those 4 KiB pages instead of
+                    // bulk-rearming and thrashing VirtualProtect every frame.
                     if dirty_pages.len().saturating_mul(2) <= entry.page_stamps.len()
                         || !entry.left_out.is_empty()
-                        || (self.hot_page_cooldown_enabled && dirty_pages.len() <= 64)
+                        || (self.hot_page_cooldown_enabled && dirty_pages.len() <= 512)
                     {
                         SSBO_PATCH_INC_N.fetch_add(1, Ordering::Relaxed);
                         entry.find_phys_runs(entry_base, &mut self.scratch_phys_runs, &*bus);
@@ -6413,7 +6413,7 @@ impl SsboContentCache {
                             spans.clear();
                             let mut promote_pages: Vec<(PageIndex, u64, usize, usize)> = Vec::new();
                             let allow_hot =
-                                self.hot_page_cooldown_enabled && dirty_pages.len() <= 256;
+                                self.hot_page_cooldown_enabled && dirty_pages.len() <= 512;
                             let strike_threshold = if dirty_pages.len() <= 64 {
                                 SSBO_HOT_PAGE_STRIKE_THRESHOLD
                             } else {

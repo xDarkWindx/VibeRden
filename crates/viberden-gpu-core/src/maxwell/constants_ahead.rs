@@ -8,7 +8,6 @@
 //! and otherwise reads them as it does without all this.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -859,12 +858,20 @@ impl ShadowPage {
 }
 
 /// Inline constants on their way to memory, coalesced per 4 KiB shadow page.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PendingWrites {
     /// 256-bit bloom filter over 4 KiB pages present in `shadow_pages` for O(1) miss rejection.
     page_bloom: [u64; 4],
-    /// Coalesced per-page shadow buffers for O(1) read hits.
-    shadow_pages: FastMap<u64, Box<ShadowPage>>,
+    /// Direct-mapped 16-entry L1 `(page, arena_idx)` fronting `shadow_pages` so consecutive
+    /// inline cbuf batches hitting hot pages avoid `FastMap` hashing.
+    shadow_l1: [(u64, u32); 16],
+    /// Dense slab holding live `(page, Box<ShadowPage>)` entries indexed by `shadow_pages` and
+    /// `shadow_l1`.
+    shadow_arena: Vec<Option<(u64, Box<ShadowPage>)>>,
+    /// Free slot indices in `shadow_arena` for O(1) reuse without unbounded Vec growth.
+    shadow_free_slots: Vec<u32>,
+    /// Page -> `shadow_arena` index for O(1) lookup and eviction.
+    shadow_pages: FastMap<u64, u32>,
     /// Recycled `ShadowPage` boxes (capped at `MAX_FREE_SHADOW_PAGES`).
     free_shadow_pages: Vec<Box<ShadowPage>>,
     /// Highest `seq` pushed into `shadow_pages` (for O(1) empty/drained checks).
@@ -877,23 +884,53 @@ struct PendingWrites {
     unknown_gen: u64,
 }
 
+impl Default for PendingWrites {
+    fn default() -> Self {
+        Self {
+            page_bloom: [0; 4],
+            shadow_l1: [(u64::MAX, u32::MAX); 16],
+            shadow_arena: Vec::new(),
+            shadow_free_slots: Vec::new(),
+            shadow_pages: FastMap::default(),
+            free_shadow_pages: Vec::new(),
+            max_pushed_seq: 0,
+            pushes_since_sweep: 0,
+            unknown_until: 0,
+            unknown_gen: 0,
+        }
+    }
+}
+
 impl PendingWrites {
     const MAX_FREE_SHADOW_PAGES: usize = 128;
     const MAX_SHADOW_PAGES: usize = 4096;
     const SWEEP_INTERVAL_PUSHES: u32 = 1024;
     const SWEEP_MIN_PAGES: usize = 128;
 
+    #[inline(always)]
+    const fn l1_slot(page: u64) -> usize {
+        ((page ^ (page >> 4)) & 15) as usize
+    }
+
+    #[inline(always)]
+    fn get_shadow_page(&self, page: u64) -> Option<&ShadowPage> {
+        let s = Self::l1_slot(page);
+        let (lp, li) = self.shadow_l1[s];
+        let idx = if li != u32::MAX && lp == page {
+            li
+        } else {
+            *self.shadow_pages.get(&page)?
+        };
+        self.shadow_arena
+            .get(idx as usize)
+            .and_then(|e| e.as_ref())
+            .map(|(_, sp)| sp.as_ref())
+    }
+
     #[inline]
     fn mark_unknown(&mut self, seq: u64) {
         self.unknown_until = self.unknown_until.max(seq);
         self.unknown_gen = self.unknown_gen.wrapping_add(1);
-    }
-
-    #[inline]
-    fn recycle_shadow_page(&mut self, page: Box<ShadowPage>) {
-        if self.free_shadow_pages.len() < Self::MAX_FREE_SHADOW_PAGES {
-            self.free_shadow_pages.push(page);
-        }
     }
 
     #[inline]
@@ -913,19 +950,27 @@ impl PendingWrites {
     }
 
     fn sweep_done(&mut self, done: u64) {
-        let dead: Vec<u64> = self
-            .shadow_pages
-            .iter()
-            .filter_map(|(&page, sp)| (sp.max_seq <= done).then_some(page))
-            .collect();
-        for page in dead {
-            if let Some(p) = self.shadow_pages.remove(&page) {
-                self.recycle_shadow_page(p);
-            }
-        }
         let mut bloom = [0_u64; 4];
-        for &page in self.shadow_pages.keys() {
-            Self::bloom_mark(&mut bloom, page);
+        for (idx, slot) in self.shadow_arena.iter_mut().enumerate() {
+            let Some((page, sp)) = slot.as_ref() else {
+                continue;
+            };
+            if sp.max_seq <= done {
+                let page = *page;
+                self.shadow_pages.remove(&page);
+                let s = Self::l1_slot(page);
+                if self.shadow_l1[s].0 == page {
+                    self.shadow_l1[s] = (u64::MAX, u32::MAX);
+                }
+                if let Some((_, p)) = slot.take()
+                    && self.free_shadow_pages.len() < Self::MAX_FREE_SHADOW_PAGES
+                {
+                    self.free_shadow_pages.push(p);
+                }
+                self.shadow_free_slots.push(idx as u32);
+            } else {
+                Self::bloom_mark(&mut bloom, *page);
+            }
         }
         self.page_bloom = bloom;
         self.pushes_since_sweep = 0;
@@ -937,11 +982,16 @@ impl PendingWrites {
         }
         if self.max_pushed_seq <= done {
             let free = &mut self.free_shadow_pages;
-            for (_, p) in self.shadow_pages.drain() {
-                if free.len() < Self::MAX_FREE_SHADOW_PAGES {
+            for slot in self.shadow_arena.drain(..) {
+                if let Some((_, p)) = slot
+                    && free.len() < Self::MAX_FREE_SHADOW_PAGES
+                {
                     free.push(p);
                 }
             }
+            self.shadow_free_slots.clear();
+            self.shadow_pages.clear();
+            self.shadow_l1 = [(u64::MAX, u32::MAX); 16];
             self.page_bloom = [0; 4];
             self.pushes_since_sweep = 0;
         } else if self.shadow_pages.len() >= Self::SWEEP_MIN_PAGES
@@ -951,15 +1001,56 @@ impl PendingWrites {
         }
     }
 
+    #[inline]
     fn get_or_prepare_page_mut(
         &mut self,
         seq: u64,
         page: u64,
         done: u64,
     ) -> Option<&mut ShadowPage> {
-        if self.shadow_pages.len() >= Self::MAX_SHADOW_PAGES
-            && !self.shadow_pages.contains_key(&page)
-        {
+        let s = Self::l1_slot(page);
+        let (lp, li) = self.shadow_l1[s];
+        let hit_idx = if li != u32::MAX && lp == page {
+            let i = li as usize;
+            self.shadow_arena.get(i).and_then(Option::as_ref).map(|_| i)
+        } else {
+            None
+        };
+        if let Some(i) = hit_idx {
+            self.max_pushed_seq = self.max_pushed_seq.max(seq);
+            let cur_unknown_gen = self.unknown_gen;
+            let (_, sp) = self.shadow_arena[i].as_mut()?;
+            if sp.max_seq <= done || sp.unknown_gen != cur_unknown_gen {
+                sp.live_lines = 0;
+                sp.unknown_gen = cur_unknown_gen;
+            }
+            return Some(sp.as_mut());
+        }
+        self.get_or_prepare_page_mut_cold(seq, page, done, s)
+    }
+
+    #[cold]
+    fn get_or_prepare_page_mut_cold(
+        &mut self,
+        seq: u64,
+        page: u64,
+        done: u64,
+        s: usize,
+    ) -> Option<&mut ShadowPage> {
+        if let Some(&idx) = self.shadow_pages.get(&page) {
+            self.max_pushed_seq = self.max_pushed_seq.max(seq);
+            self.shadow_l1[s] = (page, idx);
+            let cur_unknown_gen = self.unknown_gen;
+            if let Some(Some((_, sp))) = self.shadow_arena.get_mut(idx as usize) {
+                if sp.max_seq <= done || sp.unknown_gen != cur_unknown_gen {
+                    sp.live_lines = 0;
+                    sp.unknown_gen = cur_unknown_gen;
+                }
+                return Some(sp.as_mut());
+            }
+            return None;
+        }
+        if self.shadow_pages.len() >= Self::MAX_SHADOW_PAGES {
             self.sweep_done(done);
             if self.shadow_pages.len() >= Self::MAX_SHADOW_PAGES {
                 self.mark_unknown(seq);
@@ -969,21 +1060,32 @@ impl PendingWrites {
         self.max_pushed_seq = self.max_pushed_seq.max(seq);
         Self::bloom_mark(&mut self.page_bloom, page);
         let cur_unknown_gen = self.unknown_gen;
-        let sp = match self.shadow_pages.entry(page) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let recycled = self
-                    .free_shadow_pages
-                    .pop()
-                    .unwrap_or_else(ShadowPage::new_zeroed);
-                entry.insert(recycled)
+        let mut recycled = self
+            .free_shadow_pages
+            .pop()
+            .unwrap_or_else(ShadowPage::new_zeroed);
+        recycled.live_lines = 0;
+        recycled.unknown_gen = cur_unknown_gen;
+        let idx = if let Some(free_idx) = self.shadow_free_slots.pop() {
+            if let Some(slot) = self.shadow_arena.get_mut(free_idx as usize) {
+                *slot = Some((page, recycled));
+                free_idx
+            } else {
+                let i = self.shadow_arena.len() as u32;
+                self.shadow_arena.push(Some((page, recycled)));
+                i
             }
+        } else {
+            let i = self.shadow_arena.len() as u32;
+            self.shadow_arena.push(Some((page, recycled)));
+            i
         };
-        if sp.max_seq <= done || sp.unknown_gen != cur_unknown_gen {
-            sp.live_lines = 0;
-            sp.unknown_gen = cur_unknown_gen;
-        }
-        Some(sp)
+        self.shadow_pages.insert(page, idx);
+        self.shadow_l1[s] = (page, idx);
+        self.shadow_arena
+            .get_mut(idx as usize)
+            .and_then(|e| e.as_mut())
+            .map(|(_, sp)| sp.as_mut())
     }
 
     fn update_shadow_single_page(
@@ -995,22 +1097,9 @@ impl PendingWrites {
         writes: Option<u64>,
         done: u64,
     ) {
-        Self::bloom_mark(&mut self.page_bloom, page);
-        let cur_unknown_gen = self.unknown_gen;
-        let sp = match self.shadow_pages.entry(page) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let recycled = self
-                    .free_shadow_pages
-                    .pop()
-                    .unwrap_or_else(ShadowPage::new_zeroed);
-                entry.insert(recycled)
-            }
+        let Some(sp) = self.get_or_prepare_page_mut(seq, page, done) else {
+            return;
         };
-        if sp.max_seq <= done || sp.unknown_gen != cur_unknown_gen {
-            sp.live_lines = 0;
-            sp.unknown_gen = cur_unknown_gen;
-        }
         let w_tag = writes.filter(|&w| w != u64::MAX).unwrap_or(u64::MAX);
         sp.write_run(seq, off, part, w_tag, done);
     }
@@ -1110,7 +1199,7 @@ impl PendingWrites {
                 all_full = false;
                 continue;
             }
-            let Some(sp) = self.shadow_pages.get(&page) else {
+            let Some(sp) = self.get_shadow_page(page) else {
                 all_full = false;
                 continue;
             };
@@ -1238,7 +1327,7 @@ impl PendingWrites {
             )
             .unwrap_or(4096);
             let take = p_end.saturating_sub(off);
-            if let Some(sp) = self.shadow_pages.get(&page)
+            if let Some(sp) = self.get_shadow_page(page)
                 && let (Some(dst), Some(src)) =
                     (now.get_mut(cursor..cursor + take), sp.data.get(off..p_end))
                 && *dst != *src
@@ -1278,7 +1367,7 @@ impl PendingWrites {
             )
             .unwrap_or(4096);
             let take = p_end.saturating_sub(off);
-            if let Some(sp) = self.shadow_pages.get(&page)
+            if let Some(sp) = self.get_shadow_page(page)
                 && sp.max_seq > done
                 && let Some(slice) = dst.get_mut(cursor..cursor + take)
             {
@@ -1442,12 +1531,19 @@ impl LocalFrontCounters {
 
 /// Mutable front-end state split from `shared` so lookups borrow `&ConstantsShared` without
 /// cloning the `Arc` on every draw.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct TrackerState {
     /// Address space that `copies` are of.
     space: Option<u64>,
     /// Mapping generation `(gmmu, host)` that `copies` and negative `by_key` entries belong to.
     copies_mapping: (u64, u64),
+    /// Persistent 64-entry direct-mapped `(va_page, phys_page)` TLB for `note_inline` single-page
+    /// runs, invalidated whenever `inline_tlb_mapping` diverges from `memory.constants_mapping()`.
+    inline_va_tlb: [(u64, u64); 64],
+    inline_tlb_mapping: (u64, u64),
+    /// Throttled snapshot of `ConstantsShared::done` for `note_inline` (reloaded every 32 calls).
+    cached_done: u64,
+    note_inline_calls: u32,
     submit: u64,
     /// Bumped only when `note_inline` cannot resolve a batch run's single physical address.
     unknown_inline_gen: u64,
@@ -1464,12 +1560,44 @@ struct TrackerState {
     /// Physical page -> dense `(copy_idx, page_start_off, page_end_off)` entries so `note_inline`
     /// filters non-overlapping cbuf windows in registers without touching `self.copies`.
     by_page: FastMap<u64, Vec<(u32, u16, u16)>>,
+    /// 256-bit bloom filter over `by_page` keys so `note_inline` skips `FxHashMap::get` in O(1)
+    /// for inline writes targeting pages without cached `KeptWindow`s.
+    by_page_bloom: [u64; 4],
     /// 4 KiB physical pages for which `ConstantsTracker` already emitted a one-shot RO-arm hint
     /// to `gpu-back` (persists across `forget_copies()` so dynamic/shared pages never thrash).
     armed_pages_requested: FastMap<u64, ()>,
     pending: PendingWrites,
     scratch: Vec<u8>,
     front_counters: LocalFrontCounters,
+}
+
+impl Default for TrackerState {
+    fn default() -> Self {
+        Self {
+            space: None,
+            copies_mapping: (0, 0),
+            inline_va_tlb: [(u64::MAX, 0); 64],
+            inline_tlb_mapping: (u64::MAX, u64::MAX),
+            cached_done: 0,
+            note_inline_calls: 0,
+            submit: 0,
+            unknown_inline_gen: 0,
+            next_id: 0,
+            programs: FastMap::default(),
+            last_program: None,
+            local_needs: Vec::new(),
+            local_needs_told: 0,
+            copies: Vec::new(),
+            copied_bytes: 0,
+            by_key: FastMap::default(),
+            by_page: FastMap::default(),
+            by_page_bloom: [0; 4],
+            armed_pages_requested: FastMap::default(),
+            pending: PendingWrites::default(),
+            scratch: Vec::new(),
+            front_counters: LocalFrontCounters::default(),
+        }
+    }
 }
 
 /// Keeps the constants of draws at the place of the stream where the front is.
@@ -1653,6 +1781,25 @@ impl TrackerState {
         self.copied_bytes = 0;
         self.by_key.clear();
         self.by_page.clear();
+        self.by_page_bloom = [0; 4];
+        self.inline_va_tlb.fill((u64::MAX, 0));
+        self.inline_tlb_mapping = (u64::MAX, u64::MAX);
+    }
+
+    #[inline]
+    fn by_page_bloom_mark(&mut self, page: u64) {
+        let bit = usize::try_from((page ^ (page >> 8)) & 255).unwrap_or(0);
+        if let Some(word) = self.by_page_bloom.get_mut(bit >> 6) {
+            *word |= 1_u64 << (bit & 63);
+        }
+    }
+
+    #[inline]
+    fn by_page_bloom_may_contain(&self, page: u64) -> bool {
+        let bit = usize::try_from((page ^ (page >> 8)) & 255).unwrap_or(0);
+        self.by_page_bloom
+            .get(bit >> 6)
+            .is_some_and(|&word| (word & (1_u64 << (bit & 63))) != 0)
     }
 
     fn note_inline(
@@ -1662,15 +1809,26 @@ impl TrackerState {
         shared: &ConstantsShared,
         memory: &mut impl ConstantsMemory,
     ) {
-        let done = shared.done.load(Ordering::Acquire);
-        self.pending.drop_done(done);
+        let cur_mapping = memory.constants_mapping();
+        if self.inline_tlb_mapping != cur_mapping {
+            self.inline_va_tlb.fill((u64::MAX, 0));
+            self.inline_tlb_mapping = cur_mapping;
+        }
+        let calls = self.note_inline_calls;
+        self.note_inline_calls = calls.wrapping_add(1);
+        let done = if (calls & 31) == 0
+            || self.pending.shadow_pages.len() >= PendingWrites::MAX_SHADOW_PAGES - 4
+        {
+            let fresh = shared.done.load(Ordering::Acquire);
+            self.cached_done = fresh;
+            self.pending.drop_done(fresh);
+            fresh
+        } else {
+            self.cached_done
+        };
         let has_by_page = !self.by_page.is_empty();
         let runs = batch.runs.as_slice();
         let mut idx = 0_usize;
-        // 4-slot batch-local cache of `(va_page, phys_page, w_tag)` for single-page runs so
-        // alternating VA pages within one batch skip `constants_at` and `page_writes_around`.
-        let mut va_page_cache = [(u64::MAX, 0_u64, u64::MAX); 4];
-        let mut va_page_cache_next = 0_usize;
         while let Some(&(va, at, len)) = runs.get(idx) {
             idx = idx.saturating_add(1);
             let Some(bytes) = at
@@ -1683,16 +1841,23 @@ impl TrackerState {
             let va_page = va >> PAGE_SHIFT;
             let va_off = usize::try_from(va & ((1_u64 << PAGE_SHIFT) - 1)).unwrap_or(0);
             let single_va_page = va_off.saturating_add(bytes.len()) <= 4096;
-            let cached_single = if single_va_page {
-                va_page_cache
-                    .iter()
-                    .find(|&&(vp, _, _)| vp == va_page)
-                    .map(|&(_, pp, wt)| (pp, wt))
-            } else {
-                None
-            };
-            let (mut phys, cached_w_tag) = if let Some((pp, wt)) = cached_single {
-                ((pp << PAGE_SHIFT) | (va_off as u64), Some(wt))
+            let tlb_slot = ((va_page ^ (va_page >> 6)) & 63) as usize;
+            let mut phys = if single_va_page {
+                let (tv, tp) = self.inline_va_tlb[tlb_slot];
+                if tv == va_page {
+                    (tp << PAGE_SHIFT) | (va_off as u64)
+                } else {
+                    let Some(p) = memory.constants_at(va, bytes.len() as u64) else {
+                        self.pending.mark_unknown(seq);
+                        self.submit = self.submit.wrapping_add(1);
+                        self.unknown_inline_gen = self.unknown_inline_gen.wrapping_add(1);
+                        continue;
+                    };
+                    if (p & ((1_u64 << PAGE_SHIFT) - 1)) == (va_off as u64) {
+                        self.inline_va_tlb[tlb_slot] = (va_page, p >> PAGE_SHIFT);
+                    }
+                    p
+                }
             } else {
                 let Some(p) = memory.constants_at(va, bytes.len() as u64) else {
                     // It lands in several places, or nowhere.
@@ -1701,29 +1866,24 @@ impl TrackerState {
                     self.unknown_inline_gen = self.unknown_inline_gen.wrapping_add(1);
                     continue;
                 };
-                (p, None)
+                p
             };
             let fits_one_page = single_va_page
                 && (phys & ((1_u64 << PAGE_SHIFT) - 1)) == (va_off as u64);
             if fits_one_page {
                 let page = phys >> PAGE_SHIFT;
                 let page_base = page << PAGE_SHIFT;
-                let by_page_indices = if has_by_page {
+                let by_page_indices = if has_by_page && self.by_page_bloom_may_contain(page) {
                     self.by_page.get(&page).map(Vec::as_slice)
                 } else {
                     None
                 };
                 let mut sp = self.pending.get_or_prepare_page_mut(seq, page, done);
-                let w_tag = if let Some(wt) = cached_w_tag {
-                    wt
-                } else if sp.is_some() {
-                    let wt = memory
+                let w_tag = if sp.is_some() {
+                    memory
                         .page_writes_around(page_base)
                         .filter(|&w| w != u64::MAX)
-                        .unwrap_or(u64::MAX);
-                    va_page_cache[va_page_cache_next & 3] = (va_page, page, wt);
-                    va_page_cache_next = va_page_cache_next.wrapping_add(1);
-                    wt
+                        .unwrap_or(u64::MAX)
                 } else {
                     u64::MAX
                 };
@@ -1800,7 +1960,10 @@ impl TrackerState {
                 let room = 4096_usize.saturating_sub(off);
                 let (part, more) = rest.split_at(room.min(rest.len()));
                 let part_end = off.saturating_add(part.len());
-                if has_by_page && let Some(indices) = self.by_page.get(&page) {
+                if has_by_page
+                    && self.by_page_bloom_may_contain(page)
+                    && let Some(indices) = self.by_page.get(&page)
+                {
                     for &(copy_idx, c_start, c_end) in indices {
                         if off < usize::from(c_end)
                             && usize::from(c_start) < part_end
@@ -2084,26 +2247,32 @@ impl TrackerState {
             }));
         }
         if !bytes_rebuilt
-            && let Some(ref arc) = copy.handed_found
-            && arc.writes == copy.writes
-            && arc.ni_page_count == ni_count
-            && (ni_count == 0
-                || (arc.ni_wide_epoch == ni_wide && {
+            && let Some(ref mut arc) = copy.handed_found
+        {
+            let fines_match = ni_count > 0
+                && arc.ni_page_count == ni_count
+                && arc.ni_wide_epoch == ni_wide
+                && {
                     let n = usize::from(ni_count).min(ni_fines.len());
                     arc.ni_page_fines.get(..n) == ni_fines.get(..n)
-                }))
-        {
-            return Some(Arc::clone(arc));
-        }
-        if !bytes_rebuilt
-            && let Some(ref mut arc) = copy.handed_found
-            && let Some(inner) = Arc::get_mut(arc)
-        {
-            inner.writes = copy.writes;
-            inner.ni_wide_epoch = ni_wide;
-            inner.ni_page_fines = ni_fines;
-            inner.ni_page_count = ni_count;
-            return Some(Arc::clone(arc));
+                };
+            if arc.writes == copy.writes && (ni_count == 0 && arc.ni_page_count == 0 || fines_match) {
+                return Some(Arc::clone(arc));
+            }
+            if let Some(inner) = Arc::get_mut(arc) {
+                inner.writes = copy.writes;
+                inner.ni_wide_epoch = ni_wide;
+                inner.ni_page_fines = ni_fines;
+                inner.ni_page_count = ni_count;
+                return Some(Arc::clone(arc));
+            }
+            // When `arc` is still referenced by in-flight draws on `gpu-back` and the per-4KiB-page
+            // fine non-inline epochs still match (only an unrelated page in the same 2 MiB region
+            // bumped `copy.writes`), reuse the existing `Arc<FoundConstants>` with zero heap
+            // allocation — `verify_constants_ahead_batch` validates `ni_page_fines` in O(1).
+            if fines_match {
+                return Some(Arc::clone(arc));
+            }
         }
         let (bytes, id) = copy.handed.as_ref()?;
         let bytes_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
@@ -2175,6 +2344,7 @@ impl TrackerState {
             let e_off =
                 u16::try_from(read_end.min(page_end).saturating_sub(page_base)).unwrap_or(4096);
             if s_off < e_off {
+                self.by_page_bloom_mark(page);
                 self.by_page
                     .entry(page)
                     .or_default()

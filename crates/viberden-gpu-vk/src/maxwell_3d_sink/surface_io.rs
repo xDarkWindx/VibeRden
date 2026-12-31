@@ -69,6 +69,31 @@ pub fn write_rt_readback_with_swizzled(
     write_rt_readback_with_swizzled_mut(rt, native_pixels, pre_read_swizzled.as_mut(), bus)
 }
 
+/// Reads only the parts of `dst`, which starts at `address`, that belong to the surface.
+///
+/// For single-slice surfaces with `block_depth_log2 > 0`, reading only [`BlockLinearRuns`] avoids
+/// overlapping interleaved sibling slices (e.g. other Z slices of a 3D target) and prevents
+/// false synchronous readbacks of those dirty sibling surfaces.
+fn read_runs(
+    bus: &mut dyn GpuMemoryBus,
+    address: GpuVAddr,
+    runs: BlockLinearRuns,
+    dst: &mut [u8],
+) -> Result<(), GpuExecError> {
+    if runs.is_contiguous() {
+        return bus.read_gpu(address, dst);
+    }
+    const OUT_OF_RANGE: GpuExecError = GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow");
+    for (offset, len) in runs.iter() {
+        let start = usize::try_from(offset).map_err(|_| OUT_OF_RANGE)?;
+        let end = usize::try_from(offset.saturating_add(len)).map_err(|_| OUT_OF_RANGE)?;
+        let run = dst.get_mut(start..end).ok_or(OUT_OF_RANGE)?;
+        let va = address.get().checked_add(offset).ok_or(OUT_OF_RANGE)?;
+        bus.read_gpu(GpuVAddr::new(va), run)?;
+    }
+    Ok(())
+}
+
 /// Writes the parts of `bytes`, which starts at `address`, that belong to the surface.
 fn write_runs(
     bus: &mut dyn GpuMemoryBus,
@@ -186,7 +211,7 @@ pub(super) fn write_rt_readback_slice_gob_swap(
                 Some(buf) if buf.len() == foot_usize => buf,
                 _ => {
                     fallback_swizzled.resize(foot_usize, 0);
-                    bus.read_gpu(rt.address, &mut fallback_swizzled)?;
+                    read_runs(bus, rt.address, runs, &mut fallback_swizzled)?;
                     &mut fallback_swizzled
                 }
             };
@@ -329,7 +354,7 @@ fn read_rt_pixels_with_swizzled_slice(
                 Some(sc) => sc.take_rt_swizzled(foot_usize),
                 None => vec![0u8; foot_usize],
             };
-            bus.read_gpu(rt.address, &mut tiled)?;
+            read_runs(bus, rt.address, runs, &mut tiled)?;
             let mut linear = match scratch {
                 Some(sc) => sc.take_rt_linear(total_usize),
                 None => vec![0u8; total_usize],
@@ -450,7 +475,7 @@ fn read_zeta_raw_with_swizzled_slice(
                 Some(sc) => sc.take_zeta_swizzled(foot_usize),
                 None => vec![0u8; foot_usize],
             };
-            bus.read_gpu(zeta.address, &mut tiled)?;
+            read_runs(bus, zeta.address, runs, &mut tiled)?;
             let mut linear = match scratch {
                 Some(sc) => sc.take_zeta_linear(total_usize),
                 None => vec![0u8; total_usize],
@@ -533,7 +558,7 @@ pub(super) fn write_zeta_raw_slice_gob_swap(
                 Some(buf) if buf.len() == foot_usize => buf,
                 _ => {
                     fallback_swizzled.resize(foot_usize, 0);
-                    bus.read_gpu(zeta.address, &mut fallback_swizzled)?;
+                    read_runs(bus, zeta.address, runs, &mut fallback_swizzled)?;
                     &mut fallback_swizzled
                 }
             };

@@ -563,7 +563,7 @@ pub(super) fn fetch_maxwell_textures_2d_inner(
     )
 }
 
-const MAX_MEMO_WATCHED_PAGES: usize = 64;
+pub(super) const MAX_MEMO_WATCHED_PAGES: usize = 64;
 const MAX_MEMO_DESC_WORDS: usize = 32;
 
 #[expect(

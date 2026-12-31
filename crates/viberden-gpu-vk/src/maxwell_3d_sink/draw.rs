@@ -441,11 +441,22 @@ struct StageTexBank {
     sampled_buffer_mask: u128,
 }
 
+/// The pages of all textures of a stage, `None` when they are more than a memo lists.
+type ListedPages<'a> = Option<&'a [(PageIndex, ContentEpoch)]>;
+
+fn listed_pages<'a>(
+    textures: &[DecodedTexture2d],
+    page_stamps: &'a [(PageIndex, ContentEpoch)],
+) -> ListedPages<'a> {
+    let has_none = textures.iter().all(|t| t.content_id == 0);
+    (has_none || !page_stamps.is_empty()).then_some(page_stamps)
+}
+
 /// Outcome of attempting to re-arm TIC/TSC descriptor pages after a 4 KiB page write.
 enum DescRearmOutcome {
     Rearmed {
         armed_epoch: Option<u64>,
-        writes_seen: WritesSeen,
+        /// Those of the headers and of the textures, empty when the latter are not listed.
         watched_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
         desc_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
     },
@@ -491,7 +502,7 @@ fn desc_pages_cooldown_ready_frame(
 )]
 fn try_recover_volatile_desc_pages(
     desc_words: &[WatchedDescWord],
-    tex_page_stamps: &[(PageIndex, ContentEpoch)],
+    tex_pages: ListedPages<'_>,
     all_static_tex_armed: bool,
     cur_armed_tex: Option<u64>,
     cur_frame: u64,
@@ -516,7 +527,7 @@ fn try_recover_volatile_desc_pages(
     }
     let outcome = try_rearm_desc_pages(
         desc_words,
-        tex_page_stamps,
+        tex_pages,
         all_static_tex_armed,
         cur_armed_tex,
         cur_frame,
@@ -559,7 +570,7 @@ fn desc_pages_cooled_down(
 )]
 fn try_rearm_desc_pages(
     desc_words: &[WatchedDescWord],
-    tex_page_stamps: &[(PageIndex, ContentEpoch)],
+    tex_pages: ListedPages<'_>,
     all_static_tex_armed: bool,
     cur_armed: Option<u64>,
     cur_frame: u64,
@@ -567,6 +578,7 @@ fn try_rearm_desc_pages(
     desc_page_strikes: &mut FxHashMap<u64, DescPageStrikeState>,
     bus: &mut dyn GpuMemoryBus,
 ) -> DescRearmOutcome {
+    let tex_page_stamps = tex_pages.unwrap_or_default();
     if cur_armed.is_none() || *desc_arm_blocked {
         return DescRearmOutcome::FallbackVolatile;
     }
@@ -596,8 +608,6 @@ fn try_rearm_desc_pages(
             s.strikes == u8::MAX || (s.strikes >= 4 && cur_frame.saturating_sub(s.last_frame) < 60)
         });
     }
-    let pre_rearm_writes = WritesSeen::now(bus);
-    let pre_rearm_armed = bus.armed_invalidation_epoch();
     let cur_gmmu = bus.gmmu_mapping_generation();
     let cur_host = bus.host_mapping_epoch();
     let mut fresh_stamps: Vec<(PageIndex, ContentEpoch)> =
@@ -678,9 +688,12 @@ fn try_rearm_desc_pages(
     desc_stamps.sort_unstable_by_key(|&(page, _)| page);
     desc_stamps.dedup_by_key(|(page, _)| *page);
     DescRearmOutcome::Rearmed {
-        armed_epoch: all_static_tex_armed.then_some(pre_rearm_armed).flatten(),
-        writes_seen: pre_rearm_writes,
-        watched_page_stamps: Box::from(fresh_stamps),
+        armed_epoch: all_static_tex_armed.then_some(cur_armed).flatten(),
+        // Without the pages of the textures these are not all that the stage reads.
+        watched_page_stamps: match tex_pages {
+            Some(_) => Box::from(fresh_stamps),
+            None => Box::default(),
+        },
         desc_page_stamps: Box::from(desc_stamps),
     }
 }
@@ -1816,6 +1829,9 @@ impl ImageStage {
                         }
                         false
                     };
+                    // From before the textures are looked at. Nobody looks again at one whose pages
+                    // are not listed, so a write since then has to count.
+                    let writes_seen;
                     let all_armed = !m.desc_pages_volatile
                         && (m.armed_invalidation_epoch.is_some() || cur_armed_tex.is_none());
                     let same_submit = m.submit_seq == self.submit_seq;
@@ -1843,6 +1859,7 @@ impl ImageStage {
                         m.submit_seq = self.submit_seq;
                         true
                     } else if m.desc_pages_volatile {
+                        writes_seen = WritesSeen::now(bus);
                         let tex_armed_clean = (m.tex_region_epochs.is_empty()
                             && m.tex_armed_region_epochs.is_empty()
                             && m.tex_page_stamps.is_empty()
@@ -1875,7 +1892,6 @@ impl ImageStage {
                             m.inline_page_seq = cur_inline_seq_tex;
                             true
                         } else {
-                            let writes_seen = WritesSeen::now(bus);
                             self.perf
                                 .tex_memo_slow_coherent
                                 .fetch_add(1, Ordering::Relaxed);
@@ -1902,7 +1918,7 @@ impl ImageStage {
                                 {
                                     match try_recover_volatile_desc_pages(
                                         &m.desc_words,
-                                        &m.tex_page_stamps,
+                                        listed_pages(&m.normal_textures, &m.tex_page_stamps),
                                         m.all_static_tex_armed,
                                         cur_armed_tex,
                                         cur_frame,
@@ -1913,7 +1929,6 @@ impl ImageStage {
                                     ) {
                                         Some(DescRearmOutcome::Rearmed {
                                             armed_epoch,
-                                            writes_seen: rearm_writes,
                                             watched_page_stamps,
                                             desc_page_stamps,
                                         }) => {
@@ -1924,9 +1939,9 @@ impl ImageStage {
                                                     bus,
                                                     &m.watched_page_stamps,
                                                 )
-                                                .read_since(rearm_writes, bus);
-                                            m.watched_region_epochs.follow(rearm_writes, bus);
-                                            m.desc_region_epochs.follow(rearm_writes, bus);
+                                                .read_since(writes_seen, bus);
+                                            m.watched_region_epochs.follow(writes_seen, bus);
+                                            m.desc_region_epochs.follow(writes_seen, bus);
                                             m.armed_invalidation_epoch = armed_epoch;
                                             m.desc_pages_volatile = false;
                                             true
@@ -1987,9 +2002,10 @@ impl ImageStage {
                             m.tex_armed_invalidation_epoch = cur_armed_tex;
                         }
                         true
-                    } else if m.desc_words_valid && validate_tex_ok(m, &mut self.texture_cache, bus)
-                    {
-                        let writes_seen = WritesSeen::now(bus);
+                    } else if m.desc_words_valid && {
+                        writes_seen = WritesSeen::now(bus);
+                        validate_tex_ok(m, &mut self.texture_cache, bus)
+                    } {
                         if can_trust_epochs
                             && ((!m.desc_region_epochs.is_empty()
                                 && m.desc_region_epochs.is_valid(bus))
@@ -2014,7 +2030,7 @@ impl ImageStage {
                             let cur_frame = self.dirty_ssbos.frame_seq();
                             let ok = match try_rearm_desc_pages(
                                 &m.desc_words,
-                                &m.tex_page_stamps,
+                                listed_pages(&m.normal_textures, &m.tex_page_stamps),
                                 m.all_static_tex_armed,
                                 cur_armed_tex,
                                 cur_frame,
@@ -2024,7 +2040,6 @@ impl ImageStage {
                             ) {
                                 DescRearmOutcome::Rearmed {
                                     armed_epoch,
-                                    writes_seen: rearm_writes,
                                     watched_page_stamps,
                                     desc_page_stamps,
                                 } => {
@@ -2032,9 +2047,9 @@ impl ImageStage {
                                     m.desc_page_stamps = desc_page_stamps;
                                     m.watched_armed_region_epochs =
                                         ArmedRegionEpochs::capture(bus, &m.watched_page_stamps)
-                                            .read_since(rearm_writes, bus);
-                                    m.watched_region_epochs.follow(rearm_writes, bus);
-                                    m.desc_region_epochs.follow(rearm_writes, bus);
+                                            .read_since(writes_seen, bus);
+                                    m.watched_region_epochs.follow(writes_seen, bus);
+                                    m.desc_region_epochs.follow(writes_seen, bus);
                                     m.armed_invalidation_epoch = armed_epoch;
                                     m.desc_pages_volatile = false;
                                     true
@@ -5722,7 +5737,7 @@ mod desc_rearm_tests {
         let page_va = va.get() & !0xFFF;
         match try_rearm_desc_pages(
             &desc,
-            &tex_stamps,
+            Some(&tex_stamps),
             true,
             Some(42),
             10,
@@ -5744,6 +5759,33 @@ mod desc_rearm_tests {
         assert_eq!(strikes.get(&page_va).map(|s| s.strikes), Some(1));
         assert_eq!(bus.arm_calls, 1);
 
+        // 1b. The pages of a large texture are not listed. Those of the headers alone would hide what
+        // is written to it, so nothing is watched by pages.
+        let mut other_strikes: FxHashMap<u64, DescPageStrikeState> = FxHashMap::default();
+        match try_rearm_desc_pages(
+            &desc,
+            None,
+            true,
+            Some(41),
+            10,
+            &mut blocked,
+            &mut other_strikes,
+            &mut bus,
+        ) {
+            DescRearmOutcome::Rearmed {
+                armed_epoch,
+                watched_page_stamps,
+                desc_page_stamps,
+            } => {
+                // The one from before the texture was looked at.
+                assert_eq!(armed_epoch, Some(41));
+                assert_eq!(watched_page_stamps.as_ref(), &[]);
+                assert_eq!(desc_page_stamps.as_ref(), &[desc_stamp]);
+            }
+            _ => panic!("expected Rearmed"),
+        }
+        bus.arm_calls = 1;
+
         // 2. [B2] Five other memos sharing the same 4 KiB page and SAME ContentEpoch only consume 1 strike.
         for off in [0x100u64, 0x200, 0x300, 0x400, 0x500] {
             let other = [(GpuVAddr::new(page_va + off), None, [0x11u8; 32])];
@@ -5751,7 +5793,7 @@ mod desc_rearm_tests {
             assert!(matches!(
                 try_rearm_desc_pages(
                     &other,
-                    &tex_stamps,
+                    Some(&tex_stamps),
                     true,
                     Some(42),
                     10,
@@ -5770,7 +5812,7 @@ mod desc_rearm_tests {
         assert!(matches!(
             try_rearm_desc_pages(
                 &desc,
-                &tex_stamps,
+                Some(&tex_stamps),
                 true,
                 Some(42),
                 11,
@@ -5791,7 +5833,7 @@ mod desc_rearm_tests {
         assert!(matches!(
             try_rearm_desc_pages(
                 &desc,
-                &tex_stamps,
+                Some(&tex_stamps),
                 true,
                 Some(42),
                 12,
@@ -5810,7 +5852,7 @@ mod desc_rearm_tests {
         assert!(matches!(
             try_rearm_desc_pages(
                 &desc,
-                &tex_stamps,
+                Some(&tex_stamps),
                 true,
                 Some(42),
                 13,
@@ -5825,7 +5867,7 @@ mod desc_rearm_tests {
         assert!(matches!(
             try_rearm_desc_pages(
                 &desc,
-                &tex_stamps,
+                Some(&tex_stamps),
                 true,
                 Some(42),
                 72,
@@ -5844,7 +5886,7 @@ mod desc_rearm_tests {
         assert!(matches!(
             try_rearm_desc_pages(
                 &desc,
-                &tex_stamps,
+                Some(&tex_stamps),
                 true,
                 Some(42),
                 73,
@@ -5863,7 +5905,7 @@ mod desc_rearm_tests {
         assert!(matches!(
             try_rearm_desc_pages(
                 &desc,
-                &tex_stamps,
+                Some(&tex_stamps),
                 true,
                 Some(42),
                 10,
@@ -5881,7 +5923,7 @@ mod desc_rearm_tests {
         assert!(matches!(
             try_rearm_desc_pages(
                 &desc,
-                &tex_stamps,
+                Some(&tex_stamps),
                 true,
                 Some(42),
                 200,
@@ -5928,7 +5970,7 @@ mod desc_rearm_tests {
         assert!(
             try_recover_volatile_desc_pages(
                 &desc,
-                &tex_stamps,
+                Some(&tex_stamps),
                 true,
                 Some(77),
                 110,
@@ -5946,7 +5988,7 @@ mod desc_rearm_tests {
         assert!(
             try_recover_volatile_desc_pages(
                 &desc,
-                &tex_stamps,
+                Some(&tex_stamps),
                 true,
                 Some(77),
                 159,
@@ -5964,7 +6006,7 @@ mod desc_rearm_tests {
         assert!(matches!(
             try_recover_volatile_desc_pages(
                 &desc,
-                &tex_stamps,
+                Some(&tex_stamps),
                 true,
                 Some(77),
                 160,
@@ -5990,7 +6032,7 @@ mod desc_rearm_tests {
         assert!(
             try_recover_volatile_desc_pages(
                 &desc,
-                &tex_stamps,
+                Some(&tex_stamps),
                 true,
                 Some(77),
                 200,

@@ -1656,6 +1656,37 @@ fn a_texture_of_one_dimension_shows_the_first_row_of_what_was_drawn() {
     assert_eq!(gpu, colors.map(|color| (color, 0)));
 }
 
+/// The font of Link's Awakening is one texture that the CPU adds letters to. Those that were new on a
+/// screen stayed out of it.
+#[test]
+fn a_large_texture_shows_what_the_cpu_writes_after_its_header_page_changed() {
+    const ATLAS: u64 = 0x0080_0000;
+    const WIDTH: u32 = 512;
+    const HEIGHT: u32 = 160;
+    let bytes = (WIDTH * HEIGHT * 4) as usize;
+    assert!(bytes / 4096 > super::super::textures::MAX_MEMO_WATCHED_PAGES);
+    let mut scene = scene_with_pools();
+    scene.bus.is_watched = true;
+    scene.bus.inner.map_zero(ATLAS, bytes);
+    scene.bus.cpu_write(ATLAS, &bytes_of(RED));
+    // The first texel.
+    scene.show_at(PLAIN, &[0, 0]);
+    let header = make_tic_a8b8g8r8(ATLAS, WIDTH, HEIGHT, true, 0, 1);
+    assert_eq!(scene.sample(header, 0).0, bytes_of(RED));
+    assert_eq!(show_again(&mut scene), bytes_of(RED));
+
+    for (round, color) in (1..).zip([GREEN, BLUE, RED]) {
+        // The header of another texture, on the same page.
+        scene.bus.cpu_write(HEADERS + 0x800, &[round; 4]);
+        for _ in 0..2 {
+            scene.sink.draw(&scene.show, &mut scene.bus).unwrap();
+        }
+        scene.bus.cpu_write(ATLAS, &bytes_of(color));
+        assert_eq!(show_again(&mut scene), bytes_of(color), "round {round}");
+    }
+    scene.finish();
+}
+
 #[test]
 fn volatile_stage_tex_bank_memo_hits_via_desc_region_epochs_within_same_submit() {
     const OTHER_REGION: u64 = 0x0100_0000;

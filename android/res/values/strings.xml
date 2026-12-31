@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VibeRden</string>
+    <string name="games_folder">Games folder</string>
+    <string name="keys">Keys</string>
+    <string name="driver">GPU driver</string>
+    <string name="missing">%s: missing</string>
+    <string name="docked">TV mode (1080p)</string>
+    <string name="empty">No games yet. Pick the folder with your games, or copy them to\n%s</string>
+    <string name="scanning">Reading the games…</string>
+    <string name="folder_not_readable">Android gives no path for this folder. Pick one on the phone or on its memory card.</string>
+    <string name="imported">%s added</string>
+    <string name="import_failed">Could not copy the file: %s</string>
+    <string name="scan_failed">Could not read the titles: %s</string>
+    <string name="needs_keys">This game needs prod.keys. Add it under Keys.</string>
+    <string name="needs_driver">Add a Turnip driver (.so) under GPU driver first.</string>
+    <string name="switch2">Switch 2</string>
+    <string name="starting">Starting…</string>
+    <string name="closing">Closing…</string>
+    <string name="leave_title">Close the game?</string>
+    <string name="leave_text">Progress since the last save in the game is lost.</string>
+    <string name="leave">Close</string>
+    <string name="stay">Keep playing</string>
+    <string name="stopped_title">The game stopped</string>
+    <string name="ok">OK</string>
+</resources>

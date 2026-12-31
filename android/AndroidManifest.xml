@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="viberden.android">
+
+    <!-- The emulator hands its frames to the app over a socket of this phone. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The emulator opens games by their path, in the folder that the player picks. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+
+    <!-- `adb` starts it; other apps cannot. -->
+    <instrumentation
+        android:name=".SessionCheck"
+        android:targetPackage="viberden.android" />
+
+    <!-- extractNativeLibs: the emulator is a program of its own, and Android starts programs of an
+         app only from the folder it unpacks libraries into. -->
+    <application
+        android:allowBackup="false"
+        android:appCategory="game"
+        android:extractNativeLibs="true"
+        android:icon="@drawable/icon"
+        android:label="@string/app_name"
+        android:theme="@style/App">
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".GameActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Game" />
+    </application>
+</manifest>

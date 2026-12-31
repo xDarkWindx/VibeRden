@@ -739,10 +739,15 @@ python android/build.py --driver <vulkan.so> --install
 ```
 
 - `--keep-emulator` reaproveita a CLI da última vez, quando só o app mudou.
-- No telefone, o app pede a pasta de jogos e o `prod.keys`. Os jogos também podem ir por `adb push` para
-  `/sdcard/Android/data/viberden.android/files/games`. O log da última partida fica em `files/log.txt`.
+- O APK serve em qualquer telefone com Android 12 e GPU Adreno que o driver aceite. No telefone, o app pede a pasta de jogos
+  (o Android pede antes o acesso a todos os arquivos) e o `prod.keys`. Os jogos também podem ir por `adb push` para
+  `/sdcard/Android/data/viberden.android/files/games`.
+- O log da última partida fica em `files/log.txt`. "Salvar log" o copia para a pasta Download, com o modelo do telefone e as
+  mensagens que o Android guardou.
 - Teste sem ninguém no telefone, mesmo com a tela bloqueada (mas acesa): abre o jogo, toca em A, pausa, continua, fecha e deixa
-  fotos em `files/check`. Sem `-e game`, só desenha a lista.
+  fotos em `files/check`. Sem `-e game`, só desenha a lista; com `-e keys <arquivo> -e folder <pasta>`, antes adiciona as
+  chaves e escolhe a pasta pelos botões. `--package viberden.first` instala uma segunda cópia, sem os arquivos da primeira, para
+  testar o primeiro uso.
 
 ```powershell
 adb shell am instrument -w -e game /sdcard/Android/data/viberden.android/files/games/<jogo> -e seconds 45 -e tap_from 25 viberden.android/.SessionCheck

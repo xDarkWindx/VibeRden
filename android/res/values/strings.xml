@@ -5,10 +5,12 @@
     <string name="keys">Keys</string>
     <string name="driver">GPU driver</string>
     <string name="missing">%s: missing</string>
-    <string name="docked">TV mode (1080p)</string>
+    <string name="docked">TV mode</string>
+    <string name="save_log">Save log</string>
+    <string name="use_folder">Use this folder</string>
+    <string name="log_saved">Log saved in the download folder: viberden-log.txt</string>
     <string name="empty">No games yet. Pick the folder with your games, or copy them to\n%s</string>
     <string name="scanning">Reading the games…</string>
-    <string name="folder_not_readable">Android gives no path for this folder. Pick one on the phone or on its memory card.</string>
     <string name="imported">%s added</string>
     <string name="import_failed">Could not copy the file: %s</string>
     <string name="scan_failed">Could not read the titles: %s</string>

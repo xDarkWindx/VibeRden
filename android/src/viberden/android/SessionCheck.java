@@ -5,6 +5,7 @@ import android.app.Instrumentation;
 import android.app.Presentation;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.PixelFormat;
@@ -12,17 +13,24 @@ import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.inspector.WindowInspector;
 import android.widget.FrameLayout;
+import android.widget.ListView;
+import android.widget.TextView;
 
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -33,7 +41,8 @@ import java.util.concurrent.TimeUnit;
  * `adb shell am instrument -w -e game <path> [-e seconds 60] [-e tap_from 30] [-e docked true]
  * viberden.android/.SessionCheck` plays a game on a display that only the app sees: taps A on the
  * drawn buttons, pauses, resumes and closes it. The phone must be awake, or that display is off too.
- * Without `game` it only draws the list of games.
+ * Without `game` it only draws the list of games; with `-e keys <file> -e folder <path>` it first
+ * adds the keys and picks the folder through the buttons, as on a new phone.
  */
 public final class SessionCheck extends Instrumentation implements Session.Listener {
     private static final int SCREEN_WIDTH = 2340;
@@ -85,7 +94,7 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         }
 
         if (game == null) {
-            return drawList();
+            return drawList(arguments.getString("keys"), arguments.getString("folder"));
         }
 
         Session session = new Session(new Emulator(getTargetContext()), this);
@@ -165,9 +174,30 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         }
     }
 
-    private boolean drawList() throws IOException, InterruptedException {
+    private boolean drawList(String keys, String folder) throws IOException, InterruptedException {
         Activity list = startActivitySync(new Intent(getTargetContext(), MainActivity.class)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        if (keys != null) {
+            // Stands in for the file picker, which belongs to Android.
+            IntentFilter picker = IntentFilter.create(Intent.ACTION_OPEN_DOCUMENT, "*/*");
+            picker.addCategory(Intent.CATEGORY_OPENABLE);
+            addMonitor(picker, new Instrumentation.ActivityResult(Activity.RESULT_OK,
+                new Intent().setData(Uri.fromFile(new File(keys)))), true);
+            press(getTargetContext().getString(R.string.keys));
+            Thread.sleep(PAUSE_MS);
+            if (!Arrays.equals(Files.readAllBytes(new File(keys).toPath()),
+                    Files.readAllBytes(new Emulator(getTargetContext()).keys.toPath()))) {
+                report.putString("problem", "other keys than those of the file");
+            }
+        }
+        if (folder != null) {
+            // The button asks Android for access to all files first, which only the player can give.
+            File at = new File(folder);
+            runOnMainSync(() -> ((MainActivity) list).browse(at.getParentFile()));
+            press(at.getName());
+            press(getTargetContext().getString(R.string.use_folder));
+            press(getTargetContext().getString(R.string.save_log));
+        }
         Thread.sleep(LIST_MS);
         Bitmap screen = Bitmap.createBitmap(SCREEN_HEIGHT, SCREEN_WIDTH, Bitmap.Config.ARGB_8888);
         runOnMainSync(() -> {
@@ -180,6 +210,41 @@ public final class SessionCheck extends Instrumentation implements Session.Liste
         });
         save(screen, "list.jpg");
         return !report.containsKey("problem");
+    }
+
+    /** Presses the button or the line of a list in the front window whose text starts like this. */
+    private void press(String text) throws InterruptedException {
+        boolean[] isPressed = {false};
+        runOnMainSync(() -> {
+            List<View> windows = WindowInspector.getGlobalWindowViews();
+            isPressed[0] = pressIn(windows.get(windows.size() - 1), text);
+        });
+        if (!isPressed[0]) {
+            report.putString("problem", "nothing to press: " + text);
+        }
+        Thread.sleep(1000);
+    }
+
+    private static boolean pressIn(View view, String text) {
+        if (view instanceof ListView list) {
+            for (int at = 0; at < list.getCount(); at++) {
+                if (list.getItemAtPosition(at).toString().equals(text)) {
+                    return list.performItemClick(null, at, list.getItemIdAtPosition(at));
+                }
+            }
+        }
+        if (view instanceof TextView label && view.isClickable()
+                && label.getText().toString().startsWith(text)) {
+            return view.performClick();
+        }
+        if (view instanceof ViewGroup group) {
+            for (int at = 0; at < group.getChildCount(); at++) {
+                if (pressIn(group.getChildAt(at), text)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private void save(Bitmap picture, String name) {

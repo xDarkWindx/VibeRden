@@ -1,15 +1,20 @@
 package viberden.android;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
-import android.provider.DocumentsContract;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -28,21 +33,25 @@ import android.widget.Toast;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** The list of games, and what the emulator needs before the first one runs. */
 public final class MainActivity extends Activity {
-    private static final int PICK_FOLDER = 1;
-    private static final int PICK_KEYS = 2;
-    private static final int PICK_DRIVER = 3;
-    private static final int ALLOW_FILES = 4;
+    private static final int PICK_KEYS = 1;
+    private static final int PICK_DRIVER = 2;
+    private static final int ALLOW_FILES = 3;
     private static final String FOLDER = "games_folder";
     private static final String DOCKED = "docked";
 
@@ -69,7 +78,7 @@ public final class MainActivity extends Activity {
         docked.setChecked(settings.getBoolean(DOCKED, false));
         docked.setOnCheckedChangeListener((view, isChecked) ->
             settings.edit().putBoolean(DOCKED, isChecked).apply());
-        LinearLayout top = row(name, docked);
+        LinearLayout top = row(name, docked, button(getString(R.string.save_log), this::saveLog));
 
         Button folder = button(getString(R.string.games_folder), this::pickFolder);
         keys = button("", () -> pickFile(PICK_KEYS));
@@ -184,13 +193,59 @@ public final class MainActivity extends Activity {
 
     private void pickFolder() {
         if (Environment.isExternalStorageManager()) {
-            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER);
+            String picked = settings.getString(FOLDER, null);
+            browse(picked != null && new File(picked).isDirectory()
+                ? new File(picked)
+                : Environment.getExternalStorageDirectory());
         } else {
             startActivityForResult(
                 new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                     Uri.fromParts("package", getPackageName(), null)),
                 ALLOW_FILES);
         }
+    }
+
+    /**
+     * Shows the folders in `at`, or the phone's storage and its cards for null. The picker of Android
+     * refuses the download folder, which is where games copied to a phone usually are.
+     */
+    void browse(File at) {
+        List<File> volumes = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        for (StorageVolume volume : getSystemService(StorageManager.class).getStorageVolumes()) {
+            if (volume.getDirectory() != null) {
+                volumes.add(volume.getDirectory());
+                names.add(volume.getDescription(this));
+            }
+        }
+        List<File> folders = volumes;
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+            .setNegativeButton(android.R.string.cancel, null);
+        if (at == null) {
+            dialog.setTitle(R.string.games_folder);
+        } else {
+            folders = new ArrayList<>();
+            folders.add(volumes.contains(at) ? null : at.getParentFile());
+            File[] inside = at.listFiles(file -> file.isDirectory() && !file.isHidden());
+            if (inside != null) {
+                Arrays.sort(inside,
+                    (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+                folders.addAll(Arrays.asList(inside));
+            }
+            names.clear();
+            names.add("..");
+            for (File folder : folders.subList(1, folders.size())) {
+                names.add(folder.getName());
+            }
+            dialog.setTitle(at.getPath())
+                .setPositiveButton(R.string.use_folder, (view, which) -> {
+                    settings.edit().putString(FOLDER, at.getPath()).apply();
+                    refresh();
+                });
+        }
+        List<File> shown = folders;
+        dialog.setItems(names.toArray(new String[0]), (view, which) -> browse(shown.get(which)))
+            .show();
     }
 
     private void pickFile(int request) {
@@ -214,31 +269,10 @@ public final class MainActivity extends Activity {
             return;
         }
         switch (request) {
-            case PICK_FOLDER -> {
-                File folder = pathOf(DocumentsContract.getTreeDocumentId(picked));
-                if (folder == null || !folder.isDirectory()) {
-                    tell(getString(R.string.folder_not_readable));
-                } else {
-                    settings.edit().putString(FOLDER, folder.getPath()).apply();
-                    refresh();
-                }
-            }
             case PICK_KEYS -> copy(picked, emulator.keys, R.string.keys);
             case PICK_DRIVER -> copy(picked, emulator.importedDriver(), R.string.driver);
             default -> throw new IllegalStateException("request " + request);
         }
-    }
-
-    /** `primary:Games` and `1234-ABCD:Games` are the names of the phone's storage and of a card. */
-    private static File pathOf(String documentId) {
-        String[] parts = documentId.split(":", 2);
-        if (parts.length != 2) {
-            return null;
-        }
-        File volume = parts[0].equals("primary")
-            ? Environment.getExternalStorageDirectory()
-            : new File("/storage", parts[0]);
-        return new File(volume, parts[1]);
     }
 
     private void copy(Uri from, File to, int name) {
@@ -257,6 +291,39 @@ public final class MainActivity extends Activity {
                 tell(text);
                 refresh();
             });
+        });
+    }
+
+    /**
+     * Leaves what happened in the last game in the download folder: file managers do not reach the
+     * folder of the app. The messages that Android kept say why a program crashed.
+     */
+    private void saveLog() {
+        worker.execute(() -> {
+            String said;
+            ContentValues file = new ContentValues();
+            file.put(MediaStore.Downloads.DISPLAY_NAME, "viberden-log.txt");
+            file.put(MediaStore.Downloads.MIME_TYPE, "text/plain");
+            try (OutputStream out = getContentResolver().openOutputStream(Objects.requireNonNull(
+                    getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, file)))) {
+                String phone = String.format(Locale.ROOT, "%s %s (%s), Android %s, app %s\n",
+                    Build.MANUFACTURER, Build.MODEL, Build.SOC_MODEL, Build.VERSION.RELEASE,
+                    getPackageManager().getPackageInfo(getPackageName(), 0).versionName);
+                out.write(phone.getBytes(StandardCharsets.UTF_8));
+                if (emulator.log.isFile()) {
+                    Files.copy(emulator.log.toPath(), out);
+                }
+                Process messages = new ProcessBuilder("logcat", "-d", "-t", "2000")
+                    .redirectErrorStream(true)
+                    .start();
+                messages.getInputStream().transferTo(out);
+                said = getString(R.string.log_saved);
+            } catch (IOException | android.content.pm.PackageManager.NameNotFoundException
+                    | RuntimeException e) {
+                said = getString(R.string.import_failed, e.toString());
+            }
+            String text = said;
+            runOnUiThread(() -> tell(text));
         });
     }
 

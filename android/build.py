@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 APP = ROOT / "android"
 OUT = ROOT / "target" / "android"
 TARGET = "aarch64-linux-android"
+PACKAGE = "viberden.android"
 MIN_API = 31
 TARGET_API = 35
 EXE = ".exe" if os.name == "nt" else ""
@@ -59,7 +60,7 @@ def build_emulator(keep):
     return stripped
 
 
-def build_app(emulator, driver):
+def build_app(emulator, driver, package):
     java = folder_of("JAVA_HOME") / "bin"
     sdk = folder_of("ANDROID_HOME")
     tools = newest(sdk / "build-tools")
@@ -78,6 +79,7 @@ def build_app(emulator, driver):
     run(tools / f"aapt2{EXE}", "link", "-I", android_jar, "--manifest", APP / "AndroidManifest.xml",
         "--java", work / "java", "-o", unsigned, "--min-sdk-version", MIN_API,
         "--target-sdk-version", TARGET_API, "--version-code", count, "--version-name", commit,
+        "--rename-manifest-package", package, "--rename-instrumentation-target-package", package,
         "--debug-mode", resources)
 
     sources = [*sorted((APP / "src").rglob("*.java")), *sorted((work / "java").rglob("*.java"))]
@@ -101,7 +103,7 @@ def build_app(emulator, driver):
         run(java / f"keytool{EXE}", "-genkeypair", "-keystore", key, "-storepass", "android",
             "-alias", "androiddebugkey", "-keypass", "android", "-keyalg", "RSA", "-keysize", "2048",
             "-validity", "10000", "-dname", "CN=Android Debug,O=Android,C=US")
-    apk = OUT / "viberden.apk"
+    apk = OUT / ("viberden.apk" if package == PACKAGE else f"{package}.apk")
     aligned = work / "aligned.apk"
     run(tools / f"zipalign{EXE}", "-f", "4", unsigned, aligned)
     run(java / f"java{EXE}", "-jar", tools / "lib" / "apksigner.jar", "sign", "--ks", key,
@@ -114,12 +116,14 @@ def main():
     parser.add_argument("--driver", type=Path, help="Turnip driver (.so) to put into the app")
     parser.add_argument("--keep-emulator", action="store_true",
                         help="use the emulator of the last build, when only the app changed")
+    parser.add_argument("--package", default=PACKAGE,
+                        help="another name gives a second app, with none of the files of the first")
     parser.add_argument("--install", action="store_true", help="install on the phone (adb in PATH)")
     options = parser.parse_args()
     if options.driver and not options.driver.is_file():
         sys.exit(f"no such driver: {options.driver}")
     OUT.mkdir(parents=True, exist_ok=True)
-    apk = build_app(build_emulator(options.keep_emulator), options.driver)
+    apk = build_app(build_emulator(options.keep_emulator), options.driver, options.package)
     print(f"{apk} ({apk.stat().st_size / 1e6:.1f} MB)")
     if options.install:
         run("adb", "install", "-r", apk)

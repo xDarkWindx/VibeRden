@@ -11,7 +11,7 @@
 
     <!-- `adb` starts it; other apps cannot. -->
     <instrumentation
-        android:name=".SessionCheck"
+        android:name="viberden.android.SessionCheck"
         android:targetPackage="viberden.android" />
 
     <!-- extractNativeLibs: the emulator is a program of its own, and Android starts programs of an

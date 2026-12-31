@@ -8449,9 +8449,9 @@ fn save_channels_of<T: SaveState>(
     executors: &BTreeMap<i32, Box<T>>,
 ) -> Result<Vec<u8>, StateError> {
     let mut w = StateWriter::new();
-    w.put_len(executors.len());
-    for (channel_fd, exec) in executors {
-        channel_fd.save(&mut w)?;
+    let channels: Vec<i32> = executors.keys().copied().collect();
+    channels.save(&mut w)?;
+    for exec in executors.values() {
         exec.save(&mut w)?;
     }
     Ok(w.finish())
@@ -8474,8 +8474,7 @@ fn restore_back_channels(
     part: &[u8],
 ) -> Result<(), StateError> {
     let mut r = StateReader::new(part)?;
-    for _ in 0..r.get_len(4)? {
-        let channel_fd = i32::load(&mut r)?;
+    for channel_fd in Vec::<i32>::load(&mut r)? {
         (executors.get_mut(&channel_fd))
             .ok_or(StateError::MissingHost("a GPU channel"))?
             .restore(&mut r)?;
@@ -16514,12 +16513,14 @@ impl AsyncGpuPipelineBackend {
                                     return Err(StateError::Value("stages of the GPU"));
                                 };
                                 let mut r = StateReader::new(&front)?;
-                                for _ in 0..r.get_len(4)? {
-                                    let fd = i32::load(&mut r)?;
-                                    let gone = StateError::MissingHost("a GPU channel");
+                                let gone = || StateError::MissingHost("a GPU channel");
+                                let saved = Vec::<i32>::load(&mut r)?;
+                                // All of them first: a channel that joins a group takes what the
+                                // others share for out of date.
+                                for &fd in &saved {
                                     let (_, view, _) = (channels.iter())
                                         .find(|(known, ..)| *known == fd)
-                                        .ok_or_else(|| gone.clone())?;
+                                        .ok_or_else(gone)?;
                                     open_front_channel(
                                         fd,
                                         view.address_space(),
@@ -16533,9 +16534,11 @@ impl AsyncGpuPipelineBackend {
                                         &channel_setup,
                                         &back_tx_guard.back_tx,
                                     )
-                                    .map_err(|_| gone.clone())?;
-                                    (front_executors.get_mut(&fd))
-                                        .ok_or(gone)?
+                                    .map_err(|_| gone())?;
+                                }
+                                for fd in &saved {
+                                    (front_executors.get_mut(fd))
+                                        .ok_or_else(gone)?
                                         .restore_state(&mut r)?;
                                 }
                                 r.finish()?;
@@ -22248,7 +22251,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     let _ = host
         .drain_write_log(|_| ControlFlow::Continue(()))
         .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
-    if let Some(line) = states.restore(&state_session, |r| machine.restore_state(r))?
+    if let Some(line) = states.restore(&state_session, &mut machine)?
         && let Some(log) = opts.session_log.as_ref()
         && let Ok(mut writer) = log.lock()
     {

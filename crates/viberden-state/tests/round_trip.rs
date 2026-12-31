@@ -166,3 +166,22 @@ fn a_name_that_the_program_does_not_have_is_refused() {
     assert_eq!(<&'static str>::load(&mut r).unwrap(), "nvdrv:a");
     assert!(<&'static str>::load(&mut r).is_err());
 }
+
+#[test]
+fn the_fields_that_are_not_the_same_are_named() {
+    let state = |value| {
+        let mut w = StateWriter::to_compare();
+        7_u64.save(&mut w).unwrap();
+        Counter { value, seen: 3 }.save(&mut w).unwrap();
+        w
+    };
+    let file = state(1).finish();
+    assert_eq!(state(1).differences(&file), []);
+    let found = state(2).differences(&file);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].0.ends_with("Counter.value"), "{found:?}");
+    assert_eq!(found[0].1, 1);
+    // A state that ends early is not the same either.
+    let cut_off = &file[..file.len() - 1];
+    assert_eq!(state(1).differences(cut_off), [("the length", 1)]);
+}

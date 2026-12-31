@@ -186,7 +186,11 @@ fn expand(input: &DeriveInput) -> Result<Tokens> {
             }
             let saves = fields.iter().filter(|f| f.source == Source::File).map(|f| {
                 let (member, ty) = (&f.member, &f.ty);
-                quote!(<#ty as ::viberden_state::SaveState>::save(&self.#member, w)?;)
+                let place = format!("{label}.{member}");
+                quote! {
+                    w.at_field(#place);
+                    <#ty as ::viberden_state::SaveState>::save(&self.#member, w)?;
+                }
             });
             let restores = fields.iter().filter(|f| f.source == Source::File).map(|f| {
                 let (member, ty) = (&f.member, &f.ty);
@@ -307,7 +311,11 @@ fn expand_shared(name: &syn::Ident, label: &str, mark: &Tokens, fields: &[Field]
     let in_file = || fields.iter().filter(|f| f.source == Source::File);
     let saves = in_file().map(|f| {
         let (member, ty) = (&f.member, &f.ty);
-        quote!(<#ty as ::viberden_state::SaveShared>::save_shared(&self.#member, w)?;)
+        let place = format!("{label}.{member}");
+        quote! {
+            w.at_field(#place);
+            <#ty as ::viberden_state::SaveShared>::save_shared(&self.#member, w)?;
+        }
     });
     let restores = in_file().map(|f| {
         let (member, ty) = (&f.member, &f.ty);

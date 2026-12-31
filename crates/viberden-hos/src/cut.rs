@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use viberden_state::{StateError, StateWriter};
+use viberden_state::{StateError, StateReader, StateWriter};
 use viberden_types::{ByteLen, GuestPAddr};
 
 /// The guest while it stands still.
@@ -21,6 +21,15 @@ pub trait GuestCut {
 
     /// Writes the process: kernel, threads and services. Not the memory, nor what the GPU has.
     fn save(&self, w: &mut StateWriter) -> Result<(), StateError>;
+}
+
+/// A session that has not run yet, on its way to go on from a save state.
+pub trait StateTarget {
+    /// Replaces the process by the saved one. The memory comes separately, before the cores run.
+    fn restore_state(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError>;
+
+    /// Writes the process like [`GuestCut::save`], to see whether all of it arrived.
+    fn save_state(&self, w: &mut StateWriter) -> Result<(), StateError>;
 }
 
 /// What the host does during a cut, or why there was none.

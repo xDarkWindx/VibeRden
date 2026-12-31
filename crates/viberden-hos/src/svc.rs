@@ -28,9 +28,7 @@ use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, MemoryS
 use crate::page_table::{
     HOS_REGION_ALIGNMENT, HeapResizeOutcome, KPageTable, PageTableConfig, PageTableError,
 };
-use crate::published_table::{
-    MappingChangeBatch, PublishedPageTable, PublishedVaRun, VaMappingUpdate,
-};
+use crate::published_table::{MappingChangeBatch, PublishedPageTable, VaMappingUpdate};
 use crate::result::ResultCode;
 use crate::scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 use crate::user_mutex::{
@@ -1147,12 +1145,16 @@ impl KernelState {
     /// `before` to those of the process that is there now.
     pub(crate) fn remap_batch(
         &mut self,
-        before: &[PublishedVaRun],
+        before: &PublishedPageTable,
     ) -> Result<MappingChangeBatch, StateError> {
-        let new_epoch =
-            (self.page_table.advance_epoch()).map_err(|_| StateError::Value("mapping epoch"))?;
+        // The host has seen the epochs of this session until now, so it takes only a later one.
+        let mut new_epoch = self.published_page_table.current_epoch();
+        while new_epoch <= before.current_epoch() {
+            new_epoch = (self.page_table.advance_epoch())
+                .map_err(|_| StateError::Value("mapping epoch"))?;
+        }
         let after = self.published_page_table.runs();
-        let gone = before.iter().map(|run| VaMappingUpdate::Unmap {
+        let gone = before.runs().iter().map(|run| VaMappingUpdate::Unmap {
             va_start: run.va_start,
             len: run.len,
         });

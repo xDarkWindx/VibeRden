@@ -313,7 +313,9 @@ impl IpcRouter {
         }
         w.know_names(&known_names());
         self.service_set()?.save(w)?;
+        w.at_field("the SD card");
         self.sd_fs.save_state(w)?;
+        w.at_field("the file services");
         proxy_of(self.file_services()?.as_ref())?.save_shared_state(w)?;
         self.handlers.save(w)?;
         self.domains.save(w)?;
@@ -321,8 +323,10 @@ impl IpcRouter {
         self.registry.dynamic_services.save(w)?;
         let names: Vec<String> = self.registry.factories.keys().cloned().collect();
         names.save(w)?;
+        w.at_field("hid_shared_memory_paddr");
         self.hid_shared_memory_paddr.save(w)?;
         self.time_shared_memory_paddr.save(w)?;
+        w.at_field("storage_free_tick");
         self.storage_free_tick.save(w)
     }
 

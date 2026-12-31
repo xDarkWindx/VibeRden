@@ -28,7 +28,7 @@ use viberden_types::{
 
 use crate::SvcId;
 use crate::cheats::CheatEngine;
-use crate::cut::{CutDesk, CutRequest, GuestCut};
+use crate::cut::{CutDesk, CutRequest, GuestCut, StateTarget};
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
 use crate::ipc::{
     IPC_BUFFER_SIZE, IpcBridge, PhysicalMemoryWriter, execute_step3_unlocked, precopy_ipc_unlocked,
@@ -561,8 +561,10 @@ where
     }
 
     fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        w.at_field("system_tick");
         self.kernel.system_tick().save(w)?;
         self.kernel.save(w)?;
+        w.at_field("the physical memory in use");
         self.publisher.save_state(w)?;
         self.threads.save(w)?;
         self.tls_allocator.save(w)?;
@@ -579,7 +581,7 @@ where
     /// Reads what [`GuestCut::save`] wrote and returns the time of the guest.
     fn restore(&mut self, r: &mut StateReader<'_>) -> Result<u64, StateError> {
         let tick = u64::load(r)?;
-        let before = self.kernel.published_page_table().runs().to_vec();
+        let before = self.kernel.published_page_table().clone();
         self.kernel.restore(r)?;
         let batch = self.kernel.remap_batch(&before)?;
         self.publisher.restore_state(r, &batch)?;
@@ -960,6 +962,25 @@ where
     }
 }
 
+impl<C, E, P, I, H> StateTarget for MultiCoreGuestMachine<C, E, P, I, H>
+where
+    C: CpuCore<E> + Send,
+    E: MultiCoreCpuEnv + Send,
+    P: MappingPublisher + Send,
+    I: IpcBridge + Send,
+    H: GuestMemoryAccess + Send,
+{
+    fn restore_state(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
+        let tick = self.shared.restore(r)?;
+        self.clock.restart_at(tick);
+        Ok(())
+    }
+
+    fn save_state(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.shared.save(w)
+    }
+}
+
 impl<C, E, P, I, H> MultiCoreGuestMachine<C, E, P, I, H>
 where
     C: CpuCore<E> + Send,
@@ -1067,14 +1088,6 @@ where
     /// Attaches the desk where the host asks for the session to stand still.
     pub fn set_cuts(&mut self, cuts: Arc<CutDesk>) {
         self.shared.cuts = Some(cuts);
-    }
-
-    /// Replaces a process that has not run yet by the one in a save state. The memory comes
-    /// separately, before the cores run.
-    pub fn restore_state(&mut self, r: &mut StateReader<'_>) -> Result<(), StateError> {
-        let tick = self.shared.restore(r)?;
-        self.clock.restart_at(tick);
-        Ok(())
     }
 
     /// Has the cores translate the code of earlier runs ahead of the game, and keep that of this one.

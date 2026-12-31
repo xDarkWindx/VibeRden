@@ -16,6 +16,8 @@ pub struct StateWriter {
     types: BTreeMap<&'static str, u64>,
     host: Host,
     names: Vec<&'static str>,
+    /// Where each field and each value of a named type begins, for [`Self::differences`].
+    marks: Option<Vec<(usize, &'static str)>>,
 }
 
 /// What the running session has, one value for each type.
@@ -43,6 +45,42 @@ impl Host {
 }
 
 impl StateWriter {
+    /// A writer that can tell afterwards in which types it differs from another state.
+    #[must_use]
+    pub fn to_compare() -> Self {
+        Self {
+            marks: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
+    /// The fields in which this state is not the same as `other`, each with the number of bytes. None
+    /// if both are the same. The names stop being right after a value of another length.
+    #[must_use]
+    pub fn differences(mut self, other: &[u8]) -> Vec<(&'static str, usize)> {
+        let marks = self.marks.take().unwrap_or_default();
+        let body = self.bytes.len();
+        let mine = self.finish();
+        let head = mine.len().saturating_sub(body);
+        let mut found: Vec<(&'static str, usize)> = Vec::new();
+        let mut note = |name, bytes| match found.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, count)) => *count += bytes,
+            None => found.push((name, bytes)),
+        };
+        for (at, _) in (mine.iter().zip(other).enumerate()).filter(|(_, (a, b))| a != b) {
+            let name = at.checked_sub(head).map(|at| {
+                let next = marks.partition_point(|&(begin, _)| begin <= at);
+                let mark = next.checked_sub(1).and_then(|last| marks.get(last));
+                mark.map_or("no type", |&(_, name)| name)
+            });
+            note(name.unwrap_or("the list of types"), 1);
+        }
+        if mine.len() != other.len() {
+            note("the length", mine.len().abs_diff(other.len()));
+        }
+        found
+    }
+
     /// Creates an empty writer.
     #[must_use]
     pub fn new() -> Self {
@@ -97,8 +135,16 @@ impl StateWriter {
         self.put_u64(u64::try_from(len).unwrap_or(u64::MAX));
     }
 
+    /// The next bytes are those of the field `name`.
+    pub fn at_field(&mut self, name: &'static str) {
+        if let Some(marks) = &mut self.marks {
+            marks.push((self.bytes.len(), name));
+        }
+    }
+
     /// Records that the file has a `name` with this layout.
     pub fn note_type(&mut self, name: &'static str, layout: u64) -> Result<(), StateError> {
+        self.at_field(name);
         match self.types.insert(name, layout) {
             Some(before) if before != layout => Err(StateError::AmbiguousType(name)),
             _ => Ok(()),

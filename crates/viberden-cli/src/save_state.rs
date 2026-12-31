@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Instant, SystemTime};
 
-use viberden_hos::cut::{CutDesk, GuestCut};
+use viberden_hos::cut::{CutDesk, GuestCut, StateTarget};
 use viberden_hos::services::nvdrv::{NvDrvState, restore_gpu_channels, save_gpu_channels};
 use viberden_hos::services::program_switch::ProgramStart;
 use viberden_state::file::{
@@ -213,18 +213,24 @@ impl SaveStates {
     pub(crate) fn restore(
         &self,
         session: &StateSession,
-        restore: impl FnOnce(&mut StateReader<'_>) -> Result<(), StateError>,
+        machine: &mut dyn StateTarget,
     ) -> Result<Option<String>, String> {
         let Some(state) = lock(&self.to_load).take() else {
             return Ok(None);
         };
         let started = Instant::now();
-        let line = format!(
-            "  [SaveState] loaded: made by {} at unix {}",
-            state.info.build, state.info.saved_at
-        );
-        (state.restore(session, restore)).map_err(|err| format!("save state: {err}"))?;
-        Ok(Some(format!("{line} ms={}", started.elapsed().as_millis())))
+        let (build, saved_at) = (state.info.build.clone(), state.info.saved_at);
+        let lost = (state.restore(session, machine)).map_err(|err| format!("save state: {err}"))?;
+        let lost = if lost.is_empty() {
+            String::from("none")
+        } else {
+            let lost = lost.iter().map(|(name, bytes)| format!("{name}:{bytes}"));
+            lost.collect::<Vec<_>>().join(",")
+        };
+        Ok(Some(format!(
+            "  [SaveState] loaded: ms={} not_the_same={lost} saved_at_unix={saved_at} made_by={build}",
+            started.elapsed().as_millis()
+        )))
     }
 
     /// From now on `session` can be saved, until the returned value is dropped.
@@ -338,15 +344,16 @@ impl StateToLoad {
         Ok(())
     }
 
-    /// Replaces the process of a session that has not run yet. `restore` reads kernel, threads and
-    /// services, and maps the memory that this fills afterwards.
-    pub(crate) fn restore(
+    /// Replaces the process of a session that has not run yet: `machine` takes kernel, threads and
+    /// services and maps the memory that this fills afterwards. Then it saves the session again and
+    /// returns the fields that are not the same as in the file, with the number of bytes.
+    fn restore(
         mut self,
         session: &StateSession,
-        restore: impl FnOnce(&mut StateReader<'_>) -> Result<(), StateError>,
-    ) -> Result<(), String> {
+        machine: &mut dyn StateTarget,
+    ) -> Result<Vec<(&'static str, usize)>, String> {
         self.check(&session.info)?;
-        let load = || -> Result<(), FileError> {
+        let mut load = || -> Result<_, FileError> {
             let (mut state, mut piece) = (Vec::new(), Vec::new());
             let first_memory = loop {
                 match self.file.next_block()? {
@@ -358,11 +365,16 @@ impl StateToLoad {
                 }
             };
             let mut r = StateReader::new(&state)?;
-            restore(&mut r)?;
+            machine.restore_state(&mut r)?;
             let gpu = Vec::<Vec<u8>>::load(&mut r)?;
             r.finish()?;
             fill_memory(&session.host, first_memory, &mut self.file)?;
-            Ok(restore_gpu_channels(&session.nvdrv, gpu)?)
+            restore_gpu_channels(&session.nvdrv, gpu)?;
+            let mut again = StateWriter::to_compare();
+            machine.save_state(&mut again)?;
+            again.at_field("the GPU channels");
+            save_gpu_channels(&session.nvdrv)?.save(&mut again)?;
+            Ok(again.differences(&state))
         };
         load().map_err(|err| err.to_string())
     }

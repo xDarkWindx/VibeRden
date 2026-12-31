@@ -544,7 +544,65 @@ impl LocalPipeFastSlot {
     };
 }
 
-struct LocalPipelineCacheEntry {
+/// 1-slot L0 raw-state draw pipeline cache checked before target blend validation, depth/stencil
+/// normalization, and `local_pipe_fast` packing. Cleared whenever `local_pipeline_slab` clears.
+#[derive(Clone, Copy)]
+pub(super) struct LastDrawPipeL0 {
+    pub(super) preamble_id: u64,
+    pub(super) rt_len: u8,
+    pub(super) rt_formats: [Option<MaxwellRtFormat>; MAX_COLOR_ATTACHMENTS],
+    pub(super) zeta_format: Option<MaxwellDepthFormat>,
+    pub(super) emulated_d24: bool,
+    pub(super) topology: Maxwell3dTopology,
+    pub(super) depth_state: DepthState,
+    pub(super) stencil_state: StencilState,
+    pub(super) rasterizer_state: RasterizerState,
+    pub(super) slab_idx: usize,
+}
+
+/// Pipeline reference returned by `get_or_compile_pipeline_for_formats`: avoids atomic
+/// `Arc::clone` / `Arc::drop` on every draw by borrowing straight from `local_pipeline_slab`.
+pub(super) enum ResolvedPipeline {
+    Slab(usize),
+    Owned(Arc<Maxwell3dVkPipeline>),
+}
+
+impl ResolvedPipeline {
+    #[inline(always)]
+    pub(super) fn as_ref<'a>(
+        &'a self,
+        slab: &'a [LocalPipelineCacheEntry],
+    ) -> Option<&'a Maxwell3dVkPipeline> {
+        match self {
+            Self::Slab(idx) => slab.get(*idx).map(|e| e.pipe.as_ref()),
+            Self::Owned(arc) => Some(arc.as_ref()),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn clone_arc(
+        &self,
+        slab: &[LocalPipelineCacheEntry],
+    ) -> Option<Arc<Maxwell3dVkPipeline>> {
+        match self {
+            Self::Slab(idx) => slab.get(*idx).map(|e| Arc::clone(&e.pipe)),
+            Self::Owned(arc) => Some(Arc::clone(arc)),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn into_arc(
+        self,
+        slab: &[LocalPipelineCacheEntry],
+    ) -> Option<Arc<Maxwell3dVkPipeline>> {
+        match self {
+            Self::Slab(idx) => slab.get(idx).map(|e| Arc::clone(&e.pipe)),
+            Self::Owned(arc) => Some(arc),
+        }
+    }
+}
+
+pub(super) struct LocalPipelineCacheEntry {
     vs_digest: ShaderBytecodeDigest,
     tcs_digest: Option<ShaderBytecodeDigest>,
     tes_digest: Option<ShaderBytecodeDigest>,
@@ -732,6 +790,7 @@ pub struct Maxwell3dVkSession {
     local_pipeline_slab: Vec<LocalPipelineCacheEntry>,
     local_pipeline_cache: FxHashMap<u64, Vec<usize>>,
     local_pipe_fast: Box<[LocalPipeFastSlot; LOCAL_PIPE_FAST_SLOTS]>,
+    last_draw_pipe_l0: Option<LastDrawPipeL0>,
     validated_preamble_ids: [u64; VALIDATED_PREAMBLE_SLOTS],
     last_local_pipelines: [usize; 8],
     local_pipe_count: usize,
@@ -1023,6 +1082,7 @@ impl Maxwell3dVkSession {
             local_pipeline_slab: Vec::new(),
             local_pipeline_cache: FxHashMap::default(),
             local_pipe_fast: Box::new([LocalPipeFastSlot::EMPTY; LOCAL_PIPE_FAST_SLOTS]),
+            last_draw_pipe_l0: None,
             validated_preamble_ids: [0; VALIDATED_PREAMBLE_SLOTS],
             last_local_pipelines: [usize::MAX; 8],
             local_pipe_count: 0,
@@ -1305,6 +1365,7 @@ impl Maxwell3dVkSession {
         self.local_pipeline_cache.clear();
         self.local_pipeline_slab.clear();
         self.local_pipe_fast.fill(LocalPipeFastSlot::EMPTY);
+        self.last_draw_pipe_l0 = None;
         self.last_local_pipelines = [usize::MAX; 8];
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);

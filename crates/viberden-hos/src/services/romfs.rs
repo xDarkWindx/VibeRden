@@ -163,283 +163,248 @@ const fn align_up_u64(value: u64, align: u64) -> Result<u64, LoaderError> {
 }
 
 fn normalize_romfs_path(raw: &str) -> Result<Vec<&str>, LoaderError> {
+    Ok(checked_romfs_path(raw)?.split('/').collect())
+}
+
+/// `raw` without the `/` it may begin with.
+fn checked_romfs_path(raw: &str) -> Result<&str, LoaderError> {
     if raw.contains('\0') || raw.contains('\\') {
         return Err(LoaderError::InvalidField("invalid RomFS path character"));
     }
-    let trimmed = raw.strip_prefix('/').unwrap_or(raw);
-    if trimmed.is_empty() {
+    let path = raw.strip_prefix('/').unwrap_or(raw);
+    if path.is_empty() {
         return Err(LoaderError::InvalidField("empty RomFS path"));
     }
-    let mut parts = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(LoaderError::InvalidField("invalid RomFS path segment"));
-        }
-        parts.push(seg);
+    if path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(LoaderError::InvalidField("invalid RomFS path segment"));
     }
-    Ok(parts)
+    Ok(path)
 }
 
-struct BuildDirNode {
-    parent_path: String,
-    name: String,
+/// The directory of `path`, where the root is empty, and the name in it.
+fn split_romfs_path(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+struct BuildDir<'a> {
+    path: &'a str,
+    /// Where it is in the list of directories. The root is its own parent.
+    parent: usize,
     entry_offset: u32,
     sibling: u32,
     child_dir: u32,
     child_file: u32,
-    hash_next: u32,
 }
 
-struct BuildFileNode {
-    parent_path: String,
-    name: String,
+struct BuildFile<'a> {
+    path: &'a str,
+    /// Where it is in the list of directories.
+    parent: usize,
     size: u64,
     data_offset: u64,
     entry_offset: u32,
     sibling: u32,
-    hash_next: u32,
 }
 
-type RomFsBuildTree = (
-    BTreeMap<String, BuildDirNode>,
-    BTreeMap<String, BuildFileNode>,
-);
-
-fn collect_romfs_tree(entries: &[RomFsFileMeta]) -> Result<RomFsBuildTree, LoaderError> {
-    let mut dirs: BTreeMap<String, BuildDirNode> = BTreeMap::new();
-    let mut files: BTreeMap<String, BuildFileNode> = BTreeMap::new();
-    let mut dir_paths: BTreeSet<String> = BTreeSet::new();
-
-    dirs.insert(
-        String::new(),
-        BuildDirNode {
-            parent_path: String::new(),
-            name: String::new(),
-            entry_offset: 0,
-            sibling: ROMFS_ENTRY_EMPTY,
-            child_dir: ROMFS_ENTRY_EMPTY,
-            child_file: ROMFS_ENTRY_EMPTY,
-            hash_next: ROMFS_ENTRY_EMPTY,
-        },
-    );
-    dir_paths.insert(String::new());
-
-    for entry in entries {
-        let parts = normalize_romfs_path(&entry.path)?;
-        let Some((&file_name, parent_parts)) = parts.split_last() else {
-            return Err(LoaderError::InvalidField("empty RomFS path"));
-        };
-
-        let mut cur_dir = String::new();
-        for &dir_seg in parent_parts {
-            let parent_path = cur_dir.clone();
-            if !cur_dir.is_empty() {
-                cur_dir.push('/');
-            }
-            cur_dir.push_str(dir_seg);
-            if files.contains_key(&cur_dir) {
-                return Err(LoaderError::InvalidField("RomFS file/directory collision"));
-            }
-            if dir_paths.insert(cur_dir.clone()) {
-                dirs.insert(
-                    cur_dir.clone(),
-                    BuildDirNode {
-                        parent_path,
-                        name: String::from(dir_seg),
-                        entry_offset: 0,
-                        sibling: ROMFS_ENTRY_EMPTY,
-                        child_dir: ROMFS_ENTRY_EMPTY,
-                        child_file: ROMFS_ENTRY_EMPTY,
-                        hash_next: ROMFS_ENTRY_EMPTY,
-                    },
-                );
-            }
-        }
-
-        let full_file_path = if cur_dir.is_empty() {
-            String::from(file_name)
-        } else {
-            format!("{cur_dir}/{file_name}")
-        };
-        if dirs.contains_key(&full_file_path) || files.contains_key(&full_file_path) {
-            return Err(LoaderError::InvalidField(
-                "duplicate or colliding RomFS path",
-            ));
-        }
-        files.insert(
-            full_file_path,
-            BuildFileNode {
-                parent_path: cur_dir,
-                name: String::from(file_name),
-                size: entry.size,
-                data_offset: 0,
-                entry_offset: 0,
-                sibling: ROMFS_ENTRY_EMPTY,
-                hash_next: ROMFS_ENTRY_EMPTY,
-            },
-        );
-    }
-
-    Ok((dirs, files))
+/// The directories and the files of an image, each sorted by path. A game may have a hundred
+/// thousand files, and it starts only after this.
+struct RomFsTree<'a> {
+    dirs: Vec<BuildDir<'a>>,
+    files: Vec<BuildFile<'a>>,
 }
 
-fn assign_offsets_and_links(
-    dirs: &mut BTreeMap<String, BuildDirNode>,
-    files: &mut BTreeMap<String, BuildFileNode>,
-) -> Result<(u64, u32, u32), LoaderError> {
-    let mut dir_table_size = 0usize;
-    for node in dirs.values_mut() {
-        node.entry_offset = u32::try_from(dir_table_size).map_err(|_| LoaderError::Overflow)?;
-        let padded = align_up_usize(node.name.len(), 4)?;
-        dir_table_size = dir_table_size
-            .checked_add(DIR_ENTRY_FIXED_SIZE)
-            .and_then(|v| v.checked_add(padded))
-            .ok_or(LoaderError::Overflow)?;
+impl<'a> RomFsTree<'a> {
+    fn new(entries: &'a [RomFsFileMeta]) -> Result<Self, LoaderError> {
+        let mut files = entries
+            .iter()
+            .map(|entry| Ok((checked_romfs_path(&entry.path)?, entry.size)))
+            .collect::<Result<Vec<_>, LoaderError>>()?;
+        files.sort_unstable();
+        if files.array_windows().any(|[(a, _), (b, _)]| a == b) {
+            return Err(LoaderError::InvalidField("duplicate RomFS path"));
+        }
+
+        let mut dirs = vec![""];
+        let mut last = "";
+        for &(path, _) in &files {
+            let mut dir = split_romfs_path(path).0;
+            // Most files are in the directory of the one before.
+            if dir == last {
+                continue;
+            }
+            last = dir;
+            while !dir.is_empty() {
+                dirs.push(dir);
+                dir = split_romfs_path(dir).0;
+            }
+        }
+        dirs.sort_unstable();
+        dirs.dedup();
+        let is_file = |dir: &&str| files.binary_search_by_key(dir, |&(path, _)| path).is_ok();
+        if dirs.iter().any(is_file) {
+            return Err(LoaderError::InvalidField("RomFS file/directory collision"));
+        }
+
+        let index_of = |dir: &str| {
+            dirs.binary_search(&dir)
+                .map_err(|_| LoaderError::InvalidField("missing parent RomFS directory"))
+        };
+        let mut last = ("", 0);
+        let files = files
+            .iter()
+            .map(|&(path, size)| {
+                let dir = split_romfs_path(path).0;
+                if dir != last.0 {
+                    last = (dir, index_of(dir)?);
+                }
+                Ok(BuildFile {
+                    path,
+                    parent: last.1,
+                    size,
+                    data_offset: 0,
+                    entry_offset: 0,
+                    sibling: ROMFS_ENTRY_EMPTY,
+                })
+            })
+            .collect::<Result<_, LoaderError>>()?;
+        let dirs = dirs
+            .iter()
+            .map(|&path| {
+                Ok(BuildDir {
+                    path,
+                    parent: index_of(split_romfs_path(path).0)?,
+                    entry_offset: 0,
+                    sibling: ROMFS_ENTRY_EMPTY,
+                    child_dir: ROMFS_ENTRY_EMPTY,
+                    child_file: ROMFS_ENTRY_EMPTY,
+                })
+            })
+            .collect::<Result<_, LoaderError>>()?;
+        Ok(Self { dirs, files })
     }
 
-    let mut file_table_size = 0usize;
-    let mut file_partition_size = 0u64;
-    for node in files.values_mut() {
-        file_partition_size = align_up_u64(file_partition_size, 16)?;
-        node.data_offset = file_partition_size;
-        file_partition_size = file_partition_size
-            .checked_add(node.size)
-            .ok_or(LoaderError::Overflow)?;
-        node.entry_offset = u32::try_from(file_table_size).map_err(|_| LoaderError::Overflow)?;
-        let padded = align_up_usize(node.name.len(), 4)?;
-        file_table_size = file_table_size
-            .checked_add(FILE_ENTRY_FIXED_SIZE)
-            .and_then(|v| v.checked_add(padded))
-            .ok_or(LoaderError::Overflow)?;
-    }
+    /// Returns the sizes of the file partition, the directory table and the file table.
+    fn assign_offsets_and_links(&mut self) -> Result<(u64, u32, u32), LoaderError> {
+        let entry_size = |fixed: usize, path: &str| {
+            align_up_usize(split_romfs_path(path).1.len(), 4)?
+                .checked_add(fixed)
+                .and_then(|size| u32::try_from(size).ok())
+                .ok_or(LoaderError::Overflow)
+        };
+        let mut dir_table_size = 0_u32;
+        for dir in &mut self.dirs {
+            dir.entry_offset = dir_table_size;
+            dir_table_size = dir_table_size
+                .checked_add(entry_size(DIR_ENTRY_FIXED_SIZE, dir.path)?)
+                .ok_or(LoaderError::Overflow)?;
+        }
+        let mut file_table_size = 0_u32;
+        let mut file_partition_size = 0_u64;
+        for file in &mut self.files {
+            file.data_offset = align_up_u64(file_partition_size, 16)?;
+            file_partition_size = file
+                .data_offset
+                .checked_add(file.size)
+                .ok_or(LoaderError::Overflow)?;
+            file.entry_offset = file_table_size;
+            file_table_size = file_table_size
+                .checked_add(entry_size(FILE_ENTRY_FIXED_SIZE, file.path)?)
+                .ok_or(LoaderError::Overflow)?;
+        }
 
-    // Link files in reverse order so linked lists iterate in sorted forward order.
-    let file_keys: Vec<String> = files.keys().rev().cloned().collect();
-    for key in file_keys {
-        if let Some(fnode) = files.get_mut(&key) {
-            let Some(parent) = dirs.get_mut(&fnode.parent_path) else {
-                return Err(LoaderError::InvalidField("missing parent RomFS directory"));
+        // From the last to the first, so that a walk along the links is in the order of the paths.
+        for file in self.files.iter_mut().rev() {
+            if let Some(parent) = self.dirs.get_mut(file.parent) {
+                file.sibling = std::mem::replace(&mut parent.child_file, file.entry_offset);
+            }
+        }
+        for index in (1..self.dirs.len()).rev() {
+            let Some((parent, offset)) = self.dirs.get(index).map(|d| (d.parent, d.entry_offset))
+            else {
+                continue;
             };
-            fnode.sibling = parent.child_file;
-            parent.child_file = fnode.entry_offset;
-        }
-    }
-
-    // Link non-root directories in reverse order.
-    let dir_keys: Vec<String> = dirs.keys().rev().cloned().collect();
-    for key in dir_keys {
-        if key.is_empty() {
-            continue;
-        }
-        let (parent_path, my_offset) = match dirs.get(&key) {
-            Some(d) => (d.parent_path.clone(), d.entry_offset),
-            None => continue,
-        };
-        let prev_child = match dirs.get_mut(&parent_path) {
-            Some(p) => {
-                let prev = p.child_dir;
-                p.child_dir = my_offset;
-                prev
+            let next = self
+                .dirs
+                .get_mut(parent)
+                .map(|parent| std::mem::replace(&mut parent.child_dir, offset));
+            if let (Some(next), Some(dir)) = (next, self.dirs.get_mut(index)) {
+                dir.sibling = next;
             }
-            None => return Err(LoaderError::InvalidField("missing parent RomFS directory")),
-        };
-        if let Some(d) = dirs.get_mut(&key) {
-            d.sibling = prev_child;
         }
+        Ok((file_partition_size, dir_table_size, file_table_size))
     }
 
-    let dir_sz_u32 = u32::try_from(dir_table_size).map_err(|_| LoaderError::Overflow)?;
-    let file_sz_u32 = u32::try_from(file_table_size).map_err(|_| LoaderError::Overflow)?;
-    Ok((file_partition_size, dir_sz_u32, file_sz_u32))
+    fn offset_of_dir(&self, index: usize) -> u32 {
+        self.dirs.get(index).map_or(0, |dir| dir.entry_offset)
+    }
+
+    fn dir_tables(&self, table_size: usize) -> Result<(Vec<u32>, Vec<u8>), LoaderError> {
+        let mut buckets = HashBuckets::new(self.dirs.len());
+        let mut meta = vec![0_u8; table_size];
+        for dir in &self.dirs {
+            let name = split_romfs_path(dir.path).1.as_bytes();
+            let parent = self.offset_of_dir(dir.parent);
+            let next = buckets.put_first(parent, name, dir.entry_offset);
+            let off = usize::try_from(dir.entry_offset).map_err(|_| LoaderError::Overflow)?;
+            write_u32_slice(&mut meta, off, parent)?;
+            write_u32_slice(&mut meta, off.saturating_add(0x04), dir.sibling)?;
+            write_u32_slice(&mut meta, off.saturating_add(0x08), dir.child_dir)?;
+            write_u32_slice(&mut meta, off.saturating_add(0x0C), dir.child_file)?;
+            write_u32_slice(&mut meta, off.saturating_add(0x10), next)?;
+            write_name(&mut meta, off.saturating_add(0x14), name)?;
+        }
+        Ok((buckets.0, meta))
+    }
+
+    fn file_tables(&self, table_size: usize) -> Result<(Vec<u32>, Vec<u8>), LoaderError> {
+        let mut buckets = HashBuckets::new(self.files.len());
+        let mut meta = vec![0_u8; table_size];
+        for file in &self.files {
+            let name = split_romfs_path(file.path).1.as_bytes();
+            let parent = self.offset_of_dir(file.parent);
+            let next = buckets.put_first(parent, name, file.entry_offset);
+            let off = usize::try_from(file.entry_offset).map_err(|_| LoaderError::Overflow)?;
+            write_u32_slice(&mut meta, off, parent)?;
+            write_u32_slice(&mut meta, off.saturating_add(0x04), file.sibling)?;
+            write_u64_slice(&mut meta, off.saturating_add(0x08), file.data_offset)?;
+            write_u64_slice(&mut meta, off.saturating_add(0x10), file.size)?;
+            write_u32_slice(&mut meta, off.saturating_add(0x18), next)?;
+            write_name(&mut meta, off.saturating_add(0x1C), name)?;
+        }
+        Ok((buckets.0, meta))
+    }
 }
 
-fn serialize_dir_tables(
-    dirs: &mut BTreeMap<String, BuildDirNode>,
-    dir_table_size: usize,
-) -> Result<(Vec<u32>, Vec<u8>), LoaderError> {
-    let bucket_count = romfs_hash_table_len(dirs.len());
-    let mut hash_table = vec![ROMFS_ENTRY_EMPTY; bucket_count];
-    let dir_offsets: BTreeMap<String, u32> = dirs
-        .iter()
-        .map(|(k, v)| (k.clone(), v.entry_offset))
-        .collect();
+/// The first entry of each chain of a hash table.
+struct HashBuckets(Vec<u32>);
 
-    let mut meta = vec![0u8; dir_table_size];
-    for (path, node) in dirs.iter_mut() {
-        let parent_offset = if path.is_empty() {
-            0
-        } else {
-            dir_offsets.get(&node.parent_path).copied().unwrap_or(0)
-        };
-        let hash = romfs_hash_name(parent_offset, node.name.as_bytes());
-        let bucket_idx = usize::try_from(hash)
-            .unwrap_or(0)
-            .checked_rem(bucket_count)
-            .unwrap_or(0);
-        if let Some(bucket) = hash_table.get_mut(bucket_idx) {
-            node.hash_next = *bucket;
-            *bucket = node.entry_offset;
-        }
-
-        let off = usize::try_from(node.entry_offset).map_err(|_| LoaderError::Overflow)?;
-        let name_len = u32::try_from(node.name.len()).map_err(|_| LoaderError::Overflow)?;
-        write_u32_slice(&mut meta, off, parent_offset)?;
-        write_u32_slice(&mut meta, off.saturating_add(0x04), node.sibling)?;
-        write_u32_slice(&mut meta, off.saturating_add(0x08), node.child_dir)?;
-        write_u32_slice(&mut meta, off.saturating_add(0x0C), node.child_file)?;
-        write_u32_slice(&mut meta, off.saturating_add(0x10), node.hash_next)?;
-        write_u32_slice(&mut meta, off.saturating_add(0x14), name_len)?;
-        let name_start = off.saturating_add(DIR_ENTRY_FIXED_SIZE);
-        let name_end = name_start
-            .checked_add(node.name.len())
-            .ok_or(LoaderError::Overflow)?;
-        if let Some(dst) = meta.get_mut(name_start..name_end) {
-            dst.copy_from_slice(node.name.as_bytes());
-        }
+impl HashBuckets {
+    fn new(entries: usize) -> Self {
+        Self(vec![ROMFS_ENTRY_EMPTY; romfs_hash_table_len(entries)])
     }
-    Ok((hash_table, meta))
+
+    /// Returns the entry that was first, which now comes after this one.
+    fn put_first(&mut self, parent: u32, name: &[u8], entry: u32) -> u32 {
+        usize::try_from(romfs_hash_name(parent, name))
+            .ok()
+            .and_then(|hash| hash.checked_rem(self.0.len()))
+            .and_then(|index| self.0.get_mut(index))
+            .map_or(ROMFS_ENTRY_EMPTY, |first| std::mem::replace(first, entry))
+    }
 }
 
-fn serialize_file_tables(
-    dirs: &BTreeMap<String, BuildDirNode>,
-    files: &mut BTreeMap<String, BuildFileNode>,
-    file_table_size: usize,
-) -> Result<(Vec<u32>, Vec<u8>), LoaderError> {
-    let bucket_count = romfs_hash_table_len(files.len());
-    let mut hash_table = vec![ROMFS_ENTRY_EMPTY; bucket_count];
-    let mut meta = vec![0u8; file_table_size];
-
-    for node in files.values_mut() {
-        let parent_offset = dirs
-            .get(&node.parent_path)
-            .map_or(0, |parent| parent.entry_offset);
-        let hash = romfs_hash_name(parent_offset, node.name.as_bytes());
-        let bucket_idx = usize::try_from(hash)
-            .unwrap_or(0)
-            .checked_rem(bucket_count)
-            .unwrap_or(0);
-        if let Some(bucket) = hash_table.get_mut(bucket_idx) {
-            node.hash_next = *bucket;
-            *bucket = node.entry_offset;
-        }
-
-        let off = usize::try_from(node.entry_offset).map_err(|_| LoaderError::Overflow)?;
-        let name_len = u32::try_from(node.name.len()).map_err(|_| LoaderError::Overflow)?;
-        write_u32_slice(&mut meta, off, parent_offset)?;
-        write_u32_slice(&mut meta, off.saturating_add(0x04), node.sibling)?;
-        write_u64_slice(&mut meta, off.saturating_add(0x08), node.data_offset)?;
-        write_u64_slice(&mut meta, off.saturating_add(0x10), node.size)?;
-        write_u32_slice(&mut meta, off.saturating_add(0x18), node.hash_next)?;
-        write_u32_slice(&mut meta, off.saturating_add(0x1C), name_len)?;
-        let name_start = off.saturating_add(FILE_ENTRY_FIXED_SIZE);
-        let name_end = name_start
-            .checked_add(node.name.len())
-            .ok_or(LoaderError::Overflow)?;
-        if let Some(dst) = meta.get_mut(name_start..name_end) {
-            dst.copy_from_slice(node.name.as_bytes());
-        }
-    }
-    Ok((hash_table, meta))
+/// Its length and then the name.
+fn write_name(meta: &mut [u8], offset: usize, name: &[u8]) -> Result<(), LoaderError> {
+    let len = u32::try_from(name.len()).map_err(|_| LoaderError::Overflow)?;
+    write_u32_slice(meta, offset, len)?;
+    let start = offset.checked_add(4).ok_or(LoaderError::Overflow)?;
+    let end = start.checked_add(name.len()).ok_or(LoaderError::Overflow)?;
+    let dst = meta.get_mut(start..end).ok_or(LoaderError::Overflow)?;
+    dst.copy_from_slice(name);
+    Ok(())
 }
 
 fn write_u32_slice(buf: &mut [u8], offset: usize, value: u32) -> Result<(), LoaderError> {
@@ -459,15 +424,15 @@ fn write_u64_slice(buf: &mut [u8], offset: usize, value: u64) -> Result<(), Load
 /// Computes a validated Horizon OS `RomFS` level-3 header, metadata tables, and sorted file
 /// payload spans from path + size metadata alone, keeping file payloads out of RAM.
 pub fn build_romfs_layout(entries: &[RomFsFileMeta]) -> Result<RomFsLayout, LoaderError> {
-    let (mut dirs, mut files) = collect_romfs_tree(entries)?;
+    let mut tree = RomFsTree::new(entries)?;
     let (file_partition_size, dir_table_size_u32, file_table_size_u32) =
-        assign_offsets_and_links(&mut dirs, &mut files)?;
+        tree.assign_offsets_and_links()?;
 
     let dir_table_size = usize::try_from(dir_table_size_u32).map_err(|_| LoaderError::Overflow)?;
     let file_table_size =
         usize::try_from(file_table_size_u32).map_err(|_| LoaderError::Overflow)?;
-    let (dir_hash_table, dir_meta) = serialize_dir_tables(&mut dirs, dir_table_size)?;
-    let (file_hash_table, file_meta) = serialize_file_tables(&dirs, &mut files, file_table_size)?;
+    let (dir_hash_table, dir_meta) = tree.dir_tables(dir_table_size)?;
+    let (file_hash_table, file_meta) = tree.file_tables(file_table_size)?;
 
     let dir_hash_size = u64::try_from(dir_hash_table.len())
         .ok()
@@ -528,15 +493,15 @@ pub fn build_romfs_layout(entries: &[RomFsFileMeta]) -> Result<RomFsLayout, Load
     write_hash_table(&mut metadata_bytes, file_hash_rel, &file_hash_table)?;
     copy_section(&mut metadata_bytes, file_meta_rel, &file_meta)?;
 
-    let mut file_spans = Vec::with_capacity(files.len());
-    for (path, node) in files {
+    let mut file_spans = Vec::with_capacity(tree.files.len());
+    for file in &tree.files {
         let abs_off = ROMFS_FILE_DATA_OFFSET
-            .checked_add(node.data_offset)
+            .checked_add(file.data_offset)
             .ok_or(LoaderError::Overflow)?;
         file_spans.push(RomFsFileSpan {
-            path,
+            path: file.path.to_owned(),
             data_offset: abs_off,
-            size: node.size,
+            size: file.size,
         });
     }
 

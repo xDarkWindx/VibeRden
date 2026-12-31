@@ -49147,7 +49147,7 @@ mod tests {
             addr: GpuVAddr::new(PAGE),
             byte_len: 16,
         };
-        let op = data.prepare_zpass_report(&report, &mut bus).unwrap();
+        let op = data.prepare_zpass_report(&report, &mut bus);
         assert!(!op.needs_bus(), "the report waits for the card");
         unsent.borrow_mut().push(super::BatchedImageOp::Op(op));
         let beside = GuestVAddr::new(PAGE + 0x100);
@@ -49180,8 +49180,9 @@ mod tests {
             spans: viberden_gpu_vk::EarlySsboLandSpans::Owned(&spans),
             max_work_seq: 1,
             keep_producer: false,
+            rearm_ro: false,
         }];
         let outcomes = super::commit_ssbo_landings_batch_to_host(&host, &items).unwrap();
-        assert_eq!(outcomes, vec![false]);
+        assert_eq!(outcomes, vec![viberden_gpu_vk::EarlyLandOutcome::default()]);
     }
 }

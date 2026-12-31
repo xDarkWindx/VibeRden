@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ash::vk;
-use viberden_gpu_core::maxwell::list_indirect::ListDrawWords;
+use viberden_gpu_core::maxwell::list_indirect::{ListDrawWords, SLOT_WORDS};
 use viberden_gpu_core::maxwell::{
     GpuExecError, Maxwell3dReportValue, RENDER_REPORT_BYTES, RenderTest,
 };
@@ -3981,7 +3981,7 @@ impl WorkerState {
                         self.sync_resident_batch_flushes();
                         out
                     }
-                    None => Ok(vec![0_u32; slots.len().saturating_mul(3)]),
+                    None => Ok(vec![0_u32; slots.len().saturating_mul(SLOT_WORDS as usize)]),
                 };
                 let _ = reply.send(res);
             }

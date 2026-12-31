@@ -756,9 +756,15 @@ impl SplitDataStage {
             .map(|target| (target.address, u64::from(target.size)));
         let mut phys_ranges = Vec::new();
         for (at, len) in buffers.chain(captures) {
-            let len = ByteLen::new(len);
-            if let Ok(phys) = self.data.phys_range_cache.resolve_slice(at, len, bus) {
+            let len_b = ByteLen::new(len);
+            if let Ok(phys) = self.data.phys_range_cache.resolve_slice(at, len_b, bus) {
                 phys_ranges.extend_from_slice(phys);
+            } else if let Ok(phys) = self
+                .data
+                .phys_range_cache
+                .resolve_mapped_slice(at, len_b, bus)
+            {
+                phys_ranges.extend_from_slice(&phys);
             } else {
                 self.image_writes.insert_unknown_tagged(
                     op_seq,

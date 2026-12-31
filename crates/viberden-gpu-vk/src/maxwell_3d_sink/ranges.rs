@@ -82,7 +82,7 @@ pub(super) fn phys_len_ranges_overlap_end_ranges(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MappedPart {
     pub(super) va: u64,
-    physical: u64,
+    pub(super) physical: u64,
     pub(super) len: u64,
 }
 
@@ -240,20 +240,32 @@ impl PhysRangeCache {
         if !tic.is_sparse {
             return self.resolve(tic.address, len, bus);
         }
+        self.resolve_mapped_slice(tic.address, len, bus)
+    }
+
+    /// Physical ranges of a GPU VA slice that may contain unmapped holes (sparse textures, sparse
+    /// [`PointerTable`] ranges, or coalesced SSBO groups). Caches resolved physical spans in
+    /// `self.partly_mapped` keyed by `(va, len)` and invalidated by `all_mapping_epochs`.
+    pub(super) fn resolve_mapped_slice(
+        &mut self,
+        address: GpuVAddr,
+        len: ByteLen,
+        bus: &dyn GpuMemoryBus,
+    ) -> Result<PhysRangeList, GpuExecError> {
         let mappings = all_mapping_epochs(bus);
         if self.partly_mapped_at != mappings {
             self.partly_mapped.clear();
             self.partly_mapped_at = mappings;
         }
-        let key = (tic.address.get(), len.get());
+        let key = (address.get(), len.get());
         if let Some(ranges) = self.partly_mapped.get(&key) {
             return Ok(Arc::clone(ranges));
         }
-        let unmapped = match self.resolve(tic.address, len, bus) {
+        let unmapped = match self.resolve(address, len, bus) {
             Err(err @ GpuExecError::UnmappedGpuVa { .. }) => err,
             all => return all,
         };
-        let parts = mapped_parts(tic.address, len.get(), bus).ok_or(unmapped)?;
+        let parts = mapped_parts(address, len.get(), bus).ok_or(unmapped)?;
         let mut ranges: Vec<_> = parts.iter().map(|part| (part.physical, part.len)).collect();
         join_phys_ranges(&mut ranges);
         let ranges: PhysRangeList = Arc::from(ranges);

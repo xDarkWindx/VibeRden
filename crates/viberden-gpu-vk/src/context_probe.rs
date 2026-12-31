@@ -235,6 +235,8 @@ pub enum HeadlessSurfaceKind {
     /// Hidden borderless Per-Monitor-V2 Win32 `HWND` over `VK_KHR_win32_surface`
     /// (Windows fallback for physical GPU drivers that omit `VK_EXT_headless_surface`).
     Win32HiddenWindow,
+    /// No surface: a driver without any window system, which draws and has no swapchains.
+    None,
 }
 
 impl HeadlessSurfaceKind {
@@ -244,6 +246,7 @@ impl HeadlessSurfaceKind {
         match self {
             Self::ExtHeadlessSurface => EXT_HEADLESS_SURFACE,
             Self::Win32HiddenWindow => EXT_WIN32_SURFACE,
+            Self::None => "none",
         }
     }
 }
@@ -348,6 +351,7 @@ pub(crate) struct InstanceAvail {
     pub(crate) val_layer: bool,
     pub(crate) debug: bool,
     pub(crate) headless: bool,
+    pub(crate) no_surface: bool,
     pub(crate) layer_settings: bool,
 }
 
@@ -377,7 +381,9 @@ pub(crate) fn verify_instance_reqs(
     let avail = InstanceAvail {
         val_layer: has_name(layers, VALIDATION_LAYER_NAME),
         debug: has_name(exts, "VK_EXT_debug_utils"),
-        headless: has_name(exts, surface_kind.as_str()),
+        headless: surface_kind == HeadlessSurfaceKind::None
+            || has_name(exts, surface_kind.as_str()),
+        no_surface: surface_kind == HeadlessSurfaceKind::None,
         layer_settings: val && has_name(exts, EXT_LAYER_SETTINGS),
     };
     if val && !avail.val_layer {
@@ -448,6 +454,7 @@ pub(crate) fn build_device_facts(
         (v12.timeline_semaphore == vk::TRUE, F::TIMELINE_SEMAPHORE),
         (v13.synchronization2 == vk::TRUE, F::SYNCHRONIZATION2),
         (inst.headless, F::HEADLESS_SURFACE),
+        (inst.no_surface, F::NO_SURFACE),
         (has_name(exts, "VK_KHR_swapchain"), F::SWAPCHAIN),
         (inst.debug, F::DEBUG_UTILS),
         (
@@ -989,6 +996,7 @@ mod tests {
                 val_layer: false,
                 debug: false,
                 headless: false,
+                no_surface: false,
                 layer_settings: false,
             },
             &[],
@@ -1006,6 +1014,7 @@ mod tests {
             val_layer: true,
             debug: true,
             headless: true,
+            no_surface: false,
             layer_settings: false,
         };
         let exts = vec![

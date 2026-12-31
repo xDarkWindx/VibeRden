@@ -320,6 +320,7 @@ fn create_headless_surface(h: &mut VkContextHandles, surface_kind: HeadlessSurfa
             .map_err(|e| vk_err("vkCreateHeadlessSurfaceEXT", e))?;
             Ok(())
         }
+        HeadlessSurfaceKind::None => Ok(()),
         HeadlessSurfaceKind::Win32HiddenWindow => {
             #[cfg(windows)]
             {
@@ -468,13 +469,15 @@ fn query_physical_device(
         if let Ok(qfi) = u32::try_from(idx)
             && is_graphics_queue_family(qf)
         {
-            // SAFETY: `pdev`, `qfi`, and `h.surface` belong to `h.instance`.
-            let sup = unsafe {
-                h.surface_loader
-                    .get_physical_device_surface_support(pdev, qfi, h.surface)
-            }
-            .map_err(|e| vk_err("vkGetPhysicalDeviceSurfaceSupportKHR", e))?;
-            if sup {
+            let shows = h.surface == vk::SurfaceKHR::null() || {
+                // SAFETY: `pdev`, `qfi`, and `h.surface` belong to `h.instance`.
+                unsafe {
+                    h.surface_loader
+                        .get_physical_device_surface_support(pdev, qfi, h.surface)
+                }
+                .map_err(|e| vk_err("vkGetPhysicalDeviceSurfaceSupportKHR", e))?
+            };
+            if shows {
                 found_qfi = Some(qfi);
                 break;
             }
@@ -1650,11 +1653,6 @@ impl VkHeadlessContext {
             &extra_inst,
             &extra_dev,
         )?;
-        // Such a driver has no swapchains, and a session without a window needs none.
-        #[cfg(target_os = "android")]
-        if crate::driver_file::driver_file().is_some() {
-            reqs.device_extensions.retain(|ext| ext != "VK_KHR_swapchain");
-        }
         let raw_layers = retry_vk_incomplete("vkEnumerateInstanceLayerProperties", || {
             // SAFETY: `entry` is valid; returns owned layer property structs.
             unsafe { entry.enumerate_instance_layer_properties() }
@@ -1687,11 +1685,20 @@ impl VkHeadlessContext {
                 .collect())
         })?;
         let surface_kind = match target {
+            // What a phone has for windows is in the loader of its system, not in the driver.
+            #[cfg(target_os = "android")]
+            SurfaceTarget::Headless if crate::driver_file::driver_file().is_some() => {
+                HeadlessSurfaceKind::None
+            }
             SurfaceTarget::Headless => select_headless_surface_kind(&exts, cfg!(windows))?,
             #[cfg(windows)]
             SurfaceTarget::ExternalWin32Hwnd(_) => select_external_win32_surface_kind(&exts)?,
         };
-        append_unique_ext(&mut reqs.instance_extensions, surface_kind.as_str());
+        if surface_kind == HeadlessSurfaceKind::None {
+            reqs.leave_out_windows();
+        } else {
+            append_unique_ext(&mut reqs.instance_extensions, surface_kind.as_str());
+        }
         let inst_avail = verify_instance_reqs(
             &layers,
             &exts,

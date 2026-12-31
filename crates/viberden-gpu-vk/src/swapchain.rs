@@ -696,6 +696,9 @@ fn query_surface_params(
     max_image_dimension_2d: u32,
     vsync: VSyncMode,
 ) -> Res<SwapchainSurfaceParams> {
+    if h.surface == vk::SurfaceKHR::null() {
+        return Err(E::MissingBaselineFeature("VK_KHR_surface"));
+    }
     // SAFETY: `h.surface_loader`, `h.physical_device`, and `h.surface` belong to live `h.instance`.
     let caps = unsafe {
         h.surface_loader
@@ -853,10 +856,6 @@ fn create_swapchain_with_usage(
     old_handle: vk::SwapchainKHR,
     maint1: bool,
 ) -> Res<HeadlessSwapchain> {
-    #[cfg(target_os = "android")]
-    if crate::driver_file::driver_file().is_some() {
-        return Err(E::MissingBaselineFeature("VK_KHR_swapchain"));
-    }
     let loader = ash::khr::swapchain::Device::new(&h.instance, dev);
     let sc_info = vk::SwapchainCreateInfoKHR::default()
         .surface(h.surface)

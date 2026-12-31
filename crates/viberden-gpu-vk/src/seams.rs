@@ -92,6 +92,14 @@ impl VkExtensionRequests {
             layers,
         })
     }
+
+    /// Leaves out what only a session that shows its pictures needs.
+    pub(crate) fn leave_out_windows(&mut self) {
+        (self.instance_extensions)
+            .retain(|name| !BASELINE_INSTANCE_EXTENSIONS.contains(&name.as_str()));
+        (self.device_extensions)
+            .retain(|name| !BASELINE_DEVICE_EXTENSIONS.contains(&name.as_str()));
+    }
 }
 
 /// Validates whether `format` is supported for a Vulkan swapchain surface (§8.6.3).

@@ -209,6 +209,8 @@ impl DeviceFeatureBits {
     pub const VALIDATION_LAYER_AVAILABLE: Self = Self(0x0200);
     pub const BUFFER_DEVICE_ADDRESS: Self = Self(0x0400);
     pub const DESCRIPTOR_INDEXING: Self = Self(0x0800);
+    /// The session has no surface, and so no use for swapchains.
+    pub const NO_SURFACE: Self = Self(0x1000);
 
     /// Subset of capability bits that affect emitted SPIR-V and enter shader cache keys (§8.3).
     pub const SHADER_CACHE_MASK: Self =
@@ -409,7 +411,8 @@ pub fn evaluate_device_policy_with_quirks(
         return Err(E::MissingBaselineFeature("vulkan_1_3"));
     }
     for &(bit, name) in REQUIRED_BASELINE_FEATURES {
-        if !feats.contains(bit) {
+        let is_needed = bit != F::SWAPCHAIN || !feats.contains(F::NO_SURFACE);
+        if is_needed && !feats.contains(bit) {
             return Err(E::MissingBaselineFeature(name));
         }
     }
@@ -711,6 +714,7 @@ mod tests {
             DeviceFeatureBits::VALIDATION_LAYER_AVAILABLE,
             DeviceFeatureBits::BUFFER_DEVICE_ADDRESS,
             DeviceFeatureBits::DESCRIPTOR_INDEXING,
+            DeviceFeatureBits::NO_SURFACE,
         ];
         let mut combined = DeviceFeatureBits::EMPTY;
         for bit in all_individual {
@@ -842,6 +846,12 @@ mod tests {
             assert_eq!(
                 evaluate_device_policy(&missing, false, false),
                 Err(VkBackendError::MissingBaselineFeature(expected_name))
+            );
+            missing.features = missing.features.union(DeviceFeatureBits::NO_SURFACE);
+            assert_eq!(
+                evaluate_device_policy(&missing, false, false).is_ok(),
+                bit == DeviceFeatureBits::SWAPCHAIN,
+                "{expected_name}"
             );
         }
 

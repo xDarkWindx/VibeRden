@@ -14,7 +14,6 @@ use std::thread;
 
 use viberden_gpu_core::maxwell::GpuExecError;
 use viberden_gpu_core::maxwell::list_indirect::ListSlotTable;
-use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
 use viberden_shader::{DeviceCaps as ShaderDeviceCaps, ShaderStage};
 use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex};
 
@@ -373,12 +372,6 @@ impl ImageStage {
                 ash::vk::Format::D32_SFLOAT_S8_UINT
             }
         }
-    }
-
-    #[inline]
-    pub(super) fn use_general_resident_layout(&self) -> bool {
-        self.config.residency_mode == GpuResidencyMode::Resident
-            && self.config.policies.feedback_barrier_mode() == FeedbackBarrierMode::General
     }
 
     pub(super) fn ensure_worker_flushed(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {

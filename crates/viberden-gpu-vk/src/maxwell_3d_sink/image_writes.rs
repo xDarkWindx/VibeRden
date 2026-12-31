@@ -576,6 +576,22 @@ impl ImageWritesInFlight {
         images_seq: u64,
         cache_unchanged: bool,
     ) -> Vec<(u64, u64)> {
+        self.insert_with_sig_hint_tracked(op_seq, sig, phys_ranges, images_seq, cache_unchanged)
+            .0
+    }
+
+    /// Like [`Self::insert_with_sig_hint`], returning `(newly_covered, cover_changed)` where
+    /// `cover_changed` is `false` only when the active covered physical range set did not change
+    /// (allowing [`SharedImageWrites`] to skip republishing lock-free metadata and bumping
+    /// `ranges_gen`).
+    pub(super) fn insert_with_sig_hint_tracked(
+        &mut self,
+        op_seq: u64,
+        sig: u64,
+        phys_ranges: &[(u64, u64)],
+        images_seq: u64,
+        cache_unchanged: bool,
+    ) -> (Vec<(u64, u64)>, bool) {
         // O(1) fast-path for repeated consecutive draws targeting the exact same RT/ZETA.
         let is_sole_entry = self.entries.len() == 1;
         if sig != 0
@@ -584,18 +600,21 @@ impl ImageWritesInFlight {
         {
             if *back_op > images_seq {
                 *back_op = (*back_op).max(op_seq);
-                return Vec::new();
+                return (Vec::new(), false);
             }
             if is_sole_entry {
                 if self.unknown_write_op_seq <= images_seq {
                     self.unknown_write_op_seq = 0;
                 }
                 *back_op = op_seq;
-                return if cache_unchanged {
-                    Vec::new()
-                } else {
-                    phys_ranges.to_vec()
-                };
+                return (
+                    if cache_unchanged {
+                        Vec::new()
+                    } else {
+                        phys_ranges.to_vec()
+                    },
+                    true,
+                );
             }
         }
         if (self.unknown_write_op_seq > 0 && self.unknown_write_op_seq <= images_seq)
@@ -604,7 +623,7 @@ impl ImageWritesInFlight {
             self.prune(images_seq);
         }
         if phys_ranges.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let coalesced_owned;
         let ranges: &[(u64, u64)] = if phys_ranges.len() > 1 {
@@ -616,7 +635,7 @@ impl ImageWritesInFlight {
             phys_ranges
         };
         if ranges.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
         let mut newly_covered = Vec::new();
@@ -678,7 +697,7 @@ impl ImageWritesInFlight {
             }
             Self::merge_intervals(&mut self.active_cover);
         }
-        newly_covered
+        (newly_covered, true)
     }
 
     /// Returns whether an unknown-range image write is still in flight (`op_seq > images_seq`).
@@ -1847,9 +1866,16 @@ impl SharedImageWrites {
         cache_unchanged: bool,
     ) -> Vec<(u64, u64)> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let newly =
-            inner.insert_with_sig_hint(op_seq, sig, phys_ranges, images_seq, cache_unchanged);
-        self.publish_from(&inner);
+        let (newly, cover_changed) = inner.insert_with_sig_hint_tracked(
+            op_seq,
+            sig,
+            phys_ranges,
+            images_seq,
+            cache_unchanged,
+        );
+        if cover_changed {
+            self.publish_from(&inner);
+        }
         newly
     }
 

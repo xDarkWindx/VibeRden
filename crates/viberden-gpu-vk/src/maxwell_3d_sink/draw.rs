@@ -783,6 +783,9 @@ impl ImageStage {
         recycled: &mut RecycledDrawScratch,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        let Some(ctx) = draw.ctx.as_deref() else {
+            return Ok(());
+        };
         let Some(inputs) = draw.inputs.take() else {
             return Ok(());
         };
@@ -793,34 +796,11 @@ impl ImageStage {
             std::mem::take(&mut draw.geom.ssbo_updates),
             std::mem::take(&mut draw.geom.early_copies),
         ));
-        let geom = super::data_stage::PreparedDrawGeometry {
-            kind: std::mem::replace(
-                &mut draw.geom.kind,
-                super::worker::WorkerDrawKind::Arrays {
-                    first_vertex: 0,
-                    vertex_count: 0,
-                    indirect_slot: None,
-                },
-            ),
-            resident_ib: draw.geom.resident_ib,
-            cached_max_index: draw.geom.cached_max_index,
-            vertex_buffers: std::mem::take(&mut draw.geom.vertex_buffers),
-            resident_vbs: std::mem::take(&mut draw.geom.resident_vbs),
-            tex_handles: std::mem::take(&mut draw.geom.tex_handles),
-            op_seq,
-            work_seqs: draw.geom.work_seqs,
-            zero_draw: draw.geom.zero_draw,
-            ssbo_updates: Vec::new(),
-            early_copies: Vec::new(),
-            cbuf_ids: std::mem::take(&mut draw.geom.cbuf_ids),
-            indirect_ubo_patches: std::mem::take(&mut draw.geom.indirect_ubo_patches),
-            resident_ubos: std::mem::take(&mut draw.geom.resident_ubos),
-        };
         let res = {
             let _op_guard = super::dirty_ssbo::ImageOpSeqGuard::enter(op_seq);
             self.resident_draw_inner(
                 &draw.cmd,
-                &draw.ctx,
+                ctx,
                 draw.topology,
                 draw.viewport,
                 draw.scissor,
@@ -833,7 +813,7 @@ impl ImageStage {
                 draw.alpha_test,
                 std::mem::take(&mut draw.cbufs),
                 std::mem::take(&mut draw.fetched_ssbos),
-                geom,
+                &mut draw.geom,
                 draw.ext_si_formats,
                 draw.xfb_config.take(),
                 &draw.xfb_targets,
@@ -881,7 +861,7 @@ impl ImageStage {
         _alpha_test: Option<viberden_shader::AlphaTestConfig>,
         mut cbufs: Vec<(ShaderStage, u32, CbufData)>,
         mut fetched_ssbos: FetchedDrawSsbos,
-        geom: super::data_stage::PreparedDrawGeometry,
+        geom: &mut super::data_stage::PreparedDrawGeometry,
         ext_si_formats: bool,
         xfb_config: Option<Arc<XfbConfig>>,
         xfb_targets: &[CaptureTarget],
@@ -894,21 +874,25 @@ impl ImageStage {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t_rdraw = self.perf.start_timer();
-        let super::data_stage::PreparedDrawGeometry {
-            kind,
-            resident_ib,
-            cached_max_index,
-            mut vertex_buffers,
-            mut resident_vbs,
-            tex_handles,
-            op_seq,
-            mut work_seqs,
-            zero_draw,
-            mut cbuf_ids,
-            indirect_ubo_patches,
-            mut resident_ubos,
-            ..
-        } = geom;
+        let kind = std::mem::replace(
+            &mut geom.kind,
+            super::worker::WorkerDrawKind::Arrays {
+                first_vertex: 0,
+                vertex_count: 0,
+                indirect_slot: None,
+            },
+        );
+        let resident_ib = geom.resident_ib;
+        let cached_max_index = geom.cached_max_index;
+        let mut vertex_buffers = std::mem::take(&mut geom.vertex_buffers);
+        let mut resident_vbs = std::mem::take(&mut geom.resident_vbs);
+        let tex_handles = std::mem::take(&mut geom.tex_handles);
+        let op_seq = geom.op_seq;
+        let mut work_seqs = geom.work_seqs;
+        let zero_draw = geom.zero_draw;
+        let mut cbuf_ids = std::mem::take(&mut geom.cbuf_ids);
+        let indirect_ubo_patches = std::mem::take(&mut geom.indirect_ubo_patches);
+        let mut resident_ubos = std::mem::take(&mut geom.resident_ubos);
         let (
             vs_key_ref,
             vs_tr_ref,

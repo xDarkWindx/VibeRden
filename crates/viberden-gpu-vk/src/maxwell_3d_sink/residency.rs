@@ -764,6 +764,7 @@ impl DataStage {
             }
         }
         cached.override_blends.clear();
+        cached.matched_const_needs = None;
         if let Some(mut arc) = cached.payload.take()
             && self.local_preamble_arc_pool.len() < MAX_RECYCLED_PREAMBLE_ARCS
             && let Some(p) = Arc::get_mut(&mut arc)
@@ -775,6 +776,7 @@ impl DataStage {
             p.vertex_layout.streams.clear();
             p.vertex_layout.attributes.clear();
             p.blend_states.clear();
+            p.cbuf_plan.clear();
             self.local_preamble_arc_pool.push(arc);
         }
         if self.recycled_preamble_box.is_none() {

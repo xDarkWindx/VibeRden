@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use viberden_gpu_core::maxwell::list_indirect::ListDrawWords;
 use viberden_gpu_core::maxwell::{
-    GpuExecError, Maxwell3dReportValue, RENDER_REPORT_BYTES, RenderTest,
+    DrawConstantNeeds, FoundConstants, GpuExecError, Maxwell3dReportValue, RENDER_REPORT_BYTES,
+    RenderTest,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode};
@@ -413,7 +414,70 @@ pub(super) fn empty_guest_ranges() -> Arc<[viberden_gpu_core::GpuVAddrRange]> {
 
 pub(super) const INLINE_CBUF_CAP: usize = CbufData::INLINE;
 
-pub(crate) use viberden_gpu_core::maxwell::ConstBytes as CbufData;
+/// Compact 24-byte constant-buffer payload carried in draw/compute `cbufs` vectors across
+/// `gpu-back` -> `gpu-image` -> `viberden-vk-maxwell3d`. Keeping `INLINE = 16` (fitting inside the
+/// 24-byte size already required by `Shared(Arc<[u8]>)`) shrinks `(ShaderStage, u32, CbufData)`
+/// from 80 bytes to 32 bytes (exact half cache line), cutting `Vec::push` and cross-thread L3
+/// bandwidth by 60% while `FoundConstants::bytes` retains 64-byte inline storage on `gpu-front`.
+#[derive(Debug, Clone)]
+pub(crate) enum CbufData {
+    Found(Arc<FoundConstants>),
+    Shared(Arc<[u8]>),
+    Inline {
+        len: u16,
+        data: [u8; Self::INLINE],
+    },
+}
+
+impl CbufData {
+    pub(crate) const INLINE: usize = 16;
+
+    pub(crate) const EMPTY: Self = Self::Inline {
+        len: 0,
+        data: [0; Self::INLINE],
+    };
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_slice(slice: &[u8]) -> Self {
+        if slice.len() <= Self::INLINE
+            && let Ok(len) = u16::try_from(slice.len())
+        {
+            let mut data = [0u8; Self::INLINE];
+            if let Some(dst) = data.get_mut(..slice.len()) {
+                dst.copy_from_slice(slice);
+            }
+            return Self::Inline { len, data };
+        }
+        Self::Shared(Arc::from(slice))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Found(arc) => arc.bytes.as_slice(),
+            Self::Shared(arc) => arc.as_ref(),
+            Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
+        }
+    }
+}
+
+impl AsRef<[u8]> for CbufData {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::Deref for CbufData {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
 
 static NEXT_DRAW_PREAMBLE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -423,6 +487,79 @@ pub(super) fn alloc_draw_preamble_id() -> u64 {
 
 /// Immutable shaders + vertex layout + blend states shared across consecutive draws hitting
 /// [`LastDrawPreambleCache`], collapsing per-draw shader/layout/blend clones & swaps into one `Arc`.
+/// Precomputed constant-buffer window metadata for one VS/FS binding on a cached draw preamble
+/// (eliminating per-binding `ConstantWindow` construction, `NativeRootTables::is_bank`, and
+/// `dynamic_cbuf_mask` shifts on the 99% `constants_ahead` fast path).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PrecomputedDrawCbuf {
+    pub(super) stage: ShaderStage,
+    pub(super) group: u8,
+    pub(super) slot: u8,
+    pub(super) whole: bool,
+    pub(super) declared: u32,
+}
+
+pub(super) fn build_precomputed_draw_cbuf_plan(
+    vs_tr: &TranslateResult,
+    fs_tr: &TranslateResult,
+    out: &mut Vec<PrecomputedDrawCbuf>,
+) {
+    out.clear();
+    let total = vs_tr
+        .resources
+        .cbufs
+        .len()
+        .saturating_add(fs_tr.resources.cbufs.len());
+    if total == 0 || total > 32 {
+        return;
+    }
+    if out.capacity() < total {
+        out.reserve(total.saturating_sub(out.len()));
+    }
+    for (stage, group, res) in [
+        (
+            vs_tr.stage,
+            super::BIND_GROUP_STAGE_VERTEX,
+            &vs_tr.resources,
+        ),
+        (
+            ShaderStage::Fragment,
+            super::BIND_GROUP_STAGE_FRAGMENT,
+            &fs_tr.resources,
+        ),
+    ] {
+        let Ok(group_u8) = u8::try_from(group) else {
+            out.clear();
+            return;
+        };
+        for cbuf in &res.cbufs {
+            if viberden_gpu_core::maxwell::NativeRootTables::is_bank(cbuf.binding)
+                || cbuf.binding as usize >= viberden_gpu_core::maxwell::MAX_CONST_BUFFER_SLOTS
+            {
+                out.clear();
+                return;
+            }
+            let Ok(slot_u8) = u8::try_from(cbuf.binding) else {
+                out.clear();
+                return;
+            };
+            let whole = 1_u32
+                .checked_shl(cbuf.binding)
+                .is_some_and(|bit| (res.dynamic_cbuf_mask & bit) != 0);
+            let declared = (cbuf.max_byte_offset / 16)
+                .saturating_add(1)
+                .saturating_mul(16);
+            out.push(PrecomputedDrawCbuf {
+                stage,
+                group: group_u8,
+                slot: slot_u8,
+                whole,
+                declared,
+            });
+        }
+    }
+}
+
 pub(super) struct CachedDrawPreamblePayload {
     pub(super) preamble_id: u64,
     pub(super) vs_key: Option<ShaderCacheKey>,
@@ -440,6 +577,7 @@ pub(super) struct CachedDrawPreamblePayload {
     pub(super) fs_cpu_read_cbuf_fixed: u32,
     pub(super) fs_cpu_read_uses_bindless: bool,
     pub(super) blend_states: Vec<BlendState>,
+    pub(super) cbuf_plan: Vec<PrecomputedDrawCbuf>,
 }
 
 pub(super) fn compute_stream_attr_ends(
@@ -620,6 +758,9 @@ pub(super) struct LastDrawPreambleCache {
     pub(super) base_rasterizer_state: RasterizerState,
     pub(super) depth_bias: DepthBiasParams,
     pub(super) payload: Option<Arc<CachedDrawPreamblePayload>>,
+    /// Last `Arc<DrawConstantNeeds>` + `is_zero_past_range` proven identical to `payload.cbuf_plan`
+    /// so consecutive draws validate front needs in a single `Arc::ptr_eq`.
+    pub(super) matched_const_needs: Option<(Arc<DrawConstantNeeds>, bool)>,
 }
 
 /// Immutable resident RT + ZETA attachment requirements shared across consecutive draws hitting
@@ -1047,7 +1188,7 @@ pub(super) fn map_worker_storage_images(
         .collect()
 }
 
-pub(super) const MAX_RECYCLED_DRAW_REQS: usize = 512;
+pub(super) const MAX_RECYCLED_DRAW_REQS: usize = 1024;
 pub(super) const DRAW_REQ_BATCH_XFER: usize = 64;
 pub(super) const MAX_RECYCLED_COMPUTE_REQS: usize = 128;
 pub(super) const COMPUTE_REQ_BATCH_XFER: usize = 16;
@@ -1140,6 +1281,7 @@ fn reset_draw_req_for_pool(
             p.vertex_layout.streams.clear();
             p.vertex_layout.attributes.clear();
             p.blend_states.clear();
+            p.cbuf_plan.clear();
             local_preambles.push(arc);
         }
         true

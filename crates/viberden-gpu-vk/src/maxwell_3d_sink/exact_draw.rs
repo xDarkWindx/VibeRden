@@ -23,6 +23,7 @@ use super::bindless_heap::fetch_bindless_heap;
 use super::captures::CaptureTarget;
 use super::cbufs::{
     fetch_all_draw_cbufs_cached, resolve_cpu_read_cbuf_mask, split_draw_stage_cpu_read_cbuf_mask,
+    try_take_precomputed_draw_cbufs_ahead,
 };
 use super::clear::{
     clear_color_mask, clear_without_missing_aspects, slice_rt_for_clear_layer,
@@ -62,7 +63,8 @@ use super::textures::{
 };
 use super::worker::{
     ActiveSessionKey, CachedDrawPreamblePayload, LastDrawPreambleCache, OptionalDrawStages,
-    ResidentDrawInputs, WorkerDrawReq, WorkerMsg, ZPassMsg, compute_stream_attr_ends,
+    ResidentDrawInputs, WorkerDrawReq, WorkerMsg, ZPassMsg, build_precomputed_draw_cbuf_plan,
+    compute_stream_attr_ends,
 };
 use crate::cache_budget::CacheBudget;
 use crate::maxwell_3d::{MAX_COLOR_ATTACHMENTS, Maxwell3dTopology, Vk3dPerfAtomics};
@@ -89,30 +91,12 @@ pub(super) struct ValidatedDrawContext {
     pub(super) zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
 }
 
-/// Stores a prepared draw into `out_resident` without invoking `drop_glue<Option<PreparedResidentDraw>>`
-/// on the hot `None` path.
-#[inline]
-fn set_resident_draw(out_resident: &mut Option<PreparedResidentDraw>, draw: PreparedResidentDraw) {
-    if out_resident.is_none() {
-        *out_resident = Some(draw);
-    } else {
-        replace_resident_draw_cold(out_resident, draw);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn replace_resident_draw_cold(
-    out_resident: &mut Option<PreparedResidentDraw>,
-    draw: PreparedResidentDraw,
-) {
-    *out_resident = Some(draw);
-}
-
 /// Prepared resident draw ready for [`super::image_stage::ImageStage::resident_draw`].
+/// Stored permanently inside [`super::data_image_split::ImageDrawSlot`] and mutated in place to
+/// avoid per-draw ~1 KiB stack-to-heap copies and `drop_glue<Option<PreparedResidentDraw>>`.
 pub(super) struct PreparedResidentDraw {
     pub(super) cmd: super::data_stage::PreparedDrawImageCmd,
-    pub(super) ctx: Arc<ValidatedDrawContext>,
+    pub(super) ctx: Option<Arc<ValidatedDrawContext>>,
     pub(super) topology: Maxwell3dTopology,
     pub(super) viewport: crate::maxwell_3d::Maxwell3dViewport,
     pub(super) scissor: crate::maxwell_3d::Maxwell3dScissor,
@@ -130,6 +114,56 @@ pub(super) struct PreparedResidentDraw {
     pub(super) xfb_config: Option<Arc<XfbConfig>>,
     pub(super) xfb_targets: Vec<CaptureTarget>,
     pub(super) cond_seq: u64,
+}
+
+impl Default for PreparedResidentDraw {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            cmd: super::data_stage::PreparedDrawImageCmd::default(),
+            ctx: None,
+            topology: Maxwell3dTopology::TriangleList,
+            viewport: crate::maxwell_3d::Maxwell3dViewport {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: crate::maxwell_3d::Maxwell3dScissor::full_target(0, 0),
+            depth_state: crate::maxwell_3d_state::DepthState::default(),
+            stencil_state: StencilState::default(),
+            inputs: None,
+            lower_left_frag_coord_height_bits: None,
+            fixed_point_size_bits: None,
+            invert_point_coord_y: false,
+            alpha_test: None,
+            cbufs: Vec::new(),
+            fetched_ssbos: super::ssbos::FetchedDrawSsbos::default(),
+            geom: super::data_stage::PreparedDrawGeometry::default(),
+            ext_si_formats: false,
+            xfb_config: None,
+            xfb_targets: Vec::new(),
+            cond_seq: 0,
+        }
+    }
+}
+
+impl PreparedResidentDraw {
+    /// Drops only the lightweight `Arc`/metadata fields retained after `ImageStage::resident_draw`
+    /// has moved out the data vectors, avoiding `drop_glue<Option<PreparedResidentDraw>>`.
+    #[inline]
+    pub(super) fn reset_after_image_draw(&mut self) {
+        self.ctx = None;
+        self.inputs = None;
+        self.xfb_config = None;
+        if !self.xfb_targets.is_empty() {
+            self.xfb_targets.clear();
+        }
+        self.geom.op_seq = 0;
+        self.cond_seq = 0;
+    }
 }
 
 /// Prepared non-resident draw (used in `Exact` mode or rare scattered RT/ZETA draws).
@@ -835,7 +869,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             .storage_image_extended_formats_supported
             .load(Ordering::Acquire);
         let host_list_restart = self.host_list_restart();
-        let mut resident_slot: Option<PreparedResidentDraw> = None;
+        let mut resident_slot = PreparedResidentDraw::default();
         let outcome = {
             let mut result = None;
             for attempt in 0..2 {
@@ -955,11 +989,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let t_img_ph = self.image.perf.start_timer();
         let res = match outcome {
             PreparedDrawOutcome::Resident => {
-                let Some(mut op) = resident_slot else {
+                if resident_slot.ctx.is_none() {
                     return Err(GpuExecError::InvalidSurface("missing_prepared_resident_draw"));
-                };
+                }
                 let mut recycled = RecycledDrawScratch::default();
-                let res = self.image.resident_draw(&mut op, &mut recycled, bus);
+                let res = self.image.resident_draw(&mut resident_slot, &mut recycled, bus);
                 self.data.recycle_draw_scratch(&mut recycled);
                 res
             }
@@ -993,7 +1027,7 @@ impl super::data_stage::DataStage {
         cmd: &Maxwell3dDrawSnapshot,
         state_epoch: u64,
         env: &mut DataDrawEnv<'_>,
-        out_resident: &mut Option<PreparedResidentDraw>,
+        out_resident: &mut PreparedResidentDraw,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<PreparedDrawOutcome, GpuExecError> {
         let t_draw_entry = self.perf.start_timer();
@@ -1512,35 +1546,58 @@ impl super::data_stage::DataStage {
                     let mut cbufs = std::mem::take(&mut self.scratch_cbufs);
                     let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
                     let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
-                    let vs_cpu_mask = resolve_cpu_read_cbuf_mask(
-                        payload_arc.vs_cpu_read_cbuf_fixed,
-                        payload_arc.vs_cpu_read_uses_bindless,
-                        cmd.bindless_texture_cb_slot,
-                    );
-                    let fs_cpu_mask = resolve_cpu_read_cbuf_mask(
-                        payload_arc.fs_cpu_read_cbuf_fixed,
-                        payload_arc.fs_cpu_read_uses_bindless,
-                        cmd.bindless_texture_cb_slot,
-                    );
-                    let cbuf_res = fetch_all_draw_cbufs_cached(
-                        &payload_arc.vs_tr,
-                        &payload_arc.fs_tr,
-                        None,
-                        cmd,
-                        vs_cpu_mask,
-                        fs_cpu_mask,
-                        bus,
-                        &mut self.cbuf_read_cache,
-                        Some((
-                            &mut self.ssbo_content_cache,
-                            &self.dirty_surfaces,
+                    let fast_taken = if let Some((ahead, shared)) =
+                        Self::constants_of_draw(&mut self.constants, &self.config.constants)
+                    {
+                        try_take_precomputed_draw_cbufs_ahead(
+                            &payload_arc.cbuf_plan,
+                            &mut cached.matched_const_needs,
+                            cmd,
+                            (Some(cached.gmmu_gen), cached.host_epoch),
+                            &*bus,
+                            &mut self.cbuf_read_cache,
                             &mut resident_ubos,
-                        )),
-                        &self.zero_cbuf_bindings,
-                        &mut cbufs,
-                        &mut cbuf_ids,
-                        Self::constants_of_draw(&mut self.constants, &self.config.constants),
-                    );
+                            &mut cbufs,
+                            &mut cbuf_ids,
+                            ahead,
+                            shared,
+                        )
+                    } else {
+                        false
+                    };
+                    let cbuf_res = if fast_taken {
+                        Ok(())
+                    } else {
+                        let vs_cpu_mask = resolve_cpu_read_cbuf_mask(
+                            payload_arc.vs_cpu_read_cbuf_fixed,
+                            payload_arc.vs_cpu_read_uses_bindless,
+                            cmd.bindless_texture_cb_slot,
+                        );
+                        let fs_cpu_mask = resolve_cpu_read_cbuf_mask(
+                            payload_arc.fs_cpu_read_cbuf_fixed,
+                            payload_arc.fs_cpu_read_uses_bindless,
+                            cmd.bindless_texture_cb_slot,
+                        );
+                        fetch_all_draw_cbufs_cached(
+                            &payload_arc.vs_tr,
+                            &payload_arc.fs_tr,
+                            None,
+                            cmd,
+                            vs_cpu_mask,
+                            fs_cpu_mask,
+                            bus,
+                            &mut self.cbuf_read_cache,
+                            Some((
+                                &mut self.ssbo_content_cache,
+                                &self.dirty_surfaces,
+                                &mut resident_ubos,
+                            )),
+                            &self.zero_cbuf_bindings,
+                            &mut cbufs,
+                            &mut cbuf_ids,
+                            Self::constants_of_draw(&mut self.constants, &self.config.constants),
+                        )
+                    };
                     self.scratch_cbuf_ids = cbuf_ids;
                     self.scratch_resident_ubos = resident_ubos;
                     Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
@@ -1579,35 +1636,35 @@ impl super::data_stage::DataStage {
                     );
                     let ext_si_formats = env.ext_si_formats;
                     Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
-                    let mut geom = match self.prepare_resident_draw_geometry(
+                    if let Err(e) = self.prepare_resident_draw_geometry_into(
                         cmd,
                         &payload_arc.vertex_layout,
                         Some(&payload_arc.stream_attr_ends),
                         host_restart,
                         bus,
+                        &mut out_resident.geom,
                     ) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            self.scratch_cbufs = cbufs;
-                            self.recycle_fetched_ssbos(fetched_ssbos);
-                            if let Some(bo) = blend_override {
-                                self.scratch_blend_states = bo;
-                            }
-                            self.keep_draw_preamble(cached);
-                            return Err(e);
+                        self.scratch_cbufs = cbufs;
+                        self.recycle_fetched_ssbos(fetched_ssbos);
+                        if let Some(bo) = blend_override {
+                            self.scratch_blend_states = bo;
                         }
-                    };
+                        self.keep_draw_preamble(cached);
+                        return Err(e);
+                    }
                     if let Err(e) = self.prepare_resident_draw_tex_handles(
                         cmd,
                         cached.ctx.via_header_index,
                         &payload_arc.vs_tr.resources.textures_2d,
                         &payload_arc.fs_tr.resources.textures_2d,
                         &cbufs,
-                        &mut geom.tex_handles,
+                        &mut out_resident.geom.tex_handles,
                         bus,
                     ) {
-                        self.scratch_vertex_buffers = geom.vertex_buffers;
-                        self.scratch_resident_vbs = geom.resident_vbs;
+                        self.scratch_vertex_buffers =
+                            std::mem::take(&mut out_resident.geom.vertex_buffers);
+                        self.scratch_resident_vbs =
+                            std::mem::take(&mut out_resident.geom.resident_vbs);
                         self.scratch_cbufs = cbufs;
                         self.recycle_fetched_ssbos(fetched_ssbos);
                         if let Some(bo) = blend_override {
@@ -1624,13 +1681,17 @@ impl super::data_stage::DataStage {
                         &cbufs,
                         &mut fetched_ssbos,
                         &[],
-                        &mut geom,
+                        &mut out_resident.geom,
                         bus,
                     ) {
-                        self.scratch_tex_handles_vs = geom.tex_handles.vs;
-                        self.scratch_tex_handles_fs = geom.tex_handles.fs;
-                        self.scratch_vertex_buffers = geom.vertex_buffers;
-                        self.scratch_resident_vbs = geom.resident_vbs;
+                        self.scratch_tex_handles_vs =
+                            std::mem::take(&mut out_resident.geom.tex_handles.vs);
+                        self.scratch_tex_handles_fs =
+                            std::mem::take(&mut out_resident.geom.tex_handles.fs);
+                        self.scratch_vertex_buffers =
+                            std::mem::take(&mut out_resident.geom.vertex_buffers);
+                        self.scratch_resident_vbs =
+                            std::mem::take(&mut out_resident.geom.resident_vbs);
                         self.scratch_cbufs = cbufs;
                         self.recycle_fetched_ssbos(fetched_ssbos);
                         if let Some(bo) = blend_override {
@@ -1639,52 +1700,37 @@ impl super::data_stage::DataStage {
                         self.keep_draw_preamble(cached);
                         return Err(e);
                     }
-                    let img_cmd = super::data_stage::PreparedDrawImageCmd::from_snapshot(
+                    out_resident.cmd.fill_from_snapshot(
                         cmd,
                         !payload_arc.vs_tr.resources.storage_images.is_empty()
                             || !payload_arc.fs_tr.resources.storage_images.is_empty(),
                     );
-                    let ctx_arc = Arc::clone(&cached.ctx);
-                    let viewport_c = cached.viewport;
-                    let scissor_c = cached.scissor;
-                    let depth_state_c = cached.depth_state;
-                    let stencil_state_c = cached.stencil_state;
-                    let base_rs_c = cached.base_rasterizer_state;
-                    let depth_bias_c = cached.depth_bias;
-                    let ll_h_c = cached.lower_left_frag_coord_height_bits;
-                    let fp_c = cached.fixed_point_size_bits;
-                    let inv_pc_c = cached.invert_point_coord_y;
-                    let alpha_c = cached.alpha_test;
+                    out_resident.ctx = Some(Arc::clone(&cached.ctx));
+                    out_resident.topology = topology;
+                    out_resident.viewport = cached.viewport;
+                    out_resident.scissor = cached.scissor;
+                    out_resident.depth_state = cached.depth_state;
+                    out_resident.stencil_state = cached.stencil_state;
+                    out_resident.inputs = Some(ResidentDrawInputs::Cached {
+                        payload: payload_arc,
+                        blend_override,
+                        base_rasterizer_state: cached.base_rasterizer_state,
+                        depth_bias: cached.depth_bias,
+                    });
+                    out_resident.lower_left_frag_coord_height_bits =
+                        cached.lower_left_frag_coord_height_bits;
+                    out_resident.fixed_point_size_bits = cached.fixed_point_size_bits;
+                    out_resident.invert_point_coord_y = cached.invert_point_coord_y;
+                    out_resident.alpha_test = cached.alpha_test;
+                    out_resident.cbufs = cbufs;
+                    out_resident.fetched_ssbos = fetched_ssbos;
+                    out_resident.ext_si_formats = ext_si_formats;
+                    out_resident.xfb_config = None;
+                    if !out_resident.xfb_targets.is_empty() {
+                        out_resident.xfb_targets.clear();
+                    }
+                    out_resident.cond_seq = 0;
                     self.keep_draw_preamble(cached);
-                    set_resident_draw(
-                        out_resident,
-                        PreparedResidentDraw {
-                            cmd: img_cmd,
-                            ctx: ctx_arc,
-                            topology,
-                            viewport: viewport_c,
-                            scissor: scissor_c,
-                            depth_state: depth_state_c,
-                            stencil_state: stencil_state_c,
-                            inputs: Some(ResidentDrawInputs::Cached {
-                                payload: payload_arc,
-                                blend_override,
-                                base_rasterizer_state: base_rs_c,
-                                depth_bias: depth_bias_c,
-                            }),
-                            lower_left_frag_coord_height_bits: ll_h_c,
-                            fixed_point_size_bits: fp_c,
-                            invert_point_coord_y: inv_pc_c,
-                            alpha_test: alpha_c,
-                            cbufs,
-                            fetched_ssbos,
-                            geom,
-                            ext_si_formats,
-                            xfb_config: None,
-                            xfb_targets: Vec::new(),
-                            cond_seq: 0,
-                        },
-                    );
                     return Ok(PreparedDrawOutcome::Resident);
                 }
                 if let Some(bo) = blend_override {
@@ -2286,6 +2332,7 @@ impl super::data_stage::DataStage {
                 let payload = if let Some(mut arc) = self.take_recycled_preamble_arc()
                     && let Some(p) = Arc::get_mut(&mut arc)
                 {
+                    build_precomputed_draw_cbuf_plan(&vs_tr, &fs_tr, &mut p.cbuf_plan);
                     p.preamble_id = preamble_id;
                     p.vs_key = vs_key;
                     p.vs_tr = vs_tr;
@@ -2306,6 +2353,8 @@ impl super::data_stage::DataStage {
                     self.scratch_blend_states = blend_states;
                     arc
                 } else {
+                    let mut cbuf_plan = Vec::new();
+                    build_precomputed_draw_cbuf_plan(&vs_tr, &fs_tr, &mut cbuf_plan);
                     Arc::new(CachedDrawPreamblePayload {
                         preamble_id,
                         vs_key,
@@ -2323,6 +2372,7 @@ impl super::data_stage::DataStage {
                         fs_cpu_read_cbuf_fixed,
                         fs_cpu_read_uses_bindless,
                         blend_states,
+                        cbuf_plan,
                     })
                 };
                 let payload_for_draw = Arc::clone(&payload);
@@ -2376,6 +2426,7 @@ impl super::data_stage::DataStage {
                     base_rasterizer_state,
                     depth_bias,
                     payload: Some(payload),
+                    matched_const_needs: None,
                 };
                 let cached = if let Some(mut slot) = self.recycled_preamble_box.take() {
                     let prev_override = std::mem::take(&mut slot.override_blends);
@@ -2387,32 +2438,32 @@ impl super::data_stage::DataStage {
                     Box::new(new_cache)
                 };
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
-                let mut geom = match self.prepare_resident_draw_geometry(
+                if let Err(e) = self.prepare_resident_draw_geometry_into(
                     cmd,
                     &payload_for_draw.vertex_layout,
                     Some(&payload_for_draw.stream_attr_ends),
                     host_restart,
                     bus,
+                    &mut out_resident.geom,
                 ) {
-                    Ok(g) => g,
-                    Err(e) => {
-                        self.scratch_cbufs = cbufs;
-                        self.recycle_fetched_ssbos(fetched_ssbos);
-                        self.keep_draw_preamble(cached);
-                        return Err(e);
-                    }
-                };
+                    self.scratch_cbufs = cbufs;
+                    self.recycle_fetched_ssbos(fetched_ssbos);
+                    self.keep_draw_preamble(cached);
+                    return Err(e);
+                }
                 if let Err(e) = self.prepare_resident_draw_tex_handles(
                     cmd,
                     cached.ctx.via_header_index,
                     &payload_for_draw.vs_tr.resources.textures_2d,
                     &payload_for_draw.fs_tr.resources.textures_2d,
                     &cbufs,
-                    &mut geom.tex_handles,
+                    &mut out_resident.geom.tex_handles,
                     bus,
                 ) {
-                    self.scratch_vertex_buffers = geom.vertex_buffers;
-                    self.scratch_resident_vbs = geom.resident_vbs;
+                    self.scratch_vertex_buffers =
+                        std::mem::take(&mut out_resident.geom.vertex_buffers);
+                    self.scratch_resident_vbs =
+                        std::mem::take(&mut out_resident.geom.resident_vbs);
                     self.scratch_cbufs = cbufs;
                     self.recycle_fetched_ssbos(fetched_ssbos);
                     self.keep_draw_preamble(cached);
@@ -2426,96 +2477,84 @@ impl super::data_stage::DataStage {
                     &cbufs,
                     &mut fetched_ssbos,
                     &[],
-                    &mut geom,
+                    &mut out_resident.geom,
                     bus,
                 ) {
-                    self.scratch_tex_handles_vs = geom.tex_handles.vs;
-                    self.scratch_tex_handles_fs = geom.tex_handles.fs;
-                    self.scratch_vertex_buffers = geom.vertex_buffers;
-                    self.scratch_resident_vbs = geom.resident_vbs;
+                    self.scratch_tex_handles_vs =
+                        std::mem::take(&mut out_resident.geom.tex_handles.vs);
+                    self.scratch_tex_handles_fs =
+                        std::mem::take(&mut out_resident.geom.tex_handles.fs);
+                    self.scratch_vertex_buffers =
+                        std::mem::take(&mut out_resident.geom.vertex_buffers);
+                    self.scratch_resident_vbs =
+                        std::mem::take(&mut out_resident.geom.resident_vbs);
                     self.scratch_cbufs = cbufs;
                     self.recycle_fetched_ssbos(fetched_ssbos);
                     self.keep_draw_preamble(cached);
                     return Err(e);
                 }
-                let img_cmd = super::data_stage::PreparedDrawImageCmd::from_snapshot(
+                out_resident.cmd.fill_from_snapshot(
                     cmd,
                     !payload_for_draw.vs_tr.resources.storage_images.is_empty()
                         || !payload_for_draw.fs_tr.resources.storage_images.is_empty(),
                 );
-                let ctx_arc = Arc::clone(&cached.ctx);
-                let viewport_c = cached.viewport;
-                let scissor_c = cached.scissor;
-                let depth_state_c = cached.depth_state;
-                let stencil_state_c = cached.stencil_state;
-                let base_rs_c = cached.base_rasterizer_state;
-                let depth_bias_c = cached.depth_bias;
-                let ll_h_c = cached.lower_left_frag_coord_height_bits;
-                let fp_c = cached.fixed_point_size_bits;
-                let inv_pc_c = cached.invert_point_coord_y;
-                let alpha_c = cached.alpha_test;
+                out_resident.ctx = Some(Arc::clone(&cached.ctx));
+                out_resident.topology = topology;
+                out_resident.viewport = cached.viewport;
+                out_resident.scissor = cached.scissor;
+                out_resident.depth_state = cached.depth_state;
+                out_resident.stencil_state = cached.stencil_state;
+                out_resident.inputs = Some(ResidentDrawInputs::Cached {
+                    payload: payload_for_draw,
+                    blend_override: None,
+                    base_rasterizer_state: cached.base_rasterizer_state,
+                    depth_bias: cached.depth_bias,
+                });
+                out_resident.lower_left_frag_coord_height_bits =
+                    cached.lower_left_frag_coord_height_bits;
+                out_resident.fixed_point_size_bits = cached.fixed_point_size_bits;
+                out_resident.invert_point_coord_y = cached.invert_point_coord_y;
+                out_resident.alpha_test = cached.alpha_test;
+                out_resident.cbufs = cbufs;
+                out_resident.fetched_ssbos = fetched_ssbos;
+                out_resident.ext_si_formats = ext_si_formats;
+                out_resident.xfb_config = None;
+                if !out_resident.xfb_targets.is_empty() {
+                    out_resident.xfb_targets.clear();
+                }
+                out_resident.cond_seq = 0;
                 self.keep_draw_preamble(cached);
-                set_resident_draw(
-                    out_resident,
-                    PreparedResidentDraw {
-                        cmd: img_cmd,
-                        ctx: ctx_arc,
-                        topology,
-                        viewport: viewport_c,
-                        scissor: scissor_c,
-                        depth_state: depth_state_c,
-                        stencil_state: stencil_state_c,
-                        inputs: Some(ResidentDrawInputs::Cached {
-                            payload: payload_for_draw,
-                            blend_override: None,
-                            base_rasterizer_state: base_rs_c,
-                            depth_bias: depth_bias_c,
-                        }),
-                        lower_left_frag_coord_height_bits: ll_h_c,
-                        fixed_point_size_bits: fp_c,
-                        invert_point_coord_y: inv_pc_c,
-                        alpha_test: alpha_c,
-                        cbufs,
-                        fetched_ssbos,
-                        geom,
-                        ext_si_formats,
-                        xfb_config: None,
-                        xfb_targets: Vec::new(),
-                        cond_seq: 0,
-                    },
-                );
                 return Ok(PreparedDrawOutcome::Resident);
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
-            let mut geom = match self.prepare_resident_draw_geometry(
+            if let Err(e) = self.prepare_resident_draw_geometry_into(
                 cmd,
                 &vertex_layout,
                 None,
                 host_restart,
                 bus,
+                &mut out_resident.geom,
             ) {
-                Ok(g) => g,
-                Err(e) => {
-                    self.scratch_cbufs = cbufs;
-                    self.recycle_fetched_ssbos(fetched_ssbos);
-                    self.scratch_vertex_layout = vertex_layout;
-                    self.scratch_blend_states = blend_states;
-                    self.scratch_ctx_rts = ctx.rts;
-                    self.scratch_ctx_formats = ctx.formats;
-                    return Err(e);
-                }
-            };
+                self.scratch_cbufs = cbufs;
+                self.recycle_fetched_ssbos(fetched_ssbos);
+                self.scratch_vertex_layout = vertex_layout;
+                self.scratch_blend_states = blend_states;
+                self.scratch_ctx_rts = ctx.rts;
+                self.scratch_ctx_formats = ctx.formats;
+                return Err(e);
+            }
             if let Err(e) = self.prepare_resident_draw_tex_handles(
                 cmd,
                 ctx.via_header_index,
                 &vs_tr.resources.textures_2d,
                 &fs_tr.resources.textures_2d,
                 &cbufs,
-                &mut geom.tex_handles,
+                &mut out_resident.geom.tex_handles,
                 bus,
             ) {
-                self.scratch_vertex_buffers = geom.vertex_buffers;
-                self.scratch_resident_vbs = geom.resident_vbs;
+                self.scratch_vertex_buffers =
+                    std::mem::take(&mut out_resident.geom.vertex_buffers);
+                self.scratch_resident_vbs = std::mem::take(&mut out_resident.geom.resident_vbs);
                 self.scratch_cbufs = cbufs;
                 self.recycle_fetched_ssbos(fetched_ssbos);
                 self.scratch_vertex_layout = vertex_layout;
@@ -2536,10 +2575,14 @@ impl super::data_stage::DataStage {
             ) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    self.scratch_tex_handles_vs = geom.tex_handles.vs;
-                    self.scratch_tex_handles_fs = geom.tex_handles.fs;
-                    self.scratch_vertex_buffers = geom.vertex_buffers;
-                    self.scratch_resident_vbs = geom.resident_vbs;
+                    self.scratch_tex_handles_vs =
+                        std::mem::take(&mut out_resident.geom.tex_handles.vs);
+                    self.scratch_tex_handles_fs =
+                        std::mem::take(&mut out_resident.geom.tex_handles.fs);
+                    self.scratch_vertex_buffers =
+                        std::mem::take(&mut out_resident.geom.vertex_buffers);
+                    self.scratch_resident_vbs =
+                        std::mem::take(&mut out_resident.geom.resident_vbs);
                     self.scratch_cbufs = cbufs;
                     self.recycle_fetched_ssbos(fetched_ssbos);
                     self.scratch_vertex_layout = vertex_layout;
@@ -2557,13 +2600,16 @@ impl super::data_stage::DataStage {
                 &cbufs,
                 &mut fetched_ssbos,
                 &xfb_targets,
-                &mut geom,
+                &mut out_resident.geom,
                 bus,
             ) {
-                self.scratch_tex_handles_vs = geom.tex_handles.vs;
-                self.scratch_tex_handles_fs = geom.tex_handles.fs;
-                self.scratch_vertex_buffers = geom.vertex_buffers;
-                self.scratch_resident_vbs = geom.resident_vbs;
+                self.scratch_tex_handles_vs =
+                    std::mem::take(&mut out_resident.geom.tex_handles.vs);
+                self.scratch_tex_handles_fs =
+                    std::mem::take(&mut out_resident.geom.tex_handles.fs);
+                self.scratch_vertex_buffers =
+                    std::mem::take(&mut out_resident.geom.vertex_buffers);
+                self.scratch_resident_vbs = std::mem::take(&mut out_resident.geom.resident_vbs);
                 self.scratch_cbufs = cbufs;
                 self.recycle_fetched_ssbos(fetched_ssbos);
                 self.scratch_vertex_layout = vertex_layout;
@@ -2572,47 +2618,40 @@ impl super::data_stage::DataStage {
                 self.scratch_ctx_formats = ctx.formats;
                 return Err(e);
             }
-            let img_cmd = super::data_stage::PreparedDrawImageCmd::from_snapshot(
+            out_resident.cmd.fill_from_snapshot(
                 cmd,
                 opt_stages.is_some()
                     || !vs_tr.resources.storage_images.is_empty()
                     || !fs_tr.resources.storage_images.is_empty(),
             );
             let stencil_state = ctx.stencil_state;
-            set_resident_draw(
-                out_resident,
-                PreparedResidentDraw {
-                    cmd: img_cmd,
-                    ctx: Arc::new(ctx),
-                    topology,
-                    viewport,
-                    scissor,
-                    depth_state,
-                    stencil_state,
-                    inputs: Some(ResidentDrawInputs::Owned(Box::new(
-                        super::worker::OwnedResidentDrawInputs {
-                            blend_states,
-                            vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
-                            fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
-                            opt_stages,
-                            vertex_layout,
-                            base_rasterizer_state,
-                            depth_bias,
-                        },
-                    ))),
-                    lower_left_frag_coord_height_bits,
-                    fixed_point_size_bits,
-                    invert_point_coord_y,
-                    alpha_test,
-                    cbufs,
-                    fetched_ssbos,
-                    geom,
-                    ext_si_formats,
-                    xfb_config,
-                    xfb_targets,
-                    cond_seq: 0,
+            out_resident.ctx = Some(Arc::new(ctx));
+            out_resident.topology = topology;
+            out_resident.viewport = viewport;
+            out_resident.scissor = scissor;
+            out_resident.depth_state = depth_state;
+            out_resident.stencil_state = stencil_state;
+            out_resident.inputs = Some(ResidentDrawInputs::Owned(Box::new(
+                super::worker::OwnedResidentDrawInputs {
+                    blend_states,
+                    vs: (vs_key, vs_tr, vs_bytecode, vs_digest),
+                    fs: (fs_key, fs_tr, fs_bytecode, fs_digest),
+                    opt_stages,
+                    vertex_layout,
+                    base_rasterizer_state,
+                    depth_bias,
                 },
-            );
+            )));
+            out_resident.lower_left_frag_coord_height_bits = lower_left_frag_coord_height_bits;
+            out_resident.fixed_point_size_bits = fixed_point_size_bits;
+            out_resident.invert_point_coord_y = invert_point_coord_y;
+            out_resident.alpha_test = alpha_test;
+            out_resident.cbufs = cbufs;
+            out_resident.fetched_ssbos = fetched_ssbos;
+            out_resident.ext_si_formats = ext_si_formats;
+            out_resident.xfb_config = xfb_config;
+            out_resident.xfb_targets = xfb_targets;
+            out_resident.cond_seq = 0;
             return Ok(PreparedDrawOutcome::Resident);
         }
         Ok(PreparedDrawOutcome::Exact(Box::new(PreparedExactDraw {

@@ -122,11 +122,16 @@ impl std::fmt::Debug for ImageOp {
     }
 }
 
-/// Reusable heap slot for [`PreparedResidentDraw`] so resident draws do not allocate/free a `Box` per draw.
+/// Reusable heap slot for [`PreparedResidentDraw`] and its returned [`RecycledDrawScratch`]
+/// vectors so draws mutate in place without per-draw ~1 KiB stack copies or `RecycledDrawScratch`
+/// moves across the return channel.
 #[derive(Default)]
-pub(super) struct ImageDrawSlot(Option<PreparedResidentDraw>);
+pub(super) struct ImageDrawSlot {
+    pub(super) draw: PreparedResidentDraw,
+    pub(super) scratch: RecycledDrawScratch,
+}
 
-const MAX_RECYCLED_DRAW_SLOTS: usize = 512;
+const MAX_RECYCLED_DRAW_SLOTS: usize = 1024;
 
 /// Small-buffer storage for inline constant-buffer page notifications so draws following
 /// `<= 8` touched cbuf pages emit `InlineCbufWritten` with zero heap allocation.
@@ -237,10 +242,7 @@ impl ImageOp {
     #[must_use]
     pub const fn op_seq(&self) -> u64 {
         match &self.0 {
-            ImageOpInner::ResidentDraw(slot) => match slot.0.as_ref() {
-                Some(op) => op.geom.op_seq,
-                None => 0,
-            },
+            ImageOpInner::ResidentDraw(slot) => slot.draw.geom.op_seq,
             ImageOpInner::ExactDraw { op_seq, .. }
             | ImageOpInner::ResidentClear { op_seq, .. }
             | ImageOpInner::LinearSsboClear { op_seq, .. }
@@ -310,10 +312,7 @@ impl ImageOp {
     reason = "a box would allocate on the path of every draw"
 )]
 pub(super) enum ImageReturnItem {
-    DrawScratch {
-        scratch: RecycledDrawScratch,
-        draw_slot: Option<Box<ImageDrawSlot>>,
-    },
+    DrawSlot(Box<ImageDrawSlot>),
     ComputeScratch {
         scratch: RecycledComputeScratch,
         compute_slot: Option<Box<ImageComputeSlot>>,
@@ -709,14 +708,8 @@ impl SplitDataStage {
         while let Ok(batch) = rx.try_recv() {
             for item in batch {
                 match item {
-                    ImageReturnItem::DrawScratch {
-                        mut scratch,
-                        draw_slot,
-                    } => {
-                        self.data.recycle_draw_scratch(&mut scratch);
-                        if let Some(slot) = draw_slot
-                            && self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS
-                        {
+                    ImageReturnItem::DrawSlot(slot) => {
+                        if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
                             self.draw_slot_pool.push(slot);
                         }
                     }
@@ -1262,16 +1255,17 @@ impl SplitDataStage {
             .draw_slot_pool
             .pop()
             .unwrap_or_else(|| Box::new(ImageDrawSlot::default()));
+        self.data.prime_draw_scratch_from(&mut slot.scratch);
         let outcome = match self.data.prepare_draw_with_state_epoch(
             cmd,
             state_epoch,
             &mut env,
-            &mut slot.0,
+            &mut slot.draw,
             bus,
         ) {
             Ok(o) => o,
             Err(err) => {
-                slot.0 = None;
+                slot.draw.reset_after_image_draw();
                 if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
                     self.draw_slot_pool.push(slot);
                 }
@@ -1286,10 +1280,10 @@ impl SplitDataStage {
 
         match outcome {
             PreparedDrawOutcome::Resident => {
-                if let Some(op_mut) = slot.0.as_mut() {
-                    op_mut.cond_seq = cond_seq;
-                }
-                let Some(op) = slot.0.as_ref() else {
+                slot.draw.cond_seq = cond_seq;
+                let op = &slot.draw;
+                let Some(ctx) = op.ctx.as_deref() else {
+                    slot.draw.reset_after_image_draw();
                     if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
                         self.draw_slot_pool.push(slot);
                     }
@@ -1299,7 +1293,7 @@ impl SplitDataStage {
                 // Rule 2: memoize resolved RT + writable ZETA physical ranges across draws
                 // targeting the same attachments under the same mapping epoch.
                 let mut rt_va_lens = [(0_u64, 0_u64); 8];
-                for (dst, rt_opt) in rt_va_lens.iter_mut().zip(op.ctx.rts.iter()) {
+                for (dst, rt_opt) in rt_va_lens.iter_mut().zip(ctx.rts.iter()) {
                     if let Some(rt) = rt_opt {
                         *dst = (rt.range.gpu_va().get(), rt.range.len().get());
                     }
@@ -1324,7 +1318,7 @@ impl SplitDataStage {
                     let mut resolved = std::mem::take(&mut self.last_draw_target_phys);
                     resolved.clear();
                     let mut unknown = false;
-                    for rt in op.ctx.rts.iter().flatten() {
+                    for rt in ctx.rts.iter().flatten() {
                         if let Ok(phys) = self.data.phys_range_cache.resolve_slice(
                             rt.range.gpu_va(),
                             rt.range.len(),
@@ -1446,7 +1440,7 @@ impl SplitDataStage {
                 Ok(ImageOp(ImageOpInner::ResidentDraw(slot)))
             }
             PreparedDrawOutcome::Exact(op) => {
-                slot.0 = None;
+                slot.draw.reset_after_image_draw();
                 if self.draw_slot_pool.len() < MAX_RECYCLED_DRAW_SLOTS {
                     self.draw_slot_pool.push(slot);
                 }
@@ -2463,20 +2457,18 @@ impl SplitImageStage {
         let t_img_ph = self.image.perf.start_timer();
         let res = match op.0 {
             ImageOpInner::ResidentDraw(mut slot) => {
-                let Some(draw) = slot.0.as_mut() else {
+                if slot.draw.ctx.is_none() {
                     Vk3dPerfAtomics::add_ns_opt(&self.image.perf.image_phase_ns, t_img_ph);
                     return Ok(());
-                };
+                }
                 self.image.step_rdc_capture();
                 // It may have been taken back meanwhile, or the worker may be a new one.
                 self.image.send_zpass_selection(self.selected_zpass)?;
-                let mut recycled = RecycledDrawScratch::default();
-                let res = self.image.resident_draw(draw, &mut recycled, bus);
-                slot.0 = None;
-                self.push_return_item(ImageReturnItem::DrawScratch {
-                    scratch: recycled,
-                    draw_slot: Some(slot),
-                });
+                let res = self
+                    .image
+                    .resident_draw(&mut slot.draw, &mut slot.scratch, bus);
+                slot.draw.reset_after_image_draw();
+                self.push_return_item(ImageReturnItem::DrawSlot(slot));
                 res
             }
             ImageOpInner::ExactDraw { cond_seq, op, .. } => {

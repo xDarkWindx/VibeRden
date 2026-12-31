@@ -12017,8 +12017,8 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let primary = self.inner.guards.first();
 
         // Batch GPU-owed overlap checks across all windows in the draw once (common case: none
-        // overlap, eliminating up to 16x per-window bbox/bloom/lock probes per draw).
-        let mut batch_ranges = [(0_u64, 0_u64); 16];
+        // overlap, eliminating up to 32x per-window bbox/bloom/lock probes per draw).
+        let mut batch_ranges = [(0_u64, 0_u64); 32];
         let mut n_ranges = 0_usize;
         for opt_f in found.iter().take(out.len()) {
             if let Some(f) = opt_f

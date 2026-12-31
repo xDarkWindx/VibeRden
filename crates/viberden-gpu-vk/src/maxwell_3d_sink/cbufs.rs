@@ -415,6 +415,32 @@ impl InlinePageEpochTable {
         }
         true
     }
+
+    /// Checks whether a contiguous physical byte range `[pa, pa + len)` was untouched by tracked
+    /// inline writes since `since_seq`.
+    #[inline]
+    pub(crate) fn phys_range_clean(&self, pa: u64, len: usize, since_seq: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if self.seq == since_seq {
+            return true;
+        }
+        let end_incl = pa.saturating_add(len as u64).saturating_sub(1);
+        let start_line = pa >> 8;
+        let end_line = end_incl >> 8;
+        let lcount = end_line.saturating_sub(start_line).saturating_add(1);
+        if lcount <= MAX_INLINE_TRACKED_LINES
+            && let Ok(lc) = u8::try_from(lcount)
+            && !self.line_slots.is_empty()
+        {
+            return self.line_span_clean(start_line, lc, since_seq);
+        }
+        let start_pg = pa >> 12;
+        let end_pg = end_incl >> 12;
+        let pcount = end_pg.saturating_sub(start_pg).saturating_add(1);
+        u32::try_from(pcount).is_ok_and(|pc| self.span_clean_wide(start_pg, pc, since_seq))
+    }
 }
 
 const MAX_CBUF_MULTI_PHYS_SPANS: usize = 32;
@@ -429,6 +455,12 @@ enum CbufPhysMapping {
     },
     Multi {
         spans: Box<[(u64, usize)]>,
+        total_len: usize,
+    },
+    /// Mapped physical runs inside `[0..read_usize)` separated by one or more unmapped zero holes.
+    /// Each entry is `(buf_offset, phys_addr, len)` sorted by `buf_offset`.
+    Sparse {
+        parts: Box<[(usize, u64, usize)]>,
         total_len: usize,
     },
     Unresolvable,
@@ -449,10 +481,68 @@ impl CbufPhysMapping {
     fn mapped_len(&self) -> usize {
         match self {
             Self::Single { len, .. } => *len,
-            Self::Multi { total_len, .. } => *total_len,
+            Self::Multi { total_len, .. } | Self::Sparse { total_len, .. } => *total_len,
             Self::Unresolved | Self::ZeroUnmapped | Self::Unresolvable => 0,
         }
     }
+
+    #[inline]
+    fn mapped_va_span_end(&self) -> usize {
+        match self {
+            Self::Single { len, .. } => *len,
+            Self::Multi { total_len, .. } => *total_len,
+            Self::Sparse { parts, .. } => parts
+                .last()
+                .map_or(0, |&(off, _, len)| off.saturating_add(len)),
+            Self::Unresolved | Self::ZeroUnmapped | Self::Unresolvable => 0,
+        }
+    }
+}
+
+#[inline]
+fn single_region_of_phys_spans(spans: &[(u64, usize)]) -> Option<usize> {
+    let mut region: Option<u64> = None;
+    for &(pa, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        let start_reg = pa >> 21;
+        let end_reg = pa.saturating_add(len as u64).saturating_sub(1) >> 21;
+        if start_reg != end_reg {
+            return None;
+        }
+        if let Some(prev) = region {
+            if prev != start_reg {
+                return None;
+            }
+        } else {
+            region = Some(start_reg);
+        }
+    }
+    region.and_then(|r| usize::try_from(r).ok())
+}
+
+#[inline]
+fn single_region_of_sparse_parts(parts: &[(usize, u64, usize)]) -> Option<usize> {
+    let mut region: Option<u64> = None;
+    for &(_, pa, len) in parts {
+        if len == 0 {
+            continue;
+        }
+        let start_reg = pa >> 21;
+        let end_reg = pa.saturating_add(len as u64).saturating_sub(1) >> 21;
+        if start_reg != end_reg {
+            return None;
+        }
+        if let Some(prev) = region {
+            if prev != start_reg {
+                return None;
+            }
+        } else {
+            region = Some(start_reg);
+        }
+    }
+    region.and_then(|r| usize::try_from(r).ok())
 }
 
 #[inline]
@@ -509,8 +599,10 @@ fn resolve_cbuf_phys_span(
                 total = next_total;
             }
             if ok && total == read_usize {
-                // Leave page/line/region metadata empty for `Multi` so `is_away_from_inline_writes`
-                // never trusts only the first span and `region_write_epoch_now` uses the full range.
+                // Leave single-span page/line fields empty for `Multi` (`is_away_from_inline_writes`
+                // iterates every span), while caching `phys_region_idx` when all spans lie in one
+                // 2 MiB region so region-epoch and armed-region fast paths stay O(1).
+                let ridx = single_region_of_phys_spans(&spans);
                 return (
                     CbufPhysMapping::Multi {
                         spans: spans.into_boxed_slice(),
@@ -520,7 +612,7 @@ fn resolve_cbuf_phys_span(
                     0,
                     0,
                     0,
-                    None,
+                    ridx,
                 );
             }
             return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
@@ -545,12 +637,14 @@ fn resolve_cbuf_phys_span(
             )
         }
         _ => {
-            // Walk DMA segments to see if the mapped portion is a single contiguous prefix
-            // `[0..mapped_prefix)` followed strictly by an unmapped zero tail (no mid-buffer hole).
+            // Walk DMA segments to collect all mapped VA runs inside `[0..read_usize)` (both
+            // contiguous mapped prefixes with zero tails and sparse layouts with mid/leading holes).
             let mut va = address.get();
+            let mut off = 0_usize;
             let mut rem = read_usize;
-            let mut mapped_prefix = 0_usize;
             let mut seen_unmapped = false;
+            let mut has_hole = false;
+            let mut va_runs: Vec<(usize, usize)> = Vec::new();
             while rem > 0 {
                 let Some((chunk, mapped)) = bus.dma_segment(GpuVAddr::new(va), rem) else {
                     return (CbufPhysMapping::Unresolved, 0, 0, 0, 0, None);
@@ -561,83 +655,167 @@ fn resolve_cbuf_phys_span(
                 let take = chunk.min(rem);
                 if mapped {
                     if seen_unmapped {
-                        // Sparse hole followed by mapped bytes: cannot represent as prefix + zero tail.
-                        return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
+                        has_hole = true;
                     }
-                    mapped_prefix = mapped_prefix.saturating_add(take);
+                    if let Some((last_off, last_len)) = va_runs.last_mut()
+                        && last_off.saturating_add(*last_len) == off
+                    {
+                        *last_len = last_len.saturating_add(take);
+                    } else {
+                        if va_runs.len() >= MAX_CBUF_MULTI_PHYS_SPANS {
+                            return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
+                        }
+                        va_runs.push((off, take));
+                    }
                 } else {
                     seen_unmapped = true;
                 }
                 va = va.wrapping_add(take as u64);
+                off = off.saturating_add(take);
                 rem = rem.saturating_sub(take);
             }
-            if mapped_prefix == 0 {
+            if va_runs.is_empty() {
                 return (CbufPhysMapping::ZeroUnmapped, 0, 0, 0, 0, None);
             }
-            let mut raw_spans: Vec<(u64, u64)> = Vec::new();
-            if bus
-                .resolve_gpu_physical_ranges(
-                    address,
-                    ByteLen::new(mapped_prefix as u64),
-                    &mut raw_spans,
-                )
-                .is_ok()
-                && !raw_spans.is_empty()
+            if !has_hole
+                && let &[(0, mapped_prefix)] = va_runs.as_slice()
             {
-                if raw_spans.len() > MAX_CBUF_MULTI_PHYS_SPANS {
+                let mut raw_spans: Vec<(u64, u64)> = Vec::new();
+                if bus
+                    .resolve_gpu_physical_ranges(
+                        address,
+                        ByteLen::new(mapped_prefix as u64),
+                        &mut raw_spans,
+                    )
+                    .is_ok()
+                    && !raw_spans.is_empty()
+                {
+                    if raw_spans.len() > MAX_CBUF_MULTI_PHYS_SPANS {
+                        return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
+                    }
+                    if let &[(pa, len_u64)] = raw_spans.as_slice()
+                        && usize::try_from(len_u64) == Ok(mapped_prefix)
+                    {
+                        let (spg, pcnt, sln, lcnt, ridx) =
+                            phys_span_meta(Some(pa), mapped_prefix);
+                        return (
+                            CbufPhysMapping::Single {
+                                phys: pa,
+                                len: mapped_prefix,
+                            },
+                            spg,
+                            pcnt,
+                            sln,
+                            lcnt,
+                            ridx,
+                        );
+                    }
+                    let mut spans: Vec<(u64, usize)> = Vec::with_capacity(raw_spans.len());
+                    let mut total = 0_usize;
+                    let mut ok = true;
+                    for (pa, len_u64) in raw_spans {
+                        let Ok(slen) = usize::try_from(len_u64) else {
+                            ok = false;
+                            break;
+                        };
+                        if slen == 0 {
+                            ok = false;
+                            break;
+                        }
+                        let Some(next_total) = total.checked_add(slen) else {
+                            ok = false;
+                            break;
+                        };
+                        spans.push((pa, slen));
+                        total = next_total;
+                    }
+                    if ok && total == mapped_prefix {
+                        let ridx = single_region_of_phys_spans(&spans);
+                        return (
+                            CbufPhysMapping::Multi {
+                                spans: spans.into_boxed_slice(),
+                                total_len: total,
+                            },
+                            0,
+                            0,
+                            0,
+                            0,
+                            ridx,
+                        );
+                    }
                     return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
                 }
-                if let &[(pa, len_u64)] = raw_spans.as_slice()
-                    && usize::try_from(len_u64) == Ok(mapped_prefix)
+                return (CbufPhysMapping::Unresolved, 0, 0, 0, 0, None);
+            }
+            let mut parts: Vec<(usize, u64, usize)> = Vec::with_capacity(va_runs.len());
+            let mut raw_spans: Vec<(u64, u64)> = Vec::new();
+            let mut total_len = 0_usize;
+            for (run_off, run_len) in va_runs {
+                let run_va = GpuVAddr::new(address.get().wrapping_add(run_off as u64));
+                if let Some(pa) =
+                    bus.resolve_single_span_phys(run_va, ByteLen::new(run_len as u64))
                 {
-                    let (spg, pcnt, sln, lcnt, ridx) = phys_span_meta(Some(pa), mapped_prefix);
-                    return (
-                        CbufPhysMapping::Single {
-                            phys: pa,
-                            len: mapped_prefix,
-                        },
-                        spg,
-                        pcnt,
-                        sln,
-                        lcnt,
-                        ridx,
-                    );
-                }
-                let mut spans: Vec<(u64, usize)> = Vec::with_capacity(raw_spans.len());
-                let mut total = 0_usize;
-                let mut ok = true;
-                for (pa, len_u64) in raw_spans {
-                    let Ok(slen) = usize::try_from(len_u64) else {
-                        ok = false;
-                        break;
-                    };
-                    if slen == 0 {
-                        ok = false;
-                        break;
+                    if parts.len() >= MAX_CBUF_MULTI_PHYS_SPANS {
+                        return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
                     }
-                    let Some(next_total) = total.checked_add(slen) else {
-                        ok = false;
-                        break;
+                    let Some(next_total) = total_len.checked_add(run_len) else {
+                        return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
                     };
-                    spans.push((pa, slen));
-                    total = next_total;
+                    parts.push((run_off, pa, run_len));
+                    total_len = next_total;
+                    continue;
                 }
-                if ok && total == mapped_prefix {
-                    return (
-                        CbufPhysMapping::Multi {
-                            spans: spans.into_boxed_slice(),
-                            total_len: total,
-                        },
-                        0,
-                        0,
-                        0,
-                        0,
-                        None,
-                    );
+                raw_spans.clear();
+                if bus
+                    .resolve_gpu_physical_ranges(
+                        run_va,
+                        ByteLen::new(run_len as u64),
+                        &mut raw_spans,
+                    )
+                    .is_err()
+                    || raw_spans.is_empty()
+                {
+                    return (CbufPhysMapping::Unresolved, 0, 0, 0, 0, None);
                 }
+                let mut cur_off = run_off;
+                let mut run_total = 0_usize;
+                for &(pa, len_u64) in &raw_spans {
+                    let Ok(slen) = usize::try_from(len_u64) else {
+                        return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
+                    };
+                    if slen == 0 || parts.len() >= MAX_CBUF_MULTI_PHYS_SPANS {
+                        return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
+                    }
+                    let Some(next_run_total) = run_total.checked_add(slen) else {
+                        return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
+                    };
+                    let Some(next_total) = total_len.checked_add(slen) else {
+                        return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
+                    };
+                    parts.push((cur_off, pa, slen));
+                    cur_off = cur_off.saturating_add(slen);
+                    run_total = next_run_total;
+                    total_len = next_total;
+                }
+                if run_total != run_len {
+                    return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
+                }
+            }
+            if parts.is_empty() || total_len == 0 {
                 return (CbufPhysMapping::Unresolvable, 0, 0, 0, 0, None);
             }
-            (CbufPhysMapping::Unresolved, 0, 0, 0, 0, None)
+            let ridx = single_region_of_sparse_parts(&parts);
+            (
+                CbufPhysMapping::Sparse {
+                    parts: parts.into_boxed_slice(),
+                    total_len,
+                },
+                0,
+                0,
+                0,
+                0,
+                ridx,
+            )
         }
     }
 }
@@ -897,12 +1075,151 @@ impl CbufCacheEntry {
                 self.phys_line_count,
                 self.inline_page_seq,
             )
-        } else {
+        } else if self.phys_page_count > 0 {
             inline.span_clean(
                 self.phys_start_pg,
                 self.phys_page_count,
                 self.inline_page_seq,
             )
+        } else {
+            match &self.phys_map {
+                CbufPhysMapping::Single { phys, len } => {
+                    inline.phys_range_clean(*phys, *len, self.inline_page_seq)
+                }
+                CbufPhysMapping::Multi { spans, .. } => {
+                    !spans.is_empty()
+                        && spans.iter().all(|&(pa, len)| {
+                            inline.phys_range_clean(pa, len, self.inline_page_seq)
+                        })
+                }
+                CbufPhysMapping::Sparse { parts, .. } => {
+                    !parts.is_empty()
+                        && parts.iter().all(|&(_, pa, len)| {
+                            inline.phys_range_clean(pa, len, self.inline_page_seq)
+                        })
+                }
+                CbufPhysMapping::ZeroUnmapped => true,
+                CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable => false,
+            }
+        }
+    }
+
+    #[inline]
+    fn any_phys_page_hot(
+        &self,
+        hot_cbuf_pages: &FxHashMap<u64, (u8, u64)>,
+        cur_frame: u64,
+        cooldown_fn: fn(u8) -> u64,
+    ) -> bool {
+        if hot_cbuf_pages.is_empty() {
+            return false;
+        }
+        let is_hot = |pg: u64| {
+            hot_cbuf_pages
+                .get(&pg)
+                .copied()
+                .is_some_and(|(strikes, last_f)| {
+                    strikes >= 2 && cur_frame.saturating_sub(last_f) < cooldown_fn(strikes.max(3))
+                })
+        };
+        if self.phys_page_count > 0 {
+            let start_pg = self.phys_start_pg;
+            let end_pg = start_pg.saturating_add(u64::from(self.phys_page_count));
+            return (start_pg..end_pg).any(is_hot);
+        }
+        match &self.phys_map {
+            CbufPhysMapping::Single { phys, len } if *len > 0 => {
+                let start_pg = *phys >> 12;
+                let end_pg = phys.saturating_add(*len as u64).saturating_sub(1) >> 12;
+                (start_pg..=end_pg).any(is_hot)
+            }
+            CbufPhysMapping::Multi { spans, .. } => spans.iter().any(|&(pa, len)| {
+                len > 0 && {
+                    let start_pg = pa >> 12;
+                    let end_pg = pa.saturating_add(len as u64).saturating_sub(1) >> 12;
+                    (start_pg..=end_pg).any(is_hot)
+                }
+            }),
+            CbufPhysMapping::Sparse { parts, .. } => parts.iter().any(|&(_, pa, len)| {
+                len > 0 && {
+                    let start_pg = pa >> 12;
+                    let end_pg = pa.saturating_add(len as u64).saturating_sub(1) >> 12;
+                    (start_pg..=end_pg).any(is_hot)
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    fn strike_hot_pages(
+        &self,
+        hot_cbuf_pages: &mut FxHashMap<u64, (u8, u64)>,
+        old_stamps: Option<&[(PageIndex, ContentEpoch)]>,
+        cur_frame: u64,
+        bus: &dyn GpuMemoryBus,
+    ) {
+        if hot_cbuf_pages.len() >= 16_384 {
+            return;
+        }
+        if let Some(stamps) = old_stamps
+            && stamps.len() > 1
+        {
+            let mut dirty_pgs = Vec::new();
+            if bus.find_dirty_gpu_pages(stamps, &mut dirty_pgs) && !dirty_pgs.is_empty() {
+                for pg in dirty_pgs {
+                    let slot = hot_cbuf_pages.entry(pg.get()).or_insert((0, 0));
+                    slot.0 = slot.0.saturating_add(1).min(6);
+                    slot.1 = cur_frame;
+                }
+                return;
+            }
+        }
+        let mut strike_range = |start_pg: u64, end_pg_incl: u64| {
+            for pg in start_pg..=end_pg_incl {
+                if hot_cbuf_pages.len() >= 16_384 && !hot_cbuf_pages.contains_key(&pg) {
+                    break;
+                }
+                let slot = hot_cbuf_pages.entry(pg).or_insert((0, 0));
+                slot.0 = slot.0.saturating_add(1).min(6);
+                slot.1 = cur_frame;
+            }
+        };
+        if self.phys_page_count > 0 {
+            let start_pg = self.phys_start_pg;
+            let end_pg_incl = start_pg
+                .saturating_add(u64::from(self.phys_page_count))
+                .saturating_sub(1);
+            strike_range(start_pg, end_pg_incl);
+            return;
+        }
+        match &self.phys_map {
+            CbufPhysMapping::Single { phys, len } if *len > 0 => {
+                strike_range(
+                    *phys >> 12,
+                    phys.saturating_add(*len as u64).saturating_sub(1) >> 12,
+                );
+            }
+            CbufPhysMapping::Multi { spans, .. } => {
+                for &(pa, len) in spans {
+                    if len > 0 {
+                        strike_range(
+                            pa >> 12,
+                            pa.saturating_add(len as u64).saturating_sub(1) >> 12,
+                        );
+                    }
+                }
+            }
+            CbufPhysMapping::Sparse { parts, .. } => {
+                for &(_, pa, len) in parts {
+                    if len > 0 {
+                        strike_range(
+                            pa >> 12,
+                            pa.saturating_add(len as u64).saturating_sub(1) >> 12,
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1037,6 +1354,24 @@ impl CbufReadCache {
                 };
                 entry.phys_index_wide = phys_index.insert_ranges(k, ranges);
             }
+            CbufPhysMapping::Sparse { parts, .. } => {
+                let mut stack = [(0_u64, 0_u64); 16];
+                let mut heap: Vec<(u64, u64)> = Vec::new();
+                let ranges: &[(u64, u64)] = if parts.len() <= stack.len() {
+                    let mut n = 0_usize;
+                    for &(_, pa, len) in parts {
+                        if let Some(slot) = stack.get_mut(n) {
+                            *slot = (pa, len as u64);
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    stack.get(..n).unwrap_or(&[])
+                } else {
+                    heap.extend(parts.iter().map(|&(_, pa, len)| (pa, len as u64)));
+                    heap.as_slice()
+                };
+                entry.phys_index_wide = phys_index.insert_ranges(k, ranges);
+            }
             CbufPhysMapping::Unresolved | CbufPhysMapping::Unresolvable => {
                 if let Some(stamps) = entry.page_stamps.as_deref()
                     && !stamps.is_empty()
@@ -1086,6 +1421,24 @@ impl CbufReadCache {
                     stack.get(..n).unwrap_or(&[])
                 } else {
                     heap.extend(spans.iter().map(|&(pa, len)| (pa, len as u64)));
+                    heap.as_slice()
+                };
+                phys_index.remove_ranges(k, ranges, false);
+            }
+            CbufPhysMapping::Sparse { parts, .. } => {
+                let mut stack = [(0_u64, 0_u64); 16];
+                let mut heap: Vec<(u64, u64)> = Vec::new();
+                let ranges: &[(u64, u64)] = if parts.len() <= stack.len() {
+                    let mut n = 0_usize;
+                    for &(_, pa, len) in parts {
+                        if let Some(slot) = stack.get_mut(n) {
+                            *slot = (pa, len as u64);
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    stack.get(..n).unwrap_or(&[])
+                } else {
+                    heap.extend(parts.iter().map(|&(_, pa, len)| (pa, len as u64)));
                     heap.as_slice()
                 };
                 phys_index.remove_ranges(k, ranges, false);
@@ -1141,6 +1494,12 @@ impl CbufReadCache {
                         && super::image_writes::sorted_ranges_overlap(sorted_pa_len, *phys, e_end)
                 }
                 CbufPhysMapping::Multi { spans, .. } => spans.iter().any(|&(phys, len)| {
+                    let e_end = phys.saturating_add(len as u64);
+                    e_end > mask.0
+                        && phys < mask.1
+                        && super::image_writes::sorted_ranges_overlap(sorted_pa_len, phys, e_end)
+                }),
+                CbufPhysMapping::Sparse { parts, .. } => parts.iter().any(|&(_, phys, len)| {
                     let e_end = phys.saturating_add(len as u64);
                     e_end > mask.0
                         && phys < mask.1
@@ -1955,6 +2314,11 @@ impl CbufReadCache {
             } else {
                 read_usize
             };
+            let region_check_len = if entry.zeroed_any {
+                entry.phys_map.mapped_va_span_end()
+            } else {
+                read_usize
+            };
             if !is_armed
                 && map_ok
                 && arm_strikes_ok
@@ -1964,29 +2328,19 @@ impl CbufReadCache {
                 && Self::should_arm_ro(entry.clean_submits, entry.clean_frames, cur_frame)
                 && entry.consecutive_misses == 0
             {
-                page_hot_blocked = entry.phys_page_count > 0
-                    && !self.hot_cbuf_pages.is_empty()
-                    && {
-                        let start_pg = entry.phys_start_pg;
-                        let end_pg = start_pg.saturating_add(u64::from(entry.phys_page_count));
-                        (start_pg..end_pg).any(|pg| {
-                            self.hot_cbuf_pages.get(&pg).copied().is_some_and(
-                                |(strikes, last_f)| {
-                                    strikes >= 2
-                                        && cur_frame.saturating_sub(last_f)
-                                            < hot_cbuf_cooldown_frames(strikes.max(3))
-                                },
-                            )
-                        })
-                    };
+                page_hot_blocked = entry.any_phys_page_hot(
+                    &self.hot_cbuf_pages,
+                    cur_frame,
+                    hot_cbuf_cooldown_frames,
+                );
                 if !page_hot_blocked {
                     // A write that comes once the page is watched may move this number before the
                     // page tells of it.
                     checked_reg_ep.get_or_insert_with(|| {
-                        entry.region_write_epoch_now(address, arm_len, bus)
+                        entry.region_write_epoch_now(address, region_check_len, bus)
                     });
                     checked_ni_reg_ep.get_or_insert_with(|| {
-                        entry.non_inline_region_write_epoch_now(arm_len, bus)
+                        entry.non_inline_region_write_epoch_now(region_check_len, bus)
                     });
                     let pre_arm_armed = bus.armed_invalidation_epoch();
                     let pre_arm_reg_armed = entry
@@ -1995,7 +2349,30 @@ impl CbufReadCache {
                     let _arm_site = super::ssbo_cache::SsboArmSiteGuard::enter(
                         super::ssbo_cache::ARM_RO_SITE_CBUF,
                     );
-                    match bus.arm_ro_gpu_range(address, ByteLen::new(arm_len as u64)) {
+                    let arm_res = match &entry.phys_map {
+                        CbufPhysMapping::Sparse { parts, .. } => {
+                            let mut va_ranges: Vec<(GpuVAddr, ByteLen)> =
+                                Vec::with_capacity(parts.len());
+                            for &(boff, _, slen) in parts {
+                                if slen == 0 {
+                                    continue;
+                                }
+                                let va = address.get().wrapping_add(boff as u64);
+                                let slen_u64 = slen as u64;
+                                if let Some((last_va, last_len)) = va_ranges.last_mut()
+                                    && last_va.get().wrapping_add(last_len.get()) == va
+                                {
+                                    *last_len =
+                                        ByteLen::new(last_len.get().saturating_add(slen_u64));
+                                } else {
+                                    va_ranges.push((GpuVAddr::new(va), ByteLen::new(slen_u64)));
+                                }
+                            }
+                            bus.arm_ro_gpu_ranges_batch(&va_ranges)
+                        }
+                        _ => bus.arm_ro_gpu_range(address, ByteLen::new(arm_len as u64)),
+                    };
+                    match arm_res {
                         Ok(Some(stamps)) if !stamps.is_empty() => {
                             self.diag.arm_ok = self.diag.arm_ok.saturating_add(1);
                             newly_armed =
@@ -2048,9 +2425,10 @@ impl CbufReadCache {
             let mut direct_phys_zeroed = false;
             let mut direct_data: Option<CbufData> = None;
             let mapped_len = entry.phys_map.mapped_len();
+            let cached_full = entry.bytes.as_slice();
             if map_ok
                 && mapped_len > 0
-                && let Some(cached_head) = entry.bytes.as_slice().get(..mapped_len)
+                && let Some(cached_head) = cached_full.get(..mapped_len)
             {
                 let mut direct_eq: Option<bool> = None;
                 let data_len = mapped_len.min(len_usize);
@@ -2377,7 +2755,121 @@ impl CbufReadCache {
                             }
                         }
                     }
-                    CbufPhysMapping::Unresolved
+                    CbufPhysMapping::Sparse { parts, .. } if cached_full.len() == len_usize => {
+                        if self.read_scratch.len() < len_usize {
+                            self.read_scratch.resize(len_usize, 0);
+                        }
+                        if let Some(buf) = self.read_scratch.get_mut(..len_usize) {
+                            if entry.consecutive_misses >= 1 {
+                                let mut prev_end = 0_usize;
+                                let mut all_ok = true;
+                                for &(boff, pa, slen) in parts {
+                                    if boff > prev_end
+                                        && let Some(hole) = buf.get_mut(prev_end..boff)
+                                    {
+                                        hole.fill(0);
+                                    }
+                                    let end = boff.saturating_add(slen);
+                                    let Some(dst_s) = buf.get_mut(boff..end) else {
+                                        all_ok = false;
+                                        break;
+                                    };
+                                    if !bus.read_physical_bytes(pa, dst_s) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    prev_end = end;
+                                }
+                                if all_ok {
+                                    if prev_end < len_usize
+                                        && let Some(tail) = buf.get_mut(prev_end..len_usize)
+                                    {
+                                        tail.fill(0);
+                                    }
+                                    if buf == cached_full {
+                                        direct_eq = Some(true);
+                                    } else {
+                                        direct_phys_changed = true;
+                                        direct_phys_zeroed = entry.zeroed_any;
+                                        direct_eq = Some(false);
+                                    }
+                                }
+                            } else {
+                                let mut diff_idx: Option<usize> = None;
+                                let mut all_ok = true;
+                                for (i, &(boff, pa, slen)) in parts.iter().enumerate() {
+                                    let end = boff.saturating_add(slen);
+                                    let (Some(exp_s), Some(dst_s)) =
+                                        (cached_full.get(boff..end), buf.get_mut(boff..end))
+                                    else {
+                                        all_ok = false;
+                                        break;
+                                    };
+                                    match bus.read_physical_if_changed(pa, exp_s, dst_s) {
+                                        Some(false) => {}
+                                        Some(true) => {
+                                            diff_idx = Some(i);
+                                            break;
+                                        }
+                                        None => {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if all_ok {
+                                    if let Some(d_i) = diff_idx {
+                                        if let Some(&(d_off, _, d_len)) = parts.get(d_i) {
+                                            if d_off > 0
+                                                && let (Some(dp), Some(ep)) = (
+                                                    buf.get_mut(..d_off),
+                                                    cached_full.get(..d_off),
+                                                )
+                                            {
+                                                dp.copy_from_slice(ep);
+                                            }
+                                            let mut prev_end = d_off.saturating_add(d_len);
+                                            let mut rem_ok = true;
+                                            for &(boff, pa, slen) in
+                                                parts.iter().skip(d_i.saturating_add(1))
+                                            {
+                                                if boff > prev_end
+                                                    && let Some(hole) = buf.get_mut(prev_end..boff)
+                                                {
+                                                    hole.fill(0);
+                                                }
+                                                let end = boff.saturating_add(slen);
+                                                let Some(dst_s) = buf.get_mut(boff..end) else {
+                                                    rem_ok = false;
+                                                    break;
+                                                };
+                                                if !bus.read_physical_bytes(pa, dst_s) {
+                                                    rem_ok = false;
+                                                    break;
+                                                }
+                                                prev_end = end;
+                                            }
+                                            if rem_ok {
+                                                if prev_end < len_usize
+                                                    && let Some(tail) =
+                                                        buf.get_mut(prev_end..len_usize)
+                                                {
+                                                    tail.fill(0);
+                                                }
+                                                direct_phys_changed = true;
+                                                direct_phys_zeroed = entry.zeroed_any;
+                                                direct_eq = Some(false);
+                                            }
+                                        }
+                                    } else {
+                                        direct_eq = Some(true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    CbufPhysMapping::Sparse { .. }
+                    | CbufPhysMapping::Unresolved
                     | CbufPhysMapping::ZeroUnmapped
                     | CbufPhysMapping::Unresolvable => {}
                 }
@@ -2432,35 +2924,12 @@ impl CbufReadCache {
                         if entry.arm_strikes < 6 {
                             entry.arm_strikes = entry.arm_strikes.saturating_add(1).min(6);
                         }
-                        if entry.phys_page_count > 0 && self.hot_cbuf_pages.len() < 16_384 {
-                            let mut struck_exact = false;
-                            if entry.phys_page_count > 1
-                                && let Some(stamps) = old_stamps.as_deref()
-                            {
-                                let mut dirty_pgs = Vec::new();
-                                if bus.find_dirty_gpu_pages(stamps, &mut dirty_pgs)
-                                    && !dirty_pgs.is_empty()
-                                {
-                                    for pg in dirty_pgs {
-                                        let slot =
-                                            self.hot_cbuf_pages.entry(pg.get()).or_insert((0, 0));
-                                        slot.0 = slot.0.saturating_add(1).min(6);
-                                        slot.1 = cur_frame;
-                                    }
-                                    struck_exact = true;
-                                }
-                            }
-                            if !struck_exact {
-                                let start_pg = entry.phys_start_pg;
-                                let end_pg =
-                                    start_pg.saturating_add(u64::from(entry.phys_page_count));
-                                for pg in start_pg..end_pg {
-                                    let slot = self.hot_cbuf_pages.entry(pg).or_insert((0, 0));
-                                    slot.0 = slot.0.saturating_add(1).min(6);
-                                    slot.1 = cur_frame;
-                                }
-                            }
-                        }
+                        entry.strike_hot_pages(
+                            &mut self.hot_cbuf_pages,
+                            old_stamps.as_deref(),
+                            cur_frame,
+                            bus,
+                        );
                         entry.last_arm_inval_frame = cur_frame;
                     } else {
                         let cf = entry.clean_frames;
@@ -2487,10 +2956,7 @@ impl CbufReadCache {
                                     self.diag.blk_page_hot.saturating_add(1);
                             }
                         } else if cf >= 2 {
-                            if entry.zeroed_any {
-                                self.diag.unarm_eq_cf2p_zeroed =
-                                    self.diag.unarm_eq_cf2p_zeroed.saturating_add(1);
-                            } else if same_submit {
+                            if same_submit {
                                 self.diag.unarm_eq_cf2p_same_sub =
                                     self.diag.unarm_eq_cf2p_same_sub.saturating_add(1);
                             } else if cf == 2 {
@@ -2499,6 +2965,9 @@ impl CbufReadCache {
                             } else if read_usize < 16 {
                                 self.diag.unarm_eq_cf2p_small =
                                     self.diag.unarm_eq_cf2p_small.saturating_add(1);
+                            } else if entry.zeroed_any {
+                                self.diag.unarm_eq_cf2p_zeroed =
+                                    self.diag.unarm_eq_cf2p_zeroed.saturating_add(1);
                             } else {
                                 self.diag.unarm_eq_cf2p_other =
                                     self.diag.unarm_eq_cf2p_other.saturating_add(1);
@@ -2644,35 +3113,12 @@ impl CbufReadCache {
                         if entry.arm_strikes < 6 {
                             entry.arm_strikes = entry.arm_strikes.saturating_add(1).min(6);
                         }
-                        if entry.phys_page_count > 0 && self.hot_cbuf_pages.len() < 16_384 {
-                            let mut struck_exact = false;
-                            if entry.phys_page_count > 1
-                                && let Some(stamps) = old_stamps.as_deref()
-                            {
-                                let mut dirty_pgs = Vec::new();
-                                if bus.find_dirty_gpu_pages(stamps, &mut dirty_pgs)
-                                    && !dirty_pgs.is_empty()
-                                {
-                                    for pg in dirty_pgs {
-                                        let slot =
-                                            self.hot_cbuf_pages.entry(pg.get()).or_insert((0, 0));
-                                        slot.0 = slot.0.saturating_add(1).min(6);
-                                        slot.1 = cur_frame;
-                                    }
-                                    struck_exact = true;
-                                }
-                            }
-                            if !struck_exact {
-                                let start_pg = entry.phys_start_pg;
-                                let end_pg =
-                                    start_pg.saturating_add(u64::from(entry.phys_page_count));
-                                for pg in start_pg..end_pg {
-                                    let slot = self.hot_cbuf_pages.entry(pg).or_insert((0, 0));
-                                    slot.0 = slot.0.saturating_add(1).min(6);
-                                    slot.1 = cur_frame;
-                                }
-                            }
-                        }
+                        entry.strike_hot_pages(
+                            &mut self.hot_cbuf_pages,
+                            old_stamps.as_deref(),
+                            cur_frame,
+                            bus,
+                        );
                         entry.last_arm_inval_frame = cur_frame;
                     } else {
                         let cf = entry.clean_frames;
@@ -2701,10 +3147,7 @@ impl CbufReadCache {
                                     self.diag.blk_page_hot.saturating_add(1);
                             }
                         } else if cf >= 2 {
-                            if entry.zeroed_any {
-                                self.diag.unarm_eq_cf2p_zeroed =
-                                    self.diag.unarm_eq_cf2p_zeroed.saturating_add(1);
-                            } else if same_submit {
+                            if same_submit {
                                 self.diag.unarm_eq_cf2p_same_sub =
                                     self.diag.unarm_eq_cf2p_same_sub.saturating_add(1);
                             } else if cf == 2 {
@@ -2713,6 +3156,9 @@ impl CbufReadCache {
                             } else if read_usize < 16 {
                                 self.diag.unarm_eq_cf2p_small =
                                     self.diag.unarm_eq_cf2p_small.saturating_add(1);
+                            } else if entry.zeroed_any {
+                                self.diag.unarm_eq_cf2p_zeroed =
+                                    self.diag.unarm_eq_cf2p_zeroed.saturating_add(1);
                             } else {
                                 self.diag.unarm_eq_cf2p_other =
                                     self.diag.unarm_eq_cf2p_other.saturating_add(1);

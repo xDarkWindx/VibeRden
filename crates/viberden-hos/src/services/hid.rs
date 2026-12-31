@@ -433,7 +433,8 @@ pub struct HidNpadPublicationConfig {
     pub generation: u64,
     /// Whether Player 1 (`NpadIdType::Player1 = 0`, `entry_idx = 0`) publication is enabled.
     pub player1_fullkey_enabled: bool,
-    /// Whether Handheld (`NpadIdType::Handheld = 0x20`, `entry_idx = 8`) publication is enabled.
+    /// Whether Handheld (`NpadIdType::Handheld = 0x20`, `entry_idx = 8`) publication is enabled:
+    /// never together with Player 1, which is the same controller.
     pub handheld_enabled: bool,
     /// Per-player publication configs for `Player1..=Player8` (`entry_idx = 0..8`).
     pub players: [HidNpadSlotConfig; HID_NPAD_PLAYER_SLOT_COUNT],
@@ -451,7 +452,7 @@ impl Default for HidNpadPublicationConfig {
         Self {
             generation: 0,
             player1_fullkey_enabled: true,
-            handheld_enabled: true,
+            handheld_enabled: false,
             players,
             joy_hold_horizontal: false,
         }
@@ -518,8 +519,8 @@ impl HidNpadPublicationConfig {
 }
 
 /// Allocates and initializes a deterministic `0x40000`-byte Horizon OS HID shared memory image
-/// with authentic Switch Pro Controller metadata on Player 1 (`entry_idx = 0`), Handheld mirror
-/// (`entry_idx = 8`), and an initialized Switch Keyboard LIFO at `0x3800`.
+/// with authentic Switch Pro Controller metadata on Player 1 (`entry_idx = 0`) and an initialized
+/// Switch Keyboard LIFO at `0x3800`.
 #[must_use]
 pub fn encode_hid_shared_memory() -> Vec<u8> {
     encode_hid_shared_memory_for_config(HidNpadPublicationConfig::default())
@@ -2279,8 +2280,12 @@ impl HidSharedState {
                 && ids.contains(&npad_id);
             *dst = HidNpadSlotConfig { enabled, style };
         }
+        // The player holds one controller. It stands in for the console's own, attached to its
+        // sides, only while the program takes it in no other form: a program that finds the same
+        // buttons down on two controllers at once cannot tell which one the player picked.
         let handheld_enabled = !guard.npad_deactivated
             && !guard.handheld_disconnected
+            && !players[0].enabled
             && (guard.supported_npad_style_set & HidNpadStyle::Handheld.style_bit()) != 0
             && ids.contains(&0x20);
         HidNpadPublicationConfig {
@@ -2486,12 +2491,28 @@ impl HidServer {
         }
     }
 
-    /// Tells the program that the controller `npad_id` changed, or that all may have with `None`.
-    fn signal_style_update(&self, ctx: &mut IpcContext<'_>, npad_id: Option<u32>) {
+    /// Signals the event of every controller that is another one for the program than `before`.
+    fn signal_changed_controllers(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        before: HidNpadPublicationConfig,
+    ) {
+        let after = self.shared.publication_config();
         for &(id, event) in &self.npad_style_update_events {
-            if npad_id.is_none_or(|changed| changed == id) {
+            let slot = match id {
+                0x20 => HID_NPAD_HANDHELD_ENTRY_IDX,
+                id => usize::try_from(id).unwrap_or(HID_NPAD_ENTRY_COUNT),
+            };
+            if before.effective_slot(slot) != after.effective_slot(slot) {
                 let _ = ctx.signal_event(event);
             }
+        }
+    }
+
+    /// Signals the events of all controllers, after the program chose which ones it takes.
+    fn signal_all_controllers(&self, ctx: &mut IpcContext<'_>) {
+        for &(_, event) in &self.npad_style_update_events {
+            let _ = ctx.signal_event(event);
         }
     }
 
@@ -2590,44 +2611,26 @@ impl HidServer {
         if !is_valid_npad_id_type(npad_id) {
             return IpcResponse::err(HID_INVALID_NPAD_ID);
         }
-        let changed = match npad_id {
-            0..=7 => {
-                let Ok(mut guard) = self.shared.inner.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                let idx = usize::try_from(npad_id).unwrap_or(0);
-                let connected = guard.player_connected.get(idx).copied().unwrap_or(false);
-                if !connected {
-                    false
-                } else if let Some(disc) = guard.player_disconnected.get_mut(idx) {
-                    if *disc {
-                        false
-                    } else {
-                        *disc = true;
-                        self.shared.bump_generation();
-                        true
-                    }
-                } else {
-                    false
-                }
+        let before = self.shared.publication_config();
+        {
+            let Ok(mut guard) = self.shared.inner.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            let idx = usize::try_from(npad_id).unwrap_or(usize::MAX);
+            let is_connected = guard.player_connected.get(idx).copied().unwrap_or(false);
+            let disconnected = if npad_id == 0x20 {
+                Some(&mut guard.handheld_disconnected)
+            } else {
+                (guard.player_disconnected.get_mut(idx)).filter(|_| is_connected)
+            };
+            if let Some(disconnected) = disconnected
+                && !*disconnected
+            {
+                *disconnected = true;
+                self.shared.bump_generation();
             }
-            0x20 => {
-                let Ok(mut guard) = self.shared.inner.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                if guard.handheld_disconnected {
-                    false
-                } else {
-                    guard.handheld_disconnected = true;
-                    self.shared.bump_generation();
-                    true
-                }
-            }
-            _ => false,
-        };
-        if changed {
-            self.signal_style_update(ctx, Some(npad_id));
         }
+        self.signal_changed_controllers(ctx, before);
         IpcResponse::ok()
     }
 
@@ -2659,13 +2662,12 @@ impl HidServer {
         if player_idx >= HID_NPAD_PLAYER_SLOT_COUNT {
             return IpcResponse::ok();
         }
-        let changed = {
+        let before = self.shared.publication_config();
+        {
             let Ok(mut guard) = self.shared.inner.lock() else {
                 return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
             };
-            if guard.npad_deactivated {
-                false
-            } else {
+            if !guard.npad_deactivated {
                 let target_style = match req.cmd_id {
                     122 => HidNpadStyle::JoyLeft,
                     123 => {
@@ -2685,24 +2687,17 @@ impl HidServer {
                     }
                     _ => return IpcResponse::ok(),
                 };
-                if (guard.supported_npad_style_set & target_style.style_bit()) == 0 {
-                    false
-                } else if let Some(slot) = guard.player_styles.get_mut(player_idx) {
-                    if *slot == target_style {
-                        false
-                    } else {
-                        *slot = target_style;
-                        self.shared.bump_generation();
-                        true
-                    }
-                } else {
-                    false
+                let is_supported = (guard.supported_npad_style_set & target_style.style_bit()) != 0;
+                if let Some(slot) = guard.player_styles.get_mut(player_idx)
+                    && is_supported
+                    && *slot != target_style
+                {
+                    *slot = target_style;
+                    self.shared.bump_generation();
                 }
             }
-        };
-        if changed {
-            self.signal_style_update(ctx, Some(npad_id));
         }
+        self.signal_changed_controllers(ctx, before);
         IpcResponse::ok()
     }
 
@@ -2714,7 +2709,9 @@ impl HidServer {
         if matches!(req.cmd_id, 122..=124) {
             return self.handle_joy_assignment_mode(ctx, req);
         }
+        let before = self.shared.publication_config();
         if let Some(resp) = self.handle_activation_cmd(req.cmd_id) {
+            self.signal_changed_controllers(ctx, before);
             return resp;
         }
         match req.cmd_id {
@@ -2729,7 +2726,7 @@ impl HidServer {
                     guard.supported_npad_style_set = style_set;
                     self.shared.bump_generation();
                 }
-                self.signal_style_update(ctx, None);
+                self.signal_all_controllers(ctx);
                 IpcResponse::ok()
             }
             101 => IpcResponse::ok_raw(self.supported_npad_style_set().to_le_bytes().to_vec()),
@@ -2741,7 +2738,7 @@ impl HidServer {
                     .map_or(&[][..], Vec::as_slice);
                 match self.apply_supported_npad_id_types(req.raw_in, list_bytes) {
                     Ok(()) => {
-                        self.signal_style_update(ctx, None);
+                        self.signal_all_controllers(ctx);
                         IpcResponse::ok()
                     }
                     Err(rc) => IpcResponse::err(rc),
@@ -2756,7 +2753,10 @@ impl HidServer {
                 IpcResponse::ok_raw(Self::player_led_pattern(npad_id).to_le_bytes().to_vec())
             }
             109 => match self.apply_activate_npad_with_revision(req.raw_in) {
-                Ok(()) => IpcResponse::ok(),
+                Ok(()) => {
+                    self.signal_changed_controllers(ctx, before);
+                    IpcResponse::ok()
+                }
                 Err(rc) => IpcResponse::err(rc),
             },
             120 => {
@@ -4254,13 +4254,7 @@ mod tests {
             let entry_base = HID_NPAD_SHM_OFFSET + entry_idx * HID_NPAD_ENTRY_STRIDE;
             let style =
                 u32::from_le_bytes(shm[entry_base..entry_base + 4].try_into().expect("u32"));
-            if entry_idx == 0 {
-                assert_eq!(style, 1);
-            } else if entry_idx == 8 {
-                assert_eq!(style, 2);
-            } else {
-                assert_eq!(style, 0);
-            }
+            assert_eq!(style, u32::from(entry_idx == 0));
 
             for lifo_idx in 0..HID_NPAD_GENERIC_LIFO_COUNT {
                 let lifo_base =
@@ -5807,7 +5801,7 @@ mod tests {
         let mut shm = encode_hid_shared_memory_for_config(shared.publication_config());
         let mut applied_cfg = shared.publication_config();
         assert_eq!(applied_cfg.generation, 0);
-        assert!(applied_cfg.player1_fullkey_enabled && applied_cfg.handheld_enabled);
+        assert!(applied_cfg.player1_fullkey_enabled && !applied_cfg.handheld_enabled);
 
         let a_pressed = HidInputSample {
             buttons: npad_button::A,
@@ -6025,7 +6019,7 @@ mod tests {
             ResultCode::SUCCESS
         );
         let on_cfg = shared.publication_config();
-        assert!(on_cfg.player1_fullkey_enabled && on_cfg.handheld_enabled);
+        assert!(on_cfg.player1_fullkey_enabled && !on_cfg.handheld_enabled);
         assert!(apply_hid_npad_publication(
             &mut shm,
             applied_cfg,
@@ -6039,13 +6033,13 @@ mod tests {
         );
         assert_eq!(
             read_entry_header_and_lifos(&shm, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
-            (2, 0x0C, 4, 0, HID_NPAD_ATTR_HANDHELD, true)
+            (0, 0, 0, 0, 0, false)
         );
     }
 
     #[test]
     fn hid_publication_mutant_killers_init_generation_style_mask_and_122() {
-        // 1. init_hid_shared_memory populates Player 1 and Handheld headers in place.
+        // 1. init_hid_shared_memory populates the header of Player 1 in place.
         let mut buf = vec![0_u8; HID_SHARED_MEMORY_SIZE];
         init_hid_shared_memory(&mut buf);
         assert_eq!(
@@ -6054,7 +6048,7 @@ mod tests {
         );
         assert_eq!(
             read_entry_header_and_lifos(&buf, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
-            (2, 0x0C, 4, 0, HID_NPAD_ATTR_HANDHELD, true)
+            (0, 0, 0, 0, 0, false)
         );
 
         // 2. HidSharedState::generation starts at 0 and 122..=124 are no longer in handle_activation_cmd.
@@ -6108,7 +6102,7 @@ mod tests {
             true
         ));
 
-        // 1. 107(npad_id = 1) keeps Player 1 + Handheld connected and does NOT bump generation.
+        // 1. 107(npad_id = 1) keeps Player 1 connected and does NOT bump generation.
         let gen0 = shared.generation();
         let f107_p2 = build_cmif_req(true, &[], &[], &[], &[], &[], 107, &1_u32.to_le_bytes());
         assert_eq!(
@@ -6125,7 +6119,7 @@ mod tests {
         );
         assert_eq!(shared.generation(), gen0);
         let cfg_p2 = shared.publication_config();
-        assert!(cfg_p2.player1_fullkey_enabled && cfg_p2.handheld_enabled);
+        assert!(cfg_p2.player1_fullkey_enabled && !cfg_p2.handheld_enabled);
         assert_eq!(
             read_entry_header_and_lifos(&shm, HID_NPAD_PLAYER1_ENTRY_IDX, 0),
             (
@@ -6138,7 +6132,7 @@ mod tests {
             )
         );
 
-        // 2. 107(npad_id = 0) disconnects ONLY Player 1; Handheld stays connected with A.
+        // 2. 107(npad_id = 0) disconnects Player 1; the console's own controller takes over, with A.
         let f107_p1 = build_cmif_req(true, &[], &[], &[], &[], &[], 107, &0_u32.to_le_bytes());
         assert_eq!(
             send_cmif(
@@ -6178,7 +6172,7 @@ mod tests {
             ResultCode::SUCCESS
         );
         let cfg_re103 = shared.publication_config();
-        assert!(cfg_re103.player1_fullkey_enabled && cfg_re103.handheld_enabled);
+        assert!(cfg_re103.player1_fullkey_enabled && !cfg_re103.handheld_enabled);
         assert!(apply_hid_npad_publication(
             &mut shm,
             applied_cfg,
@@ -6210,8 +6204,21 @@ mod tests {
         let shared = set.hid_state();
         let (_g, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
         let mut mem = MockGuestMem::new();
-        let mut shm = encode_hid_shared_memory();
+        let f100_hh = build_cmif_req(true, &[], &[], &[], &[], &[], 100, &2_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f100_hh
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
         let mut applied_cfg = shared.publication_config();
+        let mut shm = encode_hid_shared_memory_for_config(applied_cfg);
         let a_pressed = HidInputSample {
             buttons: npad_button::A,
             ..HidInputSample::default()
@@ -6224,7 +6231,7 @@ mod tests {
             true
         ));
 
-        // 1. 107(npad_id = 0x20) disconnects ONLY Handheld; Player 1 stays connected with A.
+        // 1. 107(npad_id = 0x20) disconnects Handheld, the only one this program takes.
         let f107_hh = build_cmif_req(true, &[], &[], &[], &[], &[], 107, &0x20_u32.to_le_bytes());
         assert_eq!(
             send_cmif(
@@ -6239,7 +6246,7 @@ mod tests {
             ResultCode::SUCCESS
         );
         let cfg_no_hh = shared.publication_config();
-        assert!(cfg_no_hh.player1_fullkey_enabled && !cfg_no_hh.handheld_enabled);
+        assert!(!cfg_no_hh.player1_fullkey_enabled && !cfg_no_hh.handheld_enabled);
         assert!(apply_hid_npad_publication(
             &mut shm,
             applied_cfg,
@@ -6250,14 +6257,7 @@ mod tests {
         applied_cfg = cfg_no_hh;
         assert_eq!(
             read_entry_header_and_lifos(&shm, HID_NPAD_PLAYER1_ENTRY_IDX, 0),
-            (
-                1,
-                1,
-                12,
-                npad_button::A,
-                HID_NPAD_ATTR_CONNECTED_WIRED,
-                true
-            )
+            (0, 0, 0, 0, 0, false)
         );
         assert_eq!(
             read_entry_header_and_lifos(&shm, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
@@ -6273,7 +6273,7 @@ mod tests {
             ResultCode::SUCCESS
         );
         let cfg_re109 = shared.publication_config();
-        assert!(cfg_re109.player1_fullkey_enabled && cfg_re109.handheld_enabled);
+        assert!(!cfg_re109.player1_fullkey_enabled && cfg_re109.handheld_enabled);
         assert!(apply_hid_npad_publication(
             &mut shm,
             applied_cfg,
@@ -6362,7 +6362,43 @@ mod tests {
             ResultCode::SUCCESS
         );
         let cfg_back_on = shared.publication_config();
-        assert!(cfg_back_on.player1_fullkey_enabled && cfg_back_on.handheld_enabled);
+        assert!(cfg_back_on.player1_fullkey_enabled && !cfg_back_on.handheld_enabled);
+    }
+
+    /// The Legend of Zelda: Link's Awakening saw L+R on two controllers at once and stayed at its
+    /// title.
+    #[test]
+    fn the_program_sees_one_controller_whatever_it_takes() {
+        let shared = HidSharedState::new();
+        let sample = HidInputSample {
+            buttons: npad_button::L | npad_button::R,
+            ..HidInputSample::default()
+        };
+        // Bits of `NpadStyleSet`, and the slot where the player's controller shows up.
+        for (styles, slot) in [
+            (0x1F, HID_NPAD_PLAYER1_ENTRY_IDX),
+            (0x03, HID_NPAD_PLAYER1_ENTRY_IDX),
+            (0x02, HID_NPAD_HANDHELD_ENTRY_IDX),
+        ] {
+            shared.inner.lock().unwrap().supported_npad_style_set = styles;
+            let cfg = shared.publication_config();
+            let mut shm = encode_hid_shared_memory_for_config(cfg);
+            assert!(apply_hid_npad_publication(
+                &mut shm,
+                cfg,
+                cfg,
+                Some(sample),
+                true
+            ));
+            for (other, ring_of) in [
+                (HID_NPAD_PLAYER1_ENTRY_IDX, 0),
+                (HID_NPAD_HANDHELD_ENTRY_IDX, 1),
+            ] {
+                let buttons = read_entry_header_and_lifos(&shm, other, ring_of).3;
+                let expected = if other == slot { sample.buttons } else { 0 };
+                assert_eq!(buttons, expected, "styles {styles:#x}, slot {other}");
+            }
+        }
     }
 
     #[test]
@@ -6398,17 +6434,29 @@ mod tests {
             assert!(!takes(&mut kernel, event), "controller {id:#x} twice");
         }
 
-        // One controller changes: the others stay quiet.
-        assert_eq!(call(&mut kernel, 107, 0x20).result, ResultCode::SUCCESS);
-        assert_eq!(
-            events.map(|event| takes(&mut kernel, event)),
-            ids.map(|id| id == 0x20)
-        );
+        // The other controllers stay quiet when one changes. The console's own takes the place of the
+        // first one that goes, and leaves again.
+        let changed = |kernel: &mut crate::svc::KernelState| {
+            let mut which = Vec::new();
+            for (&id, &event) in ids.iter().zip(&events) {
+                if takes(kernel, event) {
+                    which.push(id);
+                }
+            }
+            which
+        };
         assert_eq!(call(&mut kernel, 124, 0).result, ResultCode::SUCCESS);
-        assert_eq!(
-            events.map(|event| takes(&mut kernel, event)),
-            ids.map(|id| id == 0)
-        );
+        assert_eq!(changed(&mut kernel), [0]);
+        assert_eq!(call(&mut kernel, 107, 0).result, ResultCode::SUCCESS);
+        assert_eq!(changed(&mut kernel), [0, 0x20]);
+        assert_eq!(call(&mut kernel, 107, 0).result, ResultCode::SUCCESS);
+        assert_eq!(changed(&mut kernel), []);
+        for activate in [103, 109] {
+            assert_eq!(call(&mut kernel, activate, 0).result, ResultCode::SUCCESS);
+            assert_eq!(changed(&mut kernel), [0, 0x20]);
+            assert_eq!(call(&mut kernel, 107, 0).result, ResultCode::SUCCESS);
+            assert_eq!(changed(&mut kernel), [0, 0x20]);
+        }
         // What the program takes changes: any of them may have.
         assert_eq!(call(&mut kernel, 100, 0x07).result, ResultCode::SUCCESS);
         assert!(events.iter().all(|&event| takes(&mut kernel, event)));
@@ -6433,6 +6481,19 @@ mod tests {
         let (_g, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
         let mut mem = MockGuestMem::new();
 
+        let f100_hh = build_cmif_req(true, &[], &[], &[], &[], &[], 100, &2_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f100_hh
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
         let f106 = build_cmif_req(true, &[], &[], &[], &[], &[], 106, &0x20_u128.to_le_bytes());
         let ev_h =
             send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f106).copy_handles[0];
@@ -6501,28 +6562,22 @@ mod tests {
             ResultCode::SUCCESS
         );
         assert!(shared.publication_config().handheld_enabled);
+        assert_eq!(poll_ev(&mut kernel), ResultCode::SUCCESS);
 
-        // 2. 107(0) disconnects player1, bumps generation, signals event; repeated 107(0) is idempotent.
-        let f106 = build_cmif_req(true, &[], &[], &[], &[], &[], 106, &[0u8; 16]);
-        let ev_h =
-            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f106).copy_handles[0];
-        let poll_ev = |k: &mut crate::svc::KernelState| {
-            let handles = vec![ev_h];
-            let timeout_ns = 0;
-            let wait = SvcRequest::WaitSynchronization {
-                handles,
-                timeout_ns,
-            };
-            k.dispatch_svc(caller, wait, None).result
-        };
-        let clear_ev = |k: &mut crate::svc::KernelState| {
-            let reset = SvcRequest::ResetSignal { handle: ev_h };
-            assert_eq!(
-                k.dispatch_svc(caller, reset, None).result,
-                ResultCode::SUCCESS
-            );
-        };
-        clear_ev(&mut kernel);
+        // 2. 107(0) disconnects player1, bumps generation; repeated 107(0) is idempotent.
+        let f100_all = build_cmif_req(true, &[], &[], &[], &[], &[], 100, &7_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f100_all
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
         let gen2 = shared.generation();
         let f107_p1 = build_cmif_req(true, &[], &[], &[], &[], &[], 107, &0_u32.to_le_bytes());
         assert_eq!(
@@ -6540,10 +6595,8 @@ mod tests {
         let gen3 = shared.generation();
         assert_eq!(gen3, gen2 + 1);
         assert!(!shared.publication_config().player1_fullkey_enabled);
-        assert_eq!(poll_ev(&mut kernel), ResultCode::SUCCESS);
-        clear_ev(&mut kernel);
 
-        // Second 107(0) must NOT bump generation or re-signal event.
+        // Second 107(0) must NOT bump generation.
         assert_eq!(
             send_cmif(
                 &mut router,
@@ -6557,7 +6610,6 @@ mod tests {
             ResultCode::SUCCESS
         );
         assert_eq!(shared.generation(), gen3);
-        assert_eq!(poll_ev(&mut kernel), ResultCode::KERNEL_TIMED_OUT);
 
         // Cross-pair: 107(0) -> 109 reconnects player1.
         let mut raw_109 = Vec::new();
@@ -7828,7 +7880,11 @@ mod tests {
 
     #[test]
     fn apply_hid_npad_sample_dirty_ranges_matches_full_publication_byte_for_byte() {
-        let cfg = HidNpadPublicationConfig::default();
+        // Both at once, which no session does, for a range of either kind.
+        let cfg = HidNpadPublicationConfig {
+            handheld_enabled: true,
+            ..HidNpadPublicationConfig::default()
+        };
         let mut full_buf = encode_hid_shared_memory_for_config(cfg);
         let mut dirty_buf = full_buf.clone();
         let sample = HidInputSample {

@@ -485,12 +485,19 @@ impl BufRangeEntry {
 /// Per-batch tracker of `(vk::Buffer, start, end)` ranges read or written in a command buffer.
 #[derive(Default)]
 pub(super) struct BatchBufUsage {
+    /// 4-entry direct-mapped L0 cache of recently marked `(buf_raw, start, end)` ranges (with
+    /// `(buf_raw, 0, u64::MAX)` for `whole` buffers) so repeated per-draw VB/IB/SSBO bindings on
+    /// hot buffers skip `FxHashMap` hashing and `BufRangeEntry` span scans.
+    l0: [(u64, u64, u64); 4],
+    l0_next: u8,
     by_buf: FxHashMap<u64, BufRangeEntry>,
 }
 
 impl BatchBufUsage {
     #[inline]
     pub(super) fn clear(&mut self) {
+        self.l0 = [(0, 0, 0); 4];
+        self.l0_next = 0;
         if !self.by_buf.is_empty() {
             self.by_buf.clear();
         }
@@ -502,13 +509,41 @@ impl BatchBufUsage {
             return;
         }
         let raw = vk::Handle::as_raw(buf);
-        self.by_buf.entry(raw).or_default().mark_range(start, end);
+        for &(r, s, e) in &self.l0 {
+            if r == raw && start >= s && end <= e {
+                return;
+            }
+        }
+        let entry = self.by_buf.entry(raw).or_default();
+        entry.mark_range(start, end);
+        let cached = if entry.whole {
+            (raw, 0, u64::MAX)
+        } else {
+            (raw, start, end)
+        };
+        let slot = usize::from(self.l0_next) & 3;
+        self.l0[slot] = cached;
+        self.l0_next = self.l0_next.wrapping_add(1);
     }
 
     #[inline]
     pub(super) fn mark_whole(&mut self, buf: vk::Buffer) {
         let raw = vk::Handle::as_raw(buf);
+        for &(r, s, e) in &self.l0 {
+            if r == raw && s == 0 && e == u64::MAX {
+                return;
+            }
+        }
         self.by_buf.entry(raw).or_default().mark_whole();
+        for slot in &mut self.l0 {
+            if slot.0 == raw {
+                *slot = (raw, 0, u64::MAX);
+                return;
+            }
+        }
+        let idx = usize::from(self.l0_next) & 3;
+        self.l0[idx] = (raw, 0, u64::MAX);
+        self.l0_next = self.l0_next.wrapping_add(1);
     }
 
     #[inline]

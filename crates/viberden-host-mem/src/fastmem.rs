@@ -1145,6 +1145,57 @@ impl FastmemArena {
         Ok(())
     }
 
+    /// Applies OS page protection and software page-table updates to a committed,
+    /// host-page-aligned subrange `[sub_offset, sub_offset + sub_len)`.
+    fn apply_os_protect_committed(
+        &self,
+        state: &ArenaState,
+        sub_offset: u64,
+        sub_len: u64,
+        protect: VmProtect,
+    ) -> Result<(), OsVmError> {
+        // Downgrade stores `0` Release BEFORE tightening OS protection so concurrent page-table
+        // readers take the fallback path; upgrades publish `base_addr` AFTER relaxing OS protection.
+        if protect != VmProtect::ReadWrite
+            && let Some(pt) = state.page_table.as_ref()
+        {
+            pt.write_byte_range(sub_offset, sub_len, 0);
+        }
+        #[cfg(windows)]
+        if self.shares_physical_backing() {
+            let sub_end = sub_offset.saturating_add(sub_len);
+            // Windows `VirtualProtect` cannot cross separate `MapViewOfFile3` view boundaries.
+            for (view_va, view) in views_overlapping(&state.mapped_views, sub_offset, sub_end) {
+                let view_end = view_va.saturating_add(view.len);
+                let piece_start = sub_offset.max(view_va);
+                let piece_end = sub_end.min(view_end);
+                let piece_ptr = self.subrange_ptr(piece_start)?;
+                let piece_len = to_usize(piece_end.saturating_sub(piece_start))?;
+                // SAFETY: `[piece_ptr, piece_ptr + piece_len)` lies within a single live mapped view.
+                unsafe { protect_virtual_range(piece_ptr, piece_len, protect) }?;
+            }
+        } else {
+            let len_usize = to_usize(sub_len)?;
+            let ptr = self.subrange_ptr(sub_offset)?;
+            // SAFETY: `[ptr, ptr + len_usize)` is committed, host-page-aligned, and owned by `self`.
+            unsafe { protect_virtual_range(ptr, len_usize, protect) }?;
+        }
+        #[cfg(unix)]
+        {
+            let len_usize = to_usize(sub_len)?;
+            let ptr = self.subrange_ptr(sub_offset)?;
+            // SAFETY: `[ptr, ptr + len_usize)` is committed/mapped, host-page-aligned, and owned
+            // by `self`.
+            unsafe { protect_virtual_range(ptr, len_usize, protect) }?;
+        }
+        if protect == VmProtect::ReadWrite
+            && let Some(pt) = state.page_table.as_ref()
+        {
+            pt.write_byte_range(sub_offset, sub_len, self.base_addr);
+        }
+        Ok(())
+    }
+
     /// Updates OS page protection on a committed or mapped host-page-aligned subrange
     /// `[offset, offset + len)`.
     pub fn protect_range(
@@ -1155,60 +1206,75 @@ impl FastmemArena {
     ) -> Result<(), OsVmError> {
         #[cfg(test)]
         self.check_injected_vm_failure("protect_range")?;
-        let end = validate_aligned_range(offset, len, self.host_page_size.get(), self.arena_size)?;
+        let page_size = self.host_page_size.get();
+        let end = validate_aligned_range(offset, len, page_size, self.arena_size)?;
         let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
         let page_count = end_page.saturating_sub(start_page).saturating_add(1);
-        if state
-            .committed_pages
-            .pieces(start_page, page_count)
-            .iter()
-            .any(|piece| piece.2.is_none())
+        let range_end_page = start_page.saturating_add(page_count);
+
+        // Single-run fast path: checks `last_prot_run` then `committed_pages.get_run` to skip
+        // `pieces()` allocation, redundant `VirtualProtect` syscalls, and B-tree mutations when
+        // the range already holds `protect` (or update in O(1) alloc via `set_single`).
+        let uniform_run = if let Some((run_start, run_len, run_prot)) = state.last_prot_run
+            && start_page >= run_start
+            && range_end_page <= run_start.saturating_add(run_len)
         {
-            return Err(OsVmError::UncommittedRange { offset, len });
-        }
-        // Downgrade stores `0` Release BEFORE tightening OS protection so concurrent page-table
-        // readers take the fallback path; upgrades publish `base_addr` AFTER relaxing OS protection.
-        if protect != VmProtect::ReadWrite
-            && let Some(pt) = state.page_table.as_ref()
+            Some((run_start, run_len, run_prot))
+        } else if let Some((run_start, run_len, &run_prot)) =
+            state.committed_pages.get_run(start_page)
+            && range_end_page <= run_start.saturating_add(run_len)
         {
-            pt.write_byte_range(offset, len, 0);
-        }
-        #[cfg(windows)]
-        if self.shares_physical_backing() {
-            // Windows `VirtualProtect` cannot cross separate `MapViewOfFile3` view boundaries.
-            for (view_va, view) in views_overlapping(&state.mapped_views, offset, end) {
-                let view_end = view_va.saturating_add(view.len);
-                let sub_start = offset.max(view_va);
-                let sub_end = end.min(view_end);
-                let sub_ptr = self.subrange_ptr(sub_start)?;
-                let sub_len = to_usize(sub_end.saturating_sub(sub_start))?;
-                // SAFETY: `[sub_ptr, sub_ptr + sub_len)` lies within a single live mapped view.
-                unsafe { protect_virtual_range(sub_ptr, sub_len, protect) }?;
-            }
+            Some((run_start, run_len, run_prot))
         } else {
-            let len_usize = to_usize(len)?;
-            let ptr = self.subrange_ptr(offset)?;
-            // SAFETY: `[ptr, ptr + len_usize)` is committed, host-page-aligned, and owned by `self`.
-            unsafe { protect_virtual_range(ptr, len_usize, protect) }?;
+            None
+        };
+        if let Some((run_start, run_len, run_prot)) = uniform_run {
+            if run_prot == protect {
+                state.last_prot_run = Some((run_start, run_len, run_prot));
+                return Ok(());
+            }
+            self.apply_os_protect_committed(&state, offset, len, protect)?;
+            if page_count == 1 {
+                let _ = state.committed_pages.set_single(start_page, Some(protect));
+            } else {
+                let _ = state
+                    .committed_pages
+                    .assign(start_page, page_count, Some(protect));
+            }
+            state.last_prot_run = Some((start_page, page_count, protect));
+            return Ok(());
         }
-        #[cfg(unix)]
-        {
-            let len_usize = to_usize(len)?;
-            let ptr = self.subrange_ptr(offset)?;
-            // SAFETY: `[ptr, ptr + len_usize)` is committed/mapped, host-page-aligned, and owned
-            // by `self`.
-            unsafe { protect_virtual_range(ptr, len_usize, protect) }?;
+
+        // Multi-run path: verify committedness and bound a single OS protect call to the minimal
+        // `[first_diff_page, last_diff_end)` subrange that actually changes protection.
+        let pieces = state.committed_pages.pieces(start_page, page_count);
+        let mut diff_start = u64::MAX;
+        let mut diff_end = 0_u64;
+        for &(p_start, p_len, p_prot) in &pieces {
+            let Some(cur_prot) = p_prot else {
+                return Err(OsVmError::UncommittedRange { offset, len });
+            };
+            if cur_prot != protect {
+                diff_start = diff_start.min(p_start);
+                diff_end = diff_end.max(p_start.saturating_add(p_len));
+            }
         }
-        let _ = state
-            .committed_pages
-            .assign(start_page, page_count, Some(protect));
-        state.last_prot_run = None;
-        if protect == VmProtect::ReadWrite
-            && let Some(pt) = state.page_table.as_ref()
-        {
-            pt.write_byte_range(offset, len, self.base_addr);
+        if diff_start >= diff_end {
+            return Ok(());
         }
+        let sub_offset = diff_start.saturating_mul(page_size);
+        let sub_len = diff_end.saturating_sub(diff_start).saturating_mul(page_size);
+        self.apply_os_protect_committed(&state, sub_offset, sub_len, protect)?;
+        let diff_pages = diff_end.saturating_sub(diff_start);
+        if diff_pages == 1 {
+            let _ = state.committed_pages.set_single(diff_start, Some(protect));
+        } else {
+            let _ = state
+                .committed_pages
+                .assign(diff_start, diff_pages, Some(protect));
+        }
+        state.last_prot_run = Some((start_page, page_count, protect));
         Ok(())
     }
 

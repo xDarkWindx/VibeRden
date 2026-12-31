@@ -25773,36 +25773,51 @@ fn run_nup_target(
             nup_path.display()
         )
     })?;
-    let mut exefs = archive
-        .extract_exefs(&mut file, selection.exefs)
-        .map_err(|err| format!("failed to read `.nup` ExeFS: {err}"))?;
     let title_id = archive
         .packages
         .get(selection.program)
         .map_or(0, |p| p.title_id);
-    let romfs_files = archive
-        .romfs_files(&selection)
-        .map_err(|err| format!("failed to walk `.nup` RomFS: {err}"))?;
-    let mut romfs_layers: Vec<Arc<dyn VirtualStorage>> = Vec::new();
-    if !romfs_files.is_empty() {
-        let spill_dir = std::env::temp_dir().join("viberden-nup");
-        romfs_layers.push(Arc::new(crate::nup_romfs::NupRomFsStorage::open(
-            nup_path,
-            &archive,
-            &romfs_files,
-            spill_dir,
-        )?));
-    }
-    let mod_report = match args.log.mod_dir.as_deref() {
-        Some(dir) => Some(crate::mods::apply_title_mods_with(
-            dir,
-            title_id,
-            &args.log.disabled_mods,
-            &mut exefs,
-            &mut romfs_layers,
-        )?),
-        None => None,
+    let mut program_with_mods = || {
+        let mut exefs = archive
+            .extract_exefs(&mut file, selection.exefs)
+            .map_err(|err| format!("failed to read `.nup` ExeFS: {err}"))?;
+        let mut romfs_layers: Vec<Arc<dyn VirtualStorage>> = Vec::new();
+        let mod_report = match args.log.mod_dir.as_deref() {
+            Some(dir) => Some(crate::mods::apply_title_mods_with(
+                dir,
+                title_id,
+                &args.log.disabled_mods,
+                &mut exefs,
+                &mut romfs_layers,
+            )?),
+            None => None,
+        };
+        Ok::<_, String>((exefs, romfs_layers, mod_report))
     };
+    let base_romfs = || {
+        let files = archive
+            .romfs_files(&selection)
+            .map_err(|err| format!("failed to walk `.nup` RomFS: {err}"))?;
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let spill_dir = std::env::temp_dir().join("viberden-nup");
+        crate::nup_romfs::NupRomFsStorage::open(nup_path, &archive, &files, spill_dir).map(Some)
+    };
+    // Each takes some tenths of a second in a big game.
+    let (base_romfs, program) = std::thread::scope(|scope| {
+        let base_romfs = scope.spawn(base_romfs);
+        let program = program_with_mods();
+        (base_romfs.join(), program)
+    });
+    let base_romfs =
+        base_romfs.map_err(|_| String::from("the thread that opens the `.nup` RomFS panicked"))??;
+    let (exefs, mod_layers, mod_report) = program?;
+    let mut romfs_layers: Vec<Arc<dyn VirtualStorage>> = Vec::new();
+    if let Some(base) = base_romfs {
+        romfs_layers.push(Arc::new(base));
+    }
+    romfs_layers.extend(mod_layers);
     let romfs_storage = finalize_romfs_layers(romfs_layers)?;
     let (resolved, dram_bytes) = apply_program(args, resolved, &exefs.npdm_bytes, dram_override)?;
     let update_title_id = (selection.exefs != selection.program

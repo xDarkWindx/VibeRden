@@ -724,10 +724,33 @@ Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
 
 ---
 
-## 10. Android pela linha de comando (`--cpu nce`)
+## 10. Android
 
 Desenho e o que falta: [`architecture.md`](architecture.md) §15. Precisa do NDK (r28 ou mais novo), do `adb` e de um driver
-Turnip (`vulkan.*.so`). Na compilação, o `clang` do NDK é o *linker*:
+Turnip (`vulkan.*.so`).
+
+### 10.1 O app
+
+[`android/build.py`](../android/build.py) compila a CLI e monta `target/android/viberden.apk`. Precisa de `JAVA_HOME` (JDK 17 ou
+mais novo), `ANDROID_HOME` (com `platforms;android-35` e `build-tools`) e `ANDROID_NDK_HOME`:
+
+```powershell
+python android/build.py --driver <vulkan.so> --install
+```
+
+- `--keep-emulator` reaproveita a CLI da última vez, quando só o app mudou.
+- No telefone, o app pede a pasta de jogos e o `prod.keys`. Os jogos também podem ir por `adb push` para
+  `/sdcard/Android/data/viberden.android/files/games`. O log da última partida fica em `files/log.txt`.
+- Teste sem ninguém no telefone, mesmo com a tela bloqueada (mas acesa): abre o jogo, toca em A, pausa, continua, fecha e deixa
+  fotos em `files/check`. Sem `-e game`, só desenha a lista.
+
+```powershell
+adb shell am instrument -w -e game /sdcard/Android/data/viberden.android/files/games/<jogo> -e seconds 45 -e tap_from 25 viberden.android/.SessionCheck
+```
+
+### 10.2 Pela linha de comando (`--cpu nce`)
+
+Na compilação, o `clang` do NDK é o *linker*:
 
 ```powershell
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "<ndk>\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android31-clang.cmd"

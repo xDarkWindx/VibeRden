@@ -2868,7 +2868,7 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
 
 ## 15. Porte para Android
 
-**O que existe** (jogos de 64 bits do Switch 1 pela linha de comando; como rodar: [`tools.md`](tools.md) §10):
+**O que existe** (jogos de 64 bits do Switch 1, num app e pela linha de comando; como montar e rodar: [`tools.md`](tools.md) §10):
 
 - **CPU:** `--cpu nce` (`viberden-cpu-nce`) roda o código do guest nos núcleos do telefone. O endereço do guest é o do host,
   então o processo do guest fica entre `NATIVE_GUEST_START` e `NATIVE_GUEST_END` (64 a 256 GiB), e o HOS só entrega endereços
@@ -2881,7 +2881,12 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
   via valores pela metade.
 - **GPU:** o driver vem de um arquivo (`VIBERDEN_VULKAN_DRIVER`), aberto pelo símbolo `HMI`, sem o carregador do Android. Ele
   não tem superfície nem *swapchain* (`HeadlessSurfaceKind::None`), então a imagem só sai por `--frame-tcp`.
-- **Falta:** app e tela do telefone, som, controle, jogos de 32 bits (recusados com `nce`) e desempenho.
+- **App** (`android/`, Java sem Gradle): roda a CLI como processo próprio, porque a arena do guest e os sinais do NCE não
+  cabem no processo do runtime Java. Recebe os quadros e manda os botões pelo `--frame-tcp`; fecha pelo `--control-pipe`. Em
+  segundo plano congela o processo com `SIGSTOP`, já que a CLI não tem `pause`. Títulos e ícones vêm do `library-scan`.
+- **Som:** `AAudio` (`viberden-audio-host/src/aaudio.rs`), uma thread que mistura e escreve no ritmo do aparelho.
+- **Falta:** jogos de 32 bits (recusados com `nce`), atualizações, DLC e configurações no app, *swapchain* direto (hoje cada
+  quadro é copiado pela CPU) e desempenho.
 
 O porte **não é meta das Fases 0–2** (`PRINCIPLES.md`: um backend, uma plataforma até rodar). O resto desta
 seção reserva costuras que hoje custam um tipo ou um parâmetro e depois custariam uma

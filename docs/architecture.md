@@ -2877,10 +2877,14 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
   só param em página fechada: o host a abre e o guest repete o par.
 - **Entrada e saída do guest** são por sinal: entra por `rt_sigreturn`, sai por parada, falta de página ou `SIGUSR2`. O
   tratador só guarda os registradores e volta ao host; o interpretador executa a instrução que parou.
+- **Interpretador:** executa cada acesso que para numa página fechada, então precisa conhecer todos os loads e stores do
+  Cortex-A57; `viberden-cpu-nce/tests/native.rs` compara os dois no aparelho.
 - **Memória do host para o guest** (`copy_aarch64.rs`) copia por registradores inteiros e em ordem: byte a byte, outro núcleo
   via valores pela metade.
 - **GPU:** o driver vem de um arquivo (`VIBERDEN_VULKAN_DRIVER`), aberto pelo símbolo `HMI`, sem o carregador do Android. Ele
   não tem superfície nem *swapchain* (`HeadlessSurfaceKind::None`), então a imagem só sai por `--frame-tcp`.
+  O Adreno 6xx não tem subgrupos no fragmento: ali o pixel lê o quad pelas derivadas do host e, no resto, é a única faixa
+  ativa do grupo, estado normal no console (`lower_quad.rs`).
 - **App** (`android/`, Java sem Gradle): roda a CLI como processo próprio, porque a arena do guest e os sinais do NCE não
   cabem no processo do runtime Java. Recebe os quadros e manda os botões pelo `--frame-tcp`; fecha pelo `--control-pipe`. Em
   segundo plano congela o processo com `SIGSTOP`, já que a CLI não tem `pause`. Títulos e ícones vêm do `library-scan`.

@@ -857,7 +857,7 @@ impl<E: CpuEnv> CpuCore<E> for DynarmicA64<E> {
         }
     }
 
-    fn run_blocks(&self, out: &mut Vec<u64>) {
+    fn watched_blocks(&self, out: &mut Vec<u64>) {
         if let Some((_, functions)) = &self.cold {
             self.list_blocks(functions.run_blocks, out);
         }

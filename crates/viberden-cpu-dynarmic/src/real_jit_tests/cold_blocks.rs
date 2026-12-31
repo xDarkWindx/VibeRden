@@ -177,7 +177,7 @@ fn a_watch_names_the_blocks_that_run_from_then_on() {
     let code = [bump, to_odd, bump, call, bump, call];
     let ran = |m: &Machine| {
         let mut blocks = Vec::new();
-        m.cores[0].run_blocks(&mut blocks);
+        m.cores[0].watched_blocks(&mut blocks);
         blocks
     };
     let mut m = Machine::cold().with(CODE, &code);

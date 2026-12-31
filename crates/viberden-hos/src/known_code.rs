@@ -188,7 +188,7 @@ impl<'a> AheadOfGame<'a> {
 
     fn hand_in<E: CpuEnv, C: CpuCore<E>>(&mut self, core: &mut C) {
         let mut blocks = Vec::new();
-        core.run_blocks(&mut blocks);
+        core.watched_blocks(&mut blocks);
         core.watch_runs(false);
         self.is_watching = false;
         let mut runs = self.known.lock_runs();

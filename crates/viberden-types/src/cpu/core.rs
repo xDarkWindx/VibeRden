@@ -273,7 +273,7 @@ pub trait CpuCore<E: CpuEnv>: Sized {
     fn watch_runs(&mut self, _on: bool) {}
 
     /// Appends the blocks that ran since the watch began, in the order of their first run.
-    fn run_blocks(&self, _out: &mut Vec<u64>) {}
+    fn watched_blocks(&self, _out: &mut Vec<u64>) {}
 
     /// Appends compiled host JIT block descriptors for offline profiler attribution. No-op for
     /// interpreters and backends without a block map export.

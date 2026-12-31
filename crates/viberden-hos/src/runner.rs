@@ -2186,7 +2186,7 @@ mod tests {
             self.is_watched = on;
         }
 
-        fn run_blocks(&self, out: &mut Vec<u64>) {
+        fn watched_blocks(&self, out: &mut Vec<u64>) {
             out.extend(self.is_watched.then_some(7));
         }
 

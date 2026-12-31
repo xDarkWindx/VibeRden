@@ -2866,10 +2866,25 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
 
 ---
 
-## 15. Porte Futuro para Android (pontos de ligação reservados, nada implementado)
+## 15. Porte para Android
 
-O porte **não é meta das Fases 0–2** (`PRINCIPLES.md`: um backend, uma plataforma até rodar). Esta
-seção só reserva costuras que hoje custam um tipo ou um parâmetro e depois custariam uma
+**O que existe** (jogos de 64 bits do Switch 1 pela linha de comando; como rodar: [`tools.md`](tools.md) §10):
+
+- **CPU:** `--cpu nce` (`viberden-cpu-nce`) roda o código do guest nos núcleos do telefone. O endereço do guest é o do host,
+  então o processo do guest fica entre `NATIVE_GUEST_START` e `NATIVE_GUEST_END` (64 a 256 GiB), e o HOS só entrega endereços
+  dali (`HOS_ASLR_START_39`, `HOS_VA_LIMIT_39`). O código que roda é uma cópia com `SVC`, `IC IVAU` e os registradores de
+  sistema do host trocados por paradas (`patch.rs`); o `GuestMemory` guarda os bytes originais. Exclusivos rodam como estão e
+  só param em página fechada: o host a abre e o guest repete o par.
+- **Entrada e saída do guest** são por sinal: entra por `rt_sigreturn`, sai por parada, falta de página ou `SIGUSR2`. O
+  tratador só guarda os registradores e volta ao host; o interpretador executa a instrução que parou.
+- **Memória do host para o guest** (`copy_aarch64.rs`) copia por registradores inteiros e em ordem: byte a byte, outro núcleo
+  via valores pela metade.
+- **GPU:** o driver vem de um arquivo (`VIBERDEN_VULKAN_DRIVER`), aberto pelo símbolo `HMI`, sem o carregador do Android. Ele
+  não tem superfície nem *swapchain* (`HeadlessSurfaceKind::None`), então a imagem só sai por `--frame-tcp`.
+- **Falta:** app e tela do telefone, som, controle, jogos de 32 bits (recusados com `nce`) e desempenho.
+
+O porte **não é meta das Fases 0–2** (`PRINCIPLES.md`: um backend, uma plataforma até rodar). O resto desta
+seção reserva costuras que hoje custam um tipo ou um parâmetro e depois custariam uma
 reescrita. Android continua em Vulkan: é uma segunda **plataforma**, não um segundo backend, então
 "sem RHI" segue valendo. Referência para a hora do porte: o `Vibeden` tem frontend Android
 (`src/android`, JNI) e execução nativa do guest (`src/core/arm/nce`).

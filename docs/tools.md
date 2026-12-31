@@ -290,7 +290,7 @@ buffer, descritor ou shader.
 
 A lista canônica e sempre atualizada de subcomandos e flags é impressa por `viberden-cli --help`
 (fonte única em `crates/viberden-cli/src/args.rs`). Principais flags de `viberden-cli run`:
-`--keys <prod.keys>`, `--update <arquivo>`, `--mod-dir <dir>`, `--cpu interp|dynarmic|verify-base`,
+`--keys <prod.keys>`, `--update <arquivo>`, `--mod-dir <dir>`, `--cpu interp|dynarmic|verify-base|nce`,
 `--sd-dir <dir>`, `--save-dir <dir>`, `--cache-dir <dir>`, `--shared-font-dir <dir>`, `--argv <str>`, `--max-steps <N>`
 (opcional; sem limite quando omitido), `--platform switch1|switch2`, `--no-config`, `--gpu <substring>`, `--resolution-scale 0.5x..4x`,
 `--present-filter ...`, `--present-aa ...`, `--fsr-sharpness 0..100`, `--vsync ...`, `--aspect-ratio ...`,
@@ -721,3 +721,28 @@ Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
   `git am --keep-cr`, confira `git diff --check`, remova qualquer `Co-Authored-By:` com ID de modelo
   (`AGENTS.md` §3), adicione trailers `Surface:`/`Design:` contíguos sem BOM, feche mutantes
   `--in-diff` e passe revisão + gate único antes de subir na `dev`.
+
+---
+
+## 10. Android pela linha de comando (`--cpu nce`)
+
+Desenho e o que falta: [`architecture.md`](architecture.md) §15. Precisa do NDK (r28 ou mais novo), do `adb` e de um driver
+Turnip (`vulkan.*.so`). Na compilação, o `clang` do NDK é o *linker*:
+
+```powershell
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "<ndk>\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android31-clang.cmd"
+```
+
+```powershell
+cargo build --release --target aarch64-linux-android -p viberden-cli --no-default-features
+```
+
+- Envie com `adb push` o `viberden-cli`, o driver, as chaves e o jogo para uma pasta em `/data/local/tmp`. O armazenamento
+  comum não deixa executar.
+- No telefone, aponte `HOME`, `TMPDIR` e `VIBERDEN_USER_DIR` para essa pasta e `VIBERDEN_VULKAN_DRIVER` para o driver.
+- Rode com `--cpu nce --policy cpu_threading=multicore --perf-preset fast`. `nce` recusa `--max-steps` e jogos de 32 bits.
+- Imagem no PC: `adb reverse tcp:7801 tcp:7801` e `--frame-tcp 127.0.0.1:7801`, com um receptor `VRFR` ouvindo no PC (formato
+  no topo de `crates/viberden-cli/src/frame_stream.rs`). O mesmo canal aceita os botões (`VRIN`).
+- `[Stop] nce:` no log conta entradas no guest, paradas e exclusivos.
+- Os testes do `viberden-cpu-nce` só rodam em AArch64: `cargo test --target aarch64-linux-android -p viberden-cpu-nce`, com um
+  `CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER` que envie o binário e o execute no telefone.

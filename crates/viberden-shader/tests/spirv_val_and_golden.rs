@@ -5949,3 +5949,33 @@ fn maxwell_xfb_split_generic_outputs_validate_with_spirv_val() {
         emit_spirv_with_config(&prog, &caps, &cfg_unaligned).expect("xfb unaligned emit");
     assert_spirv_val_ok("maxwell_xfb_unaligned_generic_yz", &spv_unaligned);
 }
+
+#[test]
+fn spirv_val_accepts_quad_reads_by_derivative() {
+    let config = TranslateConfig {
+        device_caps: DeviceCaps {
+            supports_fragment_subgroups: false,
+            ..DeviceCaps::default()
+        },
+        ..TranslateConfig::default()
+    };
+    // SHFL R4, R0 with constants inside the quad, by index and as a butterfly.
+    let shuffle = |mode: u64, index: u64| {
+        (0xEF10u64 << 48)
+            | (7 << 48)
+            | (0x1C03 << 34)
+            | (mode << 30)
+            | (3 << 28)
+            | (index << 20)
+            | PRED_PT
+            | 4
+    };
+    // FSWZADD R1, R4, R0 with the operations of `ddx`.
+    let difference = (0x50F8u64 << 48) | (0x99 << 28) | PRED_PT | (4 << 8) | 1;
+    for (mode, index) in (0..4).map(|i| (0, i)).chain((0..4).map(|i| (3, i))) {
+        let hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+        let stream = build_stream(hdr, &[shuffle(mode, index), difference, enc_exit()]);
+        let out = translate_maxwell_to_spirv(&stream, &config).unwrap();
+        assert_spirv_val_ok(&format!("quad_{mode}_{index}"), &out.spirv);
+    }
+}

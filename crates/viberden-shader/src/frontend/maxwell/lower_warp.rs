@@ -58,9 +58,12 @@ impl LowerCtx<'_> {
     }
 
     pub(super) fn lower_shfl(&mut self, raw: u64, guard: Option<ValueId>) {
+        let mode = decode_shuffle_mode(raw);
+        if self.lower_quad_shfl(raw, mode, guard) {
+            return;
+        }
         let dest_reg = reg_field(raw, 0);
         let src_val = self.read_u32(reg_field(raw, 8));
-        let mode = decode_shuffle_mode(raw);
         let dest_pred = u8::try_from((raw >> 48) & 7).unwrap_or(7);
 
         let index_is_imm = ((raw >> 28) & 1) != 0;

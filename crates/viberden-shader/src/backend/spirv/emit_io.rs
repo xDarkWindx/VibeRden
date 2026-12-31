@@ -727,6 +727,31 @@ fn emit_vertex_instance_sysval(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, 
     Ok(id)
 }
 
+fn emit_quad_lane(b: &mut SpirvBuilder) -> Result<u32, ShaderError> {
+    if b.stage != ShaderStage::Fragment {
+        return Err(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "QuadLane only valid in fragment stage",
+        });
+    }
+    let var_id = b.declare_io_var(VarKey::InputPosition)?;
+    let coord = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, coord, var_id]);
+    let one = b.const_u32(1);
+    let [column, row] = [0, 1].map(|axis| {
+        let [value, whole] = [b.alloc_id(), b.alloc_id()];
+        push_op(
+            &mut b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[b.ty_f32, value, coord, axis],
+        );
+        push_op(&mut b.body, OP_CONVERT_F_TO_U, &[b.ty_u32, whole, value]);
+        b.emit_u32_op(OP_BITWISE_AND, whole, one)
+    });
+    let row_bit = b.emit_u32_op(OP_SHIFT_LEFT_LOGICAL, row, one);
+    Ok(b.emit_u32_op(OP_BITWISE_OR, column, row_bit))
+}
+
 pub(super) fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, ShaderError> {
     let res_id = match sv {
         SysVal::VertexIndex | SysVal::InstanceIndex => emit_vertex_instance_sysval(b, sv)?,
@@ -748,6 +773,7 @@ pub(super) fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, 
             push_op(&mut b.body, OP_LOAD, &[b.ty_u32, id, var_id]);
             id
         }
+        SysVal::QuadLane => emit_quad_lane(b)?,
         SysVal::SubgroupEqMask
         | SysVal::SubgroupLtMask
         | SysVal::SubgroupLeMask

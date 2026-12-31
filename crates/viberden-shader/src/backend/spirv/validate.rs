@@ -98,6 +98,8 @@ const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
 const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
 const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+const OP_DPDX_FINE: u16 = 210;
+const OP_DPDY_FINE: u16 = 211;
 const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
 const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
 const OP_GROUP_NON_UNIFORM_SHUFFLE_UP: u16 = 347;
@@ -182,6 +184,8 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_ATOMIC_OR
         | OP_ATOMIC_XOR
         | OP_ARRAY_LENGTH
+        | OP_DPDX_FINE
+        | OP_DPDY_FINE
         | OP_GROUP_NON_UNIFORM_ALL
         | OP_GROUP_NON_UNIFORM_ANY
         | OP_GROUP_NON_UNIFORM_ALL_EQUAL
@@ -408,6 +412,8 @@ pub fn validate_spirv_structure(words: &[u32]) -> Result<(), ShaderError> {
                         | OP_BITFIELD_U_EXTRACT
                         | OP_BIT_REVERSE
                         | OP_BIT_COUNT
+                        | OP_DPDX_FINE
+                        | OP_DPDY_FINE
                         | OP_GROUP_NON_UNIFORM_ALL
                         | OP_GROUP_NON_UNIFORM_ANY
                         | OP_GROUP_NON_UNIFORM_ALL_EQUAL

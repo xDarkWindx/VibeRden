@@ -389,6 +389,9 @@ pub struct DeviceCaps {
     /// `VK_EXT_transform_feedback::transformFeedback`: gates `OpCapability TransformFeedback`
     /// and `OpExecutionMode %main Xfb` output capture decorations.
     pub supports_transform_feedback: bool,
+    /// `VkPhysicalDeviceSubgroupProperties` has shuffles for the fragment stage. Without them, reads
+    /// inside a quad go through derivatives.
+    pub supports_fragment_subgroups: bool,
     /// Host `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (power of two in `16..=256` B).
     /// Enters [`ShaderCacheKey`] because Model `(a)` SSBO accesses compute
     /// `sub_offset = low_u32(cbuf_addr) & (align - 1)` directly in the shader (`#239 [B1]`).
@@ -421,6 +424,7 @@ impl Default for DeviceCaps {
             supports_bindless_texture_heap: false,
             supports_fp32_denorm_flush: false,
             supports_transform_feedback: false,
+            supports_fragment_subgroups: true,
             min_storage_buffer_offset_align: 16,
             subgroup_size: 32,
         }
@@ -510,6 +514,9 @@ impl DeviceCaps {
         }
         if self.supports_transform_feedback {
             bits = bits.wrapping_add(1 << 30);
+        }
+        if !self.supports_fragment_subgroups {
+            bits = bits.wrapping_add(1 << 31);
         }
         bits
     }
@@ -1846,6 +1853,7 @@ mod tests {
             supports_bindless_texture_heap: false,
             supports_fp32_denorm_flush: false,
             supports_transform_feedback: false,
+            supports_fragment_subgroups: true,
             min_storage_buffer_offset_align: 64,
             subgroup_size: 64,
         };
@@ -2594,6 +2602,17 @@ mod tests {
         assert_eq!(
             mvp_cfg.device_caps.caps_bits() ^ base_cfg.device_caps.caps_bits(),
             1 << 15
+        );
+
+        let mut quad_cfg = base_cfg.clone();
+        quad_cfg.device_caps.supports_fragment_subgroups = false;
+        assert_eq!(
+            quad_cfg.device_caps.caps_bits() ^ base_cfg.device_caps.caps_bits(),
+            1 << 31
+        );
+        assert_ne!(
+            base_key,
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &quad_cfg)
         );
     }
 

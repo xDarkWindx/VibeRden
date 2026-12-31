@@ -12,10 +12,10 @@ use crate::backend::spirv::ops::{
     OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
     OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
     OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DECORATE,
-    OP_EXT_INST, OP_F_CONVERT, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FUNCTION,
-    OP_FUNCTION_CALL, OP_FUNCTION_END, OP_FUNCTION_PARAMETER, OP_GROUP_NON_UNIFORM_ALL,
-    OP_GROUP_NON_UNIFORM_ALL_EQUAL, OP_GROUP_NON_UNIFORM_ANY, OP_GROUP_NON_UNIFORM_BALLOT,
-    OP_GROUP_NON_UNIFORM_SHUFFLE, OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN,
+    OP_DPDX_FINE, OP_DPDY_FINE, OP_EXT_INST, OP_F_CONVERT, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE,
+    OP_FUNCTION, OP_FUNCTION_CALL, OP_FUNCTION_END, OP_FUNCTION_PARAMETER,
+    OP_GROUP_NON_UNIFORM_ALL, OP_GROUP_NON_UNIFORM_ALL_EQUAL, OP_GROUP_NON_UNIFORM_ANY,
+    OP_GROUP_NON_UNIFORM_BALLOT, OP_GROUP_NON_UNIFORM_SHUFFLE, OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN,
     OP_GROUP_NON_UNIFORM_SHUFFLE_UP, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR, OP_IADD, OP_IEQUAL, OP_IMUL,
     OP_INOT_EQUAL, OP_ISUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT,
     OP_LOGICAL_NOT_EQUAL, OP_LOGICAL_OR, OP_LOOP_MERGE, OP_NOT, OP_PHI, OP_RETURN_VALUE, OP_SELECT,
@@ -25,7 +25,7 @@ use crate::backend::spirv::ops::{
     OP_ULESS_THAN_EQUAL, OP_UMUL_EXTENDED, SCOPE_SUBGROUP, cmp_f32_opcode, push_op,
 };
 use crate::backend::spirv::types::SpvCapabilities;
-use crate::contract::ShaderError;
+use crate::contract::{ShaderError, ShaderStage};
 use crate::ir::{CmpOp, Inst, ShuffleMode, ValueId, VoteOp};
 
 pub(super) fn lookup_val(v: ValueId, map: &BTreeMap<ValueId, u32>) -> Result<u32, ShaderError> {
@@ -159,6 +159,21 @@ pub(super) fn emit_alu_inst(
         }
         Inst::FNeg(a) => emit_unary(b, OP_FNEGATE, b.ty_f32, a, val_map)?,
         Inst::FAbs(a) => emit_glsl_unary(b, GLSL_FABS, b.ty_f32, a, val_map)?,
+        Inst::FDdxFine(a) | Inst::FDdyFine(a) => {
+            if b.stage != ShaderStage::Fragment {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "derivatives only valid in fragment stage",
+                });
+            }
+            b.capabilities.enable(SpvCapabilities::DERIVATIVE_CONTROL);
+            let op = if matches!(inst, Inst::FDdxFine(_)) {
+                OP_DPDX_FINE
+            } else {
+                OP_DPDY_FINE
+            };
+            emit_unary(b, op, b.ty_f32, a, val_map)?
+        }
         Inst::FSqrt(a) => emit_glsl_unary(b, GLSL_SQRT, b.ty_f32, a, val_map)?,
         Inst::FInvSqrt(a) => emit_glsl_unary(b, GLSL_INVERSE_SQRT, b.ty_f32, a, val_map)?,
         Inst::FSin(a) => emit_glsl_unary(b, GLSL_SIN, b.ty_f32, a, val_map)?,

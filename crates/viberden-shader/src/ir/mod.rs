@@ -93,6 +93,9 @@ pub enum SysVal {
     InstanceIndex,
     /// Subgroup lane index (`S2R SR_LANEID` -> SPIR-V `BuiltIn SubgroupLocalInvocationId`).
     SubgroupLocalInvocationId,
+    /// Which of the 2x2 pixels of its quad this one is, column in bit 0 and row in bit 1
+    /// (`BuiltIn FragCoord`), for hosts without subgroup operations in fragment shaders.
+    QuadLane,
     /// Subgroup lane equal mask (`S2R SR_EQMASK` -> SPIR-V `BuiltIn SubgroupEqMask`).
     SubgroupEqMask,
     /// Subgroup lane less-than mask (`S2R SR_LTMASK` -> SPIR-V `BuiltIn SubgroupLtMask`).
@@ -635,6 +638,10 @@ pub enum Inst {
     FNeg(ValueId),
     FAbs(ValueId),
     FSqrt(ValueId),
+    /// Right pixel of the row in this quad minus the left one (`OpDPdxFine`, fragment only).
+    FDdxFine(ValueId),
+    /// Bottom pixel of the column in this quad minus the top one (`OpDPdyFine`, fragment only).
+    FDdyFine(ValueId),
     FInvSqrt(ValueId),
     FSin(ValueId),
     FCos(ValueId),

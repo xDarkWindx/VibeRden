@@ -1400,6 +1400,15 @@ fn w24_delta1_b1_subgroup_caps_propagation_and_validation() {
     lim.subgroup_size = 64;
     assert_eq!(lim.to_shader_device_caps().subgroup_size, 64);
 
+    // An Adreno 6xx has subgroup operations in compute only.
+    assert!(lim.to_shader_device_caps().supports_fragment_subgroups);
+    let with_fragment = lim.subgroup_supported_stages;
+    lim.subgroup_supported_stages = vk::ShaderStageFlags::COMPUTE;
+    assert!(!lim.to_shader_device_caps().supports_fragment_subgroups);
+    lim.subgroup_supported_stages = with_fragment;
+    lim.subgroup_supported_operations = vk::SubgroupFeatureFlags::VOTE;
+    assert!(!lim.to_shader_device_caps().supports_fragment_subgroups);
+
     let all_ops = vk::SubgroupFeatureFlags::BASIC
         | vk::SubgroupFeatureFlags::VOTE
         | vk::SubgroupFeatureFlags::ARITHMETIC

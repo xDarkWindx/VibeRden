@@ -388,6 +388,12 @@ impl Maxwell3dDeviceLimits {
             supports_bindless_texture_heap: self.bindless_texture_heap,
             supports_fp32_denorm_flush: self.shader_fp32_denorm_flush,
             supports_transform_feedback: self.transform_feedback,
+            supports_fragment_subgroups: self.subgroup_supported_stages.as_raw()
+                & vk::ShaderStageFlags::FRAGMENT.as_raw()
+                != 0
+                && self.subgroup_supported_operations.as_raw()
+                    & vk::SubgroupFeatureFlags::SHUFFLE.as_raw()
+                    != 0,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: self.subgroup_size,
         }

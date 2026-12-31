@@ -251,6 +251,7 @@ saved_enum!(SysVal {
     12 => SampleId,
     13 => HelperInvocation,
     14 => PatchVertices,
+    15 => QuadLane,
 });
 saved_enum!(TexTarget {
     0 => Color1D,

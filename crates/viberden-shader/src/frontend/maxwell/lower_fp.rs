@@ -462,7 +462,11 @@ impl LowerCtx<'_> {
         let swizzle_imm = u32::try_from((raw >> 28) & 0xFF).unwrap_or(0);
         let lane = self.emit(
             Some(IrType::U32),
-            Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
+            Inst::LoadSysVal(if self.reads_quads_by_derivative() {
+                SysVal::QuadLane
+            } else {
+                SysVal::SubgroupLocalInvocationId
+            }),
         );
         let c0 = self.const_u32(0);
         let c1 = self.const_u32(1);

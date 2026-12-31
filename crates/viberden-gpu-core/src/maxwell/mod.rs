@@ -390,6 +390,7 @@ pub struct PullerCounters {
 
 /// Value-boundary operation kind emitted by [`Puller`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(viberden_state::SaveState)]
 pub enum MaxwellOpKind {
     /// Bind an engine class to a subchannel (`SET_OBJECT`).
     BindSubchannel {
@@ -431,6 +432,7 @@ pub enum MaxwellOpKind {
 
 /// Value-boundary GPU operation emitted by [`Puller`] with fixed [`WritePos`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(viberden_state::SaveState)]
 pub struct MaxwellOp {
     /// Lexicographical write position `(WorkSeq, op_ordinal)`, fixed at emission.
     pub pos: WritePos,

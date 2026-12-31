@@ -1673,7 +1673,29 @@ pub struct ParkedAcquire {
     pub word: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// What was in the queue at the last look has run when a channel is saved, so that the word only has
+/// to be read once more, whatever the number of that command was.
+impl SaveState for ParkedWork {
+    fn save(&self, w: &mut StateWriter) -> Result<(), StateError> {
+        self.ops.save(w)?;
+        self.queue.save(w)?;
+        self.word.save(w)?;
+        self.unseen_seq.is_some().save(w)?;
+        self.is_retry.save(w)
+    }
+
+    fn load(r: &mut StateReader<'_>) -> Result<Self, StateError> {
+        Ok(Self {
+            ops: SaveState::load(r)?,
+            queue: SaveState::load(r)?,
+            word: SaveState::load(r)?,
+            unseen_seq: bool::load(r)?.then_some(0),
+            is_retry: SaveState::load(r)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, viberden_state::SaveState)]
 enum QueuedWork {
     Entry(WorkSeq, u64),
     SubmitEnd,
@@ -2562,7 +2584,6 @@ pub struct MaxwellFrontExecutor {
     last_op_tag: &'static str,
     /// Set while the channel waits for a semaphore that the CPU or another channel has not
     /// released yet; the hardware puller stalls there, so later work queues behind it.
-    #[state(skip, reason = "a channel that waits is not saved")]
     parked: Option<ParkedWork>,
     #[state(skip, reason = "belongs to the session")]
     waiters: AcquireWaiters,
@@ -4528,6 +4549,10 @@ impl MaxwellFrontExecutor {
             && let Some(back) = &self.back_compute_state
         {
             back.request_resync();
+        }
+        // A channel that waited goes on when a release meets its acquire, as before.
+        if let Some(on) = self.parked_acquire() {
+            let _ = self.waiters.wait(self.channel, on.addr, on.payload, on.op);
         }
         Ok(())
     }
@@ -10588,6 +10613,82 @@ mod tests {
         let mut reopened = channel(1);
         run(&mut reopened, &[(0xC3, acquire)]);
         assert!(reopened.is_parked());
+    }
+
+    #[test]
+    fn a_parked_channel_in_a_save_state_goes_on_in_another_session() {
+        use viberden_state::{SaveState as _, StateReader, StateWriter};
+        const SEM: u64 = 0x2000;
+        let (acquire, release) = (1, 2);
+        let channel = |session: &crate::maxwell::AcquireWaiters, index| {
+            let handle = ChannelHandle::from_raw_parts(index, 1).unwrap();
+            let mut exec = MaxwellChannelExecutor::with_defaults(handle).unwrap();
+            exec.set_acquire_waiters(session.in_space(7));
+            exec
+        };
+        let new_bus = || {
+            let mut bus = MockGpuBus::new(0);
+            bus.map_region(0x1000, 0x1000);
+            bus.map_region(SEM, 0x1000);
+            // The commands stay in memory until the channel gets to them.
+            for (at, triggers) in [
+                (0x1000, &[(0xC3, acquire), (0xD0, release)][..]),
+                (0x1100, &[(0xD0, acquire), (0xD1, release)]),
+                (0x1200, &[(0xC3, release), (0xC4, release)]),
+            ] {
+                let mut pb = Vec::new();
+                push_one(&mut pb, 0, puller_method::SEMAPHORE_ADDRESS_HIGH, 0);
+                push_one(&mut pb, 0, puller_method::SEMAPHORE_ADDRESS_LOW, 0x2000);
+                for &(payload, trigger) in triggers {
+                    push_one(&mut pb, 0, puller_method::SEMAPHORE_SEQUENCE, payload);
+                    push_one(&mut pb, 0, puller_method::SEMAPHORE_TRIGGER, trigger);
+                }
+                assert_eq!(pb.len(), 12);
+                bus.write_words(at, &pb);
+            }
+            bus
+        };
+        let submit = |exec: &mut MaxwellChannelExecutor, bus: &mut MockGpuBus, at| {
+            let entry = [make_gpfifo_entry(at, 12)];
+            exec.submit_gpfifo(WorkSeq::new(1), &entry, bus).unwrap();
+        };
+        let saved = |exec: &MaxwellChannelExecutor| {
+            let mut w = StateWriter::new();
+            exec.front.save(&mut w).unwrap();
+            w.finish()
+        };
+        // The value is there for a moment only, after which the channel comes to the end.
+        let go_on = |exec: &mut MaxwellChannelExecutor,
+                     bus: &mut MockGpuBus,
+                     session: &crate::maxwell::AcquireWaiters| {
+            assert_eq!(exec.resume(bus).unwrap().1, 0);
+            submit(&mut channel(session, 2), bus, 0x1200);
+            assert_eq!(exec.resume(bus).unwrap().1, 2, "both submits");
+            assert!(!exec.is_parked());
+            assert_eq!(bus.read_vec(SEM, 4), 0xD1_u32.to_le_bytes());
+        };
+
+        let (session, mut bus) = (crate::maxwell::AcquireWaiters::default(), new_bus());
+        let mut exec = channel(&session, 1);
+        submit(&mut exec, &mut bus, 0x1000);
+        submit(&mut exec, &mut bus, 0x1100);
+        assert!(exec.is_parked());
+        let file = saved(&exec);
+
+        let (later, mut other_bus) = (crate::maxwell::AcquireWaiters::default(), new_bus());
+        let mut loaded = channel(&later, 1);
+        let mut r = StateReader::new(&file).unwrap();
+        loaded.front.restore_state(&mut r).unwrap();
+        r.finish().unwrap();
+        assert_eq!(loaded.front.parked_acquire(), exec.front.parked_acquire());
+        assert!(saved(&loaded) == file);
+        // The release may come before the channel is looked at again.
+        submit(&mut channel(&later, 2), &mut other_bus, 0x1200);
+        assert!(loaded.front.is_released());
+        assert_eq!(loaded.resume(&mut other_bus).unwrap().1, 2, "both submits");
+        assert_eq!(other_bus.read_vec(SEM, 4), 0xD1_u32.to_le_bytes());
+
+        go_on(&mut exec, &mut bus, &session);
     }
 
     #[test]

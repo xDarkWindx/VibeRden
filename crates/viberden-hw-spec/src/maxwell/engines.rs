@@ -333,7 +333,7 @@ pub enum DmaSemaphoreType {
 
 /// Component swizzle source in `REMAP_COMPONENTS` (`clb0b5.h`, `maxwell_dma.h:211-219`).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum DmaRemapSwizzle {
     /// Source component X (`0`).
     SrcX = 0,
@@ -489,7 +489,7 @@ impl DmaBlockSize {
 ///
 /// Decodes each 3-bit destination swizzle at its hardware 4-bit stride (`[0..3)`, `[4..7)`,
 /// `[8..11)`, `[12..15)`), avoiding `Vibeden`'s `i * 3` helper bug in `maxwell_dma.h:237`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct DmaRemapControl {
     /// Per-component destination swizzle (`[X, Y, Z, W]`).
     pub dst_components: [DmaRemapSwizzle; 4],

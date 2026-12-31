@@ -2173,7 +2173,7 @@ impl MultiCoreCpuEnv for HostMultiCoreCpuEnv<'_> {
 
 /// Allocates a [`CliHostMemory`] and registers `WriterId::CpuCore(0)`, `WriterId::HleService(0)`,
 /// and `WriterId::HleService(1)` (GPU backend).
-fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
+pub(crate) fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
     let host_page_size =
         probe_host_page_size().map_err(|err| format!("failed to probe host page size: {err}"))?;
     let config = HostMemoryConfig {
@@ -8354,7 +8354,7 @@ enum PullerMsg {
     },
     SaveChannels {
         channels: Vec<GpuChannelView>,
-        reply: std::sync::mpsc::SyncSender<Result<Vec<Vec<u8>>, StateError>>,
+        reply: std::sync::mpsc::SyncSender<Result<SavedChannels, StateError>>,
     },
     RestoreChannels {
         channels: Vec<GpuChannelView>,
@@ -8444,6 +8444,13 @@ fn open_front_channel(
     Ok(())
 }
 
+/// What the threads of the GPU answer when they are asked for their channels.
+enum SavedChannels {
+    Parts(Vec<Vec<u8>>),
+    /// The last work of one channel released another one, which goes on. To be asked again.
+    GoesOn,
+}
+
 /// The channels in a save state, by number.
 fn save_channels_of<T: SaveState>(
     executors: &BTreeMap<i32, Box<T>>,
@@ -8481,6 +8488,9 @@ fn restore_back_channels(
     }
     r.finish()
 }
+
+/// How often a save state asks for the channels again because one that waited went on.
+const MAX_SAVE_ROUNDS: usize = 64;
 
 /// How often the front looks for channels that went on after each other between two messages.
 const MAX_RESUME_ROUNDS: usize = 64;
@@ -8770,7 +8780,7 @@ impl AsyncGpuPullerBackend {
                             let _ = reply.send(());
                         }
                         PullerMsg::SaveChannels { channels, reply } => {
-                            let _ = reply.send(inner.save_channels(channels));
+                            let _ = reply.send(inner.save_channels(channels).map(SavedChannels::Parts));
                         }
                         PullerMsg::RestoreChannels {
                             channels,
@@ -8862,7 +8872,10 @@ impl NvGpuChannelBackend for AsyncGpuPullerBackend {
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
         tx.send(PullerMsg::SaveChannels { channels, reply })
             .map_err(|_| gone())?;
-        answer.recv().map_err(|_| gone())?
+        match answer.recv().map_err(|_| gone())?? {
+            SavedChannels::Parts(parts) => Ok(parts),
+            SavedChannels::GoesOn => Err(gone()),
+        }
     }
 
     fn restore_channels(
@@ -16447,7 +16460,7 @@ impl AsyncGpuPipelineBackend {
                                 &mut seq,
                                 &mut bus_scratch,
                             );
-                            let mut save = || -> Result<Vec<Vec<u8>>, StateError> {
+                            let mut save = || -> Result<SavedChannels, StateError> {
                                 let refused =
                                     |what: &str| Err(StateError::Unsupported(what.to_owned()));
                                 if !use_persistent {
@@ -16458,11 +16471,6 @@ impl AsyncGpuPipelineBackend {
                                     let Some(front_exec) = front_executors.get_mut(fd) else {
                                         continue;
                                     };
-                                    if let Some(on) = front_exec.parked_acquire() {
-                                        return refused(&format!(
-                                            "GPU channel {fd}, which waits ({on:?}),"
-                                        ));
-                                    }
                                     let mut bridge = CliFrontReadBridge {
                                         channel_fd: *fd,
                                         as_view: &Arc::new(view.clone()),
@@ -16502,7 +16510,13 @@ impl AsyncGpuPipelineBackend {
                                     .back_tx
                                     .send(BackStageMsg::SaveChannels { conditions, reply })
                                     .map_err(|_| gone.clone())?;
-                                Ok(vec![front, back.recv().map_err(|_| gone)??])
+                                let back = back.recv().map_err(|_| gone)??;
+                                // The back is through with everything by now. A release among that
+                                // may already be written over in the memory that is saved next.
+                                if (front_executors.values()).any(|exec| exec.is_released()) {
+                                    return Ok(SavedChannels::GoesOn);
+                                }
+                                Ok(SavedChannels::Parts(vec![front, back]))
                             };
                             let _ = reply.send(save());
                         }
@@ -16511,7 +16525,7 @@ impl AsyncGpuPipelineBackend {
                             parts,
                             reply,
                         } => {
-                            let restore = || -> Result<(), StateError> {
+                            let mut restore = || -> Result<(), StateError> {
                                 let Ok([front, back]) = <[Vec<u8>; 2]>::try_from(parts) else {
                                     return Err(StateError::Value("stages of the GPU"));
                                 };
@@ -16540,9 +16554,16 @@ impl AsyncGpuPipelineBackend {
                                     .map_err(|_| gone())?;
                                 }
                                 for fd in &saved {
-                                    (front_executors.get_mut(fd))
-                                        .ok_or_else(gone)?
-                                        .restore_state(&mut r)?;
+                                    let front_exec =
+                                        front_executors.get_mut(fd).ok_or_else(gone)?;
+                                    front_exec.restore_state(&mut r)?;
+                                    if front_exec.is_parked()
+                                        && let Some((_, view, time)) =
+                                            channels.iter().find(|(known, ..)| known == fd)
+                                    {
+                                        let last = (Arc::new(view.clone()), *time);
+                                        let _ = parked_views.insert(*fd, last);
+                                    }
                                 }
                                 r.finish()?;
                                 let (reply, done) = std::sync::mpsc::sync_channel(1);
@@ -16704,10 +16725,19 @@ impl NvGpuChannelBackend for AsyncGpuPipelineBackend {
     ) -> Result<Vec<Vec<u8>>, StateError> {
         let gone = || StateError::MissingHost("the GPU");
         let tx = self.front_tx.as_ref().ok_or_else(gone)?;
-        let (reply, answer) = std::sync::mpsc::sync_channel(1);
-        tx.send(PullerMsg::SaveChannels { channels, reply })
-            .map_err(|_| gone())?;
-        answer.recv().map_err(|_| gone())?
+        // Each answer that is not one means that a channel came further with work that it had.
+        for _ in 0..MAX_SAVE_ROUNDS {
+            let (reply, answer) = std::sync::mpsc::sync_channel(1);
+            let channels = channels.clone();
+            tx.send(PullerMsg::SaveChannels { channels, reply })
+                .map_err(|_| gone())?;
+            if let SavedChannels::Parts(parts) = answer.recv().map_err(|_| gone())?? {
+                return Ok(parts);
+            }
+        }
+        Err(StateError::Unsupported(
+            "a GPU that does not come to rest".to_owned(),
+        ))
     }
 
     fn restore_channels(

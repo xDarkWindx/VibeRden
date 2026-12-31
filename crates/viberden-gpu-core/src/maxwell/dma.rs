@@ -243,7 +243,7 @@ pub enum I2mLayout {
 }
 
 /// Completed inline-to-memory (`0xA140`) upload emitted when all payload bytes arrive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, viberden_state::SaveState)]
 pub struct I2mUploadOp {
     /// Destination 40-bit GPU virtual address.
     pub dst_va: GpuVAddr,
@@ -491,7 +491,7 @@ impl MaxwellI2mState {
 
 /// Maxwell DMA (`0xB0B5`) interrupt mode (`LAUNCH_DMA` bits `[5..7)`, `maxwell_dma.h:154-158`).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum DmaInterruptType {
     /// No interrupt (`0`).
     None = 0,
@@ -519,7 +519,7 @@ impl DmaInterruptType {
 }
 
 /// Transfer layout pair for a [`DmaCopyOp`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum DmaCopyKind {
     /// Pitch-linear source to pitch-linear destination.
     LinearToLinear,
@@ -532,7 +532,7 @@ pub enum DmaCopyKind {
 }
 
 /// Complete value-boundary layout geometry for a Maxwell DMA (`0xB0B5`) source or destination operand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum DmaOperandLayout {
     /// Single-line 1D linear transfer (`!multi_line`).
     Linear1D,
@@ -561,7 +561,7 @@ pub enum DmaOperandLayout {
 }
 
 /// Complete component remap configuration and fill constants captured by value for a DMA copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct DmaRemapPayload {
     /// Decoded `REMAP_COMPONENTS` control.
     pub control: DmaRemapControl,
@@ -572,7 +572,7 @@ pub struct DmaRemapPayload {
 }
 
 /// Decoded Maxwell DMA (`0xB0B5`) memory copy operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct DmaCopyOp {
     /// Transfer layout classification.
     pub kind: DmaCopyKind,
@@ -605,7 +605,7 @@ pub struct DmaCopyOp {
 }
 
 /// Decoded Maxwell DMA (`0xB0B5`) constant-fill clear operation (`remap_enable` without `SRC_*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct DmaClearOp {
     /// Destination 40-bit GPU virtual address of row 0 (upper row when `pitch < 0`).
     pub dst_va: GpuVAddr,
@@ -634,7 +634,7 @@ pub struct DmaClearOp {
 }
 
 /// Decoded Maxwell DMA (`0xB0B5`) 4-byte or 16-byte semaphore/query release.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct DmaQueryReport {
     /// Target 40-bit GPU virtual address.
     pub addr: GpuVAddr,

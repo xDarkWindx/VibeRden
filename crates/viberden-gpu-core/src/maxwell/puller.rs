@@ -20,7 +20,7 @@ use super::{
 const MAX_METHOD_OFFSET: u16 = 0x1FFF;
 
 /// Host1x syncpoint action emitted by `SYNCPOINT_ACTION` (`0x001D`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum SyncpointAction {
     /// Increment syncpoint counter (`FenceOp::Increment`).
     Increment {
@@ -39,7 +39,7 @@ pub enum SyncpointAction {
 }
 
 /// Comparison predicate for a host semaphore acquire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum SemaphoreAcquireOp {
     /// Wait until memory equals payload (`0x1` or legacy `SEMAPHORE_ACQUIRE`).
     Equal,
@@ -51,7 +51,7 @@ pub enum SemaphoreAcquireOp {
 
 /// Host puller semaphore action emitted by `SEMAPHORE_TRIGGER`, `SEMAPHORE_ACQUIRE`, or
 /// `SEMAPHORE_RELEASE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub enum SemaphoreAction {
     /// Semaphore acquire reading 4 bytes at `addr`.
     Acquire {
@@ -74,7 +74,7 @@ pub enum SemaphoreAction {
 }
 
 /// Forwarded method dispatch for downstream engines (`Maxwell3d`, `Fermi2d`, `MaxwellCompute`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, viberden_state::SaveState)]
 pub struct EngineMethodDispatch {
     /// Bound subchannel (`0..8`).
     pub subchannel: u8,

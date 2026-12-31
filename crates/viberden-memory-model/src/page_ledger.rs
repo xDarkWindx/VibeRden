@@ -174,6 +174,7 @@ impl ProducerOwner {
 /// Distinguishes multiple GPU operations emitted within a single `WorkSeq` submit without altering
 /// the `.vrtrace` v1 wire format.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(viberden_state::SaveState)]
 pub struct WritePos {
     /// Guest submission order (`WorkSeq`).
     pub work_seq: WorkSeq,

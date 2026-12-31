@@ -29,6 +29,7 @@ mod geometry;
 mod hand_over;
 mod handles;
 mod heap_candidates;
+mod heap_decoders;
 mod heap_places;
 mod heap_surfaces;
 mod image_stage;

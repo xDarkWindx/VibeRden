@@ -735,14 +735,14 @@ fn read_tic_pitch_chain(
     block_h: u32,
     bytes_per_block: u32,
     view_h: u32,
-    read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
+    source: &mut impl TexelSource,
 ) -> Result<PitchChainDecoded, GpuExecError> {
     let bx = ceil_div_u32(tic.width, block_w);
     let by = ceil_div_u32(view_h, block_h);
     let row_bytes = bx
         .checked_mul(bytes_per_block)
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-    let data = read_tic_pitch_data(tic, row_bytes, by, read_gpu)?;
+    let data = read_tic_pitch_data(tic, row_bytes, by, source)?;
     let pitch_foot = u64::from(tic.pitch_bytes)
         .checked_mul(u64::from(by))
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
@@ -764,7 +764,7 @@ fn read_tic_pitch_data(
     tic: &TicDescriptor,
     row_bytes: u32,
     blocks_y: u32,
-    read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
+    source: &mut impl TexelSource,
 ) -> Result<Vec<u8>, GpuExecError> {
     if tic.pitch_bytes < row_bytes {
         return Err(GpuExecError::InvalidSurface(
@@ -798,9 +798,32 @@ fn read_tic_pitch_data(
         let dst_row = linear
             .get_mut(dst_start..dst_end)
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-        read_gpu(GpuVAddr::new(src_off), dst_row)?;
+        source.read(GpuVAddr::new(src_off), dst_row)?;
     }
     Ok(linear)
+}
+
+/// Where the bytes of a texture come from.
+pub(super) trait TexelSource {
+    fn read(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError>;
+
+    /// `len` bytes, in `buffer` where they have to be copied.
+    fn bytes<'a>(
+        &'a mut self,
+        va: GpuVAddr,
+        len: usize,
+        buffer: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], GpuExecError> {
+        buffer.resize(len, 0);
+        self.read(va, buffer)?;
+        Ok(buffer)
+    }
+}
+
+impl<F: FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>> TexelSource for F {
+    fn read(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        self(va, dst)
+    }
 }
 
 type BlockLinearChainDecoded = (
@@ -826,7 +849,7 @@ fn read_tic_block_linear_chain(
     max_mip: u32,
     total_mips: u32,
     turing_gob_swap: bool,
-    read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
+    source: &mut impl TexelSource,
 ) -> Result<BlockLinearChainDecoded, GpuExecError> {
     let (mip_offsets, layer_stride) = compute_block_linear_mip_layout_with_tile_width(
         tic.width,
@@ -845,7 +868,31 @@ fn read_tic_block_linear_chain(
 
     let offset_align = usize::try_from(bytes_per_block.max(4))
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-    let mut out_bytes = Vec::new();
+    // Memory comes from the host page by page, which costs more than to fill it. So the levels go
+    // straight to their places.
+    let mut total = 0_u64;
+    for mip in mip_offsets
+        .iter()
+        .take(usize::try_from(max_mip).unwrap_or(0).saturating_add(1))
+        .skip(usize::try_from(min_mip).unwrap_or(0))
+    {
+        total = u64::from(mip.row_bytes)
+            .checked_mul(u64::from(mip.blocks_y))
+            .and_then(|slice| slice.checked_mul(u64::from(mip.depth)))
+            .and_then(|layer| layer.checked_mul(u64::from(array_layers)))
+            .and_then(|level| {
+                total
+                    .checked_next_multiple_of(u64::from(bytes_per_block.max(4)))?
+                    .checked_add(level)
+            })
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    }
+    let total = usize::try_from(total)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    check_surface_limit(total)?;
+    let mut out_bytes = vec![0_u8; total];
+    let mut out_len = 0_usize;
+    let mut buffer = Vec::new();
     let mut regions = Vec::new();
     let mut max_guest_end = 0u64;
     for m in min_mip..=max_mip {
@@ -853,16 +900,10 @@ fn read_tic_block_linear_chain(
         let mip = *mip_offsets
             .get(m_idx)
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-        let rem = out_bytes.len().checked_rem(offset_align).unwrap_or(0);
-        if rem != 0 {
-            let padded_len = out_bytes
-                .len()
-                .checked_add(offset_align.saturating_sub(rem))
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-            check_surface_limit(padded_len)?;
-            out_bytes.resize(padded_len, 0);
-        }
-        let buf_offset = u64::try_from(out_bytes.len())
+        out_len = out_len
+            .checked_next_multiple_of(offset_align)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        let buf_offset = u64::try_from(out_len)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
         let slice_bytes_u64 = u64::from(mip.row_bytes)
             .checked_mul(u64::from(mip.blocks_y))
@@ -872,8 +913,6 @@ fn read_tic_block_linear_chain(
         let foot_usize = usize::try_from(mip.footprint)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
         check_surface_limit(foot_usize)?;
-        let mut tiled = vec![0u8; foot_usize];
-        let mut linear_slice = vec![0u8; slice_usize];
         for layer in 0..array_layers {
             // TIC address names the view's first layer; base_layer is no extra prefix.
             let abs_layer = u64::from(layer);
@@ -896,7 +935,7 @@ fn read_tic_block_linear_chain(
                         gpu_va: tic.address,
                         len: ByteLen::new(mip.footprint),
                     })?;
-            read_gpu(GpuVAddr::new(src_va), &mut tiled)?;
+            let tiled = source.bytes(GpuVAddr::new(src_va), foot_usize, &mut buffer)?;
             for z in 0..mip.depth {
                 let rect = BlockLinearSubrect {
                     surface: BlockLinearSurfaceDesc {
@@ -914,9 +953,12 @@ fn read_tic_block_linear_chain(
                     pitch_linear: mip.row_bytes,
                     reverse_linear_rows: false,
                 };
-                unswizzle_subrect_with_gob_swap(&mut linear_slice, &tiled, rect, turing_gob_swap)?;
-                check_surface_limit(out_bytes.len().saturating_add(linear_slice.len()))?;
-                out_bytes.extend_from_slice(&linear_slice);
+                let end = out_len.saturating_add(slice_usize);
+                let slice = out_bytes
+                    .get_mut(out_len..end)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+                unswizzle_subrect_with_gob_swap(slice, tiled, rect, turing_gob_swap)?;
+                out_len = end;
             }
         }
         regions.push(Maxwell3dMipCopyRegion {
@@ -1187,14 +1229,19 @@ pub(crate) fn read_tic_texture_data_with_gob_swap_diag(
     bus: &mut dyn GpuMemoryBus,
     last_err: Option<&mut Option<String>>,
 ) -> Result<TicDecodedData, GpuExecError> {
-    let res =
-        read_tic_texture_data_with_reader(tic, turing_gob_swap, false, false, &mut |va, dst| {
+    let res = read_tic_texture_data_with_reader(
+        tic,
+        turing_gob_swap,
+        false,
+        false,
+        &mut |va: GpuVAddr, dst: &mut [u8]| {
             if tic.is_sparse {
                 bus.read_gpu_zero_unmapped(va, dst).map(|_| ())
             } else {
                 bus.read_gpu(va, dst)
             }
-        });
+        },
+    );
     if matches!(
         res,
         Err(GpuExecError::UnsupportedOp {
@@ -1345,7 +1392,7 @@ pub(super) fn read_tic_texture_data_with_reader(
     turing_gob_swap: bool,
     recompress_astc_bc3: bool,
     gpu_astc_decode: bool,
-    read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
+    source: &mut impl TexelSource,
 ) -> Result<TicDecodedData, GpuExecError> {
     read_tic_texture_data_with_reader_ex(
         tic,
@@ -1353,7 +1400,7 @@ pub(super) fn read_tic_texture_data_with_reader(
         recompress_astc_bc3,
         gpu_astc_decode,
         true,
-        read_gpu,
+        source,
     )
 }
 
@@ -1368,7 +1415,7 @@ pub(super) fn read_tic_texture_data_with_reader_ex(
     recompress_astc_bc3: bool,
     gpu_astc_decode: bool,
     allow_astc_pool: bool,
-    read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
+    source: &mut impl TexelSource,
 ) -> Result<TicDecodedData, GpuExecError> {
     let vk_format =
         map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb).map_err(|_| {
@@ -1449,7 +1496,7 @@ pub(super) fn read_tic_texture_data_with_reader_ex(
             check_surface_limit(byte_len)?;
             let mut out_bytes = vec![0u8; byte_len];
             if byte_len > 0 {
-                read_gpu(tic.address, &mut out_bytes)?;
+                source.read(tic.address, &mut out_bytes)?;
             }
             let regions = vec![Maxwell3dMipCopyRegion {
                 mip_level: 0,
@@ -1479,7 +1526,7 @@ pub(super) fn read_tic_texture_data_with_reader_ex(
                 u32::from(fmt_info.block_h),
                 fmt_info.bytes_per_block,
                 view_h,
-                read_gpu,
+                source,
             )?
         }
         TicHeaderVersion::BlockLinear => read_tic_block_linear_chain(
@@ -1494,7 +1541,7 @@ pub(super) fn read_tic_texture_data_with_reader_ex(
             max_mip,
             total_mips,
             turing_gob_swap,
-            read_gpu,
+            source,
         )?,
         _ => {
             return Err(GpuExecError::UnsupportedOp {
@@ -1588,33 +1635,40 @@ pub(super) fn read_tic_texture_data_with_reader_ex(
     })
 }
 
-pub(super) fn read_from_snapshot(
-    base: u64,
-    snapshot: &[u8],
-    gpu_va: GpuVAddr,
-    dst: &mut [u8],
-) -> Result<(), GpuExecError> {
-    let len_u64 = u64::try_from(dst.len()).unwrap_or(u64::MAX);
-    let rel = gpu_va
-        .get()
-        .checked_sub(base)
-        .and_then(|o| usize::try_from(o).ok())
-        .ok_or(GpuExecError::UnmappedGpuVa {
-            gpu_va,
-            len: ByteLen::new(len_u64),
-        })?;
-    let end = rel
-        .checked_add(dst.len())
-        .ok_or(GpuExecError::UnmappedGpuVa {
-            gpu_va,
-            len: ByteLen::new(len_u64),
-        })?;
-    let slice = snapshot.get(rel..end).ok_or(GpuExecError::UnmappedGpuVa {
-        gpu_va,
-        len: ByteLen::new(len_u64),
-    })?;
-    dst.copy_from_slice(slice);
-    Ok(())
+/// The bytes of a texture, read from guest memory at once.
+pub(super) struct TextureSnapshot<'s> {
+    pub(super) base: GpuVAddr,
+    pub(super) bytes: &'s [u8],
+}
+
+impl TextureSnapshot<'_> {
+    fn slice(&self, gpu_va: GpuVAddr, len: usize) -> Result<&[u8], GpuExecError> {
+        gpu_va
+            .get()
+            .checked_sub(self.base.get())
+            .and_then(|start| usize::try_from(start).ok())
+            .and_then(|start| self.bytes.get(start..start.checked_add(len)?))
+            .ok_or_else(|| GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: ByteLen::new(u64::try_from(len).unwrap_or(u64::MAX)),
+            })
+    }
+}
+
+impl TexelSource for TextureSnapshot<'_> {
+    fn read(&mut self, va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        dst.copy_from_slice(self.slice(va, dst.len())?);
+        Ok(())
+    }
+
+    fn bytes<'a>(
+        &'a mut self,
+        va: GpuVAddr,
+        len: usize,
+        _: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], GpuExecError> {
+        self.slice(va, len)
+    }
 }
 
 pub(super) fn compute_tic_cache_footprint(tic: &TicDescriptor) -> Option<u64> {

@@ -26,10 +26,10 @@ use super::super::textures::{
     fetch_maxwell_textures_2d_with_cache, resolve_tic_texture,
 };
 use super::super::tic::{
-    DecodedTexture2d, MAX_CACHEABLE_TEXTURE_BYTES, adjust_tile_size, build_sampler_from_tsc,
-    ceil_div_u32, check_surface_limit, compute_block_linear_mip_layout,
-    compute_tic_cache_footprint, decode_astc_2d_mip_chain, decode_tic_metadata_only,
-    map_tsc_compare_op, map_tsc_max_anisotropy, read_from_snapshot, read_tic_texture_data,
+    DecodedTexture2d, MAX_CACHEABLE_TEXTURE_BYTES, TexelSource as _, TextureSnapshot,
+    adjust_tile_size, build_sampler_from_tsc, ceil_div_u32, check_surface_limit,
+    compute_block_linear_mip_layout, compute_tic_cache_footprint, decode_astc_2d_mip_chain,
+    decode_tic_metadata_only, map_tsc_compare_op, map_tsc_max_anisotropy, read_tic_texture_data,
     read_tic_texture_data_with_gob_swap_diag, sampled_levels, tic_host_swizzle,
 };
 use super::super::worker::session_needs_recreate_for_samples;
@@ -718,8 +718,14 @@ fn w26a1_astc_4k_budget_and_texture_decode_cache_coherency() {
     );
     // Snapshot reader OOB bounds fail closed.
     let mut oob_dst = [0u8; 4];
-    assert!(read_from_snapshot(0x1000, &[0u8; 8], GpuVAddr::new(0x0FF8), &mut oob_dst).is_err());
-    assert!(read_from_snapshot(0x1000, &[0u8; 8], GpuVAddr::new(0x1006), &mut oob_dst).is_err());
+    let mut snapshot = TextureSnapshot {
+        base: GpuVAddr::new(0x1000),
+        bytes: &[0u8; 8],
+    };
+    for va in [0x0FF8, 0x1006].map(GpuVAddr::new) {
+        assert!(snapshot.read(va, &mut oob_dst).is_err());
+        assert!(snapshot.bytes(va, 4, &mut Vec::new()).is_err());
+    }
     // Byte-budget eviction: pre-bias total_bytes to the budget so inserting a 32-byte entry
     // collects the existing entry.
     let expected = usize::try_from(cache.budget.expected).unwrap();

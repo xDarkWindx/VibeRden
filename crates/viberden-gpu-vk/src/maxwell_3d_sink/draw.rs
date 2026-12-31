@@ -209,8 +209,8 @@ use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex};
 use super::bindless_heap::{
     BatchTexPrepare, BindlessHeapFetch, CachedBindlessHeapState, CachedHeapCandidateSlot,
     CachedHeapMipChainCandidate, CachedHeapMipChainSlot, CachedHeapResidentSlot,
-    HEAP_SLOT_BITSET_WORDS, HeapCacheOutcome, HeapMissReason, PendingHeapTexItem,
-    fetch_bindless_heap, finalize_heap_decoded_tex, flush_heap_decode_batch, heap_tic_target,
+    HEAP_SLOT_BITSET_WORDS, HeapCacheOutcome, HeapMissReason,
+    fetch_bindless_heap, finalize_heap_decoded_tex, heap_tic_target,
     try_build_heap_mip_chain_candidate,
 };
 use super::exact_draw::{ValidatedDrawContext, span_to_gpu_range};
@@ -2776,8 +2776,7 @@ impl ImageStage {
                     res_tex_ctx.skipped_stale_resident = false;
                     let mut new_candidates: Vec<CachedHeapCandidateSlot> = Vec::new();
                     let mut new_mip_candidates: Vec<CachedHeapMipChainCandidate> = Vec::new();
-                    let mut patch_decode_batch: Vec<PendingHeapTexItem> = Vec::new();
-                    let mut patch_decode_raw_bytes: usize = 0;
+                    let mut patch_decodes = self.texture_cache.decode_queue();
                     let use_patch_batch = patch.changed_tics.len() >= 2;
                     let handle_patch_tex_result =
                         |slot: u32,
@@ -2944,30 +2943,21 @@ impl ImageStage {
                                     );
                                 }
                                 Ok(BatchTexPrepare::Pending(pending)) => {
-                                    patch_decode_raw_bytes = patch_decode_raw_bytes
-                                        .saturating_add(pending.raw_guest.len());
-                                    patch_decode_batch.push(PendingHeapTexItem {
+                                    patch_decodes.push(
                                         slot,
                                         target,
                                         pending,
-                                    });
-                                    if patch_decode_batch.len() >= 64
-                                        || patch_decode_raw_bytes >= 32 * 1024 * 1024
+                                        &mut self.texture_cache,
+                                    );
+                                    while let Some((slot, res)) =
+                                        patch_decodes.pop_excess(&mut self.texture_cache)
                                     {
-                                        flush_heap_decode_batch(
-                                            &mut patch_decode_batch,
-                                            &mut patch_decode_raw_bytes,
-                                            self.config.turing_gob_swap,
-                                            &mut self.texture_cache,
-                                            |s, res| {
-                                                handle_patch_tex_result(
-                                                    s,
-                                                    res,
-                                                    &mut patch_textures,
-                                                    &mut cleared_tics,
-                                                    &mut patch_unmapped_slots,
-                                                );
-                                            },
+                                        handle_patch_tex_result(
+                                            slot,
+                                            res,
+                                            &mut patch_textures,
+                                            &mut cleared_tics,
+                                            &mut patch_unmapped_slots,
                                         );
                                     }
                                 }
@@ -3038,21 +3028,13 @@ impl ImageStage {
                             &mut patch_unmapped_slots,
                         );
                     }
-                    if !patch_decode_batch.is_empty() {
-                        flush_heap_decode_batch(
-                            &mut patch_decode_batch,
-                            &mut patch_decode_raw_bytes,
-                            self.config.turing_gob_swap,
-                            &mut self.texture_cache,
-                            |s, res| {
-                                handle_patch_tex_result(
-                                    s,
-                                    res,
-                                    &mut patch_textures,
-                                    &mut cleared_tics,
-                                    &mut patch_unmapped_slots,
-                                );
-                            },
+                    while let Some((slot, res)) = patch_decodes.pop(&mut self.texture_cache) {
+                        handle_patch_tex_result(
+                            slot,
+                            res,
+                            &mut patch_textures,
+                            &mut cleared_tics,
+                            &mut patch_unmapped_slots,
                         );
                     }
                     for &(slot, words) in &patch.changed_tscs {

@@ -1,8 +1,8 @@
 //! Bindless descriptor heap contents and their revalidation.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 static HEAP_DIAG_FAST_O1: AtomicU64 = AtomicU64::new(0);
@@ -88,8 +88,8 @@ use super::textures::{
 use super::tic::{
     DESCRIPTOR_BYTES, DecodedTexture2d, TicDecodedData, build_sampler_from_tsc,
     compute_block_linear_mip_layout_stack, compute_tic_cache_footprint, map_tic_texture_type,
-    read_from_snapshot, read_tic_texture_data_with_reader_ex, retarget_decoded_texture,
-    sampled_levels, tic_format_info, tic_host_swizzle, tic_is_stencil_sampling,
+    retarget_decoded_texture, sampled_levels, tic_format_info, tic_host_swizzle,
+    tic_is_stencil_sampling,
 };
 
 use super::worker::{ActiveSessionKey, WorkerMsg, empty_bytes_arc};
@@ -643,16 +643,16 @@ pub(super) struct PendingBatchTexDecode {
     pub(super) raw_guest: Vec<u8>,
 }
 
+impl PendingBatchTexDecode {
+    pub(super) fn hash_if_missing(&mut self) {
+        self.read.hash_if_missing(&self.raw_guest);
+    }
+}
+
 pub(super) enum BatchTexPrepare {
     Hit(TicDecodedData),
     Pending(PendingBatchTexDecode),
     Uncacheable,
-}
-
-pub(super) struct PendingHeapTexItem {
-    pub(super) slot: u32,
-    pub(super) target: TexTarget,
-    pub(super) pending: PendingBatchTexDecode,
 }
 
 pub(super) fn finalize_heap_decoded_tex(
@@ -695,112 +695,6 @@ pub(super) fn finalize_heap_decoded_tex(
     })
 }
 
-/// Decodes a batch of snapshotted heap textures across CPU cores in parallel (deswizzle + all
-/// mip levels + ASTC-to-BC3), sorted largest-first to avoid straggler tails, then commits every
-/// decoded texture into `cache` in original slot order.
-pub(super) fn flush_heap_decode_batch(
-    batch: &mut Vec<PendingHeapTexItem>,
-    batch_raw_bytes: &mut usize,
-    turing_gob_swap: bool,
-    cache: &mut TextureDecodeCache,
-    mut on_tex: impl FnMut(u32, Result<Option<DecodedTexture2d>, GpuExecError>),
-) {
-    if batch.is_empty() {
-        *batch_raw_bytes = 0;
-        return;
-    }
-    let items = std::mem::take(batch);
-    *batch_raw_bytes = 0;
-    let recompress_bc3 = cache.should_recompress_astc_bc3();
-    let gpu_astc = cache.should_gpu_decode_astc();
-    let decoded_results: Vec<Result<TicDecodedData, GpuExecError>> = if items.len() == 1 {
-        items
-            .iter()
-            .map(|item| {
-                let base = item.pending.tic.address.get();
-                let raw = item.pending.raw_guest.as_slice();
-                read_tic_texture_data_with_reader_ex(
-                    &item.pending.tic,
-                    turing_gob_swap,
-                    recompress_bc3,
-                    gpu_astc,
-                    true,
-                    &mut |va, dst| read_from_snapshot(base, raw, va, dst),
-                )
-            })
-            .collect()
-    } else {
-        // Schedule largest textures first so 2048x2048 surfaces never trail at the end of a batch.
-        let mut work_order: Vec<usize> = (0..items.len()).collect();
-        work_order.sort_unstable_by(|&a, &b| {
-            let la = items.get(a).map_or(0, |x| x.pending.raw_guest.len());
-            let lb = items.get(b).map_or(0, |x| x.pending.raw_guest.len());
-            lb.cmp(&la)
-        });
-        let num_workers = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .clamp(1, 12)
-            .min(items.len());
-        let cursor = std::sync::atomic::AtomicUsize::new(0);
-        let slots: Vec<Mutex<Option<Result<TicDecodedData, GpuExecError>>>> =
-            (0..items.len()).map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
-            for _ in 0..num_workers {
-                scope.spawn(|| {
-                    loop {
-                        let order_idx = cursor.fetch_add(1, Ordering::Relaxed);
-                        let Some(&item_idx) = work_order.get(order_idx) else {
-                            break;
-                        };
-                        let Some(item) = items.get(item_idx) else {
-                            break;
-                        };
-                        let base = item.pending.tic.address.get();
-                        let raw = item.pending.raw_guest.as_slice();
-                        let res = read_tic_texture_data_with_reader_ex(
-                            &item.pending.tic,
-                            turing_gob_swap,
-                            recompress_bc3,
-                            gpu_astc,
-                            false,
-                            &mut |va, dst| read_from_snapshot(base, raw, va, dst),
-                        );
-                        if let Some(slot) = slots.get(item_idx)
-                            && let Ok(mut guard) = slot.lock()
-                        {
-                            *guard = Some(res);
-                        }
-                    }
-                });
-            }
-        });
-        slots
-            .into_iter()
-            .map(|m| {
-                m.into_inner()
-                    .ok()
-                    .flatten()
-                    .unwrap_or(Err(GpuExecError::InvalidSurface(
-                        "heap_batch_decode_missing",
-                    )))
-            })
-            .collect()
-    };
-    for (item, dec_res) in items.into_iter().zip(decoded_results) {
-        let tic = item.pending.tic;
-        let slot = item.slot;
-        let target = item.target;
-        match dec_res {
-            Ok(decoded) => {
-                let committed = cache.commit_batch_decode(item.pending, decoded);
-                let finalized = finalize_heap_decoded_tex(slot, target, &tic, committed);
-                on_tex(slot, Ok(finalized));
-            }
-            Err(err) => on_tex(slot, Err(err)),
-        }
-    }
-}
-
 /// Builds the bindless heap content from the draw's TIC/TSC pools. Per-slot failures leave the
 /// slot null and count it: the hardware only faults on a slot the shader actually reads.
 #[expect(
@@ -825,8 +719,6 @@ pub(super) fn fetch_bindless_heap(
 ) -> Result<BindlessHeapFetch, GpuExecError> {
     const PRELOAD_BATCH_COUNT: usize = 64;
     const PRELOAD_BATCH_BYTES: usize = 48 * 1024 * 1024;
-    const DECODE_BATCH_COUNT: usize = 64;
-    const DECODE_BATCH_RAW_BYTES: usize = 32 * 1024 * 1024;
     let mut out = BindlessHeapFetch::default();
     let resident_base = resident_ctx.as_deref().map_or(0, |r| r.out_bindings.len());
     if preload_target.is_some()
@@ -840,8 +732,7 @@ pub(super) fn fetch_bindless_heap(
     let mut preload_batch: Vec<DecodedTexture2d> = Vec::new();
     let mut preload_bytes: usize = 0;
     let mut clear_heap_on_first_preload = preload_target.is_some();
-    let mut decode_batch: Vec<PendingHeapTexItem> = Vec::new();
-    let mut decode_batch_raw_bytes: usize = 0;
+    let mut decodes = cache.as_deref().map(TextureDecodeCache::decode_queue);
     let accept_heap_tex = |slot: u32,
                            resolved: Result<Option<DecodedTexture2d>, GpuExecError>,
                            out: &mut BindlessHeapFetch,
@@ -979,9 +870,8 @@ pub(super) fn fetch_bindless_heap(
                 res_ctx.out_heap_mip_candidates.push(mc_cand);
             }
             if cache.is_some() {
-                // Parallel batch-decode path: resolve resident/dirty checks sequentially, then
-                // enqueue cacheable misses so 12 threads deswizzle + decode + BC3-encode full
-                // textures in parallel with zero intra-mip barrier overhead.
+                // Resident and dirty checks go one after the other. Whole textures that miss the
+                // cache go to the decoding threads.
                 let pre_resolved_phys = if let Some(res_ctx) = resident_ctx.as_deref_mut() {
                     match try_resolve_resident_tex_binding(
                         &decoded_tic,
@@ -1062,40 +952,23 @@ pub(super) fn fetch_bindless_heap(
                         );
                     }
                     Ok(BatchTexPrepare::Pending(pending)) => {
-                        decode_batch_raw_bytes =
-                            decode_batch_raw_bytes.saturating_add(pending.raw_guest.len());
-                        decode_batch.push(PendingHeapTexItem {
-                            slot: index,
-                            target,
-                            pending,
-                        });
-                        if decode_batch.len() >= DECODE_BATCH_COUNT
-                            || decode_batch_raw_bytes >= DECODE_BATCH_RAW_BYTES
+                        if let (Some(c), Some(decodes)) = (cache.as_deref_mut(), &mut decodes) {
+                            decodes.push(index, target, pending, c);
+                        }
+                        while let Some((slot, res)) = cache
+                            .as_deref_mut()
+                            .zip(decodes.as_mut())
+                            .and_then(|(c, decodes)| decodes.pop_excess(c))
                         {
-                            let mut finished: Vec<(
-                                u32,
-                                Result<Option<DecodedTexture2d>, GpuExecError>,
-                            )> = Vec::with_capacity(decode_batch.len());
-                            if let Some(c) = cache.as_deref_mut() {
-                                flush_heap_decode_batch(
-                                    &mut decode_batch,
-                                    &mut decode_batch_raw_bytes,
-                                    turing_gob_swap,
-                                    c,
-                                    |slot, res| finished.push((slot, res)),
-                                );
-                            }
-                            for (slot, res) in finished {
-                                accept_heap_tex(
-                                    slot,
-                                    res,
-                                    &mut out,
-                                    &mut cache,
-                                    &mut preload_batch,
-                                    &mut preload_bytes,
-                                    &mut clear_heap_on_first_preload,
-                                );
-                            }
+                            accept_heap_tex(
+                                slot,
+                                res,
+                                &mut out,
+                                &mut cache,
+                                &mut preload_batch,
+                                &mut preload_bytes,
+                                &mut clear_heap_on_first_preload,
+                            );
                         }
                     }
                     Ok(BatchTexPrepare::Uncacheable) => {
@@ -1171,29 +1044,20 @@ pub(super) fn fetch_bindless_heap(
                 &mut clear_heap_on_first_preload,
             );
         }
-        if !decode_batch.is_empty() {
-            let mut finished: Vec<(u32, Result<Option<DecodedTexture2d>, GpuExecError>)> =
-                Vec::with_capacity(decode_batch.len());
-            if let Some(c) = cache.as_deref_mut() {
-                flush_heap_decode_batch(
-                    &mut decode_batch,
-                    &mut decode_batch_raw_bytes,
-                    turing_gob_swap,
-                    c,
-                    |slot, res| finished.push((slot, res)),
-                );
-            }
-            for (slot, res) in finished {
-                accept_heap_tex(
-                    slot,
-                    res,
-                    &mut out,
-                    &mut cache,
-                    &mut preload_batch,
-                    &mut preload_bytes,
-                    &mut clear_heap_on_first_preload,
-                );
-            }
+        while let Some((slot, res)) = cache
+            .as_deref_mut()
+            .zip(decodes.as_mut())
+            .and_then(|(c, decodes)| decodes.pop(c))
+        {
+            accept_heap_tex(
+                slot,
+                res,
+                &mut out,
+                &mut cache,
+                &mut preload_batch,
+                &mut preload_bytes,
+                &mut clear_heap_on_first_preload,
+            );
         }
         if !preload_batch.is_empty()
             && let Some((tx, target_key)) = preload_target

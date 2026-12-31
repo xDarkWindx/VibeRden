@@ -12,10 +12,11 @@ use viberden_types::{
 };
 
 use super::bindless_heap::{BatchTexPrepare, PendingBatchTexDecode, WatchedHeapRange};
+use super::heap_decoders::{DecodeOptions, HeapDecodeQueue, HeapDecoders, SpareBuffers};
 use super::dirty_ssbo::{DirtySsboIndex, SpeculativeRead};
 use super::texture_watch::{TextureWatch, Watched};
 use super::tic::{
-    MAX_CACHEABLE_TEXTURE_BYTES, TicDecodedData, compute_tic_cache_footprint, read_from_snapshot,
+    MAX_CACHEABLE_TEXTURE_BYTES, TextureSnapshot, TicDecodedData, compute_tic_cache_footprint,
     read_tic_texture_data_with_gob_swap, read_tic_texture_data_with_reader,
 };
 use super::worker::empty_page_stamps;
@@ -773,17 +774,25 @@ pub(super) struct TextureRead {
     key: TextureDecodeCacheKey,
     seq: u64,
     footprint: u64,
-    content_hash: (u64, u64),
+    /// `None` until a decoding thread fills it in: there was nothing to compare the bytes to.
+    content_hash: Option<(u64, u64)>,
     watch: Option<TextureWatch>,
     /// The number of writes to its regions from before it was read.
     written: Option<u64>,
+}
+
+impl TextureRead {
+    pub(super) fn hash_if_missing(&mut self, bytes: &[u8]) {
+        self.content_hash
+            .get_or_insert_with(|| crate::maxwell_3d::fnv1a_128_fast(bytes));
+    }
 }
 
 pub(super) struct TextureDecodeCacheEntry {
     last_used: u64,
     footprint: u64,
     decoded_bytes: usize,
-    content_hash: (u64, u64),
+    content_hash: Option<(u64, u64)>,
     decoded: TicDecodedData,
     uploaded: bool,
     watch: Option<TextureWatch>,
@@ -966,6 +975,9 @@ pub(super) struct TextureDecodeCache {
     pub(super) keeps_heap_textures: bool,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     pub(super) perf: Option<Arc<crate::maxwell_3d::Vk3dPerfAtomics>>,
+    /// Started by the first walk through the heap that finds several new textures.
+    heap_decoders: Option<HeapDecoders>,
+    pub(super) spare_buffers: SpareBuffers,
     pub(super) entries: FxHashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
     content_id_to_key: FxHashMap<u64, TextureDecodeCacheKey>,
     pinned_content_ids: FxHashSet<u64>,
@@ -1066,6 +1078,8 @@ impl TextureDecodeCache {
             content_stamps: FxHashMap::default(),
             cached_tex_pages: FxHashMap::default(),
             validated_content_epochs: FxHashMap::default(),
+            heap_decoders: None,
+            spare_buffers: SpareBuffers::default(),
             eviction_gen: 0,
             total_bytes: 0,
             budget: CacheBudget::from_device_local(0),
@@ -1103,6 +1117,19 @@ impl TextureDecodeCache {
     #[inline]
     pub(super) const fn should_gpu_decode_astc(&self) -> bool {
         self.should_recompress_astc_bc3() && self.gpu_astc_decode
+    }
+
+    /// For the textures of one walk through the heap.
+    pub(super) const fn decode_queue(&self) -> HeapDecodeQueue {
+        HeapDecodeQueue::new(DecodeOptions {
+            turing_gob_swap: self.turing_gob_swap,
+            recompress_bc3: self.should_recompress_astc_bc3(),
+            gpu_astc: self.should_gpu_decode_astc(),
+        })
+    }
+
+    pub(super) fn heap_decoders(&mut self) -> &HeapDecoders {
+        self.heap_decoders.get_or_insert_with(HeapDecoders::new)
     }
 
     pub(super) fn take_pending_evictions(&mut self) -> Vec<u64> {
@@ -1394,7 +1421,7 @@ impl TextureDecodeCache {
                 key,
                 seq: self.seq,
                 footprint: decoded.guest_footprint,
-                content_hash: (0, 0),
+                content_hash: Some((0, 0)),
                 watch: None,
                 written: None,
             },
@@ -1649,7 +1676,7 @@ impl TextureDecodeCache {
                     key,
                     seq,
                     footprint,
-                    content_hash,
+                    content_hash: Some(content_hash),
                     watch,
                     written,
                 };
@@ -1657,8 +1684,6 @@ impl TextureDecodeCache {
                 if !replayed && let Some(decoded) = self.find_same_bytes(&mut read) {
                     return Ok(decoded);
                 }
-                let base = tic.address.get();
-                let raw_guest = scratch.tex_raw_scratch.as_slice();
                 let recompress_bc3 = self.should_recompress_astc_bc3();
                 let gpu_astc = self.should_gpu_decode_astc();
                 let mut decoded = read_tic_texture_data_with_reader(
@@ -1666,7 +1691,10 @@ impl TextureDecodeCache {
                     self.turing_gob_swap,
                     recompress_bc3,
                     gpu_astc,
-                    &mut |va, dst| read_from_snapshot(base, raw_guest, va, dst),
+                    &mut TextureSnapshot {
+                        base: tic.address,
+                        bytes: &scratch.tex_raw_scratch,
+                    },
                 )?;
                 self.misses = self.misses.saturating_add(1);
                 if !replayed {
@@ -1692,7 +1720,7 @@ impl TextureDecodeCache {
             self.turing_gob_swap,
             recompress_bc3,
             gpu_astc,
-            &mut |va, dst| {
+            &mut |va: GpuVAddr, dst: &mut [u8]| {
                 if tic.is_sparse {
                     bus.read_gpu_zero_unmapped(va, dst).map(|_| ())
                 } else {
@@ -1754,7 +1782,7 @@ impl TextureDecodeCache {
         let written = bus.region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint));
         let watch = self.watch(&key, tic, footprint, !force_no_fast_path, bus)?;
         let _speculative = self.heap_read();
-        let mut raw_guest = vec![0u8; len];
+        let mut raw_guest = self.spare_buffers.take(len);
         if tic.is_sparse {
             bus.read_gpu_zero_unmapped(tic.address, &mut raw_guest)?;
         } else {
@@ -1767,11 +1795,17 @@ impl TextureDecodeCache {
             key,
             seq,
             footprint,
-            content_hash: crate::maxwell_3d::fnv1a_128_fast(&raw_guest),
+            content_hash: None,
             watch,
             written,
         };
-        Ok(match self.find_same_bytes(&mut read) {
+        let known = if self.entries.contains_key(&key) {
+            read.hash_if_missing(&raw_guest);
+            self.find_same_bytes(&mut read)
+        } else {
+            None
+        };
+        Ok(match known {
             Some(decoded) => BatchTexPrepare::Hit(decoded),
             None => BatchTexPrepare::Pending(PendingBatchTexDecode {
                 tic: *tic,
@@ -1783,9 +1817,10 @@ impl TextureDecodeCache {
 
     pub(super) fn commit_batch_decode(
         &mut self,
-        pending: PendingBatchTexDecode,
+        mut pending: PendingBatchTexDecode,
         mut decoded: TicDecodedData,
     ) -> TicDecodedData {
+        pending.hash_if_missing();
         // Two heap slots with the same descriptor in one batch both miss. The second keeps the
         // content id of the first; a new one would upload a second image that nothing tracks.
         let read = pending.read;

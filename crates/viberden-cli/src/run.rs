@@ -1890,6 +1890,10 @@ struct HostThreadPlacement {
     gpu_front: usize,
     gpu_image: usize,
     guest_cpu_pool: usize,
+    /// Of the guest cores while they translate the code of earlier runs, with SMT siblings. There
+    /// are more guest cores than processors in `guest_cpu_pool`: there, one that has work waits for
+    /// a whole turn of 32 ms behind those that translate.
+    guest_cpu_ahead: usize,
 }
 
 impl HostThreadPlacement {
@@ -1917,12 +1921,16 @@ impl HostThreadPlacement {
         } else {
             topo.all_primary_mask
         };
+        let guest_cpu_ahead = (topo.full_core_masks.iter())
+            .filter(|&&core| core & guest_cpu_pool != 0)
+            .fold(0, |pool, &core| pool | core);
         Self {
             gpu_back,
             vk_worker,
             gpu_front,
             gpu_image,
             guest_cpu_pool,
+            guest_cpu_ahead,
         }
     }
 
@@ -1989,7 +1997,7 @@ struct HostMultiCoreCpuEnv<'a> {
     clock: Arc<SharedGuestClock>,
     icache_scratch: Vec<PendingIcacheOp>,
     own_interrupts: Option<CpuInterruptHandle>,
-    worker_affinity_mask: usize,
+    placement: HostThreadPlacement,
 }
 
 #[cfg(feature = "dynarmic")]
@@ -1999,7 +2007,7 @@ impl<'a> HostMultiCoreCpuEnv<'a> {
         core_id: u8,
         cntfrq_el0: u32,
         clock: Arc<SharedGuestClock>,
-        worker_affinity_mask: usize,
+        placement: HostThreadPlacement,
     ) -> Result<Self, HostMemoryError> {
         let cpu = HostCpuMemoryAdapter::new(host, core_id, 0, cntfrq_el0)?;
         let hle_ipc = host
@@ -2014,7 +2022,7 @@ impl<'a> HostMultiCoreCpuEnv<'a> {
             clock,
             icache_scratch: Vec::new(),
             own_interrupts: None,
-            worker_affinity_mask,
+            placement,
         })
     }
 }
@@ -2160,9 +2168,10 @@ impl MultiCoreCpuEnv for HostMultiCoreCpuEnv<'_> {
         self.own_interrupts = Some(own);
     }
     fn on_worker_thread_start(&mut self, _core_id: u8) {
-        if self.worker_affinity_mask != 0 {
-            let _ = pin_current_thread_to_mask(self.worker_affinity_mask);
-        }
+        let _ = pin_current_thread_to_mask(self.placement.guest_cpu_ahead);
+    }
+    fn on_translated_ahead(&mut self) {
+        let _ = pin_current_thread_to_mask(self.placement.guest_cpu_pool);
     }
     fn unlocked_ipc_memory(&mut self) -> Option<&mut dyn GuestMemoryAccess> {
         self.hle_ipc
@@ -22279,9 +22288,8 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     ));
     let raw_cores = make_cores(platform_facts, core_count)?;
     let mut core_pairs = Vec::with_capacity(usize::from(core_count));
-    let guest_cpu_mask =
-        HostThreadPlacement::current_host_for_split(policies.is_on(PolicyId::GpuDataImage))
-            .guest_cpu_pool;
+    let placement =
+        HostThreadPlacement::current_host_for_split(policies.is_on(PolicyId::GpuDataImage));
     for (idx, core) in raw_cores.into_iter().enumerate() {
         let core_id = u8::try_from(idx).unwrap_or(0);
         let env = HostMultiCoreCpuEnv::new(
@@ -22289,7 +22297,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
             core_id,
             platform_facts.cntfrq_hz,
             Arc::clone(&clock),
-            guest_cpu_mask,
+            placement,
         )
         .map_err(|err| format!("failed to open HostMultiCoreCpuEnv({core_id}): {err}"))?;
         core_pairs.push((core, env));
@@ -31288,7 +31296,7 @@ mod tests {
         let interrupts = CpuInterruptController::new(None);
         let cntfrq = super::PlatformFacts::SWITCH1.cntfrq_hz;
         let clock = std::sync::Arc::new(SharedGuestClock::new(cntfrq, 0));
-        let mut env = super::HostMultiCoreCpuEnv::new(&host, 0, cntfrq, clock, 0).unwrap();
+        let mut env = super::HostMultiCoreCpuEnv::new(&host, 0, cntfrq, clock, super::HostThreadPlacement::default()).unwrap();
         env.set_core_interrupts(interrupts.handle());
         assert!(interrupts.active().is_none());
         env.instruction_cache_op(
@@ -46595,6 +46603,24 @@ mod tests {
             drop(access);
             assert_eq!(submit.join().unwrap(), NvResult::Success);
         });
+    }
+
+    #[test]
+    fn the_guest_cores_have_the_smt_siblings_only_while_they_translate_ahead() {
+        use viberden_host_mem::select_physical_core_masks;
+
+        let guest = |cores: usize| {
+            let masks: Vec<usize> = (0..cores).map(|core| 0b11 << (2 * core)).collect();
+            let topo = select_physical_core_masks(&masks, &[0xFFFF], 0xFFFF);
+            let placed = super::HostThreadPlacement::from_topology_for_split(&topo, true);
+            (placed.guest_cpu_pool, placed.guest_cpu_ahead)
+        };
+        // Of eight physical cores the GPU has four, of seven it has three.
+        assert_eq!(guest(8), (0x0055, 0x00FF));
+        assert_eq!(guest(7), (0x0055, 0x00FF));
+        // Too few cores to leave any out, or to tie threads to them at all.
+        assert_eq!(guest(6), (0x0555, 0x0FFF));
+        assert_eq!(guest(3), (0, 0));
     }
 
     /// Who finds the number of writes as it was takes the pages for unwritten without a look.

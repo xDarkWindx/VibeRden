@@ -166,6 +166,10 @@ pub trait MultiCoreCpuEnv: CpuEnv {
     /// (e.g., to apply host physical-core thread placement).
     fn on_worker_thread_start(&mut self, _core_id: u8) {}
 
+    /// Optional hook invoked on the same thread once no code of earlier runs is left for the core to
+    /// translate while it has nothing else to do.
+    fn on_translated_ahead(&mut self) {}
+
     /// Optional per-core SPSC guest memory view allowing lock-free IPC Step 1 / Step 3 outside
     /// the global multi-core kernel lock.
     fn unlocked_ipc_memory(&mut self) -> Option<&mut dyn GuestMemoryAccess> {
@@ -1407,6 +1411,9 @@ fn run_core_worker<C, E, P, I, H>(
     H: GuestMemoryAccess,
 {
     env.on_worker_thread_start(core_id);
+    if ahead.is_done() {
+        env.on_translated_ahead();
+    }
     let core_idx = usize::from(core_id);
     // This core runs a thread that only borrows it while the owner's IPC request is served.
     let mut core_is_lent = false;
@@ -1533,6 +1540,9 @@ fn run_core_worker<C, E, P, I, H>(
                     if !ahead.is_done() {
                         drop(st);
                         ahead.go_on(core, &mut env);
+                        if ahead.is_done() {
+                            env.on_translated_ahead();
+                        }
                         st = lock_shared_measured(shared, &lock_metrics.other);
                         continue;
                     }

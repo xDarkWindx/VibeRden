@@ -35,6 +35,10 @@ UNIFORM(5) uint height;
 UNIFORM(6) uint layers;
 UNIFORM(7) uint layer_stride_blocks;
 UNIFORM(8) uint src_offset_blocks;
+// Where the image goes in dest_image.
+UNIFORM(9) uint dst_x;
+UNIFORM(10) uint dst_y;
+UNIFORM(11) uint dst_z;
 END_PUSH_CONSTANTS
 
 struct EncodingData {
@@ -1097,7 +1101,7 @@ void FillError(ivec3 coord) {
         for (uint i = 0; i < block_dims.x; i++) {
             const ivec3 dst_pos = coord + ivec3(i, j, 0);
             if (dst_pos.x < int(width) && dst_pos.y < int(height)) {
-                imageStore(dest_image, dst_pos, vec4(0.0, 0.0, 0.0, 0.0));
+                imageStore(dest_image, dst_pos + ivec3(dst_x, dst_y, dst_z), vec4(0.0, 0.0, 0.0, 0.0));
             }
         }
     }
@@ -1117,7 +1121,7 @@ void FillVoidExtentLDR(ivec3 coord) {
         for (uint i = 0; i < block_dims.x; i++) {
             const ivec3 dst_pos = coord + ivec3(i, j, 0);
             if (dst_pos.x < int(width) && dst_pos.y < int(height)) {
-                imageStore(dest_image, dst_pos, vec4(r, g, b, a));
+                imageStore(dest_image, dst_pos + ivec3(dst_x, dst_y, dst_z), vec4(r, g, b, a));
             }
         }
     }
@@ -1394,7 +1398,7 @@ void DecompressBlock(ivec3 coord) {
 
             const ivec3 dst_pos = coord + ivec3(i, j, 0);
             if (dst_pos.x < int(width) && dst_pos.y < int(height)) {
-                imageStore(dest_image, dst_pos, clamp(p, 0.0f, 1.0f).gbar);
+                imageStore(dest_image, dst_pos + ivec3(dst_x, dst_y, dst_z), clamp(p, 0.0f, 1.0f).gbar);
             }
         }
     }

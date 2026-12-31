@@ -25,35 +25,126 @@ type Res<T> = Result<T, E>;
 const ASTC_DECODER_SPV: &[u8] = include_bytes!("../shaders/astc_linear_decoder.spv");
 const BC_ENCODER_SPV: &[u8] = include_bytes!("../shaders/bc_encoder.spv");
 
-const ASTC_PUSH_BYTES: u32 = 36; // 9 x u32
-const BC_PUSH_BYTES: u32 = 24; // 6 x u32
+const ASTC_PUSH_BYTES: u32 = 48; // 12 x u32
+const BC_PUSH_BYTES: u32 = 36; // 9 x u32
 
-/// Most bytes the RGBA8 scratch image takes, unless a single layer already needs more. Arrays that
-/// do not fit are transcoded a slice of layers at a time: sizing the image for the widest mip times
-/// the most layers ever seen asked for several GiB once a game mixed a 6144x6144 texture with an
-/// array of dozens of small layers.
+/// Most bytes the RGBA8 scratch image takes, unless a single layer already needs more: sizing it for
+/// the widest level times the most layers ever seen asked for several GiB once a game mixed a
+/// 6144x6144 texture with an array of dozens of small layers.
 const SCRATCH_IMAGE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// Room for the whole chain of most textures and of several small ones.
+const SCRATCH_IMAGE_MIN: (u32, u32, u32) = (2048, 2048, 4);
 
-/// Extent and layer count of the scratch image that serves `need` (width, height, layers), grown
-/// from `cur`. A result equal to `cur` means the current image already serves.
-fn plan_scratch_image(cur: (u32, u32, u32), need: (u32, u32, u32)) -> (u32, u32, u32) {
-    let w = cur.0.max(need.0).max(256);
-    let h = cur.1.max(need.1).max(256);
+/// Extent and layer count of the scratch image that has room for a level of `need` (width, height),
+/// grown from `cur`. A result equal to `cur` means the current image already serves.
+fn plan_scratch_image(cur: (u32, u32, u32), need: (u32, u32)) -> (u32, u32, u32) {
+    let w = cur.0.max(need.0).max(SCRATCH_IMAGE_MIN.0);
+    let h = cur.1.max(need.1).max(SCRATCH_IMAGE_MIN.1);
     let layer_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
     let fit = SCRATCH_IMAGE_MAX_BYTES
         .checked_div(layer_bytes)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(1);
-    (w, h, cur.2.max(need.2).min(fit).max(1))
+    (w, h, SCRATCH_IMAGE_MIN.2.min(fit).max(1))
 }
 
-/// Splits `layers` into `(first, count)` passes of at most `per_pass` layers.
-fn layer_passes(layers: u32, per_pass: u32) -> impl Iterator<Item = (u32, u32)> {
-    let step = per_pass.max(1);
-    (0..layers.div_ceil(step)).map(move |i| {
-        let first = i.saturating_mul(step);
-        (first, layers.saturating_sub(first).min(step))
-    })
+/// Puts images side by side in the layers of the scratch image.
+struct Shelves {
+    size: (u32, u32, u32),
+    next: (u32, u32, u32),
+    height: u32,
+}
+
+impl Shelves {
+    const fn new(size: (u32, u32, u32)) -> Self {
+        Self {
+            size,
+            next: (0, 0, 0),
+            height: 0,
+        }
+    }
+
+    /// Where an image goes. `None` when there is no room left.
+    fn place(&mut self, width: u32, height: u32) -> Option<(u32, u32, u32)> {
+        let (mut x, mut y, mut z) = self.next;
+        let mut shelf = self.height;
+        if x.saturating_add(width) > self.size.0 {
+            (x, y, shelf) = (0, y.saturating_add(shelf), 0);
+        }
+        if y.saturating_add(height) > self.size.1 {
+            (x, y, z, shelf) = (0, 0, z.saturating_add(1), 0);
+        }
+        if z >= self.size.2 || width > self.size.0 || height > self.size.1 {
+            return None;
+        }
+        self.height = shelf.max(height);
+        self.next = (x.saturating_add(width), y, z);
+        Some((x, y, z))
+    }
+}
+
+/// One layer of one level of a texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slice {
+    item: usize,
+    region: usize,
+    layer: u32,
+    /// In the scratch image.
+    place: (u32, u32, u32),
+    /// In the scratch buffer, in blocks.
+    first_block: u32,
+}
+
+/// Slices that are in the scratch image at the same time.
+#[derive(Debug, Default)]
+struct Round {
+    slices: Vec<Slice>,
+    blocks: u32,
+}
+
+/// Splits the slices of all `items` into rounds. The card converts those of a round side by side: it
+/// stands still between two steps that wait for each other, and a texture has a dozen levels, most
+/// of them tiny.
+fn plan_rounds(items: &[AstcGpuUploadItem<'_>], scratch: (u32, u32, u32)) -> Res<Vec<Round>> {
+    let mut rounds = Vec::new();
+    let mut round = Round::default();
+    let mut shelves = Shelves::new(scratch);
+    for (item, upload) in items.iter().enumerate() {
+        for (region, r) in upload.mip_regions.iter().enumerate() {
+            let size = (r.width.max(1), r.height.max(1));
+            let blocks = size
+                .0
+                .div_ceil(4)
+                .checked_mul(size.1.div_ceil(4))
+                .ok_or(E::RecorderStateViolation("astc_gpu_slice_too_big"))?;
+            for layer in 0..upload.array_layers.saturating_mul(r.depth).max(1) {
+                let place = if let Some(place) = shelves.place(size.0, size.1) {
+                    place
+                } else {
+                    rounds.push(std::mem::take(&mut round));
+                    shelves = Shelves::new(scratch);
+                    shelves
+                        .place(size.0, size.1)
+                        .ok_or(E::RecorderStateViolation("astc_gpu_slice_too_big"))?
+                };
+                round.slices.push(Slice {
+                    item,
+                    region,
+                    layer,
+                    place,
+                    first_block: round.blocks,
+                });
+                round.blocks = round
+                    .blocks
+                    .checked_add(blocks)
+                    .ok_or(E::RecorderStateViolation("astc_gpu_slice_too_big"))?;
+            }
+        }
+    }
+    if !round.slices.is_empty() {
+        rounds.push(round);
+    }
+    Ok(rounds)
 }
 
 fn bytes_to_spv_words(bytes: &[u8]) -> Res<Vec<u32>> {
@@ -271,21 +362,15 @@ impl AstcGpuTranscoder {
         unsafe { dev.destroy_descriptor_set_layout(self.ds_layout_astc, None) };
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each argument is one field of the Vulkan image it creates"
-    )]
     fn ensure_scratch_image(
         &mut self,
         ctx: &VkHeadlessContext,
         dev: &ash::Device,
         cb: vk::CommandBuffer,
-        req_w: u32,
-        req_h: u32,
-        req_layers: u32,
+        (req_w, req_h): (u32, u32),
         retired_images: &mut Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
     ) -> Res<vk::ImageView> {
-        let planned = plan_scratch_image(self.scratch_img_dims, (req_w, req_h, req_layers));
+        let planned = plan_scratch_image(self.scratch_img_dims, (req_w, req_h));
         if let Some((_, _, view)) = self.scratch_img
             && planned == self.scratch_img_dims
         {
@@ -410,44 +495,21 @@ impl AstcGpuTranscoder {
             return Ok(());
         }
 
-        // Pre-compute peak scratch image dimensions, peak BC3 buffer bytes, and distinct input buffers.
-        let mut max_w = 1_u32;
-        let mut max_h = 1_u32;
-        let mut max_layers = 1_u32;
+        let mut widest = (1_u32, 1_u32);
         let mut unique_staging: Vec<vk::Buffer> = Vec::new();
         for item in items {
             if !unique_staging.contains(&item.staging_buf) {
                 unique_staging.push(item.staging_buf);
             }
             for r in item.mip_regions {
-                let layers = item.array_layers.saturating_mul(r.depth).max(1);
-                max_w = max_w.max(r.width.max(1));
-                max_h = max_h.max(r.height.max(1));
-                max_layers = max_layers.max(layers);
+                widest = (widest.0.max(r.width), widest.1.max(r.height));
             }
         }
-
-        let scratch_view =
-            self.ensure_scratch_image(ctx, dev, cb, max_w, max_h, max_layers, retired_images)?;
-        let layers_per_pass = self.scratch_img_dims.2;
-        let mut max_bc3_bytes = 0_u64;
-        for item in items {
-            for r in item.mip_regions {
-                let layers = item
-                    .array_layers
-                    .saturating_mul(r.depth)
-                    .clamp(1, layers_per_pass.max(1));
-                let bc_bx = u64::from(r.width.div_ceil(4).max(1));
-                let bc_by = u64::from(r.height.div_ceil(4).max(1));
-                let mip_bc3 = bc_bx
-                    .saturating_mul(bc_by)
-                    .saturating_mul(16)
-                    .saturating_mul(u64::from(layers));
-                max_bc3_bytes = max_bc3_bytes.max(mip_bc3);
-            }
-        }
-
-        let scratch_bc3 = self.ensure_scratch_bc3(ctx, max_bc3_bytes, retired_bufs)?;
+        let scratch_view = self.ensure_scratch_image(ctx, dev, cb, widest, retired_images)?;
+        let rounds = plan_rounds(items, self.scratch_img_dims)?;
+        let most_blocks = rounds.iter().map(|round| round.blocks).max().unwrap_or(0);
+        let scratch_bc3 =
+            self.ensure_scratch_bc3(ctx, u64::from(most_blocks).saturating_mul(16), retired_bufs)?;
 
         // Allocate one tiny descriptor pool for this batch: 1 ASTC set per distinct staging buffer + 1 BC set.
         let astc_set_count = u32::try_from(unique_staging.len()).unwrap_or(1).max(1);
@@ -536,286 +598,355 @@ impl AstcGpuTranscoder {
             unsafe { dev.update_descriptor_sets(&writes, &[]) };
         }
 
+        let whole = |item: &AstcGpuUploadItem<'_>| vk::ImageSubresourceRange {
+            aspect_mask: item.aspect,
+            base_mip_level: 0,
+            level_count: item.mip_levels,
+            base_array_layer: 0,
+            layer_count: item.array_layers,
+        };
+        let to_transfer: Vec<vk::ImageMemoryBarrier<'_>> = items
+            .iter()
+            .map(|item| {
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(item.dst_image)
+                    .subresource_range(whole(item))
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            })
+            .collect();
+        // SAFETY: the images are new, and `cb` is recording outside any render pass.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_transfer,
+            );
+        }
+        for round in &rounds {
+            self.record_round(dev, cb, items, round, &astc_sets, ds_bc, scratch_bc3)?;
+        }
         for item in items {
-            let Some(&ds_astc) = astc_sets.get(&item.staging_buf.as_raw()) else {
-                return Err(E::RecorderStateViolation(
-                    "missing_astc_gpu_input_descriptor_set",
-                ));
-            };
-            let full_range = vk::ImageSubresourceRange {
-                aspect_mask: item.aspect,
-                base_mip_level: 0,
-                level_count: item.mip_levels,
-                base_array_layer: 0,
-                layer_count: item.array_layers,
-            };
-            let dst_to_transfer = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(item.dst_image)
-                .subresource_range(full_range)
-                .src_access_mask(vk::AccessFlags::empty())
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-            // SAFETY: Transition newly created `dst_image` to `TRANSFER_DST_OPTIMAL` outside render pass.
+            cmd_tex_to_shader_read_range(dev, cb, item.dst_image, whole(item));
+        }
+        Ok(())
+    }
+
+    /// Decodes, encodes and copies the slices of one round, each step for all of them.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what the batch made for all of its rounds"
+    )]
+    fn record_round(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        items: &[AstcGpuUploadItem<'_>],
+        round: &Round,
+        astc_sets: &FxHashMap<u64, vk::DescriptorSet>,
+        ds_bc: vk::DescriptorSet,
+        scratch_bc3: vk::Buffer,
+    ) -> Res<()> {
+        let barrier = |from, from_access, to, to_access| {
+            let memory = vk::MemoryBarrier::default()
+                .src_access_mask(from_access)
+                .dst_access_mask(to_access);
+            // SAFETY: `cb` is recording outside any render pass.
             unsafe {
                 dev.cmd_pipeline_barrier(
                     cb,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
+                    from,
+                    to,
                     vk::DependencyFlags::empty(),
+                    &[memory],
                     &[],
                     &[],
-                    &[dst_to_transfer],
                 );
             }
+        };
+        let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
+        let transfer = vk::PipelineStageFlags::TRANSFER;
+        let missing = || E::RecorderStateViolation("missing_astc_gpu_slice");
+        let of = |slice: &Slice| {
+            let item = items.get(slice.item).ok_or_else(missing)?;
+            let region = item.mip_regions.get(slice.region).ok_or_else(missing)?;
+            Ok::<_, E>((item, region))
+        };
 
-            let (block_w, block_h) = item.block_dims;
-            for r in item.mip_regions {
-                let all_layers = item.array_layers.saturating_mul(r.depth).max(1);
-                let byte_off = item.staging_off.saturating_add(r.buffer_offset);
-                if !byte_off.is_multiple_of(16) {
-                    return Err(E::RecorderStateViolation(
-                        "unaligned_astc_gpu_staging_offset",
-                    ));
+        // An earlier round, of this batch or of another one in `cb`, may still read both.
+        barrier(
+            compute.bitor(transfer),
+            vk::AccessFlags::SHADER_READ
+                .bitor(vk::AccessFlags::SHADER_WRITE)
+                .bitor(vk::AccessFlags::TRANSFER_READ),
+            compute,
+            vk::AccessFlags::SHADER_WRITE,
+        );
+        // SAFETY: `self.pipe_astc` is a compute pipeline on `dev`.
+        unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_astc) };
+        let mut bound = vk::Buffer::null();
+        for slice in &round.slices {
+            let (item, r) = of(slice)?;
+            if item.staging_buf != bound {
+                let set = astc_sets
+                    .get(&item.staging_buf.as_raw())
+                    .ok_or_else(missing)?;
+                // SAFETY: `set` matches set 0 of `self.pipe_layout_astc`.
+                unsafe {
+                    dev.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.pipe_layout_astc,
+                        0,
+                        &[*set],
+                        &[],
+                    );
                 }
-                let first_block = u32::try_from(byte_off / 16)
-                    .map_err(|_| E::RecorderStateViolation("astc_gpu_staging_offset_overflow"))?;
-                let astc_bx = r.width.div_ceil(block_w).max(1);
-                let astc_by = r.height.div_ceil(block_h).max(1);
-                let layer_stride_blocks = astc_bx.saturating_mul(astc_by);
+                bound = item.staging_buf;
+            }
+            let start = item.staging_off.saturating_add(r.buffer_offset);
+            if !start.is_multiple_of(16) {
+                return Err(E::RecorderStateViolation(
+                    "unaligned_astc_gpu_staging_offset",
+                ));
+            }
+            let (block_w, block_h) = item.block_dims;
+            let blocks_x = r.width.div_ceil(block_w).max(1);
+            let blocks_y = r.height.div_ceil(block_h).max(1);
+            let layer_blocks = blocks_x.saturating_mul(blocks_y);
+            let first_block = u32::try_from(start / 16)
+                .ok()
+                .and_then(|first| first.checked_add(slice.layer.checked_mul(layer_blocks)?))
+                .ok_or(E::RecorderStateViolation(
+                    "astc_gpu_staging_offset_overflow",
+                ))?;
+            let (x, y, z) = slice.place;
+            push_and_dispatch(
+                dev,
+                cb,
+                self.pipe_layout_astc,
+                &[
+                    block_w,
+                    block_h,
+                    blocks_x,
+                    blocks_y,
+                    r.width,
+                    r.height,
+                    1,
+                    layer_blocks,
+                    first_block,
+                    x,
+                    y,
+                    z,
+                ],
+                (blocks_x, blocks_y),
+            );
+        }
 
-                for (first_layer, layers) in layer_passes(all_layers, layers_per_pass) {
-                    let src_offset_blocks =
-                        first_block.saturating_add(first_layer.saturating_mul(layer_stride_blocks));
-                    // Ensure any prior BC3 compute read of `scratch_img` and transfer read of
-                    // `scratch_bc3` (including from an earlier `record_batch` in the same command
-                    // buffer) complete before overwriting them for this mip.
-                    let reuse_barrier = vk::MemoryBarrier::default()
-                        .src_access_mask(
-                            vk::AccessFlags::SHADER_READ
-                                .bitor(vk::AccessFlags::SHADER_WRITE)
-                                .bitor(vk::AccessFlags::TRANSFER_READ),
-                        )
-                        .dst_access_mask(vk::AccessFlags::SHADER_WRITE);
-                    // SAFETY: Synchronizes scratch image/buffer reuse across mips and batches.
-                    unsafe {
-                        dev.cmd_pipeline_barrier(
-                            cb,
-                            vk::PipelineStageFlags::COMPUTE_SHADER
-                                .bitor(vk::PipelineStageFlags::TRANSFER),
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::DependencyFlags::empty(),
-                            &[reuse_barrier],
-                            &[],
-                            &[],
-                        );
-                    }
+        barrier(
+            compute,
+            vk::AccessFlags::SHADER_WRITE,
+            compute,
+            vk::AccessFlags::SHADER_READ,
+        );
+        // SAFETY: `self.pipe_bc` is a compute pipeline on `dev`.
+        unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_bc) };
+        // SAFETY: `ds_bc` matches set 0 of `self.pipe_layout_bc`.
+        unsafe {
+            dev.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipe_layout_bc,
+                0,
+                &[ds_bc],
+                &[],
+            );
+        }
+        for slice in &round.slices {
+            let (_, r) = of(slice)?;
+            let blocks_x = r.width.div_ceil(4).max(1);
+            let blocks_y = r.height.div_ceil(4).max(1);
+            let (x, y, z) = slice.place;
+            push_and_dispatch(
+                dev,
+                cb,
+                self.pipe_layout_bc,
+                &[
+                    blocks_x,
+                    blocks_y,
+                    r.width,
+                    r.height,
+                    1,
+                    slice.first_block.saturating_mul(2),
+                    x,
+                    y,
+                    z,
+                ],
+                (blocks_x, blocks_y),
+            );
+        }
 
-                    // Pass 1: ASTC linear decode -> scratch RGBA8 image2DArray.
-                    // SAFETY: `self.pipe_astc` is a valid compute pipeline on `dev`.
-                    unsafe {
-                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_astc);
-                    }
-                    // SAFETY: `ds_astc` matches `self.pipe_layout_astc` set 0.
-                    unsafe {
-                        dev.cmd_bind_descriptor_sets(
-                            cb,
-                            vk::PipelineBindPoint::COMPUTE,
-                            self.pipe_layout_astc,
-                            0,
-                            &[ds_astc],
-                            &[],
-                        );
-                    }
-                    let astc_pc_words: [u32; 9] = [
-                        block_w,
-                        block_h,
-                        astc_bx,
-                        astc_by,
-                        r.width,
-                        r.height,
-                        layers,
-                        layer_stride_blocks,
-                        src_offset_blocks,
-                    ];
-                    let mut astc_pc_bytes = [0_u8; 36];
-                    for (i, w) in astc_pc_words.iter().enumerate() {
-                        let base = i.saturating_mul(4);
-                        if let Some(dst) = astc_pc_bytes.get_mut(base..base.saturating_add(4)) {
-                            dst.copy_from_slice(&w.to_ne_bytes());
-                        }
-                    }
-                    // SAFETY: Push constant range `[0..36)` matches `self.pipe_layout_astc`.
-                    unsafe {
-                        dev.cmd_push_constants(
-                            cb,
-                            self.pipe_layout_astc,
-                            vk::ShaderStageFlags::COMPUTE,
-                            0,
-                            &astc_pc_bytes,
-                        );
-                    }
-                    // SAFETY: Compute pipeline, set 0, and push constants are bound; workgroups >= 1.
-                    unsafe {
-                        dev.cmd_dispatch(cb, astc_bx.div_ceil(8), astc_by.div_ceil(8), layers);
-                    }
-
-                    // Barrier: Pass 1 imageStore -> Pass 2 imageLoad.
-                    let mid_barrier = vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ);
-                    // SAFETY: Synchronizes ASTC decode writes to `scratch_img` before BC3 encode reads.
-                    unsafe {
-                        dev.cmd_pipeline_barrier(
-                            cb,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::DependencyFlags::empty(),
-                            &[mid_barrier],
-                            &[],
-                            &[],
-                        );
-                    }
-
-                    // Pass 2: BC3 encode -> scratch BC3 buffer.
-                    // SAFETY: `self.pipe_bc` is a valid compute pipeline on `dev`.
-                    unsafe {
-                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_bc);
-                    }
-                    // SAFETY: `ds_bc` matches `self.pipe_layout_bc` set 0.
-                    unsafe {
-                        dev.cmd_bind_descriptor_sets(
-                            cb,
-                            vk::PipelineBindPoint::COMPUTE,
-                            self.pipe_layout_bc,
-                            0,
-                            &[ds_bc],
-                            &[],
-                        );
-                    }
-                    let bc_bx = r.width.div_ceil(4).max(1);
-                    let bc_by = r.height.div_ceil(4).max(1);
-                    let bc_pc_words: [u32; 6] = [bc_bx, bc_by, r.width, r.height, 1, 0];
-                    let mut bc_pc_bytes = [0_u8; 24];
-                    for (i, w) in bc_pc_words.iter().enumerate() {
-                        let base = i.saturating_mul(4);
-                        if let Some(dst) = bc_pc_bytes.get_mut(base..base.saturating_add(4)) {
-                            dst.copy_from_slice(&w.to_ne_bytes());
-                        }
-                    }
-                    // SAFETY: Push constant range `[0..24)` matches `self.pipe_layout_bc`.
-                    unsafe {
-                        dev.cmd_push_constants(
-                            cb,
-                            self.pipe_layout_bc,
-                            vk::ShaderStageFlags::COMPUTE,
-                            0,
-                            &bc_pc_bytes,
-                        );
-                    }
-                    // SAFETY: Compute pipeline, set 0, and push constants are bound; workgroups >= 1.
-                    unsafe {
-                        dev.cmd_dispatch(cb, bc_bx.div_ceil(8), bc_by.div_ceil(8), layers);
-                    }
-
-                    // Barrier: Pass 2 BC3 SSBO write -> transfer read.
-                    let copy_barrier = vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-                    // SAFETY: Synchronizes BC3 compute output before `cmd_copy_buffer_to_image`.
-                    unsafe {
-                        dev.cmd_pipeline_barrier(
-                            cb,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::PipelineStageFlags::TRANSFER,
-                            vk::DependencyFlags::empty(),
-                            &[copy_barrier],
-                            &[],
-                            &[],
-                        );
-                    }
-
-                    // A volume holds its slices along z, an array along its layers.
-                    let volume = r.depth > 1;
-                    let copy = vk::BufferImageCopy::default()
-                        .buffer_offset(0)
-                        .buffer_row_length(0)
-                        .buffer_image_height(0)
+        barrier(
+            compute,
+            vk::AccessFlags::SHADER_WRITE,
+            transfer,
+            vk::AccessFlags::TRANSFER_READ,
+        );
+        for slices in round.slices.chunk_by(|a, b| a.item == b.item) {
+            let mut image = vk::Image::null();
+            let mut copies = Vec::with_capacity(slices.len());
+            for slice in slices {
+                let (item, r) = of(slice)?;
+                image = item.dst_image;
+                // A volume holds its slices along z, an array along its layers.
+                let (layer, z) = if r.depth > 1 {
+                    (0, i32::try_from(slice.layer).unwrap_or(i32::MAX))
+                } else {
+                    (slice.layer, 0)
+                };
+                copies.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(u64::from(slice.first_block).saturating_mul(16))
                         .image_subresource(vk::ImageSubresourceLayers {
                             aspect_mask: item.aspect,
                             mip_level: r.mip_level,
-                            base_array_layer: if volume { 0 } else { first_layer },
-                            layer_count: if volume { 1 } else { layers },
+                            base_array_layer: layer,
+                            layer_count: 1,
                         })
-                        .image_offset(vk::Offset3D {
-                            x: 0,
-                            y: 0,
-                            z: if volume {
-                                i32::try_from(first_layer).unwrap_or(i32::MAX)
-                            } else {
-                                0
-                            },
-                        })
+                        .image_offset(vk::Offset3D { x: 0, y: 0, z })
                         .image_extent(vk::Extent3D {
                             width: r.width,
                             height: r.height,
-                            depth: if volume { layers } else { 1 },
-                        });
-                    // SAFETY: `scratch_bc3` holds `bc_bx * bc_by * 16 * layers` bytes and `dst_image` is `TRANSFER_DST_OPTIMAL`.
-                    unsafe {
-                        dev.cmd_copy_buffer_to_image(
-                            cb,
-                            scratch_bc3,
-                            item.dst_image,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            &[copy],
-                        );
-                    }
-                }
+                            depth: 1,
+                        }),
+                );
             }
-
-            cmd_tex_to_shader_read_range(dev, cb, item.dst_image, full_range);
+            // SAFETY: `plan_rounds` gave every slice its own blocks of `scratch_bc3`, and `image`
+            // is in `TRANSFER_DST_OPTIMAL`.
+            unsafe {
+                dev.cmd_copy_buffer_to_image(
+                    cb,
+                    scratch_bc3,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copies,
+                );
+            }
         }
         Ok(())
     }
 }
 
+/// Runs the bound pipeline over `blocks`, with 8x8 of them to a group.
+fn push_and_dispatch(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    layout: vk::PipelineLayout,
+    words: &[u32],
+    blocks: (u32, u32),
+) {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    // SAFETY: `words` is the whole push constant range of `layout`.
+    unsafe { dev.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes) };
+    // SAFETY: pipeline, set 0 and push constants are bound, and `cb` is outside any render pass.
+    unsafe { dev.cmd_dispatch(cb, blocks.0.div_ceil(8), blocks.1.div_ceil(8), 1) };
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SCRATCH_IMAGE_MAX_BYTES, layer_passes, plan_scratch_image};
-
-    fn bytes((w, h, layers): (u32, u32, u32)) -> u64 {
-        [h, layers, 4]
-            .iter()
-            .fold(u64::from(w), |n, &x| n.saturating_mul(u64::from(x)))
-    }
+    use super::{
+        AstcGpuUploadItem, SCRATCH_IMAGE_MAX_BYTES, Shelves, plan_rounds, plan_scratch_image, vk,
+    };
+    use crate::maxwell_3d_state::Maxwell3dMipCopyRegion;
 
     #[test]
-    fn scratch_image_stays_small_when_wide_textures_meet_deep_arrays() {
-        // Ocarina of Time: a 6144x6144 texture after an array of 96 layers asked for 13.5 GiB.
-        let array = plan_scratch_image((0, 0, 0), (512, 512, 96));
-        assert_eq!(array, (512, 512, 96));
-        let wide = plan_scratch_image(array, (6144, 6144, 1));
+    fn scratch_image_stays_small_when_wide_textures_come() {
+        let first = plan_scratch_image((0, 0, 0), (512, 512));
+        assert_eq!(first, (2048, 2048, 4));
+        assert_eq!(plan_scratch_image(first, (2048, 1)), first, "no regrowth");
+        let wide = plan_scratch_image(first, (6144, 6144));
         assert_eq!(wide, (6144, 6144, 1), "one layer is the least it can hold");
-        assert_eq!(
-            plan_scratch_image(wide, (512, 512, 96)),
-            wide,
-            "no regrowth"
-        );
-
-        let mid = plan_scratch_image((0, 0, 0), (2048, 1024, 64));
-        assert_eq!(mid, (2048, 1024, 16));
-        assert_eq!(bytes(mid), SCRATCH_IMAGE_MAX_BYTES);
-        assert_eq!(plan_scratch_image((0, 0, 0), (1, 1, 0)), (256, 256, 1));
+        assert_eq!(plan_scratch_image(wide, (512, 512)), wide);
+        let (w, h, layers) = plan_scratch_image(first, (4096, 100));
+        assert_eq!((w, h, layers), (4096, 2048, 4));
+        assert!(u64::from(w * h * layers) * 4 <= SCRATCH_IMAGE_MAX_BYTES);
     }
 
     #[test]
-    fn layer_passes_cover_each_layer_once() {
-        let passes: Vec<_> = layer_passes(10, 4).collect();
-        assert_eq!(passes, [(0, 4), (4, 4), (8, 2)]);
-        assert_eq!(layer_passes(3, 16).collect::<Vec<_>>(), [(0, 3)]);
-        assert_eq!(layer_passes(2, 0).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
+    fn shelves_fill_a_row_then_the_next_and_then_a_layer() {
+        let mut shelves = Shelves::new((8, 8, 2));
+        let places =
+            [(4, 4), (4, 2), (2, 4), (8, 4), (8, 8), (1, 1)].map(|(w, h)| shelves.place(w, h));
+        assert_eq!(
+            places,
+            [
+                Some((0, 0, 0)),
+                Some((4, 0, 0)),
+                Some((0, 4, 0)),
+                Some((0, 0, 1)),
+                None,
+                Some((0, 4, 1)),
+            ]
+        );
+        assert_eq!(Shelves::new((8, 8, 2)).place(9, 1), None);
+    }
+
+    #[test]
+    fn no_two_slices_of_a_round_share_texels_or_blocks() {
+        let level = |mip_level: u32, size: u32| Maxwell3dMipCopyRegion {
+            mip_level,
+            width: size,
+            height: size,
+            depth: 1,
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+        };
+        let chain: Vec<_> = (0..11).map(|i| level(i, 1024 >> i)).collect();
+        let item = |array_layers| AstcGpuUploadItem {
+            dst_image: vk::Image::null(),
+            staging_buf: vk::Buffer::null(),
+            staging_off: 0,
+            aspect: vk::ImageAspectFlags::COLOR,
+            mip_levels: 11,
+            array_layers,
+            block_dims: (8, 8),
+            mip_regions: &chain,
+        };
+        let items = [item(1), item(6), item(20)];
+        let rounds = plan_rounds(&items, (2048, 2048, 4)).unwrap();
+        assert_eq!(
+            rounds.iter().map(|round| round.slices.len()).sum::<usize>(),
+            27 * 11
+        );
+        assert!(rounds.len() > 1);
+        for round in &rounds {
+            let size = |region: usize| chain[region].width;
+            let mut blocks = 0;
+            for (i, a) in round.slices.iter().enumerate() {
+                assert_eq!(a.first_block, blocks);
+                blocks += size(a.region).div_ceil(4).pow(2);
+                let end =
+                    |s: &super::Slice| (s.place.0 + size(s.region), s.place.1 + size(s.region));
+                assert!(end(a).0 <= 2048 && end(a).1 <= 2048 && a.place.2 < 4);
+                for b in &round.slices[..i] {
+                    let apart = a.place.2 != b.place.2
+                        || end(a).0 <= b.place.0
+                        || end(b).0 <= a.place.0
+                        || end(a).1 <= b.place.1
+                        || end(b).1 <= a.place.1;
+                    assert!(apart, "{a:?} {b:?}");
+                }
+            }
+            assert_eq!(round.blocks, blocks);
+        }
     }
 }

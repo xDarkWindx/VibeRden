@@ -26,6 +26,10 @@ layout (push_constant) uniform PushConstants {
     uint height;
     uint bc3;
     uint out_offset; // in 8-byte units
+    // Where the image is in source.
+    uint src_x;
+    uint src_y;
+    uint src_z;
 };
 
 // BC1 punch-through: a texel below this alpha is transparent (127 is, 128 is not).
@@ -181,7 +185,7 @@ void main() {
         for (int x = 0; x < 4; ++x) {
             // Edge blocks repeat the last row/column so padding doesn't widen the endpoints.
             const ivec2 coord = min(base + ivec2(x, y), last);
-            texels[y * 4 + x] = imageLoad(source, ivec3(coord, int(id.z)));
+            texels[y * 4 + x] = imageLoad(source, ivec3(coord, int(id.z)) + ivec3(src_x, src_y, src_z));
             any_transparent = any_transparent || IsTransparent(texels[y * 4 + x]);
         }
     }

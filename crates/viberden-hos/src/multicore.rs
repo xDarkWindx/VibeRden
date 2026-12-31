@@ -1418,6 +1418,12 @@ fn run_core_worker<C, E, P, I, H>(
                     return;
                 };
                 let mut need_load_ctx = switching;
+                if pending_wb != PendingSvcWriteback::None
+                    && let Some(ctx) = pending_set_ctx.take()
+                    && let Some(ts) = st.threads.get_mut(&next_handle)
+                {
+                    ts.ctx = ctx;
+                }
                 match pending_wb {
                     PendingSvcWriteback::None => {}
                     PendingSvcWriteback::WaitSync => {

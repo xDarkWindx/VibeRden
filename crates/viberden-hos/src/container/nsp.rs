@@ -982,12 +982,25 @@ mod tests {
             Err(ContainerError::MissingKey("titlekey"))
         );
 
-        // Missing key_area_key_application
+        // Missing key_area_key_application, of an archive with a section that needs it
         let only_hdr_key = KeySet {
             header_key: Some(header_key),
             ..KeySet::default()
         };
-        let nsp_missing_kak = build_synthetic_pfs0(&[("prog.nca", &no_exefs)]);
+        let encrypted = build_synthetic_nca(&SyntheticNcaSpec {
+            content_type: NcaContentType::Program,
+            title_id: 1,
+            key_generation_old: 3,
+            key_generation_new: 0,
+            rights_id: [0u8; 16],
+            encryption_type: NcaEncryptionType::AesCtr as u8,
+            exefs_files: Some(&[("main.npdm", b"x")]),
+            romfs_payload: None,
+            section_key_plain: [0x11u8; 16],
+            kak_app,
+            header_key,
+        });
+        let nsp_missing_kak = build_synthetic_pfs0(&[("prog.nca", &encrypted)]);
         assert_eq!(
             NspProgramExtractor::extract(Cursor::new(nsp_missing_kak), &only_hdr_key),
             Err(ContainerError::MissingKey("key_area_key_application"))

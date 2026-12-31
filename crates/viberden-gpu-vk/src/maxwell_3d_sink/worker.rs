@@ -2980,10 +2980,10 @@ impl WorkerState {
     }
 
     fn has_unlanded_eager_ssbos(&self) -> bool {
-        self.eager_land_armed
-            && self.has_early_ssbo_lander.load(Ordering::Relaxed)
+        self.has_early_ssbo_lander.load(Ordering::Relaxed)
             && self.session.as_ref().is_some_and(|session| {
-                session.has_pending_eager_readbacks() || session.has_pending_eager_ssbo_readbacks()
+                (self.eager_land_armed && session.has_pending_eager_readbacks())
+                    || session.has_pending_eager_ssbo_readbacks()
             })
     }
 
@@ -3031,13 +3031,13 @@ impl WorkerState {
             self.note_async_error(done);
             self.sync_resident_batch_flushes();
         }
-        if self.eager_land_armed
-            && self.has_early_ssbo_lander.load(Ordering::Relaxed)
+        if self.has_early_ssbo_lander.load(Ordering::Relaxed)
             && let Some(session) = self.session.as_mut()
             && session.has_pending_eager_ssbo_readbacks()
         {
             let done =
                 session.submit_if_eager_ssbo_pending(crate::maxwell_3d::SubmitCause::IdleEager);
+            self.eager_land_armed = true;
             self.note_async_error(done);
             self.sync_resident_batch_flushes();
         }
@@ -3543,6 +3543,9 @@ impl WorkerState {
                 if slot.is_none() {
                     *slot = Some(err.to_string());
                 }
+            }
+            if session.has_pending_eager_readbacks() {
+                self.eager_land_armed = true;
             }
             self.sync_resident_batch_flushes();
         }
@@ -4268,6 +4271,10 @@ impl WorkerState {
                         if slot.is_none() {
                             *slot = Some(err.to_string());
                         }
+                    }
+                    if !session.has_active_render_pass() {
+                        let done = session.submit_recorded_reports();
+                        self.note_async_error(done);
                     }
                     self.sync_resident_batch_flushes();
                 }

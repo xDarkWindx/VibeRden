@@ -1717,7 +1717,17 @@ impl Maxwell3dVkSession {
             self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::SsboRb)?;
         }
         match self.resident_ssbos.early_copies_of(&jobs) {
-            Some(fence) => self.wait_for_early_copies(fence),
+            Some(fence) => {
+                // Re-arm any previously refused (still current) eager copy covering `jobs` so the
+                // caller's immediate `finish_copies()` lands it instead of falling back to a
+                // synchronous `SubmitGate` + `readback_dirty_resident_ssbos` round-trip.
+                for &(cid, ..) in &jobs {
+                    if let Some(early) = self.resident_ssbos.eager_readbacks.get_mut(&cid) {
+                        early.refused = false;
+                    }
+                }
+                self.wait_for_early_copies(fence)
+            }
             None => Ok(()),
         }
     }

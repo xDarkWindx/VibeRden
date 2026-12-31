@@ -806,7 +806,7 @@ impl ZPassLedger {
         }
     }
 
-    fn records_report_of(&self, ids: Option<&[u64]>) -> bool {
+    pub(super) fn records_report_of(&self, ids: Option<&[u64]>) -> bool {
         self.recording.iter().any(|event| {
             matches!(event, CounterEvent::Report(_, target)
                 if ids.is_none_or(|ids| ids.contains(&target.page)))

@@ -772,7 +772,19 @@ impl DynamicGpuProducerLander {
                             .wait_images_for_dirty_ssbos(&page_range, false, true, None)
                             .map_err(|err| fail("ssbo image wait", &err))?
                     };
-                    cb_handle.wait_for_dirty_ssbos(&page_range);
+                    let waited_ssbo = cb_handle.wait_for_dirty_ssbos(&page_range);
+                    // If `wait_for_dirty_ssbos` already early-landed the faulted SSBO/report and
+                    // no dirty surface or remaining dirty SSBO overlaps `page_range`, skip
+                    // `SubmitGate::access_results()` so `gpu-back` and `gpu-image` do not stall.
+                    // If another producer raced in `PageLedger`, `HostMemory` retries with
+                    // `keep_producers_away()` set, which enters `access_results()` below.
+                    if waited_ssbo
+                        && !cb_gate.is_keeping_producers_away()
+                        && !cb_handle.overlaps_dirty_phys_ranges(&page_range)
+                        && !cb_handle.overlaps_dirty_ssbo_phys_ranges(&page_range)
+                    {
+                        break;
+                    }
                     let access = cb_gate.access_results();
                     let surf_n = cb_handle
                         .land_overlapping_phys_ranges_with_rearm(

@@ -1257,13 +1257,21 @@ impl VkMaxwell3dLandHandle {
                     .clone();
                 if let Some(tx) = tx {
                     let _ = self.pending_async.flush_with_tx(&tx);
-                    let _ = tx.send(WorkerMsg::ForgetLeftoversAsync(Box::new(
-                        super::worker::ForgetLeftoversAsyncMsg {
-                            forget_seq,
-                            target_ids,
-                            phys_ranges: phys_ranges.to_vec(),
-                        },
-                    )));
+                    let expected = forgotten.clone();
+                    if tx
+                        .send(WorkerMsg::ForgetLeftoversAsync(Box::new(
+                            super::worker::ForgetLeftoversAsyncMsg {
+                                forget_seq,
+                                target_ids,
+                                phys_ranges: phys_ranges.to_vec(),
+                                expected,
+                            },
+                        )))
+                        .is_ok()
+                    {
+                        self.dirty_surfaces
+                            .publish_mirror_forget(forget_seq, forgotten.clone());
+                    }
                 }
                 self.perf
                     .forgotten_leftovers

@@ -147,6 +147,71 @@ impl SurfaceMirror {
         self.update(added, removed);
     }
 
+    /// Applies an async `ForgetLeftoversAsync` delta locally to `SurfaceMirror`, matching
+    /// `Maxwell3dVkSession::forget_leftovers_for_ids` (clears `dirty_on_gpu` on discarded IDs and
+    /// subtracts cut physical ranges from trimmed partial surfaces). Returns
+    /// `(any_discarded, any_trimmed, touched_phys_ranges)`.
+    pub(super) fn apply_forgotten_leftovers(
+        &mut self,
+        forgotten: &crate::maxwell_3d::ForgottenLeftovers,
+        touched_phys_out: &mut Vec<(u64, u64)>,
+    ) -> (bool, bool) {
+        let mut any_discarded = false;
+        let mut any_trimmed = false;
+        for &image_id in &forgotten.discarded {
+            let Some(&at) = self.by_image.get(&image_id) else {
+                continue;
+            };
+            let Some(slot) = self.list.get_mut(at) else {
+                continue;
+            };
+            if slot.dirty_on_gpu {
+                slot.dirty_on_gpu = false;
+                slot.region_write_epoch = None;
+                slot.page_stamps = std::sync::Arc::from([]);
+                self.drawn = self.drawn.saturating_sub(1);
+                self.changes.note(&slot.key.phys_ranges);
+                touched_phys_out.extend_from_slice(&slot.key.phys_ranges);
+                any_discarded = true;
+            }
+        }
+        for (image_id, cut) in &forgotten.trimmed {
+            let Some(&at) = self.by_image.get(image_id) else {
+                continue;
+            };
+            let Some(old) = self.list.get(at).cloned() else {
+                continue;
+            };
+            let old_owned = old.owned_rows();
+            let remaining = crate::surface_bytes::subtract_ranges(&old_owned, cut);
+            if remaining.is_empty() {
+                if let Some(slot) = self.list.get_mut(at)
+                    && slot.dirty_on_gpu
+                {
+                    slot.dirty_on_gpu = false;
+                    slot.region_write_epoch = None;
+                    slot.page_stamps = std::sync::Arc::from([]);
+                    self.drawn = self.drawn.saturating_sub(1);
+                    self.changes.note(&slot.key.phys_ranges);
+                    touched_phys_out.extend_from_slice(&slot.key.phys_ranges);
+                    any_discarded = true;
+                }
+            } else if remaining.as_slice() != old_owned.as_ref() {
+                self.forget(at, &old);
+                let mut next = old.clone();
+                next.owned_rows = Some(std::sync::Arc::from(remaining));
+                self.remember(at, &next);
+                self.changes.note(&old.key.phys_ranges);
+                touched_phys_out.extend_from_slice(&old.key.phys_ranges);
+                if let Some(slot) = self.list.get_mut(at) {
+                    *slot = next;
+                }
+                any_trimmed = true;
+            }
+        }
+        (any_discarded, any_trimmed)
+    }
+
     /// `gone` in ascending order.
     fn change(&mut self, gone: &[usize], added: Vec<ResidentSurfaceSnapshot>) {
         for &at in gone.iter().rev() {

@@ -428,7 +428,7 @@ impl CbufData {
     #[inline]
     #[must_use]
     pub(crate) fn from_found(found: Arc<FoundConstants>) -> Self {
-        let len = u32::try_from(found.bytes.len()).unwrap_or(u32::MAX);
+        let len = found.bytes_len;
         Self::Found(found, len)
     }
 
@@ -1057,6 +1057,7 @@ pub(super) struct ForgetLeftoversAsyncMsg {
     pub(super) forget_seq: u64,
     pub(super) target_ids: Vec<u64>,
     pub(super) phys_ranges: Vec<(u64, u64)>,
+    pub(super) expected: crate::maxwell_3d::ForgottenLeftovers,
 }
 
 pub(super) struct TryPresentResidentMsg {
@@ -1730,13 +1731,28 @@ impl WorkerState {
         self.ensure_session_inner(target, true)
     }
 
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "hot per-draw session pointer lookup")]
     fn ensure_session_resident(
         &mut self,
         target: &ActiveSessionKey,
     ) -> Result<&mut Maxwell3dVkSession, VkBackendError> {
+        if target.format_len > 0
+            && self.config.resolution_scale == ResolutionScale::Native
+            && self.session.as_ref().is_some_and(|s| {
+                !session_needs_recreate_for_samples(s.sample_count(), target.sample_count)
+            })
+        {
+            return self
+                .session
+                .as_mut()
+                .ok_or(VkBackendError::RecorderStateViolation("session_missing"));
+        }
         self.ensure_session_inner(target, false)
     }
 
+    #[cold]
+    #[inline(never)]
     fn ensure_session_inner(
         &mut self,
         target: &ActiveSessionKey,
@@ -2930,12 +2946,25 @@ impl WorkerState {
         forget_seq: u64,
         target_ids: &[u64],
         phys_ranges: &[(u64, u64)],
+        expected: &crate::maxwell_3d::ForgottenLeftovers,
     ) {
         let forgotten = match self.session.as_mut() {
             Some(session) => session.forget_leftovers_for_ids(target_ids, phys_ranges),
             None => crate::maxwell_3d::ForgottenLeftovers::default(),
         };
-        if !forgotten.is_empty() {
+        let matched = forgotten.discarded.len() == expected.discarded.len()
+            && forgotten.trimmed.len() == expected.trimmed.len()
+            && forgotten
+                .discarded
+                .iter()
+                .all(|id| expected.discarded.contains(id))
+            && forgotten.trimmed.iter().all(|(id, cut)| {
+                expected
+                    .trimmed
+                    .iter()
+                    .any(|(eid, ecut)| eid == id && ecut == cut)
+            });
+        if !forgotten.is_empty() && !matched {
             self.mirror_epoch.fetch_add(1, Ordering::Release);
             if !forgotten.trimmed.is_empty() {
                 self.topology_epoch.fetch_add(1, Ordering::Release);
@@ -4164,8 +4193,14 @@ impl WorkerState {
                     forget_seq,
                     target_ids,
                     phys_ranges,
+                    expected,
                 } = *b;
-                self.handle_forget_leftovers_async(forget_seq, &target_ids, &phys_ranges);
+                self.handle_forget_leftovers_async(
+                    forget_seq,
+                    &target_ids,
+                    &phys_ranges,
+                    &expected,
+                );
             }
             WorkerMsg::TryPresentResident(b) => {
                 let TryPresentResidentMsg {

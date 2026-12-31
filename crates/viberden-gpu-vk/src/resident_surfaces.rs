@@ -841,6 +841,11 @@ struct DirtySurfaceState {
     retired_seq: u64,
     /// `(table_ptr, snapshot_revision)` of the last published `ResidentSurfaceTable`.
     worker_snapshot_rev: Option<(usize, u64)>,
+    /// Ordered async leftover forgets queued to `VulkanWorker` for `ImageStage` to apply locally
+    /// to `SurfaceMirror` without forcing a synchronous `QueryResidentSurfaces` roundtrip.
+    mirror_forgets: std::collections::VecDeque<(u64, crate::maxwell_3d::ForgottenLeftovers)>,
+    /// Set if `mirror_forgets` exceeded its cap before `ImageStage` drained it (forces fallback).
+    mirror_forgets_overflowed: bool,
 }
 
 fn ranges_overlap_slice(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
@@ -969,6 +974,9 @@ pub(crate) struct DirtySurfaceIndex {
     last_worker_ptr: AtomicUsize,
     last_worker_drawn_rev: AtomicU64,
     last_worker_leftover_rev: AtomicU64,
+    /// Latest `forget_seq` published into `state.mirror_forgets` after `ForgetLeftoversAsync` was
+    /// queued into `VulkanWorker`'s FIFO (`ImageStage` fast-path lock-free check).
+    mirror_forget_seq: AtomicU64,
     /// Worker-only scratch buffers used to collect and pre-normalize surface ranges outside
     /// `self.state.write()`, minimizing RwLock hold time against `gpu-back` / `gpu-image` readers.
     publish_scratch: Mutex<(Vec<(u64, u64)>, Vec<LeftoverEntry>)>,
@@ -1521,6 +1529,66 @@ impl DirtySurfaceIndex {
         }
         self.rebuild_and_publish_locked(&mut st);
         Some((forget_seq, target_ids, out))
+    }
+
+    /// Returns the newest `forget_seq` published for `ImageStage::sync_mirror_forgets`.
+    #[inline]
+    pub(crate) fn mirror_forget_seq(&self) -> u64 {
+        self.mirror_forget_seq.load(Ordering::Acquire)
+    }
+
+    /// Publishes an already-queued `ForgetLeftoversAsync` delta for `ImageStage` to apply directly
+    /// to its local `SurfaceMirror` without a blocking `QueryResidentSurfaces` roundtrip.
+    pub(crate) fn publish_mirror_forget(
+        &self,
+        forget_seq: u64,
+        forgotten: crate::maxwell_3d::ForgottenLeftovers,
+    ) {
+        if forget_seq == 0 || forgotten.is_empty() {
+            return;
+        }
+        const MAX_PENDING_MIRROR_FORGETS: usize = 256;
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if st.mirror_forgets.len() >= MAX_PENDING_MIRROR_FORGETS {
+            st.mirror_forgets.clear();
+            st.mirror_forgets_overflowed = true;
+        } else if !st.mirror_forgets_overflowed {
+            st.mirror_forgets.push_back((forget_seq, forgotten));
+        }
+        self.mirror_forget_seq
+            .store(forget_seq, Ordering::Release);
+    }
+
+    /// Drains all published async leftover forgets newer than `last_seq` for `ImageStage`.
+    /// Returns `None` if the bounded queue overflowed (caller must resync via
+    /// `QueryResidentSurfaces`).
+    pub(crate) fn take_mirror_forgets_since(
+        &self,
+        last_seq: u64,
+    ) -> Option<(u64, Vec<crate::maxwell_3d::ForgottenLeftovers>)> {
+        let head = self.mirror_forget_seq.load(Ordering::Acquire);
+        if head == last_seq {
+            return Some((last_seq, Vec::new()));
+        }
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let latest = self.mirror_forget_seq.load(Ordering::Acquire);
+        if st.mirror_forgets_overflowed {
+            st.mirror_forgets_overflowed = false;
+            st.mirror_forgets.clear();
+            return None;
+        }
+        let mut out = Vec::new();
+        while let Some(&(seq, _)) = st.mirror_forgets.front() {
+            if seq > latest {
+                break;
+            }
+            if let Some((seq, forgotten)) = st.mirror_forgets.pop_front()
+                && seq > last_seq
+            {
+                out.push(forgotten);
+            }
+        }
+        Some((latest, out))
     }
 
     /// Retires pre-marks up to `seq` when an async op completed without needing a table snapshot

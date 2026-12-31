@@ -1238,7 +1238,7 @@ impl Maxwell3dVkSession {
                         pipe.pipeline_layout,
                         0,
                         &[prep.set],
-                        prep.dynamic_offsets(),
+                        prep.dynamic_offsets(&self.desc_prep_scratch),
                     );
                 }
             }
@@ -3059,7 +3059,7 @@ impl Maxwell3dVkSession {
                     pipe.pipeline_layout,
                     0,
                     &[prep.set],
-                    prep.dynamic_offsets(),
+                    prep.dynamic_offsets(&self.desc_prep_scratch),
                 );
             }
         }

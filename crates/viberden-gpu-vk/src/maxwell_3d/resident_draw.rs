@@ -2340,10 +2340,14 @@ impl Maxwell3dVkSession {
                         self.bound_heap_set =
                             (vk::PipelineLayout::null(), vk::DescriptorSet::null());
                     }
-                    let want_set0 = (p.pipeline_layout, prep);
-                    if self.bound_set0 != Some(want_set0) {
+                    let want_key = (p.pipeline_layout, prep.set, prep.dyn_offset_count);
+                    let dyn_offs = prep.dynamic_offsets(&self.desc_prep_scratch);
+                    let n = dyn_offs.len();
+                    let same_set0 = self.bound_set0 == Some(want_key)
+                        && self.bound_set0_dyn_offsets.get(..n) == Some(dyn_offs);
+                    if !same_set0 {
                         // SAFETY: `prep.set` was allocated from `transient.desc_pool` / `reusable_desc_pool`
-                        // matching `p.pipeline_layout`, and `prep.dynamic_offsets()` matches all dynamic UBO bindings.
+                        // matching `p.pipeline_layout`, and `dyn_offs` matches all dynamic UBO bindings.
                         unsafe {
                             dev.cmd_bind_descriptor_sets(
                                 cb,
@@ -2351,10 +2355,13 @@ impl Maxwell3dVkSession {
                                 p.pipeline_layout,
                                 0,
                                 &[prep.set],
-                                prep.dynamic_offsets(),
+                                dyn_offs,
                             );
                         }
-                        self.bound_set0 = Some(want_set0);
+                        self.bound_set0 = Some(want_key);
+                        if let Some(dst) = self.bound_set0_dyn_offsets.get_mut(..n) {
+                            dst.copy_from_slice(dyn_offs);
+                        }
                     }
                 }
                 if p.uses_bindless_heap()
@@ -2364,7 +2371,7 @@ impl Maxwell3dVkSession {
                     if self.bound_heap_set != want {
                         if self
                             .bound_set0
-                            .is_some_and(|(pl, _)| pl != p.pipeline_layout)
+                            .is_some_and(|(pl, ..)| pl != p.pipeline_layout)
                         {
                             self.bound_set0 = None;
                         }
@@ -2535,6 +2542,9 @@ impl Maxwell3dVkSession {
             let Some(rt) = opt_rt else {
                 continue;
             };
+            if rt.region_write_epoch.is_none() && rt.page_stamps.is_empty() {
+                continue;
+            }
             if let Some(h) = rt_handles.get(i).copied().flatten() {
                 self.apply_coherence_with_rollback_by_handle(
                     h,
@@ -2546,7 +2556,9 @@ impl Maxwell3dVkSession {
                 self.apply_coherence_with_rollback(&rt.key, rt.region_write_epoch, &rt.page_stamps);
             }
         }
-        if let Some(z) = req.zeta {
+        if let Some(z) = req.zeta
+            && (z.region_write_epoch.is_some() || !z.page_stamps.is_empty())
+        {
             if let Some(h) = zeta_handle {
                 self.apply_coherence_with_rollback_by_handle(
                     h,
@@ -2559,6 +2571,9 @@ impl Maxwell3dVkSession {
             }
         }
         for (rsi, &h) in req.resident_storage_images.iter().zip(rsi_handles.iter()) {
+            if rsi.region_write_epoch.is_none() && rsi.page_stamps.is_empty() {
+                continue;
+            }
             self.apply_coherence_with_rollback_by_handle(
                 h,
                 &rsi.key,

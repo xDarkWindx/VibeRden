@@ -364,16 +364,17 @@ mod tests {
         let mut bytes = [0; 32];
         bytes[..20].fill(3);
         let found = FoundConstants {
-            bytes: ConstBytes::from_slice(&bytes),
-            id: 77,
-            va: VA,
-            read: 20,
             phys: PHYS,
             writes: 4,
+            va: VA,
+            id: 77,
+            read: 20,
+            bytes_len: 32,
             ni_wide_epoch: 0,
-            ni_page_fines: [0; 16],
             ni_page_count: 0,
             request_arm_ro: false,
+            ni_page_fines: [0; 16],
+            bytes: ConstBytes::from_slice(&bytes),
         };
         let needs = DrawConstantNeeds {
             windows: windows.to_vec(),

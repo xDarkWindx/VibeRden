@@ -4458,7 +4458,13 @@ impl ImageStage {
             if resident_zeta.is_some() {
                 req.zeta = resident_zeta;
             }
-            std::mem::swap(&mut req.resident_textures, &mut resident_textures);
+            if resident_textures.is_empty() {
+                if !req.resident_textures.is_empty() {
+                    req.resident_textures.clear();
+                }
+            } else {
+                std::mem::swap(&mut req.resident_textures, &mut resident_textures);
+            }
             self.scratch_resident_textures = resident_textures;
             let [dst_res_vs, dst_res_fs] = &mut req.resident_tex_banks;
             if vs_bank.resident_textures.is_some() {
@@ -4474,7 +4480,13 @@ impl ImageStage {
             if fs_bank.textures.is_some() {
                 *dst_norm_fs = fs_bank.textures;
             }
-            std::mem::swap(&mut req.normal_textures, &mut normal_textures);
+            if normal_textures.is_empty() {
+                if !req.normal_textures.is_empty() {
+                    req.normal_textures.clear();
+                }
+            } else {
+                std::mem::swap(&mut req.normal_textures, &mut normal_textures);
+            }
             self.scratch_normal_textures = normal_textures;
             match inputs {
                 ResidentDrawInputs::Cached {
@@ -4525,8 +4537,16 @@ impl ImageStage {
                 }
             }
             req.topology = topology;
-            std::mem::swap(&mut req.vertex_buffers, &mut vertex_buffers);
-            recycled.vertex_buffers = Some(vertex_buffers);
+            if vertex_buffers.is_empty() {
+                if !req.vertex_buffers.is_empty() {
+                    req.vertex_buffers.clear();
+                }
+            } else {
+                std::mem::swap(&mut req.vertex_buffers, &mut vertex_buffers);
+            }
+            if vertex_buffers.capacity() > 0 {
+                recycled.vertex_buffers = Some(vertex_buffers);
+            }
             std::mem::swap(&mut req.resident_vbs, &mut resident_vbs);
             recycled.resident_vbs = Some(resident_vbs);
             req.resident_ib = resident_ib;
@@ -4535,10 +4555,30 @@ impl ImageStage {
             recycled.cbufs = Some(cbufs);
             std::mem::swap(&mut req.cbuf_ids, &mut cbuf_ids);
             recycled.cbuf_ids = Some(cbuf_ids);
-            req.indirect_ubo_patches = indirect_ubo_patches;
-            std::mem::swap(&mut req.resident_ubos, &mut resident_ubos);
-            recycled.resident_ubos = Some(resident_ubos);
-            std::mem::swap(&mut req.ssbos, &mut fetched_ssbos.slices);
+            if indirect_ubo_patches.is_empty() {
+                if !req.indirect_ubo_patches.is_empty() {
+                    req.indirect_ubo_patches.clear();
+                }
+            } else {
+                req.indirect_ubo_patches = indirect_ubo_patches;
+            }
+            if resident_ubos.is_empty() {
+                if !req.resident_ubos.is_empty() {
+                    req.resident_ubos.clear();
+                }
+            } else {
+                std::mem::swap(&mut req.resident_ubos, &mut resident_ubos);
+            }
+            if resident_ubos.capacity() > 0 {
+                recycled.resident_ubos = Some(resident_ubos);
+            }
+            if fetched_ssbos.slices.is_empty() {
+                if !req.ssbos.is_empty() {
+                    req.ssbos.clear();
+                }
+            } else {
+                std::mem::swap(&mut req.ssbos, &mut fetched_ssbos.slices);
+            }
             req.written_ssbos.clear();
             if has_written_ssbos {
                 req.written_ssbos.extend(

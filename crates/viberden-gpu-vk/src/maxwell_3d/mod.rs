@@ -95,7 +95,7 @@ pub use zpass_counter::{
 };
 pub(crate) use zpass_counter::record_gpu_cond_deferred;
 use descriptors::{
-    DescSetCache, PreparedSet0, UniformKeepCache, create_persistent_descriptor_pool,
+    DescSetCache, UniformKeepCache, create_persistent_descriptor_pool,
     create_reusable_descriptor_pool,
 };
 pub(crate) use descriptors::{
@@ -648,7 +648,8 @@ pub struct Maxwell3dVkSession {
     active_render_pass: Option<ActiveRenderPassKey>,
     active_pass_fast: Option<ActivePassFastKey>,
     bound_graphics_pipeline: vk::Pipeline,
-    bound_set0: Option<(vk::PipelineLayout, PreparedSet0)>,
+    bound_set0: Option<(vk::PipelineLayout, vk::DescriptorSet, u8)>,
+    bound_set0_dyn_offsets: [u32; descriptors::MAX_DYNAMIC_UBOS],
     bound_heap_set: (vk::PipelineLayout, vk::DescriptorSet),
     bound_viewport: Option<[u32; 6]>,
     bound_scissor: Option<vk::Rect2D>,
@@ -941,6 +942,7 @@ impl Maxwell3dVkSession {
             active_pass_fast: None,
             bound_graphics_pipeline: vk::Pipeline::null(),
             bound_set0: None,
+            bound_set0_dyn_offsets: [0; descriptors::MAX_DYNAMIC_UBOS],
             bound_heap_set: (vk::PipelineLayout::null(), vk::DescriptorSet::null()),
             bound_viewport: None,
             bound_scissor: None,

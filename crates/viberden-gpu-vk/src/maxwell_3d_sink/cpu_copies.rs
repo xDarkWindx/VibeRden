@@ -427,6 +427,7 @@ impl ImageStage {
         if images.is_empty() {
             return Ok(());
         }
+        self.sync_mirror_forgets();
         let is_mirror_current = self.cached_mirror_epoch != 0
             && self.cached_mirror_epoch == self.mirror_epoch.load(Ordering::Acquire);
         let copied = &mut self.drawn_for_cpu.copied;

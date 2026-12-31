@@ -176,14 +176,27 @@ impl UniformKeepCache {
     }
 }
 
-/// Reusable scratch vectors for [`prepare_descriptors`], eliminating ~1.6 KiB of per-draw stack
-/// zero-initialization and per-draw heap allocations on `vk-maxwell3d`.
-#[derive(Default)]
+/// Reusable scratch storage for [`prepare_descriptors`], eliminating ~1.7 KiB of per-draw stack
+/// zero-initialization (including `[u32; MAX_DYNAMIC_UBOS]`) and per-draw heap allocations on
+/// `vk-maxwell3d`.
 pub(super) struct DescPrepScratch {
     pub(super) bufs: Vec<(u32, vk::DescriptorBufferInfo)>,
     pub(super) ssbos: Vec<(u32, vk::DescriptorBufferInfo)>,
     pub(super) imgs: Vec<(u32, vk::DescriptorImageInfo)>,
     pub(super) texel_bufs: Vec<(u32, vk::BufferView)>,
+    pub(super) dyn_offsets: [u32; MAX_DYNAMIC_UBOS],
+}
+
+impl Default for DescPrepScratch {
+    fn default() -> Self {
+        Self {
+            bufs: Vec::new(),
+            ssbos: Vec::new(),
+            imgs: Vec::new(),
+            texel_bufs: Vec::new(),
+            dyn_offsets: [0; MAX_DYNAMIC_UBOS],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1373,32 +1386,24 @@ pub(super) const UNKEYED_ID_BIT: u64 = 1_u64 << 63;
 pub(super) const MAX_POOLED_BUFFERS: usize = 8;
 pub(super) const MAX_POOLED_IMAGES: usize = 16;
 
-#[derive(Clone, Copy, Eq)]
+/// Compact 16-byte result of [`prepare_descriptors`]; its dynamic offsets (`..dyn_offset_count`)
+/// live in place inside [`DescPrepScratch::dyn_offsets`], eliminating 4x 128-byte stack
+/// zero-fill/memcpy operations per draw.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PreparedSet0 {
     pub(super) set: vk::DescriptorSet,
-    dyn_offset_count: u8,
-    dyn_offsets: [u32; MAX_DYNAMIC_UBOS],
+    pub(super) dyn_offset_count: u8,
     pub(super) allocated_from_reusable: bool,
     pub(super) allocated_from_persistent: bool,
     /// The persistent pool gave no set, and this one comes from another pool.
     pub(super) persistent_pool_refused: bool,
 }
 
-impl PartialEq for PreparedSet0 {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        let n = usize::from(self.dyn_offset_count);
-        self.set == other.set
-            && self.dyn_offset_count == other.dyn_offset_count
-            && self.dyn_offsets.get(..n) == other.dyn_offsets.get(..n)
-    }
-}
-
 impl PreparedSet0 {
     #[inline]
-    pub(super) fn dynamic_offsets(&self) -> &[u32] {
+    pub(super) fn dynamic_offsets<'a>(&self, scratch: &'a DescPrepScratch) -> &'a [u32] {
         let n = usize::from(self.dyn_offset_count);
-        self.dyn_offsets.get(..n).unwrap_or(&self.dyn_offsets)
+        scratch.dyn_offsets.get(..n).unwrap_or(&scratch.dyn_offsets)
     }
 }
 
@@ -2392,7 +2397,6 @@ pub(super) fn prepare_descriptors(
     let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
     let use_dynamic_ubos = pipe.use_dynamic_ubos;
     let cbuf_align = ubo_offset_align.max(min_ssbo_offset_align);
-    let mut dyn_offsets = [0u32; MAX_DYNAMIC_UBOS];
     let mut dyn_offset_count = 0u8;
     let mut all_ubos_persistent = use_dynamic_ubos || pipe.cbuf_bindings.is_empty();
 
@@ -2485,7 +2489,11 @@ pub(super) fn prepare_descriptors(
                         )?
                     };
                     let desc_offset = if use_dynamic_ubos {
-                        push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
+                        push_dynamic_offset(
+                            &mut prep_scratch.dyn_offsets,
+                            &mut dyn_offset_count,
+                            offset,
+                        )?;
                         0
                     } else {
                         offset
@@ -2564,7 +2572,11 @@ pub(super) fn prepare_descriptors(
                         )?
                     };
                     let desc_offset = if use_dynamic_ubos {
-                        push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
+                        push_dynamic_offset(
+                            &mut prep_scratch.dyn_offsets,
+                            &mut dyn_offset_count,
+                            offset,
+                        )?;
                         0
                     } else {
                         offset
@@ -2770,7 +2782,11 @@ pub(super) fn prepare_descriptors(
                     &mut all_ubos_persistent,
                 )?;
                 let desc_offset = if use_dynamic_ubos {
-                    push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
+                    push_dynamic_offset(
+                        &mut prep_scratch.dyn_offsets,
+                        &mut dyn_offset_count,
+                        offset,
+                    )?;
                     0
                 } else {
                     offset
@@ -2794,7 +2810,11 @@ pub(super) fn prepare_descriptors(
                     &mut all_ubos_persistent,
                 )?;
                 let desc_offset = if use_dynamic_ubos {
-                    push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
+                    push_dynamic_offset(
+                        &mut prep_scratch.dyn_offsets,
+                        &mut dyn_offset_count,
+                        offset,
+                    )?;
                     0
                 } else {
                     offset
@@ -2912,7 +2932,6 @@ pub(super) fn prepare_descriptors(
                 return Ok(Some(PreparedSet0 {
                     set: cached_set,
                     dyn_offset_count,
-                    dyn_offsets,
                     allocated_from_reusable: false,
                     allocated_from_persistent: false,
                     persistent_pool_refused,
@@ -2961,7 +2980,6 @@ pub(super) fn prepare_descriptors(
             return Ok(Some(PreparedSet0 {
                 set,
                 dyn_offset_count,
-                dyn_offsets,
                 allocated_from_reusable: false,
                 allocated_from_persistent: true,
                 persistent_pool_refused: false,
@@ -3014,7 +3032,6 @@ pub(super) fn prepare_descriptors(
                 return Ok(Some(PreparedSet0 {
                     set: cached_set,
                     dyn_offset_count,
-                    dyn_offsets,
                     allocated_from_reusable: false,
                     allocated_from_persistent: false,
                     persistent_pool_refused,
@@ -3062,7 +3079,6 @@ pub(super) fn prepare_descriptors(
         Some(PreparedSet0 {
             set,
             dyn_offset_count,
-            dyn_offsets,
             allocated_from_reusable,
             allocated_from_persistent: false,
             persistent_pool_refused,

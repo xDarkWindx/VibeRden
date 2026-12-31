@@ -192,6 +192,7 @@ pub(super) struct ImageStage {
     pub(super) has_optimistic_snapshots: bool,
     pub(super) mirror: SurfaceMirror,
     pub(super) cached_mirror_epoch: u64,
+    pub(super) applied_mirror_forget_seq: u64,
     pub(super) last_pre_land_mirror_epoch: u64,
     pub(super) last_pre_land_topology_epoch: u64,
     pub(super) last_pre_land_land_epoch: u64,

@@ -27,7 +27,7 @@ impl PipelineCacheIdentity {
     }
 }
 
-const PIPELINE_CACHE_DISK_MAGIC: [u8; 8] = *b"VBPCA001";
+const PIPELINE_CACHE_DISK_MAGIC: [u8; 8] = *b"VBPCA002";
 const PIPELINE_CACHE_DISK_HEADER_LEN: usize = 48;
 /// Maximum persisted `VkPipelineCache` driver payload size accepted from disk (`#322 [B2]`).
 pub const MAX_PIPELINE_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -66,12 +66,19 @@ pub(crate) fn fnv1a_128_fast(bytes: &[u8]) -> (u64, u64) {
     (h1, h2)
 }
 
+/// Checksum of a driver blob. These are hundreds of megabytes, which a hash of single bytes takes
+/// most of a second for.
+fn blob_checksum(blob: &[u8]) -> u64 {
+    let (a, b) = fnv1a_128_fast(blob);
+    a ^ b.rotate_left(32)
+}
+
 /// Serializes a driver `VkPipelineCache` blob with magic, device identity, length, and 64-bit
 /// integrity checksum for safe on-disk persistence.
 #[must_use]
 pub fn encode_pipeline_cache_blob(identity: &PipelineCacheIdentity, driver_blob: &[u8]) -> Vec<u8> {
     let payload_len = u64::try_from(driver_blob.len()).unwrap_or(u64::MAX);
-    let checksum = fnv1a_64(driver_blob);
+    let checksum = blob_checksum(driver_blob);
     let mut out =
         Vec::with_capacity(PIPELINE_CACHE_DISK_HEADER_LEN.saturating_add(driver_blob.len()));
     out.extend_from_slice(&PIPELINE_CACHE_DISK_MAGIC);
@@ -90,9 +97,18 @@ pub fn decode_pipeline_cache_blob<'a>(
     expected: &PipelineCacheIdentity,
     file_bytes: &'a [u8],
 ) -> Result<&'a [u8], &'static str> {
-    let header = file_bytes
-        .get(0..PIPELINE_CACHE_DISK_HEADER_LEN)
+    let (header, payload) = file_bytes
+        .split_at_checked(PIPELINE_CACHE_DISK_HEADER_LEN)
         .ok_or("pipeline_cache_truncated_header")?;
+    check_pipeline_cache(expected, header, payload)?;
+    Ok(payload)
+}
+
+fn check_pipeline_cache(
+    expected: &PipelineCacheIdentity,
+    header: &[u8],
+    payload: &[u8],
+) -> Result<(), &'static str> {
     if header.get(0..8) != Some(&PIPELINE_CACHE_DISK_MAGIC[..]) {
         return Err("pipeline_cache_bad_magic");
     }
@@ -127,16 +143,13 @@ pub fn decode_pipeline_cache_blob<'a>(
         return Err("pipeline_cache_exceeds_max_size");
     }
     let expected_hash = read_u64(40)?;
-    let payload = file_bytes
-        .get(PIPELINE_CACHE_DISK_HEADER_LEN..)
-        .ok_or("pipeline_cache_truncated_header")?;
     if u64::try_from(payload.len()).ok() != Some(payload_len) {
         return Err("pipeline_cache_length_mismatch");
     }
-    if fnv1a_64(payload) != expected_hash {
+    if blob_checksum(payload) != expected_hash {
         return Err("pipeline_cache_checksum_mismatch");
     }
-    Ok(payload)
+    Ok(())
 }
 
 pub(super) fn is_symlink_or_reparse_point(path: &std::path::Path) -> Result<bool, std::io::Error> {
@@ -260,8 +273,16 @@ pub(super) fn load_pipeline_cache_from_disk_with_limit(
     };
     let max_file_bytes = max_payload_bytes.saturating_add(PIPELINE_CACHE_DISK_HEADER_LEN);
     let read_cap = u64::try_from(max_file_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut raw = Vec::new();
-    if let Err(e) = file.take(read_cap).read_to_end(&mut raw) {
+    // The driver takes the blob as it is read here, without the header.
+    let blob_bytes = file.metadata().map_or(0, |meta| meta.len().min(read_cap));
+    let (mut header, mut blob) = (Vec::new(), Vec::new());
+    blob.reserve_exact(usize::try_from(blob_bytes).unwrap_or(0));
+    let mut file = file.take(read_cap);
+    let read = (file.by_ref())
+        .take(u64::try_from(PIPELINE_CACHE_DISK_HEADER_LEN).unwrap_or(0))
+        .read_to_end(&mut header)
+        .and_then(|_| file.read_to_end(&mut blob));
+    if let Err(e) = read {
         return (
             None,
             Some(format!(
@@ -270,7 +291,7 @@ pub(super) fn load_pipeline_cache_from_disk_with_limit(
             )),
         );
     }
-    if raw.len() > max_file_bytes {
+    if header.len().saturating_add(blob.len()) > max_file_bytes {
         return (
             None,
             Some(format!(
@@ -279,8 +300,8 @@ pub(super) fn load_pipeline_cache_from_disk_with_limit(
             )),
         );
     }
-    match decode_pipeline_cache_blob(expected, &raw) {
-        Ok(payload) => (Some(payload.to_vec()), None),
+    match check_pipeline_cache(expected, &header, &blob) {
+        Ok(()) => (Some(blob), None),
         Err(reason) => (
             None,
             Some(format!(

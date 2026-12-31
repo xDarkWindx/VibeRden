@@ -298,7 +298,7 @@ A lista canônica e sempre atualizada de subcomandos e flags é impressa por `vi
 `--gamepad-layout nintendo|xbox` e `--frame-tcp <ip:port>`.
 
 **Cache em disco:** `--cache-dir` (Ajustes → Arquivos na janela; padrão `%LOCALAPPDATA%\VibeRden\pipeline-cache`) guarda, por
-pasta de SD, o cache de pipelines do driver (`maxwell3d.vkcache`), os shaders traduzidos de cada jogo
+pasta de SD e por jogo, o cache de pipelines do driver (`pipelines-<title id>.vkcache`), os shaders traduzidos
 (`shaders-<title id>.cache`) e a lista do código que ele já rodou (`code-<title id>.list`). Apagar qualquer um é seguro: a
 partida seguinte traduz ou compila de novo. Para medir como a primeira partida, apague a lista. `[Stop] code_ahead:` diz
 quantos blocos vieram dela (`known`) e quantos são novos (`added`). `[Stop] shader_cache:` diz quantos shaders vieram do disco (`loaded`), quantos foram traduzidos (`added`), quantos pipelines o driver

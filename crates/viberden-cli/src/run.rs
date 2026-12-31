@@ -7590,6 +7590,12 @@ fn beside_pipelines(pipelines: &Path, name: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("`{}` leads somewhere else", path.display()))
 }
 
+/// The file of `game` for what the driver keeps of its pipelines, beside the one of all games. Of one
+/// for all, each game waits for the pipelines of the others when it starts.
+fn pipelines_of(all_games: &Path, game: TitleId) -> Option<PathBuf> {
+    beside_pipelines(all_games, &format!("pipelines-{:016x}.vkcache", game.get())).ok()
+}
+
 /// The shaders of a game that are kept between runs, or why this run has none.
 struct KeptShaders {
     cache: Result<Arc<ShaderDiskCache>, String>,
@@ -21769,7 +21775,8 @@ where
         opts.vk_validation,
         opts.gpu_adapter.clone(),
         opts.resolution_scale,
-        opts.pipeline_cache_path.take(),
+        (opts.pipeline_cache_path.take())
+            .and_then(|all_games| pipelines_of(&all_games, booted.kernel.program_id())),
         opts.shader_cache.cache(),
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
@@ -22017,7 +22024,8 @@ where
         opts.vk_validation,
         opts.gpu_adapter.clone(),
         opts.resolution_scale,
-        opts.pipeline_cache_path.take(),
+        (opts.pipeline_cache_path.take())
+            .and_then(|all_games| pipelines_of(&all_games, booted.kernel.program_id())),
         opts.shader_cache.cache(),
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
@@ -22298,7 +22306,8 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         opts.vk_validation,
         opts.gpu_adapter.clone(),
         opts.resolution_scale,
-        opts.pipeline_cache_path.take(),
+        (opts.pipeline_cache_path.take())
+            .and_then(|all_games| pipelines_of(&all_games, booted.kernel.program_id())),
         opts.shader_cache.cache(),
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
@@ -23781,7 +23790,8 @@ where
         opts.vk_validation,
         opts.gpu_adapter.clone(),
         opts.resolution_scale,
-        opts.pipeline_cache_path.take(),
+        (opts.pipeline_cache_path.take())
+            .and_then(|all_games| pipelines_of(&all_games, booted.kernel.program_id())),
         None,
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),

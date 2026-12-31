@@ -69,6 +69,17 @@ fn takes_mods(target: &RunTarget) -> bool {
     )
 }
 
+/// The Vulkan driver that `VIBERDEN_VULKAN_DRIVER` names, to use in place of the one of the phone.
+#[cfg(target_os = "android")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a setting of the machine, as the folders of the player are"
+)]
+pub(crate) fn vulkan_driver_file() -> Option<PathBuf> {
+    let file = std::env::var_os("VIBERDEN_VULKAN_DRIVER")?;
+    (!file.is_empty()).then(|| PathBuf::from(file))
+}
+
 /// Resolves the canonical VibeRden user-data layout for the current host process.
 #[expect(
     clippy::disallowed_methods,

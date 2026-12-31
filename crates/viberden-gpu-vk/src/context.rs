@@ -52,6 +52,11 @@ pub(crate) fn load_vulkan_entry() -> Result<ash::Entry, E> {
     if let Some(entry) = VULKAN_ENTRY.get() {
         return Ok(entry.clone());
     }
+    #[cfg(target_os = "android")]
+    if let Some(file) = crate::driver_file::driver_file() {
+        let loaded = crate::driver_file::load(file)?;
+        return Ok(VULKAN_ENTRY.get_or_init(|| loaded).clone());
+    }
     // SAFETY: Loading the Vulkan ICD loader has no Rust aliasing preconditions; retaining the
     // library handle for the process lifetime prevents `dlclose` from unmapping loader/ICD code
     // while an abandoned `StillInFlight` Vulkan instance or device remains live.
@@ -1645,6 +1650,11 @@ impl VkHeadlessContext {
             &extra_inst,
             &extra_dev,
         )?;
+        // Such a driver has no swapchains, and a session without a window needs none.
+        #[cfg(target_os = "android")]
+        if crate::driver_file::driver_file().is_some() {
+            reqs.device_extensions.retain(|ext| ext != "VK_KHR_swapchain");
+        }
         let raw_layers = retry_vk_incomplete("vkEnumerateInstanceLayerProperties", || {
             // SAFETY: `entry` is valid; returns owned layer property structs.
             unsafe { entry.enumerate_instance_layer_properties() }

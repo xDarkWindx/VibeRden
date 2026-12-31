@@ -14,6 +14,8 @@ pub mod context;
 pub(crate) mod context_probe;
 pub(crate) mod crash_trail;
 pub mod device_policy;
+#[cfg(target_os = "android")]
+pub(crate) mod driver_file;
 pub mod fermi_2d_sink;
 pub(crate) mod gpu_profiler;
 pub mod headless;
@@ -53,6 +55,8 @@ pub use context::{
     probe_selected_gpu_summary,
 };
 pub use crash_trail::crash_trail_report;
+#[cfg(target_os = "android")]
+pub use driver_file::{driver_file, set_driver_file};
 pub use device_policy::{
     DRIVER_QUIRKS, DeviceCaps, DeviceFacts, DeviceFeatureBits, DevicePolicy, DeviceType, DriverId,
     DriverQuirkSpec, DriverVersion, QuirkEffect, QuirkLogEntry, QuirkMatch, VENDOR_AMD, VENDOR_ARM,
@@ -142,6 +146,8 @@ pub use window_presenter::{
 pub enum VkBackendError {
     /// Required Vulkan 1.3 baseline feature, extension, or device limit is absent.
     MissingBaselineFeature(&'static str),
+    /// The Vulkan driver that the player chose does not open.
+    DriverFile { file: String, reason: String },
     /// Validation was requested but `VK_LAYER_KHRONOS_validation` or `VK_EXT_debug_utils` is missing.
     ValidationLayerUnavailable(&'static str),
     /// One or more Vulkan validation errors were captured during execution.
@@ -189,6 +195,9 @@ impl fmt::Display for VkBackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingBaselineFeature(x) => write!(f, "missing Vulkan 1.3 baseline: {x}"),
+            Self::DriverFile { file, reason } => {
+                write!(f, "the Vulkan driver `{file}` does not open: {reason}")
+            }
             Self::ValidationLayerUnavailable(x) => write!(f, "validation unavailable: {x}"),
             Self::ValidationError(m) => write!(f, "Vulkan validation error: {m}"),
             Self::VulkanApi { op, code } => write!(f, "Vulkan `{op}` failed: VkResult({code})"),
@@ -244,7 +253,14 @@ mod tests {
     fn vk_backend_error_display_and_traits_cover_all_variants() {
         assert_send_sync::<VkBackendError>();
 
-        let cases: [(VkBackendError, &[&str]); 18] = [
+        let cases: [(VkBackendError, &[&str]); 19] = [
+            (
+                VkBackendError::DriverFile {
+                    file: String::from("vulkan.so"),
+                    reason: String::from("no such file"),
+                },
+                &["vulkan.so", "no such file"],
+            ),
             (
                 VkBackendError::MissingBaselineFeature("dynamic_rendering"),
                 &["missing Vulkan 1.3 baseline", "dynamic_rendering"],

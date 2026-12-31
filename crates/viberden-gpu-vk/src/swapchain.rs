@@ -853,6 +853,10 @@ fn create_swapchain_with_usage(
     old_handle: vk::SwapchainKHR,
     maint1: bool,
 ) -> Res<HeadlessSwapchain> {
+    #[cfg(target_os = "android")]
+    if crate::driver_file::driver_file().is_some() {
+        return Err(E::MissingBaselineFeature("VK_KHR_swapchain"));
+    }
     let loader = ash::khr::swapchain::Device::new(&h.instance, dev);
     let sc_info = vk::SwapchainCreateInfoKHR::default()
         .surface(h.surface)

@@ -167,6 +167,10 @@ fn main() -> ExitCode {
         }
     }
     install_panic_log_hook(&cli_args);
+    #[cfg(target_os = "android")]
+    if let Some(file) = user_config::vulkan_driver_file() {
+        viberden_gpu_vk::set_driver_file(&file);
+    }
     if let Err(msg) = frame_trace::arm_from_env() {
         let _ = writeln!(stderr, "viberden-cli: {msg}");
         return ExitCode::FAILURE;

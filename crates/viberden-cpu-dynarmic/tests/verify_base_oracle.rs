@@ -2135,3 +2135,88 @@ fn verify_base_wave22_tbx_permute_ld1_st1_and_fp_estimates() {
     );
     assert_eq!(summary.final_halt, HaltReason::Svc { imm: 0x21 });
 }
+
+/// Every load and store of structures from `[X1]`, for the registers from `rt` on.
+fn structure_accesses(rt: u32) -> Vec<u32> {
+    // Bits 15 to 10 of the ones with whole registers, where 1D goes only with `LD1` and `ST1`.
+    let whole = [0b0000, 0b0100, 0b1000, 0b0010, 0b0110, 0b0111, 0b1010];
+    let whole = whole.into_iter().flat_map(|opcode| {
+        (0..8_u32).filter_map(move |q_size| {
+            let has_turns = matches!(opcode, 0b0000 | 0b0100 | 0b1000);
+            let op = 0x0C00_0000 | (q_size >> 2) << 30 | opcode << 12 | (q_size & 3) << 10;
+            (!has_turns || q_size != 3).then_some(op)
+        })
+    });
+    // Bits 30 and 12 to 10 of the ones with one element say which one, by its size.
+    let one = (0..64_u32).filter_map(|bits| {
+        let (kind, index) = (bits >> 4, bits & 0xF);
+        let is_allocated = match kind {
+            0 => true,
+            1 => index & 1 == 0,
+            2 => matches!(index & 7, 0 | 1 | 4),
+            _ => index & 4 == 0,
+        };
+        let op = 0x0D00_0000 | kind << 14 | (index >> 3) << 30 | (index & 7) << 10;
+        is_allocated.then_some(op)
+    });
+    let one =
+        one.flat_map(|op| (0..4_u32).map(move |regs| op | (regs & 1) << 21 | (regs >> 1) << 13));
+    whole
+        .chain(one)
+        .flat_map(|op| [op, op | 1 << 22])
+        // One element for all places can only be loaded.
+        .filter(|op| op & 0x0140_C000 != 0x0100_C000)
+        .flat_map(|op| [op, op | 1 << 23 | 31 << 16, op | 1 << 23 | 2 << 16])
+        .map(|op| op | 1 << 5 | rt)
+        .collect()
+}
+
+#[test]
+fn verify_base_loads_and_stores_of_structures() {
+    const DATA: u64 = 0x4000;
+    const BACK_TO_DATA: u32 = 0xAA09_03E1; // MOV X1, X9
+    const REGS_FROM: [u32; 4] = [0, 12, 21, 30];
+    let mut compared = 0;
+    for (round, rt) in REGS_FROM.into_iter().enumerate() {
+        let ops = structure_accesses(rt);
+        assert_eq!(ops.len(), (53 * 2 + 120 * 2 + 32) * 3);
+        for (part, ops) in ops.chunks(150).enumerate() {
+            let mut insns: Vec<u32> = ops.iter().flat_map(|&op| [op, BACK_TO_DATA]).collect();
+            insns.push(0xD400_0421); // SVC #0x21
+            let mut mem = OracleMemory::new();
+            mem.map_page(BASE_PC, PagePerms::RX);
+            mem.map_page(GuestVAddr::new(DATA), PagePerms::RW);
+            mem.load_insns(BASE_PC, &insns).expect("load_insns");
+            let seed = u8::try_from(round * 31 + part * 17).expect("small");
+            let bytes: Vec<u8> = (0..=255_u8).map(|at| at.wrapping_mul(29) ^ seed).collect();
+            mem.load_bytes(GuestVAddr::new(DATA), &bytes)
+                .expect("load_bytes");
+            let mut ctx = CpuContext {
+                pc: BASE_PC,
+                ..CpuContext::default()
+            };
+            // Not aligned to anything.
+            ctx.x[9] = DATA + 33;
+            ctx.x[1] = ctx.x[9];
+            ctx.x[2] = 0x55;
+            for (v, reg) in ctx.v.iter_mut().zip(0_u8..) {
+                *v = u128::from_le_bytes(std::array::from_fn(|at| {
+                    let at = u8::try_from(at).expect("small");
+                    (reg * 7).wrapping_add(at.wrapping_mul(13)) ^ seed
+                }));
+            }
+            let (_mon, jit) = make_verify_core(0);
+            let mut h =
+                DifferentialHarness::with_interp(jit, mem, &ctx, 500, ComparePolicy::x64_verify())
+                    .expect("harness init");
+            let steps = u64::try_from(insns.len()).expect("len");
+            let summary = h
+                .run_until_halt(steps, |halt| matches!(halt, HaltReason::Svc { .. }))
+                .expect("structures must match DynarmicA64");
+            assert_eq!(summary.compared_steps, steps);
+            assert_eq!(summary.final_halt, HaltReason::Svc { imm: 0x21 });
+            compared += ops.len();
+        }
+    }
+    assert_eq!(compared, 378 * 3 * REGS_FROM.len());
+}

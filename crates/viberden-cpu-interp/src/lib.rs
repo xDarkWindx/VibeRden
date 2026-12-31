@@ -16,6 +16,7 @@ mod exec_dp_reg;
 mod exec_fp_simd;
 mod exec_ldst;
 mod exec_neon;
+mod exec_simd_struct;
 mod softfloat;
 
 pub use crate::a32::InterpA32;

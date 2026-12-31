@@ -5,6 +5,7 @@ use viberden_types::cpu::{CpuEnv, CpuMemoryFault};
 
 use crate::core::{ExecStep, InterpA64};
 use crate::decode::{DecodeOutcome, DecodedInst, low_u8, sign_extend};
+use crate::exec_simd_struct::{self, SimdStruct};
 
 /// Access width for single-register integer Load/Store instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,14 +121,7 @@ pub(crate) enum LdStInst {
         offset: i64,
         mode: PairMode,
     },
-    SimdStruct {
-        is_load: bool,
-        is_q: bool,
-        regs: u8,
-        rt: u8,
-        rn: u8,
-        post_index_rm: Option<u8>,
-    },
+    SimdStruct(SimdStruct),
     PrefetchNop,
 }
 
@@ -178,49 +172,15 @@ pub(crate) fn decode_ldst(op: u32) -> DecodeOutcome {
     }
 }
 
-const fn decode_excl_or_simd_struct(op: u32) -> DecodeOutcome {
-    let is_simd = ((op >> 26) & 1) != 0;
-    if !is_simd {
-        // Load/store exclusive, ordered, CAS/CASP (bits[29:24] == 0b00_1000).
-        if ((op >> 24) & 1) == 0 {
-            return crate::exec_atomic::decode_exclusive_ordered(op);
-        }
-        return DecodeOutcome::Undefined;
+fn decode_excl_or_simd_struct(op: u32) -> DecodeOutcome {
+    if ((op >> 26) & 1) != 0 {
+        return exec_simd_struct::decode(op);
     }
-    if (op >> 31) != 0 {
-        return DecodeOutcome::Undefined;
+    // Load/store exclusive, ordered, CAS/CASP (bits[29:24] == 0b00_1000).
+    if ((op >> 24) & 1) == 0 {
+        return crate::exec_atomic::decode_exclusive_ordered(op);
     }
-    // Advanced SIMD load/store multiple structures: bits[29:23] == 0b001100.
-    let is_no_off = (op & 0xBFBF_0000) == 0x0C00_0000;
-    let is_post = (op & 0xBFA0_0000) == 0x0C80_0000;
-    if is_no_off || is_post {
-        let is_q = ((op >> 30) & 1) != 0;
-        let is_load = ((op >> 22) & 1) != 0;
-        let opcode = (op >> 12) & 0xF;
-        let regs = match opcode {
-            0b0111 => 1u8,
-            0b1010 => 2,
-            0b0110 => 3,
-            0b0010 => 4,
-            0b0000 | 0b0100 | 0b1000 => return DecodeOutcome::Unsupported, // LD2/LD3/LD4
-            _ => return DecodeOutcome::Undefined,
-        };
-        let post_index_rm = if is_post {
-            Some(low_u8((op >> 16) & 0x1F))
-        } else {
-            None
-        };
-        return DecodeOutcome::Decoded(DecodedInst::LdSt(LdStInst::SimdStruct {
-            is_load,
-            is_q,
-            regs,
-            rt: low_u8(op & 0x1F),
-            rn: low_u8((op >> 5) & 0x1F),
-            post_index_rm,
-        }));
-    }
-    // Other valid SIMD single-structure encodings (bit[24] == 1).
-    DecodeOutcome::Unsupported
+    DecodeOutcome::Undefined
 }
 
 fn decode_literal(op: u32) -> DecodeOutcome {
@@ -413,11 +373,13 @@ fn decode_single_or_atomic(op: u32) -> DecodeOutcome {
                 rn,
                 AddrMode::PreIndex(imm9),
             ),
-            // Unprivileged LDTR/STTR
-            _ => match decode_single_op(size, opc, false) {
-                SingleDecode::Op(_) => DecodeOutcome::Unsupported,
-                SingleDecode::Prefetch | SingleDecode::Invalid => DecodeOutcome::Undefined,
-            },
+            // LDTR/STTR access memory as EL0 does, which is where the guest runs.
+            _ => wrap_single(
+                decode_single_op(size, opc, false),
+                rt,
+                rn,
+                AddrMode::Offset(imm9),
+            ),
         };
     }
 
@@ -572,14 +534,7 @@ pub(crate) fn execute<E: CpuEnv>(
             offset,
             mode,
         } => execute_simd_pair(core, env, width, is_load, rt, rt2, rn, offset, mode)?,
-        LdStInst::SimdStruct {
-            is_load,
-            is_q,
-            regs,
-            rt,
-            rn,
-            post_index_rm,
-        } => execute_simd_struct(core, env, is_load, is_q, regs, rt, rn, post_index_rm)?,
+        LdStInst::SimdStruct(inst) => exec_simd_struct::execute(core, env, inst)?,
         LdStInst::PrefetchNop => {}
     }
     Ok(ExecStep::NextPc(next_seq))
@@ -609,7 +564,7 @@ fn resolve_addr_mode(core: &InterpA64, rn: u8, mode: AddrMode) -> (GuestVAddr, O
     }
 }
 
-fn read_simd_width<E: CpuEnv>(
+pub(crate) fn read_simd_width<E: CpuEnv>(
     env: &mut E,
     addr: GuestVAddr,
     width: SimdWidth,
@@ -623,7 +578,7 @@ fn read_simd_width<E: CpuEnv>(
     })
 }
 
-fn write_simd_width<E: CpuEnv>(
+pub(crate) fn write_simd_width<E: CpuEnv>(
     env: &mut E,
     addr: GuestVAddr,
     width: SimdWidth,
@@ -828,64 +783,8 @@ fn execute_simd_pair<E: CpuEnv>(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches decoded SimdStruct instruction fields directly"
-)]
-fn execute_simd_struct<E: CpuEnv>(
-    core: &mut InterpA64,
-    env: &mut E,
-    is_load: bool,
-    is_q: bool,
-    regs: u8,
-    rt: u8,
-    rn: u8,
-    post_index_rm: Option<u8>,
-) -> Result<(), CpuMemoryFault> {
-    let base = core.read_gpr_or_sp(rn);
-    let chunk: u64 = if is_q { 16 } else { 8 };
-    let count = usize::from(regs);
-    if is_load {
-        let mut loaded = [0u128; 4];
-        for (idx, slot) in loaded.iter_mut().take(count).enumerate() {
-            let offset = u64::try_from(idx).unwrap_or(0).wrapping_mul(chunk);
-            let addr = GuestVAddr::new(base.wrapping_add(offset));
-            *slot = if is_q {
-                env.read_u128(addr)?
-            } else {
-                u128::from(env.read_u64(addr)?)
-            };
-        }
-        for (idx, &val) in loaded.iter().take(count).enumerate() {
-            let reg = rt.wrapping_add(u8::try_from(idx).unwrap_or(0)) & 31;
-            core.write_simd(reg, val);
-        }
-    } else {
-        for idx in 0..count {
-            let offset = u64::try_from(idx).unwrap_or(0).wrapping_mul(chunk);
-            let addr = GuestVAddr::new(base.wrapping_add(offset));
-            let reg = rt.wrapping_add(u8::try_from(idx).unwrap_or(0)) & 31;
-            let val = core.read_simd(reg);
-            if is_q {
-                env.write_u128(addr, val)?;
-            } else {
-                write_simd_width(env, addr, SimdWidth::D, val)?;
-            }
-        }
-    }
-    if let Some(rm) = post_index_rm {
-        let inc = if rm == 31 {
-            u64::from(regs).wrapping_mul(chunk)
-        } else {
-            core.read_gpr_or_zr(rm)
-        };
-        core.write_gpr_or_sp(rn, base.wrapping_add(inc));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use viberden_types::addr::ByteLen;
@@ -897,20 +796,20 @@ mod tests {
     use super::*;
     use crate::decode::decode_a64;
 
-    const BASE_PC: GuestVAddr = GuestVAddr::new(0x0000_0008_0000_2000);
-    const DATA_BASE: u64 = 0x0000_0008_0001_0000;
+    pub(crate) const BASE_PC: GuestVAddr = GuestVAddr::new(0x0000_0008_0000_2000);
+    pub(crate) const DATA_BASE: u64 = 0x0000_0008_0001_0000;
 
-    struct MemEnv {
+    pub(crate) struct MemEnv {
         code: HashMap<GuestVAddr, u32>,
         ram: HashMap<u64, u8>,
-        fault_addr: Option<u64>,
+        pub(crate) fault_addr: Option<u64>,
         ticks: u64,
         mem_reads: u32,
         mem_writes: u32,
     }
 
     impl MemEnv {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 code: HashMap::new(),
                 ram: HashMap::new(),
@@ -921,7 +820,14 @@ mod tests {
             }
         }
 
-        fn put_bytes(&mut self, addr: u64, bytes: &[u8]) {
+        pub(crate) fn bytes(&self, addr: u64, len: usize) -> Vec<u8> {
+            (addr..)
+                .take(len)
+                .map(|addr| self.ram.get(&addr).copied().unwrap_or(0))
+                .collect()
+        }
+
+        pub(crate) fn put_bytes(&mut self, addr: u64, bytes: &[u8]) {
             for (idx, &b) in bytes.iter().enumerate() {
                 let off = u64::try_from(idx).unwrap_or(0);
                 self.ram.insert(addr.wrapping_add(off), b);
@@ -1118,7 +1024,7 @@ mod tests {
         }
     }
 
-    fn step_op(core: &mut InterpA64, env: &mut MemEnv, opcode: u32) -> HaltReason {
+    pub(crate) fn step_op(core: &mut InterpA64, env: &mut MemEnv, opcode: u32) -> HaltReason {
         let pc = core.ctx().pc;
         env.code.insert(pc, opcode);
         core.step(env)
@@ -1362,6 +1268,17 @@ mod tests {
             HaltReason::StepComplete
         );
         assert_eq!(core.ctx().x[2], 0xDEAD_BEEF_CAFE_BABE);
+
+        // LDTRSW X3, [X0, #-8] and STTRB W1, [X0, #-1]
+        for op in [enc_simm(2, 2, -8, 2, 0, 3), enc_simm(0, 0, -1, 2, 0, 1)] {
+            assert_eq!(step_op(&mut core, &mut env, op), HaltReason::StepComplete);
+        }
+        assert_eq!(core.ctx().x[3], 0xFFFF_FFFF_CAFE_BABE);
+        assert_eq!(core.ctx().x[0], DATA_BASE.wrapping_add(64));
+        assert_eq!(
+            env.read_u64(GuestVAddr::new(DATA_BASE.wrapping_add(56))),
+            Ok(0xBEAD_BEEF_CAFE_BABE)
+        );
 
         // PRFUM -> NOP
         let r0 = env.mem_reads;
@@ -1629,7 +1546,6 @@ mod tests {
             decode_a64(0x0C40_7021),
             DecodeOutcome::Decoded(DecodedInst::LdSt(_))
         )); // LD1 {V1.8B}, [X1]
-        assert_eq!(decode_a64(0x0C40_8021), DecodeOutcome::Unsupported); // LD2 {V1.8B, V2.8B}, [X1]
         assert_eq!(decode_a64(0x0C40_1021), DecodeOutcome::Undefined); // invalid SIMD struct opcode
         assert_eq!(decode_a64(0x8C40_7021), DecodeOutcome::Undefined); // SIMD struct bit31=1
 
@@ -1677,10 +1593,6 @@ mod tests {
             decode_a64(enc_simm(3, 2, 0, 3, 1, 0)),
             DecodeOutcome::Undefined
         ); // PRFM pre-index
-        assert_eq!(
-            decode_a64(enc_simm(3, 1, 0, 2, 1, 0)),
-            DecodeOutcome::Unsupported
-        ); // LDTR
         assert_eq!(
             decode_a64(enc_simm(3, 2, 0, 2, 1, 0)),
             DecodeOutcome::Undefined

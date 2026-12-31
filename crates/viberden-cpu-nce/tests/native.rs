@@ -6,6 +6,7 @@
 #![expect(
     clippy::unwrap_used,
     clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
     reason = "what the tests set up has to work"
 )]
 
@@ -408,4 +409,114 @@ fn addresses_without_memory_and_without_code_are_faults_of_the_guest() {
         assert_eq!(fault.access, MemoryAccessKind::Execute);
         assert_eq!(fault.kind, kind);
     }
+}
+
+/// Loads and stores that a Cortex-A57 has, from `[x1]` or `[sp]` with `x2` or `w2` as the index and
+/// `x3` on as data: all of structures, and a sample of the others.
+fn loads_and_stores() -> Vec<u32> {
+    let mut random = 0x9E37_79B9_u32;
+    let mut next = move || {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        random
+    };
+    // Not stepping on, by the bytes moved and by the second register.
+    let steps = [0, 1 << 23 | 31 << 16, 1 << 23 | 2 << 16];
+    let structures = (0..0x400_u32).flat_map(|bits| {
+        let shape = (bits & 0x3F) << 10
+            | (bits >> 6 & 1) << 30
+            | (bits >> 7 & 1) << 24
+            | (bits >> 8 & 0b11) << 21;
+        steps.map(|step| 0x0C00_0020 | shape | step)
+    });
+    let mut all: Vec<u32> = structures.map(|op| op | next() & 31).collect();
+    while all.len() < 0x4000 {
+        // Bit 27 set and bit 25 clear make it a load or store.
+        let op = next() & 0xFDE0_FC00 | 0x0800_0000;
+        let base = if next() & 1 == 0 { 1 } else { 31 };
+        let data = 3 + next() % 27;
+        let op = op | base << 5 | data;
+        let is_simd = op & 1 << 26 != 0;
+        let op = match op >> 28 & 0b11 {
+            // Pairs, with another register of data as the second.
+            0b10 => op & !(0x1F << 10) | (3 + (data - 2) % 27) << 10,
+            0b11 if op & 1 << 24 != 0 => op,
+            // An offset, or an index in the second register.
+            0b11 if op & 1 << 21 == 0 => op,
+            0b11 if op >> 10 & 0b11 == 0b10 => op | 2 << 16,
+            _ => continue,
+        };
+        // `PRFM` with these numbers may stand for something newer.
+        if !is_simd && op >> 30 == 0b11 && op >> 28 & 0b11 == 0b11 && op >> 22 & 0b11 == 0b10 {
+            continue;
+        }
+        all.push(op);
+    }
+    all
+}
+
+#[test]
+fn the_interpreter_does_every_load_and_store_as_the_processor_does() {
+    let machine = Machine::new(&[]);
+    let mut env = machine.env(0);
+    let bytes: Vec<u8> = (0..2 * PAGE).map(|at| (at * 5 + at / 251) as u8).collect();
+    let fill = |machine: &Machine| {
+        machine
+            .host
+            .write_physical_bytes(GuestPAddr::new(PAGE), &bytes, WriterId::HleService(0))
+            .unwrap();
+    };
+    let read = |machine: &Machine| {
+        let mut now = vec![0; bytes.len()];
+        machine
+            .host
+            .read_physical_bytes(GuestPAddr::new(PAGE), &mut now)
+            .unwrap();
+        now
+    };
+    let mut ran = 0;
+    let ops = loads_and_stores();
+    // Every instruction with a call after it.
+    for ops in ops.chunks(PAGE as usize / 8) {
+        let words: Vec<u32> = ops.iter().flat_map(|&op| [op, SVC_0]).collect();
+        machine.write_code(&words);
+        let mut core = machine.core(|_| {});
+        core.invalidate_cache_range(GuestVAddr::new(CODE), ByteLen::new(PAGE))
+            .unwrap();
+        for (at, &op) in ops.iter().enumerate() {
+            let mut before = CpuContext {
+                pc: GuestVAddr::new(CODE + at as u64 * 8),
+                sp: DATA + PAGE,
+                ..CpuContext::default()
+            };
+            for (i, x) in before.x.iter_mut().enumerate() {
+                *x = 0x8182_8384_8586_8788_u64.wrapping_mul(i as u64 + 3);
+            }
+            for (i, v) in before.v.iter_mut().enumerate() {
+                *v = 0x0F1E_2D3C_4B5A_6978_8796_A5B4_C3D2_E1F0_u128.rotate_left(i as u32 * 5);
+            }
+            before.x[1] = DATA + PAGE - 48;
+            // Negative as 32 bits with a sign.
+            before.x[2] = (-24_i64).cast_unsigned();
+
+            fill(&machine);
+            core.set_context(&before).unwrap();
+            let by_processor = core.run(&mut env);
+            let (after, memory) = (core.context().unwrap(), read(&machine));
+
+            fill(&machine);
+            core.set_context(&before).unwrap();
+            let mut by_interpreter = core.step(&mut env);
+            if by_interpreter == HaltReason::StepComplete {
+                by_interpreter = core.step(&mut env);
+                ran += 1;
+            }
+            assert_eq!(by_interpreter, by_processor, "{op:#010x}");
+            assert_eq!(core.context().unwrap(), after, "{op:#010x}");
+            assert!(read(&machine) == memory, "{op:#010x} leaves other memory");
+        }
+    }
+    println!("{ran} of {} ran", ops.len());
+    assert!(ran > ops.len() / 2);
 }

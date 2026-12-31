@@ -167,6 +167,7 @@ pub(super) enum WorkerDrawKind {
         index_count: u32,
         first_index: u32,
         vertex_offset: i32,
+        indirect_slot: Option<u32>,
     },
 }
 
@@ -244,6 +245,7 @@ fn make_draw_kind(
             index_count,
             first_index,
             vertex_offset,
+            indirect_slot,
         } => DrawKind::Indexed {
             indices,
             index_type: *index_type,
@@ -253,6 +255,7 @@ fn make_draw_kind(
             vertex_offset: *vertex_offset,
             first_instance,
             instance_id_offset,
+            indirect_slot: *indirect_slot,
         },
     }
 }
@@ -665,6 +668,7 @@ pub(super) struct WorkerResidentDrawReq {
     pub(super) cached_max_index: MaxIndexScan,
     pub(super) cbufs: Vec<(ShaderStage, u32, CbufData)>,
     pub(super) cbuf_ids: Vec<u64>,
+    pub(super) indirect_ubo_patches: Vec<(ShaderStage, u32, u64)>,
     pub(super) resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
     pub(super) ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
@@ -1043,8 +1047,8 @@ pub(super) fn map_worker_storage_images(
         .collect()
 }
 
-pub(super) const MAX_RECYCLED_DRAW_REQS: usize = 256;
-pub(super) const DRAW_REQ_BATCH_XFER: usize = 32;
+pub(super) const MAX_RECYCLED_DRAW_REQS: usize = 512;
+pub(super) const DRAW_REQ_BATCH_XFER: usize = 64;
 pub(super) const MAX_RECYCLED_COMPUTE_REQS: usize = 128;
 pub(super) const COMPUTE_REQ_BATCH_XFER: usize = 16;
 pub(super) const MAX_RECYCLED_CBUF_ARCS: usize = 512;
@@ -1169,19 +1173,23 @@ fn reset_draw_req_for_pool(
     req.resident_ib = None;
     req.cached_max_index = None;
     if local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS {
-        for (_, _, data) in req.cbufs.drain(..) {
-            if let CbufData::Shared(mut arc) = data
+        for (_, _, data) in &mut req.cbufs {
+            if let CbufData::Shared(arc) = data
                 && arc.len() <= MAX_RECYCLED_CBUF_LEN
-                && local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS
-                && Arc::get_mut(&mut arc).is_some()
+                && Arc::get_mut(arc).is_some()
             {
-                local_cbuf_arcs.push(arc);
+                if let CbufData::Shared(owned) = std::mem::replace(data, CbufData::EMPTY) {
+                    local_cbuf_arcs.push(owned);
+                    if local_cbuf_arcs.len() >= MAX_RECYCLED_CBUF_ARCS {
+                        break;
+                    }
+                }
             }
         }
-    } else {
-        req.cbufs.clear();
     }
+    req.cbufs.clear();
     req.cbuf_ids.clear();
+    req.indirect_ubo_patches.clear();
     req.resident_ubos.clear();
     req.ssbos.clear();
     req.ssbo_updates.clear();
@@ -2064,38 +2072,62 @@ impl WorkerState {
         out
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "builds the session request from one draw message"
-    )]
+    #[inline(never)]
+    fn handle_resident_draw_cbuf36(
+        &mut self,
+        req: &mut WorkerResidentDrawReq,
+        textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
+        force_flush: bool,
+    ) -> Result<ResidentDrawOutput, VkBackendError> {
+        let cbufs = std::mem::take(&mut req.cbufs);
+        let mut cbuf_36 = [(ShaderStage::Vertex, 0, &[][..]); 36];
+        let mut n = 0usize;
+        for (st, slot, bytes) in &cbufs {
+            if let Some(dst) = cbuf_36.get_mut(n) {
+                *dst = (*st, *slot, bytes.as_slice());
+                n = n.saturating_add(1);
+            }
+        }
+        let res = self.handle_resident_draw_with_cbufs(
+            req,
+            textures,
+            cbuf_36.get(..n).unwrap_or(&[]),
+            force_flush,
+        );
+        req.cbufs = cbufs;
+        res
+    }
+
     fn handle_resident_draw_inner(
         &mut self,
         req: &mut WorkerResidentDrawReq,
         textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
         force_flush: bool,
     ) -> Result<ResidentDrawOutput, VkBackendError> {
-        let diag_tick = self.draw_diag_tick;
-        self.draw_diag_tick = diag_tick.wrapping_add(1);
-        let session = self.ensure_session_resident(&req.target)?;
+        if req.cbufs.is_empty() {
+            return self.handle_resident_draw_with_cbufs(req, textures, &[], force_flush);
+        }
+        if req.cbufs.len() > 16 && req.cbufs.len() <= 36 {
+            return self.handle_resident_draw_cbuf36(req, textures, force_flush);
+        }
+        let cbufs = std::mem::take(&mut req.cbufs);
         let mut cbuf_4: [(ShaderStage, u32, &[u8]); 4];
         let mut cbuf_16: [(ShaderStage, u32, &[u8]); 16];
         let cbuf_heap: Vec<(ShaderStage, u32, &[u8])>;
-        let cbuf_refs: &[(ShaderStage, u32, &[u8])] = if req.cbufs.is_empty() {
-            &[]
-        } else if req.cbufs.len() <= 4 {
+        let cbuf_refs: &[(ShaderStage, u32, &[u8])] = if cbufs.len() <= 4 {
             cbuf_4 = [(ShaderStage::Vertex, 0, &[]); 4];
             let mut n = 0usize;
-            for (st, slot, bytes) in &req.cbufs {
+            for (st, slot, bytes) in &cbufs {
                 if let Some(dst) = cbuf_4.get_mut(n) {
                     *dst = (*st, *slot, bytes.as_slice());
                     n = n.saturating_add(1);
                 }
             }
             cbuf_4.get(..n).unwrap_or(&[])
-        } else if req.cbufs.len() <= 16 {
+        } else if cbufs.len() <= 16 {
             cbuf_16 = [(ShaderStage::Vertex, 0, &[]); 16];
             let mut n = 0usize;
-            for (st, slot, bytes) in &req.cbufs {
+            for (st, slot, bytes) in &cbufs {
                 if let Some(dst) = cbuf_16.get_mut(n) {
                     *dst = (*st, *slot, bytes.as_slice());
                     n = n.saturating_add(1);
@@ -2103,13 +2135,31 @@ impl WorkerState {
             }
             cbuf_16.get(..n).unwrap_or(&[])
         } else {
-            cbuf_heap = req
-                .cbufs
+            cbuf_heap = cbufs
                 .iter()
                 .map(|(st, slot, bytes)| (*st, *slot, bytes.as_slice()))
                 .collect();
             &cbuf_heap
         };
+        let res = self.handle_resident_draw_with_cbufs(req, textures, cbuf_refs, force_flush);
+        req.cbufs = cbufs;
+        res
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds the session request from one draw message"
+    )]
+    fn handle_resident_draw_with_cbufs(
+        &mut self,
+        req: &mut WorkerResidentDrawReq,
+        textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
+        cbuf_refs: &[(ShaderStage, u32, &[u8])],
+        force_flush: bool,
+    ) -> Result<ResidentDrawOutput, VkBackendError> {
+        let diag_tick = self.draw_diag_tick;
+        self.draw_diag_tick = diag_tick.wrapping_add(1);
+        let session = self.ensure_session_resident(&req.target)?;
         let mut vb_stack: [(u32, &[u8]); 8];
         let vb_heap: Vec<(u32, &[u8])>;
         let vb_refs: &[(u32, &[u8])] = if req.vertex_buffers.is_empty() {
@@ -2296,6 +2346,7 @@ impl WorkerState {
                 heap,
                 desc: &desc,
                 cbuf_ids: &req.cbuf_ids,
+                indirect_ubo_patches: &req.indirect_ubo_patches,
                 vs_digest: vs_digest_val,
                 tcs_digest: req.tcs_digest,
                 tes_digest: req.tes_digest,
@@ -2662,10 +2713,11 @@ impl WorkerState {
         &mut self,
         phys_ranges: Option<&[(u64, u64)]>,
     ) -> Result<Vec<DirtySurfaceReadback>, VkBackendError> {
+        // `readback_dirty_resident_surfaces` records any needed GPU readbacks directly into the
+        // open batch (submitting once with `SubmitCause::SurfRb`), so empty matches and
+        // `ready_rest_copies` hits avoid flushing `pending_cb` or waiting on unrelated batches.
         let res = match self.session.as_mut() {
-            Some(s) => s
-                .flush_pending_batch()
-                .and_then(|()| s.readback_dirty_resident_surfaces(phys_ranges)),
+            Some(s) => s.readback_dirty_resident_surfaces(phys_ranges),
             None => Ok(Vec::new()),
         };
         self.sync_resident_batch_flushes();
@@ -3474,7 +3526,7 @@ impl WorkerState {
             }
             WorkerMsg::RdcCapture(capture, step) => self.handle_rdc_capture(&capture, step),
             WorkerMsg::QueryResidentSurfaces { reply } => {
-                let surfaces = self.session.as_ref().map_or_else(
+                let surfaces = self.session.as_mut().map_or_else(
                     SurfaceList::default,
                     Maxwell3dVkSession::resident_surface_snapshots,
                 );

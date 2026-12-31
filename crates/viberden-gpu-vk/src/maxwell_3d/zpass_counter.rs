@@ -504,11 +504,31 @@ impl ReportPage {
 
     /// The written bytes as `(offset, bytes)` runs.
     fn written_runs(&self) -> Vec<(usize, Vec<u8>)> {
-        let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut mask = self.written_word_mask;
         if mask == 0 {
-            return runs;
+            return Vec::new();
         }
+        // Fast path: 99% of report pages hold a single contiguous 4-16 byte report within one
+        // 64-byte word (`mask.is_power_of_two()` and `shifted & (shifted + 1) == 0`).
+        if mask.is_power_of_two() {
+            let word_idx = mask.trailing_zeros() as usize;
+            if let Some(&word_raw) = self.written.get(word_idx)
+                && word_raw != 0
+            {
+                let tz = word_raw.trailing_zeros() as usize;
+                let shifted = word_raw >> tz;
+                if (shifted & shifted.wrapping_add(1)) == 0 {
+                    let start = word_idx.saturating_mul(64).saturating_add(tz);
+                    let len = shifted.trailing_ones() as usize;
+                    if let Some(slice) = self.bytes.get(start..start.saturating_add(len)) {
+                        let mut runs = Vec::with_capacity(1);
+                        runs.push((start, slice.to_vec()));
+                        return runs;
+                    }
+                }
+            }
+        }
+        let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut run_start: Option<usize> = None;
         let mut prev_word: usize = usize::MAX;
         while mask != 0 {

@@ -156,7 +156,17 @@ pub(super) struct DataStage {
     pub(super) scratch_tex_handles_fs: Vec<(u32, u32)>,
     pub(super) draw_scratch_pool: Vec<RecycledDrawScratch>,
     pub(super) compute_scratch_pool: Vec<RecycledComputeScratch>,
+    pub(super) local_shader_tr_hits: u64,
     pub(super) list_slots: Arc<ListSlotTable>,
+}
+
+impl Drop for DataStage {
+    fn drop(&mut self) {
+        let rem = self.local_shader_tr_hits & 255;
+        if rem != 0 {
+            self.perf.shader_tr_hits.fetch_add(rem, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Reserved contiguous slice of `WorkSeq` values allocated in the Data phase for one Image-phase
@@ -219,7 +229,7 @@ impl PreparedDrawImageCmd {
     pub(super) fn from_snapshot(cmd: &Maxwell3dDrawSnapshot, need_extra: bool) -> Self {
         let extra_bindings = need_extra.then(|| {
             Box::new(DrawImageExtraBindings {
-                const_buffers: cmd.const_buffers,
+                const_buffers: *cmd.const_buffers,
                 native_root_tables: cmd.native_root_tables.clone(),
             })
         });
@@ -279,6 +289,7 @@ pub(super) struct PreparedDrawGeometry {
     pub(super) ssbo_updates: Vec<ResidentSsboUpdate>,
     pub(super) early_copies: Vec<EarlyCopy>,
     pub(super) cbuf_ids: Vec<u64>,
+    pub(super) indirect_ubo_patches: Vec<(ShaderStage, u32, u64)>,
     pub(super) resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
 }
 
@@ -288,7 +299,7 @@ pub(super) struct PreparedComputeData {
     pub(super) target: ActiveSessionKey,
     pub(super) op_seq: u64,
     pub(super) work_seqs: ImageWorkSeqBudget,
-    pub(super) shader: ResidentComputeShader,
+    pub(super) shader: Option<ResidentComputeShader>,
     pub(super) cbufs: Vec<(ShaderStage, u32, CbufData)>,
     pub(super) cbuf_ids: Vec<u64>,
     pub(super) resident_ubos: Vec<(u32, u64, u64, usize, u64)>,
@@ -393,7 +404,7 @@ impl DataStage {
         reason = "on the path of every draw or dispatch"
     )]
     pub(super) fn recycle_draw_scratch(&mut self, recycled: &mut RecycledDrawScratch) {
-        const MAX_DRAW_SCRATCH_POOL: usize = 64;
+        const MAX_DRAW_SCRATCH_POOL: usize = 512;
         if self.draw_scratch_pool.len() < MAX_DRAW_SCRATCH_POOL {
             self.draw_scratch_pool.push(std::mem::take(recycled));
         } else {
@@ -410,43 +421,43 @@ impl DataStage {
         let Some(mut recycled) = self.draw_scratch_pool.pop() else {
             return;
         };
-        if self.scratch_cbufs.capacity() == 0
-            && let Some(v) = recycled.cbufs.take()
+        if let Some(v) = recycled.cbufs.take()
+            && v.capacity() > self.scratch_cbufs.capacity()
         {
             self.scratch_cbufs = v;
         }
-        if self.scratch_cbuf_ids.capacity() == 0
-            && let Some(v) = recycled.cbuf_ids.take()
+        if let Some(v) = recycled.cbuf_ids.take()
+            && v.capacity() > self.scratch_cbuf_ids.capacity()
         {
             self.scratch_cbuf_ids = v;
         }
-        if self.scratch_resident_ubos.capacity() == 0
-            && let Some(v) = recycled.resident_ubos.take()
+        if let Some(v) = recycled.resident_ubos.take()
+            && v.capacity() > self.scratch_resident_ubos.capacity()
         {
             self.scratch_resident_ubos = v;
         }
-        if self.scratch_vertex_buffers.capacity() == 0
-            && let Some(v) = recycled.vertex_buffers.take()
+        if let Some(v) = recycled.vertex_buffers.take()
+            && v.capacity() > self.scratch_vertex_buffers.capacity()
         {
             self.scratch_vertex_buffers = v;
         }
-        if self.scratch_resident_vbs.capacity() == 0
-            && let Some(v) = recycled.resident_vbs.take()
+        if let Some(v) = recycled.resident_vbs.take()
+            && v.capacity() > self.scratch_resident_vbs.capacity()
         {
             self.scratch_resident_vbs = v;
         }
-        if self.scratch_tex_handles_vs.capacity() == 0
-            && let Some(v) = recycled.tex_handles_vs.take()
+        if let Some(v) = recycled.tex_handles_vs.take()
+            && v.capacity() > self.scratch_tex_handles_vs.capacity()
         {
             self.scratch_tex_handles_vs = v;
         }
-        if self.scratch_tex_handles_fs.capacity() == 0
-            && let Some(v) = recycled.tex_handles_fs.take()
+        if let Some(v) = recycled.tex_handles_fs.take()
+            && v.capacity() > self.scratch_tex_handles_fs.capacity()
         {
             self.scratch_tex_handles_fs = v;
         }
-        if self.scratch_blend_states.capacity() == 0
-            && let Some(v) = recycled.blend_states.take()
+        if let Some(v) = recycled.blend_states.take()
+            && v.capacity() > self.scratch_blend_states.capacity()
         {
             self.scratch_blend_states = v;
         }
@@ -461,8 +472,8 @@ impl DataStage {
         {
             self.recycle_fetched_ssbos(v);
         }
-        if self.scratch_early_copies.capacity() == 0
-            && let Some(v) = recycled.early_copies.take()
+        if let Some(v) = recycled.early_copies.take()
+            && v.capacity() > self.scratch_early_copies.capacity()
         {
             self.scratch_early_copies = v;
         }
@@ -474,7 +485,7 @@ impl DataStage {
         reason = "on the path of every draw or dispatch"
     )]
     pub(super) fn recycle_compute_scratch(&mut self, recycled: &mut RecycledComputeScratch) {
-        const MAX_COMPUTE_SCRATCH_POOL: usize = 64;
+        const MAX_COMPUTE_SCRATCH_POOL: usize = 256;
         if self.compute_scratch_pool.len() < MAX_COMPUTE_SCRATCH_POOL {
             if let Some(v) = recycled.cbufs.as_mut() {
                 v.clear();
@@ -521,60 +532,60 @@ impl DataStage {
         let Some(mut recycled) = self.compute_scratch_pool.pop() else {
             return;
         };
-        if self.scratch_compute_cbufs.capacity() == 0
-            && let Some(mut v) = recycled.cbufs.take()
+        if let Some(mut v) = recycled.cbufs.take()
+            && v.capacity() > self.scratch_compute_cbufs.capacity()
         {
             v.clear();
             self.scratch_compute_cbufs = v;
         }
-        if self.scratch_compute_cbuf_ids.capacity() == 0
-            && let Some(mut v) = recycled.cbuf_ids.take()
+        if let Some(mut v) = recycled.cbuf_ids.take()
+            && v.capacity() > self.scratch_compute_cbuf_ids.capacity()
         {
             v.clear();
             self.scratch_compute_cbuf_ids = v;
         }
-        if self.scratch_compute_resident_ubos.capacity() == 0
-            && let Some(mut v) = recycled.resident_ubos.take()
+        if let Some(mut v) = recycled.resident_ubos.take()
+            && v.capacity() > self.scratch_compute_resident_ubos.capacity()
         {
             v.clear();
             self.scratch_compute_resident_ubos = v;
         }
-        if self.scratch_compute_ssbo_acc.ranges.capacity() == 0
-            && let Some(v) = recycled.ssbo_ranges.take()
+        if let Some(v) = recycled.ssbo_ranges.take()
+            && v.capacity() > self.scratch_compute_ssbo_acc.ranges.capacity()
         {
             self.scratch_compute_ssbo_acc.ranges = v;
         }
-        if self.scratch_compute_ssbo_acc.min_ends.capacity() == 0
-            && let Some(v) = recycled.ssbo_min_ends.take()
+        if let Some(v) = recycled.ssbo_min_ends.take()
+            && v.capacity() > self.scratch_compute_ssbo_acc.min_ends.capacity()
         {
             self.scratch_compute_ssbo_acc.min_ends = v;
         }
-        if self.scratch_compute_ssbo_acc.writebacks.capacity() == 0
-            && let Some(v) = recycled.ssbo_writebacks.take()
+        if let Some(v) = recycled.ssbo_writebacks.take()
+            && v.capacity() > self.scratch_compute_ssbo_acc.writebacks.capacity()
         {
             self.scratch_compute_ssbo_acc.writebacks = v;
         }
         self.scratch_compute_ssbo_acc.clear();
-        if self.scratch_compute_out_ssbos.capacity() == 0
-            && let Some(mut v) = recycled.ssbo_out_ssbos.take()
+        if let Some(mut v) = recycled.ssbo_out_ssbos.take()
+            && v.capacity() > self.scratch_compute_out_ssbos.capacity()
         {
             v.clear();
             self.scratch_compute_out_ssbos = v;
         }
-        if self.scratch_compute_out_owners.capacity() == 0
-            && let Some(mut v) = recycled.ssbo_out_owners.take()
+        if let Some(mut v) = recycled.ssbo_out_owners.take()
+            && v.capacity() > self.scratch_compute_out_owners.capacity()
         {
             v.clear();
             self.scratch_compute_out_owners = v;
         }
-        if self.scratch_compute_rw_meta.capacity() == 0
-            && let Some(mut v) = recycled.rw_meta.take()
+        if let Some(mut v) = recycled.rw_meta.take()
+            && v.capacity() > self.scratch_compute_rw_meta.capacity()
         {
             v.clear();
             self.scratch_compute_rw_meta = v;
         }
-        if self.scratch_early_copies.capacity() == 0
-            && let Some(mut v) = recycled.early_copies.take()
+        if let Some(mut v) = recycled.early_copies.take()
+            && v.capacity() > self.scratch_early_copies.capacity()
         {
             v.clear();
             self.scratch_early_copies = v;
@@ -612,14 +623,27 @@ impl DataStage {
         self.geom_buffer_cache.begin_draw();
         let geom_epochs = GeomEpochSnapshot::capture(bus, &self.dirty_ssbos);
         let has_dirty_ssbos_geom = self.dirty_ssbos.count() > 0;
+        let indirect_indexed_slot = cmd.index_buffer.and_then(|ib| {
+            self.list_slots.indexed_draw_slot(
+                ib.count,
+                cmd.instance_count,
+                ib.first,
+                cmd.base_vertex,
+                cmd.base_instance,
+            )
+        });
         let (mut kind, resident_ib, cached_max_index, mut vertex_end) =
             resolve_worker_draw_kind_cached(
                 cmd,
+                vertex_layout_ref,
                 geom_epochs,
                 has_dirty_ssbos_geom,
+                Some(&self.dirty_surfaces),
                 &mut self.geom_buffer_cache,
+                &mut self.ssbo_content_cache,
                 allow_resident_geom,
                 host_restart,
+                indirect_indexed_slot,
                 bus,
             )?;
         // Only the GPU knows how many vertices a list that it wrote draws.
@@ -633,6 +657,11 @@ impl DataStage {
             *indirect_slot = Some(slot);
             vertex_end = u64::MAX;
         }
+        let instance_end = if indirect_indexed_slot.is_some() {
+            u64::MAX
+        } else {
+            u64::from(cmd.base_instance).saturating_add(u64::from(cmd.instance_count))
+        };
         let mut vertex_buffers = std::mem::take(&mut self.scratch_vertex_buffers);
         let mut resident_vbs = std::mem::take(&mut self.scratch_resident_vbs);
         let vb_res = fetch_draw_vertex_buffers_cached_into(
@@ -640,6 +669,7 @@ impl DataStage {
             precomputed_attr_ends,
             cmd,
             vertex_end,
+            instance_end,
             geom_epochs,
             has_dirty_ssbos_geom,
             Some(&self.dirty_surfaces),
@@ -671,6 +701,7 @@ impl DataStage {
             ssbo_updates: Vec::new(),
             early_copies: Vec::new(),
             cbuf_ids: Vec::new(),
+            indirect_ubo_patches: Vec::new(),
             resident_ubos: Vec::new(),
         })
     }
@@ -688,6 +719,7 @@ impl DataStage {
         ctx: &ValidatedDrawContext,
         depth_state: DepthState,
         stencil_state: crate::StencilState,
+        cbufs: &[(ShaderStage, u32, CbufData)],
         fetched_ssbos: &mut FetchedDrawSsbos,
         xfb_targets: &[CaptureTarget],
         geom: &mut PreparedDrawGeometry,
@@ -719,14 +751,25 @@ impl DataStage {
         }
 
         let op_seq = self.next_op_seq();
-        let zero_draw = cmd.instance_count == 0
+        let is_indirect_indexed = matches!(
+            &geom.kind,
+            WorkerDrawKind::Indexed {
+                indirect_slot: Some(_),
+                ..
+            }
+        );
+        let zero_draw = (!is_indirect_indexed && cmd.instance_count == 0)
             || match &geom.kind {
                 WorkerDrawKind::Arrays {
                     vertex_count,
                     indirect_slot,
                     ..
                 } => indirect_slot.is_none() && *vertex_count == 0,
-                WorkerDrawKind::Indexed { index_count, .. } => *index_count == 0,
+                WorkerDrawKind::Indexed {
+                    index_count,
+                    indirect_slot,
+                    ..
+                } => indirect_slot.is_none() && *index_count == 0,
             };
         let early_copies = if zero_draw || !has_writes {
             Vec::new()
@@ -766,6 +809,41 @@ impl DataStage {
         geom.ssbo_updates = ssbo_updates;
         geom.early_copies = early_copies;
         geom.cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
+        geom.indirect_ubo_patches.clear();
+        if let WorkerDrawKind::Indexed {
+            indirect_slot: Some(slot),
+            ..
+        } = geom.kind
+            && let Some(patch_va) = self.list_slots.indexed_cb_patch_va(slot)
+        {
+            for (idx, &(stage, cb_slot, ref data)) in cbufs.iter().enumerate() {
+                let bg_idx = match stage {
+                    ShaderStage::Vertex | ShaderStage::Mesh => BIND_GROUP_STAGE_VERTEX,
+                    ShaderStage::TessControl => 1,
+                    ShaderStage::TessEval => 2,
+                    ShaderStage::Geometry => 3,
+                    ShaderStage::Fragment => BIND_GROUP_STAGE_FRAGMENT,
+                    _ => continue,
+                };
+                let Some(cb) = cmd
+                    .const_buffers
+                    .get(bg_idx)
+                    .and_then(|s| s.get(cb_slot as usize))
+                    .and_then(Option::as_ref)
+                else {
+                    continue;
+                };
+                let cb_start = cb.address.get();
+                let cb_end = cb_start.saturating_add(data.len() as u64);
+                if patch_va >= cb_start && patch_va.saturating_add(8) <= cb_end {
+                    if let Some(id_slot) = geom.cbuf_ids.get_mut(idx) {
+                        *id_slot = 0;
+                    }
+                    geom.indirect_ubo_patches
+                        .push((stage, cb_slot, patch_va.wrapping_sub(cb_start)));
+                }
+            }
+        }
         geom.resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
         Ok(())
     }
@@ -1131,7 +1209,7 @@ impl DataStage {
             target,
             op_seq,
             work_seqs,
-            shader,
+            shader: Some(shader),
             cbufs,
             cbuf_ids,
             resident_ubos,

@@ -2617,6 +2617,7 @@ struct SharedBackRecycle {
     draw_deltas: Vec<Box<BackDrawDelta>>,
     cbuf_batches: Vec<Box<InlineCbufBatch>>,
     constants_ahead: Vec<Box<viberden_gpu_core::maxwell::ConstantsAhead>>,
+    compute_runs: Vec<Box<viberden_gpu_core::maxwell::ComputeMethodRun>>,
 }
 
 impl SharedBackRecycle {
@@ -2625,6 +2626,7 @@ impl SharedBackRecycle {
     const MAX_DRAW_DELTAS: usize = 1024;
     const MAX_CBUF_BATCHES: usize = 1024;
     const MAX_CONSTANTS_AHEAD: usize = 512;
+    const MAX_COMPUTE_RUNS: usize = 256;
 
     fn drain_from_executor(&mut self, back_exec: &mut MaxwellBackExecutor) {
         back_exec.drain_recycled_into(
@@ -2632,6 +2634,7 @@ impl SharedBackRecycle {
             &mut self.draw_deltas,
             &mut self.cbuf_batches,
             &mut self.constants_ahead,
+            &mut self.compute_runs,
         );
         if self.draw_bases.len() > Self::MAX_DRAW_BASES {
             self.draw_bases.truncate(Self::MAX_DRAW_BASES);
@@ -2644,6 +2647,9 @@ impl SharedBackRecycle {
         }
         if self.constants_ahead.len() > Self::MAX_CONSTANTS_AHEAD {
             self.constants_ahead.truncate(Self::MAX_CONSTANTS_AHEAD);
+        }
+        if self.compute_runs.len() > Self::MAX_COMPUTE_RUNS {
+            self.compute_runs.truncate(Self::MAX_COMPUTE_RUNS);
         }
     }
 
@@ -9224,6 +9230,7 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
                 &mut g.draw_deltas,
                 &mut g.cbuf_batches,
                 &mut g.constants_ahead,
+                &mut g.compute_runs,
             );
         }
     }
@@ -12053,6 +12060,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
 
         let mut scratch = None;
         let mut scratch_attempted = false;
+        let mut last_reg: (usize, Option<u64>) = (usize::MAX, None);
         let mut reg_cache: [(usize, Option<u64>); 4] = [(usize::MAX, None); 4];
         let mut reg_cache_next = 0_usize;
         for (opt_f, dst) in found.iter().zip(out.iter_mut()) {
@@ -12083,13 +12091,17 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 *dst = ConstantsAheadCheck::Changed;
                 continue;
             };
-            let cur_ep = if let Some(&(_, ep)) = reg_cache.iter().find(|&&(r, _)| r == region) {
+            let cur_ep = if last_reg.0 == region {
+                last_reg.1
+            } else if let Some(&(_, ep)) = reg_cache.iter().find(|&&(r, _)| r == region) {
+                last_reg = (region, ep);
                 ep
             } else {
                 let ep = primary
                     .and_then(|p| p.host().physical_region_non_inline_write_epoch(region));
                 reg_cache[reg_cache_next] = (region, ep);
                 reg_cache_next = (reg_cache_next + 1) & 3;
+                last_reg = (region, ep);
                 ep
             };
             if cur_ep == Some(f.writes) {
@@ -13448,6 +13460,7 @@ impl AsyncGpuPipelineBackend {
                                             } => {
                                                 executed_ops = true;
                                                 if current_error.is_none() {
+                                                    let _ = split_image.flush_cpu_copies_if_pending();
                                                     let _g = viberden_gpu_vk::enter_image_op_seq(
                                                         op_seq,
                                                     );
@@ -13493,6 +13506,7 @@ impl AsyncGpuPipelineBackend {
                                             } => {
                                                 executed_ops = true;
                                                 if current_error.is_none() {
+                                                    let _ = split_image.flush_cpu_copies_if_pending();
                                                     let _g = viberden_gpu_vk::enter_image_op_seq(
                                                         op_seq,
                                                     );
@@ -13550,6 +13564,7 @@ impl AsyncGpuPipelineBackend {
                                             } => {
                                                 executed_ops = true;
                                                 if current_error.is_none() {
+                                                    let _ = split_image.flush_cpu_copies_if_pending();
                                                     let res = with_img_bus!(
                                                         op_seq,
                                                         as_view,
@@ -13585,6 +13600,7 @@ impl AsyncGpuPipelineBackend {
                                                 viberden_frame_trace::point(viberden_frame_trace::Kind::Syncpoint, u64::from(id));
                                                 executed_ops = true;
                                                 if current_error.is_none() {
+                                                    let _ = split_image.flush_cpu_copies_if_pending();
                                                     if current_local.increment_sync(id, 1).is_none()
                                                     {
                                                         current_error = Some((
@@ -13649,6 +13665,9 @@ impl AsyncGpuPipelineBackend {
                                 }
                                 if pending_commit_seq != 0 {
                                     split_image.commit_progress(pending_commit_seq);
+                                }
+                                if current_error.is_none() {
+                                    let _ = split_image.flush_cpu_copies_if_pending();
                                 }
                                 split_image.flush_return_batch();
                                 drop(as_view_opt);

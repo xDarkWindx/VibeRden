@@ -677,14 +677,14 @@ fn phys_span_meta(phys_start: Option<u64>, read_usize: usize) -> (u64, u8, u64, 
     (start_pg, page_count, start_line, line_count, region_idx)
 }
 
-const CBUF_DIRECT_SLOTS: usize = 8192;
-const CBUF_DIRECT_MASK: usize = CBUF_DIRECT_SLOTS - 1;
+const CBUF_DIRECT_SETS: usize = 8192;
+const CBUF_DIRECT_MASK: usize = CBUF_DIRECT_SETS - 1;
 
 #[derive(Clone, Copy)]
 pub(super) struct CbufDirectSlot {
     va: u64,
-    read_usize: usize,
-    len_usize: usize,
+    read_len: u32,
+    len_u32: u32,
     slab_idx: u32,
     clear_gen: u32,
 }
@@ -693,8 +693,8 @@ impl Default for CbufDirectSlot {
     fn default() -> Self {
         Self {
             va: 0,
-            read_usize: 0,
-            len_usize: 0,
+            read_len: 0,
+            len_u32: 0,
             slab_idx: u32::MAX,
             clear_gen: 0,
         }
@@ -745,7 +745,7 @@ pub(crate) struct CbufReadCache {
     pub(super) slab: Vec<CbufCacheEntry>,
     pub(super) free_slots: Vec<usize>,
     pub(super) key_to_slot: FxHashMap<(u64, usize, usize), usize>,
-    pub(super) direct_cache: Box<[CbufDirectSlot]>,
+    pub(super) direct_cache: Box<[[CbufDirectSlot; 2]]>,
     pub(super) clear_gen: u32,
     pub(super) inline_page_epochs: InlinePageEpochTable,
     pub(super) zero_cbufs: FxHashMap<usize, (Arc<[u8]>, u64)>,
@@ -787,7 +787,7 @@ impl Default for CbufReadCache {
             slab: Vec::new(),
             free_slots: Vec::new(),
             key_to_slot: FxHashMap::default(),
-            direct_cache: vec![CbufDirectSlot::default(); CBUF_DIRECT_SLOTS].into_boxed_slice(),
+            direct_cache: vec![[CbufDirectSlot::default(); 2]; CBUF_DIRECT_SETS].into_boxed_slice(),
             clear_gen: 1,
             inline_page_epochs: InlinePageEpochTable::default(),
             zero_cbufs: FxHashMap::default(),
@@ -1190,10 +1190,14 @@ impl CbufReadCache {
             return;
         }
         let d_idx = cbuf_direct_index(entry.key.0, entry.key.1);
-        if let Some(ds) = self.direct_cache.get_mut(d_idx)
-            && u32::try_from(idx).is_ok_and(|i| ds.slab_idx == i)
+        if let Some(pair) = self.direct_cache.get_mut(d_idx)
+            && let Ok(i) = u32::try_from(idx)
         {
-            *ds = CbufDirectSlot::default();
+            for ds in pair.iter_mut() {
+                if ds.slab_idx == i {
+                    *ds = CbufDirectSlot::default();
+                }
+            }
         }
         Self::unindex_cbuf_slot(&mut self.phys_index, idx, entry);
         entry.alive = false;
@@ -1262,7 +1266,7 @@ impl CbufReadCache {
             self.diag.evictions = self.diag.evictions.saturating_add(freed as u64);
             self.clear_gen = self.clear_gen.wrapping_add(1);
             if self.clear_gen == 0 {
-                self.direct_cache.fill(CbufDirectSlot::default());
+                self.direct_cache.fill([CbufDirectSlot::default(); 2]);
                 self.clear_gen = 1;
             }
         }
@@ -1420,150 +1424,196 @@ impl CbufReadCache {
         let mut l1_slot: Option<usize> = None;
         if !overlaps_dirty_ssbo
             && let (Some(inval_gmmu), Some(global_ep)) = (epochs.gmmu, epochs.global)
-            && let Some(ds) = self.direct_cache.get(d_idx)
-            && ds.clear_gen == self.clear_gen
-            && ds.va == va
-            && ds.read_usize == read_usize
-            && ds.len_usize == len_usize
-            && ds.slab_idx != u32::MAX
+            && let (Ok(read_u32), Ok(len_u32)) =
+                (u32::try_from(read_usize), u32::try_from(len_usize))
+            && let Some(pair) = self.direct_cache.get(d_idx)
         {
-            let slot_idx = ds.slab_idx as usize;
-            l1_slot = Some(slot_idx);
-            if let Some(entry) = self.slab.get_mut(slot_idx)
-                && entry.alive
-                && entry.key == (va, read_usize, len_usize)
+            let cur_gen = self.clear_gen;
+            let hit_idx = if pair[0].clear_gen == cur_gen
+                && pair[0].va == va
+                && pair[0].read_len == read_u32
+                && pair[0].len_u32 == len_u32
+                && pair[0].slab_idx != u32::MAX
             {
-                let cur_submit_seq = self.submit_seq;
-                let cur_frame = epochs.cur_frame;
-                entry.last_used_frame = cur_frame;
-                let map_ok = if entry.zeroed_any {
-                    epochs.raw_gmmu == Some(entry.gmmu_mapping_gen)
-                        && epochs.raw_host == entry.host_mapping_epoch
-                } else {
-                    entry.gmmu_mapping_gen == inval_gmmu && entry.host_mapping_epoch == epochs.host
-                };
-                if map_ok && entry.zeroed_any && entry.phys_map.is_zero_unmapped() {
-                    entry.global_write_epoch = global_ep;
-                    if let Some(ni) = epochs.non_inline {
-                        entry.non_inline_write_epoch = ni;
+                Some(pair[0].slab_idx as usize)
+            } else if pair[1].clear_gen == cur_gen
+                && pair[1].va == va
+                && pair[1].read_len == read_u32
+                && pair[1].len_u32 == len_u32
+                && pair[1].slab_idx != u32::MAX
+            {
+                Some(pair[1].slab_idx as usize)
+            } else {
+                None
+            };
+            if let Some(slot_idx) = hit_idx {
+                l1_slot = Some(slot_idx);
+                if let Some(entry) = self.slab.get_mut(slot_idx)
+                    && entry.alive
+                    && entry.key == (va, read_usize, len_usize)
+                {
+                    let cur_submit_seq = self.submit_seq;
+                    let cur_frame = epochs.cur_frame;
+                    entry.last_used_frame = cur_frame;
+                    let map_ok = if entry.zeroed_any {
+                        epochs.raw_gmmu == Some(entry.gmmu_mapping_gen)
+                            && epochs.raw_host == entry.host_mapping_epoch
+                    } else {
+                        entry.gmmu_mapping_gen == inval_gmmu
+                            && entry.host_mapping_epoch == epochs.host
+                    };
+                    if map_ok && entry.zeroed_any && entry.phys_map.is_zero_unmapped() {
+                        entry.global_write_epoch = global_ep;
+                        if let Some(ni) = epochs.non_inline {
+                            entry.non_inline_write_epoch = ni;
+                        }
+                        entry.inline_page_seq = self.inline_page_epochs.seq();
+                        entry.submit_seq = cur_submit_seq;
+                        entry.consecutive_misses = 0;
+                        return Ok((entry.bytes.clone(), entry.cbuf_id, true, true, false));
                     }
-                    entry.inline_page_seq = self.inline_page_epochs.seq();
-                    entry.submit_seq = cur_submit_seq;
-                    entry.consecutive_misses = 0;
-                    return Ok((entry.bytes.clone(), entry.cbuf_id, true, true, false));
-                }
-                if map_ok {
-                    let is_armed = entry.page_stamps.is_some();
-                    if epochs.armed.is_none() || is_armed || entry.submit_seq == cur_submit_seq {
-                        let cur_inline_seq = self.inline_page_epochs.seq();
-                        if entry.global_write_epoch == global_ep
-                            || (is_armed
-                                && entry.armed_invalidation_epoch.is_some()
-                                && entry.armed_invalidation_epoch == epochs.armed)
+                    if map_ok {
+                        let is_armed = entry.page_stamps.is_some();
+                        if epochs.armed.is_none() || is_armed || entry.submit_seq == cur_submit_seq
                         {
-                            // While nothing is told of a write, the other numbers may count it
-                            // already.
-                            if entry.global_write_epoch != global_ep {
+                            let cur_inline_seq = self.inline_page_epochs.seq();
+                            if entry.global_write_epoch == global_ep
+                                || (is_armed
+                                    && entry.armed_invalidation_epoch.is_some()
+                                    && entry.armed_invalidation_epoch == epochs.armed)
+                            {
+                                // While nothing is told of a write, the other numbers may count it
+                                // already.
+                                if entry.global_write_epoch != global_ep {
+                                    entry.global_write_epoch = global_ep;
+                                    if let Some(ni) = epochs.non_inline {
+                                        entry.non_inline_write_epoch = ni;
+                                    }
+                                }
+                                entry.inline_page_seq = cur_inline_seq;
+                                entry.submit_seq = cur_submit_seq;
+                                entry.consecutive_misses = 0;
+                                return Ok((
+                                    entry.bytes.clone(),
+                                    entry.cbuf_id,
+                                    entry.zeroed_any,
+                                    true,
+                                    false,
+                                ));
+                            }
+                            if epochs.non_inline == Some(entry.non_inline_write_epoch)
+                                && entry.is_away_from_inline_writes(&self.inline_page_epochs)
+                            {
+                                entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
+                                entry.global_write_epoch = global_ep;
+                                entry.inline_page_seq = cur_inline_seq;
+                                entry.submit_seq = cur_submit_seq;
+                                entry.consecutive_misses = 0;
+                                return Ok((
+                                    entry.bytes.clone(),
+                                    entry.cbuf_id,
+                                    entry.zeroed_any,
+                                    true,
+                                    false,
+                                ));
+                            }
+                            let cur_ni_reg = entry.phys_region_idx.and_then(|reg_idx| {
+                                bus.physical_region_non_inline_write_epoch(reg_idx)
+                            });
+                            if let Some(saved_ni_reg) = entry.non_inline_region_write_epoch
+                                && cur_ni_reg == Some(saved_ni_reg)
+                                && entry.is_away_from_inline_writes(&self.inline_page_epochs)
+                            {
+                                entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
+                                entry.global_write_epoch = global_ep;
+                                entry.inline_page_seq = cur_inline_seq;
+                                entry.submit_seq = cur_submit_seq;
+                                entry.consecutive_misses = 0;
+                                return Ok((
+                                    entry.bytes.clone(),
+                                    entry.cbuf_id,
+                                    entry.zeroed_any,
+                                    true,
+                                    false,
+                                ));
+                            }
+                            if let Some(ni_box) = entry.ni_page_epochs.as_deref()
+                                && ni_box.1 > 0
+                                && let CbufPhysMapping::Single { phys, .. } = entry.phys_map
+                                && ni_box
+                                    .2
+                                    .get(..usize::from(ni_box.1).min(ni_box.2.len()))
+                                    .is_some_and(|fines| {
+                                        bus.non_inline_page_epochs_match(phys, ni_box.0, fines)
+                                    })
+                                && entry.is_away_from_inline_writes(&self.inline_page_epochs)
+                            {
+                                if cur_ni_reg.is_some() {
+                                    entry.non_inline_region_write_epoch = cur_ni_reg;
+                                }
+                                entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
+                                entry.global_write_epoch = global_ep;
+                                entry.inline_page_seq = cur_inline_seq;
+                                entry.submit_seq = cur_submit_seq;
+                                entry.consecutive_misses = 0;
+                                return Ok((
+                                    entry.bytes.clone(),
+                                    entry.cbuf_id,
+                                    entry.zeroed_any,
+                                    true,
+                                    false,
+                                ));
+                            }
+                            if is_armed
+                                && let (Some(reg_idx), Some(saved_reg_armed)) =
+                                    (entry.phys_region_idx, entry.armed_region_epoch)
+                                && bus.physical_region_armed_invalidation_epoch(reg_idx)
+                                    == Some(saved_reg_armed)
+                            {
                                 entry.global_write_epoch = global_ep;
                                 if let Some(ni) = epochs.non_inline {
                                     entry.non_inline_write_epoch = ni;
                                 }
-                            }
-                            entry.inline_page_seq = cur_inline_seq;
-                            entry.submit_seq = cur_submit_seq;
-                            entry.consecutive_misses = 0;
-                            return Ok((
-                                entry.bytes.clone(),
-                                entry.cbuf_id,
-                                entry.zeroed_any,
-                                true,
-                                false,
-                            ));
-                        }
-                        if epochs.non_inline == Some(entry.non_inline_write_epoch)
-                            && entry.is_away_from_inline_writes(&self.inline_page_epochs)
-                        {
-                            entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
-                            entry.global_write_epoch = global_ep;
-                            entry.inline_page_seq = cur_inline_seq;
-                            entry.submit_seq = cur_submit_seq;
-                            entry.consecutive_misses = 0;
-                            return Ok((
-                                entry.bytes.clone(),
-                                entry.cbuf_id,
-                                entry.zeroed_any,
-                                true,
-                                false,
-                            ));
-                        }
-                        if let (Some(reg_idx), Some(saved_ni_reg)) =
-                            (entry.phys_region_idx, entry.non_inline_region_write_epoch)
-                            && bus.physical_region_non_inline_write_epoch(reg_idx)
-                                == Some(saved_ni_reg)
-                            && entry.is_away_from_inline_writes(&self.inline_page_epochs)
-                        {
-                            entry.follow_inline_writes(&self.inline_page_epochs, epochs, bus);
-                            entry.global_write_epoch = global_ep;
-                            entry.inline_page_seq = cur_inline_seq;
-                            entry.submit_seq = cur_submit_seq;
-                            entry.consecutive_misses = 0;
-                            return Ok((
-                                entry.bytes.clone(),
-                                entry.cbuf_id,
-                                entry.zeroed_any,
-                                true,
-                                false,
-                            ));
-                        }
-                        if is_armed
-                            && let (Some(reg_idx), Some(saved_reg_armed)) =
-                                (entry.phys_region_idx, entry.armed_region_epoch)
-                            && bus.physical_region_armed_invalidation_epoch(reg_idx)
-                                == Some(saved_reg_armed)
-                        {
-                            entry.global_write_epoch = global_ep;
-                            if let Some(ni) = epochs.non_inline {
-                                entry.non_inline_write_epoch = ni;
-                            }
-                            entry.inline_page_seq = cur_inline_seq;
-                            entry.armed_invalidation_epoch = epochs.armed;
-                            entry.submit_seq = cur_submit_seq;
-                            entry.consecutive_misses = 0;
-                            return Ok((
-                                entry.bytes.clone(),
-                                entry.cbuf_id,
-                                entry.zeroed_any,
-                                true,
-                                false,
-                            ));
-                        }
-                        // Read before the writes of the region, which move first.
-                        let armed_region_epoch = (entry.phys_region_idx)
-                            .filter(|_| is_armed)
-                            .and_then(|reg| bus.physical_region_armed_invalidation_epoch(reg));
-                        if read_usize > 0
-                            && let (Some(reg_idx), Some(reg_ep)) =
-                                (entry.phys_region_idx, entry.region_write_epoch)
-                            && bus.physical_region_write_epoch(reg_idx) == Some(reg_ep)
-                        {
-                            entry.global_write_epoch = global_ep;
-                            if let Some(ni) = epochs.non_inline {
-                                entry.non_inline_write_epoch = ni;
-                            }
-                            entry.inline_page_seq = cur_inline_seq;
-                            entry.submit_seq = cur_submit_seq;
-                            if is_armed {
+                                entry.inline_page_seq = cur_inline_seq;
                                 entry.armed_invalidation_epoch = epochs.armed;
-                                entry.armed_region_epoch = armed_region_epoch;
+                                entry.submit_seq = cur_submit_seq;
+                                entry.consecutive_misses = 0;
+                                return Ok((
+                                    entry.bytes.clone(),
+                                    entry.cbuf_id,
+                                    entry.zeroed_any,
+                                    true,
+                                    false,
+                                ));
                             }
-                            entry.consecutive_misses = 0;
-                            return Ok((
-                                entry.bytes.clone(),
-                                entry.cbuf_id,
-                                entry.zeroed_any,
-                                true,
-                                false,
-                            ));
+                            // Read before the writes of the region, which move first.
+                            let armed_region_epoch = (entry.phys_region_idx)
+                                .filter(|_| is_armed)
+                                .and_then(|reg| bus.physical_region_armed_invalidation_epoch(reg));
+                            if read_usize > 0
+                                && let (Some(reg_idx), Some(reg_ep)) =
+                                    (entry.phys_region_idx, entry.region_write_epoch)
+                                && bus.physical_region_write_epoch(reg_idx) == Some(reg_ep)
+                            {
+                                entry.global_write_epoch = global_ep;
+                                if let Some(ni) = epochs.non_inline {
+                                    entry.non_inline_write_epoch = ni;
+                                }
+                                entry.inline_page_seq = cur_inline_seq;
+                                entry.submit_seq = cur_submit_seq;
+                                if is_armed {
+                                    entry.armed_invalidation_epoch = epochs.armed;
+                                    entry.armed_region_epoch = armed_region_epoch;
+                                }
+                                entry.consecutive_misses = 0;
+                                return Ok((
+                                    entry.bytes.clone(),
+                                    entry.cbuf_id,
+                                    entry.zeroed_any,
+                                    true,
+                                    false,
+                                ));
+                            }
                         }
                     }
                 }
@@ -1612,16 +1662,26 @@ impl CbufReadCache {
             if l1_slot.is_some() {
                 l1_slot
             } else if let Some(&idx) = self.key_to_slot.get(&key) {
-                if let Some(ds) = self.direct_cache.get_mut(d_idx)
-                    && let Ok(idx_u32) = u32::try_from(idx)
+                if let Some(pair) = self.direct_cache.get_mut(d_idx)
+                    && let (Ok(idx_u32), Ok(read_u32), Ok(len_u32)) = (
+                        u32::try_from(idx),
+                        u32::try_from(key.1),
+                        u32::try_from(key.2),
+                    )
                 {
-                    *ds = CbufDirectSlot {
+                    let slot = CbufDirectSlot {
                         va: key.0,
-                        read_usize: key.1,
-                        len_usize: key.2,
+                        read_len: read_u32,
+                        len_u32,
                         slab_idx: idx_u32,
                         clear_gen: self.clear_gen,
                     };
+                    if pair[0].clear_gen != self.clear_gen || pair[0].slab_idx == u32::MAX {
+                        pair[0] = slot;
+                    } else {
+                        pair[1] = pair[0];
+                        pair[0] = slot;
+                    }
                 }
                 Some(idx)
             } else {
@@ -2920,16 +2980,31 @@ impl CbufReadCache {
                 self.key_to_slot.insert(key, idx);
                 idx
             };
-            if let Some(ds) = self.direct_cache.get_mut(d_idx)
-                && let Ok(idx_u32) = u32::try_from(stored_idx)
+            if let Some(pair) = self.direct_cache.get_mut(d_idx)
+                && let (Ok(idx_u32), Ok(read_u32), Ok(len_u32)) = (
+                    u32::try_from(stored_idx),
+                    u32::try_from(key.1),
+                    u32::try_from(key.2),
+                )
             {
-                *ds = CbufDirectSlot {
+                let slot = CbufDirectSlot {
                     va: key.0,
-                    read_usize: key.1,
-                    len_usize: key.2,
+                    read_len: read_u32,
+                    len_u32,
                     slab_idx: idx_u32,
                     clear_gen: self.clear_gen,
                 };
+                if pair[0].clear_gen != self.clear_gen
+                    || pair[0].slab_idx == u32::MAX
+                    || (pair[0].va == key.0
+                        && pair[0].read_len == read_u32
+                        && pair[0].len_u32 == len_u32)
+                {
+                    pair[0] = slot;
+                } else {
+                    pair[1] = pair[0];
+                    pair[0] = slot;
+                }
             }
             cid
         } else {
@@ -3313,14 +3388,14 @@ fn fetch_stage_cbufs_cached(
     zero_cbuf_counter: Option<&AtomicU64>,
 ) -> Result<(), GpuExecError> {
     for cbuf in bindings {
-        let min_bytes = u64::from(cbuf.max_byte_offset / 16)
-            .saturating_add(1)
-            .saturating_mul(16)
-            .max(16);
         let is_dynamic = 1u32
             .checked_shl(cbuf.binding)
             .is_some_and(|bit| (dynamic_cbuf_mask & bit) != 0);
         if NativeRootTables::is_bank(cbuf.binding) {
+            let min_bytes = u64::from(cbuf.max_byte_offset / 16)
+                .saturating_add(1)
+                .saturating_mul(16)
+                .max(16);
             let bytes = if is_dynamic {
                 cbuf_cache.whole_cbuf_len(NativeRootTables::SIZE_BYTES as u64, min_bytes)
             } else {
@@ -3389,7 +3464,15 @@ fn fetch_stage_cbufs_cached(
             .ok()
             .and_then(|idx| stage_cbufs.get(idx).copied().flatten())
             .filter(|b| b.address.get() != 0 && b.size > 0);
-        let window = window_of(group, cbuf, dynamic_cbuf_mask);
+        let declared_u32 = (cbuf.max_byte_offset / 16)
+            .saturating_add(1)
+            .saturating_mul(16);
+        let window = ConstantWindow {
+            group: u8::try_from(group).unwrap_or(u8::MAX),
+            slot: u8::try_from(cbuf.binding).unwrap_or(u8::MAX),
+            whole: is_dynamic,
+            declared: declared_u32,
+        };
         let mut expected = None;
         if let Some(given) = given.as_deref_mut() {
             let bound = bound.map(|bound| (bound.address.get(), bound.size));
@@ -3424,6 +3507,7 @@ fn fetch_stage_cbufs_cached(
             if let Some(c) = zero_cbuf_counter {
                 c.fetch_add(1, Ordering::Relaxed);
             }
+            let min_bytes = u64::from(declared_u32).max(16);
             let len = if is_dynamic {
                 cbuf_cache.whole_cbuf_len(0, min_bytes)
             } else {
@@ -3702,6 +3786,17 @@ pub(super) fn fetch_all_draw_cbufs_cached(
 ) -> Result<(), GpuExecError> {
     cbufs.clear();
     cbuf_ids.clear();
+    let est_cbufs = vs_tr
+        .resources
+        .cbufs
+        .len()
+        .saturating_add(fs_tr.resources.cbufs.len());
+    if cbufs.capacity() < est_cbufs {
+        cbufs.reserve(est_cbufs);
+    }
+    if cbuf_ids.capacity() < est_cbufs {
+        cbuf_ids.reserve(est_cbufs);
+    }
     if let Some((_, _, out_res_ubos)) = resident_ubo_ctx.as_mut() {
         out_res_ubos.clear();
     }

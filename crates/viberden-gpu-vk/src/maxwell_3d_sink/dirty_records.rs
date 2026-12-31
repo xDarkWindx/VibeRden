@@ -440,6 +440,107 @@ impl DirtySsboRecord {
         cur >= end
     }
 
+    /// Inserts uncovered sub-ranges of `[s, e)` into sorted, disjoint `dirty_span_ops` with
+    /// `op_seq`, coalescing adjacent intervals carrying the same `op_seq` in O(log N + K) without
+    /// allocating an auxiliary `existing` vector or sorting the entire list.
+    fn insert_dirty_span_op(&mut self, s: u64, e: u64, op_seq: u64) {
+        if s >= e {
+            return;
+        }
+        // Fast monotonic append path (most common for sequential GPU buffer writes).
+        if self
+            .dirty_span_ops
+            .last()
+            .is_none_or(|&(_, last_e, _)| s >= last_e)
+        {
+            if let Some(last) = self.dirty_span_ops.last_mut()
+                && last.2 == op_seq
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                self.dirty_span_ops.push((s, e, op_seq));
+            }
+            return;
+        }
+        let first = self.dirty_span_ops.partition_point(|&(_, oe, _)| oe <= s);
+        let mut after = first;
+        while let Some(&(os, _, _)) = self.dirty_span_ops.get(after) {
+            if os >= e {
+                break;
+            }
+            after = after.saturating_add(1);
+        }
+        // Check if `[s, e)` is already fully covered before building any replacement slice.
+        let mut covered = s;
+        for &(os, oe, _) in self.dirty_span_ops.get(first..after).unwrap_or_default() {
+            if os > covered {
+                break;
+            }
+            covered = oe.min(e);
+            if covered >= e {
+                return;
+            }
+        }
+        // Include touching left/right neighbors that share `op_seq` so they coalesce in place.
+        let splice_start = if first > 0
+            && self
+                .dirty_span_ops
+                .get(first.saturating_sub(1))
+                .is_some_and(|&(_, le, lop)| lop == op_seq && le == s)
+        {
+            first.saturating_sub(1)
+        } else {
+            first
+        };
+        let splice_end = if self
+            .dirty_span_ops
+            .get(after)
+            .is_some_and(|&(rs, _, rop)| rop == op_seq && rs == e)
+        {
+            after.saturating_add(1)
+        } else {
+            after
+        };
+        let mut merged: Vec<(u64, u64, u64)> =
+            Vec::with_capacity(splice_end.saturating_sub(splice_start).saturating_add(2));
+        let push_merged = |out: &mut Vec<(u64, u64, u64)>, ns: u64, ne: u64, nop: u64| {
+            if ns >= ne {
+                return;
+            }
+            if let Some(last) = out.last_mut()
+                && last.2 == nop
+                && ns <= last.1
+            {
+                last.1 = last.1.max(ne);
+            } else {
+                out.push((ns, ne, nop));
+            }
+        };
+        if splice_start < first
+            && let Some(&(ls, le, lop)) = self.dirty_span_ops.get(splice_start)
+        {
+            push_merged(&mut merged, ls, le, lop);
+        }
+        let mut cur = s;
+        for &(os, oe, oop) in self.dirty_span_ops.get(first..after).unwrap_or_default() {
+            if cur < os {
+                push_merged(&mut merged, cur, os.min(e), op_seq);
+            }
+            push_merged(&mut merged, os, oe, oop);
+            cur = cur.max(oe);
+        }
+        if cur < e {
+            push_merged(&mut merged, cur, e, op_seq);
+        }
+        if splice_end > after
+            && let Some(&(rs, re, rop)) = self.dirty_span_ops.get(after)
+        {
+            push_merged(&mut merged, rs, re, rop);
+        }
+        let _ = self.dirty_span_ops.splice(splice_start..splice_end, merged);
+    }
+
     /// Stamps `(first_op_seq, last_op_seq)` and records `first_written_op` for any newly covered
     /// bytes in `exact_spans`, preserving earlier `first_written_op` values for existing bytes.
     /// Returns how `written_meta.entry_len` changed so the caller can maintain `entry_va` bounds
@@ -456,70 +557,13 @@ impl DirtySsboRecord {
         self.bump_last_op_seq(op_seq);
         if let &[(s, e)] = exact_spans {
             if s < e && !self.dirty_span_ops_covers(s, e) {
-                if self
-                    .dirty_span_ops
-                    .last()
-                    .is_none_or(|&(_, last_e, _)| s >= last_e)
-                {
-                    if let Some(last) = self.dirty_span_ops.last_mut()
-                        && last.2 == op_seq
-                        && s <= last.1
-                    {
-                        last.1 = last.1.max(e);
-                    } else {
-                        self.dirty_span_ops.push((s, e, op_seq));
-                    }
-                } else {
-                    let existing: Vec<(u64, u64)> = self
-                        .dirty_span_ops
-                        .iter()
-                        .map(|&(s, e, _)| (s, e))
-                        .collect();
-                    let added = spans::without(exact_spans, &existing);
-                    if !added.is_empty() {
-                        for (as_start, as_end) in added {
-                            if as_start < as_end {
-                                self.dirty_span_ops.push((as_start, as_end, op_seq));
-                            }
-                        }
-                        self.dirty_span_ops.sort_unstable_by_key(|&(s, _, _)| s);
-                        self.dirty_span_ops.dedup_by(|next, last| {
-                            if next.2 == last.2 && next.0 <= last.1 {
-                                last.1 = last.1.max(next.1);
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    }
-                }
+                self.insert_dirty_span_op(s, e, op_seq);
             }
-        } else if !exact_spans.is_empty()
-            && !exact_spans
-                .iter()
-                .all(|&(s, e)| s >= e || self.dirty_span_ops_covers(s, e))
-        {
-            let existing: Vec<(u64, u64)> = self
-                .dirty_span_ops
-                .iter()
-                .map(|&(s, e, _)| (s, e))
-                .collect();
-            let added = spans::without(exact_spans, &existing);
-            if !added.is_empty() {
-                for (s, e) in added {
-                    if s < e {
-                        self.dirty_span_ops.push((s, e, op_seq));
-                    }
+        } else {
+            for &(s, e) in exact_spans {
+                if s < e && !self.dirty_span_ops_covers(s, e) {
+                    self.insert_dirty_span_op(s, e, op_seq);
                 }
-                self.dirty_span_ops.sort_unstable_by_key(|&(s, _, _)| s);
-                self.dirty_span_ops.dedup_by(|next, last| {
-                    if next.2 == last.2 && next.0 <= last.1 {
-                        last.1 = last.1.max(next.1);
-                        true
-                    } else {
-                        false
-                    }
-                });
             }
         }
         written_meta.map_or(MetaBoundsChange::Unchanged, |meta| {
@@ -675,33 +719,73 @@ impl DirtySsboRecord {
             }
             return;
         }
+        if part.is_empty() || self.first_op_seq >= op_seq {
+            return;
+        }
+        let sorted_owned;
+        let part_sorted: &[(u64, u64)] = if part.windows(2).all(|w| w[0].1 <= w[1].0) {
+            part
+        } else {
+            let mut normalized = Vec::new();
+            spans::merge(&mut normalized, part);
+            sorted_owned = normalized;
+            &sorted_owned
+        };
         let mut next: Vec<(u64, u64, u64)> = Vec::with_capacity(self.dirty_span_ops.len());
+        let mut min_op = u64::MAX;
+        let mut push_coalesced = |ns: u64, ne: u64, nop: u64| {
+            if ns >= ne {
+                return;
+            }
+            min_op = min_op.min(nop);
+            if let Some(last) = next.last_mut()
+                && last.2 == nop
+                && ns <= last.1
+            {
+                last.1 = last.1.max(ne);
+            } else {
+                next.push((ns, ne, nop));
+            }
+        };
+        let mut pi = 0usize;
         for &(s, e, op) in &self.dirty_span_ops {
             if op >= op_seq {
-                next.push((s, e, op));
+                push_coalesced(s, e, op);
                 continue;
             }
-            for (cs, ce) in spans::within(&[(s, e)], part) {
-                if cs < ce {
-                    next.push((cs, ce, op_seq));
+            while let Some(&(_, pe)) = part_sorted.get(pi) {
+                if pe <= s {
+                    pi = pi.saturating_add(1);
+                } else {
+                    break;
                 }
             }
-            for (ls, le) in spans::without(&[(s, e)], part) {
-                if ls < le {
-                    next.push((ls, le, op));
+            let mut cur = s;
+            let mut scan = pi;
+            while let Some(&(ps, pe)) = part_sorted.get(scan) {
+                if ps >= e {
+                    break;
                 }
+                if cur < ps {
+                    push_coalesced(cur, ps.min(e), op);
+                }
+                let lo = cur.max(ps);
+                let hi = e.min(pe);
+                if lo < hi {
+                    push_coalesced(lo, hi, op_seq);
+                }
+                cur = cur.max(hi);
+                if pe <= e {
+                    scan = scan.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if cur < e {
+                push_coalesced(cur, e, op);
             }
         }
-        next.sort_unstable_by_key(|&(s, _, _)| s);
-        next.dedup_by(|n, last| {
-            if n.2 == last.2 && n.0 <= last.1 {
-                last.1 = last.1.max(n.1);
-                true
-            } else {
-                false
-            }
-        });
-        self.first_op_seq = next.iter().map(|&(_, _, op)| op).min().unwrap_or(op_seq);
+        self.first_op_seq = if min_op == u64::MAX { op_seq } else { min_op };
         self.dirty_span_ops = next;
     }
 

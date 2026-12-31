@@ -422,9 +422,9 @@ impl ImageStage {
 /// Most pieces of guest memory that a surface kept on the GPU may be made of.
 ///
 /// Every lookup compares the pieces of every surface, and one slice of a large volume has thousands
-/// of them. The operations that draw to such a slice go through guest memory instead
-/// ([`is_scattered_slice`]).
-const MAX_RESIDENT_RUNS: u64 = 64;
+/// of them. Matches `surface_bytes::MAX_PIECES` (`256`) so 3D volume slices up to 256 pieces stay
+/// resident instead of falling back to exact draws ([`is_scattered_slice`]).
+const MAX_RESIDENT_RUNS: u64 = 256;
 
 /// Whether a surface of one slice is in too many pieces to be kept on the GPU.
 pub(super) fn is_scattered_slice(

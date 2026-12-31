@@ -1497,10 +1497,7 @@ impl PendingCbufWrite {
                 && self.batch.bytes.len().saturating_add(byte_len) <= MAX_PENDING_CBUF_BYTES
                 && !self.overlaps_prefix(self.batch.runs.len().saturating_sub(1), start_va, end_va)
             {
-                self.batch.bytes.reserve(byte_len);
-                for &w in words {
-                    self.batch.bytes.extend_from_slice(&w.to_le_bytes());
-                }
+                extend_u32_le_bytes(&mut self.batch.bytes, words);
                 if let Some(last) = self.batch.runs.last_mut() {
                     last.2 = last.2.saturating_add(byte_len);
                 }
@@ -1518,10 +1515,7 @@ impl PendingCbufWrite {
         }
 
         let off = self.batch.bytes.len();
-        self.batch.bytes.reserve(byte_len);
-        for &w in words {
-            self.batch.bytes.extend_from_slice(&w.to_le_bytes());
-        }
+        extend_u32_le_bytes(&mut self.batch.bytes, words);
         self.batch.runs.push((start_va, off, byte_len));
         if self.batch.bytes.len() >= MAX_PENDING_CBUF_BYTES
             || self.batch.runs.len() >= MAX_PENDING_CBUF_RUNS
@@ -1529,6 +1523,29 @@ impl PendingCbufWrite {
             self.flush(sink)?;
         }
         Ok(())
+    }
+}
+
+/// Appends little-endian bytes of `words` in 32-byte chunks so LLVM emits wide vector stores
+/// without per-word `Vec::extend_from_slice` length/capacity checks.
+#[inline]
+fn extend_u32_le_bytes(dst: &mut Vec<u8>, words: &[u32]) {
+    dst.reserve(words.len().saturating_mul(4));
+    let mut chunks = words.chunks_exact(8);
+    for c in &mut chunks {
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&c[0].to_le_bytes());
+        buf[4..8].copy_from_slice(&c[1].to_le_bytes());
+        buf[8..12].copy_from_slice(&c[2].to_le_bytes());
+        buf[12..16].copy_from_slice(&c[3].to_le_bytes());
+        buf[16..20].copy_from_slice(&c[4].to_le_bytes());
+        buf[20..24].copy_from_slice(&c[5].to_le_bytes());
+        buf[24..28].copy_from_slice(&c[6].to_le_bytes());
+        buf[28..32].copy_from_slice(&c[7].to_le_bytes());
+        dst.extend_from_slice(&buf);
+    }
+    for &w in chunks.remainder() {
+        dst.extend_from_slice(&w.to_le_bytes());
     }
 }
 
@@ -2349,10 +2366,97 @@ fn offset_signed_va(base: GpuVAddr, pitch: i32, line: u32) -> Result<GpuVAddr, G
 #[derive(Debug)]
 struct CachedDrawSnap {
     gens: DrawStateGens,
+    cbuf_exec_id: u64,
+    cbuf_stage_gens: [u64; super::NUM_BIND_GROUP_STAGES],
     snap: Box<super::Maxwell3dDrawSnapshot>,
 }
 
 static NEXT_CHANNEL_EXEC_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Fixed 256-set × 4-way (1,024-slot) split tag/payload cache for pending inline/I2M QMD overlays.
+///
+/// Each set's 4 `(aligned_va, op_seq)` tags occupy exactly one 64-byte cache line (`16 KiB` total),
+/// eliminating `HashMap` hashing and 139 KiB linear eviction scans on every packed linear I2M upload.
+#[derive(Debug)]
+struct FrontQmdOverlays {
+    tags: Box<[[(u64, u64); Self::WAYS]]>,
+    words: Box<[[[u32; QMD_WORDS]; Self::WAYS]]>,
+}
+
+impl FrontQmdOverlays {
+    const SETS: usize = 256;
+    const WAYS: usize = 4;
+
+    fn new() -> Self {
+        Self {
+            tags: vec![[(0_u64, 0_u64); Self::WAYS]; Self::SETS].into_boxed_slice(),
+            words: vec![[[0_u32; QMD_WORDS]; Self::WAYS]; Self::SETS].into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    const fn set_idx(aligned_va: u64) -> usize {
+        (((aligned_va >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize
+    }
+
+    #[inline]
+    fn get(&self, aligned_va: u64) -> Option<([u32; QMD_WORDS], u64)> {
+        let set = Self::set_idx(aligned_va);
+        let set_tags = self.tags.get(set)?;
+        for (way, &(va, seq)) in set_tags.iter().enumerate() {
+            if seq != 0 && va == aligned_va {
+                let words = self.words.get(set)?.get(way).copied()?;
+                return Some((words, seq));
+            }
+        }
+        None
+    }
+
+    fn store(
+        &mut self,
+        aligned_va: u64,
+        words: [u32; QMD_WORDS],
+        op_seq: u64,
+        data_consumed: u64,
+    ) {
+        if op_seq == 0 {
+            return;
+        }
+        let set = Self::set_idx(aligned_va);
+        let (Some(set_tags), Some(set_words)) = (self.tags.get_mut(set), self.words.get_mut(set))
+        else {
+            return;
+        };
+        let mut victim = 0_usize;
+        let mut oldest_seq = u64::MAX;
+        let mut free_way: Option<usize> = None;
+        for (way, &(va, seq)) in set_tags.iter().enumerate() {
+            if seq != 0 && va == aligned_va {
+                if let Some(tag) = set_tags.get_mut(way) {
+                    tag.1 = op_seq;
+                }
+                if let Some(slot) = set_words.get_mut(way) {
+                    *slot = words;
+                }
+                return;
+            }
+            if free_way.is_none() && (seq == 0 || seq <= data_consumed) {
+                free_way = Some(way);
+            }
+            if seq < oldest_seq {
+                oldest_seq = seq;
+                victim = way;
+            }
+        }
+        let dst_way = free_way.unwrap_or(victim);
+        if let Some(tag) = set_tags.get_mut(dst_way) {
+            *tag = (aligned_va, op_seq);
+        }
+        if let Some(slot) = set_words.get_mut(dst_way) {
+            *slot = words;
+        }
+    }
+}
 
 /// Front-end shadow of [`NativeQmdScheduler`] and inline/I2M QMD overlays shared across all
 /// channels in the same TSG on `GPUFront` so cross-channel PCAS dependency signals stay in sync
@@ -2363,15 +2467,8 @@ pub struct FrontQmdSchedulerState {
     pub sched: NativeQmdScheduler,
     /// `true` while `sched` matches `GPUBack`'s `NativeQmdScheduler` at the front cursor.
     pub current: bool,
-    /// Pending inline/I2M QMD overlays `(aligned_va, words, op_seq)` shared across the TSG.
-    overlays: Vec<(u64, [u32; QMD_WORDS], u64)>,
-    /// O(1) index mapping `aligned_va -> index` in `overlays`.
-    overlay_index: std::collections::HashMap<
-        u64,
-        usize,
-        std::hash::BuildHasherDefault<super::pipeline_queue::PieceHasher>,
-    >,
-    overlay_head: usize,
+    /// Lazily allocated 1,024-slot split tag/payload cache of pending inline/I2M QMD overlays.
+    overlays: Option<Box<FrontQmdOverlays>>,
 }
 
 impl Default for FrontQmdSchedulerState {
@@ -2379,16 +2476,12 @@ impl Default for FrontQmdSchedulerState {
         Self {
             sched: NativeQmdScheduler::default(),
             current: true,
-            overlays: Vec::new(),
-            overlay_index: std::collections::HashMap::default(),
-            overlay_head: 0,
+            overlays: None,
         }
     }
 }
 
 impl FrontQmdSchedulerState {
-    const MAX_OVERLAYS: usize = 512;
-
     fn store_overlay(
         &mut self,
         aligned_va: u64,
@@ -2396,32 +2489,22 @@ impl FrontQmdSchedulerState {
         op_seq: u64,
         data_consumed: u64,
     ) {
-        if let Some(&idx) = self.overlay_index.get(&aligned_va)
-            && let Some(slot) = self.overlays.get_mut(idx)
-        {
-            slot.1 = words;
-            slot.2 = op_seq;
-            return;
-        }
-        if self.overlays.len() < Self::MAX_OVERLAYS {
-            let idx = self.overlays.len();
-            self.overlays.push((aligned_va, words, op_seq));
-            self.overlay_index.insert(aligned_va, idx);
-        } else {
-            let idx = if let Some(pos) = self.overlays.iter().position(|s| s.2 <= data_consumed) {
-                pos
-            } else {
-                let i = self.overlay_head % Self::MAX_OVERLAYS;
-                self.overlay_head = self.overlay_head.wrapping_add(1);
-                i
-            };
-            if let Some(slot) = self.overlays.get_mut(idx) {
-                let old_va = slot.0;
-                self.overlay_index.remove(&old_va);
-                *slot = (aligned_va, words, op_seq);
-                self.overlay_index.insert(aligned_va, idx);
-            }
-        }
+        self.overlays
+            .get_or_insert_with(|| Box::new(FrontQmdOverlays::new()))
+            .store(aligned_va, words, op_seq, data_consumed);
+    }
+
+    #[inline]
+    fn queued_overlay(
+        overlays: Option<&FrontQmdOverlays>,
+        aligned_va: u64,
+        data_consumed: u64,
+        sink: &mut dyn BackOpSink,
+    ) -> Option<[u32; QMD_WORDS]> {
+        let (words, seq) = overlays?.get(aligned_va)?;
+        (seq > data_consumed
+            && !sink.has_write_after_seq(GpuVAddr::new(aligned_va), QMD_BYTE_SIZE as u64, seq))
+        .then_some(words)
     }
 }
 
@@ -3022,35 +3105,9 @@ impl MaxwellFrontExecutor {
                                             if class == MaxwellEngineClass::Ampere3d {
                                                 self.native_ampere_seen = true;
                                             }
-                                            // Fast path 1: contiguous CONST_BUFFER_DATA burst.
-                                            if let Some(write_va) =
-                                                self.maxwell_3d.try_apply_const_buffer_burst(
-                                                    class, mode, method, words,
-                                                )
-                                            {
-                                                self.last_op_tag = "3d_cbuf_update";
-                                                pending_cbuf.push_words(write_va, words, sink)?;
-                                                stats.cbuf_updates =
-                                                    stats.cbuf_updates.saturating_add(
-                                                        u64::try_from(words.len()).unwrap_or(0),
-                                                    );
-                                                return Ok(StreamControl::Continue);
-                                            }
-                                            // Fast path 2: contiguous Ampere SET_ROOT_TABLE_DATA burst.
-                                            if self.maxwell_3d.try_apply_root_table_burst(
-                                                class, mode, method, words,
-                                            ) {
-                                                self.last_op_tag = "engine_3d_method";
-                                                return Ok(StreamControl::Continue);
-                                            }
-                                            // Fast path 2b: contiguous plain (non-special) 3D register burst.
-                                            if self.maxwell_3d.try_apply_plain_reg_burst(
-                                                class, mode, method, words,
-                                            ) {
-                                                self.last_op_tag = "engine_3d_method";
-                                                return Ok(StreamControl::Continue);
-                                            }
-                                            // Fast path 3: batched MME macro parameter burst.
+                                            // Dispatch directly by method category so MME macro
+                                            // bursts and plain register bursts skip unrelated
+                                            // fast-path predicates.
                                             if method >= crate::maxwell3d_reg::MACRO_REGISTERS_START
                                             {
                                                 self.last_op_tag = "engine_3d_method";
@@ -3101,6 +3158,39 @@ impl MaxwellFrontExecutor {
                                                     }
                                                     return Ok(StreamControl::Continue);
                                                 }
+                                            } else if (crate::maxwell3d_reg::CONST_BUFFER_DATA_FIRST
+                                                ..=crate::maxwell3d_reg::CONST_BUFFER_DATA_LAST)
+                                                .contains(&method)
+                                            {
+                                                if let Some(write_va) =
+                                                    self.maxwell_3d.try_apply_const_buffer_burst(
+                                                        class, mode, method, words,
+                                                    )
+                                                {
+                                                    self.last_op_tag = "3d_cbuf_update";
+                                                    pending_cbuf.push_words(
+                                                        write_va, words, sink,
+                                                    )?;
+                                                    stats.cbuf_updates =
+                                                        stats.cbuf_updates.saturating_add(
+                                                            u64::try_from(words.len()).unwrap_or(0),
+                                                        );
+                                                    return Ok(StreamControl::Continue);
+                                                }
+                                            } else if method
+                                                == crate::maxwell3d_reg::SET_ROOT_TABLE_DATA
+                                            {
+                                                if self.maxwell_3d.try_apply_root_table_burst(
+                                                    class, mode, method, words,
+                                                ) {
+                                                    self.last_op_tag = "engine_3d_method";
+                                                    return Ok(StreamControl::Continue);
+                                                }
+                                            } else if self.maxwell_3d.try_apply_plain_reg_burst(
+                                                class, mode, method, words,
+                                            ) {
+                                                self.last_op_tag = "engine_3d_method";
+                                                return Ok(StreamControl::Continue);
                                             }
                                             // General 3D burst loop.
                                             self.last_op_tag = "engine_3d_method";
@@ -3374,22 +3464,31 @@ impl MaxwellFrontExecutor {
                         base.ahead = sink.take_recycled_constants_ahead();
                     }
                     let _ = sink.push_op(BackOp::DrawBase(base))?;
-                    if !self.maxwell_3d.has_recycled_draw_base()
-                        && let Some(recycled) = sink.take_recycled_draw_base()
-                    {
-                        self.maxwell_3d.push_recycled_draw_base(recycled);
+                    if !self.maxwell_3d.has_recycled_draw_base() {
+                        for _ in 0..16 {
+                            let Some(recycled) = sink.take_recycled_draw_base() else {
+                                break;
+                            };
+                            self.maxwell_3d.push_precleared_draw_base(recycled);
+                        }
                     }
                 }
-                Front3dOp::DrawDelta(delta) => {
+                Front3dOp::DrawDelta(mut delta) => {
                     self.last_op_tag = match delta.kind {
                         BackDrawKind::Arrays { .. } => "3d_draw_arrays",
                         BackDrawKind::Indexed { .. } => "3d_draw_indexed",
                     };
+                    if delta.ahead.is_none() {
+                        delta.ahead = sink.take_recycled_constants_ahead();
+                    }
                     let _ = sink.push_op(BackOp::DrawDelta(delta))?;
-                    if !self.maxwell_3d.has_recycled_draw_delta()
-                        && let Some(recycled) = sink.take_recycled_draw_delta()
-                    {
-                        self.maxwell_3d.push_recycled_draw_delta(recycled);
+                    if !self.maxwell_3d.has_recycled_draw_delta() {
+                        for _ in 0..16 {
+                            let Some(recycled) = sink.take_recycled_draw_delta() else {
+                                break;
+                            };
+                            self.maxwell_3d.push_precleared_draw_delta(recycled);
+                        }
                     }
                 }
                 Front3dOp::ReleaseListSlot { slot } => {
@@ -3497,6 +3596,39 @@ impl MaxwellFrontExecutor {
                 out_words.clear();
                 out_words.push(placeholder(slot, 0));
                 out_words.push(placeholder(slot, 1));
+                table.carried_draw.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+            ListEntryKind::IndexedDrawCall => {
+                if !self.maxwell_3d.can_prepare_list_indexed_draw(macro_method) {
+                    return Ok(false);
+                }
+                let Some(slot) = table.acquire() else {
+                    return Ok(false);
+                };
+                self.list_releases_scratch.clear();
+                let accepted = self
+                    .maxwell_3d
+                    .prepare_list_indexed_draw(macro_method, slot, &mut self.list_releases_scratch)
+                    .map_err(GpuExecError::from)?;
+                for rel_slot in self.list_releases_scratch.drain(..) {
+                    let _ = sink.push_op(BackOp::ReleaseListSlot { slot: rel_slot })?;
+                }
+                if !accepted {
+                    table.abort_acquire(slot);
+                    return Ok(false);
+                }
+                pending_cbuf.flush(sink)?;
+                let _ = sink.push_op(BackOp::SnapshotListWords {
+                    slot: u16::try_from(slot).unwrap_or(0),
+                    count: 5,
+                    draw_words: None,
+                    gpu_va: entry_addr,
+                })?;
+                out_words.clear();
+                for k in 0..5_u32 {
+                    out_words.push(placeholder(slot, k));
+                }
                 table.carried_draw.fetch_add(1, Ordering::Relaxed);
                 Ok(true)
             }
@@ -4123,24 +4255,6 @@ impl MaxwellFrontExecutor {
         .then_some(words)
     }
 
-    #[inline]
-    fn queued_front_qmd_indexed(
-        overlays: &[(u64, [u32; QMD_WORDS], u64)],
-        overlay_index: &std::collections::HashMap<
-            u64,
-            usize,
-            std::hash::BuildHasherDefault<super::pipeline_queue::PieceHasher>,
-        >,
-        aligned_va: u64,
-        sink: &mut dyn BackOpSink,
-    ) -> Option<[u32; QMD_WORDS]> {
-        let &idx = overlay_index.get(&aligned_va)?;
-        let &(_, words, seq) = overlays.get(idx)?;
-        (seq > sink.data_consumed_seq()
-            && !sink.has_write_after_seq(GpuVAddr::new(aligned_va), QMD_BYTE_SIZE as u64, seq))
-        .then_some(words)
-    }
-
     fn patch_front_qmd_overlay_bytes(
         &mut self,
         dst_va: u64,
@@ -4151,6 +4265,10 @@ impl MaxwellFrontExecutor {
         use super::engine_compute::{QMD_BYTE_SIZE, QMD_WORDS};
         const GRANULE: u64 = QMD_BYTE_SIZE as u64;
         const GRANULE_MASK: u64 = !(GRANULE - 1);
+        let Ok(mut front_qmd) = self.front_qmd.lock() else {
+            return;
+        };
+        let data_consumed = sink.data_consumed_seq();
         let mut off = 0_usize;
         while off < bytes.len() {
             let cur_va = dst_va.saturating_add(u64::try_from(off).unwrap_or(0));
@@ -4167,11 +4285,14 @@ impl MaxwellFrontExecutor {
                 for (slot, &c4) in words.iter_mut().zip(chunks) {
                     *slot = u32::from_le_bytes(c4);
                 }
-                self.store_front_qmd_overlay(gran_va, words, op_seq, sink.data_consumed_seq());
+                front_qmd.store_overlay(gran_va, words, op_seq, data_consumed);
             } else {
-                let queued = self.front_qmd.lock().ok().and_then(|g| {
-                    Self::queued_front_qmd_indexed(&g.overlays, &g.overlay_index, gran_va, sink)
-                });
+                let queued = FrontQmdSchedulerState::queued_overlay(
+                    front_qmd.overlays.as_deref(),
+                    gran_va,
+                    data_consumed,
+                    sink,
+                );
                 let base_words = queued.or_else(|| {
                     let mut raw = [0_u8; QMD_BYTE_SIZE];
                     if !sink.try_read_qmd_nonblocking(GpuVAddr::new(gran_va), &mut raw) {
@@ -4196,7 +4317,7 @@ impl MaxwellFrontExecutor {
                     for (slot, &c4) in words.iter_mut().zip(chunks) {
                         *slot = u32::from_le_bytes(c4);
                     }
-                    self.store_front_qmd_overlay(gran_va, words, op_seq, sink.data_consumed_seq());
+                    front_qmd.store_overlay(gran_va, words, op_seq, data_consumed);
                 }
             }
             off = off.saturating_add(chunk);
@@ -4502,13 +4623,9 @@ impl MaxwellFrontExecutor {
 
         let sig_res = {
             let FrontQmdSchedulerState {
-                sched,
-                overlays,
-                overlay_index,
-                ..
+                sched, overlays, ..
             } = &mut *front_qmd;
-            let overlays_slice: &[(u64, [u32; QMD_WORDS], u64)] = overlays.as_slice();
-            let overlay_index_ref = &*overlay_index;
+            let overlays_ref = overlays.as_deref();
             let mut ctx = (
                 &mut *sink,
                 &mut captured,
@@ -4521,10 +4638,11 @@ impl MaxwellFrontExecutor {
                 signal_va,
                 signal_arg,
                 |(sink_ref, _, _, rf, _), addr, dst_words| {
-                    if let Some(words) = Self::queued_front_qmd_indexed(
-                        overlays_slice,
-                        overlay_index_ref,
+                    let data_consumed = sink_ref.data_consumed_seq();
+                    if let Some(words) = FrontQmdSchedulerState::queued_overlay(
+                        overlays_ref,
                         addr,
+                        data_consumed,
                         &mut **sink_ref,
                     ) {
                         *dst_words = words;
@@ -4638,6 +4756,11 @@ pub struct MaxwellBackExecutor {
         reason = "recycled ConstantsAhead boxes keep found Vec capacities intact across DrawBases"
     )]
     free_constants_ahead: Vec<Box<super::ConstantsAhead>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "recycled ComputeMethodRun boxes keep writes Vec capacities warm across bursts"
+    )]
+    free_compute_runs: Vec<Box<super::ComputeMethodRun>>,
 }
 
 impl MaxwellBackExecutor {
@@ -4669,6 +4792,7 @@ impl MaxwellBackExecutor {
             free_draw_deltas: Vec::new(),
             free_cbuf_batches: Vec::new(),
             free_constants_ahead: Vec::new(),
+            free_compute_runs: Vec::new(),
         })
     }
 
@@ -4829,6 +4953,7 @@ impl MaxwellBackExecutor {
         draw_deltas: &mut Vec<Box<BackDrawDelta>>,
         cbuf_batches: &mut Vec<Box<InlineCbufBatch>>,
         constants_ahead: &mut Vec<Box<super::ConstantsAhead>>,
+        compute_runs: &mut Vec<Box<super::ComputeMethodRun>>,
     ) {
         if !self.free_draw_bases.is_empty() {
             draw_bases.append(&mut self.free_draw_bases);
@@ -4841,6 +4966,9 @@ impl MaxwellBackExecutor {
         }
         if !self.free_constants_ahead.is_empty() {
             constants_ahead.append(&mut self.free_constants_ahead);
+        }
+        if !self.free_compute_runs.is_empty() {
+            compute_runs.append(&mut self.free_compute_runs);
         }
     }
 
@@ -4886,6 +5014,13 @@ impl MaxwellBackExecutor {
             ahead.found.clear();
             ahead.needs = None;
             self.free_constants_ahead.push(ahead);
+        }
+    }
+
+    fn recycle_compute_run_box(&mut self, mut run: Box<super::ComputeMethodRun>) {
+        if self.free_compute_runs.len() < 256 {
+            run.clear_for_recycle();
+            self.free_compute_runs.push(run);
         }
     }
 
@@ -5072,6 +5207,8 @@ impl MaxwellBackExecutor {
                 let t_dapp = t_3o;
                 stats.draw_bases = stats.draw_bases.saturating_add(1);
                 let build_res = if let Some(cached) = &mut self.cached_draw_snap {
+                    let cbufs_swapped = cached.gens.const_buffers_gen != base.gens.const_buffers_gen
+                        || base.gens.const_buffers_gen == 0;
                     match base.kind {
                         BackDrawKind::Arrays {
                             first_vertex,
@@ -5101,6 +5238,15 @@ impl MaxwellBackExecutor {
                         ),
                     }
                     .map(|()| {
+                        if cbufs_swapped {
+                            // `base.state.const_buffers` now holds `cached`'s previous table.
+                            std::mem::swap(&mut cached.cbuf_exec_id, &mut base.cached_exec_id);
+                            std::mem::swap(
+                                &mut cached.cbuf_stage_gens,
+                                &mut base.cached_cbuf_stage_gens,
+                            );
+                            base.cached_cbuf_gen = 0;
+                        }
                         cached.gens = base.gens;
                     })
                 } else {
@@ -5127,8 +5273,15 @@ impl MaxwellBackExecutor {
                         ),
                     }
                     .map(|snap| {
+                        let cbuf_exec_id = base.cached_exec_id;
+                        let cbuf_stage_gens = base.cached_cbuf_stage_gens;
+                        base.cached_exec_id = 0;
+                        base.cached_cbuf_gen = 0;
+                        base.cached_cbuf_stage_gens = [0; super::NUM_BIND_GROUP_STAGES];
                         self.cached_draw_snap = Some(CachedDrawSnap {
                             gens: base.gens,
+                            cbuf_exec_id,
+                            cbuf_stage_gens,
                             snap: Box::new(snap),
                         });
                     })
@@ -5320,10 +5473,14 @@ impl MaxwellBackExecutor {
                 }
                 if !delta.const_buffer_updates.is_empty() {
                     for &(stage_u8, slot_u8, binding) in &delta.const_buffer_updates {
-                        if let Some(stage_slots) = snap.const_buffers.get_mut(usize::from(stage_u8))
+                        let stage_idx = usize::from(stage_u8);
+                        if let Some(stage_slots) = snap.const_buffers.get_mut(stage_idx)
                             && let Some(slot_ref) = stage_slots.get_mut(usize::from(slot_u8))
                         {
                             *slot_ref = binding;
+                        }
+                        if let Some(g) = cached.cbuf_stage_gens.get_mut(stage_idx) {
+                            *g = 0;
                         }
                     }
                     cached.gens.const_buffers_gen = delta.gens.const_buffers_gen;
@@ -5777,8 +5934,9 @@ impl MaxwellBackExecutor {
                 self.last_op_tag = "compute_method";
                 bus.note_exec_op_tag("compute");
                 let mut compute_sink = compute_sink;
+                let mut run_res = Ok(());
                 for dispatch in run.dispatches() {
-                    self.execute_compute_method(
+                    if let Err(err) = self.execute_compute_method(
                         dispatch,
                         None,
                         false,
@@ -5791,8 +5949,13 @@ impl MaxwellBackExecutor {
                             None => None,
                         },
                         stats,
-                    )?;
+                    ) {
+                        run_res = Err(err);
+                        break;
+                    }
                 }
+                self.recycle_compute_run_box(run);
+                run_res?;
                 self.publish_compute_state_if_needed();
                 Ok(())
             }

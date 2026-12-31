@@ -99,13 +99,39 @@ impl<T: Clone> SharedList<T> {
     }
 }
 
+impl<T> SharedList<T> {
+    pub(crate) fn from_iter_with_capacity<I: IntoIterator<Item = T>>(
+        expected_len: usize,
+        items: I,
+    ) -> Self {
+        let mut chunks: Vec<Arc<Vec<T>>> = Vec::with_capacity(expected_len.div_ceil(CHUNK));
+        let mut cur: Vec<T> = Vec::new();
+        let mut len: usize = 0;
+        for item in items {
+            if cur.is_empty() {
+                cur = Vec::with_capacity(CHUNK);
+            }
+            cur.push(item);
+            len = len.saturating_add(1);
+            if cur.len() == CHUNK {
+                chunks.push(Arc::new(std::mem::take(&mut cur)));
+            }
+        }
+        if !cur.is_empty() {
+            chunks.push(Arc::new(cur));
+        }
+        Self {
+            chunks: Arc::new(chunks),
+            len,
+        }
+    }
+}
+
 impl<T: Clone> FromIterator<T> for SharedList<T> {
     fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
-        let mut list = Self::default();
-        for item in items {
-            list.push(item);
-        }
-        list
+        let iter = items.into_iter();
+        let (lo, hi) = iter.size_hint();
+        Self::from_iter_with_capacity(hi.unwrap_or(lo), iter)
     }
 }
 

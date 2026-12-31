@@ -11,7 +11,7 @@
 use viberden_types::GpuVAddr;
 
 use super::mme_turing::TURING_MME_DRAM_WORDS;
-use super::{GpuMemoryReader, MmeEmittedMethod};
+use super::{GpuMemoryReader, MmeEmittedMethod, MmeRegisterFile};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -47,6 +47,19 @@ pub(crate) enum NativeMacroHleId {
     InstancedIndexedDrawCb,
     FlagLatch,
     BitMaskSelect,
+    ViewportGuardV2,
+    ModeSwitchNoOpGuard,
+    ClearSurfaceBankLoop,
+    ClearSurfaceRegLoop,
+    ClearSurfaceCountLoop,
+    ClearReportFlagged,
+    ArraysDrawZeroTopo,
+    ArraysDraw,
+    InstancedArraysDraw,
+    InstancedArraysDrawCb,
+    TriggerFlagOr,
+    ClipMsaaMask7,
+    RtBlendMaskEnable,
 }
 
 const MACRO_TABLE: &[(u64, NativeMacroHleId)] = &[
@@ -85,6 +98,29 @@ const MACRO_TABLE: &[(u64, NativeMacroHleId)] = &[
     ),
     (0xa53f_e0ab_08ba_d81f, NativeMacroHleId::FlagLatch),
     (0x2e38_ecca_e827_f4f1, NativeMacroHleId::BitMaskSelect),
+    (0xd5af_a936_2c2c_f09e, NativeMacroHleId::ViewportGuardV2),
+    (0xa525_5355_4ad2_8d1f, NativeMacroHleId::ModeSwitchNoOpGuard),
+    (0xb5e7_cfc1_34c6_4633, NativeMacroHleId::ModeSwitchNoOpGuard),
+    (
+        0x36e0_ae59_ed7e_a4c4,
+        NativeMacroHleId::ClearSurfaceBankLoop,
+    ),
+    (0x42bc_389a_25e7_163e, NativeMacroHleId::ClearSurfaceRegLoop),
+    (
+        0xb846_526f_d434_d3d0,
+        NativeMacroHleId::ClearSurfaceCountLoop,
+    ),
+    (0x8d59_91e2_643a_d432, NativeMacroHleId::ClearReportFlagged),
+    (0x1a30_aa38_819a_4f4f, NativeMacroHleId::ArraysDrawZeroTopo),
+    (0x50e5_aeda_5829_6e17, NativeMacroHleId::ArraysDraw),
+    (0x34f5_aeba_bf76_d9c8, NativeMacroHleId::InstancedArraysDraw),
+    (
+        0x4441_ee6c_e2c3_38c8,
+        NativeMacroHleId::InstancedArraysDrawCb,
+    ),
+    (0x442c_e003_8d9f_7546, NativeMacroHleId::TriggerFlagOr),
+    (0xf8e2_e610_9d38_2982, NativeMacroHleId::ClipMsaaMask7),
+    (0xeb38_48ab_be35_9a6a, NativeMacroHleId::RtBlendMaskEnable),
 ];
 
 #[inline]
@@ -193,16 +229,37 @@ fn emit_draw_loop(out: &mut Vec<MmeEmittedMethod>, begin: u32, count: u32, insta
     }
 }
 
+fn emit_arrays_draw_loop(
+    out: &mut Vec<MmeEmittedMethod>,
+    begin: u32,
+    count: u32,
+    instances: u32,
+) {
+    emit_one(out, 0x0586, begin);
+    emit_one(out, 0x035E, count);
+    emit_one(out, 0x0585, 0);
+    if instances > 1 {
+        let subsequent = (begin & !(3_u32 << 26)) | (1_u32 << 26);
+        let extra = instances.saturating_sub(1);
+        for _ in 0..extra {
+            emit_one(out, 0x0586, subsequent);
+            emit_one(out, 0x035E, count);
+            emit_one(out, 0x0585, 0);
+        }
+    }
+}
+
 /// Runs bytecode-matched HLE replacement `id`. Returns `None` without side effects if any
 /// precondition or limit check requires fallback to the Turing MME64 interpreter.
 #[expect(
     clippy::too_many_lines,
-    reason = "self-contained dispatch across the 23 verified NVN2 Turing MME bytecode hashes"
+    reason = "self-contained dispatch across verified NVN2 Turing MME bytecode hashes"
 )]
-pub(crate) fn try_run_native_macro_hle(
+pub(crate) fn try_run_native_macro_hle<R: MmeRegisterFile>(
     id: NativeMacroHleId,
     params: &[u32],
     dram: &mut [u32],
+    regs: &mut R,
     bus: Option<&mut (dyn GpuMemoryReader + '_)>,
     max_emitted_methods: usize,
     out: &mut Vec<MmeEmittedMethod>,
@@ -790,6 +847,236 @@ pub(crate) fn try_run_native_macro_hle(
             let _ = dram_set(dram, 0x545, state);
             emit_one(out, 0x047C, value);
             consumed = 1;
+        }
+
+        NativeMacroHleId::ViewportGuardV2 => {
+            let &p0 = params.first()?;
+            let flag = p0 & 1;
+            if flag != 0 && params.len() < 9 {
+                return None;
+            }
+            let skip = dram_get(dram, 0x52D)?;
+            let needed = if skip == 0 {
+                if flag != 0 { 10 } else { 2 }
+            } else {
+                0
+            };
+            if max_emitted_methods < needed {
+                return None;
+            }
+            let _ = dram_set(dram, 0x52E, p0);
+            if flag != 0 {
+                for i in 0..8_usize {
+                    let v = *params.get(i.saturating_add(1))?;
+                    let _ = dram_set(dram, 0x52F_usize.saturating_add(i), v);
+                }
+                if skip == 0 {
+                    for i in 0..8_u16 {
+                        let v = *params.get(usize::from(i).saturating_add(1))?;
+                        emit_one(out, 0x0490_u16.saturating_add(i), v);
+                    }
+                }
+            }
+            if skip == 0 {
+                emit_one(out, 0x0082, flag);
+                emit_one(out, 0x047C, p0.wrapping_shr(4) & 1);
+            }
+            consumed = if flag != 0 { 9 } else { 1 };
+        }
+
+        NativeMacroHleId::ModeSwitchNoOpGuard => {
+            let &p0 = params.first()?;
+            if p0 != dram_get(dram, 0x52D)? {
+                return None;
+            }
+            consumed = 1;
+        }
+
+        NativeMacroHleId::ClearSurfaceBankLoop => {
+            let &p0 = params.first()?;
+            let bank = u16::try_from(p0.wrapping_shr(6) & 0xF).ok()?;
+            let reg = 0x0206_u16.wrapping_add(bank.wrapping_shl(4));
+            if !regs.is_known(reg) {
+                return None;
+            }
+            let count = regs.read_reg(reg);
+            let count_usize = usize::try_from(count).ok()?;
+            if count_usize > max_emitted_methods {
+                return None;
+            }
+            out.reserve(count_usize);
+            for i in 0..count {
+                emit_one(out, 0x0674, p0.wrapping_add(i.wrapping_mul(0x0400)));
+            }
+            consumed = 1;
+        }
+
+        NativeMacroHleId::ClearSurfaceRegLoop => {
+            let &p0 = params.first()?;
+            if !regs.is_known(0x048C) {
+                return None;
+            }
+            let count = regs.read_reg(0x048C);
+            let count_usize = usize::try_from(count).ok()?;
+            if count_usize > max_emitted_methods {
+                return None;
+            }
+            out.reserve(count_usize);
+            for i in 0..count {
+                emit_one(out, 0x0674, p0.wrapping_add(i.wrapping_mul(0x0400)));
+            }
+            consumed = 1;
+        }
+
+        NativeMacroHleId::ClearSurfaceCountLoop => {
+            let (&p0, &count) = (params.first()?, params.get(1)?);
+            if count == 0 {
+                return None;
+            }
+            let count_usize = usize::try_from(count).ok()?;
+            if count_usize > max_emitted_methods {
+                return None;
+            }
+            out.reserve(count_usize);
+            for i in 0..count {
+                emit_one(out, 0x0674, p0.wrapping_add(i.wrapping_mul(0x0400)));
+            }
+            consumed = 2;
+        }
+
+        NativeMacroHleId::ClearReportFlagged => {
+            if dram_get(dram, 0x544)? == 1 {
+                if max_emitted_methods < 4 {
+                    return None;
+                }
+                emit_one(out, 0x00BF, 1);
+                emit_one(out, 0x00DB, 1);
+                emit_one(out, 0x054C, 2);
+                emit_one(out, 0x00DB, 0);
+            }
+            consumed = 0;
+        }
+
+        NativeMacroHleId::ArraysDrawZeroTopo => {
+            if max_emitted_methods < 4 {
+                return None;
+            }
+            let (&count, &first) = (params.first()?, params.get(1)?);
+            emit_one(out, 0x0586, 0);
+            emit_one(out, 0x035D, first);
+            emit_one(out, 0x035E, count);
+            emit_one(out, 0x0585, 0);
+            consumed = 2;
+        }
+
+        NativeMacroHleId::ArraysDraw => {
+            if max_emitted_methods < 4 {
+                return None;
+            }
+            let (&topo, &first, &count) = (params.first()?, params.get(1)?, params.get(2)?);
+            emit_one(out, 0x0586, topo);
+            emit_one(out, 0x035D, first);
+            emit_one(out, 0x035E, count);
+            emit_one(out, 0x0585, 0);
+            consumed = 3;
+        }
+
+        NativeMacroHleId::InstancedArraysDraw => {
+            let (&topo, &count, &instances, &first, &base_instance) = (
+                params.first()?,
+                params.get(1)?,
+                params.get(2)?,
+                params.get(3)?,
+                params.get(4)?,
+            );
+            if instances > MAX_HLE_INSTANCES {
+                return None;
+            }
+            let expected = 3_usize.saturating_add((instances as usize).saturating_mul(3));
+            if expected > max_emitted_methods {
+                return None;
+            }
+            out.reserve(expected);
+            emit_one(out, 0x035D, first);
+            emit_one(out, 0x050E, base_instance);
+            if instances != 0 {
+                emit_arrays_draw_loop(out, topo, count, instances);
+            }
+            emit_one(out, 0x050E, 0);
+            consumed = 5;
+        }
+
+        NativeMacroHleId::InstancedArraysDrawCb => {
+            let (&topo, &count, &instances, &first, &base_instance) = (
+                params.first()?,
+                params.get(1)?,
+                params.get(2)?,
+                params.get(3)?,
+                params.get(4)?,
+            );
+            if instances > MAX_HLE_INSTANCES {
+                return None;
+            }
+            let expected = 7_usize.saturating_add((instances as usize).saturating_mul(3));
+            if expected > max_emitted_methods {
+                return None;
+            }
+            out.reserve(expected);
+            emit_one(out, 0x035D, first);
+            emit_one(out, 0x050E, base_instance);
+            emit_one(out, 0x08E3, 0x0644);
+            emit_one(out, 0x08E4, base_instance);
+            if instances != 0 {
+                emit_arrays_draw_loop(out, topo, count, instances);
+            }
+            emit_one(out, 0x050E, 0);
+            emit_one(out, 0x08E3, 0x0644);
+            emit_one(out, 0x08E4, 0);
+            consumed = 5;
+        }
+
+        NativeMacroHleId::TriggerFlagOr => {
+            let &p0 = params.first()?;
+            if (dram_get(dram, 0x54B)? | p0) != 0 {
+                if max_emitted_methods < 1 {
+                    return None;
+                }
+                emit_one(out, 0x047D, 0);
+            }
+            consumed = 1;
+        }
+
+        NativeMacroHleId::ClipMsaaMask7 => {
+            if max_emitted_methods < 7 {
+                return None;
+            }
+            let (&p0, &p1, &p2) = (params.first()?, params.get(1)?, params.get(2)?);
+            emit_one(out, 0x03FD, p0);
+            emit_one(out, 0x03FE, p1);
+            emit_one(out, 0x0574, p2);
+            emit_one(out, 0x0487, 0x0FAC_6881);
+            emit_one(out, 0x0380, 0);
+            emit_one(out, 0x0651, 1);
+            emit_one(out, 0x0680, 0x1111);
+            consumed = 3;
+        }
+
+        NativeMacroHleId::RtBlendMaskEnable => {
+            if max_emitted_methods < 4 {
+                return None;
+            }
+            let (&p0, &p1, &p2) = (params.first()?, params.get(1)?, params.get(2)?);
+            let en = p0 & 1;
+            let rt = (p0.wrapping_shr(4)) & 0xF;
+            let base = u32_to_u16_method(0x0A80_u32 | (rt.wrapping_shl(2)))?;
+            let old = dram_get(dram, 0x54F)?;
+            let next = (old & !(1_u32 << rt)) | (en << rt);
+            let _ = dram_set(dram, 0x54F, next);
+            emit_one(out, base, en);
+            emit_one(out, base.wrapping_add(1), p1);
+            emit_one(out, base.wrapping_add(2), p2);
+            emit_one(out, 0x054D, u32::from((next & 0x1_FFFF) != 0));
+            consumed = 3;
         }
     }
 

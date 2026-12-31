@@ -83,6 +83,12 @@ pub struct BackDrawBase {
     pub conditional: bool,
     /// Full captured Maxwell/Ampere 3D draw state.
     pub state: Box<Maxwell3dDrawState>,
+    /// Executor ID that last populated `state.const_buffers` (`0` = untagged/unknown).
+    pub cached_exec_id: u64,
+    /// `const_buffers_gen` of `cached_exec_id` when `state.const_buffers` was last copied (`0` = unknown).
+    pub cached_cbuf_gen: u64,
+    /// Per-stage `const_buffers` generations of `cached_exec_id` currently held in `state.const_buffers`.
+    pub cached_cbuf_stage_gens: [u64; super::NUM_BIND_GROUP_STAGES],
     /// Constants of the draw that the front looked up.
     pub ahead: Option<Box<ConstantsAhead>>,
 }
@@ -479,6 +485,11 @@ impl ComputeMethodRun {
         })
     }
 
+    /// Clears buffered writes while preserving capacity for reuse on `GPUFront`.
+    pub fn clear_for_recycle(&mut self) {
+        self.writes.clear();
+    }
+
     /// Whether Turing/Ampere intra-GOB sector bit swap is active for the uploads.
     #[must_use]
     pub const fn turing_gob_swap(&self) -> bool {
@@ -508,7 +519,24 @@ impl BackOp {
     }
 
     /// Makes `next` part of this operation, or gives it back.
+    #[cfg_attr(not(test), expect(dead_code, reason = "unit-test wrapper over join_pooled"))]
     pub(super) fn join(&mut self, next: Self) -> Result<(), Self> {
+        let mut empty = Vec::new();
+        self.join_pooled(next, &mut empty)
+    }
+
+    /// Makes `next` part of this operation, reusing a pooled `Box<ComputeMethodRun>` when
+    /// promoting two single `ComputeMethod`s into `ComputeMethods` to eliminate per-burst heap
+    /// allocation and reallocation on `GPUFront`.
+    #[expect(
+        clippy::vec_box,
+        reason = "recycled ComputeMethodRun boxes keep inner writes Vec capacity warm across bursts"
+    )]
+    pub(super) fn join_pooled(
+        &mut self,
+        next: Self,
+        pool: &mut Vec<Box<ComputeMethodRun>>,
+    ) -> Result<(), Self> {
         let Some((dispatch, gob_swap)) = next.plain_compute_method() else {
             return Err(next);
         };
@@ -533,13 +561,20 @@ impl BackOp {
         if !goes_with(first, first_gob_swap) {
             return Err(next);
         }
-        let mut writes = Vec::with_capacity(64);
-        writes.extend([(first.method, first.argument), write]);
-        *self = Self::ComputeMethods(Box::new(ComputeMethodRun {
-            first,
-            turing_gob_swap: gob_swap,
-            writes,
-        }));
+        let mut run = if let Some(mut recycled) = pool.pop() {
+            recycled.first = first;
+            recycled.turing_gob_swap = gob_swap;
+            recycled.writes.clear();
+            recycled
+        } else {
+            Box::new(ComputeMethodRun {
+                first,
+                turing_gob_swap: gob_swap,
+                writes: Vec::with_capacity(64),
+            })
+        };
+        run.writes.extend([(first.method, first.argument), write]);
+        *self = Self::ComputeMethods(run);
         Ok(())
     }
 

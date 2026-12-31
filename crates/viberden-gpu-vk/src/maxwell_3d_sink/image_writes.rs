@@ -936,6 +936,7 @@ struct ReportMeta {
     bloom: [u64; PHYS_MASK_WORDS],
     exact_count: usize,
     exact_pages: [u64; REPORT_EXACT_PAGES],
+    last_hit: usize,
 }
 
 impl Default for ReportMeta {
@@ -946,6 +947,7 @@ impl Default for ReportMeta {
             bloom: [0; PHYS_MASK_WORDS],
             exact_count: 0,
             exact_pages: [0; REPORT_EXACT_PAGES],
+            last_hit: 0,
         }
     }
 }
@@ -1170,6 +1172,7 @@ impl SharedImageWrites {
                 start: pa,
                 end,
             });
+            meta.last_hit = 0;
             *prune_at = 64;
             let new_bloom = Self::report_page_mask(pa, end);
             let mut new_exact_count = 0_usize;
@@ -1210,129 +1213,73 @@ impl SharedImageWrites {
             last_atomic.store(op_seq, Ordering::Release);
             return;
         }
-        let end_gap = end.saturating_add(REPORT_GAP);
-        // Fast path: check `runs.last_mut()` FIRST for both exact containment and adjacent
-        // extension. Sequential monotonic reports almost always hit the newest run, avoiding a
-        // reverse scan of earlier runs on every report write.
-        let mut extend_idx: Option<usize> = None;
-        let last_hit = if let Some(last) = runs.last_mut()
+        // O(1) L0 hit: check the last touched run first (catches monotonic/repeated ring writes).
+        if let Some(last) = runs.get_mut(meta.last_hit)
             && last.op_seq > images_seq
+            && pa >= last.start
+            && end <= last.end
         {
-            if pa >= last.start && end <= last.end {
-                last.op_seq = op_seq;
-                last_atomic.store(op_seq, Ordering::Release);
-                return;
+            last.op_seq = op_seq;
+            last_atomic.store(op_seq, Ordering::Release);
+            return;
+        }
+        // Maintain `runs` sorted by `start` and disjoint (`prev.end + REPORT_GAP < cur.start`) so
+        // scattered/round-robin report buffers resolve in O(log N) instead of O(N) linear scans.
+        let end_gap = end.saturating_add(REPORT_GAP);
+        let idx = runs.partition_point(|r| r.end.saturating_add(REPORT_GAP) < pa);
+        let mut hi = idx;
+        while let Some(r) = runs.get(hi) {
+            if r.start > end_gap {
+                break;
             }
-            if pa <= last.end.saturating_add(REPORT_GAP) && last.start <= end_gap {
-                extend_idx = Some(runs.len().saturating_sub(1));
-                true
-            } else {
-                false
+            hi = hi.saturating_add(1);
+        }
+        if hi == idx.saturating_add(1)
+            && let Some(run) = runs.get_mut(idx)
+            && run.op_seq > images_seq
+            && pa >= run.start
+            && end <= run.end
+        {
+            run.op_seq = op_seq;
+            meta.last_hit = idx;
+            last_atomic.store(op_seq, Ordering::Release);
+            return;
+        }
+        let mut merged_start = pa;
+        let mut merged_end = end;
+        let mut cover_pg_ok = false;
+        let mut any_stale_dropped = false;
+        if let Some(slice) = runs.get(idx..hi) {
+            if slice.len() == 1
+                && slice[0].op_seq > images_seq
+                && pa_pg_start >= page_start(slice[0].start)
+                && pa_pg_end <= page_end(slice[0].end)
+            {
+                cover_pg_ok = true;
             }
-        } else {
-            false
-        };
-        if !last_hit {
-            // Single reverse pass over earlier runs, preferring exact containment over gap
-            // extension. Promote hit runs toward the tail so alternating active report buffers
-            // stay in the last few slots and never scan stale runs on every report write.
-            let skip_tail = usize::from(runs.last().is_some_and(|r| r.op_seq > images_seq));
-            let scan_len = runs.len().saturating_sub(skip_tail);
-            let mut exact_hit_idx: Option<usize> = None;
-            for (idx, run) in runs[..scan_len].iter_mut().enumerate().rev() {
-                if run.op_seq <= images_seq {
-                    continue;
+            for r in slice {
+                if r.op_seq > images_seq {
+                    merged_start = merged_start.min(r.start);
+                    merged_end = merged_end.max(r.end);
+                } else {
+                    any_stale_dropped = true;
                 }
-                if pa >= run.start && end <= run.end {
-                    run.op_seq = op_seq;
-                    exact_hit_idx = Some(idx);
-                    break;
-                }
-                if extend_idx.is_none()
-                    && pa <= run.end.saturating_add(REPORT_GAP)
-                    && run.start <= end_gap
-                {
-                    extend_idx = Some(idx);
-                }
-            }
-            if let Some(idx) = exact_hit_idx {
-                let len = runs.len();
-                if idx + 1 < len {
-                    if len - idx <= 8 {
-                        runs[idx..].rotate_left(1);
-                    } else {
-                        runs.swap(idx, len - 1);
-                    }
-                }
-                last_atomic.store(op_seq, Ordering::Release);
-                return;
             }
         }
-        if let Some(idx) = extend_idx
-            && let Some(run) = runs.get_mut(idx)
-        {
-            let old_pg_start = page_start(run.start);
-            let old_pg_end = page_end(run.end);
-            run.op_seq = op_seq;
-            run.start = run.start.min(pa);
-            run.end = run.end.max(end);
-            let len = runs.len();
-            if idx + 1 < len {
-                if len - idx <= 8 {
-                    runs[idx..].rotate_left(1);
-                } else {
-                    runs.swap(idx, len - 1);
-                }
+        let merged = ReportRun {
+            op_seq,
+            start: merged_start,
+            end: merged_end,
+        };
+        if hi == idx.saturating_add(1) {
+            if let Some(slot) = runs.get_mut(idx) {
+                *slot = merged;
             }
-            if pa_pg_start >= old_pg_start && pa_pg_end <= old_pg_end {
-                last_atomic.store(op_seq, Ordering::Release);
-                return;
-            }
-            // Only the newly appended `[pa, end)` pages can add bits to bloom/exact.
-            let m = Self::report_page_mask(pa, end);
-            let mut ex_n = meta.exact_count;
-            let mut ex = meta.exact_pages;
-            Self::add_exact_report_pages(&mut ex, &mut ex_n, pa, end);
-            let new_min = meta.min_pa.min(pa_pg_start);
-            let new_max = meta.max_pa.max(pa_pg_end);
-            let new_bloom = [
-                meta.bloom[0] | m[0],
-                meta.bloom[1] | m[1],
-                meta.bloom[2] | m[2],
-                meta.bloom[3] | m[3],
-            ];
-            let exact_changed = ex_n != meta.exact_count
-                || ex[..ex_n.min(REPORT_EXACT_PAGES)]
-                    != meta.exact_pages[..meta.exact_count.min(REPORT_EXACT_PAGES)];
-            if new_min != meta.min_pa
-                || new_max != meta.max_pa
-                || new_bloom != meta.bloom
-                || exact_changed
-            {
-                meta.min_pa = new_min;
-                meta.max_pa = new_max;
-                meta.bloom = new_bloom;
-                meta.exact_count = ex_n;
-                meta.exact_pages = ex;
-                let s = bbox_seq.load(Ordering::Relaxed);
-                bbox_seq.store(s.wrapping_add(1), Ordering::Release);
-                std::sync::atomic::fence(Ordering::Release);
-                min_pa_atomic.store(new_min, Ordering::Relaxed);
-                max_pa_atomic.store(new_max, Ordering::Relaxed);
-                page_bloom[0].store(new_bloom[0], Ordering::Relaxed);
-                page_bloom[1].store(new_bloom[1], Ordering::Relaxed);
-                page_bloom[2].store(new_bloom[2], Ordering::Relaxed);
-                page_bloom[3].store(new_bloom[3], Ordering::Relaxed);
-                exact_count_atomic.store(ex_n as u64, Ordering::Relaxed);
-                for (dst, &val) in exact_pages_atomic
-                    .iter()
-                    .zip(ex.iter())
-                    .take(ex_n.min(REPORT_EXACT_PAGES))
-                {
-                    dst.store(val, Ordering::Relaxed);
-                }
-                bbox_seq.store(s.wrapping_add(2), Ordering::Release);
-            }
+        } else {
+            runs.splice(idx..hi, std::iter::once(merged));
+        }
+        meta.last_hit = idx;
+        if cover_pg_ok && !any_stale_dropped {
             last_atomic.store(op_seq, Ordering::Release);
             return;
         }
@@ -1340,29 +1287,7 @@ impl SharedImageWrites {
             let before_len = runs.len();
             runs.retain(|run| run.op_seq > images_seq);
             let pruned = runs.len() < before_len;
-            runs.push(ReportRun {
-                op_seq,
-                start: pa,
-                end,
-            });
-            // Sort and coalesce overlapping or `REPORT_GAP`-adjacent runs so out-of-order query
-            // reports collapse into minimal contiguous runs instead of fragmenting `runs`.
-            if runs.len() > 1 {
-                runs.sort_unstable_by_key(|r| r.start);
-                let mut w = 0_usize;
-                for r in 1..runs.len() {
-                    let cur = runs[r];
-                    let prev = &mut runs[w];
-                    if cur.start <= prev.end.saturating_add(REPORT_GAP) {
-                        prev.end = prev.end.max(cur.end);
-                        prev.op_seq = prev.op_seq.max(cur.op_seq);
-                    } else {
-                        w = w.saturating_add(1);
-                        runs[w] = cur;
-                    }
-                }
-                runs.truncate(w.saturating_add(1));
-            }
+            meta.last_hit = runs.partition_point(|r| r.start < merged_start);
             // Amortized O(1) prune threshold: never cap below `runs.len() * 2` when >64 live
             // report runs are in flight simultaneously.
             *prune_at = runs.len().saturating_mul(2).max(64);
@@ -1402,11 +1327,6 @@ impl SharedImageWrites {
                 )
             }
         } else {
-            runs.push(ReportRun {
-                op_seq,
-                start: pa,
-                end,
-            });
             let m = Self::report_page_mask(pa, end);
             let mut ex_n = meta.exact_count;
             let mut ex = meta.exact_pages;
@@ -1631,12 +1551,32 @@ impl SharedImageWrites {
             .report_runs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let is_on = |run: &&ReportRun| {
-            run.op_seq > images_seq
-                && (phys_ranges.iter())
-                    .any(|&(pa, len)| pa < run.end && run.start < pa.saturating_add(len))
-        };
-        guard.all.iter().filter(is_on).map(|run| run.op_seq).max()
+        Self::max_overlapping_run(&guard.all, phys_ranges, images_seq)
+    }
+
+    #[inline]
+    fn max_overlapping_run(
+        runs: &[ReportRun],
+        phys_ranges: &[(u64, u64)],
+        images_seq: u64,
+    ) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        for &(pa, len) in phys_ranges {
+            if len == 0 {
+                continue;
+            }
+            let end = pa.saturating_add(len);
+            let start_idx = runs.partition_point(|r| r.end <= pa);
+            for run in runs.get(start_idx..).unwrap_or(&[]) {
+                if run.start >= end {
+                    break;
+                }
+                if run.op_seq > images_seq {
+                    best = Some(best.map_or(run.op_seq, |b| b.max(run.op_seq)));
+                }
+            }
+        }
+        best
     }
 
     #[inline]
@@ -1659,17 +1599,7 @@ impl SharedImageWrites {
             .report_runs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let is_on = |run: &&ReportRun| {
-            run.op_seq > images_seq
-                && (phys_ranges.iter())
-                    .any(|&(pa, len)| pa < run.end && run.start < pa.saturating_add(len))
-        };
-        guard
-            .unknown
-            .iter()
-            .filter(is_on)
-            .map(|run| run.op_seq)
-            .max()
+        Self::max_overlapping_run(&guard.unknown, phys_ranges, images_seq)
     }
 
     /// Adds the value that the write `op_seq`, entered with its range, puts in the word at `pa`.

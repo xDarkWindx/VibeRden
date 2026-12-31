@@ -7,7 +7,7 @@ use crate::backend::spirv::emit_io::emit_extract_u32_partition;
 use crate::backend::spirv::ops::{
     DEC_NO_CONTRACTION, GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FIND_SMSB, GLSL_FIND_UMSB,
     GLSL_FLOOR, GLSL_FMA, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_NMAX, GLSL_NMIN, GLSL_ROUND_EVEN,
-    GLSL_SABS, GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN,
+    GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN,
     GLSL_UNPACK_HALF_2X16, OP_BIT_COUNT, OP_BIT_REVERSE, OP_BITCAST, OP_BITFIELD_INSERT,
     OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
     OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
@@ -182,7 +182,26 @@ pub(super) fn emit_alu_inst(
         Inst::SMax(a, c) => emit_glsl_binary(b, GLSL_SMAX, b.ty_u32, a, c, val_map)?,
         Inst::UMin(a, c) => emit_glsl_binary(b, GLSL_UMIN, b.ty_u32, a, c, val_map)?,
         Inst::UMax(a, c) => emit_glsl_binary(b, GLSL_UMAX, b.ty_u32, a, c, val_map)?,
-        Inst::SAbs(a) => emit_glsl_unary(b, GLSL_SABS, b.ty_u32, a, val_map)?,
+        // Lower signed 32-bit absolute value via branchless two's-complement arithmetic
+        // `(a ^ (a >>s 31)) - (a >>s 31)` instead of `GLSL.std.450 SAbs` on `OpTypeInt 32 0`.
+        // Bit-exact for all 2^32 values (including `i32::MIN`, matching hardware `IABS`) and avoids
+        // an NVIDIA Blackwell Vulkan driver miscompilation of `OpExtInst %uint SAbs` that faults
+        // with `Invalid Instruction Pointer`.
+        Inst::SAbs(a) => {
+            let la = lookup_val(a, val_map)?;
+            let c31 = b.const_u32(31);
+            let mask = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_SHIFT_RIGHT_ARITHMETIC,
+                &[b.ty_u32, mask, la, c31],
+            );
+            let xored = b.alloc_id();
+            push_op(&mut b.body, OP_BITWISE_XOR, &[b.ty_u32, xored, la, mask]);
+            let res = b.alloc_id();
+            push_op(&mut b.body, OP_ISUB, &[b.ty_u32, res, xored, mask]);
+            res
+        }
         Inst::Shl(a, c) => emit_binary(b, OP_SHIFT_LEFT_LOGICAL, b.ty_u32, a, c, val_map)?,
         Inst::ShrU(a, c) => emit_binary(b, OP_SHIFT_RIGHT_LOGICAL, b.ty_u32, a, c, val_map)?,
         Inst::ShrS(a, c) => emit_binary(b, OP_SHIFT_RIGHT_ARITHMETIC, b.ty_u32, a, c, val_map)?,

@@ -388,9 +388,10 @@ pub struct Maxwell3dDrawSnapshot {
     pub gs_program: Maxwell3dShaderProgramSnapshot,
     /// Fragment/Pixel (`SP[5]`) shader program binding.
     pub fragment_program: Maxwell3dShaderProgramSnapshot,
-    /// Bound per-stage constant buffer slots (`[stage][0..18]`).
+    /// Bound per-stage constant buffer slots (`[stage][0..18]`), boxed for O(1) pointer swap
+    /// between `BackDrawBase` and `Maxwell3dDrawSnapshot` without 1.7 KiB `memcpy`s.
     pub const_buffers:
-        [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
+        Box<[[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]>,
     /// Texture header (TIC) descriptor pool.
     pub tic_pool: Maxwell3dDescriptorPool,
     /// Texture sampler (TSC) descriptor pool.
@@ -806,7 +807,7 @@ fn update_draw_snapshot_common_in_place(
     dst.fragment_program = fragment_program;
     if prev_gens.const_buffers_gen != new_gens.const_buffers_gen || new_gens.const_buffers_gen == 0
     {
-        dst.const_buffers = state.const_buffers;
+        std::mem::swap(&mut dst.const_buffers, &mut state.const_buffers);
     }
     dst.tic_pool = state.tic_pool;
     dst.tsc_pool = state.tsc_pool;
@@ -862,6 +863,7 @@ pub(crate) fn restore_draw_state_scratch(
     state.render_target_slots = snap.render_targets;
     state.vertex_streams = snap.vertex_streams;
     state.vertex_attribs = snap.vertex_attribs;
+    state.const_buffers = snap.const_buffers;
     state.native_root_tables = snap.native_root_tables;
     state.transform_feedback = snap.transform_feedback;
 }
@@ -961,7 +963,10 @@ fn build_draw_snapshot_common(
         tes_program: eval_program,
         gs_program,
         fragment_program,
-        const_buffers: state.const_buffers,
+        const_buffers: std::mem::replace(
+            &mut state.const_buffers,
+            Box::new([[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]),
+        ),
         tic_pool: state.tic_pool,
         tsc_pool: state.tsc_pool,
         vertex_streams: std::mem::take(&mut state.vertex_streams),

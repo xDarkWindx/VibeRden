@@ -15,7 +15,7 @@ const MAX_TRUTH_STEPS: u32 = 256;
 
 /// What a condition depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Truth {
+pub(super) enum Truth {
     Known(bool),
     /// Holds when the value of `on` is `is`.
     When {
@@ -73,7 +73,7 @@ fn join_locations(a: u32, b: u32) -> Option<u32> {
 }
 
 impl AmpereLowerCtx<'_> {
-    fn truth(&self, value: ValueId) -> Truth {
+    pub(super) fn truth(&self, value: ValueId) -> Truth {
         fn follow(ctx: &AmpereLowerCtx<'_>, value: ValueId, steps: &mut u32) -> Truth {
             let itself = Truth::When {
                 on: value,

@@ -390,6 +390,7 @@ pub(super) fn emit_structured_program(
     suppress_live_in_cbuf: bool,
 ) -> Result<super::cfg::ProgramPass, ShaderError> {
     let mut ctx = AmpereLowerCtx::new_for_cfg(header, config);
+    ctx.open_passthrough(config.geometry_passthrough);
     ctx.probing_origins = probing;
     ctx.suppress_live_in_cbuf = suppress_live_in_cbuf;
     ctx.known_ssbos.clone_from(known_ssbos);
@@ -411,6 +412,7 @@ pub(super) fn emit_structured_program(
     // Initialize only the locals actually touched during emission in the entry block.
     ctx.cur_block = entry_block;
     ctx.init_cfg_entry_locals(None, body_start);
+    ctx.copy_vertices_on_exits(body_start)?;
 
     let origin_missing = ctx.origin_missing;
     let found_ssbos = std::mem::take(&mut ctx.known_ssbos);

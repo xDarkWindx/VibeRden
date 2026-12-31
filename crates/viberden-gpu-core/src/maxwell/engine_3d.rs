@@ -17,7 +17,10 @@ use crate::pipeline::{
     AttachmentUse, GpuVAddrRange, PassHazardDecision, PassTracker, PipelineError,
 };
 
-use super::list_indirect::{DrawListFront, ListDrawWords, ListSlotTable, SLOT_WORDS, TaggedWrite};
+use super::list_indirect::{
+    DrawListFront, INDEXED_DRAW_CALL_WORDS, ListDrawWords, ListSlotTable, SLOT_WORDS, TaggedWrite,
+    is_placeholder, placeholder,
+};
 use super::{
     BackDrawBase, BackDrawDelta, BackDrawKind, BlockLinearRuns, DrawStateGens,
     EngineMethodDispatch, GpuMemoryReader, I2mUploadOp, LOAD_MME_INSTRUCTION_RAM,
@@ -381,6 +384,7 @@ pub struct NativeRootTables {
     tables: [[u32; Self::WORDS_PER_TABLE]; Self::COUNT],
     generations: [u64; Self::COUNT],
     overall_gen: u64,
+    owner_exec_id: u64,
     selected: usize,
     offset: usize,
 }
@@ -424,6 +428,7 @@ impl NativeRootTables {
             tables: [[0_u32; Self::WORDS_PER_TABLE]; Self::COUNT],
             generations: [0_u64; Self::COUNT],
             overall_gen: 0,
+            owner_exec_id: 0,
             selected: 0,
             offset: 0,
         }
@@ -519,14 +524,14 @@ impl NativeRootTables {
         prev_offset: usize,
         undo: &[(usize, usize, u32, u64)],
     ) {
-        for &(bank, word_idx, prev_val, prev_gen) in undo.iter().rev() {
+        for &(bank, word_idx, prev_val, _prev_gen) in undo.iter().rev() {
             if let Some(table) = self.tables.get_mut(bank)
                 && let Some(dst) = table.get_mut(word_idx)
             {
                 *dst = prev_val;
             }
             if let Some(gen_slot) = self.generations.get_mut(bank) {
-                *gen_slot = prev_gen;
+                *gen_slot = gen_slot.wrapping_add(1);
             }
         }
         if !undo.is_empty() {
@@ -538,6 +543,11 @@ impl NativeRootTables {
 
     /// Incrementally copies only banks whose monotonic generation counter differs from `src`.
     pub(crate) fn sync_from(&mut self, src: &Self) {
+        if self.overall_gen == src.overall_gen && self.overall_gen != u64::MAX {
+            self.selected = src.selected;
+            self.offset = src.offset;
+            return;
+        }
         let ours = self.generations.iter_mut().zip(&mut self.tables);
         let theirs = src.generations.iter().zip(&src.tables);
         for ((generation, table), (src_generation, src_table)) in ours.zip(theirs) {
@@ -551,12 +561,24 @@ impl NativeRootTables {
         self.offset = src.offset;
     }
 
+    /// Incrementally syncs from `src` when `self` was last populated by `exec_id` (`!= 0`), or
+    /// performs a full copy and stamps `owner_exec_id` otherwise.
+    pub(crate) fn sync_from_exec(&mut self, src: &Self, exec_id: u64) {
+        if exec_id != 0 && self.owner_exec_id == exec_id {
+            self.sync_from(src);
+        } else {
+            self.copy_from(src);
+            self.owner_exec_id = exec_id;
+        }
+    }
+
     /// Unconditionally copies all 8 root tables and generations from `src` (safe across untagged
     /// cross-channel pool recycling and macro rollbacks).
     pub(crate) fn copy_from(&mut self, src: &Self) {
         self.tables = src.tables;
         self.generations = src.generations;
         self.overall_gen = src.overall_gen;
+        self.owner_exec_id = src.owner_exec_id;
         self.selected = src.selected;
         self.offset = src.offset;
     }
@@ -611,6 +633,7 @@ impl NativeRootTables {
         if let Some(gen_slot) = self.generations.get_mut(idx) {
             *gen_slot = generation;
         }
+        self.overall_gen = u64::MAX;
         self.overall_gen = self.overall_gen.wrapping_add(1);
     }
 
@@ -1535,9 +1558,10 @@ pub struct Maxwell3dDrawState {
     pub vertex_streams: Vec<Maxwell3dVertexStream>,
     /// Active vertex attribute formats (`VERTEX_ATTRIB_FORMAT[0..32]`).
     pub vertex_attribs: Vec<Maxwell3dVertexAttrib>,
-    /// Bound per-stage constant buffer slots (`[stage][0..18]`).
+    /// Bound per-stage constant buffer slots (`[stage][0..18]`), boxed for O(1) pointer swap
+    /// into `Maxwell3dDrawSnapshot` on `GPUBack`.
     pub const_buffers:
-        [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
+        Box<[[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]>,
     /// Texture header (TIC) pool.
     pub tic_pool: Maxwell3dDescriptorPool,
     /// Texture sampler (TSC) pool.
@@ -2552,46 +2576,50 @@ impl Op3dOut for Vec<Front3dOp> {
                     first_index,
                     index_count,
                     ..
-                } => Some(DrawCoalesceTarget::Indexed {
+                } if !is_placeholder(index_count) => Some(DrawCoalesceTarget::Indexed {
                     first_index,
                     index_count,
                     topology: base.state.topology,
                     base_instance: base.state.base_instance,
                     instance_count: &mut base.state.instance_count,
                 }),
+                BackDrawKind::Indexed { .. } => None,
                 BackDrawKind::Arrays {
                     first_vertex,
                     vertex_count,
-                } => Some(DrawCoalesceTarget::Arrays {
+                } if !is_placeholder(vertex_count) => Some(DrawCoalesceTarget::Arrays {
                     first_vertex,
                     vertex_count,
                     topology: base.state.topology,
                     base_instance: base.state.base_instance,
                     instance_count: &mut base.state.instance_count,
                 }),
+                BackDrawKind::Arrays { .. } => None,
             },
             Front3dOp::DrawDelta(delta) => match delta.kind {
                 BackDrawKind::Indexed {
                     first_index,
                     index_count,
                     ..
-                } => Some(DrawCoalesceTarget::Indexed {
+                } if !is_placeholder(index_count) => Some(DrawCoalesceTarget::Indexed {
                     first_index,
                     index_count,
                     topology: delta.topology,
                     base_instance: delta.base_instance,
                     instance_count: &mut delta.instance_count,
                 }),
+                BackDrawKind::Indexed { .. } => None,
                 BackDrawKind::Arrays {
                     first_vertex,
                     vertex_count,
-                } => Some(DrawCoalesceTarget::Arrays {
+                } if !is_placeholder(vertex_count) => Some(DrawCoalesceTarget::Arrays {
                     first_vertex,
                     vertex_count,
                     topology: delta.topology,
                     base_instance: delta.base_instance,
                     instance_count: &mut delta.instance_count,
                 }),
+                BackDrawKind::Arrays { .. } => None,
             },
             _ => None,
         }
@@ -2674,6 +2702,7 @@ pub struct Maxwell3dEngine {
     root_tables_pool: Option<Box<NativeRootTables>>,
     fast_draw_capture: bool,
     const_buffers_gen: u64,
+    const_buffers_stage_gens: [u64; NUM_BIND_GROUP_STAGES],
     const_buffers_dirty_mask: u128,
     const_buffers:
         [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
@@ -2821,6 +2850,7 @@ impl Maxwell3dEngine {
             root_tables_pool: None,
             fast_draw_capture: false,
             const_buffers_gen: 1,
+            const_buffers_stage_gens: [1; NUM_BIND_GROUP_STAGES],
             const_buffers_dirty_mask: 0,
             const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
             list_slots: None,
@@ -2882,6 +2912,112 @@ impl Maxwell3dEngine {
             && self.pending_macro.is_none()
             && self.macro_params.is_empty()
             && self.regs.shadow_control() != ShadowRamControl::Replay
+    }
+
+    #[inline]
+    pub(crate) fn can_prepare_list_indexed_draw(&self, data_method: u16) -> bool {
+        self.list_slots.is_some()
+            && self.ampere_mode
+            && !self.list_draw_front.pending()
+            && self.pending_macro == Some(data_method.wrapping_sub(1))
+            && self.macro_params.len() == 1
+            && self.regs.shadow_control() != ShadowRamControl::Replay
+    }
+
+    /// Validates an upcoming 5-word indirect indexed draw continuation (`0x0E51` etc.) matching
+    /// `InstancedIndexedDraw` or `InstancedIndexedDrawCb` and prepares `slot` on `DrawListFront`.
+    pub(crate) fn prepare_list_indexed_draw(
+        &mut self,
+        data_method: u16,
+        slot: u32,
+        releases: &mut Vec<u16>,
+    ) -> Result<bool, MaxwellFrontError> {
+        let Some(ref table) = self.list_slots else {
+            return Ok(false);
+        };
+        let macro_method = data_method.wrapping_sub(1);
+        if self.pending_macro != Some(macro_method) || self.macro_params.len() != 1 {
+            return Ok(false);
+        }
+        let Some(&p0) = self.macro_params.first() else {
+            return Ok(false);
+        };
+        // Only carry non-subsequent draws (`inst_mode == 0`) with native Vulkan u16/u32 IB and
+        // non-emulated topology so `vkCmdDrawIndexedIndirect` matches hardware bit-for-bit.
+        if (p0.wrapping_shr(26) & 3) != 0
+            || !self.rendering_enabled()
+            || self.regs.read(0x05F2) >= 0x100
+            || !matches!(self.regs.read(0x05F6), 1 | 2)
+        {
+            return Ok(false);
+        }
+        let topology = if self.regs.read(maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL) == 1 {
+            match self.regs.read(maxwell3d_reg::TOPOLOGY_OVERRIDE) {
+                0x0 => p0 & 0xFFFF,
+                0x1 => 0x0,
+                0x2 => 0x1,
+                v @ (0x3..=0x5 | 0xA..=0xE) => v,
+                _ => return Ok(false),
+            }
+        } else {
+            p0 & 0xFFFF
+        };
+        if matches!(topology, 2 | 7 | 8) {
+            return Ok(false);
+        }
+        let size_base = maxwell3d_reg::AMPERE_INDEX_BUFFER_SIZE_BASE;
+        let native_size = u64::from(self.regs.read(size_base) & 0xFF)
+            .wrapping_shl(32)
+            .wrapping_add(u64::from(self.regs.read(size_base.wrapping_add(1))));
+        if native_size == 0 {
+            return Ok(false);
+        }
+        let cur_ver = self.turing_version.load(Ordering::Acquire);
+        let cache_stale = !matches!(
+            self.turing_snapshot_cache,
+            Some((cached_ver, _)) if cached_ver == cur_ver
+        );
+        if cache_stale {
+            let mut ctx = self.turing_shared.lock().map_err(|_| {
+                MaxwellFrontError::InvalidEngineConfig("Turing MME64 shared context lock poisoned")
+            })?;
+            let (ver, s) = ctx.graphics_snapshot();
+            drop(ctx);
+            self.turing_snapshot_cache = Some((ver, s));
+        }
+        let Some((_, ref snap)) = self.turing_snapshot_cache else {
+            return Ok(false);
+        };
+        let offset = usize::from(macro_method.wrapping_sub(maxwell3d_reg::MACRO_REGISTERS_START));
+        let macro_index = offset.wrapping_shr(1) % MME_MACRO_COUNT;
+        let with_cb = match snap.macro_hle(macro_index) {
+            NativeMacroHleId::InstancedIndexedDraw => false,
+            NativeMacroHleId::InstancedIndexedDrawCb => true,
+            _ => return Ok(false),
+        };
+        let cb_patch_va = if with_cb {
+            let Ok(cb_base) = combine_gpu_va_40(
+                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH),
+                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW),
+                "maxwell3d_const_buffer",
+            ) else {
+                return Ok(false);
+            };
+            let cb_size = self.regs.read(maxwell3d_reg::CONST_BUFFER_SIZE);
+            if cb_base.get() == 0 || cb_size < 0x0648 {
+                return Ok(false);
+            }
+            cb_base.get().wrapping_add(0x0640)
+        } else {
+            0
+        };
+        let regs = &self.regs;
+        self.list_draw_front
+            .prune(|m| regs.read(m), |m| regs.read_shadow(m), table, releases);
+        table.set_indexed_cb_patch_va(slot, cb_patch_va);
+        self.list_draw_front
+            .prepare_indexed_call(slot, macro_method, with_cb, table, releases);
+        Ok(true)
     }
 
     /// Dry-runs an upcoming 2-word Ampere 3D macro call with placeholders from `slot`.
@@ -3111,16 +3247,25 @@ impl Maxwell3dEngine {
 
     /// Returns a cleared [`BackDrawBase`] allocation back to `GPUFront`'s pool.
     pub(crate) fn push_recycled_draw_base(&mut self, mut base: Box<BackDrawBase>) {
-        if self.draw_base_pool.len() < 8 {
+        if self.draw_base_pool.len() < 128 {
             base.clear_for_recycle();
             self.draw_base_pool.push(base);
         }
     }
 
-    /// Returns a cleared [`BackDrawDelta`] allocation back to `GPUFront`'s pool.
-    pub(crate) fn push_recycled_draw_delta(&mut self, mut delta: Box<BackDrawDelta>) {
-        if self.draw_delta_pool.len() < 8 {
-            delta.clear_for_recycle();
+    /// Returns a [`BackDrawBase`] that `FrontRecyclePools` already cleared, avoiding touching cold
+    /// cross-core cache lines until `capture_front_draw` pops it.
+    #[inline]
+    pub(crate) fn push_precleared_draw_base(&mut self, base: Box<BackDrawBase>) {
+        if self.draw_base_pool.len() < 128 {
+            self.draw_base_pool.push(base);
+        }
+    }
+
+    /// Returns a [`BackDrawDelta`] that `FrontRecyclePools` already cleared.
+    #[inline]
+    pub(crate) fn push_precleared_draw_delta(&mut self, delta: Box<BackDrawDelta>) {
+        if self.draw_delta_pool.len() < 128 {
             self.draw_delta_pool.push(delta);
         }
     }
@@ -3359,8 +3504,9 @@ impl Maxwell3dEngine {
                     return false;
                 }
                 if self.list_draw_front.busy()
-                    && start <= usize::from(maxwell3d_reg::VERTEX_BUFFER_COUNT)
-                    && end >= usize::from(maxwell3d_reg::VERTEX_BUFFER_FIRST)
+                    && ((start <= usize::from(maxwell3d_reg::VERTEX_BUFFER_COUNT)
+                        && end >= usize::from(maxwell3d_reg::VERTEX_BUFFER_FIRST))
+                        || (start <= 0x05F8 && end >= 0x05F7))
                 {
                     return false;
                 }
@@ -3374,7 +3520,9 @@ impl Maxwell3dEngine {
                 }
                 if self.list_draw_front.busy()
                     && (method == maxwell3d_reg::VERTEX_BUFFER_FIRST
-                        || method == maxwell3d_reg::VERTEX_BUFFER_COUNT)
+                        || method == maxwell3d_reg::VERTEX_BUFFER_COUNT
+                        || method == 0x05F7
+                        || method == 0x05F8)
                 {
                     return false;
                 }
@@ -3853,6 +4001,55 @@ impl Maxwell3dEngine {
             if self.list_draw_front.pending()
                 && let Some(table) = self.list_slots.clone()
             {
+                if let Some((slot, with_cb)) =
+                    self.list_draw_front.take_pending_indexed(macro_method, params)
+                {
+                    let executed = self.try_emit_carried_indexed_draw(
+                        pos,
+                        channel,
+                        slot,
+                        with_cb,
+                        params,
+                        &table,
+                        &mut carried_releases,
+                        out,
+                    )?;
+                    for &rel_slot in &carried_releases {
+                        out.push_release_list_slot(rel_slot);
+                    }
+                    if executed {
+                        self.macro_emitted_scratch = emitted;
+                        self.macro_carried_releases_scratch = carried_releases;
+                        return Ok(());
+                    }
+                    // Preconditions changed unexpectedly: concretize `slot` and run normal HLE.
+                    let mut raw_words = [0_u32; SLOT_WORDS as usize];
+                    let Some(bus_ref) = bus.as_deref_mut() else {
+                        self.macro_emitted_scratch = emitted;
+                        self.macro_carried_releases_scratch = carried_releases;
+                        return Err(MaxwellFrontError::InvalidEngineConfig(
+                            "missing bus for SL-5 indirect indexed draw concretization",
+                        ));
+                    };
+                    bus_ref.read_list_slots(&[slot], &mut raw_words).map_err(|_| {
+                        MaxwellFrontError::InvalidEngineConfig(
+                            "SL-5 indirect indexed draw readback failed",
+                        )
+                    })?;
+                    table.readbacks_front.fetch_add(1, Ordering::Relaxed);
+                    if table.front_drop(slot) {
+                        out.push_release_list_slot(u16::try_from(slot).unwrap_or(0));
+                    }
+                    let mut patched = params.to_vec();
+                    for (dst, &src) in patched
+                        .iter_mut()
+                        .skip(1)
+                        .zip(raw_words.iter().take(INDEXED_DRAW_CALL_WORDS as usize))
+                    {
+                        *dst = src;
+                    }
+                    concrete_params = Some(patched);
+                } else {
                 let pre_snap = self.list_draw_front.snapshot_holders(&table);
                 let run_res = if let Some((_, ref snap)) = self.turing_snapshot_cache {
                     let regs = &self.regs;
@@ -3903,6 +4100,7 @@ impl Maxwell3dEngine {
                         return Err(err);
                     }
                     concrete_params = Some(patched_params);
+                }
                 }
             }
             let effective_params = concrete_params.as_deref().unwrap_or(params);
@@ -4201,6 +4399,126 @@ impl Maxwell3dEngine {
         clippy::too_many_lines,
         reason = "direct zero-undo fast paths for hottest bytecode-matched NVN2 MME64 HLE macros"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "emits one carried SL-5 indirect indexed draw directly from placeholder parameters"
+    )]
+    fn try_emit_carried_indexed_draw<O: Op3dOut>(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        slot: u32,
+        with_cb: bool,
+        params: &[u32],
+        table: &ListSlotTable,
+        releases: &mut Vec<u16>,
+        out: &mut O,
+    ) -> Result<bool, MaxwellFrontError> {
+        let Some(&p0) = params.first() else {
+            return Ok(false);
+        };
+        if (p0.wrapping_shr(26) & 3) != 0 || !self.rendering_enabled() {
+            return Ok(false);
+        }
+        let ib_hi = self.regs.read(0x05F2);
+        if ib_hi >= 0x100 {
+            return Ok(false);
+        }
+        let ib_lo = self.regs.read(0x05F3);
+        let index_format_bytes: u8 = match self.regs.read(0x05F6) {
+            1 => 2,
+            2 => 4,
+            _ => return Ok(false),
+        };
+        let topology = if self.regs.read(maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL) == 1 {
+            match self.regs.read(maxwell3d_reg::TOPOLOGY_OVERRIDE) {
+                0x0 => p0 & 0xFFFF,
+                0x1 => 0x0,
+                0x2 => 0x1,
+                v @ (0x3..=0x5 | 0xA..=0xE) => v,
+                _ => return Ok(false),
+            }
+        } else {
+            p0 & 0xFFFF
+        };
+        if matches!(topology, 2 | 7 | 8) {
+            return Ok(false);
+        }
+        let start_va = GpuVAddr::new(u64::from(ib_hi).wrapping_shl(32) | u64::from(ib_lo));
+        let size_base = maxwell3d_reg::AMPERE_INDEX_BUFFER_SIZE_BASE;
+        let native_size = u64::from(self.regs.read(size_base) & 0xFF)
+            .wrapping_shl(32)
+            .wrapping_add(u64::from(self.regs.read(size_base.wrapping_add(1))));
+        if native_size == 0 {
+            return Ok(false);
+        }
+        let max_len = super::MAX_GPU_VA_40_EXCLUSIVE.wrapping_sub(start_va.get());
+        let ib_len = native_size.min(max_len);
+        let Ok(index_buffer) =
+            make_gpu_range("maxwell3d_index_buffer", start_va, ByteLen::new(ib_len))
+        else {
+            return Ok(false);
+        };
+        let ph_count = placeholder(slot, 0);
+        let ph_instances = placeholder(slot, 1);
+        let ph_first = placeholder(slot, 2);
+        let ph_base_vertex = placeholder(slot, 3);
+        let ph_base_instance = placeholder(slot, 4);
+        let prev_base_vertex = self.regs.read(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX);
+        let prev_base_instance = self.regs.read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX);
+        let prev_inst_off = self.draw_instance_offset;
+        let _ = self
+            .regs
+            .write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, ph_base_vertex);
+        let _ = self
+            .regs
+            .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, ph_base_instance);
+        self.draw_instance_offset = 0;
+        let Ok(draw_op) = O::capture_draw_indexed(
+            self,
+            pos,
+            channel,
+            ph_first,
+            ph_count,
+            index_format_bytes,
+            index_buffer,
+            topology,
+            ph_instances,
+        ) else {
+            let _ = self
+                .regs
+                .write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, prev_base_vertex);
+            let _ = self
+                .regs
+                .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, prev_base_instance);
+            self.draw_instance_offset = prev_inst_off;
+            return Ok(false);
+        };
+        let _ = self.regs.write(0x05F7, ph_first);
+        let _ = self.regs.write(0x0586, p0);
+        let _ = self.regs.write(0x05F8, ph_count);
+        let _ = self.regs.write(0x0585, 0);
+        let _ = self.regs.write(0x0446, 0);
+        let _ = self.regs.write(0x050D, 0);
+        let _ = self.regs.write(0x050E, 0);
+        self.draw_indexed = false;
+        self.draw_instance_offset = 0;
+        out.push_captured_draw(draw_op);
+        if with_cb {
+            // `InstancedIndexedDrawCb` restores `CB[0x0640..0x0648]` to `[0, 0]` after the draw.
+            let _ = self.regs.write(0x08E3, 0x0640);
+            let _ = self.regs.write(0x08E4, 0);
+            let _ = self.emit_const_buffer_update(pos, channel, 0, out);
+            let _ = self.regs.write(0x08E5, 0);
+            let _ = self.emit_const_buffer_update(pos, channel, 0, out);
+        }
+        let shadow_ctrl = self.regs.shadow_control();
+        self.list_draw_front
+            .finish_indexed_draw(slot, shadow_ctrl, table, releases);
+        self.turing_mme.record_hle_execution(10, 0);
+        Ok(true)
+    }
+
     fn try_run_direct_turing_hle<O: Op3dOut>(
         &mut self,
         id: NativeMacroHleId,
@@ -5323,7 +5641,163 @@ impl Maxwell3dEngine {
                 true
             }
 
-            NativeMacroHleId::None => false,
+            NativeMacroHleId::ViewportGuardV2 => {
+                let Some(&p0) = params.first() else {
+                    return false;
+                };
+                let flag = p0 & 1;
+                if flag != 0 && params.len() < 9 {
+                    return false;
+                }
+                let dram = self.turing_mme.data_ram_mut();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let Some(&skip) = dram.get(0x52D) else {
+                    return false;
+                };
+                let needed = if skip == 0 {
+                    if flag != 0 { 10 } else { 2 }
+                } else {
+                    0
+                };
+                if max_emitted < needed {
+                    return false;
+                }
+                if let Some(s) = dram.get_mut(0x52E) {
+                    *s = p0;
+                }
+                if flag != 0 {
+                    for i in 0..8_usize {
+                        let Some(&v) = params.get(i.saturating_add(1)) else {
+                            return false;
+                        };
+                        if let Some(s) = dram.get_mut(0x52F_usize.saturating_add(i)) {
+                            *s = v;
+                        }
+                    }
+                    if skip == 0 {
+                        for idx in 0..8_u16 {
+                            let Some(&v) = params.get(usize::from(idx).saturating_add(1)) else {
+                                return false;
+                            };
+                            let _ = self.regs.write(0x0490_u16.saturating_add(idx), v);
+                        }
+                    }
+                }
+                if skip == 0 {
+                    let _ = self.regs.write(0x0082, flag);
+                    let _ = self.regs.write(0x047C, p0.wrapping_shr(4) & 1);
+                }
+                self.turing_mme.record_hle_execution(needed, 0);
+                true
+            }
+
+            NativeMacroHleId::ModeSwitchNoOpGuard => {
+                let Some(&p0) = params.first() else {
+                    return false;
+                };
+                if self.turing_mme.data_ram().get(0x52D).copied() != Some(p0) {
+                    return false;
+                }
+                self.turing_mme.record_hle_execution(0, 0);
+                true
+            }
+
+            NativeMacroHleId::ClearReportFlagged => {
+                let dram = self.turing_mme.data_ram();
+                if dram.len() < TURING_MME_DRAM_WORDS || dram.get(0x544).copied() == Some(1) {
+                    return false;
+                }
+                self.turing_mme.record_hle_execution(0, 0);
+                true
+            }
+
+            NativeMacroHleId::TriggerFlagOr => {
+                let Some(&p0) = params.first() else {
+                    return false;
+                };
+                let dram = self.turing_mme.data_ram();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let Some(&flag) = dram.get(0x54B) else {
+                    return false;
+                };
+                if (flag | p0) != 0 {
+                    if max_emitted < 1 {
+                        return false;
+                    }
+                    let _ = self.regs.write(0x047D, 0);
+                    self.turing_mme.record_hle_execution(1, 0);
+                } else {
+                    self.turing_mme.record_hle_execution(0, 0);
+                }
+                true
+            }
+
+            NativeMacroHleId::ClipMsaaMask7 => {
+                if max_emitted < 7 {
+                    return false;
+                }
+                let (Some(&p0), Some(&p1), Some(&p2)) =
+                    (params.first(), params.get(1), params.get(2))
+                else {
+                    return false;
+                };
+                let _ = self.regs.write(0x03FD, p0);
+                let _ = self.regs.write(0x03FE, p1);
+                let _ = self.regs.write(0x0574, p2);
+                let _ = self.regs.write(0x0487, 0x0FAC_6881);
+                let _ = self.regs.write(0x0380, 0);
+                let _ = self.regs.write(0x0651, 1);
+                let _ = self.regs.write(0x0680, 0x1111);
+                self.turing_mme.record_hle_execution(7, 0);
+                true
+            }
+
+            NativeMacroHleId::RtBlendMaskEnable => {
+                if max_emitted < 4 {
+                    return false;
+                }
+                let (Some(&p0), Some(&p1), Some(&p2)) =
+                    (params.first(), params.get(1), params.get(2))
+                else {
+                    return false;
+                };
+                let dram = self.turing_mme.data_ram_mut();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let Some(&old) = dram.get(0x54F) else {
+                    return false;
+                };
+                let en = p0 & 1;
+                let rt = (p0.wrapping_shr(4)) & 0xF;
+                let Ok(rt_u16) = u16::try_from(rt) else {
+                    return false;
+                };
+                let base = 0x0A80_u16.wrapping_add(rt_u16.wrapping_shl(2));
+                let next = (old & !(1_u32 << rt)) | (en << rt);
+                if let Some(s) = dram.get_mut(0x54F) {
+                    *s = next;
+                }
+                let _ = self.regs.write(base, en);
+                let _ = self.regs.write(base.wrapping_add(1), p1);
+                let _ = self.regs.write(base.wrapping_add(2), p2);
+                let _ = self.regs.write(0x054D, u32::from((next & 0x1_FFFF) != 0));
+                self.turing_mme.record_hle_execution(4, 0);
+                true
+            }
+
+            NativeMacroHleId::ClearSurfaceBankLoop
+            | NativeMacroHleId::ClearSurfaceRegLoop
+            | NativeMacroHleId::ClearSurfaceCountLoop
+            | NativeMacroHleId::ArraysDrawZeroTopo
+            | NativeMacroHleId::ArraysDraw
+            | NativeMacroHleId::InstancedArraysDraw
+            | NativeMacroHleId::InstancedArraysDrawCb
+            | NativeMacroHleId::None => false,
         }
     }
 
@@ -5918,6 +6392,9 @@ impl Maxwell3dEngine {
 
     #[inline]
     fn mark_const_buffer_dirty(&mut self, stage: usize, slot: usize) {
+        if let Some(g) = self.const_buffers_stage_gens.get_mut(stage) {
+            *g = self.const_buffers_gen;
+        }
         let bit = stage.saturating_mul(MAX_CONST_BUFFER_SLOTS).saturating_add(slot);
         if bit < 128 {
             self.const_buffers_dirty_mask |= 1_u128 << bit;
@@ -6551,16 +7028,37 @@ impl Maxwell3dEngine {
         }
 
         // Full base capture reusing a pooled `Box<BackDrawBase>` (and its inner state/ahead boxes)
-        // when available so steady-state `DrawBase`s perform zero heap allocations.
+        // when available so steady-state `DrawBase`s perform zero heap allocations and mutate
+        // `pooled_base.state` directly in place (zero 6 KiB stack build / memmove / SEH unwind).
         let prev_fast = self.fast_draw_capture;
         self.fast_draw_capture = true;
         let mut base = if let Some(mut pooled_base) = self.draw_base_pool.pop() {
-            let cap_res = self.capture_draw_state_into_mut(topology, &mut pooled_base.state, true);
+            let same_exec = self.exec_id != 0 && pooled_base.cached_exec_id == self.exec_id;
+            let skip_cbufs = same_exec
+                && self.const_buffers_gen != 0
+                && pooled_base.cached_cbuf_gen == self.const_buffers_gen;
+            let prev_stage_gens = if same_exec {
+                Some(&pooled_base.cached_cbuf_stage_gens)
+            } else {
+                None
+            };
+            let cap_res = self.capture_draw_state_into_mut(
+                topology,
+                &mut pooled_base.state,
+                true,
+                skip_cbufs,
+                prev_stage_gens,
+            );
             self.fast_draw_capture = prev_fast;
             if let Err(err) = cap_res {
+                pooled_base.cached_cbuf_gen = 0;
+                pooled_base.cached_cbuf_stage_gens = [0; NUM_BIND_GROUP_STAGES];
                 self.push_recycled_draw_base(pooled_base);
                 return Err(err);
             }
+            pooled_base.cached_exec_id = self.exec_id;
+            pooled_base.cached_cbuf_gen = self.const_buffers_gen;
+            pooled_base.cached_cbuf_stage_gens = self.const_buffers_stage_gens;
             pooled_base
         } else {
             let state_res = self.capture_draw_state_full_boxed(topology, true);
@@ -6581,6 +7079,9 @@ impl Maxwell3dEngine {
                 kind,
                 conditional,
                 state,
+                cached_exec_id: self.exec_id,
+                cached_cbuf_gen: self.const_buffers_gen,
+                cached_cbuf_stage_gens: self.const_buffers_stage_gens,
                 ahead: None,
             })
         };
@@ -6617,24 +7118,72 @@ impl Maxwell3dEngine {
         } else {
             ([0_u64; NativeRootTables::COUNT], 0)
         };
+        let dirty_cb_mask = self.const_buffers_dirty_mask;
         self.const_buffers_dirty_mask = 0;
-        self.last_front_draw = Some(LastFrontDrawState {
-            draw_state_gen: final_draw_gen,
-            draw_state_hash: cur_draw_hash,
-            state_epoch,
-            const_buffers_gen: self.const_buffers_gen,
-            vertex_stream_range_gen: cur_vs_gen,
-            blend_state_gen: cur_blend_gen,
-            cull_bias_gen: cur_cull_bias_gen,
-            viewport_scissor_gen: cur_vp_sc_gen,
-            depth_stencil_gen: cur_ds_gen,
-            ampere_mode: self.ampere_mode,
-            vs_meta_len,
-            vs_meta,
-            const_buffers: self.const_buffers,
-            root_table_gens,
-            root_table_overall_gen,
-        });
+        if let Some(ref mut last) = self.last_front_draw {
+            last.draw_state_gen = final_draw_gen;
+            last.draw_state_hash = cur_draw_hash;
+            last.state_epoch = state_epoch;
+            last.vertex_stream_range_gen = cur_vs_gen;
+            last.blend_state_gen = cur_blend_gen;
+            last.cull_bias_gen = cur_cull_bias_gen;
+            last.viewport_scissor_gen = cur_vp_sc_gen;
+            last.depth_stencil_gen = cur_ds_gen;
+            last.ampere_mode = self.ampere_mode;
+            last.vs_meta_len = vs_meta_len;
+            if let (Some(dst_m), Some(src_m)) =
+                (last.vs_meta.get_mut(..vs_meta_len), vs_meta.get(..vs_meta_len))
+            {
+                dst_m.copy_from_slice(src_m);
+            }
+            if last.const_buffers_gen != self.const_buffers_gen {
+                if dirty_cb_mask != 0 {
+                    let mut mask = dirty_cb_mask;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let stage_idx = bit / MAX_CONST_BUFFER_SLOTS;
+                        let slot_idx = bit % MAX_CONST_BUFFER_SLOTS;
+                        if let Some(src_slot) = self
+                            .const_buffers
+                            .get(stage_idx)
+                            .and_then(|s| s.get(slot_idx))
+                            && let Some(dst_slot) = last
+                                .const_buffers
+                                .get_mut(stage_idx)
+                                .and_then(|s| s.get_mut(slot_idx))
+                        {
+                            *dst_slot = *src_slot;
+                        }
+                    }
+                } else {
+                    last.const_buffers = self.const_buffers;
+                }
+                last.const_buffers_gen = self.const_buffers_gen;
+            }
+            if self.ampere_mode && last.root_table_overall_gen != root_table_overall_gen {
+                last.root_table_gens = root_table_gens;
+                last.root_table_overall_gen = root_table_overall_gen;
+            }
+        } else {
+            self.last_front_draw = Some(LastFrontDrawState {
+                draw_state_gen: final_draw_gen,
+                draw_state_hash: cur_draw_hash,
+                state_epoch,
+                const_buffers_gen: self.const_buffers_gen,
+                vertex_stream_range_gen: cur_vs_gen,
+                blend_state_gen: cur_blend_gen,
+                cull_bias_gen: cur_cull_bias_gen,
+                viewport_scissor_gen: cur_vp_sc_gen,
+                depth_stencil_gen: cur_ds_gen,
+                ampere_mode: self.ampere_mode,
+                vs_meta_len,
+                vs_meta,
+                const_buffers: self.const_buffers,
+                root_table_gens,
+                root_table_overall_gen,
+            });
+        }
 
         base.gens = gens;
         base.state_epoch = state_epoch;
@@ -6765,7 +7314,7 @@ impl Maxwell3dEngine {
                         cached.state.stencil_state = st;
                     }
                     if cached.const_buffers_gen != self.const_buffers_gen {
-                        cached.state.const_buffers = self.const_buffers;
+                        *cached.state.const_buffers = self.const_buffers;
                     }
                     if self.ampere_mode {
                         let rt_box = cached.state.native_root_tables.get_or_insert_with(|| {
@@ -6832,24 +7381,187 @@ impl Maxwell3dEngine {
         self.capture_draw_state_into_pooled(topology, pooled, untagged_pool)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "writes the full draw state directly into dst in place without a 6 KiB stack copy"
+    )]
     fn capture_draw_state_into_mut(
         &mut self,
         topology: u32,
         dst: &mut Maxwell3dDrawState,
         untagged_pool: bool,
+        skip_const_buffers: bool,
+        cached_cbuf_stage_gens: Option<&[u64; NUM_BIND_GROUP_STAGES]>,
     ) -> Result<(), MaxwellFrontError> {
-        let next = self.capture_draw_state_value(
-            topology,
-            std::mem::take(&mut dst.render_target_slots),
-            std::mem::take(&mut dst.render_targets),
-            std::mem::take(&mut dst.vertex_streams),
-            std::mem::take(&mut dst.vertex_buffers),
-            std::mem::take(&mut dst.vertex_attribs),
-            dst.native_root_tables.take(),
-            dst.transform_feedback.take(),
-            untagged_pool,
-        )?;
-        *dst = next;
+        let base_instance = self
+            .regs
+            .read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX)
+            .checked_add(self.draw_instance_offset)
+            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                "base_instance overflow",
+            ))?;
+        self.decode_render_target_slots_into(&mut dst.render_target_slots)?;
+        dst.render_targets.clear();
+        if !self.fast_draw_capture {
+            dst.render_targets
+                .extend(dst.render_target_slots.iter().flatten().copied());
+        }
+        dst.zeta = self.decode_zeta(false)?;
+        self.decode_vertex_streams_into(&mut dst.vertex_streams)?;
+        dst.vertex_buffers.clear();
+        if !self.fast_draw_capture {
+            dst.vertex_buffers
+                .extend(dst.vertex_streams.iter().map(|s| s.range));
+        }
+        self.decode_vertex_attribs_into(&mut dst.vertex_attribs);
+        dst.tic_pool =
+            self.decode_descriptor_pool(maxwell3d_reg::TEX_HEADER_BASE, "maxwell3d_tic_pool")?;
+        dst.tsc_pool =
+            self.decode_descriptor_pool(maxwell3d_reg::TEX_SAMPLER_BASE, "maxwell3d_tsc_pool")?;
+        if self.ampere_mode {
+            let rt_box = dst.native_root_tables.get_or_insert_with(|| {
+                self.root_tables_pool
+                    .take()
+                    .unwrap_or_else(|| Box::new(NativeRootTables::new()))
+            });
+            if untagged_pool {
+                (*rt_box).sync_from_exec(&self.native_root_tables, self.exec_id);
+            } else {
+                (*rt_box).sync_from(&self.native_root_tables);
+            }
+            dst.program_region = GpuVAddr::ZERO;
+            dst.ampere_shader_addresses = self.decode_ampere_shader_addresses();
+        } else {
+            if let Some(rt_box) = dst.native_root_tables.take() {
+                self.root_tables_pool = Some(rt_box);
+            }
+            dst.program_region = combine_gpu_va_40(
+                self.regs.read(maxwell3d_reg::PROGRAM_REGION_BASE),
+                self.regs
+                    .read(maxwell3d_reg::PROGRAM_REGION_BASE.wrapping_add(1)),
+                "maxwell3d_program_region",
+            )?;
+            dst.ampere_shader_addresses = [None; NUM_SHADER_STAGES];
+        }
+        let prev_tfb_box = dst.transform_feedback.take();
+        dst.transform_feedback = self.decode_transform_feedback(prev_tfb_box)?;
+
+        let vp_base = maxwell3d_reg::VIEWPORT_BASE;
+        let vp_xy = self.regs.read(vp_base);
+        let vp_wh = self.regs.read(vp_base.wrapping_add(1));
+        dst.viewport = Maxwell3dViewport {
+            x: low_u16(vp_xy),
+            width: high_u16(vp_xy),
+            y: low_u16(vp_wh),
+            height: high_u16(vp_wh),
+            depth_near_bits: self.regs.read(vp_base.wrapping_add(2)),
+            depth_far_bits: self.regs.read(vp_base.wrapping_add(3)),
+            clip_control: Maxwell3dViewportClipControl::from_raw(
+                self.regs.read(maxwell3d_reg::VIEWPORT_CLIP_CONTROL),
+            ),
+        };
+        let vp_xf_base = maxwell3d_reg::VIEWPORT_TRANSFORM_BASE;
+        dst.viewport_scale_bits = [
+            self.regs.read(vp_xf_base),
+            self.regs.read(vp_xf_base.wrapping_add(1)),
+            self.regs.read(vp_xf_base.wrapping_add(2)),
+        ];
+        dst.viewport_translate_bits = [
+            self.regs.read(vp_xf_base.wrapping_add(3)),
+            self.regs.read(vp_xf_base.wrapping_add(4)),
+            self.regs.read(vp_xf_base.wrapping_add(5)),
+        ];
+        dst.viewport_swizzle_raw = self.regs.read(vp_xf_base.wrapping_add(6));
+        dst.viewport_scale_offset_enable =
+            self.regs.read(maxwell3d_reg::VIEWPORT_SCALE_OFFSET_ENABLED) != 0;
+        dst.depth_mode_minus_one_to_one = self.regs.read(maxwell3d_reg::DEPTH_MODE) == 0;
+        dst.scissor = self.decode_scissor0();
+        dst.depth_state = self.decode_depth_state();
+        dst.alpha_test = self.decode_alpha_test_state();
+        let color_mask_common = self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
+        dst.color_mask_common = color_mask_common;
+        let blend_states = self.decode_blend_states(color_mask_common);
+        dst.blend_state = blend_states[0];
+        dst.blend_states = blend_states;
+        dst.blend_color_bits = self.decode_blend_color_bits();
+        dst.shader_offsets = self.decode_shader_offsets();
+        dst.topology = topology;
+        for (i, slot) in dst.attribute_skip_mask.iter_mut().enumerate() {
+            let word = u16::try_from(i).unwrap_or(0);
+            *slot = self.regs.read(
+                maxwell3d_reg::POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK_BASE.wrapping_add(word),
+            );
+        }
+        if !skip_const_buffers {
+            if let Some(prev_gens) = cached_cbuf_stage_gens {
+                for (stage_idx, ((dst_stage, src_stage), (&prev_g, &cur_g))) in dst
+                    .const_buffers
+                    .iter_mut()
+                    .zip(self.const_buffers.iter())
+                    .zip(prev_gens.iter().zip(self.const_buffers_stage_gens.iter()))
+                    .enumerate()
+                {
+                    let _ = stage_idx;
+                    if prev_g != cur_g || cur_g == 0 {
+                        *dst_stage = *src_stage;
+                    }
+                }
+            } else {
+                *dst.const_buffers = self.const_buffers;
+            }
+        }
+        dst.base_vertex = self
+            .regs
+            .read(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX)
+            .cast_signed();
+        dst.base_instance = base_instance;
+        dst.draw_instance_offset = self.draw_instance_offset;
+        dst.instance_count = 1;
+        dst.cull_test_enable = self.regs.read(maxwell3d_reg::GL_CULL_TEST_ENABLED) != 0;
+        dst.front_face = self.regs.read(maxwell3d_reg::GL_FRONT_FACE);
+        dst.cull_face = self.regs.read(maxwell3d_reg::GL_CULL_FACE);
+        let stencil_state = self.decode_stencil_state();
+        dst.stencil_enable = stencil_state.enable;
+        dst.stencil_state = stencil_state;
+        dst.bindless_texture_cb_slot = self
+            .regs
+            .read(maxwell3d_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT);
+        dst.sampler_binding = self.regs.read(maxwell3d_reg::SAMPLER_BINDING);
+        dst.window_origin = self.decode_window_origin();
+        dst.surface_clip = self.decode_surface_clip();
+        dst.framebuffer_srgb = self.regs.read(maxwell3d_reg::FRAMEBUFFER_SRGB) != 0;
+        dst.point_size_bits = self.regs.read(maxwell3d_reg::POINT_SIZE);
+        dst.point_size_program_enable =
+            (self.regs.read(maxwell3d_reg::POINT_SIZE_ATTRIBUTE) & 1) != 0;
+        dst.point_sprite_enable = self.regs.read(maxwell3d_reg::POINT_SPRITE_ENABLE) != 0;
+        dst.point_sprite_origin_top = ((self.regs.read(maxwell3d_reg::POINT_SPRITE) >> 2) & 1) != 0;
+        dst.rasterize_enable = self.regs.read(maxwell3d_reg::RASTERIZE_ENABLE) != 0;
+        dst.polygon_mode_front = self.regs.read(maxwell3d_reg::POLYGON_MODE_FRONT);
+        dst.polygon_mode_back = self.regs.read(maxwell3d_reg::POLYGON_MODE_BACK);
+        dst.polygon_offset = Maxwell3dPolygonOffsetState {
+            point_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_POINT_ENABLE) != 0,
+            line_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_LINE_ENABLE) != 0,
+            fill_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_FILL_ENABLE) != 0,
+            slope_factor_bits: self.regs.read(maxwell3d_reg::SLOPE_SCALE_DEPTH_BIAS),
+            depth_bias_bits: self.regs.read(maxwell3d_reg::DEPTH_BIAS),
+            clamp_bits: self.regs.read(maxwell3d_reg::DEPTH_BIAS_CLAMP),
+        };
+        dst.primitive_restart = Maxwell3dPrimitiveRestartState {
+            enable: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_ENABLE) != 0,
+            index: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_INDEX),
+        };
+        dst.patch_vertices = self.regs.read(maxwell3d_reg::PATCH_VERTICES);
+        dst.mandated_early_z = self.regs.read(maxwell3d_reg::MANDATED_EARLY_Z) != 0;
+        dst.user_clip_enable = self.user_clip_enable();
+        dst.user_clip_op = pack_user_clip_op_mask(self.user_clip_op());
+        dst.anti_alias_samples_mode_raw = self.regs.read(maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE);
+        dst.alpha_to_coverage = (self.regs.read(maxwell3d_reg::ANTI_ALIAS_ALPHA_CONTROL) & 1) != 0;
+        dst.logic_op = Maxwell3dLogicOpState {
+            enable: self.regs.read(maxwell3d_reg::LOGIC_OP_ENABLE) != 0,
+            op: self.regs.read(maxwell3d_reg::LOGIC_OP_FUNC),
+        };
+        dst.is_ampere_shader = self.ampere_mode;
+        dst.mesh = self.decode_mesh_state(&dst.ampere_shader_addresses);
         Ok(())
     }
 
@@ -7056,7 +7768,7 @@ impl Maxwell3dEngine {
             vertex_buffers,
             vertex_streams,
             vertex_attribs,
-            const_buffers: self.const_buffers,
+            const_buffers: Box::new(self.const_buffers),
             tic_pool: header_pool,
             tsc_pool: sampler_pool,
             program_region,

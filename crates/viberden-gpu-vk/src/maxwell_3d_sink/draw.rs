@@ -777,63 +777,67 @@ pub(super) struct StageTexBankMemo {
 }
 
 impl ImageStage {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "resident draw path orchestrates RT/ZETA residency, RT-as-texture, feedback copy, and Verify oracle"
-    )]
     pub(super) fn resident_draw(
         &mut self,
-        cmd: &super::data_stage::PreparedDrawImageCmd,
-        ctx: &ValidatedDrawContext,
-        topology: Maxwell3dTopology,
-        viewport: Maxwell3dViewport,
-        scissor: Maxwell3dScissor,
-        depth_state: DepthState,
-        stencil_state: crate::StencilState,
-        inputs: ResidentDrawInputs,
-        lower_left_frag_coord_height_bits: Option<u32>,
-        fixed_point_size_bits: Option<u32>,
-        invert_point_coord_y: bool,
-        alpha_test: Option<viberden_shader::AlphaTestConfig>,
-        cbufs: Vec<(ShaderStage, u32, CbufData)>,
-        fetched_ssbos: FetchedDrawSsbos,
-        mut geom: super::data_stage::PreparedDrawGeometry,
-        ext_si_formats: bool,
-        xfb_config: Option<Arc<XfbConfig>>,
-        xfb_targets: &[CaptureTarget],
-        cond_seq: u64,
+        draw: &mut super::exact_draw::PreparedResidentDraw,
         recycled: &mut RecycledDrawScratch,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let op_seq = geom.op_seq;
+        let Some(inputs) = draw.inputs.take() else {
+            return Ok(());
+        };
+        let op_seq = draw.geom.op_seq;
         self.sync_device_local_bytes();
         let fallback_target = self.compute_dummy_target;
         let mut pending_buffer_updates = Some((
-            std::mem::take(&mut geom.ssbo_updates),
-            std::mem::take(&mut geom.early_copies),
+            std::mem::take(&mut draw.geom.ssbo_updates),
+            std::mem::take(&mut draw.geom.early_copies),
         ));
+        let geom = super::data_stage::PreparedDrawGeometry {
+            kind: std::mem::replace(
+                &mut draw.geom.kind,
+                super::worker::WorkerDrawKind::Arrays {
+                    first_vertex: 0,
+                    vertex_count: 0,
+                    indirect_slot: None,
+                },
+            ),
+            resident_ib: draw.geom.resident_ib,
+            cached_max_index: draw.geom.cached_max_index,
+            vertex_buffers: std::mem::take(&mut draw.geom.vertex_buffers),
+            resident_vbs: std::mem::take(&mut draw.geom.resident_vbs),
+            tex_handles: std::mem::take(&mut draw.geom.tex_handles),
+            op_seq,
+            work_seqs: draw.geom.work_seqs,
+            zero_draw: draw.geom.zero_draw,
+            ssbo_updates: Vec::new(),
+            early_copies: Vec::new(),
+            cbuf_ids: std::mem::take(&mut draw.geom.cbuf_ids),
+            indirect_ubo_patches: std::mem::take(&mut draw.geom.indirect_ubo_patches),
+            resident_ubos: std::mem::take(&mut draw.geom.resident_ubos),
+        };
         let res = {
             let _op_guard = super::dirty_ssbo::ImageOpSeqGuard::enter(op_seq);
             self.resident_draw_inner(
-                cmd,
-                ctx,
-                topology,
-                viewport,
-                scissor,
-                depth_state,
-                stencil_state,
+                &draw.cmd,
+                &draw.ctx,
+                draw.topology,
+                draw.viewport,
+                draw.scissor,
+                draw.depth_state,
+                draw.stencil_state,
                 inputs,
-                lower_left_frag_coord_height_bits,
-                fixed_point_size_bits,
-                invert_point_coord_y,
-                alpha_test,
-                cbufs,
-                fetched_ssbos,
+                draw.lower_left_frag_coord_height_bits,
+                draw.fixed_point_size_bits,
+                draw.invert_point_coord_y,
+                draw.alpha_test,
+                std::mem::take(&mut draw.cbufs),
+                std::mem::take(&mut draw.fetched_ssbos),
                 geom,
-                ext_si_formats,
-                xfb_config,
-                xfb_targets,
-                cond_seq,
+                draw.ext_si_formats,
+                draw.xfb_config.take(),
+                &draw.xfb_targets,
+                draw.cond_seq,
                 &mut pending_buffer_updates,
                 recycled,
                 bus,
@@ -901,6 +905,7 @@ impl ImageStage {
             mut work_seqs,
             zero_draw,
             mut cbuf_ids,
+            indirect_ubo_patches,
             mut resident_ubos,
             ..
         } = geom;
@@ -1771,7 +1776,6 @@ impl ImageStage {
                         }
                         false
                     };
-                    let writes_seen = WritesSeen::now(bus);
                     let all_armed = !m.desc_pages_volatile
                         && (m.armed_invalidation_epoch.is_some() || cur_armed_tex.is_none());
                     let same_submit = m.submit_seq == self.submit_seq;
@@ -1827,6 +1831,7 @@ impl ImageStage {
                             m.inline_page_seq = cur_inline_seq_tex;
                             true
                         } else {
+                            let writes_seen = WritesSeen::now(bus);
                             self.perf
                                 .tex_memo_slow_coherent
                                 .fetch_add(1, Ordering::Relaxed);
@@ -1916,10 +1921,16 @@ impl ImageStage {
                         true
                     } else if !m.watched_page_stamps.is_empty()
                         && all_armed
-                        && bus.validate_gpu_page_epochs(&m.watched_page_stamps)
+                        && {
+                            let writes_seen = WritesSeen::now(bus);
+                            let ok = bus.validate_gpu_page_epochs(&m.watched_page_stamps);
+                            if ok {
+                                m.watched_armed_region_epochs.follow(writes_seen, bus);
+                                m.watched_region_epochs.follow(writes_seen, bus);
+                            }
+                            ok
+                        }
                     {
-                        m.watched_armed_region_epochs.follow(writes_seen, bus);
-                        m.watched_region_epochs.follow(writes_seen, bus);
                         m.global_write_epoch = cg;
                         m.non_inline_write_epoch = cur_non_inline_tex;
                         m.inline_page_seq = cur_inline_seq_tex;
@@ -1933,6 +1944,7 @@ impl ImageStage {
                         true
                     } else if m.desc_words_valid && validate_tex_ok(m, &mut self.texture_cache, bus)
                     {
+                        let writes_seen = WritesSeen::now(bus);
                         if can_trust_epochs
                             && ((!m.desc_region_epochs.is_empty()
                                 && m.desc_region_epochs.is_valid(bus))
@@ -4377,6 +4389,9 @@ impl ImageStage {
             WorkerDrawKind::Arrays {
                 indirect_slot: Some(_),
                 ..
+            } | WorkerDrawKind::Indexed {
+                indirect_slot: Some(_),
+                ..
             }
         );
         if is_indirect_draw {
@@ -4531,6 +4546,7 @@ impl ImageStage {
             recycled.cbufs = Some(cbufs);
             std::mem::swap(&mut req.cbuf_ids, &mut cbuf_ids);
             recycled.cbuf_ids = Some(cbuf_ids);
+            req.indirect_ubo_patches = indirect_ubo_patches;
             std::mem::swap(&mut req.resident_ubos, &mut resident_ubos);
             recycled.resident_ubos = Some(resident_ubos);
             std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
@@ -4671,6 +4687,7 @@ impl ImageStage {
                 cached_max_index,
                 cbufs,
                 cbuf_ids,
+                indirect_ubo_patches,
                 resident_ubos,
                 ssbos: worker_ssbos,
                 ssbo_updates: Vec::new(),

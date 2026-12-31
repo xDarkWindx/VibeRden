@@ -1190,6 +1190,15 @@ impl Maxwell3dVkSession {
         // Allocate the target surface VkImage.
         let mut protected = Vec::with_capacity(req.rest.len().saturating_add(1));
         let target_key = &req.plan.target.key;
+        if let Some(existing_id) = self
+            .resident_surfaces
+            .get(target_key)
+            .filter(|e| !e.content.is_drawn())
+            .map(|e| e.image_id)
+            && let Some(stale) = self.resident_surfaces.take_out_by_image_id(existing_id)
+        {
+            self.retire_resident_surfaces(vec![stale])?;
+        }
         let target_handle = match req.format {
             TargetFormat::Color(format) => self.ensure_resident_color_entry_with_id(
                 None,

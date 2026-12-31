@@ -22,10 +22,14 @@ use super::reg_file::ShadowRamControl;
 
 /// Number of device-local indirect list slots managed by [`ListSlotTable`].
 pub const SLOT_COUNT: u32 = 4096;
-/// Maximum 32-bit parameter words held in one slot (compute grid `x, y, z`).
-pub const SLOT_WORDS: u32 = 3;
+/// Maximum 32-bit parameter words held in one slot (5 words for `VkDrawIndexedIndirectCommand`).
+pub const SLOT_WORDS: u32 = 5;
+/// Exact 32-bit parameter words of a carried compute grid dispatch (`x, y, z`).
+pub const COMPUTE_SLOT_WORDS: u32 = 3;
 /// Exact 32-bit parameter words of a carried 3D array-draw entry (`count` and `first`).
 pub const DRAW_CALL_WORDS: u32 = 2;
+/// Exact 32-bit parameter words of a carried 3D indexed-draw entry (`VkDrawIndexedIndirectCommand`).
+pub const INDEXED_DRAW_CALL_WORDS: u32 = 5;
 
 /// Magic upper 16 bits tagging carried placeholder words.
 ///
@@ -65,21 +69,21 @@ const MAX_TAGGED_STEPS: u32 = 1_000_000;
 #[inline]
 #[must_use]
 pub const fn placeholder(slot: u32, word: u32) -> u32 {
-    PLACEHOLDER_MAGIC | (slot << 2) | (word & 3)
+    PLACEHOLDER_MAGIC | (slot << 3) | (word & 7)
 }
 
 /// Extracts the slot index (`0..SLOT_COUNT`) from a placeholder word.
 #[inline]
 #[must_use]
 pub const fn placeholder_slot(value: u32) -> u32 {
-    (value & 0xFFFF) >> 2
+    (value & 0xFFFF) >> 3
 }
 
 /// Extracts the word index (`0..SLOT_WORDS`) from a placeholder word.
 #[inline]
 #[must_use]
 pub const fn placeholder_word(value: u32) -> u32 {
-    value & 3
+    value & 7
 }
 
 /// Returns `true` if `value` is a valid SL-5 placeholder word.
@@ -87,7 +91,7 @@ pub const fn placeholder_word(value: u32) -> u32 {
 #[must_use]
 pub const fn is_placeholder(value: u32) -> bool {
     (value & 0xFFFF_0000) == PLACEHOLDER_MAGIC
-        && (value & 3) < SLOT_WORDS
+        && (value & 7) < SLOT_WORDS
         && placeholder_slot(value) < SLOT_COUNT
 }
 
@@ -141,6 +145,8 @@ pub enum ListEntryKind {
     ComputeCall,
     /// Ampere 3D macro call taking `2` parameter words.
     DrawCall,
+    /// Ampere 3D `INC_ONCE` macro continuation taking `5` `VkDrawIndexedIndirectCommand` words.
+    IndexedDrawCall,
 }
 
 /// Result of probing a GPFIFO entry's backing memory non-blockingly on `GPUFront`.
@@ -165,15 +171,25 @@ pub const fn classify_entry(
     word_count: usize,
 ) -> Option<ListEntryKind> {
     if word_count == 0
-        || incremented_once
         || method < MACRO_REGISTERS_START
-        || (method & 1) != 0
         || (remaining_words as usize) != word_count
     {
         return None;
     }
+    if incremented_once {
+        if matches!(class, MaxwellEngineClass::Ampere3d)
+            && (method & 1) == 1
+            && word_count == INDEXED_DRAW_CALL_WORDS as usize
+        {
+            return Some(ListEntryKind::IndexedDrawCall);
+        }
+        return None;
+    }
+    if (method & 1) != 0 {
+        return None;
+    }
     match class {
-        MaxwellEngineClass::AmpereCompute if word_count <= SLOT_WORDS as usize => {
+        MaxwellEngineClass::AmpereCompute if word_count <= COMPUTE_SLOT_WORDS as usize => {
             Some(ListEntryKind::ComputeCall)
         }
         MaxwellEngineClass::Ampere3d if word_count == DRAW_CALL_WORDS as usize => {
@@ -214,6 +230,9 @@ pub struct ListSlotTable {
     refs: Box<[AtomicU32]>,
     /// Encoded `Option<ListDrawWords>` written on `GPUBack` when snapshotting a 3D draw slot.
     draw_words: Box<[AtomicU8]>,
+    /// Optional `CONST_BUFFER_ADDRESS + 0x0640` GPU VA to patch with `[baseVertex, baseInstance]`
+    /// from `[slot_base + 12..+20)` for carried `InstancedIndexedDrawCb` calls (`0` = none).
+    indexed_cb_patch_va: Box<[AtomicU64]>,
     /// Whether a slot was ever taken. Until then a word that looks like a placeholder is one of the
     /// guest's own.
     is_used: AtomicBool,
@@ -249,13 +268,16 @@ impl ListSlotTable {
     pub fn new() -> Self {
         let mut refs = Vec::with_capacity(SLOT_COUNT as usize);
         let mut draw_words = Vec::with_capacity(SLOT_COUNT as usize);
+        let mut indexed_cb_patch_va = Vec::with_capacity(SLOT_COUNT as usize);
         for _ in 0..SLOT_COUNT {
             refs.push(AtomicU32::new(0));
             draw_words.push(AtomicU8::new(0));
+            indexed_cb_patch_va.push(AtomicU64::new(0));
         }
         Self {
             refs: refs.into_boxed_slice(),
             draw_words: draw_words.into_boxed_slice(),
+            indexed_cb_patch_va: indexed_cb_patch_va.into_boxed_slice(),
             is_used: AtomicBool::new(false),
             cursor: AtomicU32::new(0),
             qmd_hold_count: AtomicU32::new(0),
@@ -292,6 +314,52 @@ impl ListSlotTable {
         Some(placeholder_slot(word))
     }
 
+    /// The slot that all 5 parameters of an indirect indexed draw stand for (`[indexCount,
+    /// instanceCount, firstIndex, vertexOffset, firstInstance]`), or `Some(slot)` if any of them
+    /// carries a placeholder (caller validates exact match before issuing `cmd_draw_indexed_indirect`).
+    #[must_use]
+    pub fn indexed_draw_slot(
+        &self,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        base_instance: u32,
+    ) -> Option<u32> {
+        if !self.is_used.load(Ordering::Relaxed) {
+            return None;
+        }
+        let words = [
+            index_count,
+            instance_count,
+            first_index,
+            base_vertex.cast_unsigned(),
+            base_instance,
+        ];
+        let word = words.into_iter().find(|&word| is_placeholder(word))?;
+        Some(placeholder_slot(word))
+    }
+
+    /// Records the optional `CONST_BUFFER_ADDRESS + 0x0640` GPU VA (`0` = none) patched by a
+    /// carried `InstancedIndexedDrawCb` slot.
+    #[inline]
+    pub fn set_indexed_cb_patch_va(&self, slot: u32, va: u64) {
+        if let Some(cell) = self.indexed_cb_patch_va.get(slot as usize) {
+            cell.store(va, Ordering::Release);
+        }
+    }
+
+    /// Returns the optional `CONST_BUFFER_ADDRESS + 0x0640` GPU VA for a carried indexed slot.
+    #[inline]
+    #[must_use]
+    pub fn indexed_cb_patch_va(&self, slot: u32) -> Option<u64> {
+        let va = self
+            .indexed_cb_patch_va
+            .get(slot as usize)?
+            .load(Ordering::Acquire);
+        (va != 0).then_some(va)
+    }
+
     /// Acquires a free slot with initial `(front_refs = 1, back_refs = 1)`.
     pub fn acquire(&self) -> Option<u32> {
         // Whoever meets a placeholder got it through a queue after this.
@@ -324,6 +392,9 @@ impl ListSlotTable {
 
     /// Aborts a freshly acquired slot before any `BackOp` referencing it was emitted.
     pub fn abort_acquire(&self, slot: u32) {
+        if let Some(cb) = self.indexed_cb_patch_va.get(slot as usize) {
+            cb.store(0, Ordering::Release);
+        }
         if let Some(cell) = self.refs.get(slot as usize) {
             cell.store(0, Ordering::Release);
         }
@@ -362,10 +433,13 @@ impl ListSlotTable {
     pub fn back_drop(&self, slot: u32) {
         if let Some(cell) = self.refs.get(slot as usize) {
             let prev = cell.fetch_sub(1, Ordering::AcqRel);
-            if (prev & 0xFFFF) == 1
-                && let Some(dw) = self.draw_words.get(slot as usize)
-            {
-                dw.store(0, Ordering::Release);
+            if (prev & 0xFFFF) == 1 {
+                if let Some(dw) = self.draw_words.get(slot as usize) {
+                    dw.store(0, Ordering::Release);
+                }
+                if let Some(cb) = self.indexed_cb_patch_va.get(slot as usize) {
+                    cb.store(0, Ordering::Release);
+                }
             }
         }
     }
@@ -1539,6 +1613,8 @@ pub struct DrawListFront {
     registers: Vec<Holder>,
     shadow: Vec<Holder>,
     pending: Option<u32>,
+    /// Pending 5-word indirect indexed draw: `(slot, macro_method, with_cb)`.
+    pending_indexed: Option<(u32, u16, bool)>,
     run: TaggedRun,
     committing: Vec<u32>,
 }
@@ -1547,13 +1623,85 @@ impl DrawListFront {
     #[inline]
     #[must_use]
     pub fn busy(&self) -> bool {
-        self.pending.is_some() || !self.registers.is_empty() || !self.shadow.is_empty()
+        self.pending.is_some()
+            || self.pending_indexed.is_some()
+            || !self.registers.is_empty()
+            || !self.shadow.is_empty()
     }
 
     #[inline]
     #[must_use]
     pub fn pending(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.pending_indexed.is_some()
+    }
+
+    /// Registers a prepared 5-word indirect indexed draw (`InstancedIndexedDraw` / `Cb`) for
+    /// `slot`, transferring the initial `front_refs = 1` hold into `pending_indexed`.
+    pub fn prepare_indexed_call(
+        &mut self,
+        slot: u32,
+        macro_method: u16,
+        with_cb: bool,
+        table: &ListSlotTable,
+        releases: &mut Vec<u16>,
+    ) {
+        if let Some(old_slot) = self.pending.take()
+            && table.front_drop(old_slot)
+        {
+            releases.push(u16::try_from(old_slot).unwrap_or(0));
+        }
+        if let Some((old_slot, ..)) = self.pending_indexed.take()
+            && table.front_drop(old_slot)
+        {
+            releases.push(u16::try_from(old_slot).unwrap_or(0));
+        }
+        self.pending_indexed = Some((slot, macro_method, with_cb));
+    }
+
+    /// Matches and takes a pending 5-word indirect indexed draw if `macro_method` and `params`
+    /// match `[p0, ph0..ph4]`. Leaves `pending_indexed` set on mismatch so concretization handles it.
+    pub fn take_pending_indexed(&mut self, macro_method: u16, params: &[u32]) -> Option<(u32, bool)> {
+        let (slot, expected_method, with_cb) = self.pending_indexed?;
+        if macro_method == expected_method
+            && params.len() == 6
+            && params.get(1..6)
+                == Some(&[
+                    placeholder(slot, 0),
+                    placeholder(slot, 1),
+                    placeholder(slot, 2),
+                    placeholder(slot, 3),
+                    placeholder(slot, 4),
+                ])
+        {
+            self.pending_indexed = None;
+            Some((slot, with_cb))
+        } else {
+            None
+        }
+    }
+
+    /// Records the post-draw tagged register holders (`0x05F7 = firstIndex`, `0x05F8 = indexCount`)
+    /// for a carried indirect indexed draw and drops the initial `pending_indexed` hold on `slot`.
+    pub fn finish_indexed_draw(
+        &mut self,
+        slot: u32,
+        shadow_ctrl: ShadowRamControl,
+        table: &ListSlotTable,
+        releases: &mut Vec<u16>,
+    ) {
+        let tracks_shadow = matches!(
+            shadow_ctrl,
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
+        );
+        for (addr, value) in [(0x05F7_u16, placeholder(slot, 2)), (0x05F8_u16, placeholder(slot, 0))] {
+            Self::update_holder(&mut self.registers, addr, value, true, table, releases);
+            if tracks_shadow {
+                Self::update_holder(&mut self.shadow, addr, value, true, table, releases);
+            }
+        }
+        if table.front_drop(slot) {
+            releases.push(u16::try_from(slot).unwrap_or(0));
+        }
     }
 
     #[inline]
@@ -1782,6 +1930,11 @@ impl DrawListFront {
         {
             slots.push(s);
         }
+        if let Some((s, ..)) = self.pending_indexed
+            && !slots.contains(&s)
+        {
+            slots.push(s);
+        }
         slots
     }
 
@@ -1828,6 +1981,19 @@ impl DrawListFront {
                 if is_placeholder(*p)
                     && placeholder_slot(*p) == slot
                     && placeholder_word(*p) < DRAW_CALL_WORDS
+                {
+                    *p = lookup(*p);
+                }
+            }
+            if table.front_drop(slot) {
+                releases.push(u16::try_from(slot).unwrap_or(0));
+            }
+        }
+        if let Some((slot, ..)) = self.pending_indexed.take() {
+            for p in params.iter_mut() {
+                if is_placeholder(*p)
+                    && placeholder_slot(*p) == slot
+                    && placeholder_word(*p) < INDEXED_DRAW_CALL_WORDS
                 {
                     *p = lookup(*p);
                 }

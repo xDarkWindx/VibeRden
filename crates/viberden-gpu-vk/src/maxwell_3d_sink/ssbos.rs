@@ -12,7 +12,9 @@ use viberden_types::{ByteLen, GpuVAddr};
 
 use super::known_pointers::{KnownPointers, read_pointer};
 use super::pointer_tables::{TableMemories, TableMemory};
-use super::ranges::{gpu_ranges_alias, sorted_end_ranges_overlap};
+use super::ranges::{
+    gpu_ranges_alias, mapped_parts, resolve_backing_ranges_sparse_ok, sorted_end_ranges_overlap,
+};
 use super::ssbo_cache::{BindingReach, SsboContentCache, SsboEpochSnapshot};
 use super::worker::{OptionalDrawStages, OwnedSharedSsboGroup};
 use super::written_ssbos::{WrittenRange, add_written_range};
@@ -37,6 +39,8 @@ pub(super) enum WindowEnd {
     DrawnSurface,
     /// It is as long as a window can be, and more memory follows.
     Cap,
+    /// Sparse [`PointerTable`] window spanning multiple non-contiguous mapped VA allocations.
+    Sparse,
 }
 
 impl WindowEnd {
@@ -48,6 +52,10 @@ impl WindowEnd {
         matches!(self, Self::Cap)
     }
 
+    pub(super) const fn is_sparse(self) -> bool {
+        matches!(self, Self::Sparse)
+    }
+
     /// Whether a window that ended at `end` for this reason would do so if it were made now.
     pub(super) fn still_ends(
         self,
@@ -56,7 +64,7 @@ impl WindowEnd {
         bus: &dyn GpuMemoryBus,
     ) -> bool {
         match self {
-            Self::Cap => true,
+            Self::Cap | Self::Sparse => true,
             Self::DrawnSurface => !ssbo_tail_extended(end, dirty_surfaces, bus),
             // Also memory under a drawn surface makes it another end: a buffer may need it.
             Self::Unmapped => !ssbo_tail_extended(end, None, bus),
@@ -190,7 +198,27 @@ pub(super) fn probe_contiguous_mapped_len(
     dirty_surfaces: Option<&DirtySurfaceIndex>,
     bus: &dyn GpuMemoryBus,
 ) -> Result<Option<(u64, WindowEnd)>, GpuExecError> {
-    if min_bytes > MAX_SSBO_BIND_RANGE {
+    probe_contiguous_mapped_len_capped(
+        aligned_base,
+        min_bytes,
+        wanted,
+        MAX_SSBO_BIND_RANGE,
+        dirty_surfaces,
+        bus,
+    )
+}
+
+/// Discovers the contiguous mapped span `[aligned_base, aligned_base + lo)` capped at `max_cap`
+/// using only GMMU physical-range lookups (zero RAM reads, zero dirty-surface landings).
+pub(super) fn probe_contiguous_mapped_len_capped(
+    aligned_base: u64,
+    min_bytes: u64,
+    wanted: u64,
+    max_cap: u64,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
+    bus: &dyn GpuMemoryBus,
+) -> Result<Option<(u64, WindowEnd)>, GpuExecError> {
+    if min_bytes > max_cap {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_ssbo_exceeds_16mib_cap",
         });
@@ -215,8 +243,8 @@ pub(super) fn probe_contiguous_mapped_len(
     let mut lo = min_aligned;
     let mut step = 4096u64.max(min_aligned);
     let mut hi_unmapped: Option<u64> = None;
-    while lo < MAX_SSBO_BIND_RANGE {
-        let candidate = lo.saturating_add(step).min(MAX_SSBO_BIND_RANGE) & !3;
+    while lo < max_cap {
+        let candidate = lo.saturating_add(step).min(max_cap) & !3;
         if candidate <= lo {
             break;
         }
@@ -263,15 +291,13 @@ pub(super) fn probe_contiguous_mapped_len(
         }
     }
 
-    let cap_hit = lo == MAX_SSBO_BIND_RANGE
-        && aligned_base
-            .checked_add(MAX_SSBO_BIND_RANGE)
-            .is_some_and(|beyond| {
-                tmp.clear();
-                bus.resolve_gpu_physical_ranges(GpuVAddr::new(beyond), ByteLen::new(4), &mut tmp)
-                    .is_ok()
-                    && !tmp.is_empty()
-            });
+    let cap_hit = lo == max_cap
+        && aligned_base.checked_add(max_cap).is_some_and(|beyond| {
+            tmp.clear();
+            bus.resolve_gpu_physical_ranges(GpuVAddr::new(beyond), ByteLen::new(4), &mut tmp)
+                .is_ok()
+                && !tmp.is_empty()
+        });
 
     let mut end = WindowEnd::at_cap(cap_hit);
     // Stop the speculative greedy tail `[kept..lo)` before any dirty resident surface so probing a
@@ -336,6 +362,60 @@ pub(super) fn probe_contiguous_mapped_ssbo(
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(Vec<u8>, bool), GpuExecError> {
     probe_contiguous_mapped_ssbo_with_dirty(aligned_base, min_bytes, None, None, bus)
+}
+
+/// Reads every mapped sub-range of `[base, base + dst.len())` into `dst`, leaving unmapped holes
+/// zero-filled. Used when a [`PointerTable`] spans multiple non-contiguous guest VA allocations.
+pub(super) fn read_sparse_gpu_bytes(
+    base: u64,
+    dst: &mut [u8],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    let len = u64::try_from(dst.len()).map_err(|_| SIZE_OVERFLOW)?;
+    let Some(parts) = mapped_parts(GpuVAddr::new(base), len, bus) else {
+        return Err(GpuExecError::UnmappedGpuVa {
+            gpu_va: GpuVAddr::new(base),
+            len: ByteLen::new(len.max(4)),
+        });
+    };
+    if parts.is_empty() {
+        return Err(GpuExecError::UnmappedGpuVa {
+            gpu_va: GpuVAddr::new(base),
+            len: ByteLen::new(len.max(4)),
+        });
+    }
+    for part in parts {
+        let off = usize::try_from(part.va.saturating_sub(base)).map_err(|_| SIZE_OVERFLOW)?;
+        let plen = usize::try_from(part.len).map_err(|_| SIZE_OVERFLOW)?;
+        let end = off.checked_add(plen).ok_or(SIZE_OVERFLOW)?;
+        let slice = dst.get_mut(off..end).ok_or(SIZE_OVERFLOW)?;
+        bus.read_gpu(GpuVAddr::new(part.va), slice)?;
+    }
+    Ok(())
+}
+
+/// Probes a sparse [`PointerTable`] (`TablePart::Memory`) buffer whose pointers span non-contiguous
+/// mapped allocations within `MAX_SSBO_BIND_RANGE`.
+pub(super) fn probe_sparse_pointer_table_ssbo(
+    aligned_base: u64,
+    min_aligned: u64,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<SsboBytes, GpuExecError> {
+    if min_aligned > MAX_SSBO_BIND_RANGE {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_ssbo_exceeds_16mib_cap",
+        });
+    }
+    if aligned_base == 0 || min_aligned == 0 {
+        return Err(GpuExecError::UnmappedGpuVa {
+            gpu_va: GpuVAddr::new(aligned_base),
+            len: ByteLen::new(min_aligned.max(4)),
+        });
+    }
+    let len = usize::try_from(min_aligned).map_err(|_| SIZE_OVERFLOW)?;
+    let mut bytes = vec![0u8; len];
+    read_sparse_gpu_bytes(aligned_base, &mut bytes, bus)?;
+    Ok(SsboBytes::from(bytes))
 }
 
 /// Reads a buffer from `aligned_base` to where memory stops being mapped, or to `declared` bytes
@@ -1014,10 +1094,14 @@ fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
             .max(4);
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
+        let is_sparse_table = matches!(
+            PointerTable::unpack(ssbo.cbuf_byte_offset),
+            Some((_, TablePart::Memory))
+        );
         let probed = match content_cache.as_deref_mut() {
             Some(cache) if !ssbo.writable || acc.keep_writes_on_gpu => {
                 let misses_before = cache.misses;
-                let res = cache.get_or_probe_for_access_with_epochs(
+                let res = cache.get_or_probe_for_access_with_epochs_maybe_sparse(
                     aligned_base,
                     buffer.reach(sub_offset, min_bytes),
                     align_u64,
@@ -1025,6 +1109,7 @@ fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
                     *ssbo_epochs,
                     dirty_surfaces,
                     perf,
+                    is_sparse_table,
                     bus,
                 );
                 if cache.misses != misses_before {
@@ -1047,6 +1132,13 @@ fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
                 )
                 .map(|(bytes, cap_hit)| (SsboBytes::from(bytes), cap_hit))
             }
+        };
+        let probed = match probed {
+            Err(GpuExecError::UnmappedGpuVa { .. }) if is_sparse_table => {
+                probe_sparse_pointer_table_ssbo(aligned_base, min_aligned, bus)
+                    .map(|bytes| (bytes, false))
+            }
+            other => other,
         };
         let Some((mut bytes, cap_hit)) = mapped_or_null(probed, ssbo, aligned_base, bus, perf)?
         else {
@@ -1145,7 +1237,7 @@ pub(super) fn find_overlapping_writable_alias_pair_with_scratch(
             return Ok(span);
         }
         raw_scratch.clear();
-        bus.resolve_backing_ranges(range.gpu_va(), range.len().get(), raw_scratch)?;
+        resolve_backing_ranges_sparse_ok(range.gpu_va(), range.len().get(), bus, raw_scratch)?;
         let start_pos = resolved_ends.len();
         for &(start, len) in raw_scratch.iter() {
             if len == 0 {
@@ -1592,7 +1684,13 @@ fn coalesce_overlapping_va_ssbos_into(
                 }
             };
             let mut group_bytes = vec![0u8; span_usize];
-            bus.read_gpu(GpuVAddr::new(start), &mut group_bytes)?;
+            match bus.read_gpu(GpuVAddr::new(start), &mut group_bytes) {
+                Ok(()) => {}
+                Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                    read_sparse_gpu_bytes(start, &mut group_bytes, bus)?;
+                }
+                Err(err) => return Err(err),
+            }
             let mut group_members = Vec::with_capacity(members_idx.len());
             let mut readback_binding = None;
             let mut min_logical_va: Option<u64> = None;

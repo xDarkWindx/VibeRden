@@ -342,17 +342,24 @@ impl DataStage {
         let mut segments = std::mem::take(&mut self.scratch_written_segments);
         segments.clear();
         for &(start, end) in &missing {
-            let Ok(phys) = self.phys_range_cache.resolve_slice(
+            if let Ok(phys) = self.phys_range_cache.resolve_slice(
                 GpuVAddr::new(entry_base.saturating_add(start)),
                 ByteLen::new(end.saturating_sub(start)),
                 bus,
-            ) else {
-                continue;
-            };
-            let mut at = start;
-            for &(pa, len) in phys {
-                segments.push((at, pa, len));
-                at = at.saturating_add(len);
+            ) {
+                let mut at = start;
+                for &(pa, len) in phys {
+                    segments.push((at, pa, len));
+                    at = at.saturating_add(len);
+                }
+            } else {
+                self.ssbo_content_cache.sparse_segments_for(
+                    entry_base,
+                    content_id,
+                    start,
+                    end,
+                    &mut segments,
+                );
             }
         }
         if segments.is_empty() {

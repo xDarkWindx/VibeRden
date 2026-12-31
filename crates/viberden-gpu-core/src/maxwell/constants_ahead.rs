@@ -46,7 +46,14 @@ impl ConstBytes {
     /// The most bytes that need no allocation.
     pub const INLINE: usize = 64;
 
+    /// Empty zero-length inline value (zero allocation, used to replace owned buffers in place).
+    pub const EMPTY: Self = Self::Inline {
+        len: 0,
+        data: [0; Self::INLINE],
+    };
+
     /// A copy of `slice`.
+    #[inline]
     #[must_use]
     pub fn from_slice(slice: &[u8]) -> Self {
         if slice.len() <= Self::INLINE
@@ -61,18 +68,39 @@ impl ConstBytes {
         Self::Shared(Arc::from(slice))
     }
 
-    /// The bytes.
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
+    #[inline(always)]
+    fn as_slice_leaf(&self) -> &[u8] {
         match self {
             Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
             Self::Shared(arc) => arc.as_ref(),
-            Self::Found(arc) => arc.bytes.as_slice(),
+            Self::Found(arc) => Self::as_slice_nested(&arc.bytes),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn as_slice_nested(inner: &Self) -> &[u8] {
+        match inner {
+            Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
+            Self::Shared(arc) => arc.as_ref(),
+            Self::Found(arc) => Self::as_slice_nested(&arc.bytes),
+        }
+    }
+
+    /// The bytes.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Found(arc) => arc.bytes.as_slice_leaf(),
+            Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
+            Self::Shared(arc) => arc.as_ref(),
         }
     }
 }
 
 impl AsRef<[u8]> for ConstBytes {
+    #[inline]
     fn as_ref(&self) -> &[u8] {
         self.as_slice()
     }
@@ -81,6 +109,7 @@ impl AsRef<[u8]> for ConstBytes {
 impl std::ops::Deref for ConstBytes {
     type Target = [u8];
 
+    #[inline]
     fn deref(&self) -> &[u8] {
         self.as_slice()
     }
@@ -108,6 +137,7 @@ impl ConstantWindow {
     /// Bytes to read from a buffer that the guest bound with `size`, and bytes that the shader is
     /// given, which are zero past those. `is_zero_past_range` tells that the host gives zeros past
     /// the range of a descriptor by itself.
+    #[inline]
     #[must_use]
     pub fn lens(self, size: u32, is_zero_past_range: bool) -> (u32, u32) {
         if self.whole {
@@ -563,6 +593,9 @@ impl std::hash::Hash for WindowKey {
 struct ShadowPage {
     max_seq: u64,
     unknown_gen: u64,
+    /// Bitmask of 64-byte cache lines initialized since the last page reset (`live_lines == 0`
+    /// resets the whole page in one store instead of zeroing 3 KiB of per-line arrays).
+    live_lines: u64,
     /// Highest `seq` written to each 64-byte cache line in this 4 KiB page.
     line_max_seq: [u64; 64],
     /// Lowest `seq` written to each 64-byte cache line in the current `line_latest_writes` epoch.
@@ -604,6 +637,7 @@ impl ShadowPage {
         Box::new(Self {
             max_seq: 0,
             unknown_gen: 0,
+            live_lines: 0,
             line_max_seq: [0; 64],
             line_latest_min_seq: [0; 64],
             line_prev_epoch_seq: [0; 64],
@@ -644,7 +678,10 @@ impl ShadowPage {
         let last_w = (end - 1) >> 6;
         let first_bit = off & 63;
         let last_bit = (end - 1) & 63;
-        for w_idx in first_w..=last_w {
+        let mut active = self.live_lines & Self::word_mask(first_w, last_w);
+        while active != 0 {
+            let w_idx = active.trailing_zeros() as usize;
+            active &= active.wrapping_sub(1);
             if self.line_max_seq.get(w_idx).copied().unwrap_or(0) <= done
                 || self.line_prev_epoch_seq.get(w_idx).copied().unwrap_or(0) > done
                 || self
@@ -789,6 +826,121 @@ impl PendingWrites {
         }
     }
 
+    fn update_shadow_single_page(
+        &mut self,
+        seq: u64,
+        page: u64,
+        off: usize,
+        part: &[u8],
+        writes: Option<u64>,
+        done: u64,
+    ) {
+        Self::bloom_mark(&mut self.page_bloom, page);
+        let cur_unknown_gen = self.unknown_gen;
+        let sp = match self.shadow_pages.entry(page) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let recycled = self
+                    .free_shadow_pages
+                    .pop()
+                    .unwrap_or_else(ShadowPage::new_zeroed);
+                entry.insert(recycled)
+            }
+        };
+        if sp.max_seq <= done || sp.unknown_gen != cur_unknown_gen {
+            sp.live_lines = 0;
+            sp.unknown_gen = cur_unknown_gen;
+        }
+        let w_tag = writes.filter(|&w| w != u64::MAX).unwrap_or(u64::MAX);
+        let end = off + part.len();
+        let l0 = off >> 6;
+        let l1 = (end - 1) >> 6;
+        for l in l0..=l1 {
+            let w_mask = ShadowPage::line_range_mask(l, off, end);
+            let line_bit = 1_u64 << l;
+            let was_live = (sp.live_lines & line_bit) != 0;
+            let prev_seq = if was_live {
+                sp.line_max_seq.get(l).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            if !was_live || prev_seq <= done {
+                sp.live_lines |= line_bit;
+                if let Some(vb) = sp.valid_bits.get_mut(l) {
+                    *vb = w_mask;
+                }
+                if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
+                    *lvb = w_mask;
+                }
+                if let Some(ms) = sp.line_latest_min_seq.get_mut(l) {
+                    *ms = seq;
+                }
+                if let Some(pe) = sp.line_prev_epoch_seq.get_mut(l) {
+                    *pe = 0;
+                }
+                if let Some(lw) = sp.line_latest_writes.get_mut(l) {
+                    *lw = w_tag;
+                }
+            } else if sp.line_latest_writes.get(l).copied().unwrap_or(u64::MAX) != w_tag {
+                if let Some(pe) = sp.line_prev_epoch_seq.get_mut(l) {
+                    *pe = prev_seq;
+                }
+                if let Some(lw) = sp.line_latest_writes.get_mut(l) {
+                    *lw = w_tag;
+                }
+                if let Some(ms) = sp.line_latest_min_seq.get_mut(l) {
+                    *ms = seq;
+                }
+                if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
+                    *lvb = w_mask;
+                }
+                if let Some(vb) = sp.valid_bits.get_mut(l) {
+                    *vb |= w_mask;
+                }
+            } else if sp.line_prev_epoch_seq.get(l).copied().unwrap_or(0) <= done {
+                // Auto-heal: every write from earlier epochs has drained to guest RAM.
+                if let Some(pe) = sp.line_prev_epoch_seq.get_mut(l) {
+                    *pe = 0;
+                }
+                let prev_lvb = sp.line_latest_valid_bits.get(l).copied().unwrap_or(0);
+                let healed = if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
+                    *lvb = prev_lvb | w_mask;
+                    *lvb
+                } else {
+                    w_mask
+                };
+                if (prev_lvb & !w_mask) == 0
+                    && let Some(ms) = sp.line_latest_min_seq.get_mut(l)
+                {
+                    *ms = seq;
+                }
+                if let Some(vb) = sp.valid_bits.get_mut(l) {
+                    *vb = healed;
+                }
+            } else {
+                let prev_lvb = sp.line_latest_valid_bits.get(l).copied().unwrap_or(0);
+                if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
+                    *lvb = prev_lvb | w_mask;
+                }
+                if (prev_lvb & !w_mask) == 0
+                    && let Some(ms) = sp.line_latest_min_seq.get_mut(l)
+                {
+                    *ms = seq;
+                }
+                if let Some(vb) = sp.valid_bits.get_mut(l) {
+                    *vb |= w_mask;
+                }
+            }
+            if let Some(slot) = sp.line_max_seq.get_mut(l) {
+                *slot = seq;
+            }
+        }
+        sp.max_seq = seq;
+        if let Some(dst) = sp.data.get_mut(off..end) {
+            dst.copy_from_slice(part);
+        }
+    }
+
     fn update_shadow(
         &mut self,
         seq: u64,
@@ -799,117 +951,41 @@ impl PendingWrites {
     ) {
         while !bytes.is_empty() {
             let page = phys >> PAGE_SHIFT;
-            Self::bloom_mark(&mut self.page_bloom, page);
             let off = usize::try_from(phys & ((1_u64 << PAGE_SHIFT) - 1)).unwrap_or(0);
             let room = 4096_usize.saturating_sub(off);
             let take = room.min(bytes.len());
             let (part, more) = bytes.split_at(take);
-            let cur_unknown_gen = self.unknown_gen;
-            let sp = match self.shadow_pages.entry(page) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let recycled = self
-                        .free_shadow_pages
-                        .pop()
-                        .unwrap_or_else(ShadowPage::new_zeroed);
-                    entry.insert(recycled)
-                }
-            };
-            if sp.max_seq <= done || sp.unknown_gen != cur_unknown_gen {
-                sp.line_max_seq = [0; 64];
-                sp.line_latest_min_seq = [0; 64];
-                sp.line_prev_epoch_seq = [0; 64];
-                sp.line_latest_writes = [u64::MAX; 64];
-                sp.valid_bits = [0; 64];
-                sp.line_latest_valid_bits = [0; 64];
-                sp.unknown_gen = cur_unknown_gen;
-            }
-            let w_tag = writes.filter(|&w| w != u64::MAX).unwrap_or(u64::MAX);
-            let end = off + take;
-            let l0 = off >> 6;
-            let l1 = (end - 1) >> 6;
-            for l in l0..=l1 {
-                let w_mask = ShadowPage::line_range_mask(l, off, end);
-                let prev_seq = sp.line_max_seq.get(l).copied().unwrap_or(0);
-                if prev_seq <= done {
-                    if let Some(vb) = sp.valid_bits.get_mut(l) {
-                        *vb = w_mask;
-                    }
-                    if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
-                        *lvb = w_mask;
-                    }
-                    if let Some(ms) = sp.line_latest_min_seq.get_mut(l) {
-                        *ms = seq;
-                    }
-                    if let Some(pe) = sp.line_prev_epoch_seq.get_mut(l) {
-                        *pe = 0;
-                    }
-                    if let Some(lw) = sp.line_latest_writes.get_mut(l) {
-                        *lw = w_tag;
-                    }
-                } else if sp.line_latest_writes.get(l).copied().unwrap_or(u64::MAX) != w_tag {
-                    if let Some(pe) = sp.line_prev_epoch_seq.get_mut(l) {
-                        *pe = prev_seq;
-                    }
-                    if let Some(lw) = sp.line_latest_writes.get_mut(l) {
-                        *lw = w_tag;
-                    }
-                    if let Some(ms) = sp.line_latest_min_seq.get_mut(l) {
-                        *ms = seq;
-                    }
-                    if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
-                        *lvb = w_mask;
-                    }
-                    if let Some(vb) = sp.valid_bits.get_mut(l) {
-                        *vb |= w_mask;
-                    }
-                } else if sp.line_prev_epoch_seq.get(l).copied().unwrap_or(0) <= done {
-                    // Auto-heal: every write from earlier epochs has drained to guest RAM.
-                    if let Some(pe) = sp.line_prev_epoch_seq.get_mut(l) {
-                        *pe = 0;
-                    }
-                    let prev_lvb = sp.line_latest_valid_bits.get(l).copied().unwrap_or(0);
-                    let healed = if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
-                        *lvb = prev_lvb | w_mask;
-                        *lvb
-                    } else {
-                        w_mask
-                    };
-                    if (prev_lvb & !w_mask) == 0
-                        && let Some(ms) = sp.line_latest_min_seq.get_mut(l)
-                    {
-                        *ms = seq;
-                    }
-                    if let Some(vb) = sp.valid_bits.get_mut(l) {
-                        *vb = healed;
-                    }
-                } else {
-                    let prev_lvb = sp.line_latest_valid_bits.get(l).copied().unwrap_or(0);
-                    if let Some(lvb) = sp.line_latest_valid_bits.get_mut(l) {
-                        *lvb = prev_lvb | w_mask;
-                    }
-                    if (prev_lvb & !w_mask) == 0
-                        && let Some(ms) = sp.line_latest_min_seq.get_mut(l)
-                    {
-                        *ms = seq;
-                    }
-                    if let Some(vb) = sp.valid_bits.get_mut(l) {
-                        *vb |= w_mask;
-                    }
-                }
-                if let Some(slot) = sp.line_max_seq.get_mut(l) {
-                    *slot = seq;
-                }
-            }
-            sp.max_seq = seq;
-            if let Some(dst) = sp.data.get_mut(off..end) {
-                dst.copy_from_slice(part);
-            }
+            self.update_shadow_single_page(seq, page, off, part, writes, done);
             phys = page.wrapping_add(1) << PAGE_SHIFT;
             bytes = more;
         }
     }
 
+    fn push_single_page(
+        &mut self,
+        seq: u64,
+        page: u64,
+        off: usize,
+        bytes: &[u8],
+        writes: Option<u64>,
+        done: u64,
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.shadow_pages.len() >= Self::MAX_SHADOW_PAGES {
+            self.sweep_done(done);
+            if self.shadow_pages.len() >= Self::MAX_SHADOW_PAGES {
+                self.mark_unknown(seq);
+                return;
+            }
+        }
+        self.max_pushed_seq = self.max_pushed_seq.max(seq);
+        self.pushes_since_sweep = self.pushes_since_sweep.saturating_add(1);
+        self.update_shadow_single_page(seq, page, off, bytes, writes, done);
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests for multi-page pushes"))]
     fn push(&mut self, seq: u64, phys: u64, bytes: &[u8], writes: Option<u64>, done: u64) {
         if bytes.is_empty() {
             return;
@@ -996,8 +1072,15 @@ impl PendingWrites {
             }
             let l0 = off >> 6;
             let l1 = (p_end - 1) >> 6;
+            let range_mask = ShadowPage::word_mask(l0, l1);
+            if (sp.live_lines & range_mask) == 0 {
+                all_full = false;
+                continue;
+            }
             for l in l0..=l1 {
-                if sp.line_max_seq.get(l).copied().unwrap_or(0) <= done {
+                if (sp.live_lines & (1_u64 << l)) == 0
+                    || sp.line_max_seq.get(l).copied().unwrap_or(0) <= done
+                {
                     all_full = false;
                     continue;
                 }
@@ -1404,7 +1487,7 @@ impl ConstantsTracker {
         };
         let const_buffers_gen = base.gens.const_buffers_gen;
         if const_buffers_gen == 0 || draw.bound_gen != const_buffers_gen {
-            *draw.bound = base.state.const_buffers;
+            *draw.bound = *base.state.const_buffers;
             draw.bound_gen = const_buffers_gen;
         }
         draw.programs = programs;
@@ -1475,6 +1558,12 @@ impl TrackerState {
     ) {
         let done = shared.done.load(Ordering::Acquire);
         self.pending.drop_done(done);
+        let has_by_page = !self.by_page.is_empty();
+        // Single-entry VA-page -> phys_page cache across runs in one batch; `page_writes_around`
+        // is still loaded fresh per run so concurrent non-inline CPU writes never stamp a stale
+        // epoch onto a shadow line (which would trigger `ShadowQuery::OrderUnknown`).
+        let mut last_va_page: u64 = u64::MAX;
+        let mut last_phys_page: u64 = 0;
         for &(va, at, len) in &batch.runs {
             let Some(bytes) = at
                 .checked_add(len)
@@ -1483,22 +1572,32 @@ impl TrackerState {
             else {
                 continue;
             };
-            let Some(phys) = memory.constants_at(va, bytes.len() as u64) else {
-                // It lands in several places, or nowhere.
-                self.pending.mark_unknown(seq);
-                self.submit = self.submit.wrapping_add(1);
-                self.unknown_inline_gen = self.unknown_inline_gen.wrapping_add(1);
-                continue;
+            let va_page = va >> PAGE_SHIFT;
+            let va_off = usize::try_from(va & ((1_u64 << PAGE_SHIFT) - 1)).unwrap_or(0);
+            let fits_one_page = va_off.saturating_add(bytes.len()) <= 4096;
+            let mut phys = if fits_one_page && va_page == last_va_page {
+                (last_phys_page << PAGE_SHIFT) | (va_off as u64)
+            } else {
+                let Some(phys) = memory.constants_at(va, bytes.len() as u64) else {
+                    // It lands in several places, or nowhere.
+                    self.pending.mark_unknown(seq);
+                    self.submit = self.submit.wrapping_add(1);
+                    self.unknown_inline_gen = self.unknown_inline_gen.wrapping_add(1);
+                    continue;
+                };
+                if fits_one_page {
+                    last_va_page = va_page;
+                    last_phys_page = phys >> PAGE_SHIFT;
+                }
+                phys
             };
-            let mut phys = phys;
             let mut rest = bytes;
             while !rest.is_empty() {
-                let page_end = ((phys >> PAGE_SHIFT).wrapping_add(1)) << PAGE_SHIFT;
-                let room = usize::try_from(page_end.wrapping_sub(phys)).unwrap_or(usize::MAX);
+                let page = phys >> PAGE_SHIFT;
+                let off = usize::try_from(phys & ((1_u64 << PAGE_SHIFT) - 1)).unwrap_or(0);
+                let room = 4096_usize.saturating_sub(off);
                 let (part, more) = rest.split_at(room.min(rest.len()));
-                if !self.by_page.is_empty()
-                    && let Some(indices) = self.by_page.get(&(phys >> PAGE_SHIFT))
-                {
+                if has_by_page && let Some(indices) = self.by_page.get(&page) {
                     for &copy_idx in indices {
                         if let Some(copy) = self.copies.get_mut(copy_idx as usize)
                             && overlay(&mut copy.now, copy.phys, copy.key.read, phys, part)
@@ -1509,9 +1608,9 @@ impl TrackerState {
                         }
                     }
                 }
-                self.pending
-                    .push(seq, phys, part, memory.page_writes_around(phys), done);
-                phys = page_end;
+                let pw = memory.page_writes_around(phys);
+                self.pending.push_single_page(seq, page, off, part, pw, done);
+                phys = page.wrapping_add(1) << PAGE_SHIFT;
                 rest = more;
             }
         }
@@ -1729,12 +1828,12 @@ impl TrackerState {
                     // `writes_now` was loaded before the per-page check, and `HostMemory` updates
                     // `non_inline_page_buckets`/`wide` before `non_inline_region_write_epochs`:
                     // refreshing `copy.writes` turns subsequent draws on both `gpu-front` and
-                    // `gpu-back` into O(1) region-epoch hits.
+                    // `gpu-back` into O(1) region-epoch hits while letting `Arc::get_mut` below
+                    // update `copy.handed_found` in place when unshared.
                     copy.writes = w;
                     if !same_submit {
                         copy.submit = self.submit;
                     }
-                    copy.handed_found = None;
                 }
                 matched
             }

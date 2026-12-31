@@ -82,7 +82,7 @@ pub(super) fn phys_len_ranges_overlap_end_ranges(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MappedPart {
     pub(super) va: u64,
-    physical: u64,
+    pub(super) physical: u64,
     pub(super) len: u64,
 }
 
@@ -240,20 +240,32 @@ impl PhysRangeCache {
         if !tic.is_sparse {
             return self.resolve(tic.address, len, bus);
         }
+        self.resolve_mapped_slice(tic.address, len, bus)
+    }
+
+    /// Physical ranges of a GPU VA slice that may contain unmapped holes (sparse textures, sparse
+    /// [`PointerTable`] ranges, or coalesced SSBO groups). Caches resolved physical spans in
+    /// `self.partly_mapped` keyed by `(va, len)` and invalidated by `all_mapping_epochs`.
+    pub(super) fn resolve_mapped_slice(
+        &mut self,
+        address: GpuVAddr,
+        len: ByteLen,
+        bus: &dyn GpuMemoryBus,
+    ) -> Result<PhysRangeList, GpuExecError> {
         let mappings = all_mapping_epochs(bus);
         if self.partly_mapped_at != mappings {
             self.partly_mapped.clear();
             self.partly_mapped_at = mappings;
         }
-        let key = (tic.address.get(), len.get());
+        let key = (address.get(), len.get());
         if let Some(ranges) = self.partly_mapped.get(&key) {
             return Ok(Arc::clone(ranges));
         }
-        let unmapped = match self.resolve(tic.address, len, bus) {
+        let unmapped = match self.resolve(address, len, bus) {
             Err(err @ GpuExecError::UnmappedGpuVa { .. }) => err,
             all => return all,
         };
-        let parts = mapped_parts(tic.address, len.get(), bus).ok_or(unmapped)?;
+        let parts = mapped_parts(address, len.get(), bus).ok_or(unmapped)?;
         let mut ranges: Vec<_> = parts.iter().map(|part| (part.physical, part.len)).collect();
         join_phys_ranges(&mut ranges);
         let ranges: PhysRangeList = Arc::from(ranges);
@@ -591,6 +603,37 @@ pub(super) fn backing_ranges_overlap(
     Ok(sorted_end_ranges_overlap(&left, &right))
 }
 
+/// Resolves backing ranges for `[gpu_va, gpu_va + len)`, falling back to [`mapped_parts`] when a
+/// sparse range (e.g. a [`viberden_shader::PointerTable`] spanning multiple non-contiguous
+/// allocations) contains unmapped holes between valid pages.
+pub(super) fn resolve_backing_ranges_sparse_ok(
+    gpu_va: GpuVAddr,
+    len: u64,
+    bus: &dyn GpuMemoryBus,
+    out: &mut Vec<(u64, u64)>,
+) -> Result<(), GpuExecError> {
+    match bus.resolve_backing_ranges(gpu_va, len, out) {
+        Ok(()) => Ok(()),
+        Err(err @ GpuExecError::UnmappedGpuVa { .. }) => {
+            let Some(parts) = mapped_parts(gpu_va, len, bus) else {
+                return Err(err);
+            };
+            if parts.is_empty() {
+                return Err(err);
+            }
+            out.clear();
+            let mut seg = Vec::new();
+            for part in parts {
+                seg.clear();
+                bus.resolve_backing_ranges(GpuVAddr::new(part.va), part.len, &mut seg)?;
+                out.extend_from_slice(&seg);
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn gpu_ranges_alias(
     a: viberden_gpu_core::GpuVAddrRange,
     b: viberden_gpu_core::GpuVAddrRange,
@@ -598,8 +641,8 @@ pub(crate) fn gpu_ranges_alias(
 ) -> Result<bool, GpuExecError> {
     let mut a_ranges = Vec::new();
     let mut b_ranges = Vec::new();
-    bus.resolve_backing_ranges(a.gpu_va(), a.len().get(), &mut a_ranges)?;
-    bus.resolve_backing_ranges(b.gpu_va(), b.len().get(), &mut b_ranges)?;
+    resolve_backing_ranges_sparse_ok(a.gpu_va(), a.len().get(), bus, &mut a_ranges)?;
+    resolve_backing_ranges_sparse_ok(b.gpu_va(), b.len().get(), bus, &mut b_ranges)?;
     backing_ranges_overlap(&a_ranges, &b_ranges)
 }
 

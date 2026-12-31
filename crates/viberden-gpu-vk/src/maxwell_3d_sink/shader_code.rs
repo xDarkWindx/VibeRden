@@ -15,6 +15,7 @@ use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 use super::cbufs::{read_cbuf_word, read_native_root_table_word};
 use super::dirty_ssbo::DirtySsboIndex;
 use super::ranges::effective_mapping_epochs;
+use super::texture_cache::{ArmedRegionEpochs, WritesSeen};
 use crate::resident_surfaces::FxHashMap;
 
 /// A `ShaderBytecode` and its hash.
@@ -498,7 +499,11 @@ struct CachedShaderBytecode {
     guest_byte_len: u64,
     gmmu_gen: u64,
     host_epoch: Option<u64>,
+    last_raw_gmmu: Option<u64>,
+    last_raw_host: Option<u64>,
     global_write_epoch: Option<u64>,
+    armed_invalidation_epoch: Option<u64>,
+    region_epochs: ArmedRegionEpochs,
     region_write_epoch: u64,
     page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     phys_meta: Option<(u64, u64, [u64; super::image_writes::PHYS_MASK_WORDS])>,
@@ -729,14 +734,30 @@ impl ShaderBytecodeCache {
         gpu_va: GpuVAddr,
         bus: &dyn GpuMemoryBus,
     ) -> Option<VerifiedShaderBytecode> {
-        let (cur_gmmu, host_epoch) = effective_mapping_epochs(bus);
-        let gmmu_gen = cur_gmmu?;
-        let cur_global = bus.global_write_epoch();
         let entry = self.entries.get_mut(&key)?;
-        let len = ByteLen::new(entry.guest_byte_len);
-        let mapping_changed = entry.gmmu_gen != gmmu_gen || entry.host_epoch != host_epoch;
+        let ep = bus.bus_epoch_snapshot(false);
+        let cur_global = ep.global;
+        let cur_armed = ep.armed;
+        let mapping_changed = if ep.gmmu_raw.is_some()
+            && ep.gmmu_raw == entry.last_raw_gmmu
+            && ep.host_raw == entry.last_raw_host
+        {
+            false
+        } else {
+            let (cur_gmmu, host_epoch) = effective_mapping_epochs(bus);
+            let gmmu_gen = cur_gmmu?;
+            let changed = entry.gmmu_gen != gmmu_gen || entry.host_epoch != host_epoch;
+            if !changed {
+                entry.last_raw_gmmu = ep.gmmu_raw;
+                entry.last_raw_host = ep.host_raw;
+            }
+            changed
+        };
         if !mapping_changed {
-            if entry.global_write_epoch.is_some() && entry.global_write_epoch == cur_global {
+            if (entry.global_write_epoch.is_some() && entry.global_write_epoch == cur_global)
+                || (entry.armed_invalidation_epoch.is_some()
+                    && entry.armed_invalidation_epoch == cur_armed)
+            {
                 return Some((
                     Arc::clone(&entry.bytecode),
                     entry.has_brx,
@@ -744,6 +765,19 @@ impl ShaderBytecodeCache {
                     entry.code_hash,
                 ));
             }
+            if !entry.region_epochs.is_empty() && entry.region_epochs.is_valid(bus) {
+                if entry.armed_invalidation_epoch.is_some() && cur_armed.is_some() {
+                    entry.armed_invalidation_epoch = cur_armed;
+                }
+                entry.global_write_epoch = cur_global;
+                return Some((
+                    Arc::clone(&entry.bytecode),
+                    entry.has_brx,
+                    entry.digest,
+                    entry.code_hash,
+                ));
+            }
+            let len = ByteLen::new(entry.guest_byte_len);
             let cur_region = bus.region_write_epoch_for_gpu_range(gpu_va, len);
             if cur_region == Some(entry.region_write_epoch) {
                 entry.global_write_epoch = cur_global;
@@ -754,9 +788,20 @@ impl ShaderBytecodeCache {
                     entry.code_hash,
                 ));
             }
+            let writes_seen = WritesSeen::now(bus);
+            let pre_armed = bus.armed_invalidation_epoch();
             if !entry.page_stamps.is_empty() && bus.validate_gpu_page_epochs(&entry.page_stamps) {
-                if let Some(ep) = cur_region {
-                    entry.region_write_epoch = ep;
+                if let Some(reg_ep) = cur_region {
+                    entry.region_write_epoch = reg_ep;
+                }
+                if entry.region_epochs.is_empty() {
+                    entry.region_epochs = ArmedRegionEpochs::capture(bus, &entry.page_stamps)
+                        .read_since(writes_seen, bus);
+                } else {
+                    entry.region_epochs.follow(writes_seen, bus);
+                }
+                if pre_armed.is_some() {
+                    entry.armed_invalidation_epoch = pre_armed;
                 }
                 entry.global_write_epoch = cur_global;
                 return Some((
@@ -768,15 +813,31 @@ impl ShaderBytecodeCache {
             }
             return None;
         }
+        let (cur_gmmu, host_epoch) = effective_mapping_epochs(bus);
+        let gmmu_gen = cur_gmmu?;
+        let len = ByteLen::new(entry.guest_byte_len);
         // Read before the pages are looked at: a write from then on moves it again.
+        let writes_seen = WritesSeen::now(bus);
+        let pre_armed = bus.armed_invalidation_epoch();
         let cur_region = bus.region_write_epoch_for_gpu_range(gpu_va, len);
         if !entry.page_stamps.is_empty()
             && bus.validate_gpu_page_epochs_for_range(gpu_va, len, &entry.page_stamps)
         {
             entry.gmmu_gen = gmmu_gen;
             entry.host_epoch = host_epoch;
-            if let Some(ep) = cur_region {
-                entry.region_write_epoch = ep;
+            entry.last_raw_gmmu = ep.gmmu_raw;
+            entry.last_raw_host = ep.host_raw;
+            if let Some(reg_ep) = cur_region {
+                entry.region_write_epoch = reg_ep;
+            }
+            if entry.region_epochs.is_empty() {
+                entry.region_epochs = ArmedRegionEpochs::capture(bus, &entry.page_stamps)
+                    .read_since(writes_seen, bus);
+            } else {
+                entry.region_epochs.follow(writes_seen, bus);
+            }
+            if pre_armed.is_some() {
+                entry.armed_invalidation_epoch = pre_armed;
             }
             entry.global_write_epoch = cur_global;
             return Some((
@@ -825,15 +886,26 @@ impl ShaderBytecodeCache {
             .ok()
             .flatten()
             .map_or_else(super::worker::empty_page_stamps, Arc::from);
+        // Capture armed epochs AFTER arming RO and BEFORE re-reading bytecode: if `read(bus)`
+        // matches `bytecode`, any write after the snapshot must invalidate an armed page and bump
+        // `armed_invalidation_epoch` / `region_epochs`.
+        let writes_seen = WritesSeen::now(bus);
+        let pre_verify_armed = bus.armed_invalidation_epoch();
         // Under fastmem (`armed_invalidation_epoch().is_some()`), CPU writes to unarmed/Volatile
         // pages bypass `write_epoch` and `region_write_epochs`. Never cache an unarmed shader.
-        if bus.armed_invalidation_epoch().is_some() && page_stamps.is_empty() {
+        if pre_verify_armed.is_some() && page_stamps.is_empty() {
             return;
         }
         // Nothing tells of a store to a page that is not watched yet.
         if !read(bus).is_ok_and(|now| *now == *bytecode) {
             return;
         }
+        let region_epochs = if page_stamps.is_empty() {
+            ArmedRegionEpochs::NONE
+        } else {
+            ArmedRegionEpochs::capture(bus, &page_stamps).read_since(writes_seen, bus)
+        };
+        let armed_invalidation_epoch = (!page_stamps.is_empty()).then_some(pre_verify_armed).flatten();
         let mut phys_ranges_cached = Vec::new();
         let phys_meta = if page_stamps.is_empty() {
             let mut tmp = Vec::new();
@@ -877,7 +949,11 @@ impl ShaderBytecodeCache {
                 guest_byte_len,
                 gmmu_gen,
                 host_epoch,
+                last_raw_gmmu: None,
+                last_raw_host: None,
                 global_write_epoch,
+                armed_invalidation_epoch,
+                region_epochs,
                 region_write_epoch,
                 page_stamps,
                 phys_meta,

@@ -449,7 +449,7 @@ pub(super) fn sample_draw_snapshot(rt: Maxwell3dRenderTarget) -> Maxwell3dDrawSn
             gpu_va: GpuVAddr::new(0xA000),
             offset: 0,
         },
-        const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
+        const_buffers: Box::new([[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]),
         tic_pool: Maxwell3dDescriptorPool {
             address: GpuVAddr::ZERO,
             limit: 0,

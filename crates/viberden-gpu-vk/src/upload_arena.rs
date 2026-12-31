@@ -113,7 +113,8 @@ impl UboRingBuffer {
     fn ensure_buffer(&mut self, ctx: &VkHeadlessContext) {
         let usage = vk::BufferUsageFlags::UNIFORM_BUFFER
             .bitor(vk::BufferUsageFlags::STORAGE_BUFFER)
-            .bitor(vk::BufferUsageFlags::TRANSFER_SRC);
+            .bitor(vk::BufferUsageFlags::TRANSFER_SRC)
+            .bitor(vk::BufferUsageFlags::TRANSFER_DST);
         let memory = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         self.buffer = VkBufferEntry::create(ctx, UBO_RING_BYTES, usage, memory, false).ok();
     }
@@ -305,6 +306,7 @@ impl UploadArena {
 
 fn create_buffer(ctx: &VkHeadlessContext, size: u64) -> Option<VkBufferEntry> {
     let usage = vk::BufferUsageFlags::TRANSFER_SRC
+        .bitor(vk::BufferUsageFlags::TRANSFER_DST)
         .bitor(vk::BufferUsageFlags::VERTEX_BUFFER)
         .bitor(vk::BufferUsageFlags::INDEX_BUFFER)
         .bitor(vk::BufferUsageFlags::UNIFORM_BUFFER)

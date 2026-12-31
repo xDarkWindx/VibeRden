@@ -2665,6 +2665,11 @@ struct CliBusScratch {
     cbuf_not_owed_epoch: (u64, u64, u64),
     cbuf_not_owed_gen: u32,
     cbuf_not_owed_pages: Box<[(u64, u32); 1024]>,
+    /// Cached `(known_publish_gen, report_bbox_seq, has_report)` key + lock-free snapshot from
+    /// `SharedImageWrites::quick_snapshot` so `verify_constants_ahead_batch` avoids repeating
+    /// seqlock fences and 20+ atomic loads across consecutive draws when unchanged.
+    iw_quick_snap_key: (u64, u64, bool),
+    iw_quick_snap: viberden_gpu_vk::ImageWritesQuickSnapshot,
 }
 
 impl CliBusScratch {
@@ -2730,6 +2735,8 @@ impl Default for CliBusScratch {
             cbuf_not_owed_epoch: (u64::MAX, u64::MAX, u64::MAX),
             cbuf_not_owed_gen: 1,
             cbuf_not_owed_pages: Box::new([(0, 0); 1024]),
+            iw_quick_snap_key: (0, u64::MAX, false),
+            iw_quick_snap: viberden_gpu_vk::ImageWritesQuickSnapshot::default(),
         }
     }
 }
@@ -7897,12 +7904,10 @@ impl CliMaxwellGpuBackend {
             }
         }
         let placement = HostThreadPlacement::current_host();
-        if placement.vk_worker != 0 {
-            let mask = placement.vk_worker;
-            sink_3d.set_worker_thread_init(Arc::new(move || {
-                let _ = pin_current_thread_to_mask(mask);
-            }));
-        }
+        let mask = placement.vk_worker;
+        sink_3d.set_worker_thread_init(Arc::new(move || {
+            let _ = pin_current_thread_to_mask(mask);
+        }));
         sink_3d.set_perf_timing_enabled(perf_timing_enabled);
         sink_3d.set_shader_dump(shader_dump.clone());
         sink_3d.set_shader_disk_cache(shader_cache.clone());
@@ -8749,9 +8754,7 @@ impl AsyncGpuPullerBackend {
         let thread = std::thread::Builder::new()
             .name(String::from("viberden-gpu-puller"))
             .spawn(move || {
-                if placement.gpu_back != 0 {
-                    let _ = pin_current_thread_to_mask(placement.gpu_back);
-                }
+                let _ = pin_current_thread_to_mask(placement.gpu_back);
                 let _gpu_stage_guard = GpuStageThreadGuard::enter();
                 let mut persistent_guards = Vec::with_capacity(puller_hosts.len());
                 for host in &puller_hosts {
@@ -11642,8 +11645,22 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let mut total_bytes = 0_usize;
         let mut common_host_inval: Option<u64> = None;
         let mut max_seen_end = 0_u64;
+        let surf_gen_opt = self.inner.land_handle.and_then(|h| {
+            (h.dirty_surface_count() > 0).then(|| h.dirty_surface_generation())
+        });
+        let mut surf_known_clean = surf_gen_opt.is_none();
         {
             let mut scratch = self.inner.scratch.borrow_mut();
+            let check_not_owed_gen = if let Some(sg) = surf_gen_opt
+                && scratch.cbuf_not_owed_epoch == (sg, 0, 0)
+            {
+                scratch.cbuf_not_owed_gen
+            } else {
+                0
+            };
+            if check_not_owed_gen != 0 {
+                surf_known_clean = true;
+            }
             for &(gpu_va, src) in writes {
                 if src.is_empty() {
                     continue;
@@ -11692,6 +11709,24 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 if end_pa > max_seen_end {
                     max_seen_end = end_pa;
                 }
+                if surf_known_clean && check_not_owed_gen != 0 {
+                    let p0 = phys_start >> 12;
+                    let p1 = end_pa.saturating_sub(1) >> 12;
+                    if p1.saturating_sub(p0) <= 3 {
+                        let mut pg = p0;
+                        while pg <= p1 {
+                            if scratch.cbuf_not_owed_pages[(pg as usize) & 1023]
+                                != (pg, check_not_owed_gen)
+                            {
+                                surf_known_clean = false;
+                                break;
+                            }
+                            pg = pg.saturating_add(1);
+                        }
+                    } else {
+                        surf_known_clean = false;
+                    }
+                }
                 if let (Some(pw), Some(pr)) = (phys_writes.get_mut(n), phys_ranges.get_mut(n)) {
                     *pw = (GuestPAddr::new(phys_start), src);
                     *pr = (phys_start, len_u64);
@@ -11712,14 +11747,50 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             return Ok(None);
         };
         self.wait_rule2_for_phys(pr_slice, "wr")?;
-        if let Some(h) = self.inner.land_handle
-            && (h.may_overlap_whole_page_report_phys(pr_slice)
-                || (h.dirty_surface_count() > 0
-                    && (h.overlaps_dirty_leftovers(pr_slice)
-                        || h.overlaps_dirty_phys_ranges(pr_slice)))
-                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(pr_slice)))
-        {
-            return Ok(None);
+        if let Some(h) = self.inner.land_handle {
+            if h.may_overlap_whole_page_report_phys(pr_slice)
+                || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(pr_slice))
+            {
+                return Ok(None);
+            }
+            if !surf_known_clean {
+                // `DirtySurfaceIndex::overlaps` is a superset of `overlaps_leftovers` (same
+                // `generation`), so one clean check caches both for `cbuf_not_owed_pages`.
+                if h.overlaps_dirty_phys_ranges(pr_slice)
+                    || h.overlaps_dirty_leftovers(pr_slice)
+                {
+                    return Ok(None);
+                }
+                if let Some(sg) = surf_gen_opt
+                    && h.dirty_surface_generation() == sg
+                {
+                    let mut s = self.inner.scratch.borrow_mut();
+                    if s.cbuf_not_owed_epoch != (sg, 0, 0) {
+                        s.cbuf_not_owed_epoch = (sg, 0, 0);
+                        if s.cbuf_not_owed_gen < u32::MAX {
+                            s.cbuf_not_owed_gen = s.cbuf_not_owed_gen.wrapping_add(1);
+                        } else {
+                            s.cbuf_not_owed_pages.fill((0, 0));
+                            s.cbuf_not_owed_gen = 1;
+                        }
+                    }
+                    let no_gen = s.cbuf_not_owed_gen;
+                    for &(r_pa, r_len) in pr_slice {
+                        if r_len == 0 {
+                            continue;
+                        }
+                        let p0 = r_pa >> 12;
+                        let p1 = r_pa.saturating_add(r_len.saturating_sub(1)) >> 12;
+                        if p1.saturating_sub(p0) <= 3 {
+                            let mut pg = p0;
+                            while pg <= p1 {
+                                s.cbuf_not_owed_pages[(pg as usize) & 1023] = (pg, no_gen);
+                                pg = pg.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
         }
         let mut dirty_pw = [(GuestPAddr::new(0), &[][..]); MAX_BATCH];
         let mut dirty_undo = [(0_u64, 0_usize); MAX_BATCH];
@@ -12551,7 +12622,11 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             || self.image_writes.has_report_after(consumed);
         let land_handle = self.inner.land_handle;
         let surf_active = land_handle.is_some_and(|h| h.dirty_surface_count() > 0);
-        let ssbo_active = land_handle.is_some_and(|h| h.dirty_ssbo_count() > 0);
+        let (ssbo_has_records, ssbo_in_flight, ssbo_min_pa, ssbo_max_pa) = land_handle
+            .map_or((false, false, u64::MAX, 0), |h| {
+                h.dirty_ssbo_phys_bbox_snapshot_lockfree()
+            });
+        let ssbo_active = ssbo_has_records || ssbo_in_flight;
         let primary = self.inner.guards.first();
         let ni_epochs = primary.map(|p| p.host().non_inline_region_write_epochs_slice());
 
@@ -12566,35 +12641,44 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         } else {
             iw_need_check || surf_active || ssbo_active
         };
-        let mut scratch = None;
-        let mut scratch_attempted = false;
-        let not_owed_epoch = if need_ranges && !iw_has_unknown {
+        let mut scratch = self.inner.scratch.try_borrow_mut().ok();
+        let not_owed_epoch = if surf_active && !iw_has_unknown {
             let surf_gen = land_handle.map_or(0, |h| h.dirty_surface_generation());
-            let ssbo_gen = if ssbo_active {
-                land_handle.and_then(|h| h.dirty_ssbo_dirty_pages_gen_if_no_in_flight())
+            // Decoupled from BOTH `image_writes.write_gen()` AND `dirty_ssbos.dirty_pages_gen()`:
+            // `iw_snap` and `dirty_ssbo_may_overlap_phys_lockfree` fast-reject disjoint cbufs
+            // lock-free while `cbuf_not_owed_pages` stays warm across hundreds of thousands of
+            // SSBO/report writes for surfaces alone.
+            Some((surf_gen, 0_u64, 0_u64))
+        } else {
+            None
+        };
+        let iw_snap = if !iw_has_unknown && iw_need_check {
+            let key = self.image_writes.quick_snapshot_key(consumed);
+            if let Some(ref mut s) = scratch {
+                if (key.1 & 1) == 0 && s.iw_quick_snap_key == key {
+                    Some(s.iw_quick_snap)
+                } else {
+                    let snap = self.image_writes.quick_snapshot(consumed);
+                    if (key.1 & 1) == 0 {
+                        s.iw_quick_snap_key = key;
+                        s.iw_quick_snap = snap;
+                    }
+                    Some(snap)
+                }
             } else {
-                Some(0)
-            };
-            ssbo_gen.map(|sg| (surf_gen, sg, self.image_writes.write_gen()))
+                Some(self.image_writes.quick_snapshot(consumed))
+            }
         } else {
             None
         };
         let mut not_owed_gen = 0_u32;
         if let Some(cur_epoch) = not_owed_epoch {
-            scratch = self.inner.scratch.try_borrow_mut().ok();
-            scratch_attempted = true;
             if let Some(ref mut s) = scratch {
                 if s.cbuf_not_owed_epoch != cur_epoch {
                     let prev = s.cbuf_not_owed_epoch;
                     CBUF_NO_RST.fetch_add(1, Ordering::Relaxed);
                     if prev.0 != cur_epoch.0 {
                         CBUF_NO_SURF.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if prev.1 != cur_epoch.1 {
-                        CBUF_NO_SSBO.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if prev.2 != cur_epoch.2 {
-                        CBUF_NO_IW.fetch_add(1, Ordering::Relaxed);
                     }
                     s.cbuf_not_owed_epoch = cur_epoch;
                     if s.cbuf_not_owed_gen < u32::MAX {
@@ -12606,11 +12690,15 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 }
                 not_owed_gen = s.cbuf_not_owed_gen;
             }
-        } else if need_ranges {
+        } else if surf_active && !iw_has_unknown {
             CBUF_NO_NONE.fetch_add(1, Ordering::Relaxed);
         }
         let mut batch_ranges = [(0_u64, 0_u64); 32];
         let mut n_ranges = 0_usize;
+        let mut ssbo_ranges = [(0_u64, 0_u64); 32];
+        let mut n_ssbo_ranges = 0_usize;
+        let mut iw_ranges = [(0_u64, 0_u64); 32];
+        let mut n_iw_ranges = 0_usize;
         let mut any_nonzero = false;
         let mut same_as_prev_mask = 0_u32;
         for i in 0..n_check {
@@ -12633,42 +12721,61 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 any_nonzero = true;
                 if need_ranges {
                     let len = u64::from(read);
-                    if not_owed_gen != 0
-                        && let Some(ref s) = scratch
+                    if let Some(ref snap) = iw_snap
+                        && snap.may_overlap_range(phys, len)
                     {
-                        let p0 = phys >> 12;
-                        let p1 = phys.saturating_add(len.saturating_sub(1)) >> 12;
-                        if p1.saturating_sub(p0) <= 3 {
-                            let mut all_clean = true;
-                            let mut pg = p0;
-                            while pg <= p1 {
-                                if s.cbuf_not_owed_pages[(pg as usize) & 1023] != (pg, not_owed_gen)
-                                {
-                                    all_clean = false;
-                                    break;
+                        iw_ranges[n_iw_ranges] = (phys, len);
+                        n_iw_ranges += 1;
+                    }
+                    if ssbo_in_flight
+                        || (ssbo_has_records
+                            && phys < ssbo_max_pa
+                            && ssbo_min_pa < phys.saturating_add(len)
+                            && land_handle
+                                .is_some_and(|h| h.dirty_ssbo_pa_bloom_may_overlap_lockfree(phys, len)))
+                    {
+                        ssbo_ranges[n_ssbo_ranges] = (phys, len);
+                        n_ssbo_ranges += 1;
+                    }
+                    if surf_active {
+                        if not_owed_gen != 0
+                            && let Some(ref s) = scratch
+                        {
+                            let p0 = phys >> 12;
+                            let p1 = phys.saturating_add(len.saturating_sub(1)) >> 12;
+                            if p1.saturating_sub(p0) <= 3 {
+                                let mut all_clean = true;
+                                let mut pg = p0;
+                                while pg <= p1 {
+                                    if s.cbuf_not_owed_pages[(pg as usize) & 1023]
+                                        != (pg, not_owed_gen)
+                                    {
+                                        all_clean = false;
+                                        break;
+                                    }
+                                    pg = pg.saturating_add(1);
                                 }
-                                pg = pg.saturating_add(1);
-                            }
-                            if all_clean {
-                                continue;
+                                if all_clean {
+                                    continue;
+                                }
                             }
                         }
-                    }
-                    // O(1) merge against the previous interval (avoids O(N^2) inner scan per draw).
-                    if n_ranges > 0
-                        && let Some(end) = phys.checked_add(len)
-                        && let (r_pa, r_len) = &mut batch_ranges[n_ranges - 1]
-                        && let Some(r_end) = r_pa.checked_add(*r_len)
-                        && phys <= r_end
-                        && *r_pa <= end
-                    {
-                        let new_pa = (*r_pa).min(phys);
-                        let new_end = r_end.max(end);
-                        *r_pa = new_pa;
-                        *r_len = new_end - new_pa;
-                    } else {
-                        batch_ranges[n_ranges] = (phys, len);
-                        n_ranges += 1;
+                        // O(1) merge against the previous interval (avoids O(N^2) inner scan per draw).
+                        if n_ranges > 0
+                            && let Some(end) = phys.checked_add(len)
+                            && let (r_pa, r_len) = &mut batch_ranges[n_ranges - 1]
+                            && let Some(r_end) = r_pa.checked_add(*r_len)
+                            && phys <= r_end
+                            && *r_pa <= end
+                        {
+                            let new_pa = (*r_pa).min(phys);
+                            let new_end = r_end.max(end);
+                            *r_pa = new_pa;
+                            *r_len = new_end - new_pa;
+                        } else {
+                            batch_ranges[n_ranges] = (phys, len);
+                            n_ranges += 1;
+                        }
                     }
                 }
             }
@@ -12678,41 +12785,32 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             (false, false, false)
         } else if iw_has_unknown && !need_ranges {
             (true, false, false)
-        } else if need_ranges && n_ranges > 0 {
-            let batch_slice = &batch_ranges[..n_ranges];
+        } else if need_ranges
+            && (n_ranges > 0 || n_ssbo_ranges > 0 || n_iw_ranges > 0 || iw_has_unknown)
+        {
             let iw_hit = if iw_has_unknown {
                 true
-            } else if iw_need_check {
-                // Check whole 4 KiB pages against `image_writes` for the batch filter so pages
-                // cached in `cbuf_not_owed_pages` are guaranteed free of any report/image write
-                // across the entire 4 KiB page (matching `insert_report_with_kind`'s page-cover
-                // fast path); the rare `any_owed` per-item loop still checks exact byte ranges.
-                let mut page_ranges = [(0_u64, 0_u64); 32];
-                for (dst, &(r_pa, r_len)) in page_ranges.iter_mut().zip(batch_slice.iter()) {
-                    let p0 = r_pa & !0xFFF_u64;
-                    let p1_end = r_pa
-                        .saturating_add(r_len.saturating_sub(1))
-                        .saturating_add(0x1000)
-                        & !0xFFF_u64;
-                    *dst = (p0, p1_end.saturating_sub(p0));
-                }
+            } else if n_iw_ranges > 0 {
                 self.image_writes
-                    .overlaps_after(&page_ranges[..n_ranges], consumed)
+                    .overlaps_after(&iw_ranges[..n_iw_ranges], consumed)
             } else {
                 false
             };
-            (
-                iw_hit,
-                surf_active && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(batch_slice)),
-                ssbo_active
-                    && land_handle.is_some_and(|h| h.overlaps_dirty_ssbo_phys_ranges(batch_slice)),
-            )
+            let surf_hit = n_ranges > 0
+                && surf_active
+                && land_handle.is_some_and(|h| h.overlaps_dirty_phys_ranges(&batch_ranges[..n_ranges]));
+            let ssbo_hit = n_ssbo_ranges > 0
+                && ssbo_active
+                && land_handle.is_some_and(|h| {
+                    h.overlaps_dirty_ssbo_phys_ranges(&ssbo_ranges[..n_ssbo_ranges])
+                });
+            (iw_hit, surf_hit, ssbo_hit)
         } else {
             (false, false, false)
         };
 
         let any_owed = any_iw || any_surf || any_ssbo;
-        if !any_owed
+        if !any_surf
             && not_owed_gen != 0
             && n_ranges > 0
             && let Some(ref mut s) = scratch
@@ -12790,10 +12888,6 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     out[i] = ConstantsAheadCheck::Clean;
                     continue;
                 }
-            }
-            if !scratch_attempted {
-                scratch = self.inner.scratch.try_borrow_mut().ok();
-                scratch_attempted = true;
             }
             let bulk_gen = scratch.as_ref().map_or(0, |s| s.inline_bulk_gen);
             let p0 = phys >> 12;
@@ -13844,9 +13938,7 @@ impl AsyncGpuPipelineBackend {
             let image_thread = std::thread::Builder::new()
                 .name(String::from("viberden-gpu-image"))
                 .spawn(move || {
-                    if img_mask != 0 {
-                        let _ = pin_current_thread_to_mask(img_mask);
-                    }
+                    let _ = pin_current_thread_to_mask(img_mask);
                     let _gpu_stage_guard = GpuStageThreadGuard::enter();
                     let _img_stage_guard = ImageStageThreadGuard::enter();
                     let _front_disconnect = BackProgressDisconnectGuard {
@@ -14844,9 +14936,7 @@ impl AsyncGpuPipelineBackend {
             let back_thread = std::thread::Builder::new()
                 .name(String::from("viberden-gpu-back"))
                 .spawn(move || {
-                    if data_mask != 0 {
-                        let _ = pin_current_thread_to_mask(data_mask);
-                    }
+                    let _ = pin_current_thread_to_mask(data_mask);
                     let _gpu_stage_guard = GpuStageThreadGuard::enter();
                     let mut persistent_guards = Vec::with_capacity(back_hosts.len());
                     for host in &back_hosts {
@@ -16321,9 +16411,7 @@ impl AsyncGpuPipelineBackend {
         let front_thread = std::thread::Builder::new()
             .name(String::from("viberden-gpu-front"))
             .spawn(move || {
-                if placement.gpu_front != 0 {
-                    let _ = pin_current_thread_to_mask(placement.gpu_front);
-                }
+                let _ = pin_current_thread_to_mask(placement.gpu_front);
                 let _gpu_stage_guard = GpuStageThreadGuard::enter();
                 let back_tx_guard = FrontBackTxShutdownGuard { back_tx };
                 let mut persistent_guards = Vec::with_capacity(front_hosts.len());

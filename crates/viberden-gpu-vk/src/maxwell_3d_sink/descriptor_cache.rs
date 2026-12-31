@@ -214,16 +214,24 @@ struct CachedTicPage {
     slots: Box<[Option<CachedTicSlot>]>,
 }
 
+const TIC_FLAT_PAGES: usize = 512;
+const TSC_FLAT_PAGES: usize = 64;
+
 /// Per-4KiB-page RO-armed cache for Maxwell TIC/TSC descriptor pools, with an O(1) fast path for
 /// uploaded static textures (`fast_static`) that bypasses descriptor reads, decoding, resident RT
 /// matching, and `TextureDecodeCache` hash lookups when page/region epochs are unchanged.
-#[derive(Default)]
 pub(super) struct DescriptorPoolCache {
     gmmu_gen: Option<u64>,
     host_epoch: Option<u64>,
     submit_seq: u64,
-    tsc_pages: FxHashMap<u64, CachedTscPage>,
-    tic_pages: FxHashMap<u64, CachedTicPage>,
+    tsc_arena: Vec<Option<(u64, CachedTscPage)>>,
+    tsc_pages: FxHashMap<u64, u32>,
+    tsc_flat_base: u64,
+    tsc_flat: Box<[u32; TSC_FLAT_PAGES]>,
+    tic_arena: Vec<Option<(u64, CachedTicPage)>>,
+    tic_pages: FxHashMap<u64, u32>,
+    tic_flat_base: u64,
+    tic_flat: Box<[u32; TIC_FLAT_PAGES]>,
     /// Page and place in it of each [`CachedTicSlot::Unmapped`], and the mappings when the first of
     /// them was looked at. The epochs above do not count new mappings.
     unmapped: FxHashSet<(u64, usize)>,
@@ -231,6 +239,28 @@ pub(super) struct DescriptorPoolCache {
     /// Refcount of cached TIC/TSC descriptor pages indexed by physical 4 KiB page number (`pa >> 12`).
     cached_desc_pages: FxHashMap<u64, u32>,
     pub(super) perf: Option<Arc<crate::maxwell_3d::Vk3dPerfAtomics>>,
+}
+
+impl Default for DescriptorPoolCache {
+    fn default() -> Self {
+        Self {
+            gmmu_gen: None,
+            host_epoch: None,
+            submit_seq: 0,
+            tsc_arena: Vec::new(),
+            tsc_pages: FxHashMap::default(),
+            tsc_flat_base: 0,
+            tsc_flat: Box::new([u32::MAX; TSC_FLAT_PAGES]),
+            tic_arena: Vec::new(),
+            tic_pages: FxHashMap::default(),
+            tic_flat_base: 0,
+            tic_flat: Box::new([u32::MAX; TIC_FLAT_PAGES]),
+            unmapped: FxHashSet::default(),
+            unmapped_at: (None, None),
+            cached_desc_pages: FxHashMap::default(),
+            perf: None,
+        }
+    }
 }
 
 impl DescriptorPoolCache {
@@ -260,12 +290,123 @@ impl DescriptorPoolCache {
         }
     }
 
+    #[inline]
+    fn tsc_flat_slot(&self, page_va: u64) -> Option<usize> {
+        let base = self.tsc_flat_base;
+        if base == 0 || page_va < base {
+            return None;
+        }
+        let idx = ((page_va - base) >> 12) as usize;
+        (idx < TSC_FLAT_PAGES).then_some(idx)
+    }
+
+    #[inline]
+    fn tic_flat_slot(&self, page_va: u64) -> Option<usize> {
+        let base = self.tic_flat_base;
+        if base == 0 || page_va < base {
+            return None;
+        }
+        let idx = ((page_va - base) >> 12) as usize;
+        (idx < TIC_FLAT_PAGES).then_some(idx)
+    }
+
+    #[inline]
+    fn lookup_tsc_idx(&self, page_va: u64) -> Option<u32> {
+        if let Some(slot) = self.tsc_flat_slot(page_va) {
+            let idx = self.tsc_flat[slot];
+            if idx != u32::MAX {
+                return Some(idx);
+            }
+            return None;
+        }
+        self.tsc_pages.get(&page_va).copied()
+    }
+
+    #[inline]
+    fn lookup_tic_idx(&self, page_va: u64) -> Option<u32> {
+        if let Some(slot) = self.tic_flat_slot(page_va) {
+            let idx = self.tic_flat[slot];
+            if idx != u32::MAX {
+                return Some(idx);
+            }
+            return None;
+        }
+        self.tic_pages.get(&page_va).copied()
+    }
+
+    fn clear_tsc_pages(&mut self) {
+        self.tsc_arena.clear();
+        self.tsc_pages.clear();
+        self.tsc_flat_base = 0;
+        self.tsc_flat.fill(u32::MAX);
+    }
+
+    fn clear_tic_pages(&mut self) {
+        self.tic_arena.clear();
+        self.tic_pages.clear();
+        self.tic_flat_base = 0;
+        self.tic_flat.fill(u32::MAX);
+    }
+
+    fn remove_tsc_page(&mut self, page_va: u64) -> Option<CachedTscPage> {
+        let idx = self.tsc_pages.remove(&page_va)?;
+        if let Some(slot) = self.tsc_flat_slot(page_va) {
+            self.tsc_flat[slot] = u32::MAX;
+        }
+        self.tsc_arena
+            .get_mut(idx as usize)
+            .and_then(Option::take)
+            .map(|(_, p)| p)
+    }
+
+    fn remove_tic_page(&mut self, page_va: u64) -> Option<CachedTicPage> {
+        let idx = self.tic_pages.remove(&page_va)?;
+        if let Some(slot) = self.tic_flat_slot(page_va) {
+            self.tic_flat[slot] = u32::MAX;
+        }
+        self.tic_arena
+            .get_mut(idx as usize)
+            .and_then(Option::take)
+            .map(|(_, p)| p)
+    }
+
+    fn insert_tsc_page(&mut self, pool_base: u64, page_va: u64, page: CachedTscPage) {
+        if self.tsc_flat_base == 0 && pool_base != 0 {
+            self.tsc_flat_base = pool_base & !0xFFF;
+        }
+        if let Some(prev) = self.remove_tsc_page(page_va) {
+            Self::dec_desc_page(&mut self.cached_desc_pages, prev.phys_base);
+        }
+        let idx = self.tsc_arena.len() as u32;
+        self.tsc_arena.push(Some((page_va, page)));
+        self.tsc_pages.insert(page_va, idx);
+        if let Some(slot) = self.tsc_flat_slot(page_va) {
+            self.tsc_flat[slot] = idx;
+        }
+    }
+
+    fn insert_tic_page(&mut self, pool_base: u64, page_va: u64, page: CachedTicPage) -> usize {
+        if self.tic_flat_base == 0 && pool_base != 0 {
+            self.tic_flat_base = pool_base & !0xFFF;
+        }
+        if let Some(prev) = self.remove_tic_page(page_va) {
+            Self::dec_desc_page(&mut self.cached_desc_pages, prev.phys_base);
+        }
+        let idx = self.tic_arena.len();
+        self.tic_arena.push(Some((page_va, page)));
+        self.tic_pages.insert(page_va, idx as u32);
+        if let Some(slot) = self.tic_flat_slot(page_va) {
+            self.tic_flat[slot] = idx as u32;
+        }
+        idx
+    }
+
     fn rebuild_desc_pages(&mut self) {
         self.cached_desc_pages.clear();
-        for page in self.tsc_pages.values() {
+        for (_, page) in self.tsc_arena.iter().flatten() {
             Self::inc_desc_page(&mut self.cached_desc_pages, page.phys_base);
         }
-        for page in self.tic_pages.values() {
+        for (_, page) in self.tic_arena.iter().flatten() {
             Self::inc_desc_page(&mut self.cached_desc_pages, page.phys_base);
         }
     }
@@ -310,27 +451,53 @@ impl DescriptorPoolCache {
                     &mut inval_vas,
                     &mut inval_phys,
                 ) {
-                    self.tsc_pages.retain(|&page_va, page| {
-                        !va_range_overlaps_any(page_va, 4096, &inval_vas)
-                            && !page_stamps_overlap_phys(
-                                std::slice::from_ref(&page.page_stamp),
-                                &inval_phys,
-                            )
-                    });
-                    self.tic_pages.retain(|&page_va, page| {
-                        !va_range_overlaps_any(page_va, 4096, &inval_vas)
-                            && !page_stamps_overlap_phys(
-                                std::slice::from_ref(&page.page_stamp),
-                                &inval_phys,
-                            )
-                    });
+                    let tsc_base = self.tsc_flat_base;
+                    for entry in &mut self.tsc_arena {
+                        if let Some((page_va, page)) = entry.as_ref()
+                            && (va_range_overlaps_any(*page_va, 4096, &inval_vas)
+                                || page_stamps_overlap_phys(
+                                    std::slice::from_ref(&page.page_stamp),
+                                    &inval_phys,
+                                ))
+                        {
+                            let va = *page_va;
+                            self.tsc_pages.remove(&va);
+                            if tsc_base != 0 && va >= tsc_base {
+                                let slot = ((va - tsc_base) >> 12) as usize;
+                                if slot < TSC_FLAT_PAGES {
+                                    self.tsc_flat[slot] = u32::MAX;
+                                }
+                            }
+                            *entry = None;
+                        }
+                    }
+                    let tic_base = self.tic_flat_base;
+                    for entry in &mut self.tic_arena {
+                        if let Some((page_va, page)) = entry.as_ref()
+                            && (va_range_overlaps_any(*page_va, 4096, &inval_vas)
+                                || page_stamps_overlap_phys(
+                                    std::slice::from_ref(&page.page_stamp),
+                                    &inval_phys,
+                                ))
+                        {
+                            let va = *page_va;
+                            self.tic_pages.remove(&va);
+                            if tic_base != 0 && va >= tic_base {
+                                let slot = ((va - tic_base) >> 12) as usize;
+                                if slot < TIC_FLAT_PAGES {
+                                    self.tic_flat[slot] = u32::MAX;
+                                }
+                            }
+                            *entry = None;
+                        }
+                    }
                     incrementally_retained = true;
                     self.rebuild_desc_pages();
                 }
             }
             if !incrementally_retained {
-                self.tsc_pages.clear();
-                self.tic_pages.clear();
+                self.clear_tsc_pages();
+                self.clear_tic_pages();
                 self.cached_desc_pages.clear();
             }
             self.gmmu_gen = Some(cur_gmmu);
@@ -341,14 +508,17 @@ impl DescriptorPoolCache {
 
     /// Forgets the headers that named nothing for lack of memory, which may have some now.
     fn look_at_unmapped_again(&mut self) {
-        for (page_va, slot_idx) in self.unmapped.drain() {
-            let page = self.tic_pages.get_mut(&page_va);
-            if let Some(slot) = page.and_then(|page| page.slots.get_mut(slot_idx))
+        let mut drained = std::mem::take(&mut self.unmapped);
+        for (page_va, slot_idx) in drained.drain() {
+            if let Some(idx) = self.lookup_tic_idx(page_va)
+                && let Some(Some((_, page))) = self.tic_arena.get_mut(idx as usize)
+                && let Some(slot) = page.slots.get_mut(slot_idx)
                 && matches!(slot, Some(CachedTicSlot::Unmapped { .. }))
             {
                 *slot = None;
             }
         }
+        self.unmapped = drained;
     }
 
     fn arm_desc_page(
@@ -433,16 +603,16 @@ impl DescriptorPoolCache {
         }
         let slot_idx = ((desc_va & 0xFFF) >> 5) as usize;
         let slot_bit = 1u128 << slot_idx;
-        if let Some(page) = self.tsc_pages.get_mut(&page_va) {
+        if let Some(tsc_idx) = self.lookup_tsc_idx(page_va)
+            && let Some(Some((_, page))) = self.tsc_arena.get_mut(tsc_idx as usize)
+        {
             let is_shared = page.shared_write_page;
             let fast_clean = if is_shared {
                 page.validated_at_submit == self.submit_seq
                     && (page.validated_at_global == epochs.global
-                        || (epochs.non_inline.is_some()
-                            && page.non_inline_epoch == epochs.non_inline
-                            && inline_epochs.is_some_and(|tbl| {
-                                tbl.span_clean(page.phys_base >> 12, 1, page.inline_page_seq)
-                            })))
+                        || inline_epochs.is_some_and(|tbl| {
+                            tbl.span_clean(page.phys_base >> 12, 1, page.inline_page_seq)
+                        }))
             } else {
                 page.validated_at_global == epochs.global
                     || (epochs.armed.is_some() && page.armed_epoch == epochs.armed)
@@ -525,7 +695,7 @@ impl DescriptorPoolCache {
                             Self::inc_desc_page(&mut self.cached_desc_pages, armed.phys_base);
                         }
                     } else {
-                        if let Some(removed) = self.tsc_pages.remove(&page_va) {
+                        if let Some(removed) = self.remove_tsc_page(page_va) {
                             Self::dec_desc_page(&mut self.cached_desc_pages, removed.phys_base);
                         }
                         return Ok(None);
@@ -634,7 +804,7 @@ impl DescriptorPoolCache {
             )));
         }
         if self.tsc_pages.len() >= Self::MAX_TSC_PAGES {
-            self.tsc_pages.clear();
+            self.clear_tsc_pages();
             self.rebuild_desc_pages();
         }
         let mut samplers = Box::new([None; 128]);
@@ -642,7 +812,8 @@ impl DescriptorPoolCache {
             *sampler = Some((cfg, words));
         }
         let (reg_idx, reg_ep, stamp) = (armed.reg_idx, armed.reg_ep, armed.stamp);
-        if let Some(prev) = self.tsc_pages.insert(
+        self.insert_tsc_page(
+            pool.address.get(),
             page_va,
             CachedTscPage {
                 region_idx: reg_idx,
@@ -660,9 +831,7 @@ impl DescriptorPoolCache {
                 shared_write_page: false,
                 samplers,
             },
-        ) {
-            Self::dec_desc_page(&mut self.cached_desc_pages, prev.phys_base);
-        }
+        );
         Self::inc_desc_page(&mut self.cached_desc_pages, armed.phys_base);
         Ok(Some((
             cfg,
@@ -711,50 +880,18 @@ impl DescriptorPoolCache {
         }
         let slot_idx = ((desc_va & 0xFFF) >> 5) as usize;
         let slot_bit = 1u128 << slot_idx;
-        if self.tic_pages.len() >= Self::MAX_TIC_PAGES && !self.tic_pages.contains_key(&page_va) {
-            self.tic_pages.clear();
-            self.rebuild_desc_pages();
-        }
-        let page = match self.tic_pages.entry(page_va) {
-            std::collections::hash_map::Entry::Vacant(vac) => {
-                let Some(armed) =
-                    Self::arm_desc_page(page_va, epochs, dirty_ssbos, self.perf.as_deref(), bus)
-                else {
-                    return Ok(None);
-                };
-                Self::inc_desc_page(&mut self.cached_desc_pages, armed.phys_base);
-                let slots: Box<[Option<CachedTicSlot>]> = (0..128)
-                    .map(|_| None)
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice();
-                vac.insert(CachedTicPage {
-                    region_idx: armed.reg_idx,
-                    region_epoch: armed.reg_ep,
-                    armed_epoch: armed.armed_ep,
-                    armed_region_epoch: armed.armed_reg_ep,
-                    non_inline_epoch: epochs.non_inline,
-                    inline_page_seq: epochs.inline_seq,
-                    phys_base: armed.phys_base,
-                    page_stamp: armed.stamp,
-                    validated_at_global: epochs.global,
-                    validated_at_submit: self.submit_seq,
-                    dirty_mask: 0,
-                    inval_count: 0,
-                    shared_write_page: false,
-                    slots,
-                })
-            }
-            std::collections::hash_map::Entry::Occupied(mut occ) => {
-                let page = occ.get_mut();
+        let existing_idx = self.lookup_tic_idx(page_va);
+        let arena_idx = if let Some(idx) = existing_idx {
+            let idx_u = idx as usize;
+            let mut drop_page = false;
+            if let Some(Some((_, page))) = self.tic_arena.get_mut(idx_u) {
                 let is_shared = page.shared_write_page;
                 let fast_clean = if is_shared {
                     page.validated_at_submit == self.submit_seq
                         && (page.validated_at_global == epochs.global
-                            || (epochs.non_inline.is_some()
-                                && page.non_inline_epoch == epochs.non_inline
-                                && inline_epochs.is_some_and(|tbl| {
-                                    tbl.span_clean(page.phys_base >> 12, 1, page.inline_page_seq)
-                                })))
+                            || inline_epochs.is_some_and(|tbl| {
+                                tbl.span_clean(page.phys_base >> 12, 1, page.inline_page_seq)
+                            }))
                 } else {
                     page.validated_at_global == epochs.global
                         || (epochs.armed.is_some() && page.armed_epoch == epochs.armed)
@@ -842,18 +979,64 @@ impl DescriptorPoolCache {
                                 Self::inc_desc_page(&mut self.cached_desc_pages, armed.phys_base);
                             }
                         } else {
-                            let removed = occ.remove();
-                            Self::dec_desc_page(&mut self.cached_desc_pages, removed.phys_base);
-                            return Ok(None);
+                            drop_page = true;
                         }
-                        page.validated_at_global = epochs.global;
-                        page.non_inline_epoch = epochs.non_inline;
-                        page.inline_page_seq = epochs.inline_seq;
-                        page.validated_at_submit = self.submit_seq;
+                        if !drop_page {
+                            page.validated_at_global = epochs.global;
+                            page.non_inline_epoch = epochs.non_inline;
+                            page.inline_page_seq = epochs.inline_seq;
+                            page.validated_at_submit = self.submit_seq;
+                        }
                     }
                 }
-                occ.into_mut()
+            } else {
+                return Ok(None);
             }
+            if drop_page {
+                if let Some(removed) = self.remove_tic_page(page_va) {
+                    Self::dec_desc_page(&mut self.cached_desc_pages, removed.phys_base);
+                }
+                return Ok(None);
+            }
+            idx_u
+        } else {
+            if self.tic_pages.len() >= Self::MAX_TIC_PAGES {
+                self.clear_tic_pages();
+                self.rebuild_desc_pages();
+            }
+            let Some(armed) =
+                Self::arm_desc_page(page_va, epochs, dirty_ssbos, self.perf.as_deref(), bus)
+            else {
+                return Ok(None);
+            };
+            Self::inc_desc_page(&mut self.cached_desc_pages, armed.phys_base);
+            let slots: Box<[Option<CachedTicSlot>]> = (0..128)
+                .map(|_| None)
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            self.insert_tic_page(
+                pool.address.get(),
+                page_va,
+                CachedTicPage {
+                    region_idx: armed.reg_idx,
+                    region_epoch: armed.reg_ep,
+                    armed_epoch: armed.armed_ep,
+                    armed_region_epoch: armed.armed_reg_ep,
+                    non_inline_epoch: epochs.non_inline,
+                    inline_page_seq: epochs.inline_seq,
+                    phys_base: armed.phys_base,
+                    page_stamp: armed.stamp,
+                    validated_at_global: epochs.global,
+                    validated_at_submit: self.submit_seq,
+                    dirty_mask: 0,
+                    inval_count: 0,
+                    shared_write_page: false,
+                    slots,
+                },
+            )
+        };
+        let Some(Some((_, page))) = self.tic_arena.get_mut(arena_idx) else {
+            return Ok(None);
         };
         let is_shared = page.shared_write_page;
         let phys_base = page.phys_base;

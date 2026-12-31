@@ -906,11 +906,108 @@ pub fn global_image_write_wait_causes() -> (u64, u64, u64) {
     )
 }
 
+/// Lock-free snapshot of `SharedImageWrites` bounding boxes and bloom filters captured once per
+/// draw so `DataGpuMemoryBus::verify_constants_ahead_batch` can fast-reject disjoint constant
+/// buffers in ~3 instructions with zero per-cbuf atomics and zero mutexes.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageWritesQuickSnapshot {
+    has_known: bool,
+    min_pa: u64,
+    max_pa: u64,
+    bloom: [u64; PHYS_MASK_WORDS],
+    has_report: bool,
+    rep_uncertain: bool,
+    rep_min: u64,
+    rep_max: u64,
+    rep_exact_count: usize,
+    rep_exact_pages: [u64; REPORT_EXACT_PAGES],
+    rep_bloom: [u64; PHYS_MASK_WORDS],
+}
+
+impl Default for ImageWritesQuickSnapshot {
+    fn default() -> Self {
+        Self {
+            has_known: false,
+            min_pa: u64::MAX,
+            max_pa: 0,
+            bloom: [0; PHYS_MASK_WORDS],
+            has_report: false,
+            rep_uncertain: false,
+            rep_min: u64::MAX,
+            rep_max: 0,
+            rep_exact_count: 0,
+            rep_exact_pages: [0; REPORT_EXACT_PAGES],
+            rep_bloom: [0; PHYS_MASK_WORDS],
+        }
+    }
+}
+
+impl ImageWritesQuickSnapshot {
+    /// Conservative lock-free overlap test against `[pa, pa + len)`. Returns `false` only when
+    /// guaranteed disjoint from all active known writes and unconsumed report writes.
+    #[inline]
+    #[must_use]
+    pub fn may_overlap_range(&self, pa: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let end = pa.saturating_add(len);
+        if self.has_report {
+            if self.rep_uncertain {
+                return true;
+            }
+            if pa < self.rep_max && self.rep_min < end {
+                if self.rep_exact_count <= REPORT_EXACT_PAGES {
+                    let p0 = pa >> 12;
+                    let p1 = end.saturating_sub(1) >> 12;
+                    if self.rep_exact_pages[..self.rep_exact_count]
+                        .iter()
+                        .any(|&rp| rp >= p0 && rp <= p1)
+                    {
+                        return true;
+                    }
+                } else {
+                    let m = SharedImageWrites::report_page_mask(pa, end);
+                    if ((self.rep_bloom[0] & m[0])
+                        | (self.rep_bloom[1] & m[1])
+                        | (self.rep_bloom[2] & m[2])
+                        | (self.rep_bloom[3] & m[3]))
+                        != 0
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if !self.has_known || pa >= self.max_pa || self.min_pa >= end {
+            return false;
+        }
+        let c0 = pa >> CHUNK_SHIFT;
+        let c1 = end.saturating_sub(1) >> CHUNK_SHIFT;
+        if c1.saturating_sub(c0) >= MAX_MASK_CHUNKS_PER_RANGE {
+            return true;
+        }
+        let mut c = c0;
+        while c <= c1 {
+            let bit = ((c ^ (c >> 9)) & 255) as usize;
+            if (self.bloom[bit >> 6] & (1_u64 << (bit & 63))) != 0 {
+                return true;
+            }
+            c = c.saturating_add(1);
+        }
+        false
+    }
+}
+
 /// Lock-free fast-reject wrapper around [`ImageWritesInFlight`] shared between `SplitDataStage`
 /// and `DataGpuMemoryBus`.
 #[derive(Debug)]
 pub struct SharedImageWrites {
     active_count: AtomicU64,
+    /// Monotonic generation bumped in [`Self::publish_from`] whenever known-range metadata
+    /// (`active_count`, `min_pa`, `max_pa`, `bloom`) changes so callers can cache
+    /// [`ImageWritesQuickSnapshot`] across draws without repeating seqlock fences.
+    known_publish_gen: AtomicU64,
     /// Monotonic counter bumped whenever a new known range, report, or unknown-range write is
     /// recorded (used by `DataGpuMemoryBus` to memoize non-overlapping constant-buffer pages).
     write_gen: AtomicU64,
@@ -980,10 +1077,10 @@ impl Default for ReportMeta {
 
 #[derive(Debug)]
 struct ReportRunsInner {
-    all: Vec<ReportRun>,
+    all: VecDeque<ReportRun>,
     all_prune_at: usize,
     all_meta: ReportMeta,
-    unknown: Vec<ReportRun>,
+    unknown: VecDeque<ReportRun>,
     unknown_prune_at: usize,
     unknown_meta: ReportMeta,
 }
@@ -991,10 +1088,10 @@ struct ReportRunsInner {
 impl Default for ReportRunsInner {
     fn default() -> Self {
         Self {
-            all: Vec::new(),
+            all: VecDeque::new(),
             all_prune_at: 32,
             all_meta: ReportMeta::default(),
-            unknown: Vec::new(),
+            unknown: VecDeque::new(),
             unknown_prune_at: 32,
             unknown_meta: ReportMeta::default(),
         }
@@ -1045,6 +1142,7 @@ impl SharedImageWrites {
     pub fn new() -> Self {
         Self {
             active_count: AtomicU64::new(0),
+            known_publish_gen: AtomicU64::new(1),
             write_gen: AtomicU64::new(1),
             unknown_op: AtomicU64::new(0),
             min_pa: AtomicU64::new(u64::MAX),
@@ -1158,10 +1256,10 @@ impl SharedImageWrites {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "updates one ReportRun list and publishes its lock-free atomic bbox+bloom+exact pages under the caller's lock"
+        reason = "updates one ReportRun deque and publishes its lock-free atomic bbox+bloom+exact pages under the caller's lock"
     )]
     fn push_report_run_unlocked(
-        runs: &mut Vec<ReportRun>,
+        runs: &mut VecDeque<ReportRun>,
         prune_at: &mut usize,
         meta: &mut ReportMeta,
         last_atomic: &AtomicU64,
@@ -1187,7 +1285,7 @@ impl SharedImageWrites {
         // the new run's page metadata.
         if last_atomic.load(Ordering::Relaxed) <= images_seq {
             if runs.len() == 1
-                && let Some(only) = runs.first_mut()
+                && let Some(only) = runs.front_mut()
                 && pa >= only.start
                 && end <= only.end
             {
@@ -1196,7 +1294,7 @@ impl SharedImageWrites {
                 return true;
             }
             runs.clear();
-            runs.push(ReportRun {
+            runs.push_back(ReportRun {
                 op_seq,
                 start: pa,
                 end,
@@ -1242,119 +1340,77 @@ impl SharedImageWrites {
             last_atomic.store(op_seq, Ordering::Release);
             return true;
         }
-        // O(1) L0 hit: check the last touched run first (catches monotonic/repeated ring writes).
-        if let Some(last) = runs.get_mut(meta.last_hit)
-            && last.op_seq > images_seq
-            && pa >= last.start
-            && end <= last.end
-        {
-            last.op_seq = op_seq;
-            last_atomic.store(op_seq, Ordering::Release);
-            return false;
+        // O(1) amortized drain of retired entries from the front of the op_seq-ordered deque
+        // (eliminates O(N) sorted-Vec `splice` memmoves on 300k+ report insertions).
+        let mut popped = 0_usize;
+        while runs.front().is_some_and(|r| r.op_seq <= images_seq) {
+            let _ = runs.pop_front();
+            popped = popped.saturating_add(1);
         }
-        // Maintain `runs` sorted by `start` and disjoint (`prev.end + REPORT_GAP < cur.start`) so
-        // scattered/round-robin report buffers resolve in O(log N) instead of O(N) linear scans.
+        // O(1) coalesce into the last 4 live runs (handles monotonic rings and repeated slots
+        // with zero memmove; `op_seq` stays monotonic at the back and safe for `pop_front`).
+        let mut cover_pg_ok = false;
+        let mut merged_into_recent = false;
         let end_gap = end.saturating_add(REPORT_GAP);
-        let idx = runs.partition_point(|r| r.end.saturating_add(REPORT_GAP) < pa);
-        let mut hi = idx;
-        while let Some(r) = runs.get(hi) {
-            if r.start > end_gap {
+        for run in runs.iter_mut().rev().take(4) {
+            if run.op_seq > images_seq
+                && run.end.saturating_add(REPORT_GAP) >= pa
+                && run.start <= end_gap
+            {
+                if pa_pg_start >= page_start(run.start) && pa_pg_end <= page_end(run.end) {
+                    cover_pg_ok = true;
+                }
+                run.start = run.start.min(pa);
+                run.end = run.end.max(end);
+                run.op_seq = op_seq;
+                merged_into_recent = true;
                 break;
             }
-            hi = hi.saturating_add(1);
         }
-        if hi == idx.saturating_add(1)
-            && let Some(run) = runs.get_mut(idx)
-            && run.op_seq > images_seq
-            && pa >= run.start
-            && end <= run.end
-        {
-            run.op_seq = op_seq;
-            meta.last_hit = idx;
-            last_atomic.store(op_seq, Ordering::Release);
-            return false;
+        if !merged_into_recent {
+            runs.push_back(ReportRun {
+                op_seq,
+                start: pa,
+                end,
+            });
         }
-        let mut merged_start = pa;
-        let mut merged_end = end;
-        let mut cover_pg_ok = false;
-        let mut any_stale_dropped = false;
-        if let Some(slice) = runs.get(idx..hi) {
-            if slice.len() == 1
-                && slice[0].op_seq > images_seq
-                && pa_pg_start >= page_start(slice[0].start)
-                && pa_pg_end <= page_end(slice[0].end)
-            {
-                cover_pg_ok = true;
-            }
-            for r in slice {
-                if r.op_seq > images_seq {
-                    merged_start = merged_start.min(r.start);
-                    merged_end = merged_end.max(r.end);
-                } else {
-                    any_stale_dropped = true;
-                }
-            }
-        }
-        let merged = ReportRun {
-            op_seq,
-            start: merged_start,
-            end: merged_end,
-        };
-        if hi == idx.saturating_add(1) {
-            if let Some(slot) = runs.get_mut(idx) {
-                *slot = merged;
-            }
-        } else {
-            runs.splice(idx..hi, std::iter::once(merged));
-        }
-        meta.last_hit = idx;
-        if cover_pg_ok && !any_stale_dropped {
-            last_atomic.store(op_seq, Ordering::Release);
-            return false;
-        }
-        let (new_min, new_max, new_bloom, new_exact_count, new_exact) = if runs.len() >= *prune_at {
+        let mut pruned_rebuild = false;
+        if runs.len() >= *prune_at {
             let before_len = runs.len();
             runs.retain(|run| run.op_seq > images_seq);
-            let pruned = runs.len() < before_len;
-            meta.last_hit = runs.partition_point(|r| r.start < merged_start);
-            // Amortized O(1) prune threshold: never cap below `runs.len() * 2` when >64 live
-            // report runs are in flight simultaneously.
+            pruned_rebuild = runs.len() < before_len;
             *prune_at = runs.len().saturating_mul(2).max(64);
-            if pruned {
-                let mut mn = u64::MAX;
-                let mut mx = 0_u64;
-                let mut b = [0_u64; PHYS_MASK_WORDS];
-                let mut ex_n = 0_usize;
-                let mut ex = [0_u64; REPORT_EXACT_PAGES];
-                for r in runs.iter() {
-                    mn = mn.min(page_start(r.start));
-                    mx = mx.max(page_end(r.end));
-                    let m = Self::report_page_mask(r.start, r.end);
-                    b[0] |= m[0];
-                    b[1] |= m[1];
-                    b[2] |= m[2];
-                    b[3] |= m[3];
-                    Self::add_exact_report_pages(&mut ex, &mut ex_n, r.start, r.end);
-                }
-                (mn, mx, b, ex_n, ex)
-            } else {
-                let m = Self::report_page_mask(pa, end);
-                let mut ex_n = meta.exact_count;
-                let mut ex = meta.exact_pages;
-                Self::add_exact_report_pages(&mut ex, &mut ex_n, pa, end);
-                (
-                    meta.min_pa.min(pa_pg_start),
-                    meta.max_pa.max(pa_pg_end),
-                    [
-                        meta.bloom[0] | m[0],
-                        meta.bloom[1] | m[1],
-                        meta.bloom[2] | m[2],
-                        meta.bloom[3] | m[3],
-                    ],
-                    ex_n,
-                    ex,
-                )
+        } else if popped > 0 {
+            meta.last_hit = meta.last_hit.saturating_add(popped);
+            if meta.last_hit >= 16 || runs.len() <= 8 {
+                meta.last_hit = 0;
+                pruned_rebuild = true;
             }
+        }
+        if cover_pg_ok && !pruned_rebuild {
+            last_atomic.store(op_seq, Ordering::Release);
+            return false;
+        }
+        let (new_min, new_max, new_bloom, new_exact_count, new_exact) = if pruned_rebuild {
+            let mut mn = u64::MAX;
+            let mut mx = 0_u64;
+            let mut b = [0_u64; PHYS_MASK_WORDS];
+            let mut ex_n = 0_usize;
+            let mut ex = [0_u64; REPORT_EXACT_PAGES];
+            for r in runs.iter() {
+                if r.op_seq <= images_seq {
+                    continue;
+                }
+                mn = mn.min(page_start(r.start));
+                mx = mx.max(page_end(r.end));
+                let m = Self::report_page_mask(r.start, r.end);
+                b[0] |= m[0];
+                b[1] |= m[1];
+                b[2] |= m[2];
+                b[3] |= m[3];
+                Self::add_exact_report_pages(&mut ex, &mut ex_n, r.start, r.end);
+            }
+            (mn, mx, b, ex_n, ex)
         } else {
             let m = Self::report_page_mask(pa, end);
             let mut ex_n = meta.exact_count;
@@ -1591,23 +1647,26 @@ impl SharedImageWrites {
 
     #[inline]
     fn max_overlapping_run(
-        runs: &[ReportRun],
+        runs: &VecDeque<ReportRun>,
         phys_ranges: &[(u64, u64)],
         images_seq: u64,
     ) -> Option<u64> {
         let mut best: Option<u64> = None;
-        for &(pa, len) in phys_ranges {
-            if len == 0 {
+        for run in runs.iter().rev() {
+            if run.op_seq <= images_seq {
                 continue;
             }
-            let end = pa.saturating_add(len);
-            let start_idx = runs.partition_point(|r| r.end <= pa);
-            for run in runs.get(start_idx..).unwrap_or(&[]) {
-                if run.start >= end {
-                    break;
+            if best.is_some_and(|b| run.op_seq <= b) {
+                continue;
+            }
+            for &(pa, len) in phys_ranges {
+                if len == 0 {
+                    continue;
                 }
-                if run.op_seq > images_seq {
+                let end = pa.saturating_add(len);
+                if run.start < end && pa < run.end {
                     best = Some(best.map_or(run.op_seq, |b| b.max(run.op_seq)));
+                    break;
                 }
             }
         }
@@ -1778,6 +1837,7 @@ impl SharedImageWrites {
             u64::try_from(inner.entries.len()).unwrap_or(u64::MAX),
             Ordering::Release,
         );
+        self.known_publish_gen.fetch_add(1, Ordering::Release);
         self.publish_hot_back_locked(inner);
     }
 
@@ -1970,6 +2030,94 @@ impl SharedImageWrites {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         self.sync_hot_back_locked(&mut inner);
         inner.overlaps_after(phys_ranges, images_seq)
+    }
+
+    /// Cheap 3-load cache key `(known_publish_gen, report_bbox_seq, has_report)` allowing callers
+    /// to reuse a previously captured [`ImageWritesQuickSnapshot`] across draws with zero
+    /// `fence(Acquire)` and zero `report_exact_pages`/`bloom` loads when unchanged.
+    #[inline]
+    #[must_use]
+    pub fn quick_snapshot_key(&self, images_seq: u64) -> (u64, u64, bool) {
+        (
+            self.known_publish_gen.load(Ordering::Acquire),
+            self.report_bbox_seq.load(Ordering::Acquire),
+            self.last_report.load(Ordering::Acquire) > images_seq,
+        )
+    }
+
+    /// Lock-free snapshot of active known-write and unconsumed-report bloom filters for batch
+    /// constant-buffer verification without wiping `cbuf_not_owed_pages` on every draw.
+    #[inline]
+    #[must_use]
+    pub fn quick_snapshot(&self, images_seq: u64) -> ImageWritesQuickSnapshot {
+        let has_known = self.active_count.load(Ordering::Acquire) > 0;
+        let (min_pa, max_pa, bloom) = if has_known {
+            (
+                self.min_pa.load(Ordering::Relaxed),
+                self.max_pa.load(Ordering::Relaxed),
+                [
+                    self.bloom[0].load(Ordering::Relaxed),
+                    self.bloom[1].load(Ordering::Relaxed),
+                    self.bloom[2].load(Ordering::Relaxed),
+                    self.bloom[3].load(Ordering::Relaxed),
+                ],
+            )
+        } else {
+            (u64::MAX, 0, [0; PHYS_MASK_WORDS])
+        };
+        let has_report = self.last_report.load(Ordering::Acquire) > images_seq;
+        let mut rep_uncertain = false;
+        let mut rep_min = u64::MAX;
+        let mut rep_max = 0_u64;
+        let mut rep_exact_count = 0_usize;
+        let mut rep_exact_pages = [0_u64; REPORT_EXACT_PAGES];
+        let mut rep_bloom = [0_u64; PHYS_MASK_WORDS];
+        if has_report {
+            let s1 = self.report_bbox_seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                rep_uncertain = true;
+            } else {
+                rep_min = self.report_min_pa.load(Ordering::Relaxed);
+                rep_max = self.report_max_pa.load(Ordering::Relaxed);
+                if rep_min < rep_max {
+                    rep_exact_count = usize::try_from(self.report_exact_count.load(Ordering::Relaxed))
+                        .unwrap_or(REPORT_EXACT_PAGES + 1);
+                    if rep_exact_count <= REPORT_EXACT_PAGES {
+                        for (dst, src) in rep_exact_pages
+                            .iter_mut()
+                            .zip(self.report_exact_pages.iter())
+                            .take(rep_exact_count)
+                        {
+                            *dst = src.load(Ordering::Relaxed);
+                        }
+                    } else {
+                        rep_bloom = [
+                            self.report_page_bloom[0].load(Ordering::Relaxed),
+                            self.report_page_bloom[1].load(Ordering::Relaxed),
+                            self.report_page_bloom[2].load(Ordering::Relaxed),
+                            self.report_page_bloom[3].load(Ordering::Relaxed),
+                        ];
+                    }
+                }
+                std::sync::atomic::fence(Ordering::Acquire);
+                if self.report_bbox_seq.load(Ordering::Relaxed) != s1 {
+                    rep_uncertain = true;
+                }
+            }
+        }
+        ImageWritesQuickSnapshot {
+            has_known,
+            min_pa,
+            max_pa,
+            bloom,
+            has_report,
+            rep_uncertain,
+            rep_min,
+            rep_max,
+            rep_exact_count,
+            rep_exact_pages,
+            rep_bloom,
+        }
     }
 
     /// Lock-free fast-reject overlap check returning whether any write above `images_seq` overlaps

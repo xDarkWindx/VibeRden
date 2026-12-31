@@ -131,6 +131,50 @@ impl BoundTextureMap {
         }
     }
 
+    /// Ultra-fast slot update for pre-resolved resident bank hits: updates `fast[idx]` in place
+    /// and skips bumping `mut_gen` when `(view, sampler, layout, buffer_view)` is already identical.
+    #[inline]
+    pub(super) fn set_resolved_fast(
+        &mut self,
+        stage: u8,
+        slot: u32,
+        image: vk::Image,
+        view: vk::ImageView,
+        sampler: vk::Sampler,
+    ) {
+        let val = BoundTextureSlot {
+            image,
+            view,
+            buffer_view: vk::BufferView::null(),
+            sampler,
+            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            fast_hit: None,
+        };
+        if let Some(idx) = Self::fast_idx(stage, slot) {
+            self.mark_slot_mutated(stage, slot);
+            if let Some(cell) = self.fast.get_mut(idx) {
+                let changed = cell.as_ref().is_none_or(|p| {
+                    p.view != view
+                        || p.sampler != sampler
+                        || p.layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        || p.buffer_view != vk::BufferView::null()
+                });
+                let was_none = cell.replace(val).is_none();
+                if was_none
+                    && let Ok(idx16) = u16::try_from(idx)
+                {
+                    self.fast_occupied.push(idx16);
+                }
+                if changed {
+                    self.bump_mut_gen();
+                }
+            }
+        } else {
+            self.bump_mut_gen();
+            let _ = self.overflow.insert((stage, slot), val);
+        }
+    }
+
     #[inline]
     pub(super) fn insert(
         &mut self,

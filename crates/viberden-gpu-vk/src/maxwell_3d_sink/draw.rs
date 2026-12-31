@@ -1344,6 +1344,7 @@ impl ImageStage {
         normal_textures.clear();
         let [mut vs_bank, mut fs_bank] = [StageTexBank::default(), StageTexBank::default()];
         let [vs_bank_memo, fs_bank_memo] = &mut self.stage_tex_bank_memo;
+        let [vs_last_memo, fs_last_memo] = &mut self.last_stage_tex_memo;
         let [vs_bank_seen, fs_bank_seen] = &mut self.stage_tex_bank_seen;
         let allow_bank_arc = !is_verify_mode && storage_img_ranges.is_empty();
         let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
@@ -1359,6 +1360,7 @@ impl ImageStage {
         for (
             bank,
             bank_memo,
+            last_memo,
             bank_seen,
             stage,
             bindings,
@@ -1369,6 +1371,7 @@ impl ImageStage {
             (
                 &mut vs_bank,
                 vs_bank_memo,
+                vs_last_memo,
                 vs_bank_seen,
                 cmd.first_stage,
                 &vs_tr_ref.resources.textures_2d,
@@ -1379,6 +1382,7 @@ impl ImageStage {
             (
                 &mut fs_bank,
                 fs_bank_memo,
+                fs_last_memo,
                 fs_bank_seen,
                 ShaderStage::Fragment,
                 &fs_tr_ref.resources.textures_2d,
@@ -2133,7 +2137,270 @@ impl ImageStage {
                 false
             };
             if memo_hit {
+                if let (Some(sk), Some(mh)) = (shader_key_opt, stage_memo_hash) {
+                    let pair = last_memo.entry(*sk).or_insert([0, 0]);
+                    if pair[0] != mh {
+                        pair[1] = pair[0];
+                        pair[0] = mh;
+                    }
+                }
                 continue;
+            }
+            // 2-strike admission filter: only capture & allocate a `StageTexBankMemo` entry once a
+            // `(shader_key, stage_handles)` pair has been seen at least twice, while strike-1
+            // misses use the 1..=2-slot delta-patch fast path below.
+            let admit_memo = if let Some(mh) = stage_memo_hash {
+                if bank_memo.contains_key(&mh) {
+                    true
+                } else {
+                    let tag = mh.max(1);
+                    let idx = usize::try_from(mh & 65_535).unwrap_or(0);
+                    if let Some(slot) = bank_seen.get_mut(idx) {
+                        if *slot == tag {
+                            true
+                        } else {
+                            *slot = tag;
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                }
+            } else {
+                false
+            };
+            // 1..=2-slot delta-patch fast path: on non-admitted misses for multi-texture stages
+            // (>= 4 bindings) whose handles differ from the shader's last valid `StageTexBankMemo`
+            // in only 1 or 2 slots, reuse all unchanged slots in O(1) and fetch ONLY the 1..=2
+            // changed bindings instead of re-resolving all 10..16 bindings.
+            if !admit_memo
+                && !is_verify_mode
+                && bindings.len() >= 4
+                && stage_handles.len() == bindings.len()
+                && use_snap_map_tex
+                && let (Some(sk), Some(mapping_counts), Some(cg)) =
+                    (shader_key_opt, mapping_counts, cur_global_tex)
+                && let Some(&prev_mhs) = last_memo.get(sk)
+            {
+                let mut delta_patch: Option<([usize; 2], usize)> = None;
+                for prev_mh in prev_mhs {
+                    if prev_mh == 0 {
+                        continue;
+                    }
+                    let Some(m) = bank_memo.get_mut(&prev_mh) else {
+                        continue;
+                    };
+                    if !(m.shader_key == *sk
+                        && m.handles.len() == stage_handles.len()
+                        && m.tic_pool == cmd.tic_pool
+                        && m.tsc_pool == cmd.tsc_pool
+                        && m.via_header_index == ctx.via_header_index
+                        && m.all_uploaded
+                        && m.tex_cache_eviction_gen == cur_evict_gen
+                        && m.mappings == mapping_counts.that_concern(m.memory.as_ref()))
+                    {
+                        continue;
+                    }
+                    let mut diff_idxs = [0_usize; 2];
+                    let mut diff_cnt = 0_usize;
+                    let mut too_many = false;
+                    for (bi, (&old_h, &new_h)) in
+                        m.handles.iter().zip(stage_handles.iter()).enumerate()
+                    {
+                        if old_h != new_h {
+                            if diff_cnt < 2 {
+                                diff_idxs[diff_cnt] = bi;
+                                diff_cnt += 1;
+                            } else {
+                                too_many = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !too_many && diff_cnt > 0 {
+                        let base_binding =
+                            viberden_shader::texture_2d_descriptor_binding(stage, 0);
+                        let s0 = bindings[diff_idxs[0]].binding.checked_sub(base_binding);
+                        let s1 = if diff_cnt == 2 {
+                            bindings[diff_idxs[1]].binding.checked_sub(base_binding)
+                        } else {
+                            Some(u32::MAX)
+                        };
+                        if let (Some(slot0), Some(slot1)) = (s0, s1) {
+                            let slots_disjoint = bindings.iter().enumerate().all(|(bi, b)| {
+                                bi == diff_idxs[0]
+                                    || (diff_cnt == 2 && bi == diff_idxs[1])
+                                    || b.binding
+                                        .checked_sub(base_binding)
+                                        .is_some_and(|s| s != slot0 && s != slot1)
+                            });
+                            let changes = self.mirror.changes();
+                            let untouched = |bounds: (u64, u64)| {
+                                m.seen_changes
+                                    .is_some_and(|seen| !changes.any_since(seen, bounds))
+                            };
+                            let feedback_ok = if m.fb_copies != 0 {
+                                m.active_write_ranges.as_slice() == direct_write_ranges
+                            } else {
+                                let written = |&(start, end): &(u64, u64)| {
+                                    let all = [(start, end.saturating_sub(start))];
+                                    ranges_overlap(&all, direct_write_ranges)
+                                };
+                                direct_write_ranges.is_empty()
+                                    || m.resident_bindings.iter().zip(&m.resident_bounds).all(
+                                        |(rb, bounds)| {
+                                            !written(bounds)
+                                                || rb.source.surfaces().all(|key| {
+                                                    !ranges_overlap(
+                                                        &key.phys_ranges,
+                                                        direct_write_ranges,
+                                                    )
+                                                })
+                                        },
+                                    )
+                            };
+                            let normal_ok = if m.normal_tex_phys_valid {
+                                if m.normal_tex_phys_ranges.is_empty() {
+                                    true
+                                } else {
+                                    let (min, max) = (m.normal_tex_phys_min, m.normal_tex_phys_max);
+                                    let exact_untouched = m.seen_changes.is_some_and(|seen| {
+                                        !changes.any_since_ranges(seen, &m.normal_tex_phys_ranges)
+                                    });
+                                    exact_untouched
+                                        || !self.mirror.covers_any(
+                                            &m.normal_tex_phys_ranges,
+                                            min,
+                                            max,
+                                        )
+                                }
+                            } else {
+                                untouched((0, u64::MAX))
+                            };
+                            let clean_ok = m.all_resident_dirty
+                                || (m.res_armed_epoch.is_some()
+                                    && m.res_armed_epoch == cur_armed_tex)
+                                || (!m.res_region_epochs.is_empty()
+                                    && m.res_region_epochs.is_valid(bus))
+                                || (cur_armed_tex.is_none() && m.global_write_epoch == cg);
+                            let surfaces_fast_ok = m.resident_bindings.is_empty()
+                                || (clean_ok && m.resident_bounds.iter().copied().all(untouched));
+                            let ssbo_fast_ok = !has_dirty_ssbos
+                                || m.clean_dirty_pages_gen == cur_dirty_pages_gen
+                                || m.clean_dirty_ssbo_gen == cur_dirty_ssbo_gen
+                                || (m.watched_va_min < m.watched_va_max
+                                    && !self.dirty_ssbos.may_overlap_va_lockfree(
+                                        m.watched_va_min,
+                                        m.watched_va_max.saturating_sub(m.watched_va_min),
+                                    ));
+                            let all_armed = !m.desc_pages_volatile
+                                && (m.armed_invalidation_epoch.is_some()
+                                    || cur_armed_tex.is_none());
+                            let same_submit = m.submit_seq == self.submit_seq;
+                            let can_trust_epochs = all_armed || same_submit;
+                            let non_inline_same = cur_non_inline_tex.is_some()
+                                && cur_non_inline_tex == m.non_inline_write_epoch;
+                            let volatile_same_submit_ok = m.desc_pages_volatile
+                                && same_submit
+                                && m.desc_words_valid
+                                && !m.desc_region_epochs.is_empty()
+                                && ((m.tex_region_epochs.is_empty()
+                                    && m.tex_armed_region_epochs.is_empty()
+                                    && m.tex_page_stamps.is_empty()
+                                    && m.normal_textures.iter().all(|t| t.content_id == 0))
+                                    || (m.tex_armed_invalidation_epoch.is_some()
+                                        && cur_armed_tex == m.tex_armed_invalidation_epoch)
+                                    || (!m.tex_armed_region_epochs.is_empty()
+                                        && m.tex_armed_region_epochs.is_valid(bus)))
+                                && ((non_inline_same
+                                    && m.desc_region_epochs.inline_clean_since(
+                                        &self.image_inline_page_epochs,
+                                        m.inline_page_seq,
+                                    ))
+                                    || m.desc_region_epochs.is_valid(bus));
+                            let coherent_fast_ok = m.watched_ranges.is_empty()
+                                || (m.armed_invalidation_epoch.is_some()
+                                    && cur_armed_tex == m.armed_invalidation_epoch)
+                                || (can_trust_epochs && cg == m.global_write_epoch)
+                                || (can_trust_epochs
+                                    && non_inline_same
+                                    && (cur_inline_seq_tex == m.inline_page_seq
+                                        || m.watched_region_epochs.inline_clean_since(
+                                            &self.image_inline_page_epochs,
+                                            m.inline_page_seq,
+                                        )))
+                                || volatile_same_submit_ok
+                                || (m.armed_invalidation_epoch.is_some()
+                                    && !m.watched_armed_region_epochs.is_empty()
+                                    && m.watched_armed_region_epochs.is_valid(bus))
+                                || (can_trust_epochs && m.watched_region_epochs.is_valid(bus));
+                            if slots_disjoint
+                                && feedback_ok
+                                && normal_ok
+                                && surfaces_fast_ok
+                                && ssbo_fast_ok
+                                && coherent_fast_ok
+                            {
+                                m.last_used_draw = cur_draw_seq;
+                                m.seen_changes = Some(changes.now());
+                                for t in m.normal_textures.iter() {
+                                    if t.slot != slot0 && t.slot != slot1 {
+                                        normal_textures.push(t.clone());
+                                    }
+                                }
+                                let mut kept_any_res = false;
+                                for (rb, norm) in m
+                                    .resident_bindings
+                                    .iter()
+                                    .zip(m.resident_normalized.iter().copied())
+                                {
+                                    if rb.slot != slot0 && rb.slot != slot1 {
+                                        res_tex_ctx.out_bindings.push(rb.clone());
+                                        res_tex_ctx.out_normalized.push(norm);
+                                        kept_any_res = true;
+                                    }
+                                }
+                                if kept_any_res && !m.resident_guest_ranges.is_empty() {
+                                    res_tex_ctx
+                                        .out_guest_ranges
+                                        .extend(m.resident_guest_ranges.iter().copied());
+                                }
+                                delta_patch = Some((diff_idxs, diff_cnt));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some((diff_idxs, diff_cnt)) = delta_patch {
+                    TEX_ABS_STRIKE1.fetch_add(1, Ordering::Relaxed);
+                    for &di in &diff_idxs[..diff_cnt] {
+                        let fetched_delta = fetch_maxwell_textures_2d_inner_diag(
+                            stage,
+                            &bindings[di..=di],
+                            stage_cbufs,
+                            root_tables,
+                            cmd.bindless_texture_cb_slot,
+                            ctx.via_header_index,
+                            cmd.tic_pool,
+                            cmd.tsc_pool,
+                            self.config.turing_gob_swap,
+                            bus,
+                            Some(&mut self.texture_cache),
+                            Some(&self.null_texture_bindings),
+                            Some(&mut self.scratch_buffers),
+                            Some(&mut res_tex_ctx),
+                            Some(&mut self.last_vk_error),
+                            None,
+                            None,
+                            Some(&stage_handles[di..=di]),
+                            Some(&mut self.descriptor_pool_cache),
+                            Some(&self.image_inline_page_epochs),
+                            false,
+                        )?;
+                        normal_textures.extend(fetched_delta);
+                    }
+                    continue;
+                }
             }
             let res_bind_base = res_tex_ctx.out_bindings.len();
             let res_range_base = res_tex_ctx.out_guest_ranges.len();
@@ -2162,30 +2429,6 @@ impl ImageStage {
                 all_desc_words_ok: true,
                 memory: &mut self.scratch_raw_memory,
                 all_memory_ok: true,
-            };
-            // 2-strike admission filter: only capture & allocate a `StageTexBankMemo` entry once a
-            // `(shader_key, stage_handles)` pair has been seen at least twice, preventing one-shot
-            // per-frame dynamic descriptor-ring handles from building unused memos and evicting
-            // static entries.
-            let admit_memo = if let Some(mh) = stage_memo_hash {
-                if bank_memo.contains_key(&mh) {
-                    true
-                } else {
-                    let tag = mh.max(1);
-                    let idx = usize::try_from(mh & 65_535).unwrap_or(0);
-                    if let Some(slot) = bank_seen.get_mut(idx) {
-                        if *slot == tag {
-                            true
-                        } else {
-                            *slot = tag;
-                            false
-                        }
-                    } else {
-                        true
-                    }
-                }
-            } else {
-                false
             };
             let capture_memo = !is_verify_mode && shader_key_opt.is_some() && admit_memo;
             if !admit_memo && !is_verify_mode && shader_key_opt.is_some() {
@@ -2507,12 +2750,11 @@ impl ImageStage {
                             break;
                         }
                         for gr in gr_iter {
-                            if let Ok(pr) =
-                                res_tex_ctx
-                                    .phys_range_cache
-                                    .resolve(gr.gpu_va(), gr.len(), bus)
+                            if let Ok(pr) = res_tex_ctx
+                                .phys_range_cache
+                                .resolve_slice(gr.gpu_va(), gr.len(), bus)
                             {
-                                normal_tex_phys_vec.extend_from_slice(&pr);
+                                normal_tex_phys_vec.extend_from_slice(pr);
                             } else {
                                 normal_tex_phys_valid = false;
                                 break;
@@ -2689,6 +2931,11 @@ impl ImageStage {
                             }
                         }
                         bank_memo.insert(mh, memo_entry);
+                        let pair = last_memo.entry(*sk).or_insert([0, 0]);
+                        if pair[0] != mh {
+                            pair[1] = pair[0];
+                            pair[0] = mh;
+                        }
                         TEX_ABS_INSERTED.fetch_add(1, Ordering::Relaxed);
                     } else if capture_memo {
                         TEX_ABS_OTHER.fetch_add(1, Ordering::Relaxed);
@@ -3598,6 +3845,7 @@ impl ImageStage {
                                 tic_region_epochs,
                                 tic_page_stamps,
                                 tic_unarmed_pages: Vec::new(),
+                                tic_hot_va_pages: Vec::new(),
                                 tic_unarmed_region_epochs: RegionEpochs::None,
                                 tic_armed_epoch,
                                 tic_checked_submit_seq: self.submit_seq,

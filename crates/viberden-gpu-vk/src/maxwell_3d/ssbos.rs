@@ -375,10 +375,170 @@ pub(super) enum ResolvedResidentSsbo {
     Buffer(vk::Buffer, u64, u64),
 }
 
+const MAX_INLINE_BUF_RANGES: usize = 8;
+
+/// Compact per-`vk::Buffer` touched byte-range set (up to 8 sorted merged spans, overflowing
+/// conservatively to `whole = true`) for zero-alloc upload-reordering dependency tracking.
+#[derive(Clone, Copy, Default)]
+struct BufRangeEntry {
+    whole: bool,
+    len: u8,
+    spans: [(u64, u64); MAX_INLINE_BUF_RANGES],
+}
+
+impl BufRangeEntry {
+    #[inline]
+    fn mark_whole(&mut self) {
+        self.whole = true;
+    }
+
+    #[inline]
+    fn mark_range(&mut self, start: u64, end: u64) {
+        if self.whole || start >= end {
+            return;
+        }
+        let n = usize::from(self.len);
+        // Fast path: merge into or append after the last span.
+        if n > 0 {
+            let (ls, le) = self.spans[n - 1];
+            if start >= ls && start <= le {
+                if end > le {
+                    self.spans[n - 1].1 = end;
+                }
+                return;
+            }
+            if start > le && n < MAX_INLINE_BUF_RANGES {
+                self.spans[n] = (start, end);
+                self.len = (n + 1) as u8;
+                return;
+            }
+        } else {
+            self.spans[0] = (start, end);
+            self.len = 1;
+            return;
+        }
+        // General sorted insert/merge into small fixed array.
+        let mut cur_s = start;
+        let mut cur_e = end;
+        let mut out = [(0u64, 0u64); MAX_INLINE_BUF_RANGES];
+        let mut out_n = 0usize;
+        let mut inserted = false;
+        for &(s, e) in &self.spans[..n] {
+            if e < cur_s {
+                if out_n >= MAX_INLINE_BUF_RANGES {
+                    self.whole = true;
+                    return;
+                }
+                out[out_n] = (s, e);
+                out_n += 1;
+            } else if cur_e < s {
+                if !inserted {
+                    if out_n >= MAX_INLINE_BUF_RANGES {
+                        self.whole = true;
+                        return;
+                    }
+                    out[out_n] = (cur_s, cur_e);
+                    out_n += 1;
+                    inserted = true;
+                }
+                if out_n >= MAX_INLINE_BUF_RANGES {
+                    self.whole = true;
+                    return;
+                }
+                out[out_n] = (s, e);
+                out_n += 1;
+            } else {
+                cur_s = cur_s.min(s);
+                cur_e = cur_e.max(e);
+            }
+        }
+        if !inserted {
+            if out_n >= MAX_INLINE_BUF_RANGES {
+                self.whole = true;
+                return;
+            }
+            out[out_n] = (cur_s, cur_e);
+            out_n += 1;
+        }
+        self.spans = out;
+        self.len = out_n as u8;
+    }
+
+    #[inline]
+    fn overlaps(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        if self.whole {
+            return true;
+        }
+        for &(s, e) in &self.spans[..usize::from(self.len)] {
+            if e <= start {
+                continue;
+            }
+            return s < end;
+        }
+        false
+    }
+}
+
+/// Per-batch tracker of `(vk::Buffer, start, end)` ranges read or written in a command buffer.
+#[derive(Default)]
+pub(super) struct BatchBufUsage {
+    by_buf: FxHashMap<u64, BufRangeEntry>,
+}
+
+impl BatchBufUsage {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        if !self.by_buf.is_empty() {
+            self.by_buf.clear();
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_range(&mut self, buf: vk::Buffer, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let raw = vk::Handle::as_raw(buf);
+        self.by_buf.entry(raw).or_default().mark_range(start, end);
+    }
+
+    #[inline]
+    pub(super) fn mark_whole(&mut self, buf: vk::Buffer) {
+        let raw = vk::Handle::as_raw(buf);
+        self.by_buf.entry(raw).or_default().mark_whole();
+    }
+
+    #[inline]
+    pub(super) fn overlaps(&self, buf: vk::Buffer, start: u64, end: u64) -> bool {
+        if self.by_buf.is_empty() || start >= end {
+            return false;
+        }
+        self.by_buf
+            .get(&vk::Handle::as_raw(buf))
+            .is_some_and(|e| e.overlaps(start, end))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ResidentSsboBuffers {
     /// Copies of the upload being recorded, kept only to reuse the allocation.
     copy_scratch: Vec<SsboPatchCopy>,
+    /// Reusable split scratch for copies reorderable onto `pending_upload_cb`.
+    reordered_copy_scratch: Vec<SsboPatchCopy>,
+    /// Reusable split scratch for copies that must execute in-order on `pending_cb`.
+    in_order_copy_scratch: Vec<SsboPatchCopy>,
+    /// Buffer byte ranges already read or written by commands recorded in `pending_cb`.
+    main_buf_usage: BatchBufUsage,
+    /// Buffer byte ranges written (shader storage, transfer copy/fill, or in-order patch) by
+    /// commands recorded in `pending_cb`. Subset of `main_buf_usage` used to allow read-only
+    /// `list_slots` snapshots to hoist onto `pending_upload_cb` even when the source SSBO was
+    /// bound read-only earlier in `pending_cb`.
+    main_buf_writes: BatchBufUsage,
+    /// Buffer byte ranges already written by reordered copies in `pending_upload_cb`.
+    upload_buf_usage: BatchBufUsage,
     /// Reusable scratch buffer list for `record_ssbo_patch_copies` barriers.
     patched_bufs_scratch: Vec<vk::Buffer>,
     /// Reusable scratch region list for coalesced `vkCmdCopyBuffer` calls.
@@ -536,6 +696,34 @@ impl ResidentSsboBuffers {
     }
 
     #[inline]
+    pub(super) fn clear_batch_buf_usage(&mut self) {
+        self.main_buf_usage.clear();
+        self.main_buf_writes.clear();
+        self.upload_buf_usage.clear();
+    }
+
+    #[inline]
+    pub(super) fn note_main_buf_range(&mut self, buf: vk::Buffer, start: u64, end: u64) {
+        self.main_buf_usage.mark_range(buf, start, end);
+    }
+
+    #[inline]
+    pub(super) fn note_main_buf_write_range(&mut self, buf: vk::Buffer, start: u64, end: u64) {
+        self.main_buf_usage.mark_range(buf, start, end);
+        self.main_buf_writes.mark_range(buf, start, end);
+    }
+
+    #[inline]
+    pub(super) fn main_buf_writes_overlaps(&self, buf: vk::Buffer, start: u64, end: u64) -> bool {
+        self.main_buf_writes.overlaps(buf, start, end)
+    }
+
+    #[inline]
+    pub(super) fn upload_buf_writes_overlaps(&self, buf: vk::Buffer, start: u64, end: u64) -> bool {
+        self.upload_buf_usage.overlaps(buf, start, end)
+    }
+
+    #[inline]
     pub(crate) fn begin_resident_bindings(&mut self) {
         self.seq = self.seq.saturating_add(1);
         self.draw_resident_bindings.clear();
@@ -644,6 +832,10 @@ impl ResidentSsboBuffers {
         if let Some(buf) = self.buffers.get_mut(&content_id) {
             buf.insert_dirty_span(start, end);
             buf.write_gen = buf.write_gen.wrapping_add(1);
+            self.main_buf_usage
+                .mark_range(buf.entry.buffer, start as u64, end as u64);
+            self.main_buf_writes
+                .mark_range(buf.entry.buffer, start as u64, end as u64);
         }
     }
 
@@ -923,6 +1115,7 @@ impl ResidentSsboBuffers {
         if let Some((buf, cap)) = self.geom_buf_cache.get(content_id)
             && cap >= end_u64
         {
+            self.main_buf_usage.mark_range(buf, offset_u64, end_u64);
             return Ok(Some(ResolvedResidentSsbo::Buffer(buf, offset_u64, len_u64)));
         }
         let seq = self.seq;
@@ -933,6 +1126,7 @@ impl ResidentSsboBuffers {
             let vk_buf = buf.entry.buffer;
             let cap = buf.entry.size_bytes;
             self.geom_buf_cache.put(content_id, vk_buf, cap);
+            self.main_buf_usage.mark_range(vk_buf, offset_u64, end_u64);
             return Ok(Some(ResolvedResidentSsbo::Buffer(
                 vk_buf, offset_u64, len_u64,
             )));
@@ -965,6 +1159,7 @@ impl ResidentSsboBuffers {
                     last_used: seq,
                 },
             );
+            self.main_buf_usage.mark_range(buffer, 0, len_u64);
             return Ok(Some(ResolvedResidentSsbo::Buffer(buffer, 0, len_u64)));
         }
         Ok(None)
@@ -978,15 +1173,21 @@ impl ResidentSsboBuffers {
     ) -> Option<(vk::Buffer, u64, u64)> {
         let end = offset.checked_add(size_bytes)?;
         if let Some((buf, cap)) = self.geom_buf_cache.get(content_id) {
-            return (cap >= end).then_some((buf, offset, size_bytes));
+            if cap >= end {
+                self.main_buf_usage.mark_range(buf, offset, end);
+                return Some((buf, offset, size_bytes));
+            }
+            return None;
         }
         let seq = self.seq;
         let buf = self.buffers.get_mut(&content_id)?;
         if buf.entry.size_bytes >= end {
             buf.last_used = seq;
-            self.geom_buf_cache
-                .put(content_id, buf.entry.buffer, buf.entry.size_bytes);
-            Some((buf.entry.buffer, offset, size_bytes))
+            let vk_buf = buf.entry.buffer;
+            let cap = buf.entry.size_bytes;
+            self.geom_buf_cache.put(content_id, vk_buf, cap);
+            self.main_buf_usage.mark_range(vk_buf, offset, end);
+            Some((vk_buf, offset, size_bytes))
         } else {
             None
         }
@@ -1002,6 +1203,7 @@ impl ResidentSsboBuffers {
         if let Some((buf, cap)) = self.geom_buf_cache.get(content_id)
             && cap >= len_u64
         {
+            self.main_buf_usage.mark_whole(buf);
             return Ok(Some(buf));
         }
         let seq = self.seq;
@@ -1012,6 +1214,7 @@ impl ResidentSsboBuffers {
             let vk_buf = buf.entry.buffer;
             let cap = buf.entry.size_bytes;
             self.geom_buf_cache.put(content_id, vk_buf, cap);
+            self.main_buf_usage.mark_whole(vk_buf);
             return Ok(Some(vk_buf));
         }
         if content_id == NULL_SSBO_CONTENT_ID {
@@ -1042,6 +1245,7 @@ impl ResidentSsboBuffers {
                     last_used: seq,
                 },
             );
+            self.main_buf_usage.mark_whole(buffer);
             return Ok(Some(buffer));
         }
         Ok(None)
@@ -1066,6 +1270,10 @@ impl ResidentSsboBuffers {
         if start < end {
             buf.insert_dirty_span(start, end);
             buf.write_gen = buf.write_gen.wrapping_add(1);
+            self.main_buf_usage
+                .mark_range(buf.entry.buffer, start as u64, end as u64);
+            self.main_buf_writes
+                .mark_range(buf.entry.buffer, start as u64, end as u64);
         }
         Ok(())
     }
@@ -1565,15 +1773,7 @@ impl Maxwell3dVkSession {
             return Ok(());
         }
         if self.list_slots.has_direct_indexed() {
-            for upd in updates {
-                let cid = match *upd {
-                    ResidentSsboUpdate::Evict { content_id }
-                    | ResidentSsboUpdate::Upload { content_id, .. }
-                    | ResidentSsboUpdate::Patch { content_id, .. }
-                    | ResidentSsboUpdate::PatchPacked { content_id, .. } => content_id,
-                };
-                self.materialize_direct_list_slots_except(Some(cid), None)?;
-            }
+            self.materialize_direct_list_slots_overlapping_updates(updates)?;
         }
         let cb = self.acquire_batched_command_buffer()?;
         let mut copies = std::mem::take(&mut self.resident_ssbos.copy_scratch);
@@ -1593,20 +1793,58 @@ impl Maxwell3dVkSession {
         );
         // Copies listed before a failure fill buffers that later draws already count as uploaded.
         if !copies.is_empty() {
-            let (_, dev) = dev_handles(ctx)?;
-            let dev = dev.clone();
-            if self.active_render_pass.is_some() {
-                super::resident_draw::record_rp_end_cause(4);
+            let mut reordered = std::mem::take(&mut self.resident_ssbos.reordered_copy_scratch);
+            let mut in_order = std::mem::take(&mut self.resident_ssbos.in_order_copy_scratch);
+            reordered.clear();
+            in_order.clear();
+            // Any copy whose `(dst_buf, dst_off..dst_off+size)` has NOT yet been read or written
+            // by commands recorded into `pending_cb` of this batch can reorder onto `upload_cb`
+            // (submitted immediately before `pending_cb` in the same `vkQueueSubmit`) without
+            // ending the active Vulkan render pass or emitting mid-pass full-pipeline barriers.
+            for c in copies.drain(..) {
+                let end = c.dst_off.saturating_add(c.size);
+                if self.resident_ssbos.main_buf_usage.overlaps(c.dst_buf, c.dst_off, end) {
+                    self.resident_ssbos.main_buf_usage.mark_range(c.dst_buf, c.dst_off, end);
+                    self.resident_ssbos.main_buf_writes.mark_range(c.dst_buf, c.dst_off, end);
+                    in_order.push(c);
+                } else {
+                    reordered.push(c);
+                }
             }
-            self.end_active_render_pass(&dev, cb);
-            Self::record_ssbo_patch_copies(
-                &dev,
-                cb,
-                &copies,
-                buffer_writers(&self.device_limits),
-                &mut self.resident_ssbos.patched_bufs_scratch,
-                &mut self.resident_ssbos.copy_regions_scratch,
-            );
+            if !reordered.is_empty() {
+                let ucb = self.acquire_upload_command_buffer()?;
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                let dev = dev.clone();
+                Self::record_upload_cb_copies(
+                    &dev,
+                    ucb,
+                    &reordered,
+                    &mut self.resident_ssbos.upload_buf_usage,
+                    &mut self.resident_ssbos.copy_regions_scratch,
+                );
+            }
+            if !in_order.is_empty() {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                let dev = dev.clone();
+                if self.active_render_pass.is_some() {
+                    super::resident_draw::record_rp_end_cause(4);
+                }
+                self.end_active_render_pass(&dev, cb);
+                Self::record_ssbo_patch_copies(
+                    &dev,
+                    cb,
+                    &in_order,
+                    buffer_writers(&self.device_limits),
+                    &mut self.resident_ssbos.patched_bufs_scratch,
+                    &mut self.resident_ssbos.copy_regions_scratch,
+                );
+            }
+            reordered.clear();
+            in_order.clear();
+            self.resident_ssbos.reordered_copy_scratch = reordered;
+            self.resident_ssbos.in_order_copy_scratch = in_order;
         }
         if !staged_overlay_acks.is_empty() {
             for &(_, patch_seq) in &staged_overlay_acks {
@@ -1622,6 +1860,85 @@ impl Maxwell3dVkSession {
         copies.clear();
         self.resident_ssbos.copy_scratch = copies;
         applied
+    }
+
+    fn record_upload_cb_copies(
+        dev: &ash::Device,
+        ucb: vk::CommandBuffer,
+        copies: &[SsboPatchCopy],
+        upload_usage: &mut BatchBufUsage,
+        copy_regions: &mut Vec<vk::BufferCopy>,
+    ) {
+        copy_regions.clear();
+        let mut cur_pair: Option<(vk::Buffer, vk::Buffer)> = None;
+        let flush_regions = |pair: &mut Option<(vk::Buffer, vk::Buffer)>,
+                             regions: &mut Vec<vk::BufferCopy>| {
+            if let Some((src_buf, dst_buf)) = pair.take()
+                && !regions.is_empty()
+            {
+                // SAFETY: `ucb` is outside any render pass and all queued buffers/ranges are valid.
+                unsafe { dev.cmd_copy_buffer(ucb, src_buf, dst_buf, regions) };
+                regions.clear();
+            }
+        };
+        let mut first_unordered = 0usize;
+        let mut needs_prior_barrier = false;
+        for c in copies {
+            if upload_usage.overlaps(c.dst_buf, c.dst_off, c.dst_off.saturating_add(c.size)) {
+                needs_prior_barrier = true;
+                break;
+            }
+        }
+        if needs_prior_barrier {
+            let bar = vk::MemoryBarrier::default()
+                .src_access_mask(Acc::TRANSFER_WRITE)
+                .dst_access_mask(Acc::TRANSFER_WRITE);
+            // SAFETY: `ucb` is recording outside any render pass.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    ucb,
+                    Stg::TRANSFER,
+                    Stg::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    std::slice::from_ref(&bar),
+                    &[],
+                    &[],
+                );
+            }
+        }
+        for (i, c) in copies.iter().enumerate() {
+            if overwrites_unordered_copy(copies, first_unordered, i) {
+                flush_regions(&mut cur_pair, copy_regions);
+                let bar = vk::MemoryBarrier::default()
+                    .src_access_mask(Acc::TRANSFER_WRITE)
+                    .dst_access_mask(Acc::TRANSFER_WRITE);
+                // SAFETY: `ucb` is recording outside any render pass.
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        ucb,
+                        Stg::TRANSFER,
+                        Stg::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        std::slice::from_ref(&bar),
+                        &[],
+                        &[],
+                    );
+                }
+                first_unordered = i;
+            }
+            let pair = (c.src_buf, c.dst_buf);
+            if cur_pair != Some(pair) {
+                flush_regions(&mut cur_pair, copy_regions);
+                cur_pair = Some(pair);
+            }
+            copy_regions.push(vk::BufferCopy {
+                src_offset: c.src_off,
+                dst_offset: c.dst_off,
+                size: c.size,
+            });
+            upload_usage.mark_range(c.dst_buf, c.dst_off, c.dst_off.saturating_add(c.size));
+        }
+        flush_regions(&mut cur_pair, copy_regions);
     }
 
     fn record_ssbo_patch_copies(
@@ -2207,6 +2524,8 @@ impl Maxwell3dVkSession {
         if offset.saturating_add(len) > dst_size {
             return Err(E::RecorderStateViolation("resident_ssbo_fill_oob"));
         }
+        self.resident_ssbos
+            .note_main_buf_write_range(dst_buf, offset, offset.saturating_add(len));
         let before = vk::BufferMemoryBarrier::default()
             .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
             .dst_access_mask(Acc::TRANSFER_WRITE)
@@ -2320,6 +2639,10 @@ impl Maxwell3dVkSession {
         if src_buf == dst_buf && src_offset < dst_end && dst_offset < src_end {
             return Err(E::RecorderStateViolation("resident_ssbo_copy_overlap"));
         }
+        self.resident_ssbos
+            .note_main_buf_range(src_buf, src_offset, src_end);
+        self.resident_ssbos
+            .note_main_buf_write_range(dst_buf, dst_offset, dst_end);
         let all_stages = Stg::ALL_GRAPHICS
             .bitor(Stg::COMPUTE_SHADER)
             .bitor(Stg::TRANSFER)

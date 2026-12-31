@@ -2356,7 +2356,7 @@ impl Maxwell3dVkSession {
         rasterizer_state: &RasterizerState,
         xfb: Option<&Arc<XfbConfig>>,
         preamble_id: u64,
-    ) -> Res<Arc<Maxwell3dVkPipeline>> {
+    ) -> Res<super::ResolvedPipeline> {
         let _ = self.context.as_ref().ok_or_else(finished_err)?;
         if target_formats.is_empty() {
             return Err(finished_err());
@@ -2416,16 +2416,18 @@ impl Maxwell3dVkSession {
                         eff_alpha,
                     )
                 {
-                    let pipe_out = Arc::clone(&e.pipe);
+                    let slab_idx = slot.slab_idx as usize;
                     self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
-                    record_d24_early_z_unquantized_fallback(
-                        emulated_d24,
-                        depth_state,
-                        rasterizer_state,
-                        &mut self.d24_early_z_unquantized_fallback_count,
-                        &mut self.depth_fallback_logs,
-                    );
-                    return Ok(pipe_out);
+                    if emulated_d24 {
+                        record_d24_early_z_unquantized_fallback(
+                            emulated_d24,
+                            depth_state,
+                            rasterizer_state,
+                            &mut self.d24_early_z_unquantized_fallback_count,
+                            &mut self.depth_fallback_logs,
+                        );
+                    }
+                    return Ok(super::ResolvedPipeline::Slab(slab_idx));
                 }
             }
             (fp, mp, idx)
@@ -2479,11 +2481,12 @@ impl Maxwell3dVkSession {
                 self.local_pipeline_cache.clear();
                 self.local_pipeline_slab.clear();
                 self.local_pipe_fast.fill(super::LocalPipeFastSlot::EMPTY);
+                self.last_draw_pipe_l0 = None;
                 self.last_local_pipelines = [usize::MAX; 8];
                 self.local_pipe_count = 0;
                 self.local_pipe_evicted_seen = cur_evicted;
             }
-            let mut mru_hit: Option<(usize, usize, Arc<Maxwell3dVkPipeline>)> = None;
+            let mut mru_hit: Option<(usize, usize)> = None;
             for (pos, &cand_idx) in self.last_local_pipelines.iter().enumerate() {
                 if cand_idx == usize::MAX {
                     break;
@@ -2512,11 +2515,11 @@ impl Maxwell3dVkSession {
                     && e.vertex_layout == *vertex_layout
                     && xfb_matches(&e.xfb, xfb)
                 {
-                    mru_hit = Some((pos, cand_idx, Arc::clone(&e.pipe)));
+                    mru_hit = Some((pos, cand_idx));
                     break;
                 }
             }
-            if let Some((pos, cand_idx, pipe_out)) = mru_hit {
+            if let Some((pos, cand_idx)) = mru_hit {
                 if pos > 0
                     && let Some(prefix) = self.last_local_pipelines.get_mut(..=pos)
                 {
@@ -2531,14 +2534,16 @@ impl Maxwell3dVkSession {
                     };
                 }
                 self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
-                record_d24_early_z_unquantized_fallback(
-                    emulated_d24,
-                    depth_state,
-                    rasterizer_state,
-                    &mut self.d24_early_z_unquantized_fallback_count,
-                    &mut self.depth_fallback_logs,
-                );
-                return Ok(pipe_out);
+                if emulated_d24 {
+                    record_d24_early_z_unquantized_fallback(
+                        emulated_d24,
+                        depth_state,
+                        rasterizer_state,
+                        &mut self.d24_early_z_unquantized_fallback_count,
+                        &mut self.depth_fallback_logs,
+                    );
+                }
+                return Ok(super::ResolvedPipeline::Slab(cand_idx));
             }
             let hash = {
                 use std::hash::{Hash, Hasher};
@@ -2561,7 +2566,7 @@ impl Maxwell3dVkSession {
                 h.finish()
             };
             if let Some(bucket) = self.local_pipeline_cache.get(&hash)
-                && let Some((hit_idx, pipe_out)) = bucket.iter().find_map(|&idx| {
+                && let Some(hit_idx) = bucket.iter().find_map(|&idx| {
                     let e = self.local_pipeline_slab.get(idx)?;
                     (e.vs_digest == vs_d
                         && e.tcs_digest == tcs_d_eff
@@ -2585,7 +2590,7 @@ impl Maxwell3dVkSession {
                         )
                         && e.vertex_layout == *vertex_layout
                         && xfb_matches(&e.xfb, xfb))
-                    .then(|| (idx, Arc::clone(&e.pipe)))
+                    .then_some(idx)
                 })
             {
                 self.last_local_pipelines.rotate_right(1);
@@ -2599,14 +2604,16 @@ impl Maxwell3dVkSession {
                     };
                 }
                 self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
-                record_d24_early_z_unquantized_fallback(
-                    emulated_d24,
-                    depth_state,
-                    rasterizer_state,
-                    &mut self.d24_early_z_unquantized_fallback_count,
-                    &mut self.depth_fallback_logs,
-                );
-                return Ok(pipe_out);
+                if emulated_d24 {
+                    record_d24_early_z_unquantized_fallback(
+                        emulated_d24,
+                        depth_state,
+                        rasterizer_state,
+                        &mut self.d24_early_z_unquantized_fallback_count,
+                        &mut self.depth_fallback_logs,
+                    );
+                }
+                return Ok(super::ResolvedPipeline::Slab(hit_idx));
             }
             let norm_rast = RasterizerState {
                 polygon_mode: eff_poly,
@@ -2660,6 +2667,7 @@ impl Maxwell3dVkSession {
         } else {
             compile()?
         };
+        let mut inserted_slab_idx = None;
         if let Some((hash, vs_d, tcs_d, tes_d, gs_d, fs_d, norm_depth, norm_stencil, norm_rast)) =
             fast_lookup_meta
         {
@@ -2668,6 +2676,7 @@ impl Maxwell3dVkSession {
                 self.local_pipeline_cache.clear();
                 self.local_pipeline_slab.clear();
                 self.local_pipe_fast.fill(super::LocalPipeFastSlot::EMPTY);
+                self.last_draw_pipe_l0 = None;
                 self.last_local_pipelines = [usize::MAX; 8];
                 self.local_pipe_count = 0;
             }
@@ -2710,16 +2719,22 @@ impl Maxwell3dVkSession {
                     .or_default()
                     .push(slab_idx);
                 self.local_pipe_count = self.local_pipe_count.saturating_add(1);
+                inserted_slab_idx = Some(slab_idx);
             }
         }
-        record_d24_early_z_unquantized_fallback(
-            emulated_d24,
-            depth_state,
-            rasterizer_state,
-            &mut self.d24_early_z_unquantized_fallback_count,
-            &mut self.depth_fallback_logs,
-        );
-        Ok(pipe)
+        if emulated_d24 {
+            record_d24_early_z_unquantized_fallback(
+                emulated_d24,
+                depth_state,
+                rasterizer_state,
+                &mut self.d24_early_z_unquantized_fallback_count,
+                &mut self.depth_fallback_logs,
+            );
+        }
+        Ok(match inserted_slab_idx {
+            Some(idx) => super::ResolvedPipeline::Slab(idx),
+            None => super::ResolvedPipeline::Owned(pipe),
+        })
     }
 
     #[expect(
@@ -2784,7 +2799,7 @@ impl Maxwell3dVkSession {
             let depth_ref = self.depth_target.as_ref().ok_or_else(finished_err)?;
             (depth_ref.format, depth_ref.emulated_d24_via_d32)
         };
-        self.get_or_compile_pipeline_for_formats(
+        let resolved = self.get_or_compile_pipeline_for_formats(
             &target_formats,
             Some(depth_format),
             emulated_d24,
@@ -2807,6 +2822,9 @@ impl Maxwell3dVkSession {
             rasterizer_state,
             xfb,
             0,
-        )
+        )?;
+        resolved
+            .into_arc(&self.local_pipeline_slab)
+            .ok_or_else(finished_err)
     }
 }

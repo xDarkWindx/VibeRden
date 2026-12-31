@@ -15,7 +15,7 @@ use std::thread;
 use viberden_gpu_core::maxwell::GpuExecError;
 use viberden_gpu_core::maxwell::list_indirect::ListSlotTable;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
-use viberden_shader::{DeviceCaps as ShaderDeviceCaps, ShaderStage};
+use viberden_shader::{DeviceCaps as ShaderDeviceCaps, ShaderCacheKey, ShaderStage};
 use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex};
 
 use super::bindless_heap::CachedBindlessHeapState;
@@ -242,6 +242,9 @@ pub(super) struct ImageStage {
         FxHashMap<ResidentSurfaceKey, super::draw::PartialCleanSurfaceWatch>,
     pub(super) draw_seq: u64,
     pub(super) stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
+    /// Most recently valid `StageTexBankMemo` hashes per shader (2-slot MRU) for 1..=2-slot
+    /// delta-patch reuse.
+    pub(super) last_stage_tex_memo: [FxHashMap<ShaderCacheKey, [u64; 2]>; 2],
     pub(super) changed_mappings: stage_memory::ChangedMappings,
     pub(super) stage_tex_bank_seen: [Box<[u64]>; 2],
     pub(super) cpu_copies: Arc<CpuCopies>,
@@ -701,6 +704,9 @@ impl ImageStage {
                         eager_land_armed: false,
                         last_vram_sample: None,
                         last_early_land_poll: None,
+                        dirty_publish_pending: false,
+                        dirty_publish_retire_seq: None,
+                        dirty_publish_deferred_ops: 0,
                         draw_diag_tick: 0,
                         last_synced_batch_flushes: std::cell::Cell::new(0),
                     };

@@ -542,11 +542,227 @@ impl PoolWatch {
         scratch: &mut Vec<u8>,
         bus: &mut dyn GpuMemoryBus,
     ) -> WatchBegun {
+        let mut ignored = Vec::new();
+        Self::begin_with_exempt(pool, held, phys, &[], &mut ignored, scratch, bus)
+    }
+
+    /// Watches `pool` while leaving 4 KiB VA pages in `exempt_va_pages` (previously observed hot
+    /// descriptor pages) unarmed so guest writes to a few dynamic descriptor slots never tear
+    /// down RO watches across hundreds of static pages. When bytes changed mid-arm, records the
+    /// changed 4 KiB VA page starts into `written_va_pages_out` so the caller can exempt them.
+    #[expect(
+        clippy::similar_names,
+        clippy::too_many_lines,
+        reason = "handles full, exempt-run, and volatile-partial pool watching in one place"
+    )]
+    fn begin_with_exempt(
+        pool: Maxwell3dDescriptorPool,
+        held: &[u8],
+        phys: Option<u64>,
+        exempt_va_pages: &[u64],
+        written_va_pages_out: &mut Vec<u64>,
+        scratch: &mut Vec<u8>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> WatchBegun {
         let writes_seen = WritesSeen::now(bus);
         let armed = bus.armed_invalidation_epoch();
         let len = ByteLen::new(held.len() as u64);
         let _arm_site =
             super::ssbo_cache::SsboArmSiteGuard::enter(super::ssbo_cache::ARM_RO_SITE_HEAP);
+        let base_va = pool.address.get();
+        // Fast selective-arm path when known hot descriptor pages are exempted: RO-arm ONLY the
+        // contiguous cold runs between exempt 4 KiB VA pages and place exempt slices directly in
+        // `unarmed_pages`, avoiding repeated full-pool `VirtualProtect` churn and guest faults.
+        if !exempt_va_pages.is_empty() && held.len() > 4096 {
+            let mut phys_spans_buf: Vec<(u64, u64)> = Vec::new();
+            let has_phys = phys.is_some()
+                || (bus
+                    .resolve_gpu_physical_ranges(pool.address, len, &mut phys_spans_buf)
+                    .is_ok()
+                    && !phys_spans_buf.is_empty());
+            if has_phys {
+                let resolve_slice_pa = |slice_off: usize, slice_len: usize| -> Option<u64> {
+                    if let Some(base_pa) = phys {
+                        return Some(base_pa.saturating_add(slice_off as u64));
+                    }
+                    let mut cur = 0_usize;
+                    for &(spa, slen) in &phys_spans_buf {
+                        let sl = usize::try_from(slen).ok()?;
+                        if slice_off >= cur && slice_off.saturating_add(slice_len) <= cur + sl {
+                            return Some(spa.saturating_add((slice_off - cur) as u64));
+                        }
+                        cur = cur.saturating_add(sl);
+                    }
+                    None
+                };
+                let mut cold_runs: Vec<(usize, usize)> = Vec::new();
+                let mut unarmed_pages: Vec<(usize, u64, usize)> = Vec::new();
+                let mut off = 0_usize;
+                let mut run_start: Option<usize> = None;
+                let mut map_ok = true;
+                while off < held.len() {
+                    let va = base_va.saturating_add(off as u64);
+                    let va_page = va & !0xFFF_u64;
+                    let to_page_end =
+                        0x1000_usize.saturating_sub(usize::try_from(va & 0xFFF).unwrap_or(0));
+                    let slice_len = to_page_end.min(held.len().saturating_sub(off));
+                    if exempt_va_pages.binary_search(&va_page).is_ok() {
+                        if let Some(rs) = run_start.take() {
+                            cold_runs.push((rs, off - rs));
+                        }
+                        if let Some(pa) = resolve_slice_pa(off, slice_len) {
+                            unarmed_pages.push((off, pa, slice_len));
+                        } else {
+                            map_ok = false;
+                            break;
+                        }
+                    } else if run_start.is_none() {
+                        run_start = Some(off);
+                    }
+                    off = off.saturating_add(slice_len.max(1));
+                }
+                if let Some(rs) = run_start {
+                    cold_runs.push((rs, held.len() - rs));
+                }
+                if map_ok && !cold_runs.is_empty() && unarmed_pages.len() <= 64 {
+                    let mut partial_stamps: Vec<(PageIndex, ContentEpoch)> = Vec::new();
+                    let mut arm_ok = true;
+                    for &(roff, rlen) in &cold_runs {
+                        let rva = GpuVAddr::new(base_va.saturating_add(roff as u64));
+                        match bus.arm_ro_gpu_range(rva, ByteLen::new(rlen as u64)) {
+                            Ok(Some(st)) if !st.is_empty() => partial_stamps.extend(st),
+                            _ => {
+                                // Try partial arm on this cold run if it contains a volatile page.
+                                if let Ok(Some(part)) = bus.arm_ro_gpu_range_partial(
+                                    rva,
+                                    ByteLen::new(rlen as u64),
+                                    64_usize.saturating_sub(unarmed_pages.len()),
+                                ) && !part.armed_stamps.is_empty()
+                                    && part.future_producer_stamps.is_empty()
+                                    && part.valid_until_op_seq.is_none()
+                                {
+                                    partial_stamps.extend(part.armed_stamps);
+                                    for pg in part.unarmed_volatile {
+                                        let pg_pa = pg.get().wrapping_shl(12);
+                                        let mut found_pg = false;
+                                        let mut po = roff;
+                                        while po < roff + rlen {
+                                            let pva = base_va.saturating_add(po as u64);
+                                            let step = 0x1000_usize
+                                                .saturating_sub(
+                                                    usize::try_from(pva & 0xFFF).unwrap_or(0),
+                                                )
+                                                .min((roff + rlen) - po);
+                                            if let Some(pa) = resolve_slice_pa(po, step)
+                                                && (pa & !0xFFF) == pg_pa
+                                            {
+                                                unarmed_pages.push((po, pa, step));
+                                                found_pg = true;
+                                                break;
+                                            }
+                                            po = po.saturating_add(step.max(1));
+                                        }
+                                        if !found_pg {
+                                            arm_ok = false;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    arm_ok = false;
+                                }
+                                if !arm_ok {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if arm_ok && !partial_stamps.is_empty() && unarmed_pages.len() <= 64 {
+                        let regions = ArmedRegionEpochs::capture(bus, &partial_stamps)
+                            .read_since(writes_seen, bus);
+                        let unarmed_regions = RegionEpochs::capture_from_phys_spans(
+                            bus,
+                            unarmed_pages.iter().map(|&(_, pa, sl)| (pa, sl as u64)),
+                        )
+                        .read_since(writes_seen, bus);
+                        // Verify cold runs first; if any cold run changed concurrently, discover
+                        // which 4 KiB VA page(s) changed so the caller can exempt them.
+                        let mut cold_ok = true;
+                        for &(roff, rlen) in &cold_runs {
+                            let run_ok = match resolve_slice_pa(roff, rlen) {
+                                Some(pa) => {
+                                    if bus.bytes_equal_physical(pa, &held[roff..roff + rlen])
+                                        == Some(true)
+                                    {
+                                        true
+                                    } else {
+                                        let mut po = roff;
+                                        while po < roff + rlen && written_va_pages_out.len() < 16 {
+                                            let pva = base_va.saturating_add(po as u64);
+                                            let step = 0x1000_usize
+                                                .saturating_sub(
+                                                    usize::try_from(pva & 0xFFF).unwrap_or(0),
+                                                )
+                                                .min((roff + rlen) - po);
+                                            let ppa = pa.saturating_add((po - roff) as u64);
+                                            if bus.bytes_equal_physical(ppa, &held[po..po + step])
+                                                != Some(true)
+                                            {
+                                                written_va_pages_out.push(pva & !0xFFF);
+                                            }
+                                            po = po.saturating_add(step.max(1));
+                                        }
+                                        false
+                                    }
+                                }
+                                None => {
+                                    let mut po = roff;
+                                    let mut ok = true;
+                                    while po < roff + rlen {
+                                        let pva = base_va.saturating_add(po as u64);
+                                        let step = 0x1000_usize
+                                            .saturating_sub(
+                                                usize::try_from(pva & 0xFFF).unwrap_or(0),
+                                            )
+                                            .min((roff + rlen) - po);
+                                        let Some(pa) = resolve_slice_pa(po, step) else {
+                                            ok = false;
+                                            break;
+                                        };
+                                        if bus.bytes_equal_physical(pa, &held[po..po + step])
+                                            != Some(true)
+                                        {
+                                            written_va_pages_out.push(pva & !0xFFF);
+                                            ok = false;
+                                            break;
+                                        }
+                                        po = po.saturating_add(step.max(1));
+                                    }
+                                    ok
+                                }
+                            };
+                            if !run_ok {
+                                cold_ok = false;
+                                break;
+                            }
+                        }
+                        if cold_ok && unarmed_pages_equal(&unarmed_pages, held, bus) {
+                            HEAP_PW_PART_OK.fetch_add(1, Ordering::Relaxed);
+                            HEAP_PW_UNARMED_MAX
+                                .fetch_max(unarmed_pages.len() as u64, Ordering::Relaxed);
+                            return WatchBegun::Watched(Self {
+                                stamps: Arc::from(partial_stamps),
+                                unarmed_pages,
+                                unarmed_regions,
+                                regions,
+                                armed,
+                            });
+                        }
+                        HEAP_PW_PART_WR.fetch_add(1, Ordering::Relaxed);
+                        return WatchBegun::Written;
+                    }
+                }
+            }
+        }
         let stamps = match bus.arm_ro_gpu_range(pool.address, len) {
             Ok(Some(stamps)) if !stamps.is_empty() => stamps,
             _ => {
@@ -738,6 +954,25 @@ impl PoolWatch {
                     .is_ok_and(|len| scratch.get(..len) == Some(held))
             });
         if !is_same {
+            // Identify up to 16 changed 4 KiB VA pages so `arm_tic_pool` can exempt hot pages
+            // instead of repeatedly re-arming hundreds of static descriptor pages.
+            if let Some(base_pa) = phys {
+                let mut off = 0_usize;
+                while off < held.len() && written_va_pages_out.len() < 16 {
+                    let va = base_va.saturating_add(off as u64);
+                    let to_page_end =
+                        0x1000_usize.saturating_sub(usize::try_from(va & 0xFFF).unwrap_or(0));
+                    let step = to_page_end.min(held.len().saturating_sub(off));
+                    if bus.bytes_equal_physical(
+                        base_pa.saturating_add(off as u64),
+                        &held[off..off + step],
+                    ) != Some(true)
+                    {
+                        written_va_pages_out.push(va & !0xFFF);
+                    }
+                    off = off.saturating_add(step.max(1));
+                }
+            }
             HEAP_PW_FULL_WR.fetch_add(1, Ordering::Relaxed);
             return WatchBegun::Written;
         }
@@ -1496,6 +1731,9 @@ pub(super) struct CachedBindlessHeapState {
     /// Unarmed 4 KiB `(byte_offset, phys_addr, byte_len)` slices when the TIC pool is partially
     /// armed (e.g., 1 `Volatile` page alongside RO-armed pages).
     pub(super) tic_unarmed_pages: Vec<(usize, u64, usize)>,
+    /// Sorted unique 4 KiB VA page starts inside the TIC pool that were observed to change
+    /// dynamically; exempted from RO arming so ~240 cold static pages stay armed across frames.
+    pub(super) tic_hot_va_pages: Vec<u64>,
     pub(super) tic_unarmed_region_epochs: RegionEpochs,
     /// Independent `armed_invalidation_epoch` snapshot for `tic_page_stamps` so an unarmed
     /// texture or TSC pool never forces per-draw TIC validation.
@@ -2041,7 +2279,7 @@ impl CachedBindlessHeapState {
         let is_unarmed_known = cur_armed.is_none() || self.unarmed_checked_submit == submit_seq;
         let pool_unarmed_fast_ok = |checked_submit: u64,
                                     checked_global: Option<u64>,
-                                    checked_non_inline: Option<u64>,
+                                    _checked_non_inline: Option<u64>,
                                     checked_inline_seq: u64,
                                     phys_span: Option<(u64, u32)>,
                                     phys_regions: &RegionEpochs,
@@ -2053,10 +2291,12 @@ impl CachedBindlessHeapState {
             if cur_global.is_some() && cur_global == checked_global {
                 return true;
             }
-            if cur_non_inline.is_some()
-                && cur_non_inline == checked_non_inline
-                && let Some(tbl) = inline_epochs
-            {
+            // Within the same GPFIFO submit, CPU writes cannot race ahead of an already-kicked-off
+            // command list under Tegra/NVN semantics; only GPU inline writes (checked via
+            // `inline_epochs`), dirty SSBOs/surfaces (checked above), or mapping changes can alter
+            // an unarmed descriptor pool mid-submit. Do not invalidate on unrelated `cur_non_inline`
+            // bumps from `mark_prod`/`mark_rep` elsewhere in RAM.
+            if let Some(tbl) = inline_epochs {
                 if let Some((spg, pcnt)) = phys_span
                     && tbl.span_clean_wide(spg, pcnt, checked_inline_seq)
                 {
@@ -2136,13 +2376,10 @@ impl CachedBindlessHeapState {
                 || (is_unarmed_known
                     && !self.unarmed_watch_regions_dirty
                     && !self.unarmed_watch_regions.is_empty()
-                    && ((self.non_inline_write_epoch.is_some()
-                        && cur_non_inline == self.non_inline_write_epoch
-                        && inline_epochs.is_some_and(|t| {
-                            self.unarmed_watch_regions
-                                .inline_clean_since(t, self.inline_page_seq)
-                        }))
-                        || self.unarmed_watch_regions.is_valid(bus)));
+                    && (inline_epochs.is_some_and(|t| {
+                        self.unarmed_watch_regions
+                            .inline_clean_since(t, self.inline_page_seq)
+                    }) || self.unarmed_watch_regions.is_valid(bus)));
             let watched_ok = self.watched_ranges.is_empty()
                 || (self.watched_armed_epoch.is_some() && cur_armed == self.watched_armed_epoch)
                 || (!mapping_changed
@@ -2451,6 +2688,7 @@ impl CachedBindlessHeapState {
                         self.tic_arm_retry_submit = 0;
                     }
                     self.tic_unarmed_pages.clear();
+                    self.tic_hot_va_pages.clear();
                     self.tic_unarmed_region_epochs = RegionEpochs::None;
                 }
                 let tic_armed = (!self.tic_page_stamps.is_empty()
@@ -2463,14 +2701,15 @@ impl CachedBindlessHeapState {
                     && (tic_armed || tic_partial)
                     && ((self.tic_armed_epoch.is_some() && cur_armed == self.tic_armed_epoch)
                         || self.tic_region_epochs.is_valid_or_settle(bus));
+                let tic_partial_cold_ok = !tic_mapping_changed
+                    && tic_partial
+                    && (tic_armed_fast || bus.validate_gpu_page_epochs(&self.tic_page_stamps));
                 if !tic_mapping_changed && tic_armed && tic_armed_fast {
                     // TIC pool armed epoch or 2 MiB region(s) untouched: skip GMMU range walk.
                     if cur_armed.is_some() && !self.tic_page_stamps.is_empty() {
                         self.tic_armed_epoch = cur_armed;
                     }
-                } else if !tic_mapping_changed
-                    && tic_partial
-                    && (tic_armed_fast || bus.validate_gpu_page_epochs(&self.tic_page_stamps))
+                } else if tic_partial_cold_ok
                     && {
                         let expected_bytes = self.tic_words.len().saturating_mul(32);
                         if self.tic_raw_bytes.len() != expected_bytes {
@@ -2516,6 +2755,91 @@ impl CachedBindlessHeapState {
                         self.tic_unarmed_region_epochs.follow(writes_seen, bus);
                     }
                     self.tic_phys_region_epochs.follow(writes_seen, bus);
+                } else if tic_partial_cold_ok
+                    && self.tic_raw_bytes.len() == self.tic_words.len().saturating_mul(32)
+                {
+                    // All ~240 RO-armed cold TIC pages are untouched; diff ONLY the 1..=64 hot
+                    // unarmed pages (4..256 KiB) instead of scanning the entire 1 MiB TIC pool.
+                    if !tic_armed_fast {
+                        self.tic_region_epochs =
+                            ArmedRegionEpochs::capture(bus, &self.tic_page_stamps)
+                                .read_since(writes_seen, bus);
+                    }
+                    self.tic_armed_epoch = cur_armed;
+                    let mut pool_changes: Vec<(u32, [u32; 8])> = Vec::new();
+                    let mut page_buf = [0_u8; 4096];
+                    let mut hot_diff_ok = true;
+                    for &(off, pa, slen) in &self.tic_unarmed_pages {
+                        if slen == 0
+                            || slen > 4096
+                            || (off & 31) != 0
+                            || (slen & 31) != 0
+                            || off.saturating_add(slen) > self.tic_raw_bytes.len()
+                        {
+                            hot_diff_ok = false;
+                            break;
+                        }
+                        if !bus.read_physical_bytes(pa, &mut page_buf[..slen]) {
+                            hot_diff_ok = false;
+                            break;
+                        }
+                        let old_slice = &self.tic_raw_bytes[off..off + slen];
+                        let new_slice = &page_buf[..slen];
+                        if old_slice != new_slice {
+                            let base_slot = off >> 5;
+                            for (rel, (os, ns)) in old_slice
+                                .as_chunks::<32>()
+                                .0
+                                .iter()
+                                .zip(new_slice.as_chunks::<32>().0.iter())
+                                .enumerate()
+                            {
+                                if os != ns {
+                                    let mut new_w = [0_u32; 8];
+                                    for (dst, c4) in new_w.iter_mut().zip(ns.as_chunks::<4>().0) {
+                                        *dst = u32::from_le_bytes(*c4);
+                                    }
+                                    if let Ok(slot) = u32::try_from(base_slot.saturating_add(rel)) {
+                                        pool_changes.push((slot, new_w));
+                                    }
+                                    if pool_changes.len() > MAX_INCREMENTAL_HEAP_PATCH {
+                                        hot_diff_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !hot_diff_ok {
+                                break;
+                            }
+                        }
+                    }
+                    if !hot_diff_ok {
+                        clear_slot_bits_from_tics(
+                            &mut self.scratch_changed_tic_bits,
+                            &changed_tics,
+                        );
+                        return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
+                    }
+                    if pool_changes.is_empty() {
+                        self.tic_checked_submit_seq = submit_seq;
+                        self.tic_checked_global = cur_global;
+                        self.tic_checked_non_inline = cur_non_inline;
+                        self.tic_checked_inline_seq = cur_inline_seq;
+                        self.tic_unarmed_region_epochs.follow(writes_seen, bus);
+                        self.tic_phys_region_epochs.follow(writes_seen, bus);
+                    } else {
+                        let mut changed_places = Vec::new();
+                        for &(slot, words) in &pool_changes {
+                            let place = self.places.put(slot, words, &mut changed_places);
+                            moved_slots.push((slot, place));
+                        }
+                        patched_tic_slots = pool_changes;
+                        for place in changed_places {
+                            if mark_slot(&mut self.scratch_changed_tic_bits, place) {
+                                changed_tics.push((place, self.places.words(place)));
+                            }
+                        }
+                    }
                 } else if !tic_mapping_changed
                     && !tic_armed
                     && !tic_partial
@@ -3423,6 +3747,26 @@ impl CachedBindlessHeapState {
         bus: &mut dyn GpuMemoryBus,
     ) {
         if !patch.patched_tic_slots.is_empty() {
+            let base_va = header_pool.address.get();
+            let mut all_in_unarmed =
+                !self.tic_page_stamps.is_empty() && !self.tic_unarmed_pages.is_empty();
+            for &(slot, _) in &patch.patched_tic_slots {
+                let off = (slot as usize).saturating_mul(32);
+                let va_page = base_va.saturating_add(off as u64) & !0xFFF_u64;
+                if self.tic_hot_va_pages.len() < 64
+                    && let Err(pos) = self.tic_hot_va_pages.binary_search(&va_page)
+                {
+                    self.tic_hot_va_pages.insert(pos, va_page);
+                }
+                if all_in_unarmed
+                    && !self
+                        .tic_unarmed_pages
+                        .iter()
+                        .any(|&(uoff, _, ulen)| off >= uoff && off.saturating_add(32) <= uoff + ulen)
+                {
+                    all_in_unarmed = false;
+                }
+            }
             self.patch_tic_slots_in_place(&patch.patched_tic_slots);
             self.tic_checked_submit_seq = submit_seq;
             self.tic_checked_global = patch.new_global_epoch;
@@ -3431,21 +3775,27 @@ impl CachedBindlessHeapState {
             if let Some(epoch) = patch.new_tic_epoch {
                 self.tic_epoch = epoch;
             }
-            self.arm_tic_pool(header_pool, submit_seq, bus);
-            if self.tic_page_stamps.is_empty()
-                && self.tic_phys_addr.is_none()
-                && self.tic_phys_region_epochs.is_empty()
-            {
-                let count =
-                    (header_pool.limit.saturating_add(1)).min(viberden_shader::TEXTURE_POOL_SLOTS);
-                self.capture_tic_phys_tracking(
-                    header_pool.address,
-                    u64::from(count).saturating_mul(32),
-                    patch.writes_seen,
-                    bus,
-                );
-            } else {
+            if all_in_unarmed {
+                self.tic_unarmed_region_epochs
+                    .follow(patch.writes_seen, bus);
                 self.tic_phys_region_epochs.follow(patch.writes_seen, bus);
+            } else {
+                self.arm_tic_pool(header_pool, submit_seq, bus);
+                if self.tic_page_stamps.is_empty()
+                    && self.tic_phys_span.is_none()
+                    && self.tic_phys_region_epochs.is_empty()
+                {
+                    let count = (header_pool.limit.saturating_add(1))
+                        .min(viberden_shader::TEXTURE_POOL_SLOTS);
+                    self.capture_tic_phys_tracking(
+                        header_pool.address,
+                        u64::from(count).saturating_mul(32),
+                        patch.writes_seen,
+                        bus,
+                    );
+                } else {
+                    self.tic_phys_region_epochs.follow(patch.writes_seen, bus);
+                }
             }
         }
         if !patch.patched_tsc_slots.is_empty() {
@@ -3501,20 +3851,62 @@ impl CachedBindlessHeapState {
         if submit_seq != 0 && submit_seq < self.tic_arm_retry_submit {
             return;
         }
+        // Once a TIC pool has >= 8 distinct hot written pages (dynamic ring/streaming TIC pool),
+        // stop issuing `VirtualProtect(RO)` calls on it altogether (matching Vibeden's zero-mprotect
+        // bindless heap): validate once per new GPFIFO submit via fast physical `memcmp` instead of
+        // causing thousands of RO-arm/write-fault TLB shootdowns across all threads.
+        if self.tic_hot_va_pages.len() >= 8 {
+            self.tic_arm_retry_submit = u64::MAX;
+            self.tic_page_stamps = Arc::from([]);
+            self.tic_unarmed_pages.clear();
+            self.tic_unarmed_region_epochs = RegionEpochs::None;
+            self.tic_region_epochs = ArmedRegionEpochs::NONE;
+            self.tic_armed_epoch = None;
+            return;
+        }
         self.ensure_tic_raw_bytes();
-        let watch = PoolWatch::begin(
+        let mut written_va_pages = Vec::new();
+        let watch = PoolWatch::begin_with_exempt(
             pool,
             &self.tic_raw_bytes,
             self.tic_phys_addr,
+            &self.tic_hot_va_pages,
+            &mut written_va_pages,
             &mut self.scratch_pool_bytes,
             bus,
         );
+        let mut added_hot = false;
+        for va_page in written_va_pages {
+            if self.tic_hot_va_pages.len() < 64
+                && let Err(pos) = self.tic_hot_va_pages.binary_search(&va_page)
+            {
+                self.tic_hot_va_pages.insert(pos, va_page);
+                added_hot = true;
+            }
+        }
+        if self.tic_hot_va_pages.len() >= 8 {
+            self.tic_arm_retry_submit = u64::MAX;
+            self.tic_page_stamps = Arc::from([]);
+            self.tic_unarmed_pages.clear();
+            self.tic_unarmed_region_epochs = RegionEpochs::None;
+            self.tic_region_epochs = ArmedRegionEpochs::NONE;
+            self.tic_armed_epoch = None;
+            return;
+        }
         let backoff = match &watch {
-            WatchBegun::Watched(w) => !w.unarmed_pages.is_empty(),
+            WatchBegun::Watched(w) => {
+                // Only back off when unarmed pages came from unarmable volatile pages rather than
+                // our intentionally exempted hot TIC pages.
+                !w.unarmed_pages.is_empty() && self.tic_hot_va_pages.is_empty()
+            }
             WatchBegun::Unwatchable | WatchBegun::Written => true,
         };
         if backoff {
-            self.tic_arm_retry_submit = submit_seq.saturating_add(64);
+            // When newly discovered hot pages were just exempted, retry on the next submit so the
+            // remaining ~240 cold static pages immediately lock into RO watches instead of
+            // falling back to 64 submits of full-pool scanning.
+            let delay = if added_hot { 1 } else { 64 };
+            self.tic_arm_retry_submit = submit_seq.saturating_add(delay);
         }
         if matches!(watch, WatchBegun::Written) {
             // The next draw reads it again, even in the same submission.
@@ -3726,6 +4118,7 @@ mod tests {
             tic_region_epochs: ArmedRegionEpochs::default(),
             tic_page_stamps: super::worker::empty_page_stamps(),
             tic_unarmed_pages: Vec::new(),
+            tic_hot_va_pages: Vec::new(),
             tic_unarmed_region_epochs: RegionEpochs::None,
             tic_armed_epoch: None,
             tic_checked_submit_seq: 0,

@@ -71,7 +71,7 @@ impl DispatchTextures<'_> {
                 .any(|made| ranges_overlap(&made.phys_ranges, &key.phys_ranges))
         };
         match image {
-            DrawnTextureImage::Surface(key) => !leaves(key),
+            DrawnTextureImage::Surface { key, .. } => !leaves(key),
             DrawnTextureImage::Assembled(req) => !req.slices.iter().any(|slice| {
                 if slice.converted.is_some() {
                     slice.surfaces().any(leaves_any)
@@ -158,13 +158,18 @@ impl ComputeTextureSource for DispatchTextures<'_> {
 fn drawn_texture(binding: ResidentTexBinding, ranges: Vec<GpuVAddrRange>) -> Option<DrawnTexture> {
     let (image, vk_format, aspect, swizzle) = match binding.source {
         ResidentTexSource::Direct {
+            handle,
+            image_id,
             surface_key,
             vk_format,
             aspect,
             swizzle,
-            ..
         } => (
-            DrawnTextureImage::Surface(surface_key),
+            DrawnTextureImage::Surface {
+                key: surface_key,
+                handle,
+                image_id,
+            },
             vk_format,
             aspect,
             swizzle,
@@ -631,9 +636,11 @@ impl ImageStage {
                             if !leaves && is_snap_fresh(snap, bus) {
                                 found.push(snap.key.clone());
                                 return Ok(Some(
-                                    crate::kepler_compute_sink::ResidentStorageMatch::Existing(
-                                        snap.key.clone(),
-                                    ),
+                                    crate::kepler_compute_sink::ResidentStorageMatch::Existing {
+                                        key: snap.key.clone(),
+                                        handle: snap.handle,
+                                        image_id: Some(snap.image_id),
+                                    },
                                 ));
                             }
                         }

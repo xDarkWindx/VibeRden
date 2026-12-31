@@ -35,6 +35,7 @@ pub(super) const MAX_EAGER_STAGING_POOL: usize = 8;
 
 pub(super) struct InFlightBatch {
     cb: vk::CommandBuffer,
+    upload_cb: Option<vk::CommandBuffer>,
     pub(super) desc_pool: Option<vk::DescriptorPool>,
     pub(super) retired_persistent_pools: Vec<vk::DescriptorPool>,
     pub(super) upload_arena: Option<UploadArena>,
@@ -112,6 +113,8 @@ impl Maxwell3dVkSession {
         unsafe { dev.begin_command_buffer(cb, &begin_info) }
             .map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
         self.pending_cb = Some(cb);
+        self.pending_upload_cb = None;
+        self.resident_ssbos.clear_batch_buf_usage();
         self.batch_retained_pipelines.clear();
         self.active_render_pass = None;
         self.active_pass_fast = None;
@@ -138,6 +141,32 @@ impl Maxwell3dVkSession {
             self.gpu_profiler.command_buffer_span = self.gpu_profiler.begin(ctx, cb)?;
         }
         Ok(cb)
+    }
+
+    /// Lazily acquires and begins the per-batch pre-pass upload command buffer (`upload_cb`)
+    /// submitted immediately before `pending_cb` in the same `vkQueueSubmit`. Recording
+    /// dependency-free SSBO uploads here avoids ending active Vulkan render passes mid-frame.
+    pub(super) fn acquire_upload_command_buffer(&mut self) -> Res<vk::CommandBuffer> {
+        if let Some(ucb) = self.pending_upload_cb {
+            return Ok(ucb);
+        }
+        let ucb = if let Some(cb) = self.free_cbs.pop() {
+            cb
+        } else {
+            self.alloc_primary_command_buffer()?
+        };
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        // SAFETY: `ucb` is not in-flight (freshly allocated or recycled after timeline completion).
+        unsafe { dev.reset_command_buffer(ucb, vk::CommandBufferResetFlags::empty()) }
+            .map_err(|e| vk_err("vkResetCommandBuffer", e))?;
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `ucb` was reset above and belongs to `dev`.
+        unsafe { dev.begin_command_buffer(ucb, &begin_info) }
+            .map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
+        self.pending_upload_cb = Some(ucb);
+        Ok(ucb)
     }
 
     #[track_caller]
@@ -228,16 +257,23 @@ impl Maxwell3dVkSession {
                 Ok(())
             }
             super::GraphicsBarrierKind::WaitForIdle => {
-                self.deferred_fragment_barrier = false;
                 let has_pending_writes = !self.cp_dirty_surfaces.is_empty()
                     || !self.cp_dirty_ssbos.is_empty()
                     || self.cp_dirty_any_inline
                     || self.gfx_wrote_general_surface
                     || !self.gfx_dirty_ssbos.is_empty()
                     || !self.writes_unseen_by_draws.0.is_empty();
-                if self.active_render_pass.is_none() && !has_pending_writes {
+                if !has_pending_writes {
+                    // No compute/storage/inline writes are pending: the only in-flight GPU work
+                    // is the active render pass's color/depth attachments, which stay coherent in
+                    // raster order unless a subsequent draw samples an active attachment (handled
+                    // lazily by `deferred_fragment_barrier`).
+                    if self.active_render_pass.is_some() {
+                        self.deferred_fragment_barrier = true;
+                    }
                     return Ok(());
                 }
+                self.deferred_fragment_barrier = false;
                 if let Some(cb) = self.pending_cb {
                     let dev = {
                         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -248,9 +284,7 @@ impl Maxwell3dVkSession {
                         super::resident_draw::record_rp_end_cause(0);
                         self.end_active_render_pass(&dev, cb);
                     }
-                    if has_pending_writes {
-                        self.flush_pending_cp_barriers_all(&dev, cb);
-                    }
+                    self.flush_pending_cp_barriers_all(&dev, cb);
                 }
                 Ok(())
             }
@@ -524,6 +558,9 @@ impl Maxwell3dVkSession {
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_retire_ns, t_ret);
         self.free_cbs.push(batch.cb);
+        if let Some(ucb) = batch.upload_cb {
+            self.free_cbs.push(ucb);
+        }
         self.free_transients.push(batch.transient);
     }
 
@@ -884,8 +921,8 @@ impl Maxwell3dVkSession {
         self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
         self.perf.vk_batch_flushes.fetch_add(1, Ordering::Relaxed);
         let submit_res = self.submit_async(cb, cause);
-        let next_fence = match submit_res {
-            Ok(f) => {
+        let (next_fence, upload_cb) = match submit_res {
+            Ok((f, ucb)) => {
                 if let Some(heap) = self.bindless_heap.as_mut() {
                     heap.on_batch_submitted(f.get());
                 }
@@ -901,7 +938,7 @@ impl Maxwell3dVkSession {
                         copy.fence = Some(f.get());
                     }
                 }
-                f
+                (f, ucb)
             }
             Err(err) => {
                 if let Some(ctx) = self.context.as_ref() {
@@ -953,6 +990,7 @@ impl Maxwell3dVkSession {
         self.pending_ops = 0;
         self.in_flight_batches.push_back(InFlightBatch {
             cb,
+            upload_cb,
             desc_pool: old_desc_pool,
             retired_persistent_pools,
             upload_arena: old_arena,
@@ -1163,7 +1201,11 @@ impl Maxwell3dVkSession {
         self.wait_for_writes(dev, cb, pending, (readers, reads));
     }
 
-    fn submit_async(&mut self, cb: vk::CommandBuffer, cause: SubmitCause) -> Res<GpuFenceSeq> {
+    fn submit_async(
+        &mut self,
+        cb: vk::CommandBuffer,
+        cause: SubmitCause,
+    ) -> Res<(GpuFenceSeq, Option<vk::CommandBuffer>)> {
         viberden_frame_trace::point(viberden_frame_trace::Kind::VkSubmit, self.fence_seq.get());
         let t0 = self.perf.start_timer();
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -1171,9 +1213,45 @@ impl Maxwell3dVkSession {
         let dev = dev.clone();
         let queue = h.queue;
         let timeline_semaphore = h.timeline_semaphore;
+        let upload_cb = self.pending_upload_cb.take();
+        self.resident_ssbos.clear_batch_buf_usage();
+        self.list_slots.on_batch_submit();
         self.end_active_render_pass(&dev, cb);
         self.flush_pending_cp_barriers_all(&dev, cb);
         self.end_command_buffer_profile(&dev, cb);
+        if let Some(ucb) = upload_cb {
+            let (writers, write_access) = buffer_writers(&self.device_limits);
+            let user_stages = writers
+                .bitor(Stg::VERTEX_INPUT)
+                .bitor(Stg::DRAW_INDIRECT)
+                .bitor(Stg::TRANSFER);
+            let user_access = write_access
+                .bitor(Acc::SHADER_READ)
+                .bitor(Acc::UNIFORM_READ)
+                .bitor(Acc::VERTEX_ATTRIBUTE_READ)
+                .bitor(Acc::INDEX_READ)
+                .bitor(Acc::INDIRECT_COMMAND_READ)
+                .bitor(Acc::TRANSFER_READ)
+                .bitor(Acc::TRANSFER_WRITE);
+            let bar = vk::MemoryBarrier::default()
+                .src_access_mask(Acc::TRANSFER_WRITE)
+                .dst_access_mask(user_access);
+            // SAFETY: `ucb` is recording outside any render pass; publishes all reordered uploads
+            // to every stage of the following `cb` in the same `vkQueueSubmit`.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    ucb,
+                    Stg::TRANSFER,
+                    user_stages,
+                    vk::DependencyFlags::empty(),
+                    std::slice::from_ref(&bar),
+                    &[],
+                    &[],
+                );
+            }
+            // SAFETY: `ucb` is recording outside any render pass.
+            unsafe { dev.end_command_buffer(ucb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
+        }
         // SAFETY: `cb` is recording outside any render pass.
         unsafe { dev.end_command_buffer(cb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
         let next_val = self
@@ -1184,13 +1262,19 @@ impl Maxwell3dVkSession {
         let next_fence = GpuFenceSeq::new(next_val);
         let vals = [next_fence.get()];
         let sems = [timeline_semaphore];
-        let cbs = [cb];
+        let cbs_two = [upload_cb.unwrap_or(cb), cb];
+        let cbs_one = [cb];
+        let cbs: &[vk::CommandBuffer] = if upload_cb.is_some() {
+            &cbs_two
+        } else {
+            &cbs_one
+        };
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
         let sub = vk::SubmitInfo::default()
-            .command_buffers(&cbs)
+            .command_buffers(cbs)
             .signal_semaphores(&sems)
             .push_next(&mut tl);
-        // SAFETY: `cb` is executable and `timeline_semaphore` belongs to `dev`.
+        // SAFETY: `cbs` are executable and `timeline_semaphore` belongs to `dev`.
         unsafe { dev.queue_submit(queue, &[sub], vk::Fence::null()) }
             .map_err(|e| vk_err("vkQueueSubmit", e))?;
         self.fence_seq = next_fence;
@@ -1204,7 +1288,7 @@ impl Maxwell3dVkSession {
             counter.fetch_add(1, Ordering::Relaxed);
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_sub_ns, t0);
-        Ok(next_fence)
+        Ok((next_fence, upload_cb))
     }
 
     /// Runs `cb`, which has all that was recorded: no batch may be open beside it.
@@ -1221,9 +1305,9 @@ impl Maxwell3dVkSession {
         let t0 = self.perf.start_timer();
         let sent = self.submit_async(cb, cause);
         if let Some(heap) = self.bindless_heap.as_mut() {
-            heap.on_batch_submitted(sent.as_ref().map_or(0, |fence| fence.get()));
+            heap.on_batch_submitted(sent.as_ref().map_or(0, |(fence, _)| fence.get()));
         }
-        let fence = sent?;
+        let (fence, upload_cb) = sent?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         let dev = dev.clone();
@@ -1231,6 +1315,9 @@ impl Maxwell3dVkSession {
             .map_err(|e| vk_err("vkWaitSemaphores", e));
         Vk3dPerfAtomics::add_ns_opt(&self.perf.vk_submit_wait_ns, t0);
         done?;
+        if let Some(ucb) = upload_cb {
+            self.free_cbs.push(ucb);
+        }
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(fence.get());
         }

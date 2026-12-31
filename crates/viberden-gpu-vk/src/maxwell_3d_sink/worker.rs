@@ -1783,6 +1783,13 @@ pub(super) struct WorkerState {
     pub(super) last_vram_sample: Option<Instant>,
     /// Last time mid-burst eager early-land completion was polled while busy.
     pub(super) last_early_land_poll: Option<Instant>,
+    /// Whether an async resident op mutated `ResidentSurfaceTable` and deferred
+    /// `dirty_surfaces.publish_with_retire` until batch end / sync boundary.
+    pub(super) dirty_publish_pending: bool,
+    /// Highest `pre_mark_seq` awaiting retirement alongside a deferred dirty-surface publish.
+    pub(super) dirty_publish_retire_seq: Option<u64>,
+    /// Number of consecutive async resident ops that deferred a dirty-surface publish/retire.
+    pub(super) dirty_publish_deferred_ops: u32,
     /// Modulo counter throttling rare per-draw diagnostic atomic mirrors on `vk-worker`.
     pub(super) draw_diag_tick: u32,
     /// Last value stored into `resident_batch_flushes` so `finish_resident_op` skips redundant
@@ -3129,14 +3136,32 @@ impl WorkerState {
             .map(|s| s.resident_surfaces().topology_revision())
     }
 
+    fn flush_deferred_dirty_publish(&mut self) {
+        let pending = std::mem::take(&mut self.dirty_publish_pending);
+        let retire_seq = self.dirty_publish_retire_seq.take();
+        self.dirty_publish_deferred_ops = 0;
+        if pending {
+            self.dirty_surfaces.publish_with_retire(
+                self.session
+                    .as_ref()
+                    .map(Maxwell3dVkSession::resident_surfaces),
+                retire_seq,
+            );
+        } else if let Some(seq) = retire_seq {
+            self.dirty_surfaces.retire_pre_marks(seq);
+        }
+    }
+
     fn finish_resident_op(
-        &self,
+        &mut self,
         before_rev: Option<u64>,
         before_topo_rev: Option<u64>,
         before_epoch: u64,
         is_err: bool,
         optimistic_sync: Option<OptimisticSurfaceSync>,
+        defer_publish: bool,
     ) {
+        const DIRTY_PUBLISH_DEFER_MAX_OPS: u32 = 32;
         self.sync_resident_batch_flushes();
         let after_rev = self.current_snapshot_rev();
         let after_topo_rev = self.current_topology_rev();
@@ -3168,20 +3193,26 @@ impl WorkerState {
             if topology_moved {
                 self.topology_epoch.fetch_add(1, Ordering::Release);
             }
-            self.dirty_surfaces.publish_with_retire(
-                self.session
-                    .as_ref()
-                    .map(Maxwell3dVkSession::resident_surfaces),
-                retire_seq,
+            self.dirty_publish_pending = true;
+        } else if topology_moved || (optimistic_sync.is_some() && !optimistic_matched) {
+            self.mirror_epoch.fetch_add(1, Ordering::Release);
+            self.topology_epoch.fetch_add(1, Ordering::Release);
+        }
+        if let Some(seq) = retire_seq {
+            self.dirty_publish_retire_seq = Some(
+                self.dirty_publish_retire_seq
+                    .map_or(seq, |cur| cur.max(seq)),
             );
+        }
+        if defer_publish && !is_err && !session_recreated {
+            if self.dirty_publish_pending || self.dirty_publish_retire_seq.is_some() {
+                self.dirty_publish_deferred_ops = self.dirty_publish_deferred_ops.saturating_add(1);
+                if self.dirty_publish_deferred_ops >= DIRTY_PUBLISH_DEFER_MAX_OPS {
+                    self.flush_deferred_dirty_publish();
+                }
+            }
         } else {
-            if topology_moved || (optimistic_sync.is_some() && !optimistic_matched) {
-                self.mirror_epoch.fetch_add(1, Ordering::Release);
-                self.topology_epoch.fetch_add(1, Ordering::Release);
-            }
-            if let Some(seq) = retire_seq {
-                self.dirty_surfaces.retire_pre_marks(seq);
-            }
+            self.flush_deferred_dirty_publish();
         }
     }
 
@@ -3242,6 +3273,7 @@ impl WorkerState {
         crop: Option<[u32; 4]>,
         flip_v: bool,
     ) -> Result<bool, VkBackendError> {
+        self.flush_deferred_dirty_publish();
         let Some(session) = self.session.as_mut() else {
             return Ok(false);
         };
@@ -3264,6 +3296,7 @@ impl WorkerState {
         src_h: u32,
         flip_v: bool,
     ) -> Result<(), VkBackendError> {
+        self.flush_deferred_dirty_publish();
         if self.session.is_none() {
             let init_target = ActiveSessionKey::single(
                 src_w.max(1),
@@ -3334,11 +3367,15 @@ impl WorkerState {
         }
     }
 
-    fn publish_dirty_surfaces(&self) {
-        self.dirty_surfaces.publish(
+    fn publish_dirty_surfaces(&mut self) {
+        self.dirty_publish_pending = false;
+        self.dirty_publish_deferred_ops = 0;
+        let retire_seq = self.dirty_publish_retire_seq.take();
+        self.dirty_surfaces.publish_with_retire(
             self.session
                 .as_ref()
                 .map(Maxwell3dVkSession::resident_surfaces),
+            retire_seq,
         );
     }
 
@@ -3365,6 +3402,7 @@ impl WorkerState {
     }
 
     fn handle_shutdown(&mut self) -> Result<ValidationReport, VkBackendError> {
+        self.flush_deferred_dirty_publish();
         self.sync_session_draw_diagnostics();
         self.close_rdc_capture();
         self.save_pipeline_cache_if_configured();
@@ -3404,6 +3442,7 @@ impl WorkerState {
             before_epoch,
             res.is_err(),
             None,
+            false,
         );
         res
     }
@@ -3412,6 +3451,7 @@ impl WorkerState {
         &mut self,
         phys_ranges: Option<&[(u64, u64)]>,
     ) -> Result<Vec<DirtySurfaceReadback>, VkBackendError> {
+        self.flush_deferred_dirty_publish();
         // `readback_dirty_resident_surfaces` records any needed GPU readbacks directly into the
         // open batch (submitting once with `SubmitCause::SurfRb`), so empty matches and
         // `ready_rest_copies` hits avoid flushing `pending_cb` or waiting on unrelated batches.
@@ -3646,6 +3686,7 @@ impl WorkerState {
         &mut self,
         phys_ranges: &[(u64, u64)],
     ) -> crate::maxwell_3d::ForgottenLeftovers {
+        self.flush_deferred_dirty_publish();
         let forgotten = match self.session.as_mut() {
             Some(session) => session.forget_leftovers(phys_ranges),
             None => crate::maxwell_3d::ForgottenLeftovers::default(),
@@ -3668,6 +3709,7 @@ impl WorkerState {
         phys_ranges: &[(u64, u64)],
         expected: &crate::maxwell_3d::ForgottenLeftovers,
     ) {
+        self.flush_deferred_dirty_publish();
         let forgotten = match self.session.as_mut() {
             Some(session) => session.forget_leftovers_for_ids(target_ids, phys_ranges),
             None => crate::maxwell_3d::ForgottenLeftovers::default(),
@@ -4247,6 +4289,7 @@ impl WorkerState {
 
     fn flush_idle_before_sleep(&mut self) {
         const MIN_IDLE_POLL: Duration = Duration::from_micros(250);
+        self.flush_deferred_dirty_publish();
         flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);
         flush_recycled_compute_reqs(
             &self.compute_req_pool,
@@ -4325,6 +4368,7 @@ impl WorkerState {
             }
             WorkerMsg::RdcCapture(capture, step) => self.handle_rdc_capture(&capture, step),
             WorkerMsg::QueryResidentSurfaces { reply } => {
+                self.flush_deferred_dirty_publish();
                 let surfaces = self.session.as_mut().map_or_else(
                     SurfaceList::default,
                     Maxwell3dVkSession::resident_surface_snapshots,
@@ -4361,6 +4405,7 @@ impl WorkerState {
                     before_epoch,
                     res.is_err(),
                     None,
+                    false,
                 );
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_clear_ns, t0);
                 let _ = reply.send(res);
@@ -4382,6 +4427,7 @@ impl WorkerState {
                     before_epoch,
                     res.is_err(),
                     None,
+                    false,
                 );
                 self.recycle_draw_req_local(req, true);
                 let _ = reply.send(res);
@@ -4397,6 +4443,7 @@ impl WorkerState {
                     before_epoch,
                     res.is_err(),
                     None,
+                    false,
                 );
                 let _ = reply.send(res);
             }
@@ -4429,6 +4476,7 @@ impl WorkerState {
                     before_epoch,
                     is_err,
                     optimistic_sync,
+                    true,
                 );
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_clear_ns, t0);
             }
@@ -4464,6 +4512,7 @@ impl WorkerState {
                     before_epoch,
                     is_err,
                     optimistic_sync.map(|b| *b),
+                    true,
                 );
                 self.recycle_draw_req_local(req, false);
             }
@@ -4491,6 +4540,7 @@ impl WorkerState {
                     before_epoch,
                     force_bump,
                     optimistic_sync.map(|b| *b),
+                    true,
                 );
             }
             WorkerMsg::HandOverAsync(b) => {
@@ -4520,6 +4570,7 @@ impl WorkerState {
                     before_epoch,
                     failed,
                     Some(optimistic_sync),
+                    true,
                 );
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ho_ns, t0);
             }
@@ -4550,6 +4601,7 @@ impl WorkerState {
                     before_epoch,
                     failed,
                     Some(optimistic_sync),
+                    true,
                 );
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ho_ns, t0);
             }
@@ -4569,6 +4621,7 @@ impl WorkerState {
                     before_epoch,
                     res.is_err(),
                     None,
+                    false,
                 );
                 self.recycle_compute_req_local(req, true);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_cp_ns, t0);
@@ -4611,6 +4664,7 @@ impl WorkerState {
                     before_epoch,
                     is_err,
                     optimistic_sync,
+                    true,
                 );
                 self.recycle_compute_req_local(req, false);
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_cp_ns, t0);
@@ -4891,6 +4945,7 @@ impl WorkerState {
             }
             WorkerMsg::ReadbackResidentSurface(b) => {
                 let ReadbackResidentSurfaceMsg { key, reply } = *b;
+                self.flush_deferred_dirty_publish();
                 let res = match self.session.as_mut() {
                     Some(s) => s
                         .flush_pending_batch()
@@ -4909,6 +4964,8 @@ impl WorkerState {
                     force_opaque_alpha,
                     reply,
                 } = *b;
+                self.flush_deferred_dirty_publish();
+                let mut presented = false;
                 let res = match self.session.as_mut() {
                     Some(s) => {
                         let out = s.try_readback_resident_rgba8(
@@ -4921,12 +4978,15 @@ impl WorkerState {
                         );
                         self.sync_resident_batch_flushes();
                         if matches!(out, Ok(Some(_))) {
-                            self.dirty_ssbos.on_frame_presented();
+                            presented = true;
                         }
                         out
                     }
                     None => Ok(None),
                 };
+                if presented {
+                    self.dirty_ssbos.on_frame_presented();
+                }
                 let _ = reply.send(res);
             }
             WorkerMsg::EvictResidentSurfaces(b) => {
@@ -5001,6 +5061,7 @@ impl WorkerState {
                     .unwrap_or_else(PoisonError::into_inner) = Some(images_op_progress);
             }
             WorkerMsg::EndSubmitEagerLand => {
+                self.flush_deferred_dirty_publish();
                 if let Some(session) = self.session.as_mut()
                     && should_submit_eager_end(
                         session.pending_ops(),
@@ -5089,6 +5150,7 @@ impl WorkerState {
                 if self.urgent_early_land.pending.load(Ordering::Relaxed) != 0 {
                     self.service_urgent_early_lands(None);
                 }
+                self.flush_deferred_dirty_publish();
                 msgs.clear();
                 if self.eager_land_armed
                     || (self.has_early_ssbo_lander.load(Ordering::Relaxed)

@@ -1453,18 +1453,43 @@ const MAX_PENDING_CBUF_BYTES: usize = 65_536;
 
 /// Batched inline `CONST_BUFFER_DATA` writes accumulated on `GPUFront` across non-memory register
 /// updates and macros before emitting a [`BackOp::InlineCbufBatch`] at draw/memory-read boundaries.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PendingCbufWrite {
     batch: Box<InlineCbufBatch>,
+    min_va: u64,
+    max_va: u64,
+}
+
+impl Default for PendingCbufWrite {
+    fn default() -> Self {
+        Self {
+            batch: Box::default(),
+            min_va: u64::MAX,
+            max_va: 0,
+        }
+    }
 }
 
 impl PendingCbufWrite {
     fn clear(&mut self) {
         self.batch.clear();
+        self.min_va = u64::MAX;
+        self.max_va = 0;
     }
 
     fn is_empty(&self) -> bool {
         self.batch.is_empty()
+    }
+
+    #[inline]
+    fn may_overlap(&self, start_va: u64, byte_len: u64) -> bool {
+        if byte_len == 0 || self.batch.runs.is_empty() {
+            return false;
+        }
+        let end_va = start_va.saturating_add(byte_len);
+        start_va < self.max_va
+            && self.min_va < end_va
+            && self.overlaps_prefix(self.batch.runs.len(), start_va, end_va)
     }
 
     fn overlaps_prefix(&self, count: usize, start_va: u64, end_va: u64) -> bool {
@@ -1482,6 +1507,8 @@ impl PendingCbufWrite {
     }
 
     fn flush<S: BackOpSink>(&mut self, sink: &mut S) -> Result<(), GpuExecError> {
+        self.min_va = u64::MAX;
+        self.max_va = 0;
         if self.batch.runs.is_empty() {
             self.batch.bytes.clear();
             return Ok(());
@@ -1553,11 +1580,45 @@ impl PendingCbufWrite {
             let last_len_u64 = u64::try_from(last_len).unwrap_or(u64::MAX);
             if last_va.checked_add(last_len_u64) == Some(start_va)
                 && self.batch.bytes.len().saturating_add(byte_len) <= MAX_PENDING_CBUF_BYTES
-                && !self.overlaps_prefix(self.batch.runs.len().saturating_sub(1), start_va, end_va)
+                && (start_va >= self.max_va
+                    || !self.overlaps_prefix(
+                        self.batch.runs.len().saturating_sub(1),
+                        start_va,
+                        end_va,
+                    ))
             {
                 extend_u32_le_bytes(&mut self.batch.bytes, words);
                 if let Some(last) = self.batch.runs.last_mut() {
                     last.2 = last.2.saturating_add(byte_len);
+                }
+                self.max_va = self.max_va.max(end_va);
+                return Ok(());
+            }
+        }
+
+        // Fast overwrite-in-place: if `[start_va, end_va)` lies wholly within an existing pending
+        // run (runs in a batch are pairwise disjoint), update its bytes directly without flushing.
+        if !self.batch.runs.is_empty() && start_va < self.max_va && self.min_va < end_va {
+            let mut hit: Option<usize> = None;
+            for &(va, off, len) in &self.batch.runs {
+                let run_end = va.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+                if start_va < run_end && va < end_va {
+                    if start_va >= va
+                        && end_va <= run_end
+                        && let Ok(rel) = usize::try_from(start_va.saturating_sub(va))
+                    {
+                        hit = Some(off.saturating_add(rel));
+                    } else {
+                        hit = None;
+                    }
+                    break;
+                }
+            }
+            if let Some(dst_off) = hit
+                && let Some(dst) = self.batch.bytes.get_mut(dst_off..dst_off.saturating_add(byte_len))
+            {
+                for (chunk, &w) in dst.chunks_exact_mut(4).zip(words.iter()) {
+                    chunk.copy_from_slice(&w.to_le_bytes());
                 }
                 return Ok(());
             }
@@ -1567,6 +1628,8 @@ impl PendingCbufWrite {
         if self.batch.runs.len() >= MAX_PENDING_CBUF_RUNS
             || self.batch.bytes.len().saturating_add(byte_len) > MAX_PENDING_CBUF_BYTES
             || (!self.batch.runs.is_empty()
+                && start_va < self.max_va
+                && self.min_va < end_va
                 && self.overlaps_prefix(self.batch.runs.len(), start_va, end_va))
         {
             self.flush(sink)?;
@@ -1575,6 +1638,8 @@ impl PendingCbufWrite {
         let off = self.batch.bytes.len();
         extend_u32_le_bytes(&mut self.batch.bytes, words);
         self.batch.runs.push((start_va, off, byte_len));
+        self.min_va = self.min_va.min(start_va);
+        self.max_va = self.max_va.max(end_va);
         if self.batch.bytes.len() >= MAX_PENDING_CBUF_BYTES
             || self.batch.runs.len() >= MAX_PENDING_CBUF_RUNS
         {
@@ -3096,7 +3161,6 @@ impl MaxwellFrontExecutor {
                             stats,
                         )?;
                     }
-                    pending_cbuf.flush(sink)?;
                     if let Some(tb) = t_batch {
                         let post_sub = sink.sync_back_ns();
                         let batch_ns = u64::try_from(tb.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -3107,6 +3171,7 @@ impl MaxwellFrontExecutor {
                 }
                 match work.queue.pop_front() {
                     None => {
+                        pending_cbuf.flush(sink)?;
                         work.ops.clear();
                         work.queue.clear();
                         self.work_ops_scratch = work.ops;
@@ -3114,6 +3179,7 @@ impl MaxwellFrontExecutor {
                         return Ok(completed);
                     }
                     Some(QueuedWork::SubmitEnd) => {
+                        pending_cbuf.flush(sink)?;
                         puller.finish_submit()?;
                         completed = completed.saturating_add(1);
                     }
@@ -3435,7 +3501,6 @@ impl MaxwellFrontExecutor {
                                     return Err(err);
                                 }
                             }
-                            pending_cbuf.flush(sink)?;
                             if let Some(tb) = t_batch {
                                 let post_sub = sink.sync_back_ns();
                                 let batch_ns =
@@ -3786,6 +3851,14 @@ impl MaxwellFrontExecutor {
         let byte_len = word_count
             .checked_mul(4)
             .ok_or(GpuExecError::InvalidSurface("GPFIFO byte length overflow"))?;
+        if !pending_cbuf.is_empty()
+            && pending_cbuf.may_overlap(
+                entry.addr.get(),
+                u64::try_from(byte_len).unwrap_or(u64::MAX),
+            )
+        {
+            pending_cbuf.flush(sink)?;
+        }
         if self.list_slots.is_some()
             && let Some((class, method, rem, inc_once)) = puller.pending_method_shape()
             && let Some(kind) = classify_entry(class, method, rem, inc_once, word_count)

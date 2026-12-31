@@ -429,12 +429,25 @@ const SAMPLER_L1_SLOTS: usize = 64;
 const MIP_CHAIN_L1_SLOTS: usize = 16;
 const VALIDATED_PREAMBLE_SLOTS: usize = 64;
 
+pub(super) const RESOLVED_NORM_TEX_BANK_SLOTS: usize = 1024;
+
 /// Cached immutable normal-texture bank (`VS` or `FS`) whose slots are still intact in
 /// `bound_textures` with no resident texture evictions since binding.
 pub(super) struct NormTexBankCacheEntry {
     pub(super) bank: Arc<[crate::maxwell_3d_sink::DecodedTexture2d]>,
     pub(super) slot_mask: u128,
     pub(super) evict_gen: u64,
+}
+
+/// Pre-resolved Vulkan `(stage, slot, image, view, sampler)` tuples for one immutable
+/// `Arc<[DecodedTexture2d]>` bank, avoiding `ResidentTextureKey`, `resident_tex_l1`, and
+/// `get_or_create_sampler` hashing when draws alternate between materials.
+pub(super) struct ResolvedNormTexBankEntry {
+    pub(super) bank: Arc<[crate::maxwell_3d_sink::DecodedTexture2d]>,
+    pub(super) stage: u8,
+    pub(super) slot_mask: u128,
+    pub(super) evict_gen: u64,
+    pub(super) slots: Box<[(u8, u32, vk::Image, vk::ImageView, vk::Sampler)]>,
 }
 
 /// Kind of guest 3D engine synchronization barrier forwarded to the Vulkan session.
@@ -531,7 +544,65 @@ impl LocalPipeFastSlot {
     };
 }
 
-struct LocalPipelineCacheEntry {
+/// 1-slot L0 raw-state draw pipeline cache checked before target blend validation, depth/stencil
+/// normalization, and `local_pipe_fast` packing. Cleared whenever `local_pipeline_slab` clears.
+#[derive(Clone, Copy)]
+pub(super) struct LastDrawPipeL0 {
+    pub(super) preamble_id: u64,
+    pub(super) rt_len: u8,
+    pub(super) rt_formats: [Option<MaxwellRtFormat>; MAX_COLOR_ATTACHMENTS],
+    pub(super) zeta_format: Option<MaxwellDepthFormat>,
+    pub(super) emulated_d24: bool,
+    pub(super) topology: Maxwell3dTopology,
+    pub(super) depth_state: DepthState,
+    pub(super) stencil_state: StencilState,
+    pub(super) rasterizer_state: RasterizerState,
+    pub(super) slab_idx: usize,
+}
+
+/// Pipeline reference returned by `get_or_compile_pipeline_for_formats`: avoids atomic
+/// `Arc::clone` / `Arc::drop` on every draw by borrowing straight from `local_pipeline_slab`.
+pub(super) enum ResolvedPipeline {
+    Slab(usize),
+    Owned(Arc<Maxwell3dVkPipeline>),
+}
+
+impl ResolvedPipeline {
+    #[inline(always)]
+    pub(super) fn as_ref<'a>(
+        &'a self,
+        slab: &'a [LocalPipelineCacheEntry],
+    ) -> Option<&'a Maxwell3dVkPipeline> {
+        match self {
+            Self::Slab(idx) => slab.get(*idx).map(|e| e.pipe.as_ref()),
+            Self::Owned(arc) => Some(arc.as_ref()),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn clone_arc(
+        &self,
+        slab: &[LocalPipelineCacheEntry],
+    ) -> Option<Arc<Maxwell3dVkPipeline>> {
+        match self {
+            Self::Slab(idx) => slab.get(*idx).map(|e| Arc::clone(&e.pipe)),
+            Self::Owned(arc) => Some(Arc::clone(arc)),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn into_arc(
+        self,
+        slab: &[LocalPipelineCacheEntry],
+    ) -> Option<Arc<Maxwell3dVkPipeline>> {
+        match self {
+            Self::Slab(idx) => slab.get(idx).map(|e| Arc::clone(&e.pipe)),
+            Self::Owned(arc) => Some(arc),
+        }
+    }
+}
+
+pub(super) struct LocalPipelineCacheEntry {
     vs_digest: ShaderBytecodeDigest,
     tcs_digest: Option<ShaderBytecodeDigest>,
     tes_digest: Option<ShaderBytecodeDigest>,
@@ -616,6 +687,7 @@ pub struct Maxwell3dVkSession {
     resident_texture_evict_gen: u64,
     resident_tex_l1: Box<[Option<ResidentTexL1Entry>]>,
     last_norm_tex_banks: [Option<NormTexBankCacheEntry>; 2],
+    resolved_norm_tex_banks: Box<[Option<ResolvedNormTexBankEntry>]>,
     texel_buffers: ResidentTexelBuffers,
     resident_surfaces: ResidentSurfaceTable,
     /// Direct lookup table indexed by `(rt_format as u32) - 0xC0`: `0=unknown, 1=false, 2=true`.
@@ -645,6 +717,7 @@ pub struct Maxwell3dVkSession {
     persistent_desc_cache: DescSetCache,
     active_batch_cb: Option<vk::CommandBuffer>,
     pending_cb: Option<vk::CommandBuffer>,
+    pending_upload_cb: Option<vk::CommandBuffer>,
     active_render_pass: Option<ActiveRenderPassKey>,
     active_pass_fast: Option<ActivePassFastKey>,
     bound_graphics_pipeline: vk::Pipeline,
@@ -717,6 +790,7 @@ pub struct Maxwell3dVkSession {
     local_pipeline_slab: Vec<LocalPipelineCacheEntry>,
     local_pipeline_cache: FxHashMap<u64, Vec<usize>>,
     local_pipe_fast: Box<[LocalPipeFastSlot; LOCAL_PIPE_FAST_SLOTS]>,
+    last_draw_pipe_l0: Option<LastDrawPipeL0>,
     validated_preamble_ids: [u64; VALIDATED_PREAMBLE_SLOTS],
     last_local_pipelines: [usize; 8],
     local_pipe_count: usize,
@@ -912,6 +986,10 @@ impl Maxwell3dVkSession {
             resident_texture_evict_gen: 0,
             resident_tex_l1: vec![None; RESIDENT_TEX_L1_SLOTS].into_boxed_slice(),
             last_norm_tex_banks: [None, None],
+            resolved_norm_tex_banks: (0..RESOLVED_NORM_TEX_BANK_SLOTS)
+                .map(|_| None)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             texel_buffers: ResidentTexelBuffers::default(),
             resident_surfaces: ResidentSurfaceTable::from_device_local(device_local_bytes),
             rt_format_blend_support,
@@ -940,6 +1018,7 @@ impl Maxwell3dVkSession {
             persistent_desc_cache: DescSetCache::default(),
             active_batch_cb: None,
             pending_cb: None,
+            pending_upload_cb: None,
             active_render_pass: None,
             active_pass_fast: None,
             bound_graphics_pipeline: vk::Pipeline::null(),
@@ -1003,6 +1082,7 @@ impl Maxwell3dVkSession {
             local_pipeline_slab: Vec::new(),
             local_pipeline_cache: FxHashMap::default(),
             local_pipe_fast: Box::new([LocalPipeFastSlot::EMPTY; LOCAL_PIPE_FAST_SLOTS]),
+            last_draw_pipe_l0: None,
             validated_preamble_ids: [0; VALIDATED_PREAMBLE_SLOTS],
             last_local_pipelines: [usize::MAX; 8],
             local_pipe_count: 0,
@@ -1285,6 +1365,7 @@ impl Maxwell3dVkSession {
         self.local_pipeline_cache.clear();
         self.local_pipeline_slab.clear();
         self.local_pipe_fast.fill(LocalPipeFastSlot::EMPTY);
+        self.last_draw_pipe_l0 = None;
         self.last_local_pipelines = [usize::MAX; 8];
         self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);
@@ -1356,6 +1437,9 @@ impl Maxwell3dVkSession {
         }
         self.bound_textures.clear();
         self.last_norm_tex_banks = [None, None];
+        for slot in self.resolved_norm_tex_banks.iter_mut() {
+            *slot = None;
+        }
         if let Some(mut heap) = self.bindless_heap.take() {
             heap.destroy(ctx);
         }

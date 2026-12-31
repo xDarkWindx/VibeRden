@@ -515,6 +515,10 @@ pub(super) struct DirtySsboIndex {
     /// Bumped whenever dirty 4 KiB page membership or non-whole-page exact spans change, but NOT
     /// when a `whole_page_registered` ZPass sub-report extends within its already-registered page.
     pub(super) dirty_pages_gen: AtomicU64,
+    /// Monotonic counter bumped only when non-report SSBO dirty pages change (or a ZPass report
+    /// overlaps an existing non-report entry VA), so `try_bind_dirty_ssbo_as_vb` memos survive
+    /// hundreds of thousands of disjoint ZPass reports.
+    pub(super) non_report_dirty_pages_gen: AtomicU64,
     /// Bumped ONLY on removals/landings (`publish`), early-land start (`begin_early_land`),
     /// restores, or clears — never on monotonic span/report additions (`insert_dirty_spans`,
     /// `grow`, `try_insert_report`). Safe for `local_dirty_ssbo_spans` (monotonic subset) and
@@ -608,6 +612,7 @@ impl Default for DirtySsboIndex {
             count: AtomicU64::new(0),
             mutation_gen: AtomicU64::new(1),
             dirty_pages_gen: AtomicU64::new(1),
+            non_report_dirty_pages_gen: AtomicU64::new(1),
             inval_gen: AtomicU64::new(1),
             non_report_inval_gen: AtomicU64::new(1),
             land_gen: AtomicU64::new(1),
@@ -687,6 +692,8 @@ impl DirtySsboIndex {
         self.dirty_pages_gen.fetch_add(1, Ordering::Release);
         self.inval_gen.fetch_add(1, Ordering::Release);
         if affect_non_report {
+            self.non_report_dirty_pages_gen
+                .fetch_add(1, Ordering::Release);
             self.non_report_inval_gen.fetch_add(1, Ordering::Release);
         }
         self.publish_whole_page_bounds(records, false);
@@ -774,8 +781,10 @@ impl DirtySsboIndex {
         }
     }
 
+    /// Lock-free conservative check whether `[va, va + len)` may overlap any non-report dirty SSBO
+    /// entry's full VA window.
     #[inline]
-    fn may_overlap_entry_va_lockfree(&self, va: u64, len: u64) -> bool {
+    pub(super) fn may_overlap_entry_va_lockfree(&self, va: u64, len: u64) -> bool {
         len > 0
             && self.count.load(Ordering::Acquire) != 0
             && va < self.entry_va_bbox_max.load(Ordering::Acquire)
@@ -1748,7 +1757,7 @@ impl DirtySsboIndex {
         // Whoever changes it holds the lock on the records, as here.
         let before = self.mutation_gen();
         let after = if grown.any {
-            self.next_mutation_and_pages_gen()
+            self.next_mutation_and_pages_gen(!is_report_page_id(content_id))
         } else {
             before
         };
@@ -2241,7 +2250,7 @@ impl DirtySsboIndex {
             held,
             new_phys,
             landing: None,
-            index_gens: (before, self.next_mutation_and_pages_gen()),
+            index_gens: (before, self.next_mutation_and_pages_gen(true)),
             inval_gen,
             last_op_seq,
             record_gen,
@@ -2285,8 +2294,12 @@ impl DirtySsboIndex {
             .wrapping_add(1)
     }
 
-    fn next_mutation_and_pages_gen(&self) -> u64 {
+    fn next_mutation_and_pages_gen(&self, affect_non_report: bool) -> u64 {
         self.dirty_pages_gen.fetch_add(1, Ordering::Release);
+        if affect_non_report {
+            self.non_report_dirty_pages_gen
+                .fetch_add(1, Ordering::Release);
+        }
         self.next_mutation_gen()
     }
 
@@ -2378,7 +2391,8 @@ impl DirtySsboIndex {
             }
             let new_phys = guard.extend_report_exact_span(content_id, span)?;
             if !new_phys.is_empty() {
-                let _ = self.next_mutation_and_pages_gen();
+                let ovl_entry = self.may_overlap_entry_va_lockfree(page, 4096);
+                let _ = self.next_mutation_and_pages_gen(ovl_entry);
             }
             let landing = early_landing.then(|| {
                 guard.get(content_id).map_or_else(
@@ -2654,6 +2668,47 @@ impl DirtySsboIndex {
         })
     }
 
+    /// Lock-free conservative overlap check for a single physical range `[start, start + len)`
+    /// against both active dirty SSBO/report records AND in-flight landings. Returns `false` only
+    /// when guaranteed disjoint so `verify_constants_ahead_batch` can decouple `dirty_ssbos` from
+    /// `cbuf_not_owed_pages` resets.
+    #[inline]
+    pub(super) fn may_overlap_phys_single_lockfree(&self, start: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let record_hit = self.count.load(Ordering::Acquire) != 0
+            && start < self.phys_bbox_max.load(Ordering::Acquire)
+            && self.phys_bbox_min.load(Ordering::Acquire) < start.saturating_add(len)
+            && self.pa_bloom.may_overlap_range(start, len);
+        record_hit || self.in_flight.count() != 0
+    }
+
+    /// Lock-free snapshot of `(has_records, has_in_flight, phys_bbox_min, phys_bbox_max)` hoisted
+    /// once per batch so per-cbuf loops avoid repeating 4 atomic `Acquire` loads per binding.
+    #[inline]
+    pub(super) fn phys_bbox_snapshot_lockfree(&self) -> (bool, bool, u64, u64) {
+        let has_in_flight = self.in_flight.count() != 0;
+        let has_records = self.count.load(Ordering::Acquire) != 0;
+        if has_records {
+            (
+                true,
+                has_in_flight,
+                self.phys_bbox_min.load(Ordering::Acquire),
+                self.phys_bbox_max.load(Ordering::Acquire),
+            )
+        } else {
+            (false, has_in_flight, u64::MAX, 0)
+        }
+    }
+
+    /// Lock-free physical bloom check for a range already confirmed to fall within
+    /// `[phys_bbox_min, phys_bbox_max)`.
+    #[inline]
+    pub(super) fn pa_bloom_may_overlap_lockfree(&self, start: u64, len: u64) -> bool {
+        len > 0 && self.pa_bloom.may_overlap_range(start, len)
+    }
+
     pub(super) fn overlaps_record_pages(&self, phys_ranges: &[(u64, u64)]) -> bool {
         if !self.may_overlap_phys(phys_ranges) {
             return false;
@@ -2880,6 +2935,37 @@ impl DirtySsboIndex {
         if let Some(record) = guard.get(content_id) {
             out.extend_from_slice(record.exact_dirty_spans());
         }
+    }
+
+    /// Returns `true` when `content_id` has no active GPU-written spans overlapping any
+    /// `(start, end)` window-relative interval in `intervals`.
+    #[inline]
+    pub(super) fn are_spans_written_disjoint(
+        &self,
+        content_id: u64,
+        intervals: &[(u64, u64)],
+    ) -> bool {
+        if intervals.is_empty() || self.count.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        let guard = self.records();
+        let Some(record) = guard.get(content_id) else {
+            return true;
+        };
+        let spans = record.exact_dirty_spans();
+        if spans.is_empty() {
+            return true;
+        }
+        for &(start, end) in intervals {
+            if start >= end {
+                continue;
+            }
+            let idx = spans.partition_point(|&(_, e)| e <= start);
+            if spans.get(idx).is_some_and(|&(s, _)| s < end) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Copies of what [`Self::take_overlapping_phys`] would take, which stays here.

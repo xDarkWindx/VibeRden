@@ -1021,6 +1021,8 @@ pub(crate) struct ComputeStorageImageReq {
     pub(crate) writable: bool,
     pub(crate) pixels: Vec<u8>,
     pub(crate) resident_surface: Option<crate::resident_surfaces::ResidentSurfaceKey>,
+    pub(crate) resident_handle: Option<viberden_types::ImageHandle>,
+    pub(crate) resident_image_id: Option<u64>,
     pub(crate) promote: Option<ResidentStorageImagePromote>,
 }
 
@@ -1078,6 +1080,8 @@ pub(crate) struct ComputeSampledTextureReq {
     pub(crate) sampler: Maxwell3dSamplerConfig,
     /// When set, binds an existing resident VRAM surface directly instead of uploading `pixels`.
     pub(crate) resident_surface: Option<crate::resident_surfaces::ResidentSurfaceKey>,
+    pub(crate) resident_handle: Option<viberden_types::ImageHandle>,
+    pub(crate) resident_image_id: Option<u64>,
     /// When set, puts the texture together on the GPU instead of uploading `pixels`.
     pub(crate) resident_assemble: Option<ComputeMipAssembleReq>,
     /// Non-zero content ID from `TextureCache` so static read-only textures stay VRAM-resident.
@@ -1188,7 +1192,11 @@ fn fetch_compute_storage_images_diag(
 }
 
 pub(crate) enum ResidentStorageMatch {
-    Existing(crate::resident_surfaces::ResidentSurfaceKey),
+    Existing {
+        key: crate::resident_surfaces::ResidentSurfaceKey,
+        handle: Option<viberden_types::ImageHandle>,
+        image_id: Option<u64>,
+    },
     Promote {
         key: crate::resident_surfaces::ResidentSurfaceKey,
         packing_meta: crate::resident_surfaces::ResidentSurfacePackingMeta,
@@ -1376,6 +1384,8 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
                     writable: img.writable,
                     pixels: Vec::new(),
                     resident_surface: None,
+                    resident_handle: None,
+                    resident_image_id: None,
                     promote: None,
                 });
                 continue;
@@ -1450,6 +1460,8 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
                 writable: img.writable,
                 pixels,
                 resident_surface: None,
+                resident_handle: None,
+                resident_image_id: None,
                 promote: None,
             });
             continue;
@@ -1476,9 +1488,13 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
             && let Some(matched) =
                 matcher(&tic, &layout, bpp, storage_vk_format, img.writable, bus)?
         {
-            let (surface_key, promote) = match matched {
+            let (surface_key, surface_handle, surface_image_id, promote) = match matched {
                 ResidentStorageMatch::AfterHandOver => return Ok(None),
-                ResidentStorageMatch::Existing(key) => (key, None),
+                ResidentStorageMatch::Existing {
+                    key,
+                    handle,
+                    image_id,
+                } => (key, handle, image_id, None),
                 ResidentStorageMatch::Promote {
                     key,
                     packing_meta,
@@ -1529,7 +1545,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
                         region_write_epoch,
                         page_stamps,
                     };
-                    (key, Some(promo))
+                    (key, None, None, Some(promo))
                 }
             };
             for (layer_idx, &slice_range) in layout.slice_ranges.iter().enumerate() {
@@ -1560,6 +1576,8 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
                 writable: img.writable,
                 pixels: Vec::new(),
                 resident_surface: Some(surface_key),
+                resident_handle: surface_handle,
+                resident_image_id: surface_image_id,
                 promote,
             });
             continue;
@@ -1668,6 +1686,8 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
             writable: img.writable,
             pixels: slice_pixels,
             resident_surface: None,
+            resident_handle: None,
+            resident_image_id: None,
             promote: None,
         });
     }
@@ -1715,6 +1735,8 @@ fn make_null_compute_storage_image(img: &StorageImageBinding) -> ComputeStorageI
         writable: false,
         pixels: vec![0u8; bpp],
         resident_surface: None,
+        resident_handle: None,
+        resident_image_id: None,
         promote: None,
     }
 }
@@ -1762,6 +1784,8 @@ fn make_null_compute_texture(
         sample_grid: None,
         sampler,
         resident_surface: None,
+        resident_handle: None,
+        resident_image_id: None,
         resident_assemble: None,
         content_id: fnv1a64(b"viberden_null_compute_tex") | 1,
         texel_window: None,
@@ -1853,7 +1877,11 @@ pub(crate) struct DrawnTexture {
 }
 
 pub(crate) enum DrawnTextureImage {
-    Surface(crate::resident_surfaces::ResidentSurfaceKey),
+    Surface {
+        key: crate::resident_surfaces::ResidentSurfaceKey,
+        handle: Option<viberden_types::ImageHandle>,
+        image_id: Option<u64>,
+    },
     Assembled(ComputeMipAssembleReq),
 }
 
@@ -2079,6 +2107,8 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 sample_grid,
                 sampler,
                 resident_surface: None,
+                resident_handle: None,
+                resident_image_id: None,
                 resident_assemble: None,
                 content_id: 0,
                 texel_window: None,
@@ -2127,6 +2157,8 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 sample_grid,
                 sampler,
                 resident_surface: None,
+                resident_handle: None,
+                resident_image_id: None,
                 resident_assemble: None,
                 content_id: 0,
                 texel_window: Some(window),
@@ -2136,10 +2168,15 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
         if let Some(source) = source.as_deref_mut()
             && let Some(drawn) = source.drawn(&tic, tic_words, shader_target, sampler, bus)?
         {
-            let (resident_surface, resident_assemble) = match drawn.image {
-                DrawnTextureImage::Surface(key) => (Some(key), None),
-                DrawnTextureImage::Assembled(req) => (None, Some(req)),
-            };
+            let (resident_surface, resident_handle, resident_image_id, resident_assemble) =
+                match drawn.image {
+                    DrawnTextureImage::Surface {
+                        key,
+                        handle,
+                        image_id,
+                    } => (Some(key), handle, image_id, None),
+                    DrawnTextureImage::Assembled(req) => (None, None, None, Some(req)),
+                };
             let (array_layers, mip_levels) = resident_assemble
                 .as_ref()
                 .map(|req| (req.array_layers, req.mip_levels))
@@ -2186,6 +2223,8 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 sample_grid,
                 sampler,
                 resident_surface,
+                resident_handle,
+                resident_image_id,
                 resident_assemble,
                 content_id: 0,
                 texel_window: None,
@@ -2296,6 +2335,8 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             sample_grid,
             sampler,
             resident_surface: None,
+            resident_handle: None,
+            resident_image_id: None,
             resident_assemble: None,
             content_id: decoded.content_id,
             texel_window: None,

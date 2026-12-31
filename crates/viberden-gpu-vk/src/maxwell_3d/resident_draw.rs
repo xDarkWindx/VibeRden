@@ -1060,84 +1060,157 @@ impl Maxwell3dVkSession {
         let (pipe, eff_vp, force_unorm_depth_bias) = if zero_draw {
             (None, vk_vp, false)
         } else {
-            // A pass without a color has one that is left out, for the blend state of the draw. No
-            // image fills its place, nor that of a depth: it would be as large as the pass, and
-            // passes that only write to buffers go up to 16384 by 16384.
-            let mut target_formats = [None; MAX_COLOR_ATTACHMENTS];
-            let targets = target_formats.get_mut(..req.rts.len().max(1)).ok_or(
-                E::UnsupportedDeviceFeature("maxwell3d_max_color_attachments_exceeded"),
-            )?;
-            for (slot, rt) in targets.iter_mut().zip(req.rts) {
-                if let Some(rt) = rt {
-                    let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
-                    *slot = Some((rt.rt_format, supports_blend));
+            let l0_eligible = req.preamble_id != 0
+                && req.tessellation.is_none()
+                && req.desc.gs_bytecode.is_none()
+                && req.xfb_config.is_none()
+                && req.extra_blend_states.len().saturating_add(1) == req.rts.len().max(1);
+            let req_rt_len = req.rts.len().max(1);
+            let req_zeta_fmt = req.zeta.map(|z| z.depth_format);
+            if l0_eligible
+                && self.pool.pipelines_evicted() == self.local_pipe_evicted_seen
+                && let Some(l0) = self.last_draw_pipe_l0
+                && l0.preamble_id == req.preamble_id
+                && l0.topology == req.desc.topology
+                && l0.zeta_format == req_zeta_fmt
+                && usize::from(l0.rt_len) == req_rt_len
+                && l0.depth_state == req.desc.depth_state
+                && l0.stencil_state == req.desc.stencil_state
+                && (req.rts.is_empty() && l0.rt_formats[0].is_none()
+                    || req
+                        .rts
+                        .iter()
+                        .zip(l0.rt_formats.iter())
+                        .all(|(r, &f)| r.as_ref().map(|rt| rt.rt_format) == f))
+                && l0.rasterizer_state == req.desc.rasterizer_state
+                && l0.slab_idx < self.local_pipeline_slab.len()
+            {
+                self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
+                if l0.emulated_d24 {
+                    super::target_io::record_d24_early_z_unquantized_fallback(
+                        l0.emulated_d24,
+                        req.desc.depth_state,
+                        &req.desc.rasterizer_state,
+                        &mut self.d24_early_z_unquantized_fallback_count,
+                        &mut self.depth_fallback_logs,
+                    );
                 }
-            }
-            let target_formats: &[_] = targets;
-            let (depth_format, emulated_d24) = if let Some(z) = req.zeta {
-                let (_, emu) = resolve_host_depth_vk_format(
-                    z.depth_format,
-                    self.device_limits.d24_unorm_s8_supported,
-                    self.device_limits.d32_sfloat_s8_supported,
+                let eff_vp = effective_vk_viewport_for_depth_clamp(
+                    vk_vp,
+                    l0.emulated_d24,
+                    req.desc.rasterizer_state.depth_clamp_enable,
+                );
+                let force_unorm = l0.emulated_d24
+                    && req.desc.rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled;
+                (Some(super::ResolvedPipeline::Slab(l0.slab_idx)), eff_vp, force_unorm)
+            } else {
+                // A pass without a color has one that is left out, for the blend state of the draw. No
+                // image fills its place, nor that of a depth: it would be as large as the pass, and
+                // passes that only write to buffers go up to 16384 by 16384.
+                let mut target_formats = [None; MAX_COLOR_ATTACHMENTS];
+                let mut raw_rt_formats = [None; MAX_COLOR_ATTACHMENTS];
+                let targets = target_formats.get_mut(..req_rt_len).ok_or(
+                    E::UnsupportedDeviceFeature("maxwell3d_max_color_attachments_exceeded"),
                 )?;
-                (Some(z.depth_format), emu)
-            } else {
-                (None, false)
-            };
-            let blend_len = req.extra_blend_states.len().saturating_add(1);
-            let mut blend_stack = [req.desc.blend_state; MAX_COLOR_ATTACHMENTS];
-            let mut blend_heap: Vec<BlendState>;
-            let blend_states: &[BlendState] = if blend_len <= MAX_COLOR_ATTACHMENTS {
-                for (slot, state) in blend_stack.iter_mut().skip(1).zip(req.extra_blend_states) {
-                    *slot = *state;
+                for ((slot, raw_slot), rt) in targets
+                    .iter_mut()
+                    .zip(raw_rt_formats.iter_mut())
+                    .zip(req.rts)
+                {
+                    if let Some(rt) = rt {
+                        let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
+                        *slot = Some((rt.rt_format, supports_blend));
+                        *raw_slot = Some(rt.rt_format);
+                    }
                 }
-                blend_stack.get(..blend_len).unwrap_or(&blend_stack)
-            } else {
-                blend_heap = Vec::with_capacity(blend_len);
-                blend_heap.push(req.desc.blend_state);
-                blend_heap.extend_from_slice(req.extra_blend_states);
-                &blend_heap
-            };
-            let p = self.get_or_compile_pipeline_for_formats(
-                target_formats,
-                depth_format,
-                emulated_d24,
-                req.desc.vs_bytecode,
-                req.vs_digest,
-                req.vs_pretranslated,
-                req.tessellation,
-                req.tcs_digest,
-                req.tes_digest,
-                req.desc.gs_bytecode,
-                req.gs_digest,
-                req.desc.fs_bytecode,
-                req.fs_digest,
-                req.fs_pretranslated,
-                req.desc.topology,
-                req.desc.vertex_layout,
-                req.desc.depth_state,
-                req.desc.stencil_state,
-                blend_states,
-                &req.desc.rasterizer_state,
-                req.xfb_config,
-                req.preamble_id,
-            )?;
-            let eff_vp = effective_vk_viewport_for_depth_clamp(
-                vk_vp,
-                emulated_d24,
-                req.desc.rasterizer_state.depth_clamp_enable,
-            );
-            let force_unorm =
-                emulated_d24 && req.desc.rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled;
-            (Some(p), eff_vp, force_unorm)
+                let target_formats: &[_] = targets;
+                let (depth_format, emulated_d24) = if let Some(z) = req.zeta {
+                    let (_, emu) = resolve_host_depth_vk_format(
+                        z.depth_format,
+                        self.device_limits.d24_unorm_s8_supported,
+                        self.device_limits.d32_sfloat_s8_supported,
+                    )?;
+                    (Some(z.depth_format), emu)
+                } else {
+                    (None, false)
+                };
+                let blend_len = req.extra_blend_states.len().saturating_add(1);
+                let mut blend_stack = [req.desc.blend_state; MAX_COLOR_ATTACHMENTS];
+                let mut blend_heap: Vec<BlendState>;
+                let blend_states: &[BlendState] = if blend_len <= MAX_COLOR_ATTACHMENTS {
+                    for (slot, state) in blend_stack.iter_mut().skip(1).zip(req.extra_blend_states)
+                    {
+                        *slot = *state;
+                    }
+                    blend_stack.get(..blend_len).unwrap_or(&blend_stack)
+                } else {
+                    blend_heap = Vec::with_capacity(blend_len);
+                    blend_heap.push(req.desc.blend_state);
+                    blend_heap.extend_from_slice(req.extra_blend_states);
+                    &blend_heap
+                };
+                let p = self.get_or_compile_pipeline_for_formats(
+                    target_formats,
+                    depth_format,
+                    emulated_d24,
+                    req.desc.vs_bytecode,
+                    req.vs_digest,
+                    req.vs_pretranslated,
+                    req.tessellation,
+                    req.tcs_digest,
+                    req.tes_digest,
+                    req.desc.gs_bytecode,
+                    req.gs_digest,
+                    req.desc.fs_bytecode,
+                    req.fs_digest,
+                    req.fs_pretranslated,
+                    req.desc.topology,
+                    req.desc.vertex_layout,
+                    req.desc.depth_state,
+                    req.desc.stencil_state,
+                    blend_states,
+                    &req.desc.rasterizer_state,
+                    req.xfb_config,
+                    req.preamble_id,
+                )?;
+                if l0_eligible
+                    && let super::ResolvedPipeline::Slab(slab_idx) = p
+                    && let Ok(rt_len_u8) = u8::try_from(req_rt_len)
+                {
+                    self.last_draw_pipe_l0 = Some(super::LastDrawPipeL0 {
+                        preamble_id: req.preamble_id,
+                        rt_len: rt_len_u8,
+                        rt_formats: raw_rt_formats,
+                        zeta_format: req_zeta_fmt,
+                        emulated_d24,
+                        topology: req.desc.topology,
+                        depth_state: req.desc.depth_state,
+                        stencil_state: req.desc.stencil_state,
+                        rasterizer_state: req.desc.rasterizer_state,
+                        slab_idx,
+                    });
+                }
+                let eff_vp = effective_vk_viewport_for_depth_clamp(
+                    vk_vp,
+                    emulated_d24,
+                    req.desc.rasterizer_state.depth_clamp_enable,
+                );
+                let force_unorm = emulated_d24
+                    && req.desc.rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled;
+                (Some(p), eff_vp, force_unorm)
+            }
         };
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_pipe_ns, t_pipe);
 
-        if let Some(ref p) = pipe {
-            check_mesh_groups(p, req.kind, self.device_limits.max_mesh_draw_groups)?;
-        }
+        let (pipe_is_mesh, pipe_uses_bindless_heap) =
+            if let Some(p) = pipe.as_ref().and_then(|r| r.as_ref(&self.local_pipeline_slab)) {
+                check_mesh_groups(p, req.kind, self.device_limits.max_mesh_draw_groups)?;
+                (p.is_mesh, p.uses_bindless_heap())
+            } else {
+                (false, false)
+            };
         // The draws that follow count on the content, also when this one draws nothing.
-        if req.heap.is_some() || pipe.as_ref().is_some_and(|p| p.uses_bindless_heap()) {
+        if req.heap.is_some() || pipe_uses_bindless_heap {
             self.sync_bindless_heap(req.heap.as_ref())?;
         }
         let rsi_handles = &mut scratch.rsi_handles;
@@ -1206,42 +1279,74 @@ impl Maxwell3dVkSession {
         let t_desc = self.perf.start_timer();
         scratch.ubo_gpu_copies.clear();
         scratch.read_buffers.clear();
-        scratch.non_rw_read_buffers.clear();
-        for cid in self.resident_ssbos.bound_ssbo_contents() {
-            scratch.read_buffers.push(cid);
-            if req.written_ssbos.is_empty()
-                || !req.written_ssbos.iter().any(|&(wcid, ..)| wcid == cid)
-            {
+        let has_written_ssbos = !req.written_ssbos.is_empty();
+        if has_written_ssbos {
+            scratch.non_rw_read_buffers.clear();
+            for cid in self.resident_ssbos.bound_ssbo_contents() {
+                scratch.read_buffers.push(cid);
+                if !req.written_ssbos.iter().any(|&(wcid, ..)| wcid == cid) {
+                    scratch.non_rw_read_buffers.push(cid);
+                }
+            }
+            for cid in self.resident_ssbos.bound_ubo_contents() {
+                scratch.read_buffers.push(cid);
                 scratch.non_rw_read_buffers.push(cid);
             }
-        }
-        for cid in self.resident_ssbos.bound_ubo_contents() {
-            scratch.read_buffers.push(cid);
-            scratch.non_rw_read_buffers.push(cid);
-        }
-        if let DrawKind::Indexed {
-            indirect_slot: Some(slot),
-            ..
-        } = req.kind
-            && let Some(cid) = self.list_slots.direct_indexed_content_id(slot)
-        {
-            scratch.read_buffers.push(cid);
-            scratch.non_rw_read_buffers.push(cid);
-        }
-        if has_texel_window {
-            let texels = req
-                .decoded_tex_banks
-                .iter()
-                .flatten()
-                .flat_map(|b| b.iter())
-                .chain(req.decoded_textures.iter())
-                .filter_map(|tex| tex.texel_window);
-            for window in texels {
-                scratch.read_buffers.push(window.content_id);
-                scratch.non_rw_read_buffers.push(window.content_id);
+            if let DrawKind::Indexed {
+                indirect_slot: Some(slot),
+                ..
+            } = req.kind
+                && let Some((cid, buf, off)) = self.list_slots.direct_indexed_buf_range(slot)
+            {
+                self.resident_ssbos
+                    .note_main_buf_range(buf, off, off.saturating_add(20));
+                scratch.read_buffers.push(cid);
+                scratch.non_rw_read_buffers.push(cid);
+            }
+            if has_texel_window {
+                let texels = req
+                    .decoded_tex_banks
+                    .iter()
+                    .flatten()
+                    .flat_map(|b| b.iter())
+                    .chain(req.decoded_textures.iter())
+                    .filter_map(|tex| tex.texel_window);
+                for window in texels {
+                    scratch.read_buffers.push(window.content_id);
+                    scratch.non_rw_read_buffers.push(window.content_id);
+                }
+            }
+        } else {
+            scratch
+                .read_buffers
+                .extend(self.resident_ssbos.bound_ssbo_contents());
+            scratch
+                .read_buffers
+                .extend(self.resident_ssbos.bound_ubo_contents());
+            if let DrawKind::Indexed {
+                indirect_slot: Some(slot),
+                ..
+            } = req.kind
+                && let Some((cid, buf, off)) = self.list_slots.direct_indexed_buf_range(slot)
+            {
+                self.resident_ssbos
+                    .note_main_buf_range(buf, off, off.saturating_add(20));
+                scratch.read_buffers.push(cid);
+            }
+            if has_texel_window {
+                let texels = req
+                    .decoded_tex_banks
+                    .iter()
+                    .flatten()
+                    .flat_map(|b| b.iter())
+                    .chain(req.decoded_textures.iter())
+                    .filter_map(|tex| tex.texel_window);
+                for window in texels {
+                    scratch.read_buffers.push(window.content_id);
+                }
             }
         }
-        let desc_set = if let Some(ref p) = pipe {
+        let desc_set = if let Some(ref pipe_res) = pipe {
             let ubo_ring_safe_end = self.ensure_ubo_ring_headroom(1024 * 1024)?;
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
             let ubo_offset_align = self.device_limits.effective_ubo_offset_align();
@@ -1262,6 +1367,9 @@ impl Maxwell3dVkSession {
             {
                 self.materialize_inline_list_slot(slot)?;
             }
+            let p = pipe_res
+                .as_ref(&self.local_pipeline_slab)
+                .ok_or_else(finished_err)?;
             let reusable_pool = self.reusable_desc_pool;
             let persistent_pool = self.persistent_desc_pool;
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -1285,7 +1393,9 @@ impl Maxwell3dVkSession {
                     {
                         if is_shared_geometry(cid) {
                             scratch.read_buffers.push(cid);
-                            scratch.non_rw_read_buffers.push(cid);
+                            if has_written_ssbos {
+                                scratch.non_rw_read_buffers.push(cid);
+                            }
                         }
                         scratch.vbs.push((stream.binding, buf, b_off, b_sz));
                         continue;
@@ -1315,7 +1425,9 @@ impl Maxwell3dVkSession {
             {
                 if is_shared_geometry(cid) {
                     scratch.read_buffers.push(cid);
-                    scratch.non_rw_read_buffers.push(cid);
+                    if has_written_ssbos {
+                        scratch.non_rw_read_buffers.push(cid);
+                    }
                 }
                 transient.ib = Some((buf, b_off));
             } else if let Some(ib_bytes) = prepared_ib {
@@ -1428,8 +1540,8 @@ impl Maxwell3dVkSession {
             force_unorm_depth_bias,
         );
         let need_depth_bias_ctrl = self.bound_depth_bias != Some(db_state_preview);
-        let need_mesh_dev = matches!(req.kind, super::DrawKind::Arrays { .. })
-            && pipe.as_ref().is_some_and(|p| p.is_mesh);
+        let need_mesh_dev =
+            matches!(req.kind, super::DrawKind::Arrays { .. }) && pipe_is_mesh;
         let (dev, depth_bias_ctrl, tfb_dev, mesh_dev, cond_dev) = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (h, dev) = dev_handles(ctx)?;
@@ -1465,7 +1577,7 @@ impl Maxwell3dVkSession {
                     .any(|&(h, _)| rt_handles.contains(&Some(h)) || zeta_handle == Some(h));
             let heap_samples_active_att = !has_stores
                 && !samples_active_att
-                && pipe.as_ref().is_some_and(|p| p.uses_bindless_heap())
+                && pipe_uses_bindless_heap
                 && self.bindless_heap.as_ref().is_some_and(|bh| {
                     rt_handles
                         .iter()
@@ -1514,10 +1626,14 @@ impl Maxwell3dVkSession {
                 self.gfx_dirty_ssbos.insert(cid);
             }
         }
-        (self.pending_reads).draw_split(
-            scratch.read_buffers.iter().copied(),
-            scratch.non_rw_read_buffers.iter().copied(),
-        );
+        if !has_written_ssbos {
+            self.pending_reads.draw_all_non_rw(&scratch.read_buffers);
+        } else {
+            (self.pending_reads).draw_split(
+                scratch.read_buffers.iter().copied(),
+                scratch.non_rw_read_buffers.iter().copied(),
+            );
+        }
         {
             let any_direct_tex_barrier = direct_tex_transitions.iter().any(|&(h, _)| {
                 self.resident_surfaces
@@ -1851,7 +1967,7 @@ impl Maxwell3dVkSession {
             // 4. Coalesce consecutive draws sharing identical dynamic rendering attachments and
             // execute draw pass without redundant vkCmdEndRendering / vkCmdBeginRendering or
             // intra-pass RT/ZETA barriers.
-            if let Some(ref p) = pipe {
+            if let Some(ref pipe_res) = pipe {
                 let rasterizer_discard = req.desc.rasterizer_state.rasterizer_discard_enable;
                 let zeta_writes_pass = req.desc.depth_state.write_enable
                     || (req.desc.stencil_state.enable
@@ -1901,7 +2017,7 @@ impl Maxwell3dVkSession {
                         .is_some_and(ActiveRenderPassKey::is_zeta_writable)
                 {
                     let samples_bound_zeta = direct_tex_transitions.iter().any(|&(h, _)| h == zh)
-                        || (p.uses_bindless_heap()
+                        || (pipe_uses_bindless_heap
                             && self.bindless_heap.as_ref().is_some_and(|bh| {
                                 self.resident_surfaces
                                     .get_by_handle(zh)
@@ -2274,14 +2390,19 @@ impl Maxwell3dVkSession {
                     }
                 }
 
+                let p = pipe_res
+                    .as_ref(&self.local_pipeline_slab)
+                    .ok_or_else(finished_err)?;
                 if self.bound_graphics_pipeline != p.pipeline {
                     // SAFETY: `cb` is inside dynamic rendering and `p.pipeline` belongs to `dev`.
                     unsafe {
                         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline);
                     }
                     self.bound_graphics_pipeline = p.pipeline;
-                    if self.batch_retained_pipelines.insert(p.pipeline) {
-                        transient.retained_pipelines.push(Arc::clone(p));
+                    if self.batch_retained_pipelines.insert(p.pipeline)
+                        && let Some(arc) = pipe_res.clone_arc(&self.local_pipeline_slab)
+                    {
+                        transient.retained_pipelines.push(arc);
                     }
                 }
                 let vp_bits = [
@@ -2454,6 +2575,9 @@ impl Maxwell3dVkSession {
                     record_gpu_cond_draw_const_culled();
                 } else {
                     self.count_zpass_of_next_draw(&dev, cb)?;
+                    let p = pipe_res
+                        .as_ref(&self.local_pipeline_slab)
+                        .ok_or_else(finished_err)?;
                     if let Some(ref xfb) = transient.xfb {
                         let tfb = tfb_dev
                             .as_ref()

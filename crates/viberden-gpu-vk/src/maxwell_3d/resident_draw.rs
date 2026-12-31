@@ -1649,11 +1649,23 @@ impl Maxwell3dVkSession {
                         entry.current_layout != target_layout
                     })
             });
+            let any_rsi_barrier = req
+                .resident_storage_images
+                .iter()
+                .zip(rsi_handles.iter())
+                .any(|(rsi, &h)| {
+                    rsi.writable
+                        || self.gfx_wrote_general_surface
+                        || self
+                            .resident_surfaces
+                            .get_by_handle(h)
+                            .is_some_and(|e| e.current_layout != Lay::GENERAL)
+                });
             let needs_outside_pass = !ubo_gpu_copies.is_empty()
                 || rt_upload_bufs.iter().any(Option::is_some)
                 || zeta_upload_bufs.is_some()
                 || !rsi_upload_bufs.is_empty()
-                || !req.resident_storage_images.is_empty()
+                || any_rsi_barrier
                 || !feedback_copies.is_empty()
                 || !mip_chain_copies.is_empty()
                 || any_direct_tex_barrier
@@ -1836,22 +1848,28 @@ impl Maxwell3dVkSession {
                 }
                 entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
             }
-            for &h in rsi_handles.iter() {
+            for (rsi, &h) in req.resident_storage_images.iter().zip(rsi_handles.iter()) {
                 let entry = self
                     .resident_surfaces
                     .get_mut_by_handle(h)
                     .ok_or_else(finished_err)?;
-                cmd_resident_surface_barrier_layers(
-                    &dev,
-                    cb,
-                    entry.image,
-                    vk::ImageAspectFlags::COLOR,
-                    entry.key.array_layers.max(1),
-                    entry.current_layout,
-                    Lay::GENERAL,
-                );
-                entry.current_layout = Lay::GENERAL;
-                self.gfx_wrote_general_surface = true;
+                let need_bar =
+                    rsi.writable || self.gfx_wrote_general_surface || entry.current_layout != Lay::GENERAL;
+                if need_bar {
+                    cmd_resident_surface_barrier_layers(
+                        &dev,
+                        cb,
+                        entry.image,
+                        vk::ImageAspectFlags::COLOR,
+                        entry.key.array_layers.max(1),
+                        entry.current_layout,
+                        Lay::GENERAL,
+                    );
+                    entry.current_layout = Lay::GENERAL;
+                }
+                if rsi.writable {
+                    self.gfx_wrote_general_surface = true;
+                }
             }
 
             // 3. Feedback copies (GPU-to-GPU vkCmdCopyImage) and direct RT-as-texture transitions.

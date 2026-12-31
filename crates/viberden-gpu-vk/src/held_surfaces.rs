@@ -4,21 +4,55 @@ use viberden_types::ImageHandle;
 
 use crate::resident_surfaces::FxHashMap;
 
+/// Inline single-surface slot representation avoiding per-draw `Vec<ImageHandle>` allocations on
+/// the dominant 1-surface-per-heap-slot path.
+enum HeldSlot {
+    One(ImageHandle),
+    Many(Vec<ImageHandle>),
+}
+
 /// The surfaces of each heap slot, and how many slots hold each surface.
 #[derive(Default)]
 pub(crate) struct HeldSurfaces {
-    by_slot: FxHashMap<u32, Vec<ImageHandle>>,
+    by_slot: FxHashMap<u32, HeldSlot>,
     holders: FxHashMap<ImageHandle, u32>,
 }
 
 impl HeldSurfaces {
+    /// Zero-allocation fast path when a heap slot reads from a single surface (or none).
+    /// Returns immediately with zero hash-map mutations when `slot` already holds `surface`.
+    #[inline]
+    pub(crate) fn hold_one(&mut self, slot: u32, surface: Option<ImageHandle>) {
+        let Some(surface) = surface else {
+            self.release(slot);
+            return;
+        };
+        if let Some(HeldSlot::One(prev)) = self.by_slot.get(&slot)
+            && *prev == surface
+        {
+            return;
+        }
+        let holders = self.holders.entry(surface).or_default();
+        *holders = holders.saturating_add(1);
+        let before = self.by_slot.insert(slot, HeldSlot::One(surface));
+        self.let_go(before);
+    }
+
     /// `slot` is read from `surfaces` from now on, and from nothing else.
     pub(crate) fn hold(&mut self, slot: u32, surfaces: Vec<ImageHandle>) {
+        if surfaces.is_empty() {
+            self.release(slot);
+            return;
+        }
+        if let &[only] = surfaces.as_slice() {
+            self.hold_one(slot, Some(only));
+            return;
+        }
         for &surface in &surfaces {
             let holders = self.holders.entry(surface).or_default();
             *holders = holders.saturating_add(1);
         }
-        let before = self.by_slot.insert(slot, surfaces);
+        let before = self.by_slot.insert(slot, HeldSlot::Many(surfaces));
         self.let_go(before);
     }
 
@@ -36,12 +70,23 @@ impl HeldSurfaces {
         self.holders.contains_key(&surface)
     }
 
-    fn let_go(&mut self, surfaces: Option<Vec<ImageHandle>>) {
-        for surface in surfaces.into_iter().flatten() {
-            if let Some(holders) = self.holders.get_mut(&surface) {
-                *holders = holders.saturating_sub(1);
-                if *holders == 0 {
-                    self.holders.remove(&surface);
+    #[inline]
+    fn dec_holder(&mut self, surface: ImageHandle) {
+        if let Some(holders) = self.holders.get_mut(&surface) {
+            *holders = holders.saturating_sub(1);
+            if *holders == 0 {
+                self.holders.remove(&surface);
+            }
+        }
+    }
+
+    fn let_go(&mut self, before: Option<HeldSlot>) {
+        match before {
+            None => {}
+            Some(HeldSlot::One(surface)) => self.dec_holder(surface),
+            Some(HeldSlot::Many(surfaces)) => {
+                for surface in surfaces {
+                    self.dec_holder(surface);
                 }
             }
         }

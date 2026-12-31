@@ -418,6 +418,18 @@ pub trait FrontReadBridge: ConstantsMemory {
     }
 }
 
+/// 2048-slot × 256-byte direct-mapped `max_seq` filter (16 KiB, L1-resident) replacing a
+/// per-piece `HashMap<u64, u64>` for `QueuedWrites::record_inline_run` (eliminates millions of
+/// `HashMap::insert` calls on `gpu-front` with conservative max-seq semantics on collision).
+#[derive(Debug)]
+struct InlinePieceMaxSeq(Box<[u64; 2048]>);
+
+impl Default for InlinePieceMaxSeq {
+    fn default() -> Self {
+        Self(Box::new([0; 2048]))
+    }
+}
+
 /// 512-slot × 128 KiB physical-block `max_seq` filter (4 KiB, L1-resident) fronting
 /// `QueuedWrites::dma_phys_intervals` so disjoint pushbuffer/QMD reads reject in O(1) without
 /// scanning the interval list.
@@ -440,8 +452,8 @@ struct QueuedWrites {
     last_unknown_sem_write_seq: u64,
     last_dma_write_seq: u64,
     last_dma_write_kind: u8,
-    /// Last queued write of each 256-byte piece of memory, by position in the queue.
-    inline_pieces: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<PieceHasher>>,
+    /// Upper-bound `op_seq` per 256-byte VA piece bucket (direct-mapped, conservative on collision).
+    inline_pieces: InlinePieceMaxSeq,
     inline_runs_overflow_seq: u64,
     /// Coalesced page-aligned physical intervals `(p0, p1_inclusive, op_seq)` of queued DMA/I2M
     /// and image-stage writes in monotonically non-decreasing `op_seq` order.
@@ -483,10 +495,6 @@ impl QueuedWrites {
     const PIECE_SHIFT: u32 = 8;
     /// A write of more pieces than this is kept as one that every read waits for.
     const MAX_PIECES_OF_A_WRITE: u64 = 4096;
-    /// Pieces kept before those that the back has run are dropped.
-    const PRUNE_AT: usize = 16_384;
-    /// Pieces kept at most.
-    const MAX_PIECES: usize = 262_144;
 
     /// Maximum tracked DMA/I2M physical intervals before pruning/fallback.
     const MAX_DMA_PHYS_INTERVALS: usize = 4096;
@@ -494,6 +502,11 @@ impl QueuedWrites {
     const DMA_BLOCK_SHIFT: u32 = 17;
     /// Maximum 128 KiB blocks marked per range (16 MiB) before bumping `dma_wide_max_seq`.
     const DMA_WIDE_BLOCK_LIMIT: u64 = 128;
+
+    #[inline(always)]
+    fn inline_piece_slot(piece: u64) -> usize {
+        usize::try_from((piece ^ (piece >> 11)) & 2047).unwrap_or(0)
+    }
 
     #[inline]
     fn dma_block_slot(block: u64) -> usize {
@@ -507,7 +520,7 @@ impl QueuedWrites {
         self.last_unknown_sem_write_seq = base_seq;
         self.last_dma_write_seq = base_seq;
         self.last_dma_write_kind = 0;
-        self.inline_pieces.clear();
+        self.inline_pieces.0.fill(base_seq);
         self.inline_runs_overflow_seq = base_seq;
         self.dma_phys_intervals.clear();
         self.dma_block_max_seq.0.fill(base_seq);
@@ -520,7 +533,7 @@ impl QueuedWrites {
         (start >> Self::PIECE_SHIFT)..=(last >> Self::PIECE_SHIFT)
     }
 
-    fn record_inline_run(&mut self, start: u64, len: u64, op_seq: u64, consumed: u64) {
+    fn record_inline_run(&mut self, start: u64, len: u64, op_seq: u64, _consumed: u64) {
         if len == 0 {
             return;
         }
@@ -533,16 +546,10 @@ impl QueuedWrites {
             self.inline_runs_overflow_seq = self.inline_runs_overflow_seq.max(op_seq);
             return;
         }
-        if self.inline_pieces.len() >= Self::PRUNE_AT {
-            self.inline_pieces.retain(|_, seq| *seq > consumed);
-            if self.inline_pieces.len() >= Self::MAX_PIECES {
-                self.inline_pieces.clear();
-                self.inline_runs_overflow_seq = self.inline_runs_overflow_seq.max(op_seq);
-                return;
-            }
-        }
         for piece in pieces {
-            let _ = self.inline_pieces.insert(piece, op_seq);
+            if let Some(slot) = self.inline_pieces.0.get_mut(Self::inline_piece_slot(piece)) {
+                *slot = (*slot).max(op_seq);
+            }
         }
     }
 
@@ -555,7 +562,8 @@ impl QueuedWrites {
         }
         Self::pieces(start, len).any(|piece| {
             self.inline_pieces
-                .get(&piece)
+                .0
+                .get(Self::inline_piece_slot(piece))
                 .is_some_and(|&seq| seq > consumed)
         })
     }
@@ -682,7 +690,7 @@ impl QueuedWrites {
             return 0;
         }
         Self::pieces(start, len)
-            .filter_map(|piece| self.inline_pieces.get(&piece).copied())
+            .filter_map(|piece| self.inline_pieces.0.get(Self::inline_piece_slot(piece)).copied())
             .max()
             .unwrap_or(0)
     }
@@ -775,6 +783,10 @@ pub struct FrontRecyclePools {
     )]
     fermi2d_shadows: Vec<(ChannelHandle, Box<Fermi2dEngine>)>,
     constants: ConstantsTracker,
+    /// Advisory front-side hint set when a clean `BackOp::RenderCondition` evaluates to false,
+    /// allowing speculative `constants_ahead` lookups to be skipped on conditional draws while
+    /// `GPUBack` still evaluates the condition authoritatively.
+    front_cond_likely_false: bool,
 }
 
 impl FrontRecyclePools {
@@ -982,6 +994,7 @@ impl<'a, B: FrontReadBridge> QueuedBackOpSink<'a, B> {
         if !pools.writes.initialized || pools.writes.last_as_id != as_id {
             pools.writes.reset_for(as_id, last_flushed_seq);
         }
+        pools.front_cond_likely_false = false;
         pools.constants.begin_submit(as_id);
         Self {
             bridge,
@@ -1424,11 +1437,39 @@ impl<B: FrontReadBridge> BackOpSink for QueuedBackOpSink<'_, B> {
         *self.seq = self.seq.saturating_add(1);
         let op_seq = *self.seq;
         self.track_pushed_op(&op, op_seq);
+        if let BackOp::RenderCondition { addr, test } = &op {
+            let len = test.byte_len();
+            let mut raw = [0_u8; super::render_condition::RENDER_REPORT_BYTES];
+            let likely_false = if len > 0
+                && len <= raw.len()
+                && let Some(dst) = raw.get_mut(..len)
+            {
+                let consumed = self.bridge.back_consumed_seq();
+                !self
+                    .pools
+                    .writes
+                    .inline_overlaps_unconsumed(addr.get(), len as u64, consumed)
+                    && self.bridge.try_read_gpu_clean_nonblocking(*addr, dst)
+                    && !test.paints(&raw)
+            } else {
+                false
+            };
+            self.pools.front_cond_likely_false = likely_false;
+        }
+        let skip_cond_lookup = self.pools.front_cond_likely_false;
         let constants = &mut self.pools.constants;
         match &mut op {
             BackOp::InlineCbufBatch(batch) => constants.note_inline(batch, op_seq, self.bridge),
-            BackOp::DrawBase(base) => constants.for_base(base, self.bridge),
-            BackOp::DrawDelta(delta) => constants.for_delta(delta, self.bridge),
+            BackOp::DrawBase(base) => {
+                constants.for_base_with_skip(base, base.conditional && skip_cond_lookup, self.bridge);
+            }
+            BackOp::DrawDelta(delta) => {
+                constants.for_delta_with_skip(
+                    delta,
+                    delta.conditional && skip_cond_lookup,
+                    self.bridge,
+                );
+            }
             _ => {}
         }
         self.pending_ops.push(op);

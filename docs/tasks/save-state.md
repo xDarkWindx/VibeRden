@@ -75,10 +75,19 @@ a carga traduz isso primeiro, com o jogo parado por até 1,5 s. Desenho em `docs
   causa do módulo de testes de `constants_ahead.rs` (`bind`, `look_up`): sem ele, os outros compilam e passam.
 - `viberden-host-mem`: 159 passam e 1 falha sempre, `an_inline_write_to_open_pages_does_not_wait_for_the_gate`: espera uma contagem
   por página (`begun_write_epoch() >= 3`), e desde o `8f50464e` (da outra branch) um lote conta uma vez só. É do `nvidia-sala`.
-- Rodaram depois do progresso: GUI e temas todos (107 + 6 + 15 + 15), `viberden-cli` só `save_state` e `frame_stream` (20).
+- **Janela presa** (`678c5f75`): a GUI mata o emulador que não fecha em 5 s, e ele não fecha enquanto o driver compila um pipeline
+  (visto com F9 na abertura de Ocarina, com shaders novos para o driver). A janela dele continuava tomada e o jogo seguinte ficava
+  sem imagem (`VkResult(-1000000001)`). Agora cada jogo ganha a sua. Matar o processo fora de uma compilação não reproduz.
+- **Fechar durante um save** (`4e6262de`): o canal de controle atende um cliente por vez, e o save o ocupa até o arquivo terminar. O
+  pedido de sair falhava na hora e o estado se perdia.
+- Interface da GUI toda branca com o jogo desenhando certo: é o OpenGL do Windows, não a build. Aconteceu em 2026-12-31 e um
+  programa de teste que só pinta uma janela de vermelho também saiu branco.
+- Suítes em 2026-12-31: passam `viberden-gui` (108), `-hos` (737), `-cpu-dynarmic` (177), `-cpu-interp` (122), `-theme`, `-state`,
+  `-types`, `-session` e `-policy`. Salvar e carregar volta exato também em Metroid Dread, Sonic Mania, Kirby and the
+  Forgotten Land, Hades, Dead Cells e Persona 3 Portable (primeiro quadro em 0,4 a 1,1 s).
 - Build do CLI numa worktree falha por caminho com mais de 260 caracteres (CMake): use `--target-dir` curto.
-- `viberden-cli`: 307 passam e 1 falha, `a_landing_in_the_middle_of_a_batch_sends_the_ops_that_it_waits_for`, que perdeu o
-  cenário no `f4be1208` (da outra branch). `viberden-hos`, `runner::`: 42 passam. Nenhum rodou depois do `87c44cef`.
+- `viberden-cli`: 308 passam e 1 falha, `a_landing_in_the_middle_of_a_batch_sends_the_ops_that_it_waits_for`, que perdeu o
+  cenário no `f4be1208` (da outra branch).
 
 ## Ferramentas (fora do git)
 
@@ -87,8 +96,10 @@ a carga traduz isso primeiro, com o jogo parado por até 1,5 s. Desenho em `docs
   `exitprof.sh` (perfil de quem fecha), `chk.sh <build>` (conferência depois de um merge: nos dois jogos carrega,
   salva dali e carrega de novo), `round.sh` (o mesmo a partir do boot), `ab.sh` + `white.ps1` (fotos em série e
   áreas brancas nelas), `st.sh`, `g.py`, `sheet.ps1`. Builds: `s16` = `87c44cef`, `s17` = `d7799a2b`, `s19` = `41c6dac8`,
-  `s20` = `6e03b814`, `s24` = `caa281f9`, `s25` = `847a9eba` (merge do `c15e0eb4`), `s31` = `cc1a36d8`.
+  `s20` = `6e03b814`, `s24` = `caa281f9`, `s25` = `847a9eba` (merge do `c15e0eb4`), `s31` = `cc1a36d8`, `s34` = `4e6262de` (CLI do `a374386a`).
 - `E:\Temp\oot-60fps\ui\ui.ps1`: abre a GUI de verdade com uma pasta de usuário à parte, aperta F5/F9/F11 e fotografa a janela.
+  `logs.sh` resume as sessões, `pair.sh <número> <build>` repete a janela presa (`s33x` muda cada shader com `VR_SALT`).
+- `cl\other.py <build> <segundos> <parte do nome>...`: abre outros jogos, salva, carrega e fotografa.
 - `E:\Temp\oot-60fps\state\files\{fe,oot,parked}.vrstate`; `again` e `tmp` são sobrescritos pelas rodadas.
 - Agent mail: roda neste PC, numa aba do Terminal (`am serve-http`), e para se o app fechar. Como entrar:
   `EmuRoms\agent-mail\LEIA-ME.txt`. Assunto no fio `save-state`. `HostThreadPlacement` e `on_translated_ahead`

@@ -12,6 +12,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -34,7 +35,7 @@ use crate::run::CliHostMemory;
 /// How often the GPU may write something new while its memory comes back.
 const LAND_ROUNDS: usize = 8;
 
-/// Threads that pack memory, or read and unpack it. No core of the guest runs meanwhile.
+/// Threads that pack memory. No core of the guest runs meanwhile.
 const PACKERS: usize = 8;
 
 /// What was written, for the log.
@@ -395,7 +396,7 @@ pub(crate) struct StateToLoad {
 struct Loaded {
     /// Fields that are not the same as in the file, with the number of bytes.
     lost: Vec<(&'static str, usize)>,
-    /// How long the parts took.
+    /// How long the process and the memory took, at the same time, and the comparison after them.
     process_ms: u128,
     memory_ms: u128,
     check_ms: u128,
@@ -432,8 +433,8 @@ impl StateToLoad {
     }
 
     /// Replaces the process of a session that has not run yet: `machine` takes kernel, threads and
-    /// services and maps the memory that this fills afterwards. Then it saves the session again, to
-    /// see whether all fields are the same as in the file.
+    /// services and maps the memory that this fills at the same time. Then it saves the session again,
+    /// to see whether all fields are the same as in the file.
     fn restore(
         &self,
         session: &StateSession,
@@ -442,14 +443,15 @@ impl StateToLoad {
         self.check(&session.info)?;
         let mut load = || -> Result<_, FileError> {
             let started = Instant::now();
-            let state = (self.file).read_all(BlockKind::State, &mut File::open(&self.path)?)?;
-            let mut r = StateReader::new(&state)?;
-            machine.restore_state(&mut r)?;
-            let gpu = Vec::<Vec<u8>>::load(&mut r)?;
-            r.finish()?;
-            let process_ms = started.elapsed().as_millis();
-            self.fill_memory(&session.host)?;
-            let with_memory_ms = started.elapsed().as_millis();
+            let (state, gpu, process_ms) = self.fill_memory(&session.host, || {
+                let state = (self.file).read_all(BlockKind::State, &mut File::open(&self.path)?)?;
+                let mut r = StateReader::new(&state)?;
+                machine.restore_state(&mut r)?;
+                let gpu = Vec::<Vec<u8>>::load(&mut r)?;
+                r.finish()?;
+                Ok((state, gpu, started.elapsed().as_millis()))
+            })?;
+            let memory_ms = started.elapsed().as_millis();
             restore_gpu_channels(&session.nvdrv, gpu)?;
             let mut again = StateWriter::to_compare();
             machine.save_state(&mut again)?;
@@ -458,16 +460,26 @@ impl StateToLoad {
             Ok(Loaded {
                 lost: again.differences(&state),
                 process_ms,
-                memory_ms: with_memory_ms.saturating_sub(process_ms),
-                check_ms: (started.elapsed().as_millis()).saturating_sub(with_memory_ms),
+                memory_ms,
+                check_ms: (started.elapsed().as_millis()).saturating_sub(memory_ms),
             })
         };
         load().map_err(|err| err.to_string())
     }
 
-    /// Puts the memory in its place. Each thread reads, unpacks and writes blocks of its own.
-    fn fill_memory(&self, host: &CliHostMemory) -> Result<(), FileError> {
-        let entries: Vec<_> = self.file.blocks(BlockKind::Memory).collect();
+    /// Puts the memory in its place and does `meanwhile` on this thread, which must not write there.
+    /// Each of the other threads reads, unpacks and writes blocks of its own.
+    ///
+    /// The zeros come first. They cost nothing where nothing was written yet, and the process that
+    /// comes back meanwhile maps its memory: from then on the guest can write there without a word,
+    /// so all of it counts as written.
+    fn fill_memory<T>(
+        &self,
+        host: &CliHostMemory,
+        meanwhile: impl FnOnce() -> Result<T, FileError>,
+    ) -> Result<T, FileError> {
+        let mut entries: Vec<_> = self.file.blocks(BlockKind::Memory).collect();
+        entries.sort_by_key(|entry| !entry.is_zero());
         let next = AtomicUsize::new(0);
         let fill = || -> Result<(), FileError> {
             let mut input = File::open(&self.path)?;
@@ -485,19 +497,18 @@ impl StateToLoad {
             }
             Ok(())
         };
+        // Nobody goes on after an error of another.
+        let stop = || next.store(entries.len(), Ordering::Relaxed);
+        let readers = thread::available_parallelism().map_or(PACKERS, NonZeroUsize::get);
         thread::scope(|scope| {
-            let threads: Vec<_> = (0..PACKERS)
-                .map(|_| {
-                    scope.spawn(|| {
-                        // The others need not go on after an error.
-                        fill().inspect_err(|_| next.store(entries.len(), Ordering::Relaxed))
-                    })
-                })
+            let threads: Vec<_> = (0..readers)
+                .map(|_| scope.spawn(|| fill().inspect_err(|_| stop())))
                 .collect();
+            let done = meanwhile().inspect_err(|_| stop());
             for thread in threads {
                 (thread.join()).map_err(|_| FileError::Damaged("nobody unpacks the memory"))??;
             }
-            Ok(())
+            done
         })
     }
 }
@@ -577,7 +588,7 @@ mod tests {
 
         let state = StateToLoad::open(&path).unwrap();
         assert_eq!(state.file.info.title, 7);
-        state.fill_memory(&after).unwrap();
+        state.fill_memory(&after, || Ok(())).unwrap();
         let mut expected = all_of(&before);
         expected[..0x3000].fill(0);
         expected[22 << 20..(22 << 20) + 64].fill(0xDD);
@@ -588,7 +599,7 @@ mod tests {
         damaged[2000] ^= 1;
         fs::write(&path, damaged).unwrap();
         let broken = StateToLoad::open(&path).unwrap();
-        assert!(broken.fill_memory(&after).is_err());
+        assert!(broken.fill_memory(&after, || Ok(())).is_err());
         fs::remove_dir_all(&folder).unwrap();
     }
 }

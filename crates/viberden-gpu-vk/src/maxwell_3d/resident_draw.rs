@@ -377,9 +377,9 @@ impl Maxwell3dVkSession {
         force_flush: bool,
     ) -> Res<ResidentDrawOutput> {
         let t_draw = self.perf.start_timer();
-        const EAGER_PHASE_MIN_OPS: u32 = 96;
+        const EAGER_PHASE_MIN_OPS: u32 = 160;
         const EAGER_PHASE_MIN_INTERVAL: std::time::Duration =
-            std::time::Duration::from_micros(1200);
+            std::time::Duration::from_micros(1500);
         if self.pending_cb.is_some() {
             if self.active_render_pass.is_none()
                 && self.has_unsubmitted_eager_ssbo_readbacks()

@@ -37,8 +37,15 @@ use crate::resources::{VkBufferEntry, dev_handles};
 use crate::upload_arena::{UBO_RING_MASK, UBO_RING_REUSE_WINDOW, UboRingBuffer, UploadArena};
 use crate::{VkBackendError as E, VkHeadlessContext};
 
-const UNIFORM_KEEP_SETS: usize = 4096;
+const UNIFORM_KEEP_SETS: usize = 2048;
 const UNIFORM_KEEP_MASK: usize = UNIFORM_KEEP_SETS - 1;
+const UNIFORM_KEEP_WAYS: usize = 4;
+pub(super) const PIPE_SET0_MAX_WHOLE_UBOS: usize = 4;
+pub(super) const PIPE_SET0_MAX_SSBOS: usize = 8;
+pub(super) const PIPE_SET0_MAX_IMGS: usize = 8;
+const PIPE_SET0_CACHE_SLOTS: usize = 256;
+const PIPE_SET0_CACHE_MASK: usize = PIPE_SET0_CACHE_SLOTS - 1;
+const PIPE_SET0_CACHE_WAYS: usize = 4;
 const DESC_FAST_L1_SLOTS: usize = 16_384;
 const DESC_FAST_L1_MASK: usize = DESC_FAST_L1_SLOTS - 1;
 
@@ -63,13 +70,13 @@ impl UniformKeepSlot {
     };
 }
 
-/// Persistent cross-frame 2-way set-associative cache (`8,192` slots, `192 KiB`, zero heap churn)
+/// Persistent cross-frame 4-way set-associative cache (`8,192` slots, `192 KiB`, zero heap churn)
 /// of `UboRingBuffer`-staged constant buffers keyed by `(cbuf_id, size)`, fronted by a 1-slot L0
 /// last-hit (catches same cbuf bound to VS+FS consecutively without thrashing a small MRU scan).
 /// Entries stay valid while `ring_head_abs - pos_abs <= UBO_RING_REUSE_WINDOW`.
 pub(super) struct UniformKeepCache {
     last: UniformKeepSlot,
-    sets: Box<[[UniformKeepSlot; 2]]>,
+    sets: Box<[[UniformKeepSlot; UNIFORM_KEEP_WAYS]]>,
     clear_gen: u32,
 }
 
@@ -83,7 +90,8 @@ impl UniformKeepCache {
     pub(super) fn new() -> Self {
         Self {
             last: UniformKeepSlot::EMPTY,
-            sets: vec![[UniformKeepSlot::EMPTY; 2]; UNIFORM_KEEP_SETS].into_boxed_slice(),
+            sets: vec![[UniformKeepSlot::EMPTY; UNIFORM_KEEP_WAYS]; UNIFORM_KEEP_SETS]
+                .into_boxed_slice(),
             clear_gen: 1,
         }
     }
@@ -93,7 +101,7 @@ impl UniformKeepCache {
         let h = cbuf_id
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ (upload_len as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
-        ((h >> 52) as usize) & UNIFORM_KEEP_MASK
+        ((h >> 53) as usize) & UNIFORM_KEEP_MASK
     }
 
     /// Looks up `(cbuf_id, upload_len)`. Returns `Ok((phys_off, pos_abs))` on hit, or `Err(set_idx)`
@@ -114,8 +122,8 @@ impl UniformKeepCache {
             return Err(Self::set_idx(cbuf_id, upload_len));
         }
         let idx = Self::set_idx(cbuf_id, upload_len);
-        let pair = &self.sets[idx];
-        for slot in pair {
+        let ways = &self.sets[idx];
+        for slot in ways {
             if slot.clear_gen == cur_gen
                 && slot.cbuf_id == cbuf_id
                 && slot.upload_len == upload_len
@@ -146,23 +154,24 @@ impl UniformKeepCache {
             clear_gen: cur_gen,
         };
         self.last = entry;
-        let [w0, w1] = &mut self.sets[idx];
-        if w0.clear_gen == cur_gen && w0.cbuf_id == cbuf_id && w0.upload_len == upload_len {
-            *w0 = entry;
-            return;
+        let ways = &mut self.sets[idx];
+        let mut victim = 0usize;
+        let mut oldest_pos = u64::MAX;
+        for (i, w) in ways.iter_mut().enumerate() {
+            if w.clear_gen == cur_gen && w.cbuf_id == cbuf_id && w.upload_len == upload_len {
+                *w = entry;
+                return;
+            }
+            if w.clear_gen != cur_gen {
+                victim = i;
+                oldest_pos = 0;
+            } else if oldest_pos != 0 && w.pos_abs < oldest_pos {
+                oldest_pos = w.pos_abs;
+                victim = i;
+            }
         }
-        if w1.clear_gen == cur_gen && w1.cbuf_id == cbuf_id && w1.upload_len == upload_len {
-            *w1 = entry;
-            return;
-        }
-        if w0.clear_gen != cur_gen {
-            *w0 = entry;
-        } else if w1.clear_gen != cur_gen {
-            *w1 = entry;
-        } else if w0.pos_abs <= w1.pos_abs {
-            *w0 = entry;
-        } else {
-            *w1 = entry;
+        if let Some(dst) = ways.get_mut(victim) {
+            *dst = entry;
         }
     }
 
@@ -170,10 +179,50 @@ impl UniformKeepCache {
         self.clear_gen = self.clear_gen.wrapping_add(1);
         if self.clear_gen == 0 {
             self.last = UniformKeepSlot::EMPTY;
-            self.sets.fill([UniformKeepSlot::EMPTY; 2]);
+            self.sets.fill([UniformKeepSlot::EMPTY; UNIFORM_KEEP_WAYS]);
             self.clear_gen = 1;
         }
     }
+}
+
+/// 4-way per-layout fast descriptor-set cache entry inside [`DescPrepScratch`] for dynamic-UBO
+/// pipelines with `<= 4` `whole_buffer` UBOs, `<= 8` resident SSBOs, and `<= 8` sampled textures
+/// (avoids constructing `DescriptorBufferInfo`/`DescriptorImageInfo`, `DescSetCache::hash_infos`,
+/// and hash lookups).
+#[derive(Clone, Copy)]
+struct PipeSet0CacheEntry {
+    set_layout_raw: u64,
+    clear_gen: u64,
+    ring_buf_raw: u64,
+    tex_gen: u64,
+    whole_ubo_len: u8,
+    ssbo_len: u8,
+    img_len: u8,
+    whole_ubo_ranges: [u32; PIPE_SET0_MAX_WHOLE_UBOS],
+    ssbo_keys: [BufferKey; PIPE_SET0_MAX_SSBOS],
+    img_keys: [ImageKey; PIPE_SET0_MAX_IMGS],
+    set: vk::DescriptorSet,
+}
+
+impl PipeSet0CacheEntry {
+    const EMPTY: Self = Self {
+        set_layout_raw: 0,
+        clear_gen: 0,
+        ring_buf_raw: 0,
+        tex_gen: 0,
+        whole_ubo_len: 0,
+        ssbo_len: 0,
+        img_len: 0,
+        whole_ubo_ranges: [0; PIPE_SET0_MAX_WHOLE_UBOS],
+        ssbo_keys: [(0, 0, 0, 0); PIPE_SET0_MAX_SSBOS],
+        img_keys: [(0, 0, 0, 0); PIPE_SET0_MAX_IMGS],
+        set: vk::DescriptorSet::null(),
+    };
+}
+
+#[inline]
+const fn pipe_set0_slot(layout_raw: u64) -> usize {
+    ((layout_raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize) & PIPE_SET0_CACHE_MASK
 }
 
 /// Reusable scratch storage for [`prepare_descriptors`], eliminating ~1.7 KiB of per-draw stack
@@ -185,6 +234,7 @@ pub(super) struct DescPrepScratch {
     pub(super) imgs: Vec<(u32, vk::DescriptorImageInfo)>,
     pub(super) texel_bufs: Vec<(u32, vk::BufferView)>,
     pub(super) dyn_offsets: [u32; MAX_DYNAMIC_UBOS],
+    pipe_set0_cache: Box<[[PipeSet0CacheEntry; PIPE_SET0_CACHE_WAYS]]>,
 }
 
 impl Default for DescPrepScratch {
@@ -195,8 +245,88 @@ impl Default for DescPrepScratch {
             imgs: Vec::new(),
             texel_bufs: Vec::new(),
             dyn_offsets: [0; MAX_DYNAMIC_UBOS],
+            pipe_set0_cache: vec![
+                [PipeSet0CacheEntry::EMPTY; PIPE_SET0_CACHE_WAYS];
+                PIPE_SET0_CACHE_SLOTS
+            ]
+            .into_boxed_slice(),
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inserts a validated persistent set-0 handle into the 4-way per-layout MRU cache"
+)]
+fn put_pipe_set0_cache(
+    cache: &mut [[PipeSet0CacheEntry; PIPE_SET0_CACHE_WAYS]],
+    pipe: &Maxwell3dVkPipeline,
+    clear_gen: u64,
+    ring_raw: u64,
+    tex_gen: u64,
+    buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+    ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+    image_infos: &[(u32, vk::DescriptorImageInfo)],
+    set: vk::DescriptorSet,
+) {
+    if ssbo_infos.len() > PIPE_SET0_MAX_SSBOS || image_infos.len() > PIPE_SET0_MAX_IMGS {
+        return;
+    }
+    let mut whole_ubo_ranges = [0u32; PIPE_SET0_MAX_WHOLE_UBOS];
+    let mut whole_ubo_len = 0usize;
+    if pipe.has_whole_buffer_cbuf {
+        if buffer_infos.len() != pipe.cbuf_bindings.len() {
+            return;
+        }
+        for (spec, &(_, ref info)) in pipe.cbuf_bindings.iter().zip(buffer_infos.iter()) {
+            if spec.whole_buffer {
+                let Ok(range_u32) = u32::try_from(info.range) else {
+                    return;
+                };
+                let Some(dst) = whole_ubo_ranges.get_mut(whole_ubo_len) else {
+                    return;
+                };
+                *dst = range_u32;
+                whole_ubo_len += 1;
+            }
+        }
+    }
+    let layout_raw = vk::Handle::as_raw(pipe.descriptor_set_layout);
+    let slot_idx = pipe_set0_slot(layout_raw);
+    let Some(ways) = cache.get_mut(slot_idx) else {
+        return;
+    };
+    let mut entry = PipeSet0CacheEntry {
+        set_layout_raw: layout_raw,
+        clear_gen,
+        ring_buf_raw: ring_raw,
+        tex_gen,
+        whole_ubo_len: whole_ubo_len as u8,
+        ssbo_len: ssbo_infos.len() as u8,
+        img_len: image_infos.len() as u8,
+        whole_ubo_ranges,
+        ssbo_keys: [(0, 0, 0, 0); PIPE_SET0_MAX_SSBOS],
+        img_keys: [(0, 0, 0, 0); PIPE_SET0_MAX_IMGS],
+        set,
+    };
+    for (k, info) in entry.ssbo_keys.iter_mut().zip(ssbo_infos.iter()) {
+        *k = buffer_key(info);
+    }
+    for (k, info) in entry.img_keys.iter_mut().zip(image_infos.iter()) {
+        *k = image_key(info);
+    }
+    // Replace matching set or stale slot if present, then place at way 0 (MRU).
+    let mut victim = PIPE_SET0_CACHE_WAYS - 1;
+    for (i, w) in ways.iter().enumerate() {
+        if w.set == set || w.set == vk::DescriptorSet::null() || w.clear_gen != clear_gen {
+            victim = i;
+            break;
+        }
+    }
+    if victim > 0 {
+        ways[..=victim].rotate_right(1);
+    }
+    ways[0] = entry;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -647,6 +777,14 @@ impl<'a> CbufSlices<'a> {
         match self {
             Self::Raw(s) => s.get(idx).map(|&(_, _, b)| b),
             Self::Owned(s) => s.get(idx).map(|(_, _, d)| d.as_slice()),
+        }
+    }
+
+    #[inline]
+    fn len_at(self, idx: usize) -> Option<usize> {
+        match self {
+            Self::Raw(s) => s.get(idx).map(|&(_, _, b)| b.len()),
+            Self::Owned(s) => s.get(idx).map(|(_, _, d)| d.len()),
         }
     }
 }
@@ -1902,6 +2040,9 @@ impl DescSetCache {
                 }
             }
         }
+        if removed > 0 {
+            self.clear_gen = self.clear_gen.wrapping_add(1).max(1);
+        }
         removed
     }
 
@@ -2414,14 +2555,18 @@ pub(super) fn prepare_descriptors(
     let has_indirect_ubo_patches =
         indirect_ubo_patch.is_some_and(|(_, _, patches)| !patches.is_empty());
 
-    // Ultra-fast O(1) path for bindless-heap graphics pipelines whose set 0 contains ONLY
-    // fixed-size dynamic UBO bindings: skips `DescriptorBufferInfo` construction, `DescSetCache`
-    // hashing, and `matches_entry` validation entirely once cached on `pipe`.
-    if pipe.fixed_dynamic_ubo_only
+    // Ultra-fast O(1) path for fixed-size dynamic-UBO pipelines (`fixed_dynamic_set0_fast`,
+    // covering both bindless-heap UBO-only pipelines and pipelines with up to 8 resident SSBOs
+    // and 8 sampled textures): skips `DescriptorBufferInfo`/`DescriptorImageInfo` construction,
+    // `DescSetCache::hash_infos`, and hash-table probing when set 0 bindings match the cached set.
+    if pipe.fixed_dynamic_set0_fast
         && allow_persistent_desc
         && cbufs.len() == pipe.cbuf_bindings.len()
         && !has_resident_ubos
         && !has_indirect_ubo_patches
+        && shared_ssbos.is_empty()
+        && ssbos.is_empty()
+        && storage_images.is_empty()
         && persistent_pool != vk::DescriptorPool::null()
         && ubo_gpu_copies.as_deref().is_none_or(Vec::is_empty)
         && let (Some((ring, safe_end_abs)), Some(cache), Some(pdesc)) = (
@@ -2433,13 +2578,166 @@ pub(super) fn prepare_descriptors(
         let ring_buf = ring.vk_buffer();
         let ring_raw = vk::Handle::as_raw(ring_buf);
         let p_gen = pdesc.clear_gen();
-        let cached_set_raw = pipe.fixed_ring_set_raw.load(Ordering::Relaxed);
+        let mut fast_hit_set = vk::DescriptorSet::null();
         if ring_raw != 0
-            && cached_set_raw != 0
-            && pipe.fixed_ring_buf_raw.load(Ordering::Relaxed) == ring_raw
-            && pipe.fixed_ring_gen.load(Ordering::Relaxed) == p_gen
             && ring.head_abs().saturating_add(pipe.fixed_ring_max_stage_bytes) <= *safe_end_abs
         {
+            if pipe.fixed_dynamic_ubo_only {
+                let cached_set_raw = pipe.fixed_ring_set_raw.load(Ordering::Relaxed);
+                if cached_set_raw != 0
+                    && pipe.fixed_ring_buf_raw.load(Ordering::Relaxed) == ring_raw
+                    && pipe.fixed_ring_gen.load(Ordering::Relaxed) == p_gen
+                {
+                    fast_hit_set = vk::Handle::from_raw(cached_set_raw);
+                }
+            } else {
+                let mut cur_whole_ranges = [0u32; PIPE_SET0_MAX_WHOLE_UBOS];
+                let mut cur_whole_len = 0usize;
+                let mut whole_ok = true;
+                if pipe.has_whole_buffer_cbuf {
+                    for (i, spec) in pipe.cbuf_bindings.iter().enumerate() {
+                        if spec.whole_buffer {
+                            if cbufs.stage_slot(i) != Some((spec.stage, spec.slot)) {
+                                whole_ok = false;
+                                break;
+                            }
+                            let Some(data_len) = cbufs.len_at(i) else {
+                                whole_ok = false;
+                                break;
+                            };
+                            let Ok(range_u32) = u32::try_from(spec.bound_bytes(data_len)) else {
+                                whole_ok = false;
+                                break;
+                            };
+                            let Some(dst) = cur_whole_ranges.get_mut(cur_whole_len) else {
+                                whole_ok = false;
+                                break;
+                            };
+                            *dst = range_u32;
+                            cur_whole_len += 1;
+                        }
+                    }
+                }
+                let layout_raw = vk::Handle::as_raw(pipe.descriptor_set_layout);
+                let slot_idx = pipe_set0_slot(layout_raw);
+                if whole_ok && let Some(ways) = prep_scratch.pipe_set0_cache.get_mut(slot_idx) {
+                    let n_ssbos = pipe.ssbo_bindings.len();
+                    let n_imgs = pipe.tex2d_bindings.len();
+                    let cur_tex_gen = bound_textures.mut_gen();
+                    let mut meta_mask = 0u8;
+                    for (w, entry) in ways.iter().enumerate() {
+                        if entry.set != vk::DescriptorSet::null()
+                            && entry.set_layout_raw == layout_raw
+                            && entry.clear_gen == p_gen
+                            && entry.ring_buf_raw == ring_raw
+                            && usize::from(entry.whole_ubo_len) == cur_whole_len
+                            && usize::from(entry.ssbo_len) == n_ssbos
+                            && usize::from(entry.img_len) == n_imgs
+                            && entry.whole_ubo_ranges[..cur_whole_len]
+                                == cur_whole_ranges[..cur_whole_len]
+                        {
+                            meta_mask |= 1u8 << w;
+                        }
+                    }
+                    if meta_mask != 0 {
+                        let mut cur_img_keys = [(0u32, 0u64, 0u64, 0i32); PIPE_SET0_MAX_IMGS];
+                        let mut imgs_resolved = n_imgs == 0;
+                        let mut imgs_valid = true;
+                        let mut cur_ssbo_keys = [(0u32, 0u64, 0u64, 0u64); PIPE_SET0_MAX_SSBOS];
+                        let mut ssbos_resolved = n_ssbos == 0;
+                        let mut ssbos_valid = true;
+                        let mut hit_way: Option<usize> = None;
+
+                        for w in 0..PIPE_SET0_CACHE_WAYS {
+                            if (meta_mask & (1u8 << w)) == 0 {
+                                continue;
+                            }
+                            let entry = &mut ways[w];
+                            let tex_ok = if n_imgs == 0 || entry.tex_gen == cur_tex_gen {
+                                true
+                            } else {
+                                if !imgs_resolved {
+                                    imgs_resolved = true;
+                                    for (dst, spec) in cur_img_keys
+                                        .iter_mut()
+                                        .zip(pipe.tex2d_bindings.iter())
+                                    {
+                                        if let Some(tex) =
+                                            bound_textures.get(&(spec.stage.as_u8(), spec.slot))
+                                        {
+                                            *dst = (
+                                                spec.descriptor_binding,
+                                                vk::Handle::as_raw(tex.view),
+                                                vk::Handle::as_raw(tex.sampler),
+                                                tex.layout.as_raw(),
+                                            );
+                                        } else {
+                                            imgs_valid = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !imgs_valid {
+                                    break;
+                                }
+                                let eq = entry.img_keys[..n_imgs] == cur_img_keys[..n_imgs];
+                                if eq {
+                                    entry.tex_gen = cur_tex_gen;
+                                }
+                                eq
+                            };
+                            if !tex_ok {
+                                continue;
+                            }
+                            if !ssbos_resolved {
+                                ssbos_resolved = true;
+                                for (spec_idx, (dst, spec)) in cur_ssbo_keys
+                                    .iter_mut()
+                                    .zip(pipe.ssbo_bindings.iter())
+                                    .enumerate()
+                                {
+                                    match resident_ssbos.resolve_resident_binding(
+                                        ctx,
+                                        spec.stage,
+                                        spec.descriptor_binding,
+                                        spec_idx,
+                                        host_flags,
+                                    ) {
+                                        Ok(Some(ResolvedResidentSsbo::Buffer(buf, off, len))) => {
+                                            *dst = (
+                                                spec.descriptor_binding,
+                                                vk::Handle::as_raw(buf),
+                                                off,
+                                                len,
+                                            );
+                                        }
+                                        _ => {
+                                            ssbos_valid = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !ssbos_valid {
+                                break;
+                            }
+                            if n_ssbos == 0 || entry.ssbo_keys[..n_ssbos] == cur_ssbo_keys[..n_ssbos]
+                            {
+                                fast_hit_set = entry.set;
+                                hit_way = Some(w);
+                                break;
+                            }
+                        }
+                        if let Some(w) = hit_way
+                            && w > 0
+                        {
+                            ways[..=w].rotate_right(1);
+                        }
+                    }
+                }
+            }
+        }
+        if fast_hit_set != vk::DescriptorSet::null() {
             let safe_end = *safe_end_abs;
             let mut ring_buf_cur = ring_buf;
             let mut min_reuse = u64::MAX;
@@ -2453,9 +2751,10 @@ pub(super) fn prepare_descriptors(
                             order_ok = false;
                             break;
                         }
+                        let data_len = data.len();
                         let (upload_u64, upload_usize) = validate_cbuf_upload_range(
-                            data.len(),
-                            spec.min_bytes,
+                            data_len,
+                            spec.bound_bytes(data_len),
                             max_uniform_buffer_range,
                         )?;
                         let cbuf_id = cbuf_ids.get(binding_idx).copied().unwrap_or(0);
@@ -2529,7 +2828,7 @@ pub(super) fn prepare_descriptors(
                         }
                         let (upload_u64, upload_usize) = validate_cbuf_upload_range(
                             data.len(),
-                            spec.min_bytes,
+                            spec.bound_bytes(data.len()),
                             max_uniform_buffer_range,
                         )?;
                         let cbuf_id = cbuf_ids.get(binding_idx).copied().unwrap_or(0);
@@ -2598,12 +2897,15 @@ pub(super) fn prepare_descriptors(
                 ring.note_reuse(min_reuse);
             }
             if order_ok && all_ubos_persistent && ring_buf_cur == ring_buf {
+                if !resident_ssbos.draw_resident_bindings.is_empty() {
+                    resident_ssbos.draw_resident_bindings.clear();
+                }
                 pdesc.bump_pers_hit();
                 if let (Some(p), Some(t)) = (perf, t_cb) {
                     Vk3dPerfAtomics::add_ns(&p.wk_cb_ns, t);
                 }
                 return Ok(Some(PreparedSet0 {
-                    set: vk::Handle::from_raw(cached_set_raw),
+                    set: fast_hit_set,
                     dyn_offset_count,
                     allocated_from_reusable: false,
                     allocated_from_persistent: false,
@@ -3138,7 +3440,7 @@ pub(super) fn prepare_descriptors(
         ) {
             Ok(cached_set) => {
                 cache.bump_pers_hit();
-                if pipe.fixed_dynamic_ubo_only
+                if pipe.fixed_dynamic_set0_fast
                     && !has_resident_ubos
                     && !has_indirect_ubo_patches
                     && let Some((ring, _)) = ubo_ring.as_ref()
@@ -3148,10 +3450,24 @@ pub(super) fn prepare_descriptors(
                     if ring_raw != 0
                         && buffer_infos.iter().all(|(_, info)| info.buffer == ring_buf)
                     {
-                        pipe.fixed_ring_buf_raw.store(ring_raw, Ordering::Relaxed);
-                        pipe.fixed_ring_gen.store(cache.clear_gen(), Ordering::Relaxed);
-                        pipe.fixed_ring_set_raw
-                            .store(vk::Handle::as_raw(cached_set), Ordering::Relaxed);
+                        if pipe.fixed_dynamic_ubo_only {
+                            pipe.fixed_ring_buf_raw.store(ring_raw, Ordering::Relaxed);
+                            pipe.fixed_ring_gen.store(cache.clear_gen(), Ordering::Relaxed);
+                            pipe.fixed_ring_set_raw
+                                .store(vk::Handle::as_raw(cached_set), Ordering::Relaxed);
+                        } else {
+                            put_pipe_set0_cache(
+                                &mut prep_scratch.pipe_set0_cache,
+                                pipe,
+                                cache.clear_gen(),
+                                ring_raw,
+                                bound_textures.mut_gen(),
+                                buffer_infos,
+                                ssbo_infos,
+                                image_infos,
+                                cached_set,
+                            );
+                        }
                     }
                 }
                 if let (Some(p), Some(t)) = (perf, t_dset) {
@@ -3202,7 +3518,7 @@ pub(super) fn prepare_descriptors(
                 ring_buf,
                 set,
             );
-            if pipe.fixed_dynamic_ubo_only
+            if pipe.fixed_dynamic_set0_fast
                 && !has_resident_ubos
                 && !has_indirect_ubo_patches
             {
@@ -3210,10 +3526,24 @@ pub(super) fn prepare_descriptors(
                 if ring_raw != 0
                     && buffer_infos.iter().all(|(_, info)| info.buffer == ring_buf)
                 {
-                    pipe.fixed_ring_buf_raw.store(ring_raw, Ordering::Relaxed);
-                    pipe.fixed_ring_gen.store(cache.clear_gen(), Ordering::Relaxed);
-                    pipe.fixed_ring_set_raw
-                        .store(vk::Handle::as_raw(set), Ordering::Relaxed);
+                    if pipe.fixed_dynamic_ubo_only {
+                        pipe.fixed_ring_buf_raw.store(ring_raw, Ordering::Relaxed);
+                        pipe.fixed_ring_gen.store(cache.clear_gen(), Ordering::Relaxed);
+                        pipe.fixed_ring_set_raw
+                            .store(vk::Handle::as_raw(set), Ordering::Relaxed);
+                    } else {
+                        put_pipe_set0_cache(
+                            &mut prep_scratch.pipe_set0_cache,
+                            pipe,
+                            cache.clear_gen(),
+                            ring_raw,
+                            bound_textures.mut_gen(),
+                            buffer_infos,
+                            ssbo_infos,
+                            image_infos,
+                            set,
+                        );
+                    }
                 }
             }
             if let (Some(p), Some(t)) = (perf, t_dset) {

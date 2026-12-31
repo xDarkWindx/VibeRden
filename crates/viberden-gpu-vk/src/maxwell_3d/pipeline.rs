@@ -139,10 +139,17 @@ pub struct Maxwell3dVkPipeline {
     pub(crate) from_cache: bool,
     /// Drawn with `vkCmdDrawMeshTasksEXT`: the vertex count is the number of workgroups.
     pub(crate) is_mesh: bool,
+    /// True when at least one cbuf binding has `whole_buffer == true` (variable descriptor range
+    /// per draw, tracked explicitly in `DescPrepScratch::pipe_set0_cache`).
+    pub(crate) has_whole_buffer_cbuf: bool,
     /// True when set 0 has ONLY fixed-size dynamic UBO bindings (no `whole_buffer`, SSBO,
     /// sampled texture, or storage image bindings in set 0), so its persistent `VkDescriptorSet`
-    /// is invariant across draws once cached on [`Self::fixed_ring_set0`].
+    /// is invariant across draws once cached on [`Self::fixed_ring_set_raw`].
     pub(crate) fixed_dynamic_ubo_only: bool,
+    /// True when set 0 uses dynamic UBOs (`<= 4` `whole_buffer`), zero storage images, no texel
+    /// buffers, `<= 8` SSBOs, and `<= 8` sampled textures — eligible for
+    /// `DescPrepScratch::pipe_set0_cache`.
+    pub(crate) fixed_dynamic_set0_fast: bool,
     /// Upper bound on UBO ring bytes staged by one draw of this pipeline (including alignment and
     /// worst-case ring wrap slop) when [`Self::fixed_dynamic_ubo_only`] is true.
     pub(crate) fixed_ring_max_stage_bytes: u64,
@@ -1867,14 +1874,21 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         inputs,
     )?;
 
-    let fixed_dynamic_ubo_only = use_dynamic_ubos
-        && !merged.cbuf.is_empty()
+    let whole_buffer_cbuf_count = merged.cbuf.iter().filter(|c| c.whole_buffer).count();
+    let has_whole_buffer_cbuf = whole_buffer_cbuf_count > 0;
+    let fixed_dynamic_set0_fast = use_dynamic_ubos
         && merged.cbuf.len() <= super::descriptors::DESC_CACHE_MAX_BUFS
-        && merged.cbuf.iter().all(|c| !c.whole_buffer)
+        && whole_buffer_cbuf_count <= super::descriptors::PIPE_SET0_MAX_WHOLE_UBOS
+        && merged.storage_img.is_empty()
+        && merged.ssbo.len() <= super::descriptors::PIPE_SET0_MAX_SSBOS
+        && merged.tex2d.len() <= super::descriptors::PIPE_SET0_MAX_IMGS
+        && merged.tex2d.iter().all(|t| !t.is_texel_buffer);
+    let fixed_dynamic_ubo_only = fixed_dynamic_set0_fast
+        && !has_whole_buffer_cbuf
+        && !merged.cbuf.is_empty()
         && merged.ssbo.is_empty()
-        && merged.tex2d.is_empty()
-        && merged.storage_img.is_empty();
-    let fixed_ring_max_stage_bytes = if fixed_dynamic_ubo_only {
+        && merged.tex2d.is_empty();
+    let fixed_ring_max_stage_bytes = if fixed_dynamic_set0_fast {
         merged
             .cbuf
             .iter()
@@ -1897,7 +1911,9 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         reads_instance_id,
         from_cache,
         is_mesh,
+        has_whole_buffer_cbuf,
         fixed_dynamic_ubo_only,
+        fixed_dynamic_set0_fast,
         fixed_ring_max_stage_bytes,
         fixed_ring_buf_raw: std::sync::atomic::AtomicU64::new(0),
         fixed_ring_gen: std::sync::atomic::AtomicU64::new(0),

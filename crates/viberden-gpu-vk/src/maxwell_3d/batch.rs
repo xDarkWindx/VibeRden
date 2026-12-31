@@ -677,8 +677,15 @@ impl Maxwell3dVkSession {
     }
 
     /// Returns `true` when any direct-indexed indirect list slot references a live resident buffer.
+    #[cfg_attr(not(test), expect(dead_code, reason = "retained for list-slot diagnostics"))]
     pub(crate) fn has_direct_list_slots(&self) -> bool {
         self.list_slots.has_direct_indexed()
+    }
+
+    /// Returns the resident SSBO `content_id` bound directly to `slot`, if any.
+    #[inline]
+    pub(crate) fn direct_list_slot_content_id(&self, slot: u32) -> Option<u64> {
+        self.list_slots.direct_indexed_content_id(slot)
     }
 
     /// Returns `true` when at least one dirty history-predicted SSBO has not yet had its current
@@ -699,11 +706,11 @@ impl Maxwell3dVkSession {
     /// in the worker queue don't fracture batches) or enough non-render-pass ops accumulated.
     pub(crate) fn maybe_submit_idle_batch(&mut self) -> Res<()> {
         const IDLE_EAGER_MIN_INTERVAL_RP: std::time::Duration =
-            std::time::Duration::from_micros(1000);
+            std::time::Duration::from_micros(1200);
         const IDLE_EAGER_MIN_INTERVAL_NON_RP: std::time::Duration =
-            std::time::Duration::from_micros(350);
+            std::time::Duration::from_micros(450);
         const IDLE_REPORT_MIN_INTERVAL: std::time::Duration =
-            std::time::Duration::from_micros(250);
+            std::time::Duration::from_micros(350);
         if self.pending_cb.is_none() {
             return Ok(());
         }

@@ -1215,6 +1215,7 @@ impl Maxwell3dVkSession {
         let timeline_semaphore = h.timeline_semaphore;
         let upload_cb = self.pending_upload_cb.take();
         self.resident_ssbos.clear_batch_buf_usage();
+        self.list_slots.on_batch_submit();
         self.end_active_render_pass(&dev, cb);
         self.flush_pending_cp_barriers_all(&dev, cb);
         self.end_command_buffer_profile(&dev, cb);

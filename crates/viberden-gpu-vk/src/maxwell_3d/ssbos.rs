@@ -532,6 +532,11 @@ pub(crate) struct ResidentSsboBuffers {
     in_order_copy_scratch: Vec<SsboPatchCopy>,
     /// Buffer byte ranges already read or written by commands recorded in `pending_cb`.
     main_buf_usage: BatchBufUsage,
+    /// Buffer byte ranges written (shader storage, transfer copy/fill, or in-order patch) by
+    /// commands recorded in `pending_cb`. Subset of `main_buf_usage` used to allow read-only
+    /// `list_slots` snapshots to hoist onto `pending_upload_cb` even when the source SSBO was
+    /// bound read-only earlier in `pending_cb`.
+    main_buf_writes: BatchBufUsage,
     /// Buffer byte ranges already written by reordered copies in `pending_upload_cb`.
     upload_buf_usage: BatchBufUsage,
     /// Reusable scratch buffer list for `record_ssbo_patch_copies` barriers.
@@ -693,12 +698,29 @@ impl ResidentSsboBuffers {
     #[inline]
     pub(super) fn clear_batch_buf_usage(&mut self) {
         self.main_buf_usage.clear();
+        self.main_buf_writes.clear();
         self.upload_buf_usage.clear();
     }
 
     #[inline]
     pub(super) fn note_main_buf_range(&mut self, buf: vk::Buffer, start: u64, end: u64) {
         self.main_buf_usage.mark_range(buf, start, end);
+    }
+
+    #[inline]
+    pub(super) fn note_main_buf_write_range(&mut self, buf: vk::Buffer, start: u64, end: u64) {
+        self.main_buf_usage.mark_range(buf, start, end);
+        self.main_buf_writes.mark_range(buf, start, end);
+    }
+
+    #[inline]
+    pub(super) fn main_buf_writes_overlaps(&self, buf: vk::Buffer, start: u64, end: u64) -> bool {
+        self.main_buf_writes.overlaps(buf, start, end)
+    }
+
+    #[inline]
+    pub(super) fn upload_buf_writes_overlaps(&self, buf: vk::Buffer, start: u64, end: u64) -> bool {
+        self.upload_buf_usage.overlaps(buf, start, end)
     }
 
     #[inline]
@@ -811,6 +833,8 @@ impl ResidentSsboBuffers {
             buf.insert_dirty_span(start, end);
             buf.write_gen = buf.write_gen.wrapping_add(1);
             self.main_buf_usage
+                .mark_range(buf.entry.buffer, start as u64, end as u64);
+            self.main_buf_writes
                 .mark_range(buf.entry.buffer, start as u64, end as u64);
         }
     }
@@ -1247,6 +1271,8 @@ impl ResidentSsboBuffers {
             buf.insert_dirty_span(start, end);
             buf.write_gen = buf.write_gen.wrapping_add(1);
             self.main_buf_usage
+                .mark_range(buf.entry.buffer, start as u64, end as u64);
+            self.main_buf_writes
                 .mark_range(buf.entry.buffer, start as u64, end as u64);
         }
         Ok(())
@@ -1779,6 +1805,7 @@ impl Maxwell3dVkSession {
                 let end = c.dst_off.saturating_add(c.size);
                 if self.resident_ssbos.main_buf_usage.overlaps(c.dst_buf, c.dst_off, end) {
                     self.resident_ssbos.main_buf_usage.mark_range(c.dst_buf, c.dst_off, end);
+                    self.resident_ssbos.main_buf_writes.mark_range(c.dst_buf, c.dst_off, end);
                     in_order.push(c);
                 } else {
                     reordered.push(c);
@@ -2498,7 +2525,7 @@ impl Maxwell3dVkSession {
             return Err(E::RecorderStateViolation("resident_ssbo_fill_oob"));
         }
         self.resident_ssbos
-            .note_main_buf_range(dst_buf, offset, offset.saturating_add(len));
+            .note_main_buf_write_range(dst_buf, offset, offset.saturating_add(len));
         let before = vk::BufferMemoryBarrier::default()
             .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
             .dst_access_mask(Acc::TRANSFER_WRITE)
@@ -2615,7 +2642,7 @@ impl Maxwell3dVkSession {
         self.resident_ssbos
             .note_main_buf_range(src_buf, src_offset, src_end);
         self.resident_ssbos
-            .note_main_buf_range(dst_buf, dst_offset, dst_end);
+            .note_main_buf_write_range(dst_buf, dst_offset, dst_end);
         let all_stages = Stg::ALL_GRAPHICS
             .bitor(Stg::COMPUTE_SHADER)
             .bitor(Stg::TRANSFER)

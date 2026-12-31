@@ -39,6 +39,12 @@ const DISPATCH_OFFSET: u64 = 20;
 const DRAW_OFFSET: u64 = 32;
 const MESH_DRAW_OFFSET: u64 = 48;
 const READBACK_CHUNK_SLOTS: usize = 16;
+/// Extra physical renaming slots appended to `ListSlotBuffer` (`SLOT_COUNT..SLOT_COUNT+1024`)
+/// so non-indexed indirect `snapshot_list_words` calls whose source SSBO was not written earlier
+/// in `pending_cb` can hoist their copies/fills onto `pending_upload_cb` without breaking the
+/// active Vulkan render pass or overwriting earlier draws' indirect slots.
+const UPLOAD_RING_SLOTS: u32 = 1024;
+const TOTAL_PHYS_SLOTS: u32 = SLOT_COUNT + UPLOAD_RING_SLOTS;
 
 /// Source payload for [`Maxwell3dVkSession::snapshot_list_words`].
 pub(crate) enum ListSnapshotSrc {
@@ -72,6 +78,19 @@ pub(super) struct ListSlotBuffer {
     direct_indexed_slots: Vec<u32>,
     /// CPU-resident `InlineWords` slots kept off GPU until a rare GPU-only consumer needs them.
     inline_slots: Vec<Option<InlineListSlot>>,
+    /// Logical slot (`0..SLOT_COUNT`) -> physical slot (`0..TOTAL_PHYS_SLOTS`). Empty means
+    /// identity mapping (`phys == logical`).
+    slot_phys: Vec<u32>,
+    /// For each ring slot `r` in `0..UPLOAD_RING_SLOTS`, which logical slot currently points to
+    /// `SLOT_COUNT + r`, or `u32::MAX` if no live logical slot references it.
+    ring_owner_logical: Vec<u32>,
+    /// Batch generation when ring slot `r` was last written or retired; prevents reusing a ring
+    /// slot on `upload_cb` while commands already recorded in `pending_cb` of the same batch may
+    /// still read it.
+    ring_last_batch: Vec<u64>,
+    upload_ring_cursor: u32,
+    batch_gen: u64,
+    upload_cb_has_src_barrier: bool,
 }
 
 fn barrier_before_write(
@@ -180,7 +199,7 @@ impl ListSlotBuffer {
         if let Some(ref entry) = self.buffer {
             return Ok(entry.buffer);
         }
-        let total_size = u64::from(SLOT_COUNT).saturating_mul(SLOT_BYTES);
+        let total_size = u64::from(TOTAL_PHYS_SLOTS).saturating_mul(SLOT_BYTES);
         let usage = BufUse::TRANSFER_SRC
             .bitor(BufUse::TRANSFER_DST)
             .bitor(BufUse::INDIRECT_BUFFER);
@@ -194,6 +213,82 @@ impl ListSlotBuffer {
         Ok(buf)
     }
 
+    #[inline]
+    pub(super) fn on_batch_submit(&mut self) {
+        self.batch_gen = self.batch_gen.wrapping_add(1);
+        self.upload_cb_has_src_barrier = false;
+    }
+
+    #[inline]
+    fn phys_slot(&self, slot: u32) -> u32 {
+        self.slot_phys.get(slot as usize).copied().unwrap_or(slot)
+    }
+
+    /// Retires any physical ring slot currently owned by logical `slot` (marking it busy until the
+    /// next batch so earlier draws in `pending_cb` can finish reading it) and maps `slot` back to
+    /// its home physical slot `slot`.
+    #[inline]
+    fn reset_slot_to_home(&mut self, slot: u32) {
+        let Some(cur) = self.slot_phys.get_mut(slot as usize) else {
+            return;
+        };
+        let old_phys = *cur;
+        if old_phys != slot {
+            *cur = slot;
+            if let Some(ring_idx) = old_phys.checked_sub(SLOT_COUNT)
+                && let Some(owner) = self.ring_owner_logical.get_mut(ring_idx as usize)
+                && *owner == slot
+            {
+                *owner = u32::MAX;
+                if let Some(b) = self.ring_last_batch.get_mut(ring_idx as usize) {
+                    *b = self.batch_gen;
+                }
+            }
+        }
+    }
+
+    /// Allocates a free physical ring slot (`SLOT_COUNT..TOTAL_PHYS_SLOTS`) for `slot` on
+    /// `upload_cb`. Returns `None` if all ring slots are live or already used in this batch.
+    fn alloc_upload_ring_slot(&mut self, slot: u32) -> Option<u32> {
+        if slot >= SLOT_COUNT {
+            return None;
+        }
+        if self.slot_phys.is_empty() {
+            self.slot_phys.extend(0..SLOT_COUNT);
+            self.ring_owner_logical
+                .resize(UPLOAD_RING_SLOTS as usize, u32::MAX);
+            self.ring_last_batch.resize(UPLOAD_RING_SLOTS as usize, u64::MAX);
+        }
+        let cur_batch = self.batch_gen;
+        let len = UPLOAD_RING_SLOTS;
+        let mut chosen: Option<u32> = None;
+        for step in 0..len {
+            let r = (self.upload_ring_cursor.wrapping_add(step)) % len;
+            let r_u = r as usize;
+            if self.ring_owner_logical.get(r_u).copied() == Some(u32::MAX)
+                && self.ring_last_batch.get(r_u).copied() != Some(cur_batch)
+            {
+                chosen = Some(r);
+                self.upload_ring_cursor = r.wrapping_add(1) % len;
+                break;
+            }
+        }
+        let r = chosen?;
+        // Release any prior ring slot held by `slot` (kept busy for the rest of this batch).
+        self.reset_slot_to_home(slot);
+        let phys = SLOT_COUNT.saturating_add(r);
+        if let Some(cell) = self.slot_phys.get_mut(slot as usize) {
+            *cell = phys;
+        }
+        if let Some(owner) = self.ring_owner_logical.get_mut(r as usize) {
+            *owner = slot;
+        }
+        if let Some(b) = self.ring_last_batch.get_mut(r as usize) {
+            *b = cur_batch;
+        }
+        Some(phys)
+    }
+
     pub(super) fn dispatch_arguments(&self, slot: u32) -> Option<(vk::Buffer, u64)> {
         if slot >= SLOT_COUNT {
             return None;
@@ -201,7 +296,7 @@ impl ListSlotBuffer {
         let buf = self.buffer.as_ref()?.buffer;
         Some((
             buf,
-            u64::from(slot)
+            u64::from(self.phys_slot(slot))
                 .saturating_mul(SLOT_BYTES)
                 .saturating_add(DISPATCH_OFFSET),
         ))
@@ -214,7 +309,7 @@ impl ListSlotBuffer {
         let buf = self.buffer.as_ref()?.buffer;
         Some((
             buf,
-            u64::from(slot)
+            u64::from(self.phys_slot(slot))
                 .saturating_mul(SLOT_BYTES)
                 .saturating_add(DRAW_OFFSET),
         ))
@@ -284,7 +379,7 @@ impl ListSlotBuffer {
             return Some((buf, off));
         }
         let buf = self.buffer.as_ref()?.buffer;
-        Some((buf, u64::from(slot).saturating_mul(SLOT_BYTES)))
+        Some((buf, u64::from(self.phys_slot(slot)).saturating_mul(SLOT_BYTES)))
     }
 
     pub(super) fn mesh_draw_arguments(&self, slot: u32) -> Option<(vk::Buffer, u64)> {
@@ -294,7 +389,7 @@ impl ListSlotBuffer {
         let buf = self.buffer.as_ref()?.buffer;
         Some((
             buf,
-            u64::from(slot)
+            u64::from(self.phys_slot(slot))
                 .saturating_mul(SLOT_BYTES)
                 .saturating_add(MESH_DRAW_OFFSET),
         ))
@@ -385,6 +480,11 @@ impl ListSlotBuffer {
         self.direct_indexed.clear();
         self.direct_indexed_slots.clear();
         self.inline_slots.clear();
+        self.slot_phys.clear();
+        self.ring_owner_logical.clear();
+        self.ring_last_batch.clear();
+        self.upload_ring_cursor = 0;
+        self.upload_cb_has_src_barrier = false;
         if let Some(entry) = self.buffer.take() {
             entry.destroy(ctx);
         }
@@ -494,6 +594,7 @@ impl Maxwell3dVkSession {
         };
         let word_bytes = u64::from(INDEXED_DRAW_CALL_WORDS).saturating_mul(4);
         for &(slot, src_buf, src_off) in to_copy {
+            self.list_slots.reset_slot_to_home(slot);
             self.resident_ssbos
                 .note_main_buf_range(src_buf, src_off, src_off.saturating_add(word_bytes));
             let base = u64::from(slot).saturating_mul(SLOT_BYTES);
@@ -526,6 +627,7 @@ impl Maxwell3dVkSession {
             return Ok(());
         };
         self.list_slots.clear_inline(slot);
+        self.list_slots.reset_slot_to_home(slot);
         let cb = self.acquire_batched_command_buffer()?;
         let dev = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -599,6 +701,7 @@ impl Maxwell3dVkSession {
         // `vkCmdDispatch` calls right inside the open render pass.
         if let ListSnapshotSrc::InlineWords(raw) = *src {
             self.list_slots.clear_direct_indexed(slot);
+            self.list_slots.reset_slot_to_home(slot);
             self.list_slots.set_inline(slot, raw, count, draw_words);
             return Ok(());
         }
@@ -622,6 +725,7 @@ impl Maxwell3dVkSession {
             }
             self.resident_ssbos
                 .note_main_buf_range(src_buf, offset, offset.saturating_add(word_bytes));
+            self.list_slots.reset_slot_to_home(slot);
             self.list_slots
                 .set_direct_indexed(slot, content_id, src_buf, offset);
             return Ok(());
@@ -633,6 +737,132 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             dev.clone()
         };
+        // Fast path: hoist ResidentSsbo indirect-argument snapshots onto `pending_upload_cb`
+        // (submitted immediately before `pending_cb` in the same `vkQueueSubmit`, which already
+        // emits the final `TRANSFER_WRITE -> INDIRECT_COMMAND_READ` barrier) into a freshly
+        // renamed physical ring slot whenever `src_buf[offset..+word_bytes)` was NOT written
+        // earlier in `pending_cb`. Eliminates `end.list` render-pass breaks and mid-pass barriers!
+        if let ListSnapshotSrc::ResidentSsbo { content_id, offset } = *src {
+            let Some((src_buf, src_size)) = self.resident_ssbos.buffer_for_content_id(content_id)
+            else {
+                return Err(E::RecorderStateViolation("list_snapshot_missing_ssbo"));
+            };
+            if offset.saturating_add(word_bytes) > src_size {
+                return Err(E::RecorderStateViolation("list_snapshot_ssbo_oob"));
+            }
+            let src_end = offset.saturating_add(word_bytes);
+            let can_hoist = !self.cp_dirty_ssbos.contains(&content_id)
+                && !self.gfx_dirty_ssbos.contains(&content_id)
+                && !self
+                    .resident_ssbos
+                    .main_buf_writes_overlaps(src_buf, offset, src_end);
+            if can_hoist && let Some(phys_slot) = self.list_slots.alloc_upload_ring_slot(slot) {
+                let ucb = self.acquire_upload_command_buffer()?;
+                let dst = {
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    self.list_slots.ensure_buffer(ctx, &dev, ucb)?
+                };
+                let need_upload_raw = self
+                    .resident_ssbos
+                    .upload_buf_writes_overlaps(src_buf, offset, src_end);
+                if !self.list_slots.upload_cb_has_src_barrier || need_upload_raw {
+                    let bar = vk::MemoryBarrier::default()
+                        .src_access_mask(if !self.list_slots.upload_cb_has_src_barrier {
+                            Acc::MEMORY_WRITE
+                        } else {
+                            Acc::TRANSFER_WRITE
+                        })
+                        .dst_access_mask(Acc::TRANSFER_READ.bitor(Acc::TRANSFER_WRITE));
+                    let src_stage = if !self.list_slots.upload_cb_has_src_barrier {
+                        Stg::ALL_GRAPHICS
+                            .bitor(Stg::COMPUTE_SHADER)
+                            .bitor(Stg::TRANSFER)
+                            .bitor(Stg::DRAW_INDIRECT)
+                    } else {
+                        Stg::TRANSFER
+                    };
+                    // SAFETY: `ucb` is always recording outside any render pass.
+                    unsafe {
+                        dev.cmd_pipeline_barrier(
+                            ucb,
+                            src_stage,
+                            Stg::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            std::slice::from_ref(&bar),
+                            &[],
+                            &[],
+                        );
+                    }
+                    self.list_slots.upload_cb_has_src_barrier = true;
+                }
+                self.resident_ssbos
+                    .note_main_buf_range(src_buf, offset, src_end);
+                let base = u64::from(phys_slot).saturating_mul(SLOT_BYTES);
+                if let Some(dw) = draw_words {
+                    let count_off = offset.saturating_add(u64::from(dw.count).saturating_mul(4));
+                    let first_off = offset.saturating_add(u64::from(dw.first).saturating_mul(4));
+                    let copies = [
+                        vk::BufferCopy {
+                            src_offset: offset,
+                            dst_offset: base,
+                            size: u64::from(DRAW_CALL_WORDS).saturating_mul(4),
+                        },
+                        vk::BufferCopy {
+                            src_offset: count_off,
+                            dst_offset: base.saturating_add(DRAW_OFFSET),
+                            size: 4,
+                        },
+                        vk::BufferCopy {
+                            src_offset: first_off,
+                            dst_offset: base.saturating_add(DRAW_OFFSET).saturating_add(8),
+                            size: 4,
+                        },
+                        vk::BufferCopy {
+                            src_offset: count_off,
+                            dst_offset: base.saturating_add(MESH_DRAW_OFFSET),
+                            size: 4,
+                        },
+                    ];
+                    // SAFETY: `ucb` is outside any render pass; `src_buf` and `dst` ranges are validated.
+                    unsafe { dev.cmd_copy_buffer(ucb, src_buf, dst, &copies) };
+                    // SAFETY: 4-byte aligned offsets within `dst` slot `[base..base + 64)`.
+                    unsafe {
+                        dev.cmd_fill_buffer(ucb, dst, base.saturating_add(DRAW_OFFSET + 4), 4, 1);
+                        dev.cmd_fill_buffer(ucb, dst, base.saturating_add(DRAW_OFFSET + 12), 4, 0);
+                        dev.cmd_fill_buffer(
+                            ucb,
+                            dst,
+                            base.saturating_add(MESH_DRAW_OFFSET + 4),
+                            8,
+                            1,
+                        );
+                    }
+                } else {
+                    let copy = |from: u64, to: u64, size: u64| vk::BufferCopy {
+                        src_offset: offset.saturating_add(from),
+                        dst_offset: base.saturating_add(to),
+                        size,
+                    };
+                    let words = [copy(0, 0, word_bytes)];
+                    let with_grid = [
+                        words[0],
+                        copy(0, DISPATCH_OFFSET, 4),
+                        copy(4, DISPATCH_OFFSET + 4, 2),
+                        copy(8, DISPATCH_OFFSET + 8, 2),
+                    ];
+                    let copies: &[vk::BufferCopy] = if u32::from(count) == COMPUTE_SLOT_WORDS {
+                        &with_grid
+                    } else {
+                        &words
+                    };
+                    // SAFETY: `ucb` is outside any render pass; `src_buf` and `dst` ranges are validated.
+                    unsafe { dev.cmd_copy_buffer(ucb, src_buf, dst, copies) };
+                }
+                self.pending_ops = self.pending_ops.saturating_add(1);
+                return Ok(());
+            }
+        }
+        self.list_slots.reset_slot_to_home(slot);
         if self.active_render_pass.is_some() {
             super::resident_draw::record_rp_end_cause(2);
         }
@@ -891,7 +1121,7 @@ impl Maxwell3dVkSession {
             unsafe { dev.cmd_update_buffer(cb, dst_buf, dst_offset, slice) };
         } else if let Some(src) = src {
             let copy = vk::BufferCopy {
-                src_offset: u64::from(slot)
+                src_offset: u64::from(self.list_slots.phys_slot(slot))
                     .saturating_mul(SLOT_BYTES)
                     .saturating_add(u64::from(first_word).saturating_mul(4)),
                 dst_offset,
@@ -987,8 +1217,11 @@ impl Maxwell3dVkSession {
             self.end_active_render_pass(&dev, cb);
             let copies: Vec<vk::BufferCopy> = (chunk.iter().zip(0_u64..))
                 .map(|(&s, i)| vk::BufferCopy {
-                    src_offset: u64::from(s.min(SLOT_COUNT.saturating_sub(1)))
-                        .saturating_mul(SLOT_BYTES),
+                    src_offset: u64::from(
+                        self.list_slots
+                            .phys_slot(s.min(SLOT_COUNT.saturating_sub(1))),
+                    )
+                    .saturating_mul(SLOT_BYTES),
                     dst_offset: i.saturating_mul(RAW_WORD_BYTES),
                     size: RAW_WORD_BYTES,
                 })

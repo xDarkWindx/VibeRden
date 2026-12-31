@@ -46,7 +46,7 @@ use crate::themed_view::{
     ThemedCommand, ThemedInput, ThemedState, drag_window, draws_close_button, resize_by_edges,
     show_running_bar, show_themed_view, themed_layout, toggle_maximized, window_buttons,
 };
-use crate::win32_viewport::{Win32ChildViewport, egui_rect_to_physical};
+use crate::win32_viewport::{ViewportPhysicalRect, Win32ChildViewport, egui_rect_to_physical};
 
 /// How long the way out of full screen stays on the picture.
 const FULLSCREEN_HINT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -284,6 +284,8 @@ pub(crate) struct VibeRdenApp {
     active_runtime: Option<RuntimeSettings>,
     /// Focusless Win32 child `HWND` hosting `viberden-cli`'s direct Vulkan swapchain surface.
     native_viewport: Option<Win32ChildViewport>,
+    /// Those of games that are ending, which still draw into them.
+    earlier_viewports: Vec<Win32ChildViewport>,
     packages: PackageCache,
     package_scan: PackageScan,
     play_times: PlayTimes,
@@ -419,6 +421,7 @@ impl VibeRdenApp {
             game_props: GamePropsWindow::default(),
             active_runtime: None,
             native_viewport: Win32ChildViewport::try_create(cc),
+            earlier_viewports: Vec::new(),
             packages,
             package_scan: PackageScan::default(),
             play_times,
@@ -488,11 +491,18 @@ impl VibeRdenApp {
         }
     }
 
-    fn present_hwnd(&self) -> Option<u64> {
-        self.native_viewport
-            .as_ref()
-            .map(Win32ChildViewport::hwnd_u64)
-            .filter(|&h| h != 0)
+    /// A window for the game that starts now, which no emulator has drawn into. An emulator that was
+    /// killed while the driver compiled for it keeps its window taken, and the next one would get no
+    /// picture there.
+    fn window_for_next_game(&mut self) -> Option<u64> {
+        let window = self.native_viewport.as_mut()?;
+        if let Some(fresh) = window.fresh() {
+            window.sync(ViewportPhysicalRect::default(), false, &[]);
+            (self.earlier_viewports).push(std::mem::replace(window, fresh));
+        } else {
+            (self.diagnostics).push(String::from("O jogo usa a janela do anterior"));
+        }
+        Some(window.hwnd_u64()).filter(|&h| h != 0)
     }
 
     /// Places the game's window, leaving out everything that floats over the picture.
@@ -504,6 +514,9 @@ impl VibeRdenApp {
         video_rect: Option<egui::Rect>,
         has_picture: bool,
     ) {
+        if !self.runner.is_stopping() {
+            self.earlier_viewports.clear();
+        }
         let Some(viewport) = &mut self.native_viewport else {
             return;
         };
@@ -682,7 +695,7 @@ impl VibeRdenApp {
             .active_runtime
             .clone()
             .unwrap_or_else(|| self.runtime_settings.clone());
-        let present_hwnd = self.present_hwnd();
+        let present_hwnd = self.window_for_next_game();
         self.runner
             .restart(&self.settings, &runtime, present_hwnd, ctx);
     }
@@ -818,7 +831,7 @@ impl VibeRdenApp {
             };
             self.runner.set_next_state(state);
         }
-        let present_hwnd = self.present_hwnd();
+        let present_hwnd = self.window_for_next_game();
         self.runner.launch(
             &game.title,
             &game.path,
@@ -936,7 +949,7 @@ impl VibeRdenApp {
             let known = self.games.iter().find(|g| g.path == path);
             let key = known.map_or_else(|| path.to_string_lossy().into_owned(), play_key);
             self.play(key);
-            let present_hwnd = self.present_hwnd();
+            let present_hwnd = self.window_for_next_game();
             self.runner.launch(
                 &title,
                 &path,

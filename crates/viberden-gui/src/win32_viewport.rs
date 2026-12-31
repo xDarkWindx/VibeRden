@@ -253,7 +253,6 @@ mod imp {
     )]
     #[link(name = "user32")]
     unsafe extern "system" {
-        #[cfg(test)]
         fn GetParent(h_wnd: isize) -> isize;
         fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
         fn CreateWindowExW(
@@ -383,15 +382,29 @@ mod imp {
             Self::attach(cc.window_handle().ok()?)
         }
 
-        #[expect(
-            unsafe_code,
-            reason = "creates a child of the borrowed eframe root on its UI thread"
-        )]
         fn attach(parent: raw_window_handle::WindowHandle<'_>) -> Option<Self> {
             let raw_window_handle::RawWindowHandle::Win32(handle) = parent.as_raw() else {
                 return None;
             };
-            let parent_hwnd = handle.hwnd.get();
+            Self::below(handle.hwnd.get())
+        }
+
+        /// Another window in the same place, hidden, that no emulator has drawn into.
+        #[expect(unsafe_code, reason = "asks for the parent of the owned child HWND")]
+        #[must_use]
+        pub(crate) fn fresh(&self) -> Option<Self> {
+            // SAFETY: `self.hwnd` is a live child HWND owned by `self` on this UI thread.
+            let parent_hwnd = unsafe { GetParent(self.hwnd) };
+            (parent_hwnd != 0)
+                .then(|| Self::below(parent_hwnd))
+                .flatten()
+        }
+
+        #[expect(
+            unsafe_code,
+            reason = "creates a child of the eframe root on its UI thread"
+        )]
+        fn below(parent_hwnd: isize) -> Option<Self> {
             // SAFETY: Passing NULL retrieves the HMODULE of the current executable image.
             let h_instance = unsafe { GetModuleHandleW(ptr::null()) };
             if h_instance == 0 {
@@ -406,8 +419,8 @@ mod imp {
             }
             let empty_title: [u16; 1] = [0];
             // SAFETY: `class_wide` and `empty_title` are valid NUL-terminated UTF-16 buffers,
-            // `parent_hwnd` is borrowed from eframe on the current UI thread, and the
-            // child starts hidden (`WS_CHILD | WS_CLIPSIBLINGS` without `WS_VISIBLE`).
+            // `parent_hwnd` is the eframe root of the current UI thread, which outlives its
+            // children, and the child starts hidden (`WS_CHILD | WS_CLIPSIBLINGS` without `WS_VISIBLE`).
             let hwnd = unsafe {
                 CreateWindowExW(
                     WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
@@ -546,11 +559,16 @@ mod imp {
         let child = Win32ChildViewport::attach(parent).expect("create native viewport");
         // SAFETY: The child belongs to this thread and is still live.
         let actual = unsafe { GetParent(child.hwnd) };
+        let next = child.fresh().expect("a window for the next game");
+        assert_ne!(next.hwnd_u64(), child.hwnd_u64());
         drop(child);
+        // SAFETY: The second child belongs to this thread and outlives the first.
+        let actual_of_next = unsafe { GetParent(next.hwnd) };
+        drop(next);
         // SAFETY: The root was created by the current thread and is no longer borrowed.
         let destroyed = unsafe { DestroyWindow(root) };
         assert_ne!(destroyed, 0);
-        assert_eq!(actual, root);
+        assert_eq!((actual, actual_of_next), (root, root));
     }
 
     impl Drop for Win32ChildViewport {
@@ -591,6 +609,13 @@ mod imp {
         #[expect(clippy::unused_self, reason = "same signature as the Windows viewport")]
         pub(crate) const fn hwnd_u64(&self) -> u64 {
             0
+        }
+
+        /// Always `None`, as for the first one.
+        #[must_use]
+        #[expect(clippy::unused_self, reason = "same signature as the Windows viewport")]
+        pub(crate) const fn fresh(&self) -> Option<Self> {
+            None
         }
 
         /// Updates local dedup state without issuing OS calls.

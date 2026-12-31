@@ -228,18 +228,25 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 .ok_or(SIZE_OVERFLOW)?
                 .max(4);
             let min_aligned = (min_bytes.saturating_add(3)) & !3;
+            let is_sparse_table = matches!(
+                viberden_shader::PointerTable::unpack(ssbo.cbuf_byte_offset),
+                Some((_, viberden_shader::TablePart::Memory))
+            );
             let misses_before = lookup.cache.misses;
             let t_prb = timing_on.then(Instant::now);
-            let probed = lookup.cache.get_or_probe_for_access_with_epochs(
-                aligned_base,
-                buffer.reach(sub_offset, min_bytes),
-                u64::from(self.align),
-                ssbo.writable,
-                ssbo_epochs,
-                Some(lookup.dirty_surfaces),
-                Some(lookup.perf),
-                bus,
-            );
+            let probed = lookup
+                .cache
+                .get_or_probe_for_access_with_epochs_maybe_sparse(
+                    aligned_base,
+                    buffer.reach(sub_offset, min_bytes),
+                    u64::from(self.align),
+                    ssbo.writable,
+                    ssbo_epochs,
+                    Some(lookup.dirty_surfaces),
+                    Some(lookup.perf),
+                    is_sparse_table,
+                    bus,
+                );
             if let Some(t) = t_prb {
                 CP_SSBO_DIAG_PROBE_NS.fetch_add(
                     u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -251,12 +258,7 @@ impl<C: AsRef<[u8]>> DispatchSsbos<'_, C> {
                 ssbo_epochs = Some(SsboEpochSnapshot::capture(bus, &lookup.cache.dirty_ssbos));
             }
             let probed = match probed {
-                Err(GpuExecError::UnmappedGpuVa { .. })
-                    if matches!(
-                        viberden_shader::PointerTable::unpack(ssbo.cbuf_byte_offset),
-                        Some((_, viberden_shader::TablePart::Memory))
-                    ) =>
-                {
+                Err(GpuExecError::UnmappedGpuVa { .. }) if is_sparse_table => {
                     probe_sparse_pointer_table_ssbo(aligned_base, min_aligned, bus)
                         .map(|bytes| (bytes, false))
                 }

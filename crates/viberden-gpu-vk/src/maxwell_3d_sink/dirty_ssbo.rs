@@ -212,6 +212,7 @@ fn filter_owned_spans(
 }
 
 /// Translates `(entry_off, slice)` through `segments` and invokes `f(paddr, sub_slice)`.
+/// Handles both contiguous segments and sparse segments separated by unmapped VA gaps.
 pub(super) fn for_each_segment_slice(
     segments: &[Segment],
     entry_off: u64,
@@ -221,28 +222,25 @@ pub(super) fn for_each_segment_slice(
     if data.is_empty() || segments.is_empty() {
         return;
     }
-    let mut cur_off = entry_off;
-    let mut rem = data;
-    let start_idx = if segments.len() > 8 && segments.windows(2).all(|w| w[0].0 <= w[1].0) {
-        segments.partition_point(|&(s, _, l)| s.saturating_add(l) <= cur_off)
+    let data_end = entry_off.saturating_add(data.len() as u64);
+    let is_sorted = segments.windows(2).all(|w| w[0].0 <= w[1].0);
+    let start_idx = if is_sorted && segments.len() > 8 {
+        segments.partition_point(|&(s, _, l)| s.saturating_add(l) <= entry_off)
     } else {
         0
     };
     for &(seg_start, seg_pa, seg_len) in segments.get(start_idx..).unwrap_or(segments) {
-        if rem.is_empty() {
+        if is_sorted && seg_start >= data_end {
             break;
         }
         let seg_end = seg_start.saturating_add(seg_len);
-        if cur_off >= seg_start && cur_off < seg_end {
-            let in_seg = cur_off.saturating_sub(seg_start);
-            let avail = usize::try_from(seg_len.saturating_sub(in_seg)).unwrap_or(usize::MAX);
-            let take = avail.min(rem.len());
-            if let (Some(head), Some(tail)) = (rem.get(..take), rem.get(take..)) {
-                f(seg_pa.saturating_add(in_seg), head);
-                cur_off = cur_off.saturating_add(take as u64);
-                rem = tail;
-            } else {
-                break;
+        let lo = entry_off.max(seg_start);
+        let hi = data_end.min(seg_end);
+        if lo < hi {
+            let rel_start = usize::try_from(lo.saturating_sub(entry_off)).unwrap_or(usize::MAX);
+            let rel_end = usize::try_from(hi.saturating_sub(entry_off)).unwrap_or(usize::MAX);
+            if let Some(sub) = data.get(rel_start..rel_end) {
+                f(seg_pa.saturating_add(lo.saturating_sub(seg_start)), sub);
             }
         }
     }

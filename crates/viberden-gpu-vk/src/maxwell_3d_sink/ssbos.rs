@@ -39,6 +39,8 @@ pub(super) enum WindowEnd {
     DrawnSurface,
     /// It is as long as a window can be, and more memory follows.
     Cap,
+    /// Sparse [`PointerTable`] window spanning multiple non-contiguous mapped VA allocations.
+    Sparse,
 }
 
 impl WindowEnd {
@@ -50,6 +52,10 @@ impl WindowEnd {
         matches!(self, Self::Cap)
     }
 
+    pub(super) const fn is_sparse(self) -> bool {
+        matches!(self, Self::Sparse)
+    }
+
     /// Whether a window that ended at `end` for this reason would do so if it were made now.
     pub(super) fn still_ends(
         self,
@@ -58,7 +64,7 @@ impl WindowEnd {
         bus: &dyn GpuMemoryBus,
     ) -> bool {
         match self {
-            Self::Cap => true,
+            Self::Cap | Self::Sparse => true,
             Self::DrawnSurface => !ssbo_tail_extended(end, dirty_surfaces, bus),
             // Also memory under a drawn surface makes it another end: a buffer may need it.
             Self::Unmapped => !ssbo_tail_extended(end, None, bus),
@@ -1070,10 +1076,14 @@ fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
             .max(4);
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
+        let is_sparse_table = matches!(
+            PointerTable::unpack(ssbo.cbuf_byte_offset),
+            Some((_, TablePart::Memory))
+        );
         let probed = match content_cache.as_deref_mut() {
             Some(cache) if !ssbo.writable || acc.keep_writes_on_gpu => {
                 let misses_before = cache.misses;
-                let res = cache.get_or_probe_for_access_with_epochs(
+                let res = cache.get_or_probe_for_access_with_epochs_maybe_sparse(
                     aligned_base,
                     buffer.reach(sub_offset, min_bytes),
                     align_u64,
@@ -1081,6 +1091,7 @@ fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
                     *ssbo_epochs,
                     dirty_surfaces,
                     perf,
+                    is_sparse_table,
                     bus,
                 );
                 if cache.misses != misses_before {
@@ -1105,12 +1116,7 @@ fn fetch_stage_ssbos_with_epochs<C: AsRef<[u8]>>(
             }
         };
         let probed = match probed {
-            Err(GpuExecError::UnmappedGpuVa { .. })
-                if matches!(
-                    PointerTable::unpack(ssbo.cbuf_byte_offset),
-                    Some((_, TablePart::Memory))
-                ) =>
-            {
+            Err(GpuExecError::UnmappedGpuVa { .. }) if is_sparse_table => {
                 probe_sparse_pointer_table_ssbo(aligned_base, min_aligned, bus)
                     .map(|bytes| (bytes, false))
             }

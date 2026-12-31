@@ -862,7 +862,11 @@ impl SplitDataStage {
             meta,
             bus,
         );
-        let _ = (self.data.geom_buffer_cache).invalidate_phys_ranges(phys_ranges, meta);
+        let _ = (self.data.geom_buffer_cache).invalidate_phys_ranges_with_sig(
+            sig,
+            phys_ranges,
+            meta,
+        );
         if (self.data.shader_bytecode_cache).invalidate_phys_ranges(phys_ranges, meta) {
             self.data.draw_shaders_cache.clear();
             self.data.draw_preambles = ByDrawState::default();
@@ -2206,12 +2210,12 @@ impl SplitDataStage {
 }
 
 impl SplitImageStage {
-    /// Advances `images_op_progress` and prunes `undo_journal` up to `op_seq` when non-zero.
+    /// Advances `images_op_progress` and lazily prunes `undo_journal` up to `op_seq` when non-zero.
     #[inline]
     pub fn commit_progress(&self, op_seq: u64) {
         if op_seq != 0 {
             self.images_op_progress.advance_to(op_seq);
-            self.undo_journal.prune_up_to(op_seq);
+            self.undo_journal.prune_up_to_lazy(op_seq);
         }
     }
 
@@ -2351,9 +2355,11 @@ impl SplitImageStage {
                 Ok(())
             }
             ImageOpInner::EndSubmit {
-                eager_ssbo_written, ..
+                op_seq,
+                eager_ssbo_written,
             } => {
                 self.flush_return_batch();
+                self.undo_journal.prune_up_to(op_seq);
                 let next_seq = self.image.submit_seq.wrapping_add(1).max(1);
                 self.image.submit_seq = next_seq;
                 self.image.descriptor_pool_cache.on_submit_boundary();
@@ -2683,9 +2689,11 @@ impl SplitImageStage {
                 Ok(())
             }
             ImageOpInner::EndSubmit {
-                eager_ssbo_written, ..
+                op_seq,
+                eager_ssbo_written,
             } => {
                 self.flush_return_batch();
+                self.undo_journal.prune_up_to(op_seq);
                 let next_seq = self.image.submit_seq.wrapping_add(1).max(1);
                 self.image.submit_seq = next_seq;
                 self.image.descriptor_pool_cache.on_submit_boundary();

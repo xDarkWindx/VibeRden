@@ -442,9 +442,17 @@ fn render_mods_tab(ui: &mut egui::Ui, target: &mut GamePropsTarget, user_dirs: &
     if target.mods.is_empty() {
         ui.label("Nenhum mod encontrado. Cada mod é uma subpasta com exefs/ e/ou romfs/.");
     }
+    let mut switched = false;
     for (name, enabled) in &mut target.mods {
-        ui.checkbox(enabled, name.as_str());
+        switched |= ui.checkbox(enabled, name.as_str()).changed();
     }
+    if switched {
+        target.status = Some(save_mod_switches(target, user_dirs));
+    }
+    ui.label(
+        RichText::new("A escolha vale só para este jogo, a partir da próxima vez que ele abrir.")
+            .small(),
+    );
     ui.horizontal(|ui| {
         if ui.button("Abrir pasta").clicked()
             && let Err(err) = open_in_file_manager(&target.mod_dir)
@@ -466,13 +474,50 @@ fn render_mods_tab(ui: &mut egui::Ui, target: &mut GamePropsTarget, user_dirs: &
                 })
                 .collect();
         }
-        if ui.button("Salvar").clicked() {
-            target.status = Some(save_game_config(target, user_dirs));
-        }
     });
 }
 
+/// The lines that switch mods off: those of `mods`, and those in `raw` of mods whose folder is gone
+/// for now.
+fn mod_toggle_lines(raw: &str, mods: &[(String, bool)]) -> String {
+    let is_gone = |line: &&str| {
+        (line.trim().strip_prefix("disabled_mod="))
+            .is_some_and(|off| mods.iter().all(|(name, _)| name != off.trim()))
+    };
+    let mut out = String::new();
+    for line in raw.lines().filter(is_gone) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    for (name, _) in mods.iter().filter(|(_, enabled)| !enabled) {
+        out.push_str("disabled_mod=");
+        out.push_str(name);
+        out.push('\n');
+    }
+    out
+}
+
+/// Records which mods of the game are on. Its other settings stay as they were saved, whatever is
+/// being edited in the window.
+fn save_mod_switches(target: &GamePropsTarget, user_dirs: &UserDataDirs) -> (bool, String) {
+    let raw = match read_game_config(user_dirs, &target.title_id) {
+        Ok(raw) => raw.unwrap_or_default(),
+        Err(err) => return (false, err),
+    };
+    let mut out = String::new();
+    for line in raw.lines().filter(|line| !is_mod_toggle_line(line)) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&mod_toggle_lines(&raw, &target.mods));
+    write_game_config(user_dirs, &target.title_id, &out)
+}
+
 fn save_game_config(target: &GamePropsTarget, user_dirs: &UserDataDirs) -> (bool, String) {
+    let raw = match read_game_config(user_dirs, &target.title_id) {
+        Ok(raw) => raw.unwrap_or_default(),
+        Err(err) => return (false, err),
+    };
     let mut out = String::new();
     if target.custom_enabled {
         if let Err(err) = target.custom.validate() {
@@ -480,14 +525,13 @@ fn save_game_config(target: &GamePropsTarget, user_dirs: &UserDataDirs) -> (bool
         }
         out.push_str(&target.custom.to_game_override_kv());
     }
-    for (name, enabled) in &target.mods {
-        if !enabled {
-            out.push_str("disabled_mod=");
-            out.push_str(name);
-            out.push('\n');
-        }
-    }
-    let path = game_config_path(user_dirs, &target.title_id);
+    out.push_str(&mod_toggle_lines(&raw, &target.mods));
+    write_game_config(user_dirs, &target.title_id, &out)
+}
+
+/// Writes the overlay of a game, or removes it when nothing is left in it.
+fn write_game_config(user_dirs: &UserDataDirs, title_id: &str, out: &str) -> (bool, String) {
+    let path = game_config_path(user_dirs, title_id);
     let result = if out.is_empty() {
         match fs::remove_file(&path) {
             Err(err) if err.kind() != ErrorKind::NotFound => Err(err),
@@ -582,5 +626,56 @@ fn save_metadata(
             false,
             format!("falha ao salvar `{}`: {err}", path.display()),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_session::{UserDataDirs, UserDataEnv};
+
+    use super::*;
+
+    #[test]
+    fn a_mod_switch_is_kept_for_its_game_and_leaves_the_rest_alone() {
+        let root = std::env::temp_dir().join(format!("viberden-gui-mods-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dirs = UserDataDirs::resolve(&UserDataEnv {
+            viberden_user_dir: Some(root.as_os_str()),
+            is_windows: cfg!(windows),
+            ..UserDataEnv::default()
+        });
+        let saved = "vsync=immediate\ndisabled_mod=Gone for now\ndisabled_mod=60 FPS\n";
+        let (ok, _) = write_game_config(&dirs, "04007EF01F8AE000", saved);
+        assert!(ok);
+        let mut target = GamePropsTarget {
+            title_id: String::from("04007ef01f8ae000"),
+            title: String::new(),
+            tab: GamePropsTab::Mods,
+            // Being edited, and not saved.
+            custom_enabled: false,
+            custom: RuntimeSettings::default(),
+            mod_dir: PathBuf::new(),
+            mods: vec![
+                (String::from("120 FPS"), false),
+                (String::from("60 FPS"), true),
+            ],
+            meta: MetaDraft::default(),
+            rating: None,
+            status: None,
+        };
+        let stored = |tid: &str| read_game_config(&dirs, tid).unwrap();
+        assert!(save_mod_switches(&target, &dirs).0);
+        assert_eq!(
+            stored(&target.title_id).as_deref(),
+            Some("vsync=immediate\ndisabled_mod=Gone for now\ndisabled_mod=120 FPS\n")
+        );
+        assert_eq!(stored("0400486024DEC000"), None);
+
+        // With every mod on and no other setting there is nothing to keep.
+        write_game_config(&dirs, &target.title_id, "disabled_mod=120 FPS\n");
+        target.mods = vec![(String::from("120 FPS"), true)];
+        assert!(save_mod_switches(&target, &dirs).0);
+        assert_eq!(stored(&target.title_id), None);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

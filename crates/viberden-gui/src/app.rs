@@ -752,17 +752,6 @@ impl VibeRdenApp {
                 &tid,
             )),
             GameMenuAction::OpenModDir => {
-                // Pin the default mod root so the folder opened is the one launches load.
-                if self
-                    .runtime_settings
-                    .mod_dir
-                    .as_deref()
-                    .is_none_or(|d| d.trim().is_empty())
-                {
-                    self.runtime_settings.mod_dir =
-                        Some(self.user_dirs.mod_dir().to_string_lossy().into_owned());
-                    self.persist_settings();
-                }
                 open_in_file_manager(&game_mod_dir(&self.runtime_settings, &self.user_dirs, &tid))
             }
             GameMenuAction::CopyTitleId => {

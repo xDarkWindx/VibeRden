@@ -234,6 +234,13 @@ impl ListSlotBuffer {
     }
 
     #[inline]
+    pub(super) fn direct_indexed_buf_range(&self, slot: u32) -> Option<(u64, vk::Buffer, u64)> {
+        self.direct_indexed
+            .get(slot as usize)
+            .and_then(|entry| *entry)
+    }
+
+    #[inline]
     pub(super) fn set_direct_indexed(
         &mut self,
         slot: u32,
@@ -388,6 +395,59 @@ impl ListSlotBuffer {
 }
 
 impl Maxwell3dVkSession {
+    /// Materializes only those direct resident-SSBO indirect slots whose exact 20-byte range
+    /// `[slot_off, slot_off + 20)` is actually evicted, replaced, or overwritten by `updates`.
+    /// Avoids breaking the active render pass when an unrelated slice of a shared 16 MiB buffer
+    /// is patched.
+    pub(super) fn materialize_direct_list_slots_overlapping_updates(
+        &mut self,
+        updates: &[ResidentSsboUpdate],
+    ) -> Res<()> {
+        if self.list_slots.direct_indexed_slots.is_empty() || updates.is_empty() {
+            return Ok(());
+        }
+        let word_bytes = u64::from(INDEXED_DRAW_CALL_WORDS).saturating_mul(4);
+        let mut to_copy: Vec<(u32, vk::Buffer, u64)> = Vec::new();
+        for &slot in &self.list_slots.direct_indexed_slots {
+            let Some(&Some((cid, buf, off))) = self.list_slots.direct_indexed.get(slot as usize)
+            else {
+                continue;
+            };
+            let slot_end = off.saturating_add(word_bytes);
+            let overlaps = updates.iter().any(|upd| match upd {
+                ResidentSsboUpdate::Evict { content_id }
+                | ResidentSsboUpdate::Upload { content_id, .. } => *content_id == cid,
+                ResidentSsboUpdate::Patch {
+                    content_id,
+                    patches,
+                    ..
+                } => {
+                    *content_id == cid
+                        && patches.iter().any(|(poff, bytes)| {
+                            let pend = poff.saturating_add(bytes.len() as u64);
+                            *poff < slot_end && off < pend
+                        })
+                }
+                ResidentSsboUpdate::PatchPacked {
+                    content_id, spans, ..
+                } => {
+                    *content_id == cid
+                        && spans.iter().any(|&(poff, _, plen)| {
+                            let pend = poff.saturating_add(u64::from(plen));
+                            poff < slot_end && off < pend
+                        })
+                }
+            });
+            if overlaps {
+                to_copy.push((slot, buf, off));
+            }
+        }
+        if to_copy.is_empty() {
+            return Ok(());
+        }
+        self.materialize_direct_list_slots_copy(&to_copy)
+    }
+
     /// Materializes any live direct resident-SSBO indirect slots matching `filter_content_id`
     /// (or all live direct slots when `None`), skipping `except_slot`, by copying their 20-byte
     /// payload into `list_slots.buffer` before the backing SSBO is mutated, evicted, or read back.
@@ -413,6 +473,10 @@ impl Maxwell3dVkSession {
         if to_copy.is_empty() {
             return Ok(());
         }
+        self.materialize_direct_list_slots_copy(&to_copy)
+    }
+
+    fn materialize_direct_list_slots_copy(&mut self, to_copy: &[(u32, vk::Buffer, u64)]) -> Res<()> {
         let cb = self.acquire_batched_command_buffer()?;
         let dev = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -429,7 +493,9 @@ impl Maxwell3dVkSession {
             self.list_slots.ensure_buffer(ctx, &dev, cb)?
         };
         let word_bytes = u64::from(INDEXED_DRAW_CALL_WORDS).saturating_mul(4);
-        for (slot, src_buf, src_off) in to_copy {
+        for &(slot, src_buf, src_off) in to_copy {
+            self.resident_ssbos
+                .note_main_buf_range(src_buf, src_off, src_off.saturating_add(word_bytes));
             let base = u64::from(slot).saturating_mul(SLOT_BYTES);
             barrier_before_write(
                 &dev,
@@ -554,6 +620,8 @@ impl Maxwell3dVkSession {
             if offset.saturating_add(word_bytes) > src_size {
                 return Err(E::RecorderStateViolation("list_snapshot_ssbo_oob"));
             }
+            self.resident_ssbos
+                .note_main_buf_range(src_buf, offset, offset.saturating_add(word_bytes));
             self.list_slots
                 .set_direct_indexed(slot, content_id, src_buf, offset);
             return Ok(());
@@ -587,6 +655,8 @@ impl Maxwell3dVkSession {
                 if offset.saturating_add(word_bytes) > src_size {
                     return Err(E::RecorderStateViolation("list_snapshot_ssbo_oob"));
                 }
+                self.resident_ssbos
+                    .note_main_buf_range(src_buf, offset, offset.saturating_add(word_bytes));
                 barrier_before_write(
                     &dev,
                     cb,
@@ -775,6 +845,8 @@ impl Maxwell3dVkSession {
         if dst_offset.saturating_add(byte_len) > dst_size {
             return Err(E::RecorderStateViolation("list_land_words_ssbo_oob"));
         }
+        self.resident_ssbos
+            .note_main_buf_range(dst_buf, dst_offset, dst_offset.saturating_add(byte_len));
         let before = vk::BufferMemoryBarrier::default()
             .src_access_mask(Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE))
             .dst_access_mask(Acc::TRANSFER_WRITE)

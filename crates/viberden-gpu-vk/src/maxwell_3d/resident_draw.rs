@@ -1206,39 +1206,71 @@ impl Maxwell3dVkSession {
         let t_desc = self.perf.start_timer();
         scratch.ubo_gpu_copies.clear();
         scratch.read_buffers.clear();
-        scratch.non_rw_read_buffers.clear();
-        for cid in self.resident_ssbos.bound_ssbo_contents() {
-            scratch.read_buffers.push(cid);
-            if req.written_ssbos.is_empty()
-                || !req.written_ssbos.iter().any(|&(wcid, ..)| wcid == cid)
-            {
+        let has_written_ssbos = !req.written_ssbos.is_empty();
+        if has_written_ssbos {
+            scratch.non_rw_read_buffers.clear();
+            for cid in self.resident_ssbos.bound_ssbo_contents() {
+                scratch.read_buffers.push(cid);
+                if !req.written_ssbos.iter().any(|&(wcid, ..)| wcid == cid) {
+                    scratch.non_rw_read_buffers.push(cid);
+                }
+            }
+            for cid in self.resident_ssbos.bound_ubo_contents() {
+                scratch.read_buffers.push(cid);
                 scratch.non_rw_read_buffers.push(cid);
             }
-        }
-        for cid in self.resident_ssbos.bound_ubo_contents() {
-            scratch.read_buffers.push(cid);
-            scratch.non_rw_read_buffers.push(cid);
-        }
-        if let DrawKind::Indexed {
-            indirect_slot: Some(slot),
-            ..
-        } = req.kind
-            && let Some(cid) = self.list_slots.direct_indexed_content_id(slot)
-        {
-            scratch.read_buffers.push(cid);
-            scratch.non_rw_read_buffers.push(cid);
-        }
-        if has_texel_window {
-            let texels = req
-                .decoded_tex_banks
-                .iter()
-                .flatten()
-                .flat_map(|b| b.iter())
-                .chain(req.decoded_textures.iter())
-                .filter_map(|tex| tex.texel_window);
-            for window in texels {
-                scratch.read_buffers.push(window.content_id);
-                scratch.non_rw_read_buffers.push(window.content_id);
+            if let DrawKind::Indexed {
+                indirect_slot: Some(slot),
+                ..
+            } = req.kind
+                && let Some((cid, buf, off)) = self.list_slots.direct_indexed_buf_range(slot)
+            {
+                self.resident_ssbos
+                    .note_main_buf_range(buf, off, off.saturating_add(20));
+                scratch.read_buffers.push(cid);
+                scratch.non_rw_read_buffers.push(cid);
+            }
+            if has_texel_window {
+                let texels = req
+                    .decoded_tex_banks
+                    .iter()
+                    .flatten()
+                    .flat_map(|b| b.iter())
+                    .chain(req.decoded_textures.iter())
+                    .filter_map(|tex| tex.texel_window);
+                for window in texels {
+                    scratch.read_buffers.push(window.content_id);
+                    scratch.non_rw_read_buffers.push(window.content_id);
+                }
+            }
+        } else {
+            scratch
+                .read_buffers
+                .extend(self.resident_ssbos.bound_ssbo_contents());
+            scratch
+                .read_buffers
+                .extend(self.resident_ssbos.bound_ubo_contents());
+            if let DrawKind::Indexed {
+                indirect_slot: Some(slot),
+                ..
+            } = req.kind
+                && let Some((cid, buf, off)) = self.list_slots.direct_indexed_buf_range(slot)
+            {
+                self.resident_ssbos
+                    .note_main_buf_range(buf, off, off.saturating_add(20));
+                scratch.read_buffers.push(cid);
+            }
+            if has_texel_window {
+                let texels = req
+                    .decoded_tex_banks
+                    .iter()
+                    .flatten()
+                    .flat_map(|b| b.iter())
+                    .chain(req.decoded_textures.iter())
+                    .filter_map(|tex| tex.texel_window);
+                for window in texels {
+                    scratch.read_buffers.push(window.content_id);
+                }
             }
         }
         let desc_set = if let Some(ref p) = pipe {
@@ -1285,7 +1317,9 @@ impl Maxwell3dVkSession {
                     {
                         if is_shared_geometry(cid) {
                             scratch.read_buffers.push(cid);
-                            scratch.non_rw_read_buffers.push(cid);
+                            if has_written_ssbos {
+                                scratch.non_rw_read_buffers.push(cid);
+                            }
                         }
                         scratch.vbs.push((stream.binding, buf, b_off, b_sz));
                         continue;
@@ -1315,7 +1349,9 @@ impl Maxwell3dVkSession {
             {
                 if is_shared_geometry(cid) {
                     scratch.read_buffers.push(cid);
-                    scratch.non_rw_read_buffers.push(cid);
+                    if has_written_ssbos {
+                        scratch.non_rw_read_buffers.push(cid);
+                    }
                 }
                 transient.ib = Some((buf, b_off));
             } else if let Some(ib_bytes) = prepared_ib {
@@ -1514,10 +1550,14 @@ impl Maxwell3dVkSession {
                 self.gfx_dirty_ssbos.insert(cid);
             }
         }
-        (self.pending_reads).draw_split(
-            scratch.read_buffers.iter().copied(),
-            scratch.non_rw_read_buffers.iter().copied(),
-        );
+        if !has_written_ssbos {
+            self.pending_reads.draw_all_non_rw(&scratch.read_buffers);
+        } else {
+            (self.pending_reads).draw_split(
+                scratch.read_buffers.iter().copied(),
+                scratch.non_rw_read_buffers.iter().copied(),
+            );
+        }
         {
             let any_direct_tex_barrier = direct_tex_transitions.iter().any(|&(h, _)| {
                 self.resident_surfaces

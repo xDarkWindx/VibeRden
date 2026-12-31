@@ -429,12 +429,25 @@ const SAMPLER_L1_SLOTS: usize = 64;
 const MIP_CHAIN_L1_SLOTS: usize = 16;
 const VALIDATED_PREAMBLE_SLOTS: usize = 64;
 
+pub(super) const RESOLVED_NORM_TEX_BANK_SLOTS: usize = 1024;
+
 /// Cached immutable normal-texture bank (`VS` or `FS`) whose slots are still intact in
 /// `bound_textures` with no resident texture evictions since binding.
 pub(super) struct NormTexBankCacheEntry {
     pub(super) bank: Arc<[crate::maxwell_3d_sink::DecodedTexture2d]>,
     pub(super) slot_mask: u128,
     pub(super) evict_gen: u64,
+}
+
+/// Pre-resolved Vulkan `(stage, slot, image, view, sampler)` tuples for one immutable
+/// `Arc<[DecodedTexture2d]>` bank, avoiding `ResidentTextureKey`, `resident_tex_l1`, and
+/// `get_or_create_sampler` hashing when draws alternate between materials.
+pub(super) struct ResolvedNormTexBankEntry {
+    pub(super) bank: Arc<[crate::maxwell_3d_sink::DecodedTexture2d]>,
+    pub(super) stage: u8,
+    pub(super) slot_mask: u128,
+    pub(super) evict_gen: u64,
+    pub(super) slots: Box<[(u8, u32, vk::Image, vk::ImageView, vk::Sampler)]>,
 }
 
 /// Kind of guest 3D engine synchronization barrier forwarded to the Vulkan session.
@@ -616,6 +629,7 @@ pub struct Maxwell3dVkSession {
     resident_texture_evict_gen: u64,
     resident_tex_l1: Box<[Option<ResidentTexL1Entry>]>,
     last_norm_tex_banks: [Option<NormTexBankCacheEntry>; 2],
+    resolved_norm_tex_banks: Box<[Option<ResolvedNormTexBankEntry>]>,
     texel_buffers: ResidentTexelBuffers,
     resident_surfaces: ResidentSurfaceTable,
     /// Direct lookup table indexed by `(rt_format as u32) - 0xC0`: `0=unknown, 1=false, 2=true`.
@@ -645,6 +659,7 @@ pub struct Maxwell3dVkSession {
     persistent_desc_cache: DescSetCache,
     active_batch_cb: Option<vk::CommandBuffer>,
     pending_cb: Option<vk::CommandBuffer>,
+    pending_upload_cb: Option<vk::CommandBuffer>,
     active_render_pass: Option<ActiveRenderPassKey>,
     active_pass_fast: Option<ActivePassFastKey>,
     bound_graphics_pipeline: vk::Pipeline,
@@ -912,6 +927,10 @@ impl Maxwell3dVkSession {
             resident_texture_evict_gen: 0,
             resident_tex_l1: vec![None; RESIDENT_TEX_L1_SLOTS].into_boxed_slice(),
             last_norm_tex_banks: [None, None],
+            resolved_norm_tex_banks: (0..RESOLVED_NORM_TEX_BANK_SLOTS)
+                .map(|_| None)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             texel_buffers: ResidentTexelBuffers::default(),
             resident_surfaces: ResidentSurfaceTable::from_device_local(device_local_bytes),
             rt_format_blend_support,
@@ -940,6 +959,7 @@ impl Maxwell3dVkSession {
             persistent_desc_cache: DescSetCache::default(),
             active_batch_cb: None,
             pending_cb: None,
+            pending_upload_cb: None,
             active_render_pass: None,
             active_pass_fast: None,
             bound_graphics_pipeline: vk::Pipeline::null(),
@@ -1356,6 +1376,9 @@ impl Maxwell3dVkSession {
         }
         self.bound_textures.clear();
         self.last_norm_tex_banks = [None, None];
+        for slot in self.resolved_norm_tex_banks.iter_mut() {
+            *slot = None;
+        }
         if let Some(mut heap) = self.bindless_heap.take() {
             heap.destroy(ctx);
         }

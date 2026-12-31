@@ -7,14 +7,99 @@ use ash::vk::PipelineStageFlags as Stg;
 
 use crate::resident_surfaces::{FxHashSet, ResidentSurfaceKey};
 
+/// Compact inline `u64` set avoiding `FxHashSet` hashing for the common case of `<= 16` distinct
+/// buffer `content_id`s read between graphics/compute barriers.
+#[derive(Clone, Default)]
+struct SmallU64Set {
+    inline: [u64; 16],
+    inline_len: u8,
+    overflow: Option<FxHashSet<u64>>,
+}
+
+impl SmallU64Set {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.overflow.as_ref().is_none_or(FxHashSet::is_empty)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.inline_len = 0;
+        if let Some(ov) = &mut self.overflow {
+            ov.clear();
+        }
+    }
+
+    #[inline]
+    fn contains(&self, val: u64) -> bool {
+        let len = usize::from(self.inline_len);
+        if let Some(ov) = &self.overflow {
+            if !ov.is_empty() {
+                return ov.contains(&val);
+            }
+        }
+        self.inline[..len].contains(&val)
+    }
+
+    #[inline]
+    fn insert(&mut self, val: u64) {
+        if let Some(ov) = &mut self.overflow
+            && !ov.is_empty()
+        {
+            ov.insert(val);
+            return;
+        }
+        let len = usize::from(self.inline_len);
+        if self.inline[..len].contains(&val) {
+            return;
+        }
+        if len < self.inline.len() {
+            self.inline[len] = val;
+            self.inline_len = self.inline_len.saturating_add(1);
+        } else {
+            let ov = self.overflow.get_or_insert_with(FxHashSet::default);
+            ov.extend(self.inline.iter().copied());
+            ov.insert(val);
+        }
+    }
+
+    #[inline]
+    fn extend_slice(&mut self, vals: &[u64]) {
+        let mut last = u64::MAX;
+        for &v in vals {
+            if v != last {
+                self.insert(v);
+                last = v;
+            }
+        }
+    }
+
+    fn copy_from(&mut self, other: &Self) {
+        self.inline = other.inline;
+        self.inline_len = other.inline_len;
+        if let Some(ov) = &other.overflow
+            && !ov.is_empty()
+        {
+            let dst = self.overflow.get_or_insert_with(FxHashSet::default);
+            dst.clear();
+            dst.extend(ov.iter().copied());
+        } else if let Some(dst) = &mut self.overflow {
+            dst.clear();
+        }
+    }
+}
+
 /// Reads since the last barrier that a compute program waits behind.
-#[derive(Default)]
 pub(super) struct PendingReads {
     /// All buffers that draws read (including RW SSBOs, used for compute WAR hazards).
-    draw_buffers: FxHashSet<u64>,
+    draw_buffers: SmallU64Set,
     /// Buffers that draws read via non-RW paths (VB/IB/UBO/indirect/texel/RO-SSBO, used for
     /// graphics SSBO write WAR hazards without serializing consecutive RW-SSBO draws).
-    draw_non_rw_buffers: FxHashSet<u64>,
+    /// Only populated once `draw_same_as_non_rw == false`.
+    draw_non_rw_buffers: SmallU64Set,
+    /// True while `draw_non_rw_buffers` is identical to `draw_buffers` (common RO-draw streak),
+    /// eliminating duplicate set inserts on 99%+ of draws.
+    draw_same_as_non_rw: bool,
     /// Draws may read any surface through the bindless heap.
     drew: bool,
     dispatch_buffers: FxHashSet<u64>,
@@ -27,13 +112,41 @@ pub(super) struct PendingReads {
     copied_buffers: FxHashSet<u64>,
 }
 
+impl Default for PendingReads {
+    fn default() -> Self {
+        Self {
+            draw_buffers: SmallU64Set::default(),
+            draw_non_rw_buffers: SmallU64Set::default(),
+            draw_same_as_non_rw: true,
+            drew: false,
+            dispatch_buffers: FxHashSet::default(),
+            dispatch_surfaces: FxHashSet::default(),
+            dispatch_reads_heap: false,
+            copied_surface: false,
+            copied_buffers: FxHashSet::default(),
+        }
+    }
+}
+
 impl PendingReads {
     #[cfg(test)]
     pub(super) fn draw(&mut self, buffers: impl IntoIterator<Item = u64>) {
         self.drew = true;
         for buf in buffers {
             self.draw_buffers.insert(buf);
-            self.draw_non_rw_buffers.insert(buf);
+            if !self.draw_same_as_non_rw {
+                self.draw_non_rw_buffers.insert(buf);
+            }
+        }
+    }
+
+    /// Fast single-pass recording when a draw has no writable SSBOs (`all == non_rw`).
+    #[inline]
+    pub(super) fn draw_all_non_rw(&mut self, buffers: &[u64]) {
+        self.drew = true;
+        self.draw_buffers.extend_slice(buffers);
+        if !self.draw_same_as_non_rw {
+            self.draw_non_rw_buffers.extend_slice(buffers);
         }
     }
 
@@ -43,8 +156,16 @@ impl PendingReads {
         non_rw_buffers: impl IntoIterator<Item = u64>,
     ) {
         self.drew = true;
-        self.draw_buffers.extend(all_buffers);
-        self.draw_non_rw_buffers.extend(non_rw_buffers);
+        if self.draw_same_as_non_rw {
+            self.draw_non_rw_buffers.copy_from(&self.draw_buffers);
+            self.draw_same_as_non_rw = false;
+        }
+        for b in all_buffers {
+            self.draw_buffers.insert(b);
+        }
+        for b in non_rw_buffers {
+            self.draw_non_rw_buffers.insert(b);
+        }
     }
 
     /// Whether any prior non-RW draw read, compute dispatch, or CPU copy may still be reading any
@@ -53,14 +174,16 @@ impl PendingReads {
         &self,
         buffers: impl IntoIterator<Item = u64>,
     ) -> bool {
-        if self.draw_non_rw_buffers.is_empty()
-            && self.dispatch_buffers.is_empty()
-            && self.copied_buffers.is_empty()
-        {
+        let non_rw = if self.draw_same_as_non_rw {
+            &self.draw_buffers
+        } else {
+            &self.draw_non_rw_buffers
+        };
+        if non_rw.is_empty() && self.dispatch_buffers.is_empty() && self.copied_buffers.is_empty() {
             return false;
         }
         buffers.into_iter().any(|buf| {
-            self.draw_non_rw_buffers.contains(&buf)
+            non_rw.contains(buf)
                 || self.dispatch_buffers.contains(&buf)
                 || self.copied_buffers.contains(&buf)
         })
@@ -69,6 +192,7 @@ impl PendingReads {
     /// Clears non-RW graphics buffer readers after `wait_for_ssbo_readers` drains them before
     /// graphics shader writes.
     pub(super) fn on_wait_for_ssbo_readers(&mut self) {
+        self.draw_same_as_non_rw = false;
         self.draw_non_rw_buffers.clear();
     }
 
@@ -97,7 +221,7 @@ impl PendingReads {
     ) -> Stg {
         let mut stages = Stg::empty();
         for buffer in buffers {
-            if self.draw_buffers.contains(&buffer) {
+            if self.draw_buffers.contains(buffer) {
                 stages |= graphics;
             }
             if self.dispatch_buffers.contains(&buffer) {
@@ -129,6 +253,7 @@ impl PendingReads {
         if stages.intersects(Stg::ALL_GRAPHICS | Stg::VERTEX_INPUT) {
             self.draw_buffers.clear();
             self.draw_non_rw_buffers.clear();
+            self.draw_same_as_non_rw = true;
             self.drew = false;
         }
         if stages.contains(Stg::COMPUTE_SHADER) {

@@ -1822,6 +1822,8 @@ impl Maxwell3dVkSession {
 
     /// Resets transient pools AND retires cross-frame UBO/descriptor caches after a submission error.
     pub(super) fn reset_all_draw_pools_on_error(&mut self) {
+        self.pending_upload_cb = None;
+        self.resident_ssbos.clear_batch_buf_usage();
         self.reset_transient_draw_pools();
         self.uniform_keep_cache.clear();
         self.retire_persistent_desc_pool();
@@ -2003,6 +2005,28 @@ impl Maxwell3dVkSession {
             {
                 continue;
             }
+            // L2 direct-mapped resolved bank cache: skips ResidentTextureKey, resident_tex_l1,
+            // and 100-byte sampler hashing when draws alternate between materials.
+            let bank_ptr_val = Arc::as_ptr(bank).cast::<()>() as usize;
+            let resolved_idx =
+                (bank_ptr_val.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as usize) >> 54)
+                    & (super::RESOLVED_NORM_TEX_BANK_SLOTS - 1);
+            if let Some(Some(entry)) = self.resolved_norm_tex_banks.get(resolved_idx)
+                && Arc::ptr_eq(&entry.bank, bank)
+                && entry.evict_gen == self.resident_texture_evict_gen
+            {
+                for &(st, sl, image, view, sampler) in entry.slots.iter() {
+                    self.bound_textures
+                        .set_resolved_fast(st, sl, image, view, sampler);
+                }
+                self.bound_textures.arm_bank_watch(bank_idx, entry.stage);
+                self.last_norm_tex_banks[bank_idx] = Some(super::NormTexBankCacheEntry {
+                    bank: Arc::clone(bank),
+                    slot_mask: entry.slot_mask,
+                    evict_gen: entry.evict_gen,
+                });
+                continue;
+            }
             let first_stage = bank[0].stage.as_u8();
             let mut same_stage = usize::from(first_stage) < 5;
             let mut slot_mask = 0u128;
@@ -2031,6 +2055,32 @@ impl Maxwell3dVkSession {
                 bank_cacheable &= cached_ok;
             }
             if bank_cacheable && same_stage && evict_before == self.resident_texture_evict_gen {
+                let mut resolved_slots = Vec::with_capacity(bank.len());
+                let mut all_resolved = true;
+                for tex in bank.iter() {
+                    let st = tex.stage.as_u8();
+                    let sl = tex.slot;
+                    if let Some(bs) = self.bound_textures.get(&(st, sl))
+                        && bs.buffer_view == vk::BufferView::null()
+                        && bs.layout == Lay::SHADER_READ_ONLY_OPTIMAL
+                    {
+                        resolved_slots.push((st, sl, bs.image, bs.view, bs.sampler));
+                    } else {
+                        all_resolved = false;
+                        break;
+                    }
+                }
+                if all_resolved
+                    && let Some(cache_slot) = self.resolved_norm_tex_banks.get_mut(resolved_idx)
+                {
+                    *cache_slot = Some(super::ResolvedNormTexBankEntry {
+                        bank: Arc::clone(bank),
+                        stage: first_stage,
+                        slot_mask,
+                        evict_gen: self.resident_texture_evict_gen,
+                        slots: resolved_slots.into_boxed_slice(),
+                    });
+                }
                 self.bound_textures.arm_bank_watch(bank_idx, first_stage);
                 self.last_norm_tex_banks[bank_idx] = Some(super::NormTexBankCacheEntry {
                     bank: Arc::clone(bank),

@@ -3837,6 +3837,7 @@ impl<T, L> HostMemory<T, L> {
         let mut state = self.lock_gate()?;
         let owner = ProducerOwner::Image(image_handle);
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
+        let stamps_before = state.ledger.armed_invalidation_epoch();
         let (whole_page, batch) = state.ledger.mark_gpu_producer_whole_page_if_unwatched(
             owner,
             page_paddr,
@@ -3845,6 +3846,7 @@ impl<T, L> HostMemory<T, L> {
             work_seq,
             fence_seq,
         )?;
+        sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
         let mut changed_stack = [PageIndex::new(0); 8];
         let mut changed_len = 0usize;
         let mut changed_overflow: Vec<PageIndex> = Vec::new();
@@ -3870,7 +3872,6 @@ impl<T, L> HostMemory<T, L> {
         if (changed_len > 0 || !changed_overflow.is_empty())
             && let Some(binding) = &self.fastmem
         {
-            sync_page_stamp_mirror_slice(&mut state.ledger, &self.page_stamp_mirror);
             let reserved_pages = self.trapped_reservation_pages();
             let changed_slice = if changed_overflow.is_empty() {
                 let s = changed_stack.get_mut(..changed_len).unwrap_or(&mut []);
@@ -3903,17 +3904,24 @@ impl<T, L> HostMemory<T, L> {
                 ProtectSite::MarkRep,
             )?;
         }
-        if whole_page {
-            self.bump_region_write_epochs(
-                &mut state.ledger,
-                page_paddr,
-                ByteLen::new(GUEST_PAGE_SIZE),
-            );
-        } else {
-            self.bump_region_write_epochs(&mut state.ledger, exact_paddr, exact_len);
+        let stamps_ended = state.ledger.armed_invalidation_epoch() != stamps_before;
+        // Unwatched whole-page report registration writes no bytes to guest RAM yet (landing
+        // writes and bumps write epochs) and invalidates zero watches; `dirty_ssbos` +
+        // `PageStampMirror` + fastmem `NoAccess` already guard every reader. Avoiding global
+        // `non_inline_write_epoch` bumps here prevents ~75/frame cross-subsystem cache churn.
+        if !whole_page || stamps_ended {
+            if whole_page {
+                self.bump_region_write_epochs(
+                    &mut state.ledger,
+                    page_paddr,
+                    ByteLen::new(GUEST_PAGE_SIZE),
+                );
+            } else {
+                self.bump_region_write_epochs(&mut state.ledger, exact_paddr, exact_len);
+            }
+            self.sync_armed_invalidation_epoch(&mut state.ledger);
+            self.bump_all_write_epochs();
         }
-        self.sync_armed_invalidation_epoch(&mut state.ledger);
-        self.bump_all_write_epochs();
         Ok(whole_page)
     }
 

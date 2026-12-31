@@ -859,7 +859,7 @@ impl SplitDataStage {
         // in O(1) across `cbuf_read_cache`, `ssbo_content_cache`, and `geom_buffer_cache`.
         let eff_sig = if sig != 0 {
             sig
-        } else if phys_ranges.len() <= 16 {
+        } else if phys_ranges.len() <= 256 {
             let mut h: u64 = 0x517C_C1B7_2722_0A95;
             for &(pa, len) in phys_ranges {
                 h = h

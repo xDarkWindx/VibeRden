@@ -2951,35 +2951,53 @@ impl DirtySsboIndex {
         }
     }
 
-    /// Returns `true` when `content_id` has no active GPU-written spans overlapping any
-    /// `(start, end)` window-relative interval in `intervals`.
+    /// Classifies each window-relative `(start, end)` interval in `intervals` against `content_id`'s
+    /// active GPU-written spans:
+    /// - `0`: disjoint from GPU writes (safe to diff against guest RAM)
+    /// - `1`: 100% covered by GPU writes (`written_covered` — GPU owns the entire interval)
+    ///
+    /// Returns `Some(land_gen)` when every interval is either disjoint (`0`) or 100% covered (`1`),
+    /// or `None` if any interval only partially overlaps active GPU writes (caller must fall back).
     #[inline]
-    pub(super) fn are_spans_written_disjoint(
+    pub(super) fn classify_spans_written(
         &self,
         content_id: u64,
         intervals: &[(u64, u64)],
-    ) -> bool {
+        out_states: &mut [u8],
+    ) -> Option<u64> {
+        let land_gen = self.land_gen();
         if intervals.is_empty() || self.count.load(Ordering::Acquire) == 0 {
-            return true;
+            out_states.fill(0);
+            return Some(land_gen);
         }
         let guard = self.records();
         let Some(record) = guard.get(content_id) else {
-            return true;
+            out_states.fill(0);
+            return Some(land_gen);
         };
         let spans = record.exact_dirty_spans();
         if spans.is_empty() {
-            return true;
+            out_states.fill(0);
+            return Some(land_gen);
         }
-        for &(start, end) in intervals {
+        for (&(start, end), dst) in intervals.iter().zip(out_states.iter_mut()) {
             if start >= end {
+                *dst = 0;
                 continue;
             }
             let idx = spans.partition_point(|&(_, e)| e <= start);
-            if spans.get(idx).is_some_and(|&(s, _)| s < end) {
-                return false;
+            match spans.get(idx) {
+                Some(&(s, e)) if s < end => {
+                    if s <= start && e >= end {
+                        *dst = 1;
+                    } else {
+                        return None;
+                    }
+                }
+                _ => *dst = 0,
             }
         }
-        true
+        Some(self.land_gen())
     }
 
     /// Copies of what [`Self::take_overlapping_phys`] would take, which stays here.

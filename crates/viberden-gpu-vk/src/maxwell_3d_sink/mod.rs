@@ -125,7 +125,8 @@ pub use clear::global_clear_diag;
 pub use compute_ssbos::global_cp_ssbo_diag;
 pub use draw::{global_rt_miss_diag, global_tex_memo_abs_diag};
 pub use ssbo_cache::{
-    current_ssbo_arm_site, global_draw_ssbo_miss_diag, global_ssbo_no_stamps_samples,
+    current_ssbo_arm_site, global_draw_ssbo_hot_diag, global_draw_ssbo_miss_diag,
+    global_ssbo_no_stamps_samples,
     global_ssbo_patch_diag, global_ssbo_probe_diag,
 };
 pub use image_writes::{

@@ -52,6 +52,9 @@ arquivo quando o trabalho fechar.
 - Os testes de `viberden-gpu-vk` não compilam nesta branch (170 erros, assinaturas que mudaram na de desempenho). O teste de
   `spare_buffers.rs` passou compilado à parte e falha com três defeitos plantados. Os de `viberden-gpu-core` também não, só por
   causa do módulo de testes de `constants_ahead.rs` (`bind`, `look_up`): sem ele, os outros compilam e passam.
+- `viberden-host-mem`: 159 passam e 1 falha sempre, `an_inline_write_to_open_pages_does_not_wait_for_the_gate`: espera uma contagem
+  por página (`begun_write_epoch() >= 3`), e desde o `8f50464e` (da outra branch) um lote conta uma vez só. É do `nvidia-sala`.
+- Rodaram depois do progresso: GUI e temas todos (107 + 6 + 15 + 15), `viberden-cli` só `save_state` e `frame_stream` (20).
 - Build do CLI numa worktree falha por caminho com mais de 260 caracteres (CMake): use `--target-dir` curto.
 - `viberden-cli`: 307 passam e 1 falha, `a_landing_in_the_middle_of_a_batch_sends_the_ops_that_it_waits_for`, que perdeu o
   cenário no `f4be1208` (da outra branch). `viberden-hos`, `runner::`: 42 passam. Nenhum rodou depois do `87c44cef`.

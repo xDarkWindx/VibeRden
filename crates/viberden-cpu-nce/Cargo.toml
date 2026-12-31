@@ -1,0 +1,21 @@
+[package]
+name = "viberden-cpu-nce"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))'.dependencies]
+viberden-cpu-interp = { path = "../viberden-cpu-interp" }
+viberden-host-mem = { path = "../viberden-host-mem" }
+viberden-types = { path = "../viberden-types" }
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))'.dev-dependencies]
+viberden-memory-model = { path = "../viberden-memory-model" }
+
+[lints]
+workspace = true
+
+[package.metadata.viberden]
+layer = "unsafe-island"

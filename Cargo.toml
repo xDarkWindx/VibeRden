@@ -9,6 +9,7 @@ members = [
     "crates/viberden-control",
     "crates/viberden-cpu-dynarmic",
     "crates/viberden-cpu-interp",
+    "crates/viberden-cpu-nce",
     "crates/viberden-cpu-oracle",
     "crates/viberden-frame-trace",
     "crates/viberden-gpu-core",

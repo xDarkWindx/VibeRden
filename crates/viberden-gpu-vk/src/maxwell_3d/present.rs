@@ -254,7 +254,6 @@ impl Maxwell3dVkSession {
                 (cxu, cyu, cw, ch)
             }
         };
-        self.flush_pending_batch()?;
         let Some((linear, _)) = self.readback_resident_surface_by_key(&key)? else {
             return Ok(None);
         };

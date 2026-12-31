@@ -2704,10 +2704,11 @@ impl WorkerState {
         &mut self,
         phys_ranges: Option<&[(u64, u64)]>,
     ) -> Result<Vec<DirtySurfaceReadback>, VkBackendError> {
+        // `readback_dirty_resident_surfaces` records any needed GPU readbacks directly into the
+        // open batch (submitting once with `SubmitCause::SurfRb`), so empty matches and
+        // `ready_rest_copies` hits avoid flushing `pending_cb` or waiting on unrelated batches.
         let res = match self.session.as_mut() {
-            Some(s) => s
-                .flush_pending_batch()
-                .and_then(|()| s.readback_dirty_resident_surfaces(phys_ranges)),
+            Some(s) => s.readback_dirty_resident_surfaces(phys_ranges),
             None => Ok(Vec::new()),
         };
         self.sync_resident_batch_flushes();

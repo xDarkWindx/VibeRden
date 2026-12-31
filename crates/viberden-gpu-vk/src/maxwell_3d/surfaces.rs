@@ -1334,119 +1334,122 @@ impl Maxwell3dVkSession {
         } else {
             Lay::TRANSFER_SRC_OPTIMAL
         };
-        let cb = self.begin_command_buffer()?;
-        let copy_res = (|| -> Res<()> {
+        // Record the readback copies directly into the active batched command buffer so pending
+        // draws/clears/unpacks and the surface readback share a single `vkQueueSubmit` and a
+        // single timeline semaphore wait instead of flushing + waiting twice.
+        let cb = self.acquire_batched_command_buffer()?;
+        let dev = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (_, dev) = dev_handles(ctx)?;
-            for job in &jobs {
-                if job.is_depth_stencil {
-                    let aspect = if job.image_has_stencil {
-                        vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
-                    } else {
-                        vk::ImageAspectFlags::DEPTH
-                    };
-                    cmd_resident_surface_barrier(
-                        dev,
+            dev_handles(ctx)?.1.clone()
+        };
+        self.end_active_render_pass(&dev, cb);
+        self.flush_pending_cp_barriers_all(&dev, cb);
+        for job in &jobs {
+            if job.is_depth_stencil {
+                let aspect = if job.image_has_stencil {
+                    vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                } else {
+                    vk::ImageAspectFlags::DEPTH
+                };
+                cmd_resident_surface_barrier(
+                    &dev,
+                    cb,
+                    job.image,
+                    aspect,
+                    job.old_layout,
+                    read_src_layout,
+                );
+                let d_copy = [vk::BufferImageCopy::default()
+                    .buffer_offset(job.primary_offset)
+                    .image_subresource(DEPTH_LAYERS.layer_count(job.layers))
+                    .image_extent(vk::Extent3D {
+                        width: job.width,
+                        height: job.height,
+                        depth: 1,
+                    })];
+                // SAFETY: `job.image` is in `read_src_layout` and `staging_buf` fits
+                // `[job.primary_offset .. job.primary_offset + job.primary_len)`.
+                unsafe {
+                    dev.cmd_copy_image_to_buffer(
                         cb,
                         job.image,
-                        aspect,
-                        job.old_layout,
                         read_src_layout,
+                        staging_buf,
+                        &d_copy,
                     );
-                    let d_copy = [vk::BufferImageCopy::default()
-                        .buffer_offset(job.primary_offset)
-                        .image_subresource(DEPTH_LAYERS.layer_count(job.layers))
+                }
+                if let Some((s_off, _)) = job.stencil_slice {
+                    let s_copy = [vk::BufferImageCopy::default()
+                        .buffer_offset(s_off)
+                        .image_subresource(STENCIL_LAYERS.layer_count(job.layers))
                         .image_extent(vk::Extent3D {
                             width: job.width,
                             height: job.height,
                             depth: 1,
                         })];
-                    // SAFETY: `job.image` is in `read_src_layout` and `staging_buf` fits
-                    // `[job.primary_offset .. job.primary_offset + job.primary_len)`.
+                    // SAFETY: `job.image` is in `read_src_layout` and `staging_buf` fits the
+                    // stencil slice at `s_off`.
                     unsafe {
                         dev.cmd_copy_image_to_buffer(
                             cb,
                             job.image,
                             read_src_layout,
                             staging_buf,
-                            &d_copy,
-                        );
-                    }
-                    if let Some((s_off, _)) = job.stencil_slice {
-                        let s_copy = [vk::BufferImageCopy::default()
-                            .buffer_offset(s_off)
-                            .image_subresource(STENCIL_LAYERS.layer_count(job.layers))
-                            .image_extent(vk::Extent3D {
-                                width: job.width,
-                                height: job.height,
-                                depth: 1,
-                            })];
-                        // SAFETY: `job.image` is in `read_src_layout` and `staging_buf` fits the
-                        // stencil slice at `s_off`.
-                        unsafe {
-                            dev.cmd_copy_image_to_buffer(
-                                cb,
-                                job.image,
-                                read_src_layout,
-                                staging_buf,
-                                &s_copy,
-                            );
-                        }
-                    }
-                } else {
-                    cmd_resident_surface_barrier_layers(
-                        dev,
-                        cb,
-                        job.image,
-                        vk::ImageAspectFlags::COLOR,
-                        job.layers,
-                        job.old_layout,
-                        read_src_layout,
-                    );
-                    let copy = [vk::BufferImageCopy::default()
-                        .buffer_offset(job.primary_offset)
-                        .image_subresource(vk::ImageSubresourceLayers {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            mip_level: 0,
-                            base_array_layer: 0,
-                            layer_count: job.layers,
-                        })
-                        .image_extent(vk::Extent3D {
-                            width: job.width,
-                            height: job.height,
-                            depth: job.depth,
-                        })];
-                    // SAFETY: `job.image` is in `read_src_layout` and `staging_buf` fits
-                    // `[job.primary_offset .. job.primary_offset + job.primary_len)`.
-                    unsafe {
-                        dev.cmd_copy_image_to_buffer(
-                            cb,
-                            job.image,
-                            read_src_layout,
-                            staging_buf,
-                            &copy,
+                            &s_copy,
                         );
                     }
                 }
-            }
-            let post_bar = [make_readback_host_barrier(staging_buf, staging_cursor)];
-            // SAFETY: Makes all batched transfer writes visible to host read.
-            unsafe {
-                dev.cmd_pipeline_barrier(
+            } else {
+                cmd_resident_surface_barrier_layers(
+                    &dev,
                     cb,
-                    Stg::TRANSFER,
-                    Stg::HOST,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &post_bar,
-                    &[],
+                    job.image,
+                    vk::ImageAspectFlags::COLOR,
+                    job.layers,
+                    job.old_layout,
+                    read_src_layout,
                 );
+                let copy = [vk::BufferImageCopy::default()
+                    .buffer_offset(job.primary_offset)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: job.layers,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: job.width,
+                        height: job.height,
+                        depth: job.depth,
+                    })];
+                // SAFETY: `job.image` is in `read_src_layout` and `staging_buf` fits
+                // `[job.primary_offset .. job.primary_offset + job.primary_len)`.
+                unsafe {
+                    dev.cmd_copy_image_to_buffer(cb, job.image, read_src_layout, staging_buf, &copy);
+                }
             }
-            Ok(())
-        })();
-        copy_res.and_then(|()| {
-            self.submit_and_wait_with_cause(cb, super::perf::SubmitCause::SurfRb)
-        })?;
+        }
+        let post_bar = [make_readback_host_barrier(staging_buf, staging_cursor)];
+        // SAFETY: Makes all batched transfer writes visible to host read.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::TRANSFER,
+                Stg::HOST,
+                vk::DependencyFlags::empty(),
+                &[],
+                &post_bar,
+                &[],
+            );
+        }
+        let fence = self.submit_pending_batch_async_inner(
+            super::ssbos::EagerSkip::None,
+            super::perf::SubmitCause::SurfRb,
+        )?;
+        if let Some(fence) = fence {
+            self.wait_for_early_copies(fence.get())?;
+            self.recycle_completed_in_flight_batches(false)?;
+        }
 
         for job in &jobs {
             if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(job.image_id) {

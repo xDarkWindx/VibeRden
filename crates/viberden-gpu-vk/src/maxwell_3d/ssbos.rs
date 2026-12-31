@@ -485,10 +485,11 @@ impl BufRangeEntry {
 /// Per-batch tracker of `(vk::Buffer, start, end)` ranges read or written in a command buffer.
 #[derive(Default)]
 pub(super) struct BatchBufUsage {
-    /// 4-entry direct-mapped L0 cache of recently marked `(buf_raw, start, end)` ranges (with
-    /// `(buf_raw, 0, u64::MAX)` for `whole` buffers) so repeated per-draw VB/IB/SSBO bindings on
-    /// hot buffers skip `FxHashMap` hashing and `BufRangeEntry` span scans.
-    l0: [(u64, u64, u64); 4],
+    /// 8-entry L0 cache of recently marked `(buf_raw, start, end)` ranges (with
+    /// `(buf_raw, 0, u64::MAX)` for `whole` buffers), updated in place per buffer so repeated
+    /// per-draw VB/IB/SSBO bindings on hot buffers skip `FxHashMap` hashing and avoid evicting
+    /// sibling buffers in the same draw.
+    l0: [(u64, u64, u64); 8],
     l0_next: u8,
     by_buf: FxHashMap<u64, BufRangeEntry>,
 }
@@ -496,7 +497,7 @@ pub(super) struct BatchBufUsage {
 impl BatchBufUsage {
     #[inline]
     pub(super) fn clear(&mut self) {
-        self.l0 = [(0, 0, 0); 4];
+        self.l0 = [(0, 0, 0); 8];
         self.l0_next = 0;
         if !self.by_buf.is_empty() {
             self.by_buf.clear();
@@ -509,21 +510,34 @@ impl BatchBufUsage {
             return;
         }
         let raw = vk::Handle::as_raw(buf);
-        for &(r, s, e) in &self.l0 {
-            if r == raw && start >= s && end <= e {
-                return;
+        let mut match_idx: Option<usize> = None;
+        for (i, &(r, s, e)) in self.l0.iter().enumerate() {
+            if r == raw {
+                if start >= s && end <= e {
+                    return;
+                }
+                match_idx = Some(i);
             }
         }
         let entry = self.by_buf.entry(raw).or_default();
         entry.mark_range(start, end);
-        let cached = if entry.whole {
-            (raw, 0, u64::MAX)
+        let slot_idx = match_idx.unwrap_or_else(|| {
+            let idx = usize::from(self.l0_next) & 7;
+            self.l0_next = self.l0_next.wrapping_add(1);
+            idx
+        });
+        if entry.whole {
+            self.l0[slot_idx] = (raw, 0, u64::MAX);
+        } else if let Some((_, cur_s, cur_e)) = self.l0.get_mut(slot_idx)
+            && match_idx.is_some()
+            && start <= *cur_e
+            && end >= *cur_s
+        {
+            *cur_s = (*cur_s).min(start);
+            *cur_e = (*cur_e).max(end);
         } else {
-            (raw, start, end)
-        };
-        let slot = usize::from(self.l0_next) & 3;
-        self.l0[slot] = cached;
-        self.l0_next = self.l0_next.wrapping_add(1);
+            self.l0[slot_idx] = (raw, start, end);
+        }
     }
 
     #[inline]
@@ -541,7 +555,7 @@ impl BatchBufUsage {
                 return;
             }
         }
-        let idx = usize::from(self.l0_next) & 3;
+        let idx = usize::from(self.l0_next) & 7;
         self.l0[idx] = (raw, 0, u64::MAX);
         self.l0_next = self.l0_next.wrapping_add(1);
     }
@@ -2122,57 +2136,69 @@ impl Maxwell3dVkSession {
             .max(self.zpass.ledger.max_report_write_seq)
     }
 
-    /// Non-blocking counterpart of [`Self::finish_early_copies`]: ensures early copies for `parts`
-    /// are submitted and re-armed, returning `Ok(None)` when every required fence has already
-    /// retired on the GPU or `Ok(Some(fence))` so the caller can wait off-worker without stalling
-    /// Vulkan command recording.
-    pub(crate) fn prepare_early_copies_nonblocking(
+    /// Fused non-blocking urgent early-land preparation for `wait_for_dirty_ssbos`:
+    /// submits at most ONE Vulkan batch covering `primary_ssbos` and `primary_report_ids` when a
+    /// submit is actually required, preserves each record's Puller `write_seq`, re-arms refused
+    /// copies, settles completed `ZPass` fences, and returns `Ok(Some(fence))` only when the
+    /// caller still needs to wait on the GPU timeline semaphore.
+    pub(crate) fn prepare_urgent_early_land_nonblocking(
         &mut self,
-        parts: Vec<SsboPart>,
+        primary_ssbos: Vec<EarlyCopy>,
+        primary_report_ids: &[u64],
     ) -> Res<Option<u64>> {
-        let (jobs, _) = self.resident_ssbos.collect_dirty_copy_jobs(Some(&parts));
-        if jobs.is_empty() {
-            return Ok(None);
-        }
-        if self.resident_ssbos.early_copies_of(&jobs).is_none() {
-            let asked: Vec<_> = parts
-                .into_iter()
-                .map(|part| EarlyCopy { part, write_seq: 0 })
-                .collect();
-            self.resident_ssbos.ask_early_copies(&asked);
-            let _ = self.acquire_batched_command_buffer()?;
-            self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::SsboRb)?;
-        }
-        match self.resident_ssbos.early_copies_of(&jobs) {
-            Some(fence) => {
-                for &(cid, ..) in &jobs {
-                    if let Some(early) = self.resident_ssbos.eager_readbacks.get_mut(&cid) {
-                        early.refused = false;
-                    }
-                }
-                let completed = self.query_completed_timeline()?;
-                if completed >= fence {
-                    Ok(None)
-                } else {
-                    Ok(Some(fence))
-                }
+        let primary_parts: Vec<SsboPart> = primary_ssbos.iter().map(|c| c.part.clone()).collect();
+        let (primary_jobs, _) = if primary_parts.is_empty() {
+            (Vec::new(), 0)
+        } else {
+            self.resident_ssbos
+                .collect_dirty_copy_jobs(Some(&primary_parts))
+        };
+        let need_ssbo_submit = !primary_jobs.is_empty()
+            && self.resident_ssbos.early_copies_of(&primary_jobs).is_none();
+        let need_report_submit = self.has_recorded_zpass_reports(primary_report_ids);
+        if need_ssbo_submit || need_report_submit {
+            if !primary_ssbos.is_empty() {
+                self.resident_ssbos.ask_early_copies(&primary_ssbos);
             }
-            None => Ok(None),
+            if need_ssbo_submit
+                || (self.pending_cb.is_none() && self.has_unsubmitted_eager_ssbo_readbacks())
+            {
+                let _ = self.acquire_batched_command_buffer()?;
+            }
+            let cause = if need_ssbo_submit {
+                super::perf::SubmitCause::SsboRb
+            } else {
+                super::perf::SubmitCause::ZpassSync
+            };
+            self.submit_pending_batch_async_with_cause(cause)?;
+            self.seal_zpass_without_batch();
         }
+        for &(cid, ..) in &primary_jobs {
+            if let Some(early) = self.resident_ssbos.eager_readbacks.get_mut(&cid) {
+                early.refused = false;
+            }
+        }
+        let ssbo_fence = (!primary_jobs.is_empty())
+            .then(|| self.resident_ssbos.early_copies_of(&primary_jobs))
+            .flatten();
+        let completed = self.query_completed_timeline()?;
+        let report_fence = self.settle_and_find_zpass_report_fence(primary_report_ids, completed)?;
+        let wait_fence = match (ssbo_fence, report_fence) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        Ok(wait_fence.filter(|&f| f > completed))
     }
 
-    /// Makes early copies of `parts`, unless there are some, and waits until the GPU made them.
-    pub(crate) fn finish_early_copies(&mut self, parts: Vec<SsboPart>) -> Res<()> {
+    /// Makes early copies of `copies`, unless there are some, and waits until the GPU made them.
+    pub(crate) fn finish_early_copies(&mut self, copies: Vec<EarlyCopy>) -> Res<()> {
+        let parts: Vec<SsboPart> = copies.iter().map(|c| c.part.clone()).collect();
         let (jobs, _) = self.resident_ssbos.collect_dirty_copy_jobs(Some(&parts));
         if jobs.is_empty() {
             return Ok(());
         }
         if self.resident_ssbos.early_copies_of(&jobs).is_none() {
-            let asked = parts
-                .into_iter()
-                .map(|part| EarlyCopy { part, write_seq: 0 });
-            let asked: Vec<_> = asked.collect();
-            self.resident_ssbos.ask_early_copies(&asked);
+            self.resident_ssbos.ask_early_copies(&copies);
             let _ = self.acquire_batched_command_buffer()?;
             self.submit_pending_batch_async_with_cause(super::perf::SubmitCause::SsboRb)?;
         }

@@ -1139,7 +1139,7 @@ pub(super) struct ReadbackDirtySsbosMsg {
 }
 
 pub(super) struct LandSsbosEarlyMsg {
-    pub(super) parts: Vec<SsboPart>,
+    pub(super) copies: Vec<EarlyCopy>,
     pub(super) reply: SyncSender<()>,
 }
 
@@ -1157,7 +1157,7 @@ pub(super) enum UrgentLandReply {
 
 struct UrgentEarlyLandReq {
     id: u64,
-    parts: Vec<SsboPart>,
+    primary: Vec<EarlyCopy>,
     min_write_seq: u64,
     reply: SyncSender<UrgentLandReply>,
 }
@@ -1188,7 +1188,7 @@ impl Default for UrgentEarlyLandQueue {
 impl UrgentEarlyLandQueue {
     pub(super) fn push(
         &self,
-        parts: Vec<SsboPart>,
+        primary: Vec<EarlyCopy>,
         min_write_seq: u64,
         reply: SyncSender<UrgentLandReply>,
     ) -> u64 {
@@ -1196,7 +1196,7 @@ impl UrgentEarlyLandQueue {
         let mut guard = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
         guard.push_back(UrgentEarlyLandReq {
             id,
-            parts,
+            primary,
             min_write_seq,
             reply,
         });
@@ -3638,16 +3638,16 @@ impl WorkerState {
         })
     }
 
-    fn land_ssbos_early(&mut self, parts: Vec<SsboPart>) -> Result<(), VkBackendError> {
-        let is_report = |part: &SsboPart| is_report_page_id(part.content_id);
-        let (reports, ssbos): (Vec<_>, Vec<_>) = parts.into_iter().partition(is_report);
+    fn land_ssbos_early(&mut self, copies: Vec<EarlyCopy>) -> Result<(), VkBackendError> {
+        let is_report = |copy: &EarlyCopy| is_report_page_id(copy.part.content_id);
+        let (reports, ssbos): (Vec<_>, Vec<_>) = copies.into_iter().partition(is_report);
         if let Some(session) = self.session.as_mut() {
             if !ssbos.is_empty() {
                 session.finish_early_copies(ssbos)?;
                 self.eager_land_armed = true;
             }
             if !reports.is_empty() {
-                let ids: Vec<u64> = reports.iter().map(|part| part.content_id).collect();
+                let ids: Vec<u64> = reports.iter().map(|c| c.part.content_id).collect();
                 session.finish_zpass_reports(Some(&ids))?;
             }
         }
@@ -3666,45 +3666,30 @@ impl WorkerState {
             .map_or(0, Maxwell3dVkSession::max_processed_write_seq);
         let ready = self.urgent_early_land.take_ready(cur_wseq, force_req_id);
         for req in ready {
-            let reply = self.handle_urgent_early_land(req.parts);
+            let reply = self.handle_urgent_early_land(req.primary);
             let _ = req.reply.send(reply);
         }
     }
 
-    fn handle_urgent_early_land(&mut self, parts: Vec<SsboPart>) -> UrgentLandReply {
-        let is_report = |part: &SsboPart| is_report_page_id(part.content_id);
-        let (reports, ssbos): (Vec<_>, Vec<_>) = parts.into_iter().partition(is_report);
+    fn handle_urgent_early_land(&mut self, primary: Vec<EarlyCopy>) -> UrgentLandReply {
+        let is_report = |copy: &EarlyCopy| is_report_page_id(copy.part.content_id);
+        let (reports, ssbos): (Vec<_>, Vec<_>) = primary.into_iter().partition(is_report);
+        let report_ids: Vec<u64> = reports.iter().map(|c| c.part.content_id).collect();
+        let any_ssbo = !ssbos.is_empty();
         let mut wait_fence: Option<u64> = None;
-        let mut ssbo_err = None;
-        let mut report_err = None;
+        let mut prep_err = None;
         if let Some(session) = self.session.as_mut() {
-            if !ssbos.is_empty() {
-                match session.prepare_early_copies_nonblocking(ssbos) {
-                    Ok(Some(f)) => {
-                        self.eager_land_armed = true;
-                        wait_fence = Some(wait_fence.map_or(f, |cur| cur.max(f)));
-                    }
-                    Ok(None) => {
+            match session.prepare_urgent_early_land_nonblocking(ssbos, &report_ids) {
+                Ok(f) => {
+                    if any_ssbo {
                         self.eager_land_armed = true;
                     }
-                    Err(err) => ssbo_err = Some(err),
+                    wait_fence = f;
                 }
-            }
-            if !reports.is_empty() {
-                let ids: Vec<u64> = reports.iter().map(|part| part.content_id).collect();
-                match session.prepare_zpass_reports_nonblocking(Some(&ids)) {
-                    Ok(Some(f)) => {
-                        wait_fence = Some(wait_fence.map_or(f, |cur| cur.max(f)));
-                    }
-                    Ok(None) => {}
-                    Err(err) => report_err = Some(err),
-                }
+                Err(err) => prep_err = Some(err),
             }
         }
-        if let Some(err) = ssbo_err {
-            self.note_async_error(Err(err));
-        }
-        if let Some(err) = report_err {
+        if let Some(err) = prep_err {
             self.note_async_error(Err(err));
         }
         self.sync_resident_batch_flushes();
@@ -5050,8 +5035,8 @@ impl WorkerState {
                 let _ = reply.send(self.handle_readback_dirty_ssbos(parts));
             }
             WorkerMsg::LandSsbosEarly(b) => {
-                let LandSsbosEarlyMsg { parts, reply } = *b;
-                let done = self.land_ssbos_early(parts);
+                let LandSsbosEarlyMsg { copies, reply } = *b;
+                let done = self.land_ssbos_early(copies);
                 self.note_async_error(done);
                 let _ = reply.send(());
             }
@@ -5278,7 +5263,7 @@ impl WorkerState {
                         break;
                     }
                     idx = idx.saturating_add(1);
-                    if (idx & 7) == 0
+                    if (idx & 1) == 0
                         && self.urgent_early_land.pending.load(Ordering::Relaxed) != 0
                     {
                         self.service_urgent_early_lands(None);

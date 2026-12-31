@@ -2649,6 +2649,21 @@ struct CliBusScratch {
     /// seqlock fences and 20+ atomic loads across consecutive draws when unchanged.
     iw_quick_snap_key: (u64, u64, bool),
     iw_quick_snap: viberden_gpu_vk::ImageWritesQuickSnapshot,
+    /// Two-level L1 memo for `verify_constants_ahead_batch`:
+    /// - `ca_not_owed_epoch = (surf_gen, ssbo_pages_gen)` validates surface+SSBO not-owed
+    ///   (decoupled from per-draw `image_writes.write_gen()`, checked lock-free via `iw_quick_snap`).
+    /// - `ca_clean_epoch = (ca_not_owed_gen, global_non_inline_write_epoch)` validates full Clean.
+    /// 1024 slots × 32 B = 32 KiB direct-mapped table keyed by `FoundConstants::id`.
+    ca_not_owed_epoch: (u64, u64),
+    ca_not_owed_gen: u32,
+    ca_clean_epoch: (u32, u64),
+    ca_clean_gen: u32,
+    ca_verified: Box<[(u64, u64, u64, u32, u32); 1024]>,
+    /// Physical ranges `[start, end)` already recorded in `UndoJournal` at `undo_cov_op_seq` so
+    /// repeated inline writes to the same bytes before the next `ImageOp` skip redundant undo locks.
+    undo_cov_op_seq: u64,
+    undo_cov_ranges: [(u64, u64); 16],
+    undo_cov_len: usize,
 }
 
 impl CliBusScratch {
@@ -2716,6 +2731,14 @@ impl Default for CliBusScratch {
             cbuf_not_owed_pages: Box::new([(0, 0); 1024]),
             iw_quick_snap_key: (0, u64::MAX, false),
             iw_quick_snap: viberden_gpu_vk::ImageWritesQuickSnapshot::default(),
+            ca_not_owed_epoch: (u64::MAX, u64::MAX),
+            ca_not_owed_gen: 1,
+            ca_clean_epoch: (0, u64::MAX),
+            ca_clean_gen: 1,
+            ca_verified: Box::new([(0, 0, 0, 0, 0); 1024]),
+            undo_cov_op_seq: u64::MAX,
+            undo_cov_ranges: [(0, 0); 16],
+            undo_cov_len: 0,
         }
     }
 }
@@ -11772,32 +11795,76 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             }
         }
         let mut dirty_pw = [(GuestPAddr::new(0), &[][..]); MAX_BATCH];
-        let mut dirty_undo = [(0_u64, 0_usize); MAX_BATCH];
         let mut dirty_n = 0_usize;
         let consumed_seq = self.images_op_progress.consumed_seq();
         let need_undo = self.prev_emitted_op > consumed_seq;
         let mut undo_recorded_direct = false;
+        let mut dirty_undo_opt: Option<[(u64, usize); MAX_BATCH]> = None;
         {
             let Some(primary) = self.inner.guards.first() else {
                 return Ok(None);
             };
-            if need_undo
-                && !self.active_desc_pools.overlaps_phys(pr_slice)
-                && let Some(direct_n) = self.undo_journal.try_record_inline_changed_direct(
+            let mut need_undo_now = need_undo;
+            if need_undo_now && !self.active_desc_pools.overlaps_phys(pr_slice) {
+                let mut scratch = self.inner.scratch.borrow_mut();
+                let all_covered_same_op = scratch.undo_cov_op_seq == self.current_write_op
+                    && scratch.undo_cov_len > 0
+                    && pw_slice.iter().all(|&(pa, src)| {
+                        let s0 = pa.get();
+                        let e0 = s0.saturating_add(src.len() as u64);
+                        scratch.undo_cov_ranges[..scratch.undo_cov_len]
+                            .iter()
+                            .any(|&(cs, ce)| s0 >= cs && e0 <= ce)
+                    });
+                if all_covered_same_op {
+                    need_undo_now = false;
+                    undo_recorded_direct = true;
+                    for &(pa, src) in pw_slice {
+                        match primary.bytes_equal_physical(pa, src) {
+                            Ok(true) => continue,
+                            Ok(false) => {
+                                if let Some(dpw) = dirty_pw.get_mut(dirty_n) {
+                                    *dpw = (pa, src);
+                                    dirty_n = dirty_n.saturating_add(1);
+                                } else {
+                                    return Ok(None);
+                                }
+                            }
+                            Err(_) => return Ok(None),
+                        }
+                    }
+                } else if let Some(direct_n) = self.undo_journal.try_record_inline_changed_direct(
                     self.current_write_op,
                     consumed_seq,
                     pw_slice,
                     total_bytes,
+                    &mut scratch.undo_scratch,
                     GuestPAddr::get,
                     |pa, expected, dst| primary.read_physical_if_changed(pa, expected, dst).ok(),
                     &mut dirty_pw,
-                )?
-            {
-                dirty_n = direct_n;
-                undo_recorded_direct = true;
+                )? {
+                    dirty_n = direct_n;
+                    undo_recorded_direct = true;
+                    if direct_n > 0 {
+                        if scratch.undo_cov_op_seq != self.current_write_op {
+                            scratch.undo_cov_op_seq = self.current_write_op;
+                            scratch.undo_cov_len = 0;
+                        }
+                        for &(pa, src) in &dirty_pw[..direct_n] {
+                            let s0 = pa.get();
+                            let e0 = s0.saturating_add(src.len() as u64);
+                            let len = scratch.undo_cov_len;
+                            if len < scratch.undo_cov_ranges.len() {
+                                scratch.undo_cov_ranges[len] = (s0, e0);
+                                scratch.undo_cov_len = len + 1;
+                            }
+                        }
+                    }
+                }
             }
             if !undo_recorded_direct {
-                if need_undo {
+                let mut dirty_undo = [(0_u64, 0_usize); MAX_BATCH];
+                if need_undo_now {
                     // Compare directly against guest DRAM first and copy old bytes into `undo_scratch`
                     // only when they actually differ (eliminating `memmove` on equal inline writes).
                     let mut scratch = self.inner.scratch.borrow_mut();
@@ -11829,16 +11896,14 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                             None => return Ok(None),
                         }
                     }
+                    dirty_undo_opt = Some(dirty_undo);
                 } else {
                     for &(pa, src) in pw_slice {
                         match primary.bytes_equal_physical(pa, src) {
                             Ok(true) => continue,
                             Ok(false) => {
-                                if let (Some(dpw), Some(du)) =
-                                    (dirty_pw.get_mut(dirty_n), dirty_undo.get_mut(dirty_n))
-                                {
+                                if let Some(dpw) = dirty_pw.get_mut(dirty_n) {
                                     *dpw = (pa, src);
-                                    *du = (pa.get(), src.len());
                                     dirty_n = dirty_n.saturating_add(1);
                                 } else {
                                     return Ok(None);
@@ -11856,12 +11921,14 @@ impl DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 return Ok(None);
             }
         }
-        let (Some(dirty_pw_slice), Some(dirty_undo_slice)) =
-            (dirty_pw.get(..dirty_n), dirty_undo.get(..dirty_n))
-        else {
+        let Some(dirty_pw_slice) = dirty_pw.get(..dirty_n) else {
             return Ok(None);
         };
-        if need_undo && !undo_recorded_direct {
+        if need_undo
+            && !undo_recorded_direct
+            && let Some(ref dirty_undo) = dirty_undo_opt
+            && let Some(dirty_undo_slice) = dirty_undo.get(..dirty_n)
+        {
             if self.active_desc_pools.overlaps_phys_usize(dirty_undo_slice) {
                 self.wait_images_dropping_gate(self.prev_emitted_op)?;
             } else {
@@ -12600,37 +12667,9 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             || self.image_writes.has_known_ranges()
             || self.image_writes.has_report_after(consumed);
         let land_handle = self.inner.land_handle;
-        let surf_active = land_handle.is_some_and(|h| h.dirty_surface_count() > 0);
-        let (ssbo_has_records, ssbo_in_flight, ssbo_min_pa, ssbo_max_pa) = land_handle
-            .map_or((false, false, u64::MAX, 0), |h| {
-                h.dirty_ssbo_phys_bbox_snapshot_lockfree()
-            });
-        let ssbo_active = ssbo_has_records || ssbo_in_flight;
         let primary = self.inner.guards.first();
         let ni_epochs = primary.map(|p| p.host().non_inline_region_write_epochs_slice());
-
-        // Extract hot cache-line-0 metadata `(phys, writes, read, present)` once while coalescing
-        // duplicate/adjacent `(phys, len)` intervals across VS/FS bindings. When no unknown image
-        // write or in-flight SSBO land is active, memoize verified not-owed 4 KiB pages in an
-        // L1-resident direct-mapped table keyed by `(dirty_surface_gen, dirty_ssbo_gen, iw_gen)`
-        // so steady-state draws skip all three overlap filters in O(1).
-        let mut meta = [(0_u64, 0_u64, 0_u32, false); 32];
-        let need_ranges = if iw_has_unknown {
-            surf_active || ssbo_active
-        } else {
-            iw_need_check || surf_active || ssbo_active
-        };
         let mut scratch = self.inner.scratch.try_borrow_mut().ok();
-        let not_owed_epoch = if surf_active && !iw_has_unknown {
-            let surf_gen = land_handle.map_or(0, |h| h.dirty_surface_generation());
-            // Decoupled from BOTH `image_writes.write_gen()` AND `dirty_ssbos.dirty_pages_gen()`:
-            // `iw_snap` and `dirty_ssbo_may_overlap_phys_lockfree` fast-reject disjoint cbufs
-            // lock-free while `cbuf_not_owed_pages` stays warm across hundreds of thousands of
-            // SSBO/report writes for surfaces alone.
-            Some((surf_gen, 0_u64, 0_u64))
-        } else {
-            None
-        };
         let iw_snap = if !iw_has_unknown && iw_need_check {
             let key = self.image_writes.quick_snapshot_key(consumed);
             if let Some(ref mut s) = scratch {
@@ -12647,6 +12686,126 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
             } else {
                 Some(self.image_writes.quick_snapshot(consumed))
             }
+        } else {
+            None
+        };
+
+        // Two-level L1 verified-ID fast path: consecutive draws inside a render pass reuse
+        // identical `FoundConstants::id` windows while `(surf_gen, ssbo_pages_gen)` and
+        // `global_non_inline_write_epoch` are unchanged (decoupled from per-draw
+        // `image_writes.write_gen()` via O(1) `iw_snap.may_overlap_range` bbox check).
+        let mut ca_not_owed_gen = 0_u32;
+        let mut ca_clean_gen = 0_u32;
+        let mut fast_clean_mask = 0_u32;
+        let mut fast_not_owed_mask = 0_u32;
+        if !iw_has_unknown
+            && let Some(p) = primary
+            && let Some(ssbo_pg) = land_handle
+                .map_or(Some(0), |h| h.dirty_ssbo_dirty_pages_gen_if_no_in_flight())
+            && let Some(ref mut s) = scratch
+        {
+            let surf_gen = land_handle.map_or(0, |h| h.dirty_surface_generation());
+            let no_ep = (surf_gen, ssbo_pg);
+            if s.ca_not_owed_epoch != no_ep {
+                s.ca_not_owed_epoch = no_ep;
+                if s.ca_not_owed_gen < u32::MAX {
+                    s.ca_not_owed_gen = s.ca_not_owed_gen.wrapping_add(1);
+                } else {
+                    s.ca_verified.fill((0, 0, 0, 0, 0));
+                    s.ca_not_owed_gen = 1;
+                    s.ca_clean_gen = 1;
+                    s.ca_clean_epoch = (0, u64::MAX);
+                }
+            }
+            let cur_no = s.ca_not_owed_gen;
+            let global_ni = p.host().non_inline_write_epoch();
+            let cl_ep = (cur_no, global_ni);
+            if s.ca_clean_epoch != cl_ep {
+                s.ca_clean_epoch = cl_ep;
+                if s.ca_clean_gen < u32::MAX {
+                    s.ca_clean_gen = s.ca_clean_gen.wrapping_add(1);
+                } else {
+                    s.ca_verified.fill((0, 0, 0, 0, 0));
+                    s.ca_not_owed_gen = 1;
+                    s.ca_clean_gen = 1;
+                    s.ca_clean_epoch = (1, global_ni);
+                }
+            }
+            ca_not_owed_gen = s.ca_not_owed_gen;
+            ca_clean_gen = s.ca_clean_gen;
+            let mut all_done = true;
+            for i in 0..n_check {
+                let Some(f_arc) = found[i].as_ref() else {
+                    out[i] = ConstantsAheadCheck::Unchecked;
+                    fast_clean_mask |= 1_u32 << i;
+                    continue;
+                };
+                let f = f_arc.as_ref();
+                let id = f.id;
+                if id == 0 {
+                    all_done = false;
+                    continue;
+                }
+                let slot = (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+                let e = s.ca_verified[slot];
+                if e.0 == id
+                    && e.1 == f.phys
+                    && e.2 == f.writes
+                    && iw_snap
+                        .is_none_or(|snap| !snap.may_overlap_range(f.phys, u64::from(f.read)))
+                {
+                    if e.4 == ca_clean_gen {
+                        out[i] = ConstantsAheadCheck::Clean;
+                        fast_clean_mask |= 1_u32 << i;
+                        continue;
+                    }
+                    if e.3 == ca_not_owed_gen {
+                        if let Some(ep_slice) = ni_epochs
+                            && let Ok(reg) = usize::try_from(f.phys >> 21)
+                            && ep_slice
+                                .get(reg)
+                                .is_some_and(|a| a.load(Ordering::Acquire) == f.writes)
+                        {
+                            s.ca_verified[slot].4 = ca_clean_gen;
+                            out[i] = ConstantsAheadCheck::Clean;
+                            fast_clean_mask |= 1_u32 << i;
+                            continue;
+                        }
+                        fast_not_owed_mask |= 1_u32 << i;
+                    }
+                }
+                all_done = false;
+            }
+            if all_done {
+                return true;
+            }
+        }
+
+        let surf_active = land_handle.is_some_and(|h| h.dirty_surface_count() > 0);
+        let (ssbo_has_records, ssbo_in_flight, ssbo_min_pa, ssbo_max_pa) = land_handle
+            .map_or((false, false, u64::MAX, 0), |h| {
+                h.dirty_ssbo_phys_bbox_snapshot_lockfree()
+            });
+        let ssbo_active = ssbo_has_records || ssbo_in_flight;
+
+        // Extract hot cache-line-0 metadata `(phys, writes, read, present)` once while coalescing
+        // duplicate/adjacent `(phys, len)` intervals across VS/FS bindings. When no unknown image
+        // write or in-flight SSBO land is active, memoize verified not-owed 4 KiB pages in an
+        // L1-resident direct-mapped table keyed by `(dirty_surface_gen, dirty_ssbo_gen, iw_gen)`
+        // so steady-state draws skip all three overlap filters in O(1).
+        let mut meta = [(0_u64, 0_u64, 0_u32, false); 32];
+        let need_ranges = if iw_has_unknown {
+            surf_active || ssbo_active
+        } else {
+            iw_need_check || surf_active || ssbo_active
+        };
+        let not_owed_epoch = if surf_active && !iw_has_unknown {
+            let surf_gen = land_handle.map_or(0, |h| h.dirty_surface_generation());
+            // Decoupled from BOTH `image_writes.write_gen()` AND `dirty_ssbos.dirty_pages_gen()`:
+            // `iw_snap` and `dirty_ssbo_may_overlap_phys_lockfree` fast-reject disjoint cbufs
+            // lock-free while `cbuf_not_owed_pages` stays warm across hundreds of thousands of
+            // SSBO/report writes for surfaces alone.
+            Some((surf_gen, 0_u64, 0_u64))
         } else {
             None
         };
@@ -12681,22 +12840,27 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         let mut any_nonzero = false;
         let mut same_as_prev_mask = 0_u32;
         for i in 0..n_check {
+            let bit = 1_u32 << i;
+            if (fast_clean_mask & bit) != 0 {
+                continue;
+            }
             let Some(f_arc) = found[i].as_ref() else {
                 continue;
             };
             if i > 0
+                && (fast_clean_mask & (1_u32 << (i - 1))) == 0
                 && let Some(prev_arc) = found[i - 1].as_ref()
                 && Arc::ptr_eq(f_arc, prev_arc)
             {
                 meta[i] = meta[i - 1];
-                same_as_prev_mask |= 1_u32 << i;
+                same_as_prev_mask |= bit;
                 continue;
             }
             let f = f_arc.as_ref();
             let phys = f.phys;
             let read = f.read;
             meta[i] = (phys, f.writes, read, true);
-            if read > 0 {
+            if read > 0 && (fast_not_owed_mask & bit) == 0 {
                 any_nonzero = true;
                 if need_ranges {
                     let len = u64::from(read);
@@ -12811,7 +12975,11 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
         }
         let mut last_reg: (usize, Option<u64>) = (usize::MAX, None);
         for i in 0..n_check {
-            if (same_as_prev_mask & (1_u32 << i)) != 0 {
+            let bit = 1_u32 << i;
+            if (fast_clean_mask & bit) != 0 {
+                continue;
+            }
+            if (same_as_prev_mask & bit) != 0 {
                 out[i] = out[i - 1];
                 continue;
             }
@@ -12821,7 +12989,7 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 continue;
             }
             let len = u64::from(read);
-            if len > 0 && any_owed {
+            if len > 0 && any_owed && (fast_not_owed_mask & bit) == 0 {
                 let single = [(phys, len)];
                 let iw_owed = any_iw
                     && (iw_has_unknown || self.image_writes.overlaps_after(&single, consumed));
@@ -12849,6 +13017,14 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                 ep
             };
             if cur_ep == Some(writes) {
+                if ca_not_owed_gen != 0
+                    && let Some(f) = found[i].as_deref()
+                    && f.id != 0
+                    && let Some(ref mut s) = scratch
+                {
+                    let slot = (f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+                    s.ca_verified[slot] = (f.id, phys, writes, ca_not_owed_gen, ca_clean_gen);
+                }
                 out[i] = ConstantsAheadCheck::Clean;
                 continue;
             }
@@ -12864,9 +13040,23 @@ impl GpuMemoryBus for DataGpuMemoryBus<'_, '_, '_, '_, '_, '_> {
                     p.host()
                         .non_inline_page_epochs_match(phys, f.ni_wide_epoch, fines)
                 }) {
+                    if ca_not_owed_gen != 0
+                        && f.id != 0
+                        && let Some(ref mut s) = scratch
+                    {
+                        let slot = (f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+                        s.ca_verified[slot] = (f.id, phys, writes, ca_not_owed_gen, ca_clean_gen);
+                    }
                     out[i] = ConstantsAheadCheck::Clean;
                     continue;
                 }
+            }
+            if ca_not_owed_gen != 0
+                && f.id != 0
+                && let Some(ref mut s) = scratch
+            {
+                let slot = (f.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+                s.ca_verified[slot] = (f.id, phys, writes, ca_not_owed_gen, 0);
             }
             let bulk_gen = scratch.as_ref().map_or(0, |s| s.inline_bulk_gen);
             let p0 = phys >> 12;

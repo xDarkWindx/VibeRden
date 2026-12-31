@@ -231,7 +231,7 @@ pub(super) const fn is_shared_geometry(content_id: u64) -> bool {
 }
 
 /// 2048-slot 1-way direct-mapped L1/L2 cache (~48 KiB) fronting `ResidentSsboBuffers::buffers` with
-/// single-branch lookup (no multiply or 2-way loop on the hot `vk-worker` draw path).
+/// Fibonacci-hashed single-branch lookup on the hot `vk-worker` draw path.
 struct GeomBufDirectCache {
     slots: Box<[(u64, vk::Buffer, u64)]>,
 }
@@ -247,7 +247,7 @@ impl Default for GeomBufDirectCache {
 impl GeomBufDirectCache {
     #[inline]
     fn slot_idx(cid: u64) -> usize {
-        let mixed = cid ^ (cid >> 11) ^ (cid >> 22);
+        let mixed = cid.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53;
         usize::try_from(mixed & (GEOM_BUF_CACHE_MASK as u64)).unwrap_or(0)
     }
 
@@ -1577,6 +1577,9 @@ impl Maxwell3dVkSession {
         if !copies.is_empty() {
             let (_, dev) = dev_handles(ctx)?;
             let dev = dev.clone();
+            if self.active_render_pass.is_some() {
+                super::resident_draw::record_rp_end_cause(4);
+            }
             self.end_active_render_pass(&dev, cb);
             Self::record_ssbo_patch_copies(&dev, cb, &copies, buffer_writers(&self.device_limits));
         }

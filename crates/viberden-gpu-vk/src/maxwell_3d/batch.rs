@@ -216,6 +216,7 @@ impl Maxwell3dVkSession {
                 let (_, dev) = dev_handles(ctx)?;
                 dev.clone()
             };
+            super::resident_draw::record_rp_end_cause(0);
             self.end_active_render_pass(&dev, cb);
         }
         Ok(())
@@ -1024,6 +1025,9 @@ impl Maxwell3dVkSession {
     ) {
         if writers.is_empty() {
             return;
+        }
+        if self.active_render_pass.is_some() {
+            super::resident_draw::record_rp_end_cause(1);
         }
         self.end_active_render_pass(dev, cb);
         let mem_bar = vk::MemoryBarrier::default()

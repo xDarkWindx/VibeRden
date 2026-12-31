@@ -197,6 +197,31 @@ impl<T: Copy + Ord> ByAddress<T> {
         })
     }
 
+    /// Returns the sole unique id occupying bytes of `ranges`, or `None` if zero or two+ distinct
+    /// ids overlap (zero allocation).
+    #[inline]
+    pub(crate) fn sole_id_on(&self, ranges: &Ranges) -> Option<T> {
+        if self.min_start >= self.max_end {
+            return None;
+        }
+        let mut found: Option<T> = None;
+        for (start, end) in stretches(ranges) {
+            if end <= self.min_start || start >= self.max_end {
+                continue;
+            }
+            for stretch in self.between(start, end) {
+                for &id in &stretch.there {
+                    match found {
+                        None => found = Some(id),
+                        Some(prev) if prev == id => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+        }
+        found
+    }
+
     fn between(&self, start: u64, end: u64) -> impl Iterator<Item = &Stretch<T>> {
         self.map
             .range(..end)

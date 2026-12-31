@@ -1783,6 +1783,9 @@ impl Maxwell3dVkSession {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
             let dev = dev.clone();
+            if self.active_render_pass.is_some() {
+                super::resident_draw::record_rp_end_cause(6);
+            }
             self.end_active_render_pass(&dev, cb);
         }
         let prof_haz_mask: u32;

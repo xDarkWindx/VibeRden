@@ -27825,8 +27825,9 @@ fn finish_run_session_artifacts(
             let rp = viberden_gpu_vk::global_render_pass_diag();
             if rp[0] != 0 || rp[1] != 0 {
                 writer.write_config_line(&format!(
-                    "[Stop] render_pass_diag: begins={} reuses={} zeta_ro_kept={} zeta_ro_fb_break={} zeta_up_break={} outside_break={}",
+                    "[Stop] render_pass_diag: begins={} reuses={} zeta_ro_kept={} zeta_ro_fb_break={} zeta_up_break={} outside_break={} end=(bar:{} cp:{} list:{} swr:{} supd:{} rt:{} comp:{})",
                     rp[0], rp[1], rp[2], rp[3], rp[4], rp[5],
+                    rp[6], rp[7], rp[8], rp[9], rp[10], rp[11], rp[12],
                 ))?;
             }
             let gc = viberden_gpu_vk::global_gpu_cond_diag();

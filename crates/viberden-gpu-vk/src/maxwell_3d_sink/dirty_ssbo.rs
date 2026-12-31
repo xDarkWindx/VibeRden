@@ -2431,9 +2431,7 @@ impl DirtySsboIndex {
             return None;
         }
         let guard = self.records();
-        let &[id] = guard.pages_va().on(&[(va, len)]).as_slice() else {
-            return None;
-        };
+        let id = guard.pages_va().sole_id_on(&[(va, len)])?;
         let record = guard.get(id)?;
         let end = va.saturating_add(len);
         let fully_covered = record.exact_dirty_spans().iter().any(|&(from, to)| {

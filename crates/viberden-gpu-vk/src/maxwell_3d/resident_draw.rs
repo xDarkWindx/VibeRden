@@ -10,6 +10,22 @@ static RP_ZETA_RO_KEPT: AtomicU64 = AtomicU64::new(0);
 static RP_ZETA_RO_FB_BREAK: AtomicU64 = AtomicU64::new(0);
 static RP_ZETA_UPGRADE_BREAK: AtomicU64 = AtomicU64::new(0);
 static RP_OUTSIDE_PASS_BREAK: AtomicU64 = AtomicU64::new(0);
+static RP_END_CAUSES: [AtomicU64; 7] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+#[inline]
+pub(super) fn record_rp_end_cause(idx: usize) {
+    if let Some(c) = RP_END_CAUSES.get(idx) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 #[inline]
 pub(super) fn record_rp_batch_totals(begins: u32, reuses: u32) {
@@ -21,9 +37,10 @@ pub(super) fn record_rp_batch_totals(begins: u32, reuses: u32) {
     }
 }
 
-/// Returns `[begins, reuses, zeta_ro_kept, zeta_ro_fb_break, zeta_upgrade_break, outside_pass_break]`.
+/// Returns `[begins, reuses, zeta_ro_kept, zeta_ro_fb_break, zeta_upgrade_break, outside_pass_break,
+/// end_bar, end_cp, end_list, end_swr, end_supd, end_rt, end_comp]`.
 #[must_use]
-pub fn global_render_pass_diag() -> [u64; 6] {
+pub fn global_render_pass_diag() -> [u64; 13] {
     [
         RP_BEGINS.load(Ordering::Relaxed),
         RP_REUSES.load(Ordering::Relaxed),
@@ -31,6 +48,13 @@ pub fn global_render_pass_diag() -> [u64; 6] {
         RP_ZETA_RO_FB_BREAK.load(Ordering::Relaxed),
         RP_ZETA_UPGRADE_BREAK.load(Ordering::Relaxed),
         RP_OUTSIDE_PASS_BREAK.load(Ordering::Relaxed),
+        RP_END_CAUSES[0].load(Ordering::Relaxed),
+        RP_END_CAUSES[1].load(Ordering::Relaxed),
+        RP_END_CAUSES[2].load(Ordering::Relaxed),
+        RP_END_CAUSES[3].load(Ordering::Relaxed),
+        RP_END_CAUSES[4].load(Ordering::Relaxed),
+        RP_END_CAUSES[5].load(Ordering::Relaxed),
+        RP_END_CAUSES[6].load(Ordering::Relaxed),
     ]
 }
 
@@ -1150,11 +1174,16 @@ impl Maxwell3dVkSession {
             let t_vb = self.perf.start_timer();
             let mut vb_ib_bytes = 0u64;
             if !req.desc.vertex_layout.attributes.is_empty() {
-                for stream in &req.desc.vertex_layout.streams {
+                for (stream_idx, stream) in req.desc.vertex_layout.streams.iter().enumerate() {
                     if let Some(&(_, cid, off, sz)) = req
                         .resident_vbs
-                        .iter()
-                        .find(|&&(b, ..)| b == stream.binding)
+                        .get(stream_idx)
+                        .filter(|&&(b, ..)| b == stream.binding)
+                        .or_else(|| {
+                            req.resident_vbs
+                                .iter()
+                                .find(|&&(b, ..)| b == stream.binding)
+                        })
                         && let Some((buf, b_off, b_sz)) =
                             self.resident_ssbos.resident_geom_buffer(cid, off, sz)
                     {
@@ -1338,6 +1367,9 @@ impl Maxwell3dVkSession {
                 for &(cid, _, _) in req.written_ssbos {
                     self.materialize_direct_list_slots_except(Some(cid), cur_slot)?;
                 }
+            }
+            if self.active_render_pass.is_some() {
+                record_rp_end_cause(3);
             }
             self.end_active_render_pass(&dev, cb);
             self.wait_for_ssbo_readers(&dev, cb);
@@ -2009,6 +2041,9 @@ impl Maxwell3dVkSession {
                             {
                                 RP_ZETA_UPGRADE_BREAK.fetch_add(1, Ordering::Relaxed);
                             }
+                        }
+                        if self.active_render_pass.is_some() {
+                            record_rp_end_cause(5);
                         }
                         self.end_active_render_pass(&dev, cb);
                         let rt_layout = if self.use_general_resident_layout {

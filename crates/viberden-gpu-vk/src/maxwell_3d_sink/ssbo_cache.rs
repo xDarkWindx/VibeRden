@@ -4572,6 +4572,31 @@ impl SsboContentCache {
         }
         let (entry_base, content_id, fully_covered_by_dirty) =
             self.dirty_ssbos.sole_overlapping_record(gpu_va, len)?;
+        self.try_bind_dirty_ssbo_as_vb_resolved(
+            gpu_va,
+            len,
+            entry_base,
+            content_id,
+            fully_covered_by_dirty,
+            dirty_surfaces,
+            bus,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared validation path after single sole_overlapping_record lookup"
+    )]
+    fn try_bind_dirty_ssbo_as_vb_resolved(
+        &mut self,
+        gpu_va: u64,
+        len: u64,
+        entry_base: u64,
+        content_id: u64,
+        fully_covered_by_dirty: bool,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<(u64, u64)> {
         let rel_off = gpu_va.checked_sub(entry_base)?;
         let rel_end = rel_off.checked_add(len)?;
         self.seq = self.seq.saturating_add(1);
@@ -4701,7 +4726,20 @@ impl SsboContentCache {
         if avail < min_len {
             return None;
         }
-        let (cid, off) = self.try_bind_dirty_ssbo_as_vb(gpu_va, avail, dirty_surfaces, bus)?;
+        let (entry_base, content_id, fully_covered) = if avail == min_len {
+            (entry_base, content_id, false)
+        } else {
+            self.dirty_ssbos.sole_overlapping_record(gpu_va, avail)?
+        };
+        let (cid, off) = self.try_bind_dirty_ssbo_as_vb_resolved(
+            gpu_va,
+            avail,
+            entry_base,
+            content_id,
+            fully_covered,
+            dirty_surfaces,
+            bus,
+        )?;
         Some((cid, off, avail))
     }
 
